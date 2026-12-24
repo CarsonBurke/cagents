@@ -16,8 +16,11 @@ repo_git() (
     exec "$CAGENTS_PR_GIT" -C "$CAGENTS_PR_WORKTREE_FD" -c core.fsmonitor=false \
         --git-dir="$CAGENTS_PR_GITDIR_FD" --work-tree="$CAGENTS_PR_WORKTREE_FD" "$@"
 )
+# The same settings, in the same order, as `read_options`: the configuration
+# listed here is compared with the one a read listed before the transaction.
 read_git() {
-    repo_git --no-optional-locks -c diff.autoRefreshIndex=false "$@"
+    repo_git --no-optional-locks -c diff.autoRefreshIndex=false \
+        -c safe.bareRepository=explicit "$@"
 }
 
 # Retain the exact native HEAD-lock diagnostic without changing the locale (and

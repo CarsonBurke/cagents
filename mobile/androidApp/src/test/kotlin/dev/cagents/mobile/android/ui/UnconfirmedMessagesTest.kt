@@ -17,6 +17,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -50,6 +51,10 @@ class UnconfirmedMessagesTest {
         }
     }
     private val said = mutableListOf<String>()
+    private val takenOff = mutableListOf<Pair<String, Draft>>()
+
+    /** Runs while a message that arrived is being taken off its draft. */
+    private var whileTakingOff: () -> Unit = {}
     private var keys = 0
     private var now = 1_000L
 
@@ -67,7 +72,10 @@ class UnconfirmedMessagesTest {
     private fun TestScope.app(computer: String = DESK): App {
         val writer = StandardTestDispatcher(testScheduler)
         val drafts = Drafts(DraftStore(dir), this, known = { it == computer }, writer = writer)
-        val messages = UnconfirmedMessages(SendsUnderWay(store, this, { now }, writer), drafts, { "key ${++keys}" }, { now }, writer, said::add)
+        val messages = UnconfirmedMessages(SendsUnderWay(store, this, { now }, writer), drafts, { "key ${++keys}" }, { now }, writer, said::add) { session, sent ->
+            takenOff += session to sent
+            whileTakingOff()
+        }
         messages.load(computer)
         return App(messages, drafts)
     }
@@ -134,6 +142,28 @@ class UnconfirmedMessagesTest {
         app().messages.resolve { _, _ -> MessageOutcome.Sent }
         advanceUntilIdle()
         assertEquals(Draft("hello again"), kept())
+    }
+
+    /** The app ended while the message was on its way and another was being written. */
+    @Test
+    fun onlyTheMessageThatArrivedLeavesWhatWasWrittenAfterIt() = runTest {
+        val before = app()
+        before.messages.goes(before.begin(Draft("hello")), "service")
+        before.drafts.save(DESK, S, Draft("hello\n\nand the tests"))
+        val app = app()
+        assertTrue(app.messages.inChat(app.only.message))
+        app.messages.resolve { _, _ -> MessageOutcome.Sent }
+        advanceUntilIdle()
+        assertEquals(Draft("and the tests"), kept())
+        assertEquals(listOf(S to Draft("hello")), takenOff)
+    }
+
+    @Test
+    fun aMessageThatMayHaveArrivedDoesNotGoAgainWithWhatWasWrittenAfterIt() = runTest {
+        val app = app()
+        val first = app.lose(Draft("hello"))
+        val both = Draft("hello\n\nand the tests")
+        assertEquals(Before.Doubt(first), app.before(both) { MessageOutcome.Unknown })
     }
 
     @Test
@@ -240,6 +270,19 @@ class UnconfirmedMessagesTest {
         assertEquals(Before.Arrived, app.before(Draft("hello")) { MessageOutcome.Sent })
         assertNull(kept(), "its draft goes before it is forgotten")
         assertEquals(emptyList(), app.left)
+        assertEquals(listOf("Your message to “Fix login” was sent."), said)
+    }
+
+    @Test
+    fun stoppingAMessageAsAnEarlierTryTurnsOutToHaveArrivedStillSettlesIt() = runTest {
+        val app = app()
+        app.lose(Draft("hello"))
+        val sending = launch { app.before(Draft("hello")) { MessageOutcome.Sent } }
+        whileTakingOff = { sending.cancel() }
+        sending.join()
+        advanceUntilIdle()
+        assertEquals(emptyList(), app.left)
+        assertNull(kept())
         assertEquals(listOf("Your message to “Fix login” was sent."), said)
     }
 

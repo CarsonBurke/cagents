@@ -695,9 +695,8 @@ impl Page {
         self.render_next()
     }
 
-    /// Whether a key typed here belongs to what has the keyboard: a line
-    /// comment open keeps Escape for itself.
-    pub(super) fn busy_with_input(&self) -> bool {
+    /// Whether a comment on a line is open.
+    pub(super) fn comment_open(&self) -> bool {
         self.editing.is_some()
     }
 

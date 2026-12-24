@@ -134,7 +134,7 @@ pub(super) fn refresh(host: &SharedHost, terminal: TerminalId) -> Result<(), Pro
     }
     let _control = host.control_gate().shared();
     let writer = writer(host)?;
-    let mut registry = writer.lock().unwrap_or_else(|p| p.into_inner());
+    let mut registry = super::Registry::lock_syncing_late(&writer);
     let admission = registry.source_admission().map_err(store_error)?;
     let published = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());

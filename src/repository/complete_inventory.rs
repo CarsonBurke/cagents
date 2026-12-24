@@ -46,8 +46,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     ) -> Result<StatusSnapshot, RepositoryError> {
         // A display preference must not hide tracked or untracked work inside
         // a submodule from an operation deciding whether local data is safe.
+        // What is at stake is compared file by file, without a monitor's word.
         let command = self
-            .status_command(worktree)
+            .git_read_anywhere(worktree, Self::status_arguments(true))
             .arg("--ignore-submodules=none");
         let output = self
             .run_checked(&command, cancellation)

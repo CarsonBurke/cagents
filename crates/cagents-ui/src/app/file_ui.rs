@@ -949,6 +949,41 @@ mod tests {
         );
     }
 
+    /// A run's result names files as an agent writes them. One under the
+    /// run's own folder isn't guessed at: that may be a worktree's copy.
+    #[tokio::test]
+    async fn a_run_result_opens_a_file_by_its_full_path() {
+        use crate::automation_ui::Action;
+        if crate::repository_widget::test_support::isolated_test(
+            "app::file_ui::tests::a_run_result_opens_a_file_by_its_full_path",
+        ) {
+            return;
+        }
+        let mut app = app();
+        crate::worktree_cleanup::prepare_standalone_editor_protection();
+        let directory = tempfile::tempdir().unwrap();
+        let report = directory.path().join("report.png");
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([217, 0, 217, 255]))
+            .save(&report)
+            .unwrap();
+        let before = app.workspace.order().count();
+        for (link, said) in [
+            ("src/main.rs:12", "Can't open \"src/main.rs\" from here."),
+            ("main.rs:12", "Can't open \"main.rs\" from here."),
+            ("mailto:someone@example.com", "Only web links and files"),
+        ] {
+            drop(app.update_automation_ui(Action::OpenLink(link.into())));
+            let status = &app.status.as_ref().unwrap().message;
+            assert!(status.starts_with(said), "{status}");
+            assert_eq!(app.workspace.order().count(), before);
+        }
+        let link = report.to_str().unwrap().to_owned();
+        let task = app.update_automation_ui(Action::OpenLink(link));
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        assert_eq!(app.card_state(card).unwrap().title, "report.png");
+    }
+
     #[tokio::test]
     async fn missing_known_source_directory_retargets_the_file_pane_to_a_contextual_error() {
         if crate::repository_widget::test_support::isolated_test(
@@ -1205,26 +1240,71 @@ mod tests {
         );
     }
 
-    /// An item the desktop only selects, because it could run, says so;
-    /// the person asked to open it.
+    #[tokio::test]
+    async fn a_worktrees_folder_opens_through_the_shared_opener() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = app();
+        let opened: Arc<std::sync::Mutex<Vec<Url>>> = Arc::default();
+        app.system_url_opener =
+            cagents_ui_kit::file_manager::SystemUrlOpener::Recording(Arc::clone(&opened));
+        let task = app.update(Message::PullRequestUi(
+            super::super::pull_request_ui::Action::OpenFolder(directory.path().to_path_buf()),
+        ));
+        settle(&mut app, task).await;
+        assert_eq!(
+            *opened.lock().unwrap(),
+            [Url::from_directory_path(directory.path()).unwrap()]
+        );
+    }
+
+    /// An item the desktop only selects says why, however it was opened: the
+    /// person asked to open it.
     #[test]
     fn an_item_shown_instead_of_opened_says_why() {
-        let mut app = app();
-        drop(app.update(Message::SystemFileOpened {
-            name: "tool.AppImage".into(),
-            in_dialog: false,
-            result: Ok(cagents_ui_kit::file_manager::Opened::ShownInFolder),
-        }));
-        assert!(
-            app.notices.recent().any(|entry| entry.notice.message
-                == "tool.AppImage can run as a program, so it is shown in your file manager \
-                    instead of opened"),
-            "{:?}",
-            app.notices
-                .recent()
-                .map(|entry| &entry.notice.message)
-                .collect::<Vec<_>>()
-        );
+        use cagents_ui_kit::file_manager::{Held, Opened};
+
+        let shown = Opened::ShownInFolder(Held::Program);
+        let named = "tool.AppImage can run as a program, so it is shown in your file manager \
+                     instead of opened";
+        let unnamed = "This file can run as a program, so it is shown in your file manager \
+                       instead of opened";
+        for (message, expected) in [
+            (
+                Message::SystemFileOpened {
+                    name: "tool.AppImage".into(),
+                    in_dialog: false,
+                    result: Ok(shown),
+                },
+                named,
+            ),
+            #[cfg(target_os = "linux")]
+            (
+                Message::BrowserDocumentOpened {
+                    name: "tool.AppImage".into(),
+                    result: Ok(shown),
+                },
+                named,
+            ),
+            (Message::ExternalUrlOpened(Ok(shown)), unnamed),
+            #[cfg(target_os = "linux")]
+            (
+                Message::BrowserFallbackOpened {
+                    result: Ok(shown),
+                    reason: crate::capability::BrowserUnavailable::NotWayland,
+                },
+                unnamed,
+            ),
+        ] {
+            let mut app = app();
+            drop(app.update(message));
+            assert_eq!(
+                app.notices
+                    .recent()
+                    .map(|entry| entry.notice.message.as_str())
+                    .collect::<Vec<_>>(),
+                [expected]
+            );
+        }
     }
 
     #[tokio::test]

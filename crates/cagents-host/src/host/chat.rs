@@ -1091,7 +1091,9 @@ fn changed_for_instance(
         claude_settings.unwatch(id);
     }
     let released = completed && !record.handle().owns_work();
-    let mobile_ended = released && !record.returning_terminal();
+    // A phone goes on showing a conversation whose idle provider was let go,
+    // which its next message resumes.
+    let mobile_ended = released && !record.returning_terminal() && !handle.provider_parked();
     let queue_ended =
         (completed && !record.returning_terminal() && !record.handle().is_read_only_history())
             .then(|| record.current_session());
