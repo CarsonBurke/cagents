@@ -345,6 +345,7 @@ pub const LIST_FIELDS: &[&str] = &[
     "model",
     "account",
     "state",
+    "taken_over",
     "run",
     "stopped",
     "project",

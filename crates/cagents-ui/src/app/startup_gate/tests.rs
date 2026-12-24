@@ -1432,6 +1432,37 @@ fn notices_name_failed_panes_by_title_and_say_what_to_do() {
     assert_eq!(long.chars().count(), MAX_PANE_TITLE_CHARS + 1);
 }
 
+/// Two shells titled alike are told apart by the numbers on their tabs, so
+/// a report of either names it by its number too, however long its title.
+#[test]
+fn notices_tell_apart_panes_titled_alike_as_their_tabs_do() {
+    let (mut app, cards) = waiting(2);
+    drop(app.sync_chrome());
+    let numbers: Vec<_> = cards
+        .iter()
+        .map(|card| {
+            app.card_chrome[card]
+                .number_suffix
+                .clone()
+                .expect("tabs titled alike show their numbers")
+        })
+        .collect();
+    assert_ne!(numbers[0], numbers[1]);
+    assert_eq!(
+        app.startup_pane_names(&cards[1..]),
+        format!("\u{201c}Terminal{}\u{201d}", numbers[1])
+    );
+
+    for card in &cards {
+        card_with_title(&mut app, *card, &"long ".repeat(MAX_PANE_TITLE_CHARS));
+    }
+    drop(app.sync_chrome());
+    assert!(
+        app.startup_pane_names(&cards[1..])
+            .ends_with(&format!("\u{2026}{}\u{201d}", numbers[1]))
+    );
+}
+
 #[test]
 fn an_inspection_that_sees_panes_settle_leaves_the_save_to_the_running_check() {
     let (mut app, cards) = waiting(3);

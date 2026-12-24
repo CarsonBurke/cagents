@@ -297,12 +297,16 @@ own layout".
 
 `rust-embed` puts a crate's files in a release build, but in a debug build only
 the absolute path of their directory, to read them from when the program runs.
-That path is part of the crate's hash, so each build slot's libcosmic differed
-from every other's and the unit store (`docs/development.md`, "Compiled units
-shared between slots") could share neither it nor any crate built on it, which
-is every UI crate. Debug builds now embed the translations as release builds
-do, with `debug-embed`. `deterministic-timestamps` leaves out the files'
-modification times, which differ between checkouts and which nothing reads.
+That path is part of the crate's hash, so where a build generates code, each
+slot's libcosmic differed from every other's and the unit store
+(`docs/development.md`, "Compiled units shared between slots") could share
+neither it nor any crate built on it, which is every UI crate. A program also
+panicked on its first libcosmic text once the directory it was built in was
+gone. Debug builds now embed the translations as release builds do, with
+`debug-embed`. `deterministic-timestamps` leaves out the files' modification
+times, which differ between checkouts and which nothing reads. `build.rs`
+watches the directory, as rustc reports only the files it embedded. Builds for
+macOS still name the checkout, through the bundled icons.
 
 # A hidden field's menu copies nothing
 

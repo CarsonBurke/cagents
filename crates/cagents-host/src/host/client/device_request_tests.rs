@@ -14,6 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod worktree_creation;
 mod worktree_deletion;
 
 const USER: u64 = 1;

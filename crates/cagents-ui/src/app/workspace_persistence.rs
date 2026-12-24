@@ -35,6 +35,7 @@ impl Cagents {
             runs: self.palette.unsent_runs(),
             commits: self.sidebar_state.unsent_commits(),
             device_commits: self.device_ui.unsent_commits(),
+            pull_requests: self.dialogs.unsent_pull_requests.clone(),
             chat,
             chat_picture,
         }
@@ -47,6 +48,7 @@ impl Cagents {
         self.palette.restore_unsent_runs(unsent.runs);
         self.sidebar_state.restore_unsent_commits(unsent.commits);
         self.device_ui.restore_unsent_commits(unsent.device_commits);
+        self.dialogs.unsent_pull_requests = unsent.pull_requests;
     }
 
     /// Saves what was typed outside the chats, when it changed.

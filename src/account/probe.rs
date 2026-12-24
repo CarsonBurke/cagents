@@ -2477,6 +2477,19 @@ fn finish_codex_probe(result: Result<CodexSession, String>) -> Result<Probed, Fa
         .and_then(|models| codex_catalog(models, config.as_ref()));
     let identity = match account_read.value {
         Ok(result) => match super::codex::parse_account(&result) {
+            // Asked for a plan's limits, Codex answers a key with an error,
+            // which would read as a check that failed.
+            Ok(identity) if !super::codex::on_a_plan(&result) => {
+                return Ok(Probed {
+                    identity: Some(identity),
+                    ..Probed::state(
+                        UsageStatus::Unavailable,
+                        "Codex isn't using a ChatGPT plan here, so there are no plan limits to show",
+                        account_read.observed_at,
+                        catalog,
+                    )
+                });
+            }
             Ok(identity) => Some(identity),
             Err(state) => {
                 let detail = match state {
@@ -2622,9 +2635,15 @@ async fn codex_exchange(
         // quota so a signed-out or unverifiable account cannot look usable.
         let value = codex_response(session, 2).await?;
         let observed_at = now_ms();
+        // A key or a cloud account names nobody, and has no limits to ask for.
+        let planless = value
+            .as_ref()
+            .is_ok_and(|read| !super::codex::on_a_plan(read));
         match value.as_ref().ok().map(super::codex::parse_account) {
             Some(Ok(identity)) if identity.email.is_some() => {}
-            Some(Ok(_)) => return Err("Codex did not identify the signed-in account".into()),
+            Some(Ok(_)) if !planless => {
+                return Err("Codex did not identify the signed-in account".into());
+            }
             _ => {
                 return Ok(CodexSession {
                     account: Observed { value, observed_at },

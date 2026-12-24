@@ -192,6 +192,9 @@ pub(super) struct State {
     /// they come back by themselves within seconds of the connection.
     pub(super) disconnected: HashSet<ProjectId>,
     pub(super) probe: LostProbe,
+    pub(super) statuses: super::device_statuses::State,
+    /// What the device has said about the worktrees it is creating.
+    pub(super) creations: worktree_operations::DeviceCreations,
 }
 
 impl State {
@@ -272,6 +275,7 @@ impl State {
         self.disconnected.remove(&project);
         self.probe.forget(project);
         self.probe.retain(&self.disconnected);
+        self.statuses.forget(project);
     }
 }
 
@@ -661,6 +665,8 @@ impl Default for State {
             repositories_read: HashSet::new(),
             disconnected: HashSet::new(),
             probe: LostProbe::default(),
+            statuses: super::device_statuses::State::default(),
+            creations: worktree_operations::DeviceCreations::default(),
         }
     }
 }
@@ -1099,6 +1105,7 @@ impl Cagents {
                     // Not entered later, by a reload the user didn't ask for.
                     self.device_ui.entering = None;
                 }
+                let mut was_disconnected = false;
                 let reason = failure.to_string();
                 // The transport's own words are kept for a bug report,
                 // beneath the notice, rather than given as the reason.
@@ -1133,7 +1140,7 @@ impl Cagents {
                         })
                     }
                     ReadFailure::Failed(_) => {
-                        self.device_ui.disconnected.remove(&project_id);
+                        was_disconnected = self.device_ui.disconnected.remove(&project_id);
                         self.device_ui.probe.forget(project_id);
                         Some(TransientNotice::warning(Raised::Background, reason.clone()))
                     }
@@ -1144,7 +1151,13 @@ impl Cagents {
                 if notice.is_some() {
                     self.status = notice;
                 }
-                return Task::none();
+                // The device answered, if not about this project, so it can
+                // say how the creations it was lost during went.
+                return if matches!(failure, ReadFailure::Failed(_)) {
+                    self.catch_up_device_creations(was_disconnected)
+                } else {
+                    Task::none()
+                };
             }
         };
         project.device_primary = navigation.worktrees.first().map(|row| row.path.clone());
@@ -1195,9 +1208,26 @@ impl Cagents {
                 existence: Existence::Open,
             }));
         }
+        // A row keeps the changes and commits last read for it until they
+        // are read again.
+        let mut shown = std::mem::take(&mut project.worktrees)
+            .into_iter()
+            .map(|row| (row.id, row))
+            .collect::<HashMap<_, _>>();
+        // One that appeared or changed branch is read without a rest.
+        let mut unread = false;
         project.worktrees = records
             .iter()
-            .map(|record| SidebarWorktree::from_repository(record, None))
+            .map(|record| {
+                let Some(mut row) = shown.remove(&record.id) else {
+                    unread = true;
+                    return SidebarWorktree::from_repository(record, None);
+                };
+                let was_on = row.branch.clone();
+                row.apply_repository(record, None, None);
+                unread |= row.branch != was_on;
+                row
+            })
             .collect();
         project.unreachable = None;
         let asked = std::mem::take(&mut project.reloading);
@@ -1230,6 +1260,10 @@ impl Cagents {
         // is removed: the device's Git records, not this computer's, say.
         self.remember_worktree_branches(project_id);
         let github = self.device_checkouts_listed(project_id, records, asked);
+        if unread {
+            self.device_ui.statuses.wake(project_id);
+        }
+        let statuses = self.read_device_statuses(project_id, asked);
         let pull_requests = if was_disconnected {
             // Reconnecting lifts transient transport backoff for this device
             // without touching any active GitHub rate-limit cooldown.
@@ -1245,9 +1279,12 @@ impl Cagents {
         };
         self.refresh_sidebar_channels();
         let reconciled = self.reconcile_shared_views();
+        let creations = self.catch_up_device_creations(was_disconnected);
         Task::batch([
             reconciled,
+            creations,
             github,
+            statuses,
             pull_requests,
             self.enter_chosen_device_project(),
         ])
@@ -1322,7 +1359,7 @@ impl Cagents {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
                 if entry.kind == ProjectEntryKind::CreatedWorktree {
-                    "The device created the worktree but it is no longer in the checkout list."
+                    "The device no longer lists this worktree."
                 } else {
                     "The device could not find a checkout for the selected folder."
                 },
@@ -1338,6 +1375,89 @@ impl Cagents {
                 .1;
         }
         self.open_chosen_project(entry.path)
+    }
+
+    /// Opens a worktree the creation dialog made on the device.
+    pub(super) fn enter_created_device_worktree(
+        &mut self,
+        project_id: ProjectId,
+        path: PathBuf,
+        warnings: &[crate::process::ProcessFailure],
+    ) -> Task<Message> {
+        self.status = Some(worktree_operations::created_worktree_notice(
+            &path, warnings,
+        ));
+        self.enter_device_worktree(project_id, path)
+    }
+
+    /// Opens a pull request's existing checkout on the device, reading the
+    /// project again first when its listing predates the checkout.
+    pub(super) fn open_device_pull_request_checkout(
+        &mut self,
+        project_id: ProjectId,
+        path: PathBuf,
+    ) -> Task<Message> {
+        let listed = self
+            .sidebar_model
+            .project(project_id)
+            .is_some_and(|project| project.worktrees.iter().any(|row| row.path == path));
+        if listed {
+            self.open_checkout(path, false, DurableChange::Navigation).1
+        } else {
+            self.enter_device_worktree(project_id, path)
+        }
+    }
+
+    /// Reads the project again and opens its new worktree at `path` once the
+    /// device lists it.
+    fn enter_device_worktree(&mut self, project_id: ProjectId, path: PathBuf) -> Task<Message> {
+        let held_registry = self
+            .workspace_write_held()
+            .then_some(self.workspace_model.identity);
+        let Some(project) = self
+            .sidebar_model
+            .projects
+            .iter_mut()
+            .find(|project| project.id == project_id)
+        else {
+            return Task::none();
+        };
+        // Its listing predates the new worktree: the entry waits for the read
+        // below, not for one already on its way.
+        project.reloading = true;
+        let repository = project.repository.clone();
+        self.device_ui.entering = Some(ProjectEntry {
+            repository: repository.clone(),
+            path,
+            kind: ProjectEntryKind::CreatedWorktree,
+            held_registry,
+        });
+        self.repository_load_task(repository, Some(project_id), false)
+    }
+
+    /// The creation dialog can't be carried out by a device this old. Its own
+    /// tools still create a worktree there, so they open with what was typed
+    /// and say what an update adds.
+    pub(super) fn open_outdated_device_worktrees(
+        &mut self,
+        project_id: ProjectId,
+        draft: &WorktreeDraft,
+        notice: String,
+    ) -> Task<Message> {
+        let from = draft.base.strip_prefix("refs/heads/").and_then(|branch| {
+            self.sidebar_model
+                .project(project_id)?
+                .worktrees
+                .iter()
+                .find(|worktree| worktree.branch.as_deref() == Some(branch))
+                .map(|worktree| worktree.id)
+        });
+        let opened = self.open_device_worktrees(project_id, from);
+        if let Some(source) = &mut self.device_ui.worktree_source {
+            draft.requested_branch().clone_into(&mut source.branch);
+        }
+        self.device_ui.notice = Some(notice);
+        opened
     }
 
     /// Enters the device project held back by a dialog or a save, now that
@@ -1664,6 +1784,58 @@ impl Cagents {
         })
     }
 
+    /// The device's own worktree tools, which stand in for the creation
+    /// dialog on a device too old for it: its list, or a new branch started
+    /// from the worktree `from`.
+    fn open_device_worktrees(
+        &mut self,
+        project_id: ProjectId,
+        from: Option<crate::model::WorktreeId>,
+    ) -> Task<Message> {
+        let Some(project) = self.sidebar_model.project(project_id) else {
+            return Task::none();
+        };
+        if project.kind == ProjectKind::Folder {
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                "This project is a folder, not a Git repository, so it has no worktrees.",
+            ));
+            return Task::none();
+        }
+        let main = worktree_ui::project_main_checkout(project);
+        let Some(from) = from else {
+            return self.update_device(Action::OpenIn {
+                path: Some(main),
+                panel: Panel::Worktrees,
+            });
+        };
+        let Some(checkout) = project.worktrees.iter().find(|row| row.id == from) else {
+            self.status = Some(TransientNotice::warning(Raised::Asked, CHECKOUT_NOT_LOADED));
+            return Task::none();
+        };
+        let Some(branch) = checkout.branch.clone() else {
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                "This checkout is detached and has no starting branch.",
+            ));
+            return Task::none();
+        };
+        let source_path = checkout.path.clone();
+        let repository = project.repository.clone();
+        if self.refuse_in_deleting_worktree(&source_path) {
+            return Task::none();
+        }
+        self.open_device_branch_worktree(WorktreeSource {
+            project_id,
+            repository,
+            main,
+            base: branch,
+            branch: String::new(),
+            folder: String::new(),
+            recreates: None,
+        })
+    }
+
     /// [`Self::browse_device_folder`], with the keyboard on file `name` in it.
     pub(super) fn browse_device_file(&mut self, folder: PathBuf, name: String) -> Task<Message> {
         let task = self.browse_device_folder(folder.clone());
@@ -1702,51 +1874,6 @@ impl Cagents {
                 };
                 self.browse_device_folder(path)
             }
-            SidebarRoute::DeviceWorktrees { project_id, from } => {
-                let Some(project) = self.sidebar_model.project(project_id) else {
-                    return Task::none();
-                };
-                if project.kind == ProjectKind::Folder {
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Asked,
-                        "This project is a folder, not a Git repository, so it has no worktrees.",
-                    ));
-                    return Task::none();
-                }
-                let main = worktree_ui::project_main_checkout(project);
-                let Some(from) = from else {
-                    return self.update_device(Action::OpenIn {
-                        path: Some(main),
-                        panel: Panel::Worktrees,
-                    });
-                };
-                let Some(checkout) = project.worktrees.iter().find(|row| row.id == from) else {
-                    self.status =
-                        Some(TransientNotice::warning(Raised::Asked, CHECKOUT_NOT_LOADED));
-                    return Task::none();
-                };
-                let Some(branch) = checkout.branch.clone() else {
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Asked,
-                        "This checkout is detached and has no starting branch.",
-                    ));
-                    return Task::none();
-                };
-                let source_path = checkout.path.clone();
-                let repository = project.repository.clone();
-                if self.refuse_in_deleting_worktree(&source_path) {
-                    return Task::none();
-                }
-                self.open_device_branch_worktree(WorktreeSource {
-                    project_id,
-                    repository,
-                    main,
-                    base: branch,
-                    branch: String::new(),
-                    folder: String::new(),
-                    recreates: None,
-                })
-            }
             SidebarRoute::PullRequest {
                 project_id,
                 worktree_id,
@@ -1762,7 +1889,14 @@ impl Cagents {
                     return Task::none();
                 };
                 match row.pull_request() {
-                    Some(pr) => self.open_clicked_link(pr.url.clone()),
+                    Some(pr) => {
+                        let (number, url) = (pr.number, pr.url.clone());
+                        self.dispatch(Message::Sidebar(SidebarAction::OpenPullRequest {
+                            project_id,
+                            number,
+                            url,
+                        }))
+                    }
                     None => {
                         let worktree = Some(row.path.clone());
                         self.dispatch(Message::Sidebar(SidebarAction::CreatePullRequest {
@@ -1773,10 +1907,6 @@ impl Cagents {
                 }
             }
             SidebarRoute::GitHub { project_id } => self.open_device_github(project_id),
-            SidebarRoute::Unavailable(reason) => {
-                self.status = Some(TransientNotice::warning(Raised::Asked, reason));
-                Task::none()
-            }
         }
     }
 
@@ -2916,32 +3046,8 @@ impl Cagents {
                             Raised::Asked,
                             "Worktree created on the device.",
                         ));
-                        if let Some(project) = self
-                            .sidebar_model
-                            .projects
-                            .iter_mut()
-                            .find(|project| project.id == source.project_id)
-                        {
-                            // Its listing predates the new worktree: the
-                            // entry waits for the read below, not for one
-                            // already on its way.
-                            project.reloading = true;
-                            self.device_ui.entering = Some(ProjectEntry {
-                                repository: source.repository.clone(),
-                                path,
-                                kind: ProjectEntryKind::CreatedWorktree,
-                                held_registry: self
-                                    .workspace_write_held()
-                                    .then_some(self.workspace_model.identity),
-                            });
-                            let load = self.repository_load_task(
-                                source.repository,
-                                Some(source.project_id),
-                                false,
-                            );
-                            return Task::batch([focus, load]);
-                        }
-                        return focus;
+                        let enter = self.enter_device_worktree(source.project_id, path);
+                        return Task::batch([focus, enter]);
                     }
                     Ok(Reply::Text(text)) => {
                         if matches!(

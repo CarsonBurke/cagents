@@ -133,8 +133,10 @@ impl Server {
             .as_ref()
             .is_some_and(|recognizer| recognizer.has_delivery_lookup());
         let environment = crate::terminal_ipc::ChatExecutionEnvironment(spec.environment.clone());
-        let initial = spec_and_adapter.1.initialize()?;
-        let mut initial = initial;
+        let mut initial = spec_and_adapter.1.initialize()?;
+        initial
+            .events
+            .extend(startup.opening.map(chat::Event::Item));
         let mut store = super::super::super::preflight(spec, &mut initial)?;
         let journal = Arc::new(Mutex::new(Journal::open(store.retained_directory()?)?));
         let changed = Arc::new(std::sync::atomic::AtomicU64::new(1));
@@ -535,6 +537,7 @@ impl Server {
             waiting_attention: journal.waiting_attention,
             legacy_waiting_settled: false,
             helper_lost: false,
+            attachment_lost: false,
             changed,
         })
     }

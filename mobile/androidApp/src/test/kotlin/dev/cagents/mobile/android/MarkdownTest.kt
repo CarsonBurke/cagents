@@ -14,6 +14,7 @@ import dev.cagents.mobile.android.ui.MarkdownBlock.Table
 import dev.cagents.mobile.android.ui.fitColumns
 import dev.cagents.mobile.android.ui.inlineRuns
 import dev.cagents.mobile.android.ui.markdownBlocks
+import dev.cagents.mobile.android.ui.webAddresses
 import dev.cagents.mobile.android.ui.wholeMarkdown
 import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.protocol.ConversationUpdate
@@ -66,6 +67,41 @@ class MarkdownTest {
         )) {
             assertNull(wholeMarkdown(plan), plan)
         }
+    }
+
+    @Test
+    fun aMarkAloneOnItsLineIsShownAsWritten() {
+        for (plan in listOf(
+            "> \\\n> and the rest",
+            "- Delete\n- \\\n  and the rest",
+            "> Delete\n>\n> +",
+            "> Delete\n> -",
+            "> Delete\n> --",
+            "> Delete\n> >\n> and the rest",
+            "Delete\n\n>\n\nand the rest",
+            "Delete\n=",
+            "-\n\n```\n+\n```\n\n-",
+        )) {
+            assertNull(wholeMarkdown(plan), plan)
+        }
+        for (plan in listOf(
+            "> One\n>\n> Two",
+            "> > One\n> >\n> > Two\n>\n> Three",
+            "Title\n---\n\n> Under\n> ---",
+            "```diff\n@@ -1,2 +1,2 @@\n-\n+\n```",
+            "> ```\n> -\n> ```",
+            "Copy a \\\nto b",
+        )) {
+            assertNotNull(wholeMarkdown(plan), plan)
+        }
+    }
+
+    @Test
+    fun aWebAddressIsFoundInTextShownAsWritten() {
+        fun found(text: String) = webAddresses(text).map { text.substring(it) }
+        assertEquals(listOf("https://a.example/push"), found("See [notes](https://a.example/push)."))
+        assertEquals(listOf("http://a.example", "https://b.example/c?d=1"), found("http://a.example, then <https://b.example/c?d=1>!"))
+        assertEquals(emptyList(), found("file:///etc/passwd, javascript:alert(1) and https://"))
     }
 
     @Test

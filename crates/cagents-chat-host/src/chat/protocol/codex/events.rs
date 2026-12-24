@@ -412,6 +412,10 @@ impl Codex {
                         step.events.push(Event::LoginVerificationFailed {failure, detail: "Codex sign-in is still unavailable; finish signing in before resuming".into()});
                         return Ok(step);
                     };
+                    if !crate::account::codex::on_a_plan(result) {
+                        step.events.push(Event::LoginVerificationFailed {failure, detail: "Codex now uses an API key or cloud login. Start a new chat to use it.".into()});
+                        return Ok(step);
+                    }
                     if identity.email.is_none()
                         || expected
                             .as_ref()
