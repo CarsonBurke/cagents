@@ -856,6 +856,27 @@ impl Cagents {
         }
     }
 
+    /// What the terminal in `card` saved before Restart or Retry replaced it.
+    /// A replacement that couldn't start leaves the ended terminal in place,
+    /// whose own controls open the same file.
+    pub(super) fn previous_output(&self, card: CardId) -> Option<&Path> {
+        let CardKind::Terminal(session) = &self.card_state(card)?.kind else {
+            return None;
+        };
+        self.terminal_recovery
+            .previous_outputs
+            .get(&card)
+            .filter(|path| session.transcript_path.as_ref() != Some(*path))
+            .map(PathBuf::as_path)
+    }
+
+    pub(super) fn open_previous_output(&mut self, card: CardId) -> Task<Message> {
+        match self.previous_output(card).map(Url::from_file_path) {
+            Some(Ok(url)) => self.open_document_link(Some(card), url.as_str()),
+            _ => Task::none(),
+        }
+    }
+
     /// The footer an ended terminal shows under its final screen: how the
     /// process ended, when, and what can be done next. Under a failed pane,
     /// or one a Retry is checking, the pane's own controls already offer

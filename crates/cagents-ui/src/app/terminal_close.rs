@@ -1724,6 +1724,7 @@ impl Cagents {
             let terminal = session.id;
             self.terminal_recovery.retained_outputs.remove(&terminal);
         }
+        self.terminal_recovery.previous_outputs.remove(&id);
         // A closed card is never reopened, so its filing and admission are spent.
         let durable = Arc::make_mut(&mut self.durable);
         durable.card_scopes.remove(&id);

@@ -35,6 +35,40 @@ fn an_application_pages_tab_menu_offers_only_what_applies_to_it() {
     }
 }
 
+/// Restart replaces a terminal and the footer that opened its output, which
+/// may say why it had to be restarted.
+#[test]
+fn a_restarted_terminals_menu_opens_what_it_replaced() {
+    let label = "Open previous output".to_owned();
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    let ends = |app: &mut crate::app::Cagents, path: &str| {
+        let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+            panic!("terminal fixture");
+        };
+        session.transcript_path = Some(path.into());
+        session.continuity = crate::model::TerminalContinuity::Exited {
+            last_exit: crate::model::TerminalExit {
+                code: Some(1),
+                signal: None,
+                occurred_at_unix_ms: 1,
+            },
+        };
+    };
+    ends(&mut app, "/fixture/first.log");
+    assert!(!pane_menu_labels(&app, card).contains(&label));
+    drop(app.retry_card(card));
+    assert!(pane_menu_labels(&app, card).contains(&label));
+    assert_eq!(
+        app.previous_output(card),
+        Some(Path::new("/fixture/first.log"))
+    );
+
+    // The ended terminal is still there when its replacement couldn't start.
+    ends(&mut app, "/fixture/first.log");
+    assert!(!pane_menu_labels(&app, card).contains(&label));
+}
+
 /// A close that starts under a rename would have its message dropped, so the
 /// pane stays queued until the rename ends.
 #[test]

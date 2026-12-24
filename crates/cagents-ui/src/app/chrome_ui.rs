@@ -395,6 +395,7 @@ pub enum Action {
     /// Copies a command a notice names.
     CopyCommand(String),
     Reveal(CardId),
+    OpenPreviousOutput(CardId),
     ToggleProjects,
     ToggleNewTab,
     ToggleNotices,
@@ -439,6 +440,7 @@ enum PaneMenuCommand {
     Clone,
     CopyPath,
     Reveal,
+    OpenPreviousOutput,
     CloseOthers,
     CloseToRight,
     Close,
@@ -521,6 +523,7 @@ impl widget::menu::Action for PaneMenu {
             PaneMenuCommand::Clone => Action::Clone(id),
             PaneMenuCommand::CopyPath => Action::CopyPath(id),
             PaneMenuCommand::Reveal => Action::Reveal(id),
+            PaneMenuCommand::OpenPreviousOutput => Action::OpenPreviousOutput(id),
             PaneMenuCommand::CloseOthers => Action::CloseOthers(id),
             PaneMenuCommand::CloseToRight => Action::CloseToRight(id),
             PaneMenuCommand::Close => return Message::CloseCard(id),
@@ -1254,6 +1257,7 @@ impl Cagents {
                     focus
                 }
             }
+            Action::OpenPreviousOutput(id) => self.open_previous_output(id),
             Action::CopyPath(id) => match self.cards.get(&id) {
                 Some(CardRuntime::Repository(runtime)) => runtime
                     .selected_path()
@@ -3404,6 +3408,13 @@ impl Cagents {
                     PaneMenu(id, PaneMenuCommand::Reveal),
                 ),
             ]);
+        }
+        if self.previous_output(id).is_some() {
+            entries.push(widget::menu::Item::Button(
+                "Open previous output".into(),
+                Some(Icon::OpenFile.handle()),
+                PaneMenu(id, PaneMenuCommand::OpenPreviousOutput),
+            ));
         }
         if self.chat_switch_available(id) && self.chat_switch_ready(id) {
             entries.push(widget::menu::Item::Button(

@@ -2758,6 +2758,8 @@ marks its pane as having something new until you look at it.
 ### Search a finished terminal
 
 Press Ctrl+F in a finished terminal to search its output, including scrollback.
+After a restart, **Open previous output** in the pane's menu shows what the finished
+terminal had saved, until the pane or the window closes.
 Finished terminals keep read-only search, scrolling, selection and copying without keeping
 their process alive. Completed history is bounded to 8 MiB per terminal, including
 text, cell coordinates, colors and links. If older rows exceed this limit, a
