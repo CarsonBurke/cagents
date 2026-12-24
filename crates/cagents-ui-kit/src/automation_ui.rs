@@ -8,7 +8,7 @@ use crate::{
     agent_execution::{Agent, Origin, Spec, Surface, Target},
     automations::{
         Automation, Definition, Firing, HistoryCursor, PromptScope, Request, Response, RunDetail,
-        Schedule, SchedulePattern, SessionMode, Summary, Visibility, When, builtin,
+        Schedule, SchedulePattern, SessionMode, Summary, Visibility, WEEKDAYS, When, builtin,
         prompts::{Decision, Outcome},
     },
     candidates::steward::MAX_AT_ONCE,
@@ -114,15 +114,6 @@ pub fn reuse_time_label(minutes: Option<u32>) -> String {
 /// The decisions an answering automation's page shows until all are asked
 /// for.
 const RECENT_DECISIONS: usize = 10;
-const WEEKDAYS: [&str; 7] = [
-    "Monday",
-    "Tuesday",
-    "Wednesday",
-    "Thursday",
-    "Friday",
-    "Saturday",
-    "Sunday",
-];
 
 #[derive(Debug, Clone)]
 pub struct TargetChoice {

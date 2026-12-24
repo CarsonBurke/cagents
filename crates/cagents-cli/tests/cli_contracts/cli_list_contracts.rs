@@ -11,7 +11,7 @@ use cagents::{
         ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
         ServerResponse, read_frame, write_frame,
     },
-    workspace_model::{ModelChannel, ModelProject, WorkspaceModel},
+    workspace_model::{ModelChannel, ModelProject, WorkspaceModel, metadata},
 };
 use std::{
     fs, io,
@@ -30,6 +30,7 @@ enum Listing {
     Agents,
     Channels,
     Automations,
+    AutomationProposals,
     History,
     Terminals,
     TerminalShow,
@@ -121,6 +122,7 @@ impl Listing {
             Self::Agents => &["agent", "list"],
             Self::Channels => &["channel", "list"],
             Self::Automations => &["automation", "list"],
+            Self::AutomationProposals => &["automation", "proposals"],
             Self::History => &["automation", "history"],
             Self::Terminals => &["terminal", "list"],
             Self::TerminalShow => &["terminal", "show", "00000000-0000-4000-8000-000000000001"],
@@ -436,6 +438,42 @@ impl Listing {
                 ServerResponse::Automation(automations::Response::Listed(entries))
             }
             (
+                Self::AutomationProposals,
+                ClientRequest::ReadWorkspaceMetadata {
+                    query: metadata::Query::Projects,
+                },
+            ) => ServerResponse::WorkspaceMetadata(metadata::Reply::Projects {
+                identity: Uuid::nil(),
+                projects: populated
+                    .then(|| ModelProject {
+                        repository: "/fixture/.git".into(),
+                        name: "Fixture project".into(),
+                        kind: Default::default(),
+                        ordinal: 1,
+                    })
+                    .into_iter()
+                    .collect(),
+            }),
+            (
+                Self::AutomationProposals,
+                ClientRequest::Automation {
+                    operation:
+                        automations::Request::PendingProposals {
+                            repository,
+                            after: None,
+                            ..
+                        },
+                    ..
+                },
+            ) => ServerResponse::Automation(automations::Response::Proposals(vec![
+                automations::ProposalSummary {
+                    id: Uuid::from_u128(4),
+                    revision: 1,
+                    repository,
+                    name: "Fixture request".into(),
+                },
+            ])),
+            (
                 Self::History,
                 ClientRequest::Automation {
                     operation: automations::Request::History { .. },
@@ -655,13 +693,13 @@ fn output_with(listing: Listing, populated: bool, json: bool, extra: &[&str]) ->
             };
             loop {
                 assert_eq!(request.proof.as_ref(), Some(&proof));
-                // A read that only chooses what a Work listing covers
+                // A read that only chooses what a Work or request listing covers
                 // precedes it on the same connection, a populated agent
                 // listing follows with one that names its projects, and a
                 // populated session listing with the model, to mark a chat no
                 // pane shows. A field selection does not need that metadata.
                 let preliminary = match listing {
-                    Listing::Work => {
+                    Listing::Work | Listing::AutomationProposals => {
                         matches!(request.request, ClientRequest::ReadWorkspaceMetadata { .. })
                     }
                     Listing::Agents => {
@@ -1202,6 +1240,12 @@ fn standalone_lists_show_headers_or_explicit_empty_states_without_debug_values()
             "AUTOMATION",
             "No automations",
             "Fixture schedule",
+        ),
+        (
+            Listing::AutomationProposals,
+            "PROPOSAL",
+            "No requests to schedule work",
+            "Fixture request  /fixture\nhint: `cagents --device local automation proposals ",
         ),
         (
             Listing::History,

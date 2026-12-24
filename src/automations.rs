@@ -526,7 +526,37 @@ pub enum SchedulePattern {
     },
 }
 
+/// The days [`SchedulePattern::Weekly`] counts from 1.
+pub const WEEKDAYS: [&str; 7] = [
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+];
+
 impl SchedulePattern {
+    /// The pattern in words, such as `Weekdays at 08:30`; `None` for a cron
+    /// expression, and for a weekday there isn't.
+    pub fn phrase(&self) -> Option<String> {
+        Some(match self {
+            Self::Hourly { minute } => format!("Every hour at :{minute:02}"),
+            Self::Daily { hour, minute } => format!("Every day at {hour:02}:{minute:02}"),
+            Self::Weekdays { hour, minute } => format!("Weekdays at {hour:02}:{minute:02}"),
+            Self::Weekly {
+                weekday,
+                hour,
+                minute,
+            } => {
+                let day = WEEKDAYS.get(usize::from(*weekday).wrapping_sub(1))?;
+                format!("Every {day} at {hour:02}:{minute:02}")
+            }
+            Self::Cron { .. } => return None,
+        })
+    }
+
     pub fn expression(&self) -> Result<String, String> {
         let (hour, minute) = match self {
             Self::Hourly { minute } => (0, *minute),

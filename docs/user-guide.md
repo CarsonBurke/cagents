@@ -1766,6 +1766,22 @@ changed settings. After a wait ends, `cagents automation proposal UUID --wait`
 can resume reading that chat's request. Neither approval nor inspection
 gives a delegated agent permission to change an active schedule.
 
+You can also answer from a terminal:
+
+```sh
+cagents automation proposals
+cagents automation proposals REQUEST_ID
+cagents automation approve REQUEST_ID --revision REVISION
+cagents automation decline REQUEST_ID --revision REVISION
+```
+
+The first lists the unanswered requests of every open project. With an ID it
+shows all that one request would run: its instructions, shell precheck, schedule
+and timezone, directory, channel, account, model and permissions, and the chat
+that asked. `approve` and `decline` take the revision shown there. If the request
+is at another revision, nothing is decided and you are told to look at it again.
+Agents can't use these commands to list or answer requests.
+
 ### Automations that answer permission prompts
 
 An automation can start when an agent asks for permission instead of on a

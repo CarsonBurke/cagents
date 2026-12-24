@@ -4,29 +4,16 @@ use super::*;
 
 /// A schedule as a person reads it, in its own timezone.
 pub(super) fn schedule_phrase(pattern: &SchedulePattern) -> String {
-    match pattern {
-        SchedulePattern::Hourly { minute } => format!("Every hour at :{minute:02}"),
-        SchedulePattern::Daily { hour, minute } => format!("Every day at {hour:02}:{minute:02}"),
-        SchedulePattern::Weekdays { hour, minute } => {
-            format!("Weekdays at {hour:02}:{minute:02}")
-        }
-        SchedulePattern::Weekly {
-            weekday,
-            hour,
-            minute,
-        } => match WEEKDAYS.get(usize::from(*weekday).wrapping_sub(1)) {
-            Some(day) => format!("Every {day} at {hour:02}:{minute:02}"),
-            None => "Invalid schedule".into(),
-        },
-        // A cron in words where it has them; the expression is the editor's.
-        SchedulePattern::Cron { .. } => pattern.expression().map_or_else(
+    // A cron in words where it has them; the expression is the editor's.
+    pattern.phrase().unwrap_or_else(|| {
+        pattern.expression().map_or_else(
             |_| "Invalid schedule".into(),
             |cron| {
                 crate::automations::schedule::cadence(&cron)
                     .unwrap_or_else(|| format!("Cron {cron}"))
             },
-        ),
-    }
+        )
+    })
 }
 
 pub(super) fn launch_description<'a>(
@@ -165,16 +152,7 @@ const FACT_NAME_WIDTH: f32 = 84.0;
 /// What an agent of `provider` started with permission `mode` is said to have.
 pub fn permission_label(provider: Provider, mode: Option<&str>) -> &str {
     mode.map_or("The agent's default", |mode| {
-        match (provider, mode) {
-            // An approval policy alone leaves the sandbox to Codex's settings.
-            (Provider::Codex, "never") => "Never ask",
-            (Provider::Codex, "on-request") => "Ask when the agent requests it",
-            (Provider::Codex, "on-failure") => "Ask on failure",
-            (Provider::Codex, "untrusted") => "Ask before unknown commands",
-            (Provider::Omp, "always-ask") => "Always ask",
-            (Provider::Omp, "write") => "Allow writes",
-            _ => permission_mode::label(provider, permission_mode::meaning(provider, mode)),
-        }
+        permission_mode::spec_label(provider, mode)
     })
 }
 
@@ -196,15 +174,7 @@ pub(super) fn while_asking(stewards: bool, merges: bool) -> &'static str {
 pub(super) fn permission_effect(provider: Provider, mode: Option<&str>, meanwhile: &str) -> String {
     let allows = match mode {
         None => format!("What {}'s own settings allow", provider.label()),
-        Some(mode) => match (provider, mode) {
-            (Provider::Codex, "never" | "on-request" | "on-failure" | "untrusted") => {
-                "What Codex's own sandbox setting allows".to_owned()
-            }
-            (Provider::Omp, "always-ask") => "Review every tool request".to_owned(),
-            (Provider::Omp, "write") => "Allow file changes; review other tool requests".to_owned(),
-            _ => permission_mode::description(provider, permission_mode::meaning(provider, mode))
-                .to_owned(),
-        },
+        Some(mode) => permission_mode::spec_description(provider, mode).to_owned(),
     };
     if mode.is_some_and(|mode| permission_mode::never_asks(provider, mode)) {
         format!("{allows}. A run never stops for approval.")
