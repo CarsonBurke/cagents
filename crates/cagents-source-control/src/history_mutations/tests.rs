@@ -155,6 +155,7 @@ fn commit_that_moved_head_despite_a_failure_is_created_with_a_warning() {
     assert!(
         commands[4].arguments.ends_with(&[
             OsString::from("log"),
+            OsString::from("--no-show-signature"),
             OsString::from("-z"),
             OsString::from("--max-count=1"),
             OsString::from("--format=%B"),

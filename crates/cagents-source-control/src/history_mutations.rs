@@ -543,6 +543,7 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
             worktree,
             [
                 OsString::from("log"),
+                OsString::from(cagents::repository::git_read::NO_SIGNATURES),
                 OsString::from("-z"),
                 OsString::from("--max-count=1"),
                 OsString::from("--format=%B"),

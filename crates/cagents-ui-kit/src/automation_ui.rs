@@ -5090,8 +5090,18 @@ impl State {
                     }
                 }
                 let open_agent = run_agent_for_open(run);
-                content = content.push(
-                    widget::row::with_children(vec![
+                let mut actions = vec![
+                    crate::ui_controls::button::secondary("Open agent")
+                        .id(open_run_agent_id(run.firing.id))
+                        .on_press_maybe(
+                            (!busy && open_agent.is_ok()).then_some(Action::OpenSession),
+                        )
+                        .into(),
+                ];
+                // It goes with the run, so it is last: nothing moves under
+                // the pointer when the run finishes.
+                if run.firing.state.is_active() {
+                    actions.push(
                         crate::ui_controls::button::secondary("Cancel run")
                             .id(cancel_run_id(run.firing.id))
                             .on_press_maybe((!busy && can_cancel_run(run)).then_some(
@@ -5101,16 +5111,10 @@ impl State {
                                 },
                             ))
                             .into(),
-                        crate::ui_controls::button::secondary("Open agent")
-                            .id(open_run_agent_id(run.firing.id))
-                            .on_press_maybe(
-                                (!busy && open_agent.is_ok()).then_some(Action::OpenSession),
-                            )
-                            .into(),
-                    ])
-                    .spacing(space::S)
-                    .wrap(),
-                );
+                    );
+                }
+                content =
+                    content.push(widget::row::with_children(actions).spacing(space::S).wrap());
                 if run.firing.state.is_active() && run.chat_detached {
                     content = content.push(crate::design::caption(
                         "This chat is now managed from its own pane.",

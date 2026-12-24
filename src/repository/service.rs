@@ -111,6 +111,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             executor,
             indexes: None,
             waits_for_hooks: false,
+            accepts_git_directories: true,
         }
     }
 
@@ -179,6 +180,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     [
                         OsString::from("-c"),
                         OsString::from("core.splitIndex=false"),
+                        // Writing the copy would run the repository's
+                        // `post-index-change` hook.
+                        OsString::from("-c"),
+                        OsString::from(git_read::NO_HOOKS),
                     ],
                 );
             }
@@ -233,23 +238,24 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     }
 
     pub fn status_command_with_untracked(&self, worktree: &Path, untracked: bool) -> CommandSpec {
-        self.git_read(
-            worktree,
-            [
-                "status",
-                "--porcelain=v2",
-                "--branch",
-                "--ahead-behind",
-                // Every untracked file individually, not just the directory
-                // that contains them: staging and discarding act on files.
-                if untracked {
-                    "--untracked-files=all"
-                } else {
-                    "--untracked-files=no"
-                },
-                "-z",
-            ],
-        )
+        self.git_read(worktree, Self::status_arguments(untracked))
+    }
+
+    pub(super) fn status_arguments(untracked: bool) -> [&'static str; 6] {
+        [
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--ahead-behind",
+            // Every untracked file individually, not just the directory
+            // that contains them: staging and discarding act on files.
+            if untracked {
+                "--untracked-files=all"
+            } else {
+                "--untracked-files=no"
+            },
+            "-z",
+        ]
     }
 
     /// Every file the working tree offers: tracked entries plus untracked ones
@@ -569,6 +575,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     /// the empty tree.
     pub fn numstat_command(&self, worktree: &Path, staged: bool) -> CommandSpec {
         let mut arguments = vec![OsString::from("diff")];
+        arguments.extend(git_read::PLAIN_DIFF.map(OsString::from));
         if staged {
             arguments.push(OsString::from("--cached"));
         }
@@ -594,6 +601,24 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             Err(error) if cancellation.is_cancelled() => Err(error),
             Err(_) => Ok(self.discover(selected_path, cancellation)?.worktree_root),
         }
+    }
+
+    /// [`Self::discover_worktree_root`] for the folder of an opened file,
+    /// which nobody named as a repository: a file in a bare repository opens
+    /// on its own. One in a checkout's `.git` belongs to the checkout.
+    pub fn discover_file_worktree_root(
+        &self,
+        folder: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<PathBuf>, RepositoryError> {
+        Self {
+            git: self.git.clone(),
+            executor: Arc::clone(&self.executor),
+            indexes: self.indexes.clone(),
+            waits_for_hooks: self.waits_for_hooks,
+            accepts_git_directories: folder.file_name() == Some(OsStr::new(".git")),
+        }
+        .discover_worktree_root(folder, cancellation)
     }
 
     pub fn discover(
@@ -1775,6 +1800,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             OsString::from("--no-color"),
             OsString::from(format),
         ];
+        arguments.extend(git_read::PLAIN_DIFF.map(OsString::from));
         match old {
             Some(old) => {
                 arguments.extend([OsString::from(old.as_str()), OsString::from(new.as_str())])
@@ -2069,7 +2095,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         worktree: &Path,
         cancellation: &CancellationToken,
     ) -> Result<bool, RepositoryError> {
-        let command = self.git_read(worktree, ["diff", "--cached", "--quiet"]);
+        let [no_ext_diff, no_textconv] = git_read::PLAIN_DIFF;
+        let command = self.git_read(
+            worktree,
+            ["diff", no_ext_diff, no_textconv, "--cached", "--quiet"],
+        );
         let output = self.run(&command, cancellation)?;
         match output.exit_code {
             Some(0) => Ok(false),
@@ -3669,7 +3699,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         I: IntoIterator<Item = S>,
         S: Into<OsString>,
     {
-        read_options(self.git_base(repository, false)).args(arguments)
+        self.reading(repository, false).args(arguments)
     }
 
     /// A read that receives a [`RepoPath`].
@@ -3679,7 +3709,34 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         I: IntoIterator<Item = S>,
         S: Into<OsString>,
     {
-        read_options(self.git_base(repository, true)).args(arguments)
+        self.reading(repository, true).args(arguments)
+    }
+
+    /// The options of a read in `repository`, a checkout or the repository's
+    /// Git directory.
+    fn reading(&self, repository: &Path, literal_pathspecs: bool) -> CommandSpec {
+        let command = read_options(self.git_with(
+            Some(repository),
+            literal_pathspecs,
+            git_read::monitor(repository),
+        ));
+        let bare = git_read::bare_repositories(repository);
+        if self.accepts_git_directories && bare != git_read::NO_FOUND_BARE_REPOSITORY {
+            // Git keeps the last value.
+            command.args(["-c", bare])
+        } else {
+            command
+        }
+    }
+
+    /// A read in `folder`, which may be anywhere, such as a conversation's
+    /// working directory. It never relies on a monitor.
+    pub(super) fn git_read_anywhere<I, S>(&self, folder: &Path, arguments: I) -> CommandSpec
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
+        read_options(self.git_base(folder, false)).args(arguments)
     }
 
     #[doc(hidden)]
@@ -3721,13 +3778,14 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     /// magic pathspec and could select a different set of files than the one
     /// the user picked.
     ///
-    /// `core.fsmonitor=false` is set here, for *every* invocation, because it
-    /// is a trust boundary rather than a latency measure. Configured to
-    /// anything other than a boolean, `core.fsmonitor` names a program Git
-    /// executes whenever it refreshes the index — and `add`, `restore`,
-    /// `rm --cached` and `commit` all refresh the index. A repository that
-    /// arrived as an archive carries its own `.git/config`, so without this a
-    /// single click on Stage would run code the repository chose.
+    /// `core.fsmonitor=false` is set here, for *every* invocation but a read
+    /// that uses the person's own [`git_read::monitor`], because it is a trust
+    /// boundary rather than a latency measure. Configured to anything other
+    /// than a boolean, `core.fsmonitor` names a program Git executes whenever
+    /// it refreshes the index — and `add`, `restore`, `rm --cached` and
+    /// `commit` all refresh the index. A repository that arrived as an archive
+    /// carries its own `.git/config`, so without this a single click on Stage
+    /// would run code the repository chose.
     pub fn git_base(&self, repository: &Path, literal_pathspecs: bool) -> CommandSpec {
         self.git_options(Some(repository), literal_pathspecs)
     }
@@ -3737,6 +3795,15 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         repository: Option<&Path>,
         literal_pathspecs: bool,
     ) -> CommandSpec {
+        self.git_with(repository, literal_pathspecs, git_read::NO_MONITOR)
+    }
+
+    fn git_with(
+        &self,
+        repository: Option<&Path>,
+        literal_pathspecs: bool,
+        monitor: &str,
+    ) -> CommandSpec {
         let mut command = CommandSpec::new(&self.git);
         if literal_pathspecs {
             command = command.arg("--literal-pathspecs");
@@ -3745,7 +3812,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             command = command.args([OsStr::new("-C"), repository.as_os_str()]);
         }
         command = command
-            .args(["-c", "core.fsmonitor=false"])
+            .args(["-c", monitor])
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_PAGER", "cat");
         for variable in crate::project_location::GIT_REPOSITORY_ENVIRONMENT {

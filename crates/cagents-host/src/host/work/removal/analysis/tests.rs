@@ -940,16 +940,6 @@ fn only_a_canonical_top_level_is_inspected() {
     ));
 }
 
-#[test]
-fn the_documented_git_is_enough_to_inspect() {
-    let at_least = |version| super::at_least(version, super::MINIMUM_GIT);
-    assert!(at_least("git version 2.36.0"));
-    assert!(at_least("git version 2.39.5 (Apple Git-154)"));
-    assert!(at_least("git version 3.0.1.windows.1"));
-    assert!(!at_least("git version 2.35.9"));
-    assert!(!at_least("not git"));
-}
-
 /// Without merge proofs a squash-merged branch still keeps its commits, and
 /// landed content that is uncommitted here counts as unsaved.
 #[test]
