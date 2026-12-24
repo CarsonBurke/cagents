@@ -2106,7 +2106,7 @@ impl Cagents {
                     entry.id,
                     self.refresh_ui.focused && unread && !self.modal_is_open(),
                 )
-            } else if entry.notice.key == Some(super::NoticeKey::DiskFull) {
+            } else if entry.notice.key == Some(super::NoticeKey::DiskNearlyFull) {
                 notice_visibility::observe(
                     body,
                     entry.id,

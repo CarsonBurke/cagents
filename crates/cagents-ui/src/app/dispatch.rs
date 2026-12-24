@@ -2215,6 +2215,7 @@ impl Cagents {
                     activation,
                 ])
             }
+            Message::ActivateNotice { notice, token } => self.open_device_notice(notice, token),
             Message::OpenBrowserFromPage(url) => self.add_browser(url),
             #[cfg(target_os = "linux")]
             Message::OpenPageWindow {

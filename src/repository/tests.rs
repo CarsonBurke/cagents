@@ -2063,7 +2063,7 @@ fn history_rejects_malformed_records_instead_of_skipping_them() {
 /// commit objects imported from CVS and Subversion — and a rendered
 /// timestamp has to agree with `git log` on them rather than merely
 /// survive them. The commit objects themselves are pinned against real
-/// Git in `tests/shared_contracts/repository_git_contract.rs`.
+/// Git in `crates/cagents-source-control/tests/source_control_contracts/repository_git_contract.rs`.
 #[test]
 fn a_commit_offset_is_read_exactly_as_git_reads_it() {
     assert_eq!(parse_timezone_offset("+0230"), Some(150));

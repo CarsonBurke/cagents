@@ -4683,9 +4683,20 @@ fn control(
                 .map(subagents_left_running)
                 .unwrap_or_default();
             let stops_subagents = including_subagents && !left_running.is_empty();
+            // The provider also starts turns by itself, as when its background
+            // work ends, and those belong to no run.
+            let own_turn = active.is_none()
+                && handle
+                    .as_ref()
+                    .is_some_and(|handle| handle.parent_turn_active() == Some(true));
             // An earlier Stop may have withdrawn a newer prompt while the
             // provider still owns the preceding run.
-            if run.state.is_terminal() && !forgone && active.is_none() && !stops_subagents {
+            if run.state.is_terminal()
+                && !forgone
+                && active.is_none()
+                && !own_turn
+                && !stops_subagents
+            {
                 let mut error =
                     format!("The agent has no active run; its latest is {:?}", run.state);
                 if let Some(handle) = handle.as_ref().filter(|_| !left_running.is_empty()) {
@@ -4777,7 +4788,8 @@ fn control(
                 (None, Some(handle)) if stops_subagents => {
                     stop_subagents(handle, left_running).map_err(stopped)?;
                 }
-                // The withdrawn prompts waited on a turn no run started.
+                // A turn no run started, which withdrawn prompts may have
+                // waited on.
                 (None, Some(handle)) if !handle.is_idle() => {
                     super::unfinished::stopping(host, chat, handle, || {
                         handle.interrupt_owned(None, including_subagents)

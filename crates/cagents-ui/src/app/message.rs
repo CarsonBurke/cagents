@@ -520,6 +520,10 @@ pub enum Message {
         session: TerminalId,
         token: Option<String>,
     },
+    ActivateNotice {
+        notice: uuid::Uuid,
+        token: Option<String>,
+    },
     OpenBrowserFromPage(Url),
     /// Opens what the page in pane `opener` asked for beside it: the window
     /// it has open at that address, or a pane that opens the address afresh.

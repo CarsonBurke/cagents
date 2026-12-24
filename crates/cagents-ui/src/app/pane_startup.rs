@@ -1297,6 +1297,7 @@ impl Cagents {
         );
         runtime.set_syntax_theme(self.settings.syntax_theme());
         drop(runtime.set_diff_hide_unchanged(self.settings.diff_hide_unchanged));
+        runtime.set_diff_ignore_whitespace(self.settings.diff_ignore_whitespace);
         let mut review = pull_request_review::State::with_git(api, git)
             .with_merging()
             .with_descriptions(self.settings.expand_description_sections)

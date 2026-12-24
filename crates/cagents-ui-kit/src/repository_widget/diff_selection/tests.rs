@@ -355,6 +355,65 @@ fn switching_layout_keeps_a_selection_of_one_side() {
     assert_eq!(pane.runtime.selection(), None);
 }
 
+/// The unified row of a line whose whitespace change is hidden shows the new
+/// text, where a place in the old one means nothing.
+#[test]
+fn a_selection_in_hidden_old_text_does_not_change_layout() {
+    let model = super::super::tests::unspaced_diff("\u{e9}  a\nsame\n", "\u{e9} a\nsame\n");
+    assert_eq!(model.hidden_whitespace(), 1);
+    let select = |side, row, byte| Selection::caret(side, At { row, byte });
+    for (selection, kept) in [
+        (select(OLD, 0, 3), false),
+        (select(NEW, 0, 3), true),
+        (select(OLD, 1, 2), true),
+    ] {
+        assert_eq!(
+            relaid(&model, DiffMode::Split, selection).is_some(),
+            kept,
+            "{selection:?}"
+        );
+    }
+}
+
+/// A patch without the hidden changes would not be the selected lines', and
+/// nor would one that moves another line. A message about them says what they
+/// leave out.
+#[test]
+fn hidden_whitespace_withholds_the_patch() {
+    let mut pane = Pane::new(BEFORE, AFTER);
+    let after = AFTER.replace("fn main() {", "fn  main() {");
+    for (model, copies, hides) in [
+        (
+            super::super::tests::unspaced_diff(BEFORE, after.as_str()),
+            false,
+            true,
+        ),
+        (
+            super::super::tests::unspaced_diff("y\nx\n  x\n", "x\ny\n"),
+            false,
+            false,
+        ),
+        (build_diff(BEFORE, &after), true, false),
+    ] {
+        pane.runtime.set_diff_state(
+            DiffBasis::IndexToWorktree,
+            DiffState::ready(super::super::tests::staged_text_diff(model)),
+        );
+        drop(
+            pane.runtime
+                .diff_text_command(pane.card, DiffTextCommand::SelectAll),
+        );
+        assert_eq!(pane.runtime.diff_patch().is_some(), copies);
+        assert!(pane.runtime.diff_reference().is_some());
+        let quote = pane.runtime.diff_quote().unwrap();
+        assert_eq!(
+            quote.contains("the unstaged changes (whitespace changes are hidden):"),
+            hides,
+            "{quote}"
+        );
+    }
+}
+
 /// The comparison is one stop for the keyboard, and shows its caret there.
 #[test]
 fn the_text_is_where_the_keyboard_goes() {

@@ -9,6 +9,7 @@
 //! pane shows this view; [`State::refresh`] keeps the list of rows between
 //! projects changing, so a frame builds only the rows it shows.
 use std::{
+    borrow::Cow,
     collections::{HashMap, hash_map},
     hash::{Hash, Hasher},
 };
@@ -20,7 +21,7 @@ use cosmic::{
 };
 
 use crate::{
-    agent::Provider,
+    agent::{Provider, standing::Standing},
     candidates::{Candidate, CandidateId, steward::Mode},
     design::{self, Tone, space},
     model::{CardId, ChannelId, ProjectId, ProjectKind, WorktreeId},
@@ -96,15 +97,7 @@ impl Setup {
 /// What an agent or terminal working in a checkout is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentState {
-    Working,
-    /// Waiting on the user, for permission, an answer, a plan's review, or
-    /// unnamed.
-    Waiting(AttentionState),
-    /// Doing nothing itself while something it left running goes on.
-    Background,
-    Idle,
-    /// An agent launched in a terminal that has yet to report.
-    Starting,
+    Agent(Standing),
     /// A shell running no agent.
     Shell,
     /// The terminal that runs the checkout's setup commands.
@@ -112,42 +105,45 @@ pub enum AgentState {
 }
 
 impl AgentState {
-    fn label(self) -> &'static str {
+    fn label(self) -> Cow<'static, str> {
         match self {
-            Self::Working => "working",
-            Self::Waiting(AttentionState::Approval) => "waiting for your permission",
-            Self::Waiting(AttentionState::Question) => "waiting for your answer",
-            Self::Waiting(AttentionState::Plan) => "waiting for you to review a plan",
-            Self::Waiting(_) => "waiting for you",
-            Self::Background => "running something in the background",
-            Self::Idle => "idle",
-            Self::Starting => "starting",
-            Self::Shell => "terminal",
-            Self::Setup(setup) => setup.words(),
+            Self::Agent(standing) => standing.in_sentence().into(),
+            Self::Shell => "terminal".into(),
+            Self::Setup(setup) => setup.words().into(),
         }
     }
-}
 
-impl AgentState {
+    fn waits_on_user(self) -> bool {
+        matches!(self, Self::Agent(standing) if standing.waits_on_user())
+    }
+
     /// Where a session sorts: what needs the user, then what is running.
     fn rank(self) -> u8 {
         match self {
-            Self::Waiting(_)
+            Self::Agent(
+                Standing::Approval
+                | Standing::Plan
+                | Standing::Question
+                | Standing::Waiting
+                | Standing::Failed(_),
+            )
             | Self::Setup(Setup::Failed | Setup::NotStarted | Setup::Interrupted) => 0,
-            Self::Working | Self::Setup(Setup::Running) => 1,
-            Self::Starting => 2,
-            Self::Background => 3,
-            Self::Idle => 4,
-            Self::Shell | Self::Setup(Setup::Finished) => 5,
+            Self::Agent(Standing::Limited) => 1,
+            Self::Agent(Standing::Working) | Self::Setup(Setup::Running) => 2,
+            Self::Agent(Standing::Starting) => 3,
+            Self::Agent(Standing::Background) => 4,
+            Self::Agent(Standing::NotConnected) => 5,
+            // One that says nothing of itself and one that ended are found
+            // by when the user was last in them, as an idle one is.
+            Self::Agent(Standing::Idle | Standing::Running | Standing::NotRunning) => 6,
+            Self::Shell | Self::Setup(Setup::Finished) => 7,
         }
     }
 
+    /// Whether a folded checkout still lists it: those ranked before one
+    /// with only something left in the background.
     fn active(self) -> bool {
-        match self {
-            Self::Waiting(_) | Self::Working | Self::Starting => true,
-            Self::Setup(setup) => setup != Setup::Finished,
-            Self::Background | Self::Idle | Self::Shell => false,
-        }
+        self.rank() < Self::Agent(Standing::Background).rank()
     }
 }
 
@@ -1148,8 +1144,8 @@ impl<'a> View<'a> {
                 .flatten()
             {
                 match agent.state {
-                    AgentState::Working => working += 1,
-                    AgentState::Waiting(_) => waiting += 1,
+                    AgentState::Agent(Standing::Working) => working += 1,
+                    state if state.waits_on_user() => waiting += 1,
                     _ => {}
                 }
             }
@@ -1856,13 +1852,15 @@ impl<'a> View<'a> {
             ));
         } else if !hidden.is_empty() {
             let mut name = format!("Show all {} sessions in {place}", sessions.len());
-            let waiting = hidden
-                .iter()
-                .filter(|s| matches!(s.state, AgentState::Waiting(_)))
-                .count();
+            let waiting = hidden.iter().filter(|s| s.state.waits_on_user()).count();
             let running = hidden
                 .iter()
-                .filter(|s| matches!(s.state, AgentState::Working | AgentState::Starting))
+                .filter(|s| {
+                    matches!(
+                        s.state,
+                        AgentState::Agent(Standing::Working | Standing::Starting)
+                    )
+                })
                 .count();
             if waiting > 0 {
                 name.push_str(&format!(", {waiting} more waiting for you"));
@@ -1909,20 +1907,20 @@ impl<'a> View<'a> {
     /// panes it has there; pressing it goes to the one that most needs the
     /// user.
     fn session(&self, session: &'a Session) -> Element<'a, Action> {
-        let glyph: Element<'a, Action> = match (session.state, session.provider) {
-            (AgentState::Working, _) => crate::sidebar::attention_mark(AttentionState::Working, 12),
-            (AgentState::Waiting(state), _) => {
-                crate::sidebar::attention_mark(state, design::COMPACT_ICON_SIZE)
+        let mark = match session.state {
+            AgentState::Agent(standing) => AttentionState::of_standing(standing),
+            AgentState::Shell | AgentState::Setup(_) => None,
+        };
+        let glyph: Element<'a, Action> = match (session.state, mark, session.provider) {
+            (AgentState::Setup(setup), ..) => setup.mark(),
+            (_, Some(AttentionState::Working), _) => {
+                crate::sidebar::attention_mark(AttentionState::Working, 12)
             }
-            (AgentState::Background, _) => crate::sidebar::attention_mark(
-                AttentionState::Background,
-                design::COMPACT_ICON_SIZE,
-            ),
-            (AgentState::Setup(setup), _) => setup.mark(),
-            (_, Some(provider)) => widget::icon(crate::ui_controls::provider_icon(provider))
+            (_, Some(mark), _) => crate::sidebar::attention_mark(mark, design::COMPACT_ICON_SIZE),
+            (_, None, Some(provider)) => widget::icon(crate::ui_controls::provider_icon(provider))
                 .size(design::COMPACT_ICON_SIZE)
                 .into(),
-            (_, None) => widget::icon(Icon::Terminal.handle())
+            (_, None, None) => widget::icon(Icon::Terminal.handle())
                 .size(design::COMPACT_ICON_SIZE)
                 .into(),
         };

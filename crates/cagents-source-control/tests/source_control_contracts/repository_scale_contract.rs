@@ -22,9 +22,9 @@ use std::{
     time::Instant,
 };
 
-#[path = "../support/isolated_git.rs"]
+#[path = "../../../../tests/support/isolated_git.rs"]
 mod isolated_git;
-#[path = "../support/repository_scale.rs"]
+#[path = "../../../../tests/support/repository_scale.rs"]
 mod scale_support;
 use isolated_git::fixture_git_environment;
 use scale_support::{isolated_large_pathspec_test, phase};
