@@ -139,8 +139,8 @@ fn read_failure(failure: ReadFailure, doing: &str) -> String {
 }
 
 /// Why the device wouldn't list the folder at `path`, in a person's terms.
-/// The device sends the filesystem's own words; those are in the log, and an error a folder doesn't
-/// usually give keeps them here too.
+/// The device sends the filesystem's own words; those are in the log, and an
+/// error a folder doesn't usually give keeps them here too.
 fn folder_refusal(path: &Path, message: &str) -> String {
     tracing::warn!(path = %path.display(), %message, "the device could not list a folder");
     // The number is the same on every device the daemon runs on, whatever

@@ -19,7 +19,6 @@ const PRODUCT: &str = "cagents-ui";
 const DEFAULT_LOG_FILTER: &str = "cagents=info,warn";
 /// argv has a hard size limit and a dialog cannot show a novel either.
 const MAX_REPORTED_ERROR_BYTES: usize = 2048;
-/// Marks a startup error dialog for a daemon that had not finished starting.
 
 /// Why a window didn't open, as far as it changes what its dialog advises.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,7 +42,9 @@ impl StartupTrouble {
     ];
 
     fn of(error: &(dyn std::error::Error + 'static)) -> Self {
-        if cagents::terminal_ipc::says_disk_is_full(&error.to_string()) {
+        if cagents::terminal_ipc::says_disk_is_full(&error.to_string())
+            || cagents::instance::daemon_had_no_disk_space(error)
+        {
             Self::DiskFull
         } else if cagents::instance::state_claim::state_in_use(error)
             .is_some_and(cagents::instance::state_claim::StateInUse::served_elsewhere)
@@ -85,7 +86,7 @@ impl StartupTrouble {
             Self::OpenElsewhere => (
                 "cagents is already open in another session",
                 message.to_owned(),
-                vec!["Once it has closed there, Retry opens it here."],
+                vec!["Retry looks again; Close leaves no window open."],
             ),
             Self::DiskFull => (
                 "cagents needs some disk space to open",
@@ -1345,6 +1346,17 @@ mod startup_trouble_tests {
         }
         let error: Box<dyn std::error::Error> = "no such file".into();
         assert_eq!(StartupTrouble::of(error.as_ref()), StartupTrouble::Failed);
+    }
+
+    #[test]
+    fn saved_work_open_elsewhere_is_said_for_a_window_and_a_background_service() {
+        use cagents::instance::state_claim::{Claimant, StateInUse};
+        let window = std::io::Error::other(StateInUse::by_process(Claimant::Window, 7));
+        assert_eq!(StartupTrouble::of(&window), StartupTrouble::OpenElsewhere);
+        let daemon = cagents::terminal::HostedTerminalStartError::StateServedElsewhere(
+            StateInUse::by_process(Claimant::Daemon, 7),
+        );
+        assert_eq!(StartupTrouble::of(&daemon), StartupTrouble::OpenElsewhere);
     }
 }
 

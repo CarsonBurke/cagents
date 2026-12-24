@@ -2650,14 +2650,17 @@ should include Settings and omit CI.
 
 ## A disk that is full or doesn't answer
 
-`tests/fixtures/storage-scene.sh [full|stalled]` replaces a native-evidence
+`tests/fixtures/storage-scene.sh [full|stalled|opening]` replaces a native-evidence
 session's daemon with one whose disk is full, or whose writes wait, for the
 fixture's own directory only. It sends, spawns and renames from the CLI and the
 window, makes a channel, then gives the disk back and looks again. Without a
-word it does both. What each command answered, and how long it took, is in the
+word it does both of these. `opening` instead ends the window and its daemon,
+opens cagents while the disk is full, and presses Retry once there is room.
+What each command answered, and how long it took, is in the
 task's `logs/storage-*.txt`.
 
-The disk is `tests/fixtures/storage-fault.c`, preloaded into the daemon alone:
+The disk is `tests/fixtures/storage-fault.c`, preloaded into the daemon, and
+with `opening` into the window too:
 write `full` or `stalled` to `$HOME/.cagents-fixture-storage` to change it while
 the session runs, and remove the file to give it back.
 

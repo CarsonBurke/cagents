@@ -428,6 +428,32 @@ pub fn is_daemon_still_starting(error: &(dyn std::error::Error + 'static)) -> bo
     caused_by::<DaemonStillStarting>(error)
 }
 
+/// Whether `error` is a daemon that ended while it started, on a disk with no
+/// room for what it writes then. Nobody hears its own reason: it has no window
+/// or terminal to say it in.
+#[cfg(feature = "ui")]
+pub fn daemon_had_no_disk_space(error: &(dyn std::error::Error + 'static)) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    /// What a new daemon writes takes more than this.
+    const NEEDED_BYTES: u64 = 1024 * 1024;
+    let mut current = Some(error);
+    let ended = loop {
+        let Some(error) = current else { break false };
+        if matches!(
+            error.downcast_ref(),
+            Some(crate::terminal::HostedTerminalStartError::HostExited { .. })
+        ) {
+            break true;
+        }
+        current = error.source();
+    };
+    ended
+        && project_dirs()
+            .and_then(|dirs| std::ffi::CString::new(dirs.data_dir().as_os_str().as_bytes()).ok())
+            .and_then(|path| crate::device_stats::block_counts(&path))
+            .is_some_and(|(unit, _, _, available)| available.saturating_mul(unit) < NEEDED_BYTES)
+}
+
 fn caused_by<T: std::error::Error + 'static>(error: &(dyn std::error::Error + 'static)) -> bool {
     let mut current = Some(error);
     while let Some(error) = current {

@@ -109,6 +109,16 @@ impl StateInUse {
         !self.unreadable
     }
 
+    /// As it is refused while process `pid` has the data.
+    #[cfg(feature = "ui")]
+    pub fn by_process(claimant: Claimant, pid: u32) -> Self {
+        Self {
+            pid: Some(pid),
+            unreadable: false,
+            ..unreadable(claimant)
+        }
+    }
+
     pub fn pid(&self) -> Option<u32> {
         self.pid
     }

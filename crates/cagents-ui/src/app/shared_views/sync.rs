@@ -604,7 +604,9 @@ impl Cagents {
     /// Whether `card` hasn't started because the daemon's disk has no room to
     /// record its pane.
     pub(in crate::app) fn waits_for_disk_space(&self, card: CardId) -> bool {
-        self.shared_views.disk_full && self.terminal_start_held(card, false)
+        self.shared_views.disk_full
+            && !self.shared_views.quarantined.contains(&card)
+            && self.terminal_start_held(card, false)
     }
 
     /// Whether a peer can see this pane, including an insert already queued
