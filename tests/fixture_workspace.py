@@ -23,7 +23,7 @@ REPOSITORY = Path(__file__).resolve().parent.parent
 SCRIPT = REPOSITORY / "scripts" / "fixture-workspace"
 sys.path.insert(0, str(REPOSITORY / "scripts"))
 
-from fixture_workspace import apply, claude, codex, profiles  # noqa: E402
+from fixture_workspace import apply, claude, codex, content, profiles  # noqa: E402
 from fixture_workspace.generate import OWNER, PLAN_FORMAT  # noqa: E402
 from fixture_workspace.workspace import Planner  # noqa: E402
 
@@ -514,6 +514,15 @@ class Profiles(unittest.TestCase):
             self.assertTrue(leading)
             for card in leading:
                 self.assertTrue(card["kind"]["session_id"], card["title"])
+
+    def test_titles_repeat_only_once_every_topic_is_used(self):
+        planner = self.plan("website")
+        uses = Counter(card["title"] for card in planner.cards
+                       if card["kind"]["type"] == "chat" and card["closed_at_ms"] is None
+                       and card["kind"]["session_id"] and card["id"] not in planner.kept_titles)
+        topics = len(content.TOPICS + content.MORE_TOPICS)
+        self.assertGreater(len(uses), topics // 2)
+        self.assertLessEqual(max(uses.values()), -(-uses.total() // topics))
 
     def test_scale_multiplies_counts_but_not_structure(self):
         base = profiles.resolve("small")

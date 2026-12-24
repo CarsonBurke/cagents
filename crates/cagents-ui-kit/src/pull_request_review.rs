@@ -55,6 +55,8 @@ struct QuestionIds {
     /// The controls that ask, where the keyboard returns on dismissal.
     discard_in_review: widget::Id,
     discard_in_composer: widget::Id,
+    /// The comment being written beside the code.
+    composer: widget::Id,
     submit: widget::Id,
     /// Review / Finish review, which opens the review popover.
     review: widget::Id,
@@ -77,6 +79,7 @@ impl Default for QuestionIds {
             confirm: widget::Id::unique(),
             discard_in_review: widget::Id::unique(),
             discard_in_composer: widget::Id::unique(),
+            composer: widget::Id::unique(),
             submit: widget::Id::unique(),
             review: widget::Id::unique(),
             review_popup: widget::Id::unique(),

@@ -647,10 +647,15 @@ data class StartChoices(
 
     /**
      * Chooses the model of [row], keeping the reasoning effort [shown] where
-     * that model offers it, as switching a conversation's model does.
+     * that model offers it, as switching a conversation's model does. What
+     * was chosen before and is gone since is let go of.
      */
-    fun withModel(row: ModelRow, shown: ResolvedStart): StartChoices =
-        copy(model = ModelPick(row.id, shown.reasoning?.takeIf { it in row.reasoning }))
+    fun withModel(row: ModelRow, shown: ResolvedStart): StartChoices = copy(
+        provider = provider?.let { shown.provider?.id },
+        permissionMode = permissionMode?.takeIf { it.mode == null || it.mode == shown.permissionMode?.id },
+        account = account?.takeIf { it == shown.account?.id },
+        model = ModelPick(row.id, shown.reasoning?.takeIf { it in row.reasoning }),
+    )
 
     /** Chooses the reasoning effort [level] of the model [shown], or with null that model's own. */
     fun withReasoning(level: String?, shown: ResolvedStart): StartChoices = copy(model = ModelPick(shown.modelRow.id, level))
@@ -671,6 +676,8 @@ data class StartChoices(
         val picked = permissionMode?.takeIf { pick -> pick.mode == null || modes.any { it.id == pick.mode } }
         val modeId = if (picked != null) picked.mode else offer.defaultPermissionMode
         val mode = modes.firstOrNull { it.id == modeId }
+        // The provider's default by its name in a list, chosen where there is none.
+        val model = model?.let { if (it.model == DEFAULT_ALIAS && offer.models.none { listed -> listed.id == DEFAULT_ALIAS }) it.copy(model = null) else it }
         // Another account may not have the model chosen, or not at that
         // effort. The one the computer remembers is there to choose even
         // while its list isn't known.
@@ -679,12 +686,19 @@ data class StartChoices(
             ?: used?.takeIf { it.model == null && offer.models.isNotEmpty() || offer.models.any { model -> model.id == it.model } }
         val pick = chosenModel?.let { pick -> pick.copy(reasoning = pick.reasoning?.takeIf { it in offer.modelRow(pick.model).reasoning }) }
             ?: offer.pick
-        // Each says why a default isn't what was chosen for new chats, until the person chooses here.
+        // Each says why a default isn't what was chosen for new chats, until the person chooses here,
+        // or that what they chose here is gone, as once the computer has read its models again.
+        val agentGone = provider != null && agent != null && agent.id != provider
+        val gone = listOfNotNull(
+            "model".takeIf { model != null && chosenModel?.model != model.model && (chosenModel != null || offer.modelReplaced == null) },
+            "permissions".takeIf { permissionMode != null && picked == null && offer.permissionModeReplaced == null },
+            "account".takeIf { this.account != null && account?.id != this.account },
+        )
         val replaced = listOfNotNull(
             options.defaultProviderReplaced.takeIf { agent != named && agent?.id == options.defaultProvider },
             offer.modelReplaced.takeIf { chosenModel == null },
             offer.permissionModeReplaced.takeIf { picked == null },
-        )
+        ) + (if (agentGone) listOf("agent") else gone).map { "The $it you chose ${if (it == "permissions") "aren't" else "isn't"} offered here now." }
         val checkout = when (checkout) {
             CheckoutChoice.Main -> CheckoutChoice.Main
             is CheckoutChoice.Worktree -> checkout.takeIf { it.name in options.worktrees } ?: CheckoutChoice.Main

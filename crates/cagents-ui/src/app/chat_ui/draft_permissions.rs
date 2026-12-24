@@ -384,8 +384,7 @@ pub(super) const CHOOSE_PERMISSION_MODE: &str = "Choose this chat's permissions 
 
 /// The words a chat whose first message is still waiting to be sent refuses
 /// to be left with.
-pub(super) const QUEUED_BLOCKER: &str =
-    "Wait for the first message to be sent before leaving the chat.";
+pub(super) const QUEUED_BLOCKER: &str = "Wait until the first message is sent.";
 
 /// How long a queued first message waits, once its provider is ready, for
 /// the conversation to list the model it was meant to be sent to, before
