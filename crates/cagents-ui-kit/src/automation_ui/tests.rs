@@ -787,6 +787,56 @@ fn newer_runs_join_the_loaded_history_and_update_last_outcome() {
 }
 
 #[test]
+fn runs_behind_an_open_run_are_seen_once_it_is_closed_after_coming_back() {
+    use crate::automations::FiringState;
+    let shown = history_firing(100, FiringState::Succeeded);
+    let mut failed = history_firing(200, FiringState::Failed);
+    failed.run = Some(crate::model::RunId::new());
+    let detail = RunDetail {
+        chat_detached: false,
+        definition: automation().definition,
+        firing: shown.clone(),
+        agent: None,
+        run: None,
+    };
+    for selected in [None, Some(automation())] {
+        let mut state = State {
+            run: Some(detail.clone()),
+            history: vec![shown.clone()].into(),
+            history_status: HistoryStatus::Loaded,
+            ..Default::default()
+        };
+        match selected {
+            Some(selected) => state.selected = Some(selected),
+            None => state.set_section(Section::RunHistory),
+        }
+        state.reopened();
+        // Only the open run is read, so nothing behind it was seen.
+        let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
+            panic!("run read expected");
+        };
+        state.update(Action::Received {
+            sequence,
+            result: std::sync::Arc::new(Ok(Response::Detail(Box::new(detail.clone())))),
+        });
+        assert!(state.take_listed_runs().is_empty());
+
+        assert!(state.update(Action::CloseRun).is_none());
+        assert!(state.read_owed(), "the runs behind it are read again");
+        let scope = state.selected.as_ref().map(|selected| selected.id);
+        state.pending = Some((90, Pending::RefreshHistory { scope }));
+        state.update(Action::Received {
+            sequence: 90,
+            result: std::sync::Arc::new(Ok(Response::History(HistoryPage {
+                firings: vec![failed.clone(), shown.clone()],
+                next: None,
+            }))),
+        });
+        assert_eq!(state.take_listed_runs(), failed.run.as_slice());
+    }
+}
+
+#[test]
 fn authoritative_list_outcomes_retire_earlier_detail_fences() {
     use crate::automations::FiringState;
     let automation = automation();

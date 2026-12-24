@@ -1576,8 +1576,7 @@ impl State {
             self.list_unconfirmed = true;
         }
         self.changed = true;
-        // An open run covers them.
-        self.returned = self.run.is_none();
+        self.returned = true;
     }
 
     /// Whether the open automation is only shown until it is read again.
@@ -3779,10 +3778,12 @@ impl State {
                 return self.request(Pending::ViewRun, Request::ShowFiring { id });
             }
             Action::CloseRun => {
-                if self.run.is_some() {
+                if self.run.take().is_some() {
                     self.notice = None;
+                    // The runs it covered are read again if the user came
+                    // back since they were.
+                    self.changed |= self.returned;
                 }
-                self.run = None;
             }
             Action::CancelRun { automation, firing } => {
                 if let Some(run) = self.cancellable_run(automation, firing) {
