@@ -403,7 +403,7 @@ artifacts in the same slot if Cargo still finds them fresh. A focused
 `test:lib` run can select different dependency features, including
 `test-support`, and compile a different shared-library harness.
 
-Run the affected checks once on the final head before review. A library built
+When you check a lane yourself, check what ships too. A library built
 only under `cfg(test)` can hide warnings in production code (#3006, fixed by
 #3035). A narrowed lane task such as `mise run test:ui -- --lib` follows a
 passing test run with Clippy on the lane's library, binaries and examples. Add
@@ -3312,14 +3312,15 @@ Land a PR once an independent reviewer approves its exact final head, having rea
 its Rust as the compiler would. Smaller findings can follow in another PR. There
 is no CI to wait for and no build to make: `main` is compiled and tested
 [after it lands](#watching-main-after-merges), and the author follows up there.
-Compile first, with one narrow check or test, only a data migration or deletion,
-a change to a permission or security boundary, or one to shutdown or update.
+Compile first, with one narrow check or test, only a data migration, a change that
+deletes or rewrites a person's data, one to a permission or security boundary, or
+one to shutdown or update.
 
 ```sh
-scripts/land-pr 1234 -R CarsonBurke/cagents
+scripts/land-pr 1234 -R CarsonBurke/cagents --expect-head FULL_SHA
 ```
 
-When approval applies to a specific commit, pass `--expect-head FULL_SHA`.
+Pass the head the reviewer approved.
 The helper refuses a different head and skips automatic branch updates so a
 conflict must be resolved and the resulting head reviewed before landing.
 
@@ -3965,8 +3966,8 @@ scripts/native-evidence stop
   build slot and target as `mise run dev` does, so what you already built for
   the change is reused while that slot is free; the three executables then go from here to the task,
   sent as differences from the task's previous ones. Any other revision builds
-  in a shared slot on the host. Capture the before side at the start of the
-  work, while the tip you capture it from is still among the six.
+  in a shared slot on the host. Take each side from one of those six commits
+  where one will do, and it compiles nothing.
 - **One After build for several tasks.** `pair --after SOURCE --after-from TASK`,
   or `build SIDE SOURCE --from TASK`, copies the executables that TASK's after
   side already holds on the host instead of compiling. It takes only a
