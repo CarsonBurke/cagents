@@ -938,7 +938,7 @@ impl Draft {
     }
 
     /// Opens "Show more settings" when something there was chosen, so that it
-    /// is seen, or has to be. The name of a saved automation is in the trail.
+    /// is seen, or has to be. A saved automation's name is above it.
     fn reveal_hidden_settings(&mut self) {
         self.advanced = self.needs_hidden_choice()
             || self.provider != 0

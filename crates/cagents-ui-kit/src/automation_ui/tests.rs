@@ -2995,8 +2995,17 @@ fn a_new_automation_shows_what_when_and_where_first() {
 #[test]
 fn more_settings_open_for_what_was_chosen_or_is_missing() {
     let open = |state: &State| state.draft.as_ref().unwrap().advanced;
-    let (state, _) = editing(Some("luna"), None);
+    let (mut state, _) = editing(Some("luna"), None);
     assert!(open(&state));
+
+    // A saved automation's name can be changed without opening it.
+    state.update(Action::ToggleAdvanced);
+    assert!(
+        Outline::of(&state, 1200.0, 2400.0)
+            .texts
+            .iter()
+            .any(|(text, _)| text == "Name")
+    );
 
     // No account for the first provider: it has to be chosen.
     let (mut state, _) = editing(None, None);

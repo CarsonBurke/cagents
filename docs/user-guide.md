@@ -1324,7 +1324,7 @@ entered runs next, in its timezone and, if that differs, in yours.
 
 **Show more settings** has the agent, its account, model, effort and
 permissions, the name, how runs are started and shown, and a command to run
-first. The account starts as the one a new chat there would use, and follows the
+first. A saved automation's name is at the top of its form instead. The account starts as the one a new chat there would use, and follows the
 agent and project until you pick another. Left empty, the name is made from how
 the instructions begin. It opens by itself when something in it was chosen or
 still has to be.

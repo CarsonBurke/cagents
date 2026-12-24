@@ -146,6 +146,15 @@ impl Draft {
             widget::column::with_children(heading)
                 .spacing(space::XXS)
                 .into(),
+        ])
+        .spacing(space::L)
+        .width(Length::Fill);
+        // A saved automation is often edited to rename it; a new one is
+        // named from its instructions.
+        if self.base.is_some() {
+            fields = fields.push(self.name_field());
+        }
+        fields = fields.extend([
             form_section("What", "", what),
             form_section("When", "", schedule.into()),
             form_section("Where", "", place),
@@ -156,9 +165,7 @@ impl Draft {
             )
             .on_press(Action::ToggleAdvanced)
             .into(),
-        ])
-        .spacing(space::L)
-        .width(Length::Fill);
+        ]);
         if self.advanced {
             fields = fields
                 .push(form_section(
@@ -279,15 +286,23 @@ impl Draft {
         settings.into()
     }
 
-    /// What its runs are called, and how they are started and shown.
-    fn run_settings(&self) -> Element<'_, Action> {
+    fn name_field(&self) -> Element<'_, Action> {
         let suggested = self.suggested_name();
         let unnamed = self.name.trim().is_empty() && !suggested.is_empty();
-        let mut runs =
+        let mut name =
             widget::column::with_children(vec![input("Name", suggested, &self.name, Field::Name)])
                 .spacing(space::S);
         if unnamed {
-            runs = runs.push(crate::design::caption("Leave empty to use this name."));
+            name = name.push(crate::design::caption("Leave empty to use this name."));
+        }
+        name.into()
+    }
+
+    /// How its runs are started and shown, and a new automation's name.
+    fn run_settings(&self) -> Element<'_, Action> {
+        let mut runs = widget::column::with_children(Vec::new()).spacing(space::S);
+        if self.base.is_none() {
+            runs = runs.push(self.name_field());
         }
         let (same, otherwise) = match self.surface {
             Surface::Chat => (
