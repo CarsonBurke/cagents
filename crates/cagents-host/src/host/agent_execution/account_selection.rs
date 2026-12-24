@@ -12,7 +12,7 @@ use crate::{
         home::Homes,
         observations::CatalogObservation,
         probe,
-        registry::{Registry, Store},
+        registry::{Registry, Store, released_sign_in},
         reported_limits::ReportedLimits,
         routing::{self, AdmissionBlock, Hold, Proposal, Reach},
     },
@@ -738,16 +738,19 @@ impl AccountSelection {
                 .ok_or_else(|| {
                     // A home a lost account list no longer names is not removed:
                     // the daemon restores it if its provider confirms the login.
-                    let restorable = id
+                    let home = id
                         .as_str()
                         .split_once('/')
                         .and_then(|(_, key)| uuid::Uuid::parse_str(key).ok())
-                        .zip(homes)
-                        .is_some_and(|(key, homes)| {
-                            homes.is_restorable(&self.registry, spec.provider, key)
-                        });
-                    if restorable {
+                        .zip(homes);
+                    if home.is_some_and(|(key, homes)| {
+                        homes.is_restorable(&self.registry, spec.provider, key)
+                    }) {
                         "The selected provider account isn't in the account list, but its files are still on this device. cagents restores it if its provider still reports a sign-in to it, so try again shortly; otherwise choose another account.".into()
+                    } else if home.is_some_and(|(key, homes)| {
+                        homes.sign_in_was_released(&self.registry, spec.provider, key)
+                    }) {
+                        released_sign_in(spec.provider)
                     } else {
                         "The selected provider account was removed".into()
                     }
