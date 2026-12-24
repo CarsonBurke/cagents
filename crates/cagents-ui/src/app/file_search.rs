@@ -278,7 +278,10 @@ impl Cagents {
             Effect::Reveal { offset, settle } => Task::batch([
                 iced::widget::scrollable::scroll_to(
                     project_search_ui::list_id(&scope(card)),
-                    iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: offset },
+                    iced::widget::scrollable::AbsoluteOffset {
+                        x: None,
+                        y: Some(offset),
+                    },
                 )
                 .map(cosmic::Action::App),
                 after(SETTLE, card, Action::Settled(settle)),
