@@ -1829,12 +1829,15 @@ fn a_comment_on_a_line_is_written_and_sent_from_the_keyboard() {
         ),
         "{posted:?}"
     );
-    // Another line takes the comment there, and the keyboard with it.
+    // Another line takes the comment there, and the keyboard with it, also
+    // from its preview.
+    drop(state.update_discussion(Action::Preview));
     let moved = state.update_discussion(Action::Begin(Anchor {
         line: 8,
         ..anchor()
     }));
     assert!(crate::ui_controls::focuses(moved, &id));
+    assert!(!state.discussion.composer.as_ref().unwrap().preview);
 }
 
 #[test]
