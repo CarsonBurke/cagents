@@ -1155,7 +1155,7 @@ fn outcome_text(
     let fuller = match counted {
         Some((copy, (ahead @ 1.., _))) if from_remote => {
             text.push_str(&format!(
-                ", without {ahead} {} only in your local {}",
+                ", without {ahead} {} from your local {}",
                 commits(ahead),
                 copy.local
             ));
@@ -2318,7 +2318,7 @@ mod tests {
         assert_eq!(
             said(Some((1, 2))),
             (
-                format!("{plain}, without 1 commit only in your local main."),
+                format!("{plain}, without 1 commit from your local main."),
                 Some("main".into())
             )
         );

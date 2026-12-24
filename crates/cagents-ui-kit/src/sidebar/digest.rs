@@ -441,7 +441,7 @@ fn digest_of(
         untracked: totals.untracked,
         untracked_omitted: totals.untracked_omitted,
         committed: match &source.branch_changes {
-            BranchChanges::Ready(branch) => branch.rows.len(),
+            BranchChanges::Ready(branch) if source.branch.is_some() => branch.rows.len(),
             _ => 0,
         },
         chat,
@@ -775,6 +775,10 @@ mod tests {
             digest.spoken(),
             "No uncommitted changes, 2 files changed on this branch"
         );
+
+        source.branch = None;
+        let detached = digest_of(&source, None).unwrap();
+        assert_eq!(detached.committed_note(), None, "there is no branch");
     }
 
     /// An edit written through a link changed its target, so a change
