@@ -829,7 +829,9 @@ fn only_the_messages_the_chat_lost_come_back_and_in_order() {
 #[test]
 fn a_move_called_off_too_late_says_where_the_chat_is() {
     for (moved, says) in [(true, "It wasn't asked to go on."), (false, "")] {
-        let (mut app, card, ..) = moving("");
+        let (mut app, card, target, _) = moving("");
+        let stop = crate::terminal_ipc::named::LimitWaitChange::Stop;
+        drop(app.handle_chat_ui(Action::ChangeLimitWait(target, stop)));
         answer(&mut app, card, Ok(ChatContinueOnReply::Withdrawn { moved }));
         let (text, note) = composer(&app, card);
         assert_eq!(text, "");
