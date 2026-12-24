@@ -1932,6 +1932,105 @@ fn options_offer_the_models_of_the_account_a_start_runs_as() {
     assert_eq!(options.providers[0].offer.model.as_deref(), Some("opus"));
 }
 
+/// With accounts chosen automatically, a model only the second one lists is
+/// offered and started, with that account's efforts, and no account is named.
+/// Where the daemon could start it on one without the model, it isn't.
+#[test]
+fn an_automatic_start_offers_a_model_only_another_account_lists() {
+    use cagents::account::{UsageSnapshot, UsageStatus, observations::Entry};
+    let mut computer = Computer::new();
+    let repository = computer.checkout.repository.clone();
+    let channel = computer.channel(&repository, None, false);
+    let own = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let (automatic, linked) = two_claude_accounts(own.path(), work.path());
+    let system = cagents::account::Account::system(Provider::Claude);
+    let now = cagents::chat::now_ms().unwrap();
+    let accounts = |registry: &cagents::account::registry::Registry,
+                    own_listed_at: u64,
+                    status: UsageStatus| {
+        let list = |models: serde_json::Value, at: u64| json!({"models": models, "observed_at": at, "probed": true});
+        let mut accounts = claude_accounts(registry, own.path(), json!([]));
+        accounts["cache_keys"] = json!(
+            [(system.id(), "own"), (linked.clone(), "work")]
+                .into_iter()
+                .collect::<std::collections::BTreeMap<_, _>>()
+        );
+        accounts["entries"] = json!({"work": Entry {
+            identity: None,
+            snapshot: UsageSnapshot {
+                ordinary_usage_allowed: Some(true),
+                ..UsageSnapshot::state(status, "", now)
+            },
+            inventory_observed_at: None,
+        }});
+        accounts["account_catalogs"] = json!({
+            "own": list(json!([{"id": "opus", "label": "Opus", "reasoning": ["high"]}]), own_listed_at),
+            "work": list(json!([
+                {"id": "opus", "label": "Opus", "reasoning": ["low"]},
+                {"id": "fable", "label": "Fable", "reasoning": ["low"]},
+            ]), now),
+        });
+        accounts
+    };
+    let offered = |computer: &Computer| {
+        let (done, _) = computer.ask("work.options", json!({"project": computer.project_id()}));
+        let Done::Options(options) = done.unwrap() else {
+            panic!("options");
+        };
+        options.providers[0]
+            .offer
+            .models
+            .iter()
+            .map(|model| (model.id.clone(), model.reasoning.join(",")))
+            .collect::<Vec<_>>()
+    };
+    let start = |computer: &Computer, reasoning: &str| {
+        let mut params = start_params(channel, "claude");
+        params["model"] = json!("fable");
+        params["reasoning"] = json!(reasoning);
+        computer.ask("session.start", params)
+    };
+    let opus = ("opus".to_owned(), "high".to_owned());
+
+    computer.accounts = accounts(&automatic, now, UsageStatus::Ok);
+    assert_eq!(
+        offered(&computer),
+        [opus.clone(), ("fable".into(), "low".into())]
+    );
+    assert_eq!(code(start(&computer, "high")).0, api::ErrorCode::BadRequest);
+    let (done, asked) = start(&computer, "low");
+    assert!(done.is_ok());
+    let Some(ClientRequest::Agent {
+        operation:
+            Operation::Submit(Submit {
+                destination: Destination::New(spec),
+                ..
+            }),
+        ..
+    }) = asked.last()
+    else {
+        panic!("{asked:?}");
+    };
+    assert_eq!(
+        (spec.model.as_deref(), spec.account.as_ref()),
+        (Some("fable"), None)
+    );
+
+    // Too old a list doesn't tell the daemon to pass its account over.
+    computer.accounts = accounts(&automatic, 1, UsageStatus::Ok);
+    assert_eq!(offered(&computer), [opus.clone()]);
+    // Nor does it start work on another account without knowing its usage.
+    computer.accounts = accounts(&automatic, now, UsageStatus::Unavailable);
+    assert_eq!(offered(&computer), [opus.clone()]);
+    // Nor does work leave the person's default for a model.
+    let mut chosen = automatic.clone();
+    chosen.set_default(&system);
+    computer.accounts = accounts(&chosen, now, UsageStatus::Ok);
+    assert_eq!(offered(&computer), [opus]);
+    assert_eq!(code(start(&computer, "low")).0, api::ErrorCode::BadRequest);
+}
+
 /// Asked for the current models, the computer reads those of every account the
 /// person can choose, not only the one a start would run as, and offers what
 /// they list now. Asked again without, or by a daemon that can't read them, it

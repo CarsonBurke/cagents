@@ -11,7 +11,7 @@
 //! a new conversation on the desktop offers, without what the person turned
 //! off or policy on this computer forbids.
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use cagents_mobile_api as api;
 
@@ -21,6 +21,7 @@ use cagents::{
         home::Homes,
         observations::{CatalogObservation, Entry},
         registry::Registry,
+        routing,
     },
     agent::Provider,
     agent_execution::{
@@ -863,14 +864,84 @@ impl Accounts {
     }
 
     /// The models a new agent of `provider` running as `runs_as` can choose
-    /// from.
-    fn catalog(&self, provider: Provider, runs_as: &RunsAs) -> Option<&CatalogObservation> {
-        CatalogObservation::for_account(
+    /// from: those of the account it starts on first, and those only another
+    /// account lists where the daemon would start it there for them.
+    fn catalog(&self, provider: Provider, runs_as: &RunsAs) -> Option<Cow<'_, CatalogObservation>> {
+        let own = CatalogObservation::for_account(
             runs_as
                 .first()
                 .and_then(|account| self.account_catalogs.get(&account.id())),
             self.catalogs.get(&provider),
-        )
+        )?;
+        let mut offered = Cow::Borrowed(own);
+        let RunsAs::Switched(accounts) = runs_as else {
+            return Some(offered);
+        };
+        // Work stays on the person's default, whatever that lists.
+        let Some((registry, _)) = self
+            .registry
+            .as_ref()
+            .filter(|(registry, _)| registry.automatic(provider))
+        else {
+            return Some(offered);
+        };
+        let now = cagents::chat::now_ms().unwrap_or_default();
+        let view = AccountView {
+            registry,
+            entries: &self.entries,
+            now,
+        };
+        let lists: Vec<_> = accounts
+            .iter()
+            .filter(|account| {
+                let standing = view.standing(account);
+                !standing.signed_out && !standing.limited
+            })
+            .map(|account| self.account_catalogs.get(&account.id()))
+            .collect();
+        // Work goes to another account only while that is known to have usage.
+        let listers = accounts
+            .iter()
+            .skip(1)
+            .map(Account::id)
+            .filter(|id| {
+                self.entries
+                    .get(id)
+                    .is_some_and(|entry| routing::available(&entry.snapshot, now))
+            })
+            .filter_map(|id| self.account_catalogs.get(&id));
+        for list in listers {
+            for model in &list.models {
+                // The daemon passes over an account only where its recent list
+                // lacks the model, so one it can't tell of could be picked.
+                if list.offers(&model.id, now) != Some(true)
+                    || offered.models.iter().any(|known| known.id == model.id)
+                    || !lists
+                        .iter()
+                        .all(|list| list.is_some_and(|list| list.offers(&model.id, now).is_some()))
+                {
+                    continue;
+                }
+                let offered = offered.to_mut();
+                offered.catalog.models.push(model.clone());
+                if let Some(effort) = list.reasoning_defaults.get(&model.id) {
+                    offered
+                        .catalog
+                        .reasoning_defaults
+                        .insert(model.id.clone(), effort.clone());
+                }
+                // Without reports, the levels listed with a model count.
+                if let Some(at) = list
+                    .reasoning_observed_at
+                    .as_ref()
+                    .and_then(|reported| reported.get(&model.id))
+                    && let Some(reported) = &mut offered.reasoning_observed_at
+                {
+                    Arc::make_mut(reported).insert(model.id.clone(), *at);
+                }
+            }
+        }
+        Some(offered)
     }
 
     /// `account` with the daemon's own system home, where a window shows it
@@ -1041,6 +1112,7 @@ fn offer(
     let modes = permission_modes(provider, directory, runs_as);
     let permission = defaults.permission_mode(provider, &modes);
     let catalog = accounts.catalog(provider, runs_as);
+    let catalog = catalog.as_deref();
     let gone = |replaced: Replaced| replaced.sentence();
     let permission_mode_replaced = permission.dropped.map(|chosen| {
         gone(Replaced::Permission {
@@ -1426,6 +1498,7 @@ fn submission(
         }
     };
     let catalog = accounts.catalog(provider, &runs_as);
+    let catalog = catalog.as_deref();
     // A model the provider lists, or, while the computer doesn't know its
     // list, the one the desktop would start on: as its picker offers.
     if let Some(model) = &choices.model
