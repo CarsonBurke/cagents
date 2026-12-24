@@ -31,7 +31,7 @@ use cagents::{
         MutationOutcome, Oid, PathSelection, PushOutcome, PushRequest, PushTarget, RemoteBranch,
         RemoteRecord, RepoPath, RepositoryReply, RepositoryRequest, RepositorySnapshot,
         StageRequest, UNREADABLE_REQUEST, UnstageRequest, ValidatedBranchName, ValidatedRefName,
-        WorkRange, submodules_unpushed,
+        WorkRange, git_remedy, submodules_unpushed,
     },
     work::{Forge, PullRequestState},
 };
@@ -775,6 +775,7 @@ impl<R: Repository + Change> Steps<'_, R> {
             },
             amend: false,
             amends: None,
+            branch: Some(standing.branch.clone()),
         };
         let outcome = self
             .reader
@@ -1339,6 +1340,9 @@ fn described(range: &WorkRange) -> (String, String) {
 fn reason(failure: &MutationFailure) -> String {
     match failure {
         MutationFailure::Process(process) => {
+            if let Some(remedy) = git_remedy(&process.output_lines()) {
+                return remedy;
+            }
             let said = process.stderr_excerpt(MAX_READ_REASON);
             if said.trim().is_empty() {
                 process.reported_detail()

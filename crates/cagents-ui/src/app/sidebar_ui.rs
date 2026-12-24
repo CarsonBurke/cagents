@@ -903,13 +903,18 @@ impl Cagents {
             SidebarAction::ContinueOperation { key, kind } => {
                 // A rebase step commits with the message in the commit box,
                 // which starts as the stopped commit's own; once the step is
-                // done, that draft is settled as a commit's is.
-                let message = (kind == cagents::repository::OperationKind::Rebase)
-                    .then(|| self.sidebar_state.commit_message_for(&key).to_owned());
-                let revision = message.as_deref().and_then(|message| {
-                    self.sidebar_state
-                        .submitted_commit_revision(&key, message, false)
-                });
+                // done, that draft is settled as a commit's is. Left as it
+                // started, Git uses it unasked.
+                let draft = &self.sidebar_state;
+                let (message, revision) = if kind == cagents::repository::OperationKind::Rebase {
+                    let shown = draft.commit_message_for(&key);
+                    (
+                        draft.written_message_for(&key).map(str::to_owned),
+                        draft.submitted_commit_revision(&key, shown, false),
+                    )
+                } else {
+                    (None, None)
+                };
                 let Some(operation) = self.begin_mutation(&key, MutationKind::Continue, revision)
                 else {
                     return ControlFlow::Break(Task::none());
@@ -986,11 +991,14 @@ impl Cagents {
                     message,
                 };
                 let amends = self.commit_to_amend(&key).filter(|_| amend);
+                let branch = self
+                    .source_control_model(&key)
+                    .and_then(|source| source.branch.clone());
                 self.mutation_task(
                     key,
                     operation,
                     MutationOperation::Commit,
-                    RepositoryRequest::Commit { request, amend, amends },
+                    RepositoryRequest::Commit { request, amend, amends, branch },
                     |reply| commit_report(reply.and_then(RepositoryReply::into_commit)),
                 )
             }

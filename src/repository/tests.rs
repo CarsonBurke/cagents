@@ -2765,9 +2765,10 @@ fn a_successful_push_reports_the_pushed_commit() {
         success(b""),
         success(b"/origin\n"),
         success(b"To /origin\n*\trefs/heads/feature:refs/heads/feature\t[new branch]\nDone\n"),
-        success(b""),
         success(format!("{}\n", oid(4)).as_bytes()),
         success(format!("{}\n", oid(4)).as_bytes()),
+        success(b"refs/heads/feature\0"),
+        success(b"origin\0"),
     ]);
     let outcome = service
         .push(&publish_request(), &CancellationToken::new())
@@ -2779,6 +2780,7 @@ fn a_successful_push_reports_the_pushed_commit() {
             remote: "origin".into(),
             remote_ref: RemoteSideRef::parse("refs/heads/feature").unwrap(),
             oid: oid(4),
+            warnings: Vec::new(),
         }
     );
 }
@@ -2887,6 +2889,8 @@ fn an_uncertain_push_whose_remote_matches_is_reconciled_as_pushed() {
         success(b""),
         success(b"/origin\n"),
         success(format!("{}\trefs/heads/feature\n", oid(4)).as_bytes()),
+        success(b"refs/heads/feature\0"),
+        success(b"origin\0"),
     ]);
     let cancelled = CancellationToken::new();
     cancelled.cancel();
@@ -2898,6 +2902,7 @@ fn an_uncertain_push_whose_remote_matches_is_reconciled_as_pushed() {
             remote: "origin".into(),
             remote_ref: RemoteSideRef::parse("refs/heads/feature").unwrap(),
             oid: oid(4),
+            warnings: Vec::new(),
         }
     );
     let commands = service.executor.commands.lock().unwrap();

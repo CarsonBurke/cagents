@@ -4,7 +4,7 @@ use cagents::{
     repository::{
         CancellationToken, CommandSpec, CommitOutcome, CommitRequest, MutationFailure,
         MutationOutcome, MutationScope, Oid, OperationKind, ProcessExecutor, RepositoryError,
-        RepositoryService, ValidationError, git_failure, repository_warning,
+        RepositoryService, ValidatedBranchName, ValidationError, git_failure, repository_warning,
     },
     worktree_cleanup,
 };
@@ -146,6 +146,10 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
     /// with the rest: `git <operation> --skip`. This is how a pick whose
     /// changes are already present, so that nothing is left to commit, is
     /// concluded; Git refuses to commit it empty.
+    ///
+    /// Git resets the index and, in a rebase, the files with it. Skipping is
+    /// for a step with nothing left in it, so one that has something by now,
+    /// from an edit or as another step stopped at its conflicts, is refused.
     pub fn skip_operation(
         &self,
         worktree: &Path,
@@ -164,12 +168,49 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
         if let Some(refusal) = self.operation_refusal(worktree, expected, cancellation)? {
             return Ok(refusal);
         }
+        if self.skipping_loses_changes(worktree, expected, cancellation)? {
+            return Ok(MutationOutcome::NotApplied {
+                failure: MutationFailure::Rejected {
+                    reason: "Files here have changed since, and skipping would throw that away. \
+                             Stage and commit the changes, or discard them first."
+                        .into(),
+                },
+            });
+        }
         let command = self
             .repository
             .git_mutation(worktree, [expected.command(), "--skip"])
             .env("GIT_EDITOR", "true")
             .env("GIT_SEQUENCE_EDITOR", "true");
         self.run_step(worktree, command, cancellation)
+    }
+
+    /// Whether a `--skip` would reset changes to tracked files: any at all in
+    /// a rebase, else those staged or in conflict.
+    fn skipping_loses_changes(
+        &self,
+        worktree: &Path,
+        operation: OperationKind,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, RepositoryError> {
+        let status = self.repository.git_read(
+            worktree,
+            [
+                "status",
+                "--porcelain",
+                "-z",
+                "--no-renames",
+                "--untracked-files=no",
+                // What a submodule's own files hold stays through a reset.
+                "--ignore-submodules=dirty",
+            ],
+        );
+        let output = self.repository.run_checked(&status, cancellation)?;
+        Ok(output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter_map(|entry| entry.first())
+            .any(|staged| operation == OperationKind::Rebase || *staged != b' '))
     }
 
     /// Runs a command that advances a stopped operation. One that exits
@@ -254,23 +295,41 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
         request: &CommitRequest,
         cancellation: &CancellationToken,
     ) -> Result<CommitOutcome, RepositoryError> {
-        self.commit_with_amend(request, false, None, cancellation)
+        self.commit_shown(request, false, None, None, cancellation)
     }
 
-    /// [`Self::commit`], or with `amend` a replacement of the last commit.
-    /// One other than `amends`, if given, is left alone: `request`'s message
-    /// was written for that commit.
-    pub fn commit_with_amend(
+    /// [`Self::commit`], or with `amend` a replacement of the last commit, for
+    /// a person who saw `branch` checked out and `amends` as its last commit.
+    /// Where either, if given, is another one by now, nothing is committed.
+    pub fn commit_shown(
         &self,
         request: &CommitRequest,
         amend: bool,
         amends: Option<&Oid>,
+        branch: Option<&ValidatedBranchName>,
         cancellation: &CancellationToken,
     ) -> Result<CommitOutcome, RepositoryError> {
         // Keep the actual mutation protected even if its UI task is dropped.
         let _protection = worktree_cleanup::protect(&request.worktree)
             .map_err(|error| ValidationError::Io(error.to_string()))?;
         let mut command = self.commit_command(request)?;
+        // A name Git's output could only be read lossily from names no ref.
+        let branch = branch.filter(|branch| !branch.as_str().contains('\u{FFFD}'));
+        if let Some(branch) = branch {
+            let head = self
+                .repository
+                .symbolic_head(&request.worktree, cancellation)?;
+            if head.is_none_or(|head| head.as_str() != branch.full_ref()) {
+                return Ok(CommitOutcome::NotCreated {
+                    failure: MutationFailure::Rejected {
+                        reason: format!(
+                            "{} is no longer checked out, so nothing was committed.",
+                            branch.as_str()
+                        ),
+                    },
+                });
+            }
+        }
         if amend {
             command = command.arg("--amend");
         }

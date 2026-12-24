@@ -133,10 +133,12 @@ fn run<E: ProcessExecutor>(
             request,
             amend,
             amends,
-        } => RepositoryReply::Commit(history.commit_with_amend(
+            branch,
+        } => RepositoryReply::Commit(history.commit_shown(
             &request,
             amend,
             amends.as_ref(),
+            branch.as_ref(),
             cancellation,
         )?),
         RepositoryRequest::CommitMessage { worktree, oid } => {

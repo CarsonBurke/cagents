@@ -2516,6 +2516,7 @@ fn publishing_then_pushing_a_branch_updates_the_remote() {
             remote: "origin".into(),
             remote_ref: RemoteSideRef::parse("refs/heads/main").unwrap(),
             oid: first.clone(),
+            warnings: Vec::new(),
         }
     );
     assert_eq!(remote_oid(&fixture, "refs/heads/main"), first);
@@ -2746,6 +2747,7 @@ fn an_ambiguous_push_is_reconciled_against_the_remote() {
             remote: "origin".into(),
             remote_ref: RemoteSideRef::parse("refs/heads/main").unwrap(),
             oid: second.clone(),
+            warnings: Vec::new(),
         },
         "a push whose ref reached the remote must be reconciled as pushed"
     );
@@ -2836,6 +2838,7 @@ fn a_push_moves_the_remote_branch_and_invents_no_ref_in_the_remote() {
             remote: "origin".into(),
             remote_ref: RemoteSideRef::parse("refs/heads/main").unwrap(),
             oid: second.clone(),
+            warnings: Vec::new(),
         },
         "the reported ref is the one the remote moved, not this clone's tracking copy"
     );
@@ -2975,6 +2978,7 @@ fn a_push_follows_the_upstream_branch_name_rather_than_the_local_one() {
             remote: "origin".into(),
             remote_ref: RemoteSideRef::parse("refs/heads/published").unwrap(),
             oid: first.clone(),
+            warnings: Vec::new(),
         }
     );
     assert_eq!(remote_oid(&fixture, "refs/heads/published"), first);
@@ -3025,6 +3029,7 @@ fn a_push_follows_the_upstream_branch_name_rather_than_the_local_one() {
             remote: "origin".into(),
             remote_ref: RemoteSideRef::parse("refs/heads/published").unwrap(),
             oid: second.clone(),
+            warnings: Vec::new(),
         }
     );
 
@@ -6782,6 +6787,211 @@ fn an_empty_cherry_pick_is_skipped_rather_than_committed() {
     );
     assert_eq!(operation(&fixture), None);
     assert_eq!(fixture.head(), ours);
+}
+
+/// `git rebase --skip` resets the files, and any `--skip` the index. An
+/// agent may have edited one, or taken the operation on to another step, since
+/// the panel offered to skip a step with nothing in it.
+#[test]
+fn a_skip_that_would_throw_changes_away_is_refused() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let (_, theirs) = diverged(&fixture);
+    fixture.write("h.txt", b"base\n");
+    fixture.commit_all("another file");
+    let service = fixture.service();
+    let skip = |kind| {
+        HistoryMutations::new(&service)
+            .skip_operation(&fixture.work(), kind, &CancellationToken::new())
+            .expect("skip")
+    };
+    let read = |name: &str| fs::read(fixture.work().join(name)).unwrap();
+
+    fixture.git_in_work(&["checkout", "--quiet", "side"]);
+    fixture.run_failing(&fixture.work(), &["rebase", "main"]);
+    let refused = skip(OperationKind::Rebase);
+    assert!(
+        matches!(refused, MutationOutcome::NotApplied { .. }),
+        "the step is in conflict: {refused:?}"
+    );
+    fixture.git_in_work(&["checkout", "--ours", "--", "f.txt", "g.txt"]);
+    fixture.git_in_work(&["add", "f.txt", "g.txt"]);
+    fixture.write("h.txt", b"an agent's edit\n");
+    let refused = skip(OperationKind::Rebase);
+    assert!(
+        matches!(refused, MutationOutcome::NotApplied { .. }),
+        "{refused:?}"
+    );
+    assert_eq!(read("h.txt"), b"an agent's edit\n");
+    fixture.git_in_work(&["checkout", "--", "h.txt"]);
+    fixture.write("untracked.txt", b"stays\n");
+    let skipped = skip(OperationKind::Rebase);
+    assert!(
+        matches!(skipped, MutationOutcome::Applied { .. }),
+        "{skipped:?}"
+    );
+    assert_eq!(operation(&fixture), None);
+    assert_eq!(read("untracked.txt"), b"stays\n");
+
+    // A cherry-pick's skip leaves unstaged edits alone, but not staged ones.
+    fixture.git_in_work(&["checkout", "--quiet", "main"]);
+    fixture.run_failing(&fixture.work(), &["cherry-pick", theirs.as_str()]);
+    assert!(matches!(
+        skip(OperationKind::CherryPick),
+        MutationOutcome::NotApplied { .. }
+    ));
+    fixture.git_in_work(&["checkout", "--ours", "--", "f.txt", "g.txt"]);
+    fixture.git_in_work(&["add", "f.txt", "g.txt"]);
+    fixture.write("h.txt", b"an agent's edit\n");
+    fixture.git_in_work(&["add", "h.txt"]);
+    assert!(matches!(
+        skip(OperationKind::CherryPick),
+        MutationOutcome::NotApplied { .. }
+    ));
+    fixture.git_in_work(&["reset", "--quiet", "--", "h.txt"]);
+    let skipped = skip(OperationKind::CherryPick);
+    assert!(
+        matches!(skipped, MutationOutcome::Applied { .. }),
+        "{skipped:?}"
+    );
+    assert_eq!(read("h.txt"), b"an agent's edit\n");
+}
+
+/// Unstaging writes one entry for the path. In place of a conflict's three it
+/// would mark the file resolved, without the other side's version.
+#[test]
+fn a_file_in_conflict_by_now_is_not_unstaged() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    diverged(&fixture);
+    fixture.run_failing(&fixture.work(), &["merge", "--no-edit", "side"]);
+    fixture.write("new.txt", b"new\n");
+    fixture.git_in_work(&["add", "new.txt"]);
+    let before = fixture.text(&["ls-files", "--stage"]);
+    let outcome = Index::new(&fixture.service())
+        .unstage(
+            &UnstageRequest {
+                worktree: fixture.work(),
+                selection: vec![
+                    PathSelection::new(path("new.txt")),
+                    PathSelection::new(path("f.txt")),
+                ],
+            },
+            &CancellationToken::new(),
+        )
+        .expect("unstage");
+    assert!(
+        matches!(
+            &outcome,
+            MutationOutcome::NotApplied {
+                failure: MutationFailure::Rejected { reason }
+            } if reason.contains("f.txt is in conflict")
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(fixture.text(&["ls-files", "--stage"]), before);
+}
+
+/// An agent may switch the checkout's branch between the panel showing one
+/// and the person committing to it.
+#[test]
+fn a_commit_goes_only_to_the_branch_that_was_shown() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.write("f.txt", b"base\n");
+    fixture.commit_all("base");
+    let shown = ValidatedBranchName::parse("main").unwrap();
+    fixture.git_in_work(&["checkout", "--quiet", "-b", "another"]);
+    fixture.write("f.txt", b"edited\n");
+    fixture.git_in_work(&["add", "f.txt"]);
+    let before = fixture.head();
+    let service = fixture.service();
+    let commit = || {
+        HistoryMutations::new(&service)
+            .commit_shown(
+                &CommitRequest {
+                    worktree: fixture.work(),
+                    message: "edit".into(),
+                },
+                false,
+                None,
+                Some(&shown),
+                &CancellationToken::new(),
+            )
+            .expect("commit")
+    };
+    let refused = commit();
+    assert!(
+        matches!(
+            &refused,
+            CommitOutcome::NotCreated {
+                failure: MutationFailure::Rejected { reason }
+            } if reason.contains("main is no longer checked out")
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(fixture.head(), before);
+    fixture.git_in_work(&["checkout", "--quiet", "main"]);
+    let created = commit();
+    assert!(
+        matches!(created, CommitOutcome::Created { .. }),
+        "{created:?}"
+    );
+}
+
+/// Git calls a publish a success although it couldn't write the branch's
+/// upstream, as when a crashed command left the configuration locked. The
+/// panel would offer to publish the branch again without saying why.
+#[test]
+fn a_publish_that_could_not_record_its_upstream_says_so() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.write("a.txt", b"one\n");
+    let first = fixture.commit_all("initial");
+    let origin = fixture.origin();
+    fixture.git_in_work(&["remote", "add", "origin", origin.to_str().unwrap()]);
+    let lock = fixture.work().join(".git/config.lock");
+    fs::write(&lock, "").unwrap();
+    let main = ValidatedBranchName::parse("main").unwrap();
+    let publish = || {
+        let outcome = fixture
+            .service()
+            .push(
+                &PushRequest {
+                    worktree: fixture.work(),
+                    branch: main.clone(),
+                    target: PushTarget::SetUpstream {
+                        remote: "origin".into(),
+                        remote_branch: main.clone(),
+                    },
+                },
+                &CancellationToken::new(),
+            )
+            .expect("publish");
+        let PushOutcome::Pushed { oid, warnings, .. } = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(oid, first);
+        warnings
+    };
+    let warnings = publish();
+    assert_eq!(remote_oid(&fixture, "refs/heads/main"), first);
+    let [MutationFailure::Process(failure)] = warnings.as_slice() else {
+        panic!("{warnings:?}");
+    };
+    let remedy = cagents::repository::git_remedy(&failure.output_lines());
+    assert!(
+        remedy
+            .as_deref()
+            .is_some_and(|remedy| remedy.contains("config.lock")),
+        "{remedy:?} from {failure:?}"
+    );
+    fs::remove_file(&lock).unwrap();
+    assert_eq!(publish(), []);
 }
 
 /// A Continue that commits one step and stops at the next step's conflict

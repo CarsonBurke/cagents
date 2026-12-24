@@ -28,17 +28,19 @@ use parse::{
     read_worktree_side, remote_records, repo_path_field, snapshot_digest,
 };
 pub use parse::{
-    GITLINK_MODE, IndexEntry, NumstatRecord, TreeEntry, line_change_counts, merge_numstat,
-    nul_terminated_lines, parse_ahead_behind_counts, parse_history, parse_index_entries,
-    parse_name_status, parse_numstat, parse_path_list, parse_refs, parse_remote_config,
-    parse_status, parse_tagged_index_paths, parse_tree_entries, parse_working_files,
-    parse_worktree_list, physical_worktree,
+    GITLINK_MODE, IndexEntry, IndexTag, NumstatRecord, TreeEntry, line_change_counts,
+    merge_numstat, nul_terminated_lines, parse_ahead_behind_counts, parse_history,
+    parse_index_entries, parse_name_status, parse_numstat, parse_path_list, parse_refs,
+    parse_remote_config, parse_status, parse_tagged_index_paths, parse_tree_entries,
+    parse_working_files, parse_worktree_list, physical_worktree,
 };
 #[cfg(test)]
 use parse::{
     HISTORY_FIELDS, change_kind_from_code, parse_conflict_kind, parse_timezone_offset,
     untracked_line_count,
 };
+mod remedy;
+pub use remedy::git_remedy;
 mod service;
 pub use service::GitQuery;
 mod worktree_journal;
@@ -2114,6 +2116,10 @@ pub enum PushOutcome {
         remote_ref: RemoteSideRef,
         /// The local commit that is now on the remote.
         oid: Oid,
+        /// What didn't work around the push, which itself did: the branch
+        /// was to follow the remote's, and Git couldn't record that.
+        #[serde(default)]
+        warnings: Vec<MutationFailure>,
     },
     NotPushed {
         failure: MutationFailure,

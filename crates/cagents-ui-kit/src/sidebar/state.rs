@@ -1793,6 +1793,14 @@ impl SidebarState {
         &self.commit_draft_for(key).message
     }
 
+    /// The commit message for `key` where the person wrote it. One Git
+    /// prepared and they left alone is Git's to use again: the step it is for
+    /// may not be the one the worktree is at by now.
+    pub fn written_message_for(&self, key: &ActiveWorktreeKey) -> Option<&str> {
+        let draft = self.commit_draft_for(key);
+        draft.is_written().then_some(&*draft.message)
+    }
+
     /// Updates the set of worktrees displayed in secondary open inspectors so
     /// git confirmations (abort, conflict markers) apply to them too.
     pub fn set_secondary_worktrees(&mut self, keys: HashSet<ActiveWorktreeKey>) {
@@ -2135,6 +2143,15 @@ impl SidebarState {
         let draft = self.commit_draft_for(key);
         let amended = draft.amended.as_ref().filter(|_| draft.amend)?;
         Some(&amended.head)
+    }
+
+    /// The commit that amending `source`'s last one replaces, as the person
+    /// saw it: the one the message was written for, else the one shown.
+    pub fn commit_to_amend(&self, source: &SourceControlModel) -> Option<crate::repository::Oid> {
+        let head = self
+            .amended_commit(&source.key)
+            .or(source.head_oid.as_deref())?;
+        crate::repository::Oid::parse_object(head).ok()
     }
 
     /// Whether the message in the box was written to amend a commit that is

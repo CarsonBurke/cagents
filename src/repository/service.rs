@@ -2675,6 +2675,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             remote: request.target.remote().to_owned(),
             remote_ref: destination.clone(),
             oid,
+            warnings: self
+                .follow_pushed(request, &destination)
+                .err()
+                .into_iter()
+                .collect(),
         };
         // Capture the endpoints before Git attempts the push. External Git
         // clients may change remote configuration while the command runs;
@@ -2693,10 +2698,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let mut unattempted = false;
         let failure = match self.run(&command, cancellation) {
             // The commit itself went, whatever the branch is at by now.
-            Ok(output) if output.success && commit.is_some() => {
-                self.follow_pushed(request, &destination);
-                return Ok(pushed(local_oid));
-            }
+            Ok(output) if output.success && commit.is_some() => return Ok(pushed(local_oid)),
             Ok(output) if output.success => {
                 // The refspec names the branch so Git can retain first-publish
                 // --set-upstream behavior. Another Git client may advance it
@@ -2794,25 +2796,48 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         })
     }
 
-    /// Has the branch follow where its commit was pushed, as `--set-upstream`
-    /// does for a push by name. The push is done, so one that can't is no
-    /// failure of it: the next push goes to the same place.
-    fn follow_pushed(&self, request: &PushRequest, destination: &RemoteSideRef) {
+    /// Has the branch follow where its commit was pushed, where a push by name
+    /// with `--set-upstream` hasn't already: Git calls that push a success
+    /// also when another command, or one that crashed, had the configuration
+    /// locked.
+    fn follow_pushed(
+        &self,
+        request: &PushRequest,
+        destination: &RemoteSideRef,
+    ) -> Result<(), MutationFailure> {
         if !request.target.sets_upstream() {
-            return;
+            return Ok(());
         }
         let Some(branch) = destination.as_str().strip_prefix("refs/heads/") else {
-            return;
+            return Ok(());
         };
+        // The push is done, so whoever cancelled it still has this done.
+        let cancellation = &CancellationToken::new();
+        let local = request.branch.as_str();
+        let recorded = |key: &str, value: &str| {
+            self.pr_values(
+                &request.worktree,
+                &format!("branch.{local}.{key}"),
+                cancellation,
+            )
+            .is_ok_and(|values| values.last().is_some_and(|last| last == value))
+        };
+        if recorded("merge", destination.as_str()) && recorded("remote", request.target.remote()) {
+            return Ok(());
+        }
         let command = self.git_mutation(
             &request.worktree,
             [
                 "branch".to_owned(),
                 format!("--set-upstream-to={}/{branch}", request.target.remote()),
-                request.branch.as_str().to_owned(),
+                local.to_owned(),
             ],
         );
-        let _ = self.run(&command, &CancellationToken::new());
+        match self.run(&command, cancellation) {
+            Ok(output) if output.success => Ok(()),
+            Ok(output) => Err(git_failure(&command, output).into()),
+            Err(failure) => Err(failure.into()),
+        }
     }
 
     /// A slash-containing argument can also name a local repository path.

@@ -1063,8 +1063,18 @@ impl Cause {
             }
             _ => return Self::said(failure.to_string()),
         }
-        let lead = summary.len();
         let refusal = push_refusal(&lines);
+        if git_exited
+            && refusal.is_none()
+            && let Some(remedy) = crate::repository::git_remedy(&lines)
+        {
+            return Self {
+                output: Some(lines.join("\n")),
+                git_exited,
+                ..Self::said(remedy)
+            };
+        }
+        let lead = summary.len();
         let behind = refusal == Some(PushRefusal::Behind);
         match refusal {
             Some(PushRefusal::Behind) => {
@@ -1260,6 +1270,9 @@ impl MutationReport {
                 };
                 match self.operation {
                     MutationOperation::Commit => format!("Committed{in_loc}, {suffix}."),
+                    MutationOperation::Push => format!(
+                        "Published{in_loc}, but Git couldn't note that the branch follows the remote's. Publish it again for that."
+                    ),
                     MutationOperation::Discard if !self.paths.is_empty() => format!(
                         "Discarded {}{in_loc}, {suffix}.",
                         file_count(self.paths.len())
@@ -1598,7 +1611,14 @@ pub fn push_report(
 ) -> Option<MutationReport> {
     use crate::repository::{MutationFailure, PushOutcome};
     match outcome {
-        Ok(PushOutcome::Pushed { .. }) => None,
+        Ok(PushOutcome::Pushed { warnings, .. }) if warnings.is_empty() => None,
+        Ok(PushOutcome::Pushed { warnings, .. }) => Some(MutationReport::new(
+            MutationOperation::Push,
+            MutationReportOutcome::SucceededWithWarnings {
+                warnings: warnings.len(),
+            },
+            Cause::of_all(&warnings),
+        )),
         Ok(PushOutcome::NotPushed { failure }) => Some(MutationReport::new(
             MutationOperation::Push,
             MutationReportOutcome::Failed,
@@ -1734,6 +1754,38 @@ mod report_tests {
             failed_commit("").cause,
             "Git exited with status 1 without saying why."
         );
+    }
+
+    #[test]
+    fn a_lock_left_by_a_crash_is_named_and_a_publish_it_kept_unfollowed_is_not_a_failure() {
+        let said = "fatal: Unable to create '/srv/demo/.git/index.lock': File exists.\n\n\
+                    Another git process seems to be running in this repository, or the lock file may be stale\n";
+        let locked = failed_commit(said);
+        assert!(
+            locked.cause.contains("delete /srv/demo/.git/index.lock"),
+            "{}",
+            locked.cause
+        );
+        assert!(locked.output.unwrap().contains("Unable to create"));
+
+        let published = push_report(Ok(PushOutcome::Pushed {
+            remote: "origin".into(),
+            remote_ref: crate::repository::RemoteSideRef::parse("refs/heads/main").unwrap(),
+            oid: crate::repository::Oid::parse_object("0123456789abcdef0123456789abcdef01234567")
+                .unwrap(),
+            warnings: vec![exited(
+                "",
+                "error: could not lock config file .git/config: File exists\n",
+            )],
+        }))
+        .unwrap();
+        assert!(!published.is_error());
+        assert!(
+            published.headline_for(None).starts_with("Published, but"),
+            "{}",
+            published.headline_for(None)
+        );
+        assert!(published.cause.contains("delete .git/config.lock"));
     }
 
     #[test]

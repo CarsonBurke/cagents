@@ -358,7 +358,7 @@ fn amend_changes_the_message_without_requiring_staged_changes() {
         message: "New subject\n\nA full description\n".into(),
     };
     let result = HistoryMutations::new(&service())
-        .commit_with_amend(&request, true, None, &CancellationToken::new())
+        .commit_shown(&request, true, None, None, &CancellationToken::new())
         .unwrap();
     assert!(
         matches!(result, CommitOutcome::Created { .. }),
@@ -371,7 +371,7 @@ fn amend_changes_the_message_without_requiring_staged_changes() {
     );
     assert_eq!(git_output(root, &["rev-list", "--count", "HEAD"]), b"1\n");
     let repeated = HistoryMutations::new(&service())
-        .commit_with_amend(&request, true, None, &CancellationToken::new())
+        .commit_shown(&request, true, None, None, &CancellationToken::new())
         .unwrap();
     assert!(
         matches!(repeated, CommitOutcome::Created { .. }),
@@ -401,7 +401,7 @@ fn amending_keeps_a_wrapped_subject_and_refuses_another_last_commit() {
     git(root, &["add", "file.txt"]);
     git(root, &["commit", "-m", "someone else's"]);
     let refused = history
-        .commit_with_amend(&request, true, Some(&seen), &token)
+        .commit_shown(&request, true, Some(&seen), None, &token)
         .unwrap();
     assert!(
         matches!(refused, CommitOutcome::NotCreated { .. }),
@@ -413,7 +413,7 @@ fn amending_keeps_a_wrapped_subject_and_refuses_another_last_commit() {
     );
     let last = service.resolve_head(root, &token).unwrap().unwrap();
     let amended = history
-        .commit_with_amend(&request, true, Some(&last), &token)
+        .commit_shown(&request, true, Some(&last), None, &token)
         .unwrap();
     assert!(
         matches!(amended, CommitOutcome::Created { .. }),

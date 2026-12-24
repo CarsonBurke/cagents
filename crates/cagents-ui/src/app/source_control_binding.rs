@@ -739,11 +739,8 @@ impl Cagents {
         &self,
         key: &ActiveWorktreeKey,
     ) -> Option<crate::repository::Oid> {
-        let head = self.sidebar_state.amended_commit(key).or_else(|| {
-            self.source_control_model(key)
-                .and_then(|source| source.head_oid.as_deref())
-        })?;
-        crate::repository::Oid::parse_object(head).ok()
+        self.sidebar_state
+            .commit_to_amend(self.source_control_model(key)?)
     }
 
     /// Reads the last commit's message for a draft that is to amend it and

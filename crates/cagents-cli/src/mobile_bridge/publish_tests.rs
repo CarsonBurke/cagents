@@ -246,6 +246,7 @@ impl Change for Desk {
                 request,
                 amend: false,
                 amends: None,
+                branch: _,
             } => {
                 let commit = service
                     .git_literal_mutation(&request.worktree, ["commit", "--quiet", "--message"])

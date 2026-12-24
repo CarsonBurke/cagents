@@ -1347,6 +1347,7 @@ impl Application for Editor {
                         | SidebarAction::UndoDiscard { key }
                         | SidebarAction::DismissDiscardUndo { key, .. }
                         | SidebarAction::CommitMessageChanged { key, .. }
+                        | SidebarAction::AmendChanged { key, .. }
                         | SidebarAction::Commit { key, .. }
                         | SidebarAction::Push { key, .. }
                         | SidebarAction::Fetch { key, .. }
@@ -1422,7 +1423,15 @@ impl Application for Editor {
                                 .tab(id)
                                 .map(|tab| tab.navigation.commit_message().to_owned())
                                 .unwrap_or_default();
-                            let message = (kind == OperationKind::Rebase).then(|| draft.clone());
+                            // As Git prepared it, Git uses it unasked.
+                            let message = self
+                                .tab(id)
+                                .filter(|_| kind == OperationKind::Rebase)
+                                .and_then(|tab| {
+                                    let key = tab.navigation.active_worktree()?;
+                                    tab.navigation.written_message_for(key)
+                                })
+                                .map(str::to_owned);
                             self.git_step(
                                 id,
                                 MutationKind::Continue,
@@ -1492,7 +1501,13 @@ impl Application for Editor {
                                 move |result| Message::DiscardUndone(id, undo, result),
                             )
                         }
-                        SidebarAction::Commit { message, .. } => {
+                        SidebarAction::Commit { message, amend, .. } => {
+                            let shown = self.tab(id).and_then(|tab| {
+                                let source = tab.sidebar.source_control.as_ref()?;
+                                let amends = tab.navigation.commit_to_amend(source);
+                                Some((amends.filter(|_| amend), source.branch.clone()))
+                            });
+                            let (amends, branch) = shown.unwrap_or_default();
                             let Some(worktree) = self.begin_mutation(id, MutationKind::Commit)
                             else {
                                 return Task::none();
@@ -1501,8 +1516,11 @@ impl Application for Editor {
                                 let submitted = message.clone();
                                 let result = tokio::task::spawn_blocking(move || {
                                     let service = RepositoryService::system("git");
-                                    HistoryMutations::new(&service).commit(
+                                    HistoryMutations::new(&service).commit_shown(
                                         &CommitRequest { worktree, message },
+                                        amend,
+                                        amends.as_ref(),
+                                        branch.as_ref(),
                                         &CancellationToken::default(),
                                     )
                                 })
@@ -1512,6 +1530,7 @@ impl Application for Editor {
                                 Message::Committed(id, submitted, result)
                             })
                         }
+                        SidebarAction::AmendChanged { .. } => self.load_amended_message(id),
                         SidebarAction::Fetch { remote, .. } => {
                             self.git_command(id, MutationKind::Fetch, move |service, root| {
                                 upstream::fetch(
@@ -1749,6 +1768,7 @@ impl Application for Editor {
                                     self.settle_pending_sidebar_focus(id, true, None, true, false);
                                 return Task::batch([
                                     sourced,
+                                    self.load_amended_message(id),
                                     self.apply_review_effects(id),
                                     sidebar_focus,
                                 ]);
@@ -1838,6 +1858,12 @@ impl Application for Editor {
                         Err(error) => Some(error),
                     };
                     self.finish_mutation(id, notice)
+                }
+                Message::AmendedMessageRead(id, read) => {
+                    if let Some(tab) = self.tab_mut(id) {
+                        tab.navigation.apply(&read);
+                    }
+                    Task::none()
                 }
                 Message::Committed(id, submitted, result) => {
                     let (report, created) = sidebar::commit_report(result);
