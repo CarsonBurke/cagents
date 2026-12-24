@@ -39,7 +39,7 @@ fn summary_title_is_held_to_its_lines() {
     assert_eq!(long, SUMMARY_TITLE_LINES as f32 * line);
 }
 
-fn open_with(state: &mut State, loaded: Loaded) {
+pub(super) fn open_with(state: &mut State, loaded: Loaded) {
     drop(state.update(Action::Open(target(1))));
     finish_load(state, loaded);
 }
@@ -706,7 +706,7 @@ fn cached_viewed_shortcut_does_not_advance_without_marking() {
         unverified: false,
     });
     state.adopt_cache(snapshot);
-    drop(state.update(Action::ToggleViewedAndAdvance));
+    drop(state.update(Action::MarkViewedAndAdvance));
     assert_eq!(state.selected, Some(path("src/main.rs")));
     assert!(!state.files[0].viewed);
 }
@@ -2657,7 +2657,8 @@ fn a_file_changed_since_it_was_viewed_says_so_until_marked_again() {
     drop(state.update(Action::ToggleViewed(path("b.rs"))));
     assert_eq!(state.updated_notice(), None, "taken back by hand");
 
-    state.read_updated(&[changed("b.rs"), changed("c.rs")]);
+    let loaded = state.loaded_snapshot.clone().unwrap();
+    state.read_marks(&[changed("b.rs"), changed("c.rs")], &loaded, true);
     assert_eq!(
         state.updated_notice().as_deref(),
         Some("2 files changed since you viewed them")
@@ -3060,7 +3061,7 @@ fn selection_opens_files_against_the_fetched_range_and_walks_the_tree() {
     assert_eq!(state.take_effects().len(), 1);
     drop(state.update(Action::PreviousFile));
     assert_eq!(state.selected, Some(path("src/a.rs")));
-    drop(state.update(Action::ToggleViewedAndAdvance));
+    drop(state.update(Action::MarkViewedAndAdvance));
     assert!(state.files[1].viewed);
     assert_eq!(state.selected, Some(path("z.rs")));
 }

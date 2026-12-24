@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     github::{PullRequest, PullRequestKey, ReviewDiffSide, pull_request_number},
-    repository::{DiffEntry, PullRequestRange, RepoPath},
+    repository::{DiffEntry, Oid, PullRequestRange, RepoPath},
 };
 
 pub const MAX_CACHED_REVIEWS: usize = 32;
@@ -100,6 +100,15 @@ pub struct File {
     pub unverified: bool,
 }
 
+/// Files that were at one version of the pull request when they were marked
+/// viewed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewedAt {
+    pub head: Oid,
+    pub merge_base: Oid,
+    pub paths: Vec<RepoPath>,
+}
+
 /// Local text is recovery data, never permission to mutate the remote review.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Draft {
@@ -142,6 +151,9 @@ pub struct Snapshot {
     pub files: Vec<File>,
     #[serde(default)]
     pub unknown_paths: BTreeSet<RepoPath>,
+    /// What `viewer` saw of each file marked viewed, for a later comparison.
+    #[serde(default)]
+    pub viewed_at: Vec<ViewedAt>,
     pub selected: Option<RepoPath>,
     #[serde(default)]
     pub drafts: Option<Drafts>,
@@ -206,6 +218,12 @@ impl Snapshot {
                 .map_err(|error| error.to_string())?
                 != self.key.number
             || self.files.len() > MAX_CACHED_FILES
+            || self
+                .viewed_at
+                .iter()
+                .map(|at| at.paths.len())
+                .sum::<usize>()
+                > MAX_CACHED_FILES
         {
             return Err("Invalid cached pull request identity or range".into());
         }
@@ -236,7 +254,7 @@ pub trait Store: Send + Sync {
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn fixture() -> Snapshot {
-    use crate::repository::{ChangeKind, Oid, ValidatedBranchName, ValidatedRefName};
+    use crate::repository::{ChangeKind, ValidatedBranchName, ValidatedRefName};
     let entry = DiffEntry {
         path: RepoPath::parse("src/main.rs").unwrap(),
         old_path: None,
@@ -259,6 +277,7 @@ pub fn fixture() -> Snapshot {
             merge_base: Oid::parse("c".repeat(40)).unwrap(),
         },
         unknown_paths: BTreeSet::new(),
+        viewed_at: Vec::new(),
         drafts: None,
         drafts_changed: false,
         drafts_owner: None,
@@ -306,6 +325,28 @@ mod tests {
             "json" => Box::new(JsonStore::new(directory.join("review.json"))),
             _ => panic!("unknown cache lane"),
         }
+    }
+
+    #[test]
+    fn what_was_viewed_is_kept_in_both_stores_and_absent_from_older_records() {
+        for lane in ["sqlite", "json"] {
+            let directory = tempfile::tempdir().unwrap();
+            let store = store_for_lane(directory.path(), lane);
+            let mut snapshot = fixture();
+            snapshot.viewed_at = vec![ViewedAt {
+                head: Oid::parse("d".repeat(40)).unwrap(),
+                merge_base: snapshot.range.merge_base.clone(),
+                // Listed by an earlier head only, which a cache may hold.
+                paths: vec![RepoPath::parse("src/gone.rs").unwrap()],
+            }];
+            store.save(&snapshot, &WriteOrder::fixture(1)).unwrap();
+            let kept = store.load(&snapshot.key).unwrap().unwrap();
+            assert_eq!(kept.viewed_at, snapshot.viewed_at, "{lane}");
+        }
+        let mut older = serde_json::to_value(fixture()).unwrap();
+        older.as_object_mut().unwrap().remove("viewed_at").unwrap();
+        let older: Snapshot = serde_json::from_value(older).unwrap();
+        assert_eq!(older, fixture());
     }
 
     #[cfg(target_os = "linux")]

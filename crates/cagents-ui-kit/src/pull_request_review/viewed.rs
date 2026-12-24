@@ -103,6 +103,223 @@ impl Sending {
     }
 }
 
+/// A version of the pull request.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Version {
+    head: Oid,
+    merge_base: Oid,
+}
+
+impl Version {
+    fn of(range: &PullRequestRange) -> Self {
+        Self {
+            head: range.head.clone(),
+            merge_base: range.merge_base.clone(),
+        }
+    }
+}
+
+/// Which part of a file's changes its diff shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShownPart {
+    SinceViewed,
+    Whole,
+}
+
+/// The version each file was at when one account marked it viewed.
+#[derive(Default)]
+pub(super) struct Seen {
+    viewer: String,
+    files: BTreeMap<RepoPath, Arc<Version>>,
+}
+
+impl Seen {
+    pub(super) fn restored(viewer: &str, kept: &[cache::ViewedAt]) -> Self {
+        let files = kept
+            .iter()
+            .flat_map(|at| {
+                let version = Arc::new(Version {
+                    head: at.head.clone(),
+                    merge_base: at.merge_base.clone(),
+                });
+                at.paths
+                    .iter()
+                    .map(move |path| (path.clone(), Arc::clone(&version)))
+            })
+            .collect();
+        Self {
+            viewer: viewer.to_owned(),
+            files,
+        }
+    }
+
+    /// What `viewer` saw, as the cache keeps it.
+    pub(super) fn of_viewer(&self, viewer: &str) -> Vec<cache::ViewedAt> {
+        if self.viewer != viewer {
+            return Vec::new();
+        }
+        self.by_version()
+            .into_iter()
+            .map(|(version, paths)| cache::ViewedAt {
+                head: version.head.clone(),
+                merge_base: version.merge_base.clone(),
+                paths: paths.into_iter().cloned().collect(),
+            })
+            .collect()
+    }
+
+    /// The versions there are, those of the most files first.
+    pub(super) fn versions(&self) -> Vec<Version> {
+        let mut versions: Vec<_> = self.by_version().into_iter().collect();
+        versions.sort_by_key(|(_, paths)| std::cmp::Reverse(paths.len()));
+        versions
+            .into_iter()
+            .map(|(version, _)| version.clone())
+            .collect()
+    }
+
+    fn by_version(&self) -> BTreeMap<&Version, Vec<&RepoPath>> {
+        let mut versions = BTreeMap::<_, Vec<_>>::new();
+        for (path, version) in &self.files {
+            versions.entry(&**version).or_default().push(path);
+        }
+        versions
+    }
+
+    fn of(&self, path: &RepoPath) -> Option<&Arc<Version>> {
+        self.files.get(path)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    fn belong_to(&mut self, viewer: &str) {
+        if self.viewer != viewer {
+            self.files.clear();
+            viewer.clone_into(&mut self.viewer);
+        }
+    }
+
+    // Each says whether it changed anything.
+
+    fn insert(&mut self, path: RepoPath, version: &Arc<Version>) -> bool {
+        self.files.insert(path, Arc::clone(version)).as_ref() != Some(version)
+    }
+
+    fn remove(&mut self, path: &RepoPath) -> bool {
+        self.files.remove(path).is_some()
+    }
+
+    fn retain(&mut self, keep: impl Fn(&RepoPath) -> bool) -> bool {
+        let before = self.files.len();
+        self.files.retain(|path, _| keep(path));
+        self.files.len() != before
+    }
+}
+
+/// How the head under review compares with versions seen before.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Comparisons(BTreeMap<Version, Option<Compared>>);
+
+/// The files that differ between two versions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Compared {
+    /// Files at both heads that differ.
+    head: BTreeSet<RepoPath>,
+    /// What the base changed, under either name a file has there.
+    base: BTreeSet<RepoPath>,
+}
+
+impl Comparisons {
+    /// As if `range` had been compared with the head `seen`, which had the
+    /// merge base `base`.
+    #[cfg(test)]
+    pub(super) fn of(seen: Oid, base: Oid, head: &[&str], based: &[&str]) -> Self {
+        let paths = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| RepoPath::parse(name).unwrap())
+                .collect()
+        };
+        let seen = Version {
+            head: seen,
+            merge_base: base,
+        };
+        let compared = Compared {
+            head: paths(head),
+            base: paths(based),
+        };
+        Self(BTreeMap::from([(seen, Some(compared))]))
+    }
+
+    fn with(&self, seen: &Version) -> Option<&Compared> {
+        self.0.get(seen)?.as_ref()
+    }
+
+    /// Whether `path` is known to be as it was in `seen`.
+    fn unchanged(&self, seen: &Version, path: &RepoPath) -> bool {
+        self.with(seen)
+            .is_some_and(|compared| !compared.head.contains(path))
+    }
+
+    /// Whether the difference from `seen` is what the pull request changed in
+    /// the file since.
+    fn shows(&self, seen: &Version, entry: &DiffEntry) -> bool {
+        self.with(seen).is_some_and(|compared| {
+            compared.head.contains(&entry.path)
+                && !std::iter::once(&entry.path)
+                    .chain(&entry.old_path)
+                    .any(|path| compared.base.contains(path))
+        })
+    }
+}
+
+/// How many earlier versions one load compares its head with.
+const COMPARED_VERSIONS: usize = 8;
+
+/// Compares `loaded` with the versions its files were `seen` at. One that Git
+/// can't read any more, as after a force push long ago, offers nothing: the
+/// whole changes are there to read.
+pub(super) fn compare(
+    git: &dyn crate::repository::PullRequestGit,
+    worktree: &Path,
+    loaded: &mut Loaded,
+    seen: Vec<Version>,
+    cancellation: &CancellationToken,
+) {
+    let range = &loaded.range;
+    let known = &mut loaded.compared.0;
+    for version in seen.into_iter().take(COMPARED_VERSIONS) {
+        if version.head == range.head || known.contains_key(&version) {
+            continue;
+        }
+        let entries = |old, new| git.range_diff_entries(worktree, old, new, cancellation);
+        let read = || {
+            let head = entries(&version.head, &range.head)?;
+            let base = if version.merge_base == range.merge_base {
+                Vec::new()
+            } else {
+                entries(&version.merge_base, &range.merge_base)?
+            };
+            Ok::<_, RepositoryError>(Compared {
+                head: head
+                    .into_iter()
+                    .filter(|entry| entry.old_path.is_none())
+                    .map(|entry| entry.path)
+                    .collect(),
+                base: base
+                    .into_iter()
+                    .flat_map(|entry| [Some(entry.path), entry.old_path])
+                    .flatten()
+                    .collect(),
+            })
+        };
+        let compared = read().ok();
+        known.insert(version, compared);
+    }
+}
+
 /// What the task has yet to send, and how it went so far.
 #[derive(Default)]
 struct Progress {
@@ -340,6 +557,15 @@ impl State {
                 match outcome {
                     ViewedOutcome::Applied => {
                         self.updated.remove(&path);
+                        match &self.range {
+                            Some(range) if sent => {
+                                let now = Arc::new(Version::of(range));
+                                self.seen.insert(path.clone(), &now);
+                            }
+                            _ => {
+                                self.seen.remove(&path);
+                            }
+                        }
                         (sent, ViewedSync::Settled)
                     }
                     // The message may be a local refusal sent before GitHub
@@ -376,18 +602,97 @@ impl State {
         self.cache_dirty = true;
     }
 
-    /// Notes which of `files`, as GitHub just gave them, changed after they
-    /// were marked viewed.
-    pub(super) fn read_updated(&mut self, files: &[crate::github::PullRequestFile]) {
+    /// Notes what GitHub just said of `files`: which changed after they were
+    /// marked viewed, and what was seen of those that are. `reread` says it
+    /// had answered for this head before, and may not have been behind.
+    pub(super) fn read_marks(
+        &mut self,
+        files: &[crate::github::PullRequestFile],
+        loaded: &Loaded,
+        reread: bool,
+    ) {
+        let now = Arc::new(Version::of(&loaded.range));
         for file in files {
             let Ok(path) = RepoPath::parse(&file.path) else {
                 continue;
             };
-            if file.viewer_viewed_state == FileViewedState::Dismissed {
-                self.updated.insert(path);
-            } else {
-                self.updated.remove(&path);
+            // What the person did since says more than a read that may have
+            // been on its way by then.
+            if self.viewed.wanted(&path).is_some() || self.viewed_after_load.contains_key(&path) {
+                continue;
             }
+            match file.viewer_viewed_state {
+                FileViewedState::Viewed => {
+                    let marked_again = self.updated.remove(&path);
+                    // Just after a push GitHub can still say viewed of a file
+                    // that has changed, so what was seen of it stands.
+                    let behind = !reread
+                        && !marked_again
+                        && self
+                            .seen
+                            .of(&path)
+                            .is_some_and(|seen| !loaded.compared.unchanged(seen, &path));
+                    if !behind {
+                        self.cache_dirty |= self.seen.insert(path, &now);
+                    }
+                }
+                FileViewedState::Dismissed => {
+                    if self.seen.of(&path) == Some(&now) {
+                        // It wasn't this version, whichever it was.
+                        self.cache_dirty |= self.seen.remove(&path);
+                    }
+                    self.updated.insert(path);
+                }
+                FileViewedState::Unknown => {
+                    self.updated.remove(&path);
+                }
+                FileViewedState::Unviewed => {
+                    self.updated.remove(&path);
+                    self.cache_dirty |= self.seen.remove(&path);
+                }
+            }
+        }
+    }
+
+    /// Forgets what another account saw, and files no longer in the changes.
+    pub(super) fn keep_seen_of(&mut self, viewer: &str) {
+        self.seen.belong_to(viewer);
+        if !self.seen.is_empty() {
+            let listed: BTreeSet<&RepoPath> =
+                self.files.iter().map(|file| &file.entry.path).collect();
+            self.cache_dirty |= self.seen.retain(|path| listed.contains(path));
+        }
+    }
+
+    /// The head `file` was viewed at, where what it changed since can be shown
+    /// by itself: the base hasn't changed the file too, and no comment is
+    /// being written on a line only the whole changes have.
+    pub(super) fn viewed_head(&self, file: &ReviewFile) -> Option<&Oid> {
+        if !self.updated_since_viewed(file) || self.writes_on_old_line_of(&file.entry.path) {
+            return None;
+        }
+        let seen = self.seen.of(&file.entry.path)?;
+        self.loaded_snapshot
+            .as_ref()?
+            .compared
+            .shows(seen, &file.entry)
+            .then_some(&seen.head)
+    }
+
+    /// Which part of the changes in `path` a viewer comparing `basis` shows,
+    /// where there is a choice.
+    pub fn shown_part(&self, path: &Path, basis: &DiffBasis) -> Option<ShownPart> {
+        let selected = self.selected.as_ref()?;
+        if selected.as_path() != path {
+            return None;
+        }
+        match basis {
+            DiffBasis::PullRequestSince { .. } => Some(ShownPart::SinceViewed),
+            DiffBasis::PullRequest { .. } => {
+                let file = &self.files[self.file_index(selected)?];
+                self.viewed_head(file).map(|_| ShownPart::Whole)
+            }
+            _ => None,
         }
     }
 
@@ -467,4 +772,314 @@ fn refused_mark(path: &RepoPath, viewed: bool, message: &str) -> String {
         path.display(),
         if viewed { "viewed" } else { "not viewed" }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{checkout_ui::test_support::git, test_support::*, tests::open_with};
+    use super::*;
+    use cosmic::iced::widget::text_editor;
+
+    fn oid(digit: &str) -> Oid {
+        Oid::parse(digit.repeat(40)).unwrap()
+    }
+
+    fn marked(name: &str, state: FileViewedState) -> crate::github::PullRequestFile {
+        crate::github::PullRequestFile {
+            viewer_viewed_state: state,
+            ..remote_file(name, false)
+        }
+    }
+
+    /// Pull request 1 at `head` with these files.
+    fn at(head: &str, files: &[(&str, FileViewedState)]) -> Loaded {
+        let mut loaded = loaded(
+            files
+                .iter()
+                .map(|(name, _)| entry(name, ChangeKind::Modified))
+                .collect(),
+            files
+                .iter()
+                .map(|(name, state)| marked(name, *state))
+                .collect(),
+        );
+        loaded.context.head_oid = head.repeat(40);
+        loaded.pull_request.head_ref_oid = head.repeat(40);
+        loaded.range.head = oid(head);
+        loaded
+    }
+
+    /// It once more after a push, which changed `changed` and the base `based`.
+    fn pushed(files: &[(&str, FileViewedState)], changed: &[&str], based: &[&str]) -> Loaded {
+        Loaded {
+            compared: Comparisons::of(oid("a"), oid("c"), changed, based),
+            ..at("d", files)
+        }
+    }
+
+    /// The head the diff that opened last starts from, where it is one the
+    /// file was viewed at; `None` where it is all of the changes.
+    fn opened_since(state: &mut State) -> Option<Oid> {
+        let effects = state.take_effects();
+        let Some(Effect::OpenFile {
+            basis, old_path, ..
+        }) = effects.last()
+        else {
+            panic!("a file opens: {effects:?}");
+        };
+        match basis {
+            DiffBasis::PullRequestSince {
+                number: 1,
+                head,
+                viewed,
+            } => {
+                assert_eq!(*head, oid("d"));
+                assert_eq!(*old_path, None);
+                Some(viewed.clone())
+            }
+            DiffBasis::PullRequest { .. } => None,
+            basis => panic!("not the pull request's: {basis:?}"),
+        }
+    }
+
+    fn select(state: &mut State, name: &str) -> Option<Oid> {
+        drop(state.update(Action::SelectFile(path(name))));
+        opened_since(state)
+    }
+
+    use FileViewedState::{Dismissed, Unviewed, Viewed};
+
+    #[test]
+    fn a_file_changed_since_it_was_viewed_opens_on_what_changed() {
+        let (mut state, _) = state();
+        open_with(&mut state, at("a", &[("a.rs", Viewed), ("b.rs", Viewed)]));
+        assert_eq!(select(&mut state, "a.rs"), None);
+        finish_load(
+            &mut state,
+            pushed(&[("a.rs", Dismissed), ("b.rs", Viewed)], &["a.rs"], &[]),
+        );
+        assert_eq!(
+            opened_since(&mut state),
+            Some(oid("a")),
+            "the file being read follows the push"
+        );
+        let shown = |state: &State, basis: &DiffBasis| state.shown_part(Path::new("a.rs"), basis);
+        let whole = state.range.as_ref().unwrap().basis();
+        let since = DiffBasis::PullRequestSince {
+            number: 1,
+            head: oid("d"),
+            viewed: oid("a"),
+        };
+        assert_eq!(shown(&state, &since), Some(ShownPart::SinceViewed));
+
+        let show = |state: &mut State, whole| {
+            drop(state.update(Action::ShowWhole {
+                path: path("a.rs"),
+                whole,
+            }));
+            opened_since(state)
+        };
+        assert_eq!(show(&mut state, true), None);
+        assert_eq!(shown(&state, &whole), Some(ShownPart::Whole));
+        assert_eq!(select(&mut state, "b.rs"), None, "it is as it was");
+        assert_eq!(select(&mut state, "a.rs"), None, "as it was left");
+        assert_eq!(show(&mut state, false), Some(oid("a")));
+
+        // Viewed again, it still says what is on the screen, and there is
+        // nothing more to offer once that is all of the changes.
+        drop(state.update(Action::ToggleViewed(path("a.rs"))));
+        assert_eq!(shown(&state, &since), Some(ShownPart::SinceViewed));
+        assert_eq!(show(&mut state, true), None);
+        assert_eq!(shown(&state, &whole), None);
+    }
+
+    #[test]
+    fn changes_the_base_made_too_are_shown_whole() {
+        for (changed, based) in [(&["a.rs"][..], &["a.rs"][..]), (&[][..], &[][..])] {
+            let (mut state, _) = state();
+            open_with(&mut state, at("a", &[("a.rs", Viewed)]));
+            finish_load(&mut state, pushed(&[("a.rs", Dismissed)], changed, based));
+            assert_eq!(select(&mut state, "a.rs"), None, "{changed:?} {based:?}");
+        }
+        // Git no longer has the version viewed.
+        let (mut state, _) = state();
+        open_with(&mut state, at("a", &[("a.rs", Viewed)]));
+        finish_load(&mut state, at("d", &[("a.rs", Dismissed)]));
+        assert_eq!(select(&mut state, "a.rs"), None);
+    }
+
+    #[test]
+    fn a_mark_made_here_remembers_the_version_it_was_made_on() {
+        let push = |state: &mut State| {
+            finish_load(state, pushed(&[("a.rs", Dismissed)], &["a.rs"], &[]));
+            select(state, "a.rs")
+        };
+        let mark = |state: &mut State, viewed| {
+            drop(state.update(Action::ToggleViewed(path("a.rs"))));
+            let answer = viewed_answer(state, vec![(path("a.rs"), viewed, ViewedOutcome::Applied)]);
+            drop(state.update(answer));
+        };
+        let (mut state, _) = state();
+        open_with(&mut state, at("a", &[("a.rs", Unviewed)]));
+        mark(&mut state, true);
+        assert_eq!(push(&mut state), Some(oid("a")));
+
+        let (mut state, _) = super::super::test_support::state();
+        open_with(&mut state, at("a", &[("a.rs", Viewed)]));
+        mark(&mut state, false);
+        assert_eq!(push(&mut state), None, "taken back");
+    }
+
+    #[test]
+    fn what_was_viewed_survives_reopening_after_a_push_for_the_same_account() {
+        let (mut state, _) = state();
+        open_with(&mut state, at("a", &[("a.rs", Viewed)]));
+        let kept = state.snapshot().unwrap();
+        kept.validate().unwrap();
+        for (viewer, since) in [("me", Some(oid("a"))), ("someone-else", None)] {
+            let (mut state, _) = super::super::test_support::state();
+            let mut target = target(1);
+            Arc::make_mut(&mut target.pull_request).head_ref_oid = "d".repeat(40);
+            drop(state.update(Action::Open(target)));
+            state.adopt_cache(kept.clone());
+            let mut next = pushed(&[("a.rs", Dismissed)], &["a.rs"], &[]);
+            next.context.viewer = viewer.into();
+            finish_load(&mut state, next);
+            assert_eq!(select(&mut state, "a.rs"), since, "{viewer}");
+        }
+    }
+
+    /// GitHub takes a moment to unmark files after a push.
+    #[test]
+    fn a_mark_github_has_yet_to_take_back_keeps_the_version_viewed() {
+        let (mut state, _) = state();
+        open_with(&mut state, at("a", &[("a.rs", Viewed)]));
+        finish_load(&mut state, pushed(&[("a.rs", Viewed)], &["a.rs"], &[]));
+        assert_eq!(select(&mut state, "a.rs"), None);
+        finish_load(&mut state, pushed(&[("a.rs", Dismissed)], &["a.rs"], &[]));
+        assert_eq!(select(&mut state, "a.rs"), Some(oid("a")));
+        // Marked on GitHub's own page since, it was seen as it is now.
+        finish_load(&mut state, pushed(&[("a.rs", Viewed)], &["a.rs"], &[]));
+        assert_eq!(
+            state.seen.versions(),
+            [Version {
+                head: oid("d"),
+                merge_base: oid("c"),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_comment_on_an_old_line_keeps_all_of_the_changes() {
+        use discussion_ui::Action as Discussion;
+        let (mut state, _) = state();
+        open_with(&mut state, at("a", &[("a.rs", Viewed), ("b.rs", Unviewed)]));
+        assert_eq!(select(&mut state, "a.rs"), None);
+        let line = |file: &str, side| {
+            Discussion::Begin(discussion::Anchor {
+                path: file.into(),
+                side,
+                start_line: 3,
+                line: 3,
+            })
+        };
+        let begin = state.review_action(line("a.rs", crate::github::ReviewDiffSide::Left));
+        drop(state.update(begin));
+        let write = state.review_action(Discussion::Composer(text_editor::Action::Edit(
+            text_editor::Edit::Insert('?'),
+        )));
+        drop(state.update(write));
+        finish_load(
+            &mut state,
+            pushed(&[("a.rs", Dismissed), ("b.rs", Unviewed)], &["a.rs"], &[]),
+        );
+        assert_eq!(opened_since(&mut state), None);
+
+        // Nor does a line of another file take what is written.
+        assert_eq!(select(&mut state, "b.rs"), None);
+        let begin = state.review_action(line("b.rs", crate::github::ReviewDiffSide::Right));
+        drop(state.update(begin));
+        assert_eq!(state.draft_path(), Some("a.rs"));
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("Save or cancel the open comment first.")
+        );
+    }
+
+    #[test]
+    fn the_next_file_after_a_mark_is_one_not_viewed_yet() {
+        let (mut state, _) = state();
+        open_with(
+            &mut state,
+            at(
+                "a",
+                &[("a.rs", Unviewed), ("b.rs", Viewed), ("c.rs", Unviewed)],
+            ),
+        );
+        select(&mut state, "a.rs");
+        drop(state.update(Action::MarkViewedAndAdvance));
+        assert_eq!(state.selected, Some(path("c.rs")));
+        // On a viewed file it only goes on.
+        select(&mut state, "b.rs");
+        drop(state.update(Action::MarkViewedAndAdvance));
+        assert_eq!(state.selected, Some(path("c.rs")));
+        assert!(state.files[1].viewed);
+        drop(state.update(Action::MarkViewedAndAdvance));
+        assert_eq!(state.progress(), (3, 3));
+        assert_eq!(state.selected, Some(path("c.rs")), "nothing is left");
+    }
+
+    #[test]
+    fn versions_are_compared_by_what_each_side_changed() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        git(root, &["init", "--quiet", "--initial-branch=main"]);
+        git(root, &["config", "user.name", "Fixture"]);
+        git(root, &["config", "user.email", "fixture@example.invalid"]);
+        let commit = |files: &[(&str, &str)]| {
+            for (name, text) in files {
+                std::fs::write(root.join(name), text).unwrap();
+            }
+            git(root, &["add", "--all"]);
+            git(root, &["commit", "--quiet", "--message", "Change"]);
+            Oid::parse(git(root, &["rev-parse", "HEAD"])).unwrap()
+        };
+        let base = commit(&[("a.rs", "a\n"), ("b.rs", "b\n"), ("c.rs", "c\n")]);
+        let next_base = commit(&[("b.rs", "base\n")]);
+        git(
+            root,
+            &["checkout", "--quiet", "-b", "change", base.as_str()],
+        );
+        let viewed = commit(&[("a.rs", "one\n"), ("b.rs", "one\n"), ("c.rs", "one\n")]);
+        git(root, &["reset", "--quiet", "--hard", next_base.as_str()]);
+        let head = commit(&[("a.rs", "two\n"), ("b.rs", "two\n"), ("c.rs", "one\n")]);
+
+        let mut loaded = at("d", &[]);
+        loaded.range.head = head.clone();
+        loaded.range.merge_base = next_base;
+        let seen = Version {
+            head: viewed,
+            merge_base: base,
+        };
+        let gone = Version {
+            head: oid("e"),
+            ..seen.clone()
+        };
+        let now = Version::of(&loaded.range);
+        compare(
+            &RepositoryService::system("git"),
+            root,
+            &mut loaded,
+            vec![seen.clone(), gone.clone(), now],
+            &CancellationToken::new(),
+        );
+        let compared = &loaded.compared;
+        let shows = |name| compared.shows(&seen, &entry(name, ChangeKind::Modified));
+        assert!(shows("a.rs"));
+        assert!(!shows("b.rs"), "the base changed it too");
+        assert!(!shows("c.rs"), "it is as it was");
+        assert!(compared.unchanged(&seen, &path("c.rs")));
+        assert!(!compared.unchanged(&gone, &path("c.rs")), "nobody knows");
+        assert_eq!(compared.0.len(), 2, "its own version isn't compared");
+    }
 }

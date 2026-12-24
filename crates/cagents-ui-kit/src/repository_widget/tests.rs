@@ -1318,6 +1318,67 @@ fn commit_only_paths_open_read_only_and_keep_rename_identity_for_retry() {
     );
 }
 
+/// Only the new side of what changed since a file was viewed is the pull
+/// request's, so only its lines take a comment, and Git is asked for it as a
+/// comparison every device's cagents knows.
+#[test]
+fn a_comparison_since_viewed_takes_comments_on_new_lines_only() {
+    use pull_request_review::{Action, test_support as review_support};
+    let card = CardId::new();
+    let (mut runtime, _) = diff_runtime(card);
+    let (mut review, _) = review_support::state();
+    drop(review.update(Action::Open(review_support::target(1))));
+    review_support::finish_load(
+        &mut review,
+        review_support::loaded(
+            vec![review_support::entry("a.rs", ChangeKind::Modified)],
+            vec![],
+        ),
+    );
+    let since = DiffBasis::PullRequestSince {
+        number: 1,
+        head: fixture_oid(1),
+        viewed: fixture_oid(2),
+    };
+    let model = crate::diff_view::build_diff("old\n", "new\n");
+    let offers = |runtime: &mut RepositoryRuntime, basis: DiffBasis| {
+        drop(runtime.update(RepositoryAction::OpenCommittedFile {
+            card,
+            path: RepoPath::parse("a.rs").unwrap(),
+            old_path: None,
+            basis,
+        }));
+        assert!(runtime.reviews_pull_request());
+        let context = DiffReviewContext {
+            card,
+            runtime,
+            review: &review,
+            path: "a.rs",
+            line_counts: DiffReviewContext::line_counts(runtime, &model),
+        };
+        [(Some(1), None), (None, Some(1))].map(|(old, new)| context.line_action(old, new).is_some())
+    };
+    assert_eq!(offers(&mut runtime, since.clone()), [false, true]);
+    let whole = DiffBasis::PullRequest {
+        number: 1,
+        base_ref: ValidatedRefName::parse("refs/heads/main").unwrap(),
+        head: fixture_oid(1),
+        merge_base: fixture_oid(3),
+    };
+    assert_eq!(offers(&mut runtime, whole), [true, true]);
+
+    let request =
+        crate::diff_view::diff_request(Path::new("/repo"), Path::new("a.rs"), &since, None)
+            .unwrap();
+    assert_eq!(
+        request.basis,
+        DiffBasis::CommitToParent {
+            oid: fixture_oid(1),
+            parent: Some(fixture_oid(2)),
+        }
+    );
+}
+
 /// A review surface installs a pull request comparison over a working
 /// file list that knows nothing about it. The comparison is read-only,
 /// keeps its rename identity, survives the status refresh a background

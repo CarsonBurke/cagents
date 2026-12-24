@@ -1908,6 +1908,13 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 old_label: format!("{} ({})", base_ref.short_name(), merge_base.short()),
                 new_label: format!("#{number} ({})", head.short()),
             }),
+            DiffBasis::PullRequestSince { .. } => self.diff(
+                &DiffRequest {
+                    basis: request.basis.to_read(),
+                    ..request.clone()
+                },
+                cancellation,
+            ),
         }
     }
 

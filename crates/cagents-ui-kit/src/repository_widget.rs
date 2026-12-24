@@ -197,7 +197,8 @@ impl RepositoryFile {
             // way the other immutable bases do.
             DiffBasis::MergeBaseToHead { .. }
             | DiffBasis::CommitToParent { .. }
-            | DiffBasis::PullRequest { .. } => true,
+            | DiffBasis::PullRequest { .. }
+            | DiffBasis::PullRequestSince { .. } => true,
         }
     }
 
@@ -213,7 +214,8 @@ impl RepositoryFile {
             DiffBasis::IndexToWorktree => self.unstaged_old_path.as_ref(),
             DiffBasis::MergeBaseToHead { .. }
             | DiffBasis::CommitToParent { .. }
-            | DiffBasis::PullRequest { .. } => None,
+            | DiffBasis::PullRequest { .. }
+            | DiffBasis::PullRequestSince { .. } => None,
         }
         .map(|old| old.path().to_owned())
     }
@@ -362,6 +364,9 @@ pub fn basis_label(basis: &DiffBasis) -> String {
         DiffBasis::PullRequest {
             number, base_ref, ..
         } => format!("#{number} vs {}", base_ref.short_name()),
+        DiffBasis::PullRequestSince { number, viewed, .. } => {
+            format!("#{number} since you viewed {}", viewed.short())
+        }
     }
 }
 
@@ -387,7 +392,7 @@ fn basis_choice(basis: &DiffBasis) -> Option<BasisChoice> {
         DiffBasis::CommitToParent { .. } => {
             Some(BasisChoice::Committed(CommittedChoice::LastCommit))
         }
-        DiffBasis::PullRequest { .. } => None,
+        DiffBasis::PullRequest { .. } | DiffBasis::PullRequestSince { .. } => None,
     }
 }
 

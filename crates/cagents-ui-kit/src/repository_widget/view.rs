@@ -1234,8 +1234,58 @@ fn selected_file_view<'a>(
 ) -> Element<'a, RepositoryAction> {
     match runtime.source_surface {
         SourceSurface::Editor => editor_surface(card, runtime, tab),
-        SourceSurface::Diff => diff_surface(card, runtime, review),
+        SourceSurface::Diff => {
+            let surface = diff_surface(card, runtime, review);
+            match review.and_then(|review| shown_part_strip(card, runtime, review)) {
+                Some(strip) => widget::column::with_children([strip, surface]).into(),
+                None => surface,
+            }
+        }
     }
+}
+
+/// Says that a file under review was viewed before, and which of its changes
+/// are shown, with the way to the others.
+fn shown_part_strip<'a>(
+    card: CardId,
+    runtime: &RepositoryRuntime,
+    review: &crate::pull_request_review::State,
+) -> Option<Element<'a, RepositoryAction>> {
+    use crate::pull_request_review::{Action, ShownPart};
+    let path = &runtime.selected.as_ref()?.path;
+    let (said, offer, whole) = match review.shown_part(path, &runtime.diff_basis)? {
+        ShownPart::SinceViewed => (
+            "Showing only what changed since you viewed this file.",
+            "Show all changes",
+            true,
+        ),
+        ShownPart::Whole => (
+            "Changed since you viewed it.",
+            "Show only what changed",
+            false,
+        ),
+    };
+    let action = Action::ShowWhole {
+        path: RepoPath::parse(path).ok()?,
+        whole,
+    };
+    Some(
+        widget::container(
+            widget::row::with_children([
+                crate::design::caption(said).into(),
+                crate::ui_controls::button::secondary(offer)
+                    .compact()
+                    .on_press(RepositoryAction::Review { card, action })
+                    .into(),
+            ])
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .wrap(),
+        )
+        .padding([space::XS, crate::design::TOOLBAR_INSET])
+        .width(Length::Fill)
+        .into(),
+    )
 }
 
 pub(super) fn local_file_error_detail(path: &Path, error: impl std::fmt::Display) -> String {
@@ -3063,7 +3113,7 @@ pub(super) fn diff_model_view<'a>(
                     runtime,
                     review,
                     path,
-                    line_counts: model.line_counts,
+                    line_counts: DiffReviewContext::line_counts(runtime, model),
                 })
             });
             // Only mounted rows and the sparse set of previously measured
@@ -3077,7 +3127,7 @@ pub(super) fn diff_model_view<'a>(
                     };
                     context.is_some_and(|ctx| {
                         let (old, new) = diff_row_lines(model, runtime.diff_mode, row);
-                        ctx.review.has_annotation(ctx.path, old, new, false)
+                        ctx.has_annotation(old, new)
                     })
                 })
                 .map(|(row, height)| (*row, *height))
@@ -3104,7 +3154,8 @@ pub(super) fn diff_model_view<'a>(
                             );
                             ctx.review.discussions_within(
                                 ctx.path,
-                                first.0.unwrap_or(0)..=last.0.unwrap_or(0),
+                                ctx.old_line(first.0).unwrap_or(0)
+                                    ..=ctx.old_line(last.0).unwrap_or(0),
                                 first.1.unwrap_or(0)..=last.1.unwrap_or(0),
                             )
                         });
@@ -3166,9 +3217,7 @@ pub(super) fn diff_model_view<'a>(
                     Some(hunk) => hunk_controls(card, runtime, hunk, code, typography),
                     None => code,
                 };
-                if let Some(ctx) =
-                    context.filter(|ctx| ctx.review.has_annotation(ctx.path, old, new, false))
-                {
+                if let Some(ctx) = context.filter(|ctx| ctx.has_annotation(old, new)) {
                     slots.push((children.len(), Some((index, rows.code_height(index)))));
                     children.push(
                         widget::column::with_children([code, ctx.annotation(old, new, false)])
@@ -3380,6 +3429,27 @@ pub(super) struct DiffReviewContext<'a> {
 }
 
 impl<'a> DiffReviewContext<'a> {
+    /// How many lines of each side can hold a comment. GitHub knows a file's
+    /// old lines as the base has them, which a comparison with the version
+    /// viewed before doesn't show: their discussions go above the diff.
+    pub(super) fn line_counts(runtime: &RepositoryRuntime, model: &DiffModel) -> [usize; 2] {
+        let [old, new] = model.line_counts;
+        match runtime.diff_basis {
+            DiffBasis::PullRequestSince { .. } => [0, new],
+            _ => [old, new],
+        }
+    }
+
+    /// `line` of the old side, if it can hold a comment.
+    fn old_line(self, line: Option<u32>) -> Option<u32> {
+        line.filter(|_| self.line_counts[0] > 0)
+    }
+
+    fn has_annotation(self, old: Option<u32>, new: Option<u32>) -> bool {
+        self.review
+            .has_annotation(self.path, self.old_line(old), new, false)
+    }
+
     pub(super) fn annotation(
         self,
         old: Option<u32>,
@@ -3389,7 +3459,8 @@ impl<'a> DiffReviewContext<'a> {
         let annotation = if leading {
             self.review.leading_annotation(self.path, self.line_counts)
         } else {
-            self.review.annotation(self.path, old, new, false)
+            self.review
+                .annotation(self.path, self.old_line(old), new, false)
         };
         annotation.map(move |action| RepositoryAction::Review {
             card: self.card,
@@ -3410,7 +3481,7 @@ impl<'a> DiffReviewContext<'a> {
         let (side, line) = if let Some(line) = new {
             (ReviewDiffSide::Right, line)
         } else {
-            (ReviewDiffSide::Left, old?)
+            (ReviewDiffSide::Left, self.old_line(old)?)
         };
         let anchor = crate::pull_request_review::discussion::Anchor {
             path: self.path.to_owned(),

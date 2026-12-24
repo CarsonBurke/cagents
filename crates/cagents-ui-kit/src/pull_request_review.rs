@@ -105,6 +105,7 @@ mod merging;
 pub mod request_ui;
 mod stewarding;
 mod viewed;
+pub use viewed::ShownPart;
 
 /// Indent per tree level, matching the sidebar's file tree.
 const TREE_INDENT: u16 = 12;
@@ -202,6 +203,8 @@ pub struct Loaded {
     pub discussion_stamp: Option<String>,
     /// Whether it can be merged and what stands against that, if GitHub said.
     pub merging: Option<crate::github::merging::Standing>,
+    /// How this head compares with the earlier ones its files were viewed at.
+    pub compared: viewed::Comparisons,
 }
 
 /// The state of the load that owns the file list.
@@ -375,8 +378,13 @@ pub enum Action {
         directory: RepoPath,
         viewed: bool,
     },
-    /// Marks the selected file viewed and moves to the next one.
-    ToggleViewedAndAdvance,
+    /// Marks the selected file viewed and moves to the next one that isn't.
+    MarkViewedAndAdvance,
+    /// Shows all of a file's changes, or only those since it was viewed.
+    ShowWhole {
+        path: RepoPath,
+        whole: bool,
+    },
     ViewedApplied {
         sending: u64,
         /// The pull request the marks are on, which may have been left.
@@ -938,6 +946,10 @@ pub struct State {
     viewed_after_load: BTreeMap<RepoPath, (bool, ViewedSync)>,
     /// Files whose viewed mark GitHub took back because they changed since.
     updated: BTreeSet<RepoPath>,
+    /// What was seen of each file marked viewed.
+    seen: viewed::Seen,
+    /// Updated files whose whole changes were asked for all the same.
+    show_whole: BTreeSet<RepoPath>,
     load: LoadState,
     /// True while a refresh runs behind an already listed set of files.
     refreshing: bool,
@@ -1022,6 +1034,7 @@ impl State {
         }
         self.restore_drafts(snapshot.drafts.clone(), snapshot.drafts_version.clone());
         self.restore_selection = snapshot.selected.clone();
+        self.seen = viewed::Seen::restored(&snapshot.viewer, &snapshot.viewed_at);
         // The row the review was opened from may have come without it.
         if let Some(target) = &mut self.target
             && target.pull_request.body.is_none()
@@ -1079,6 +1092,7 @@ impl State {
         };
         Some(cache::Snapshot {
             key,
+            viewed_at: self.seen.of_viewer(&viewer),
             viewer,
             pull_request,
             range: range.clone(),
@@ -1223,6 +1237,8 @@ impl State {
             left_viewed: Vec::new(),
             viewed_after_load: BTreeMap::new(),
             updated: BTreeSet::new(),
+            seen: viewed::Seen::default(),
+            show_whole: BTreeSet::new(),
             load: LoadState::Idle,
             refreshing: false,
             context: None,
@@ -2109,7 +2125,22 @@ impl State {
                 let indices = self.files_under(&directory);
                 self.set_viewed(indices, viewed)
             }
-            Action::ToggleViewedAndAdvance => {
+            Action::ShowWhole { path, whole } => {
+                let Some(index) = self
+                    .file_index(&path)
+                    .filter(|_| self.selected.as_ref() == Some(&path))
+                else {
+                    return ActionTask::none();
+                };
+                if whole {
+                    self.show_whole.insert(path);
+                } else {
+                    self.show_whole.remove(&path);
+                }
+                self.emit_open(index);
+                ActionTask::none()
+            }
+            Action::MarkViewedAndAdvance => {
                 if self.context.is_none() {
                     return ActionTask::none();
                 }
@@ -2125,11 +2156,8 @@ impl State {
                     self.pages.hydrate_all = true;
                     return ActionTask::none();
                 }
-                let viewed = !self.files[index].viewed;
-                let task = self.set_viewed(vec![index], viewed);
-                if viewed {
-                    self.step_file(1);
-                }
+                let task = self.set_viewed(vec![index], true);
+                self.next_unviewed();
                 task
             }
             Action::ViewedApplied {
@@ -2713,6 +2741,8 @@ impl State {
         self.range = None;
         self.files.clear();
         self.updated.clear();
+        self.seen = viewed::Seen::default();
+        self.show_whole.clear();
         self.pages = file_pages::Pages::default();
         self.file_scroll_id = widget::Id::unique();
         self.reveal_row = None;
@@ -2895,6 +2925,7 @@ impl State {
         let api = Arc::clone(&self.api);
         let git = self.git.clone();
         let previous = self.loaded_snapshot.clone();
+        let seen = self.seen.versions();
         ActionTask::perform(
             async move {
                 let result = tokio::task::spawn_blocking(move || {
@@ -2905,7 +2936,16 @@ impl State {
                         previous.as_deref(),
                         &cancellation,
                     );
-                    result.map(Arc::new)
+                    result.map(|mut loaded| {
+                        viewed::compare(
+                            git.as_ref(),
+                            &target.worktree,
+                            &mut loaded,
+                            seen,
+                            &cancellation,
+                        );
+                        Arc::new(loaded)
+                    })
                 })
                 .await
                 .unwrap_or_else(|error| Err(format!("review load task failed: {error}")));
@@ -2976,7 +3016,8 @@ impl State {
             self.pages.error = None;
         }
         self.files = join_files(&loaded.entries, &loaded.files);
-        self.read_updated(&loaded.files.files);
+        self.keep_seen_of(&loaded.context.viewer);
+        self.read_marks(&loaded.files.files, loaded, !authority_changed);
         if loaded.next_file_cursor.is_some() {
             let known: BTreeSet<&str> = loaded
                 .files
@@ -3151,11 +3192,27 @@ impl State {
         let Some(range) = &self.range else {
             return;
         };
-        let entry = &self.files[index].entry;
-        self.effects.push(Effect::OpenFile {
-            path: entry.path.clone(),
-            old_path: entry.old_path.clone(),
-            basis: range.basis(),
+        let file = &self.files[index];
+        let path = file.entry.path.clone();
+        let since = self
+            .viewed_head(file)
+            .filter(|_| !self.show_whole.contains(&path));
+        self.effects.push(match since {
+            Some(viewed) => Effect::OpenFile {
+                path,
+                // It had this name when it was viewed.
+                old_path: None,
+                basis: DiffBasis::PullRequestSince {
+                    number: range.number,
+                    head: range.head.clone(),
+                    viewed: viewed.clone(),
+                },
+            },
+            None => Effect::OpenFile {
+                path,
+                old_path: file.entry.old_path.clone(),
+                basis: range.basis(),
+            },
         });
     }
 
@@ -5246,6 +5303,7 @@ fn load_review(
         entries,
         discussion_stamp,
         merging,
+        compared: viewed::Comparisons::default(),
     })
 }
 
@@ -5622,6 +5680,7 @@ pub mod test_support {
         Loaded {
             discussion_stamp: None,
             merging: None,
+            compared: viewed::Comparisons::default(),
             pull_request: pull_request(1),
             context: ReviewContext {
                 pull_request_id: "PR_1".into(),

@@ -1027,7 +1027,10 @@ impl State {
                 }
                 let authority = self.authority().expect("loaded review authority");
                 if let Some(composer) = &mut self.discussion.composer {
-                    if matches!(composer.destination, Destination::Line(_))
+                    // What is written about one file can't become a comment
+                    // on another, where it would be out of sight.
+                    if matches!(&composer.destination, Destination::Line(open)
+                        if open.path == anchor.path || composer.content.text().trim().is_empty())
                         && discussion::same_identity(
                             &composer.authority.context,
                             &authority.context,
@@ -2118,6 +2121,15 @@ impl State {
                     .any(|comment| comment.id.as_ref() == Some(id))
             }),
         }
+    }
+
+    /// Whether a comment is being written on a line `path` had before.
+    pub(super) fn writes_on_old_line_of(&self, path: &RepoPath) -> bool {
+        self.discussion.composer.as_ref().is_some_and(|composer| {
+            matches!(&composer.destination, Destination::Line(anchor)
+                if anchor.side == crate::github::ReviewDiffSide::Left
+                    && anchor.path == path.display())
+        })
     }
 
     pub fn annotation_revision(&self) -> (u64, u64) {
