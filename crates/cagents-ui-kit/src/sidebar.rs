@@ -1482,6 +1482,17 @@ impl SidebarProject {
         })
     }
 
+    /// Whether an open pull request merges into `branch`.
+    pub fn pull_requests_target(&self, branch: &str) -> bool {
+        self.pull_requests.iter().any(|pull_request| {
+            pull_request.base_ref == branch
+                && matches!(
+                    pull_request.state,
+                    Some(WorktreePullRequestState::Open | WorktreePullRequestState::Draft)
+                )
+        })
+    }
+
     /// Whether one of this project's worktrees has a pull request still
     /// open, whose checks and review can change without anything here
     /// noticing.
