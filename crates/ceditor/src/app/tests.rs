@@ -324,6 +324,7 @@ fn ceditor_checkout_rejects_inflight_same_head_review_identity_changes() {
                 branch: ValidatedBranchName::parse("main").unwrap(),
                 head_repository: repository.clone(),
                 head_branch: ValidatedBranchName::parse("main").unwrap(),
+                head_branch_deleted: false,
                 expected_head: head.clone(),
                 remote: "origin".into(),
                 tracking: PrCheckoutTracking::ReadOnly,

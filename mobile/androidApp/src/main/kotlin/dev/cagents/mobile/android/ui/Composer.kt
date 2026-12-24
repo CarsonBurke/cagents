@@ -98,11 +98,11 @@ internal fun Composer(
     val controls = state.controls?.takeIf { caps.can(Feature.QueueControl) }
     val modes = busyModes(controls)
     val text = watch.text
-    val images = watch.images
-    val files = watch.files
+    val images = watch.attached.images
+    val files = watch.attached.files
     val sending = watch.sending
-    val preparing = watch.preparing > 0
-    val readingFiles = watch.preparingFiles > 0
+    val preparing = watch.attached.preparing > 0
+    val readingFiles = watch.attached.preparingFiles > 0
     val commands = caps.can(Feature.SlashCommands)
     // A second tap meant for Send, where Stop takes its place once the text
     // clears, mustn't interrupt the turn it just steered.
@@ -194,13 +194,13 @@ internal fun Composer(
             Hint("Commands run when this turn ends")
         }
         if (images.isNotEmpty() || preparing) {
-            PhotoStrip(images, watch.preparing, removable = !sending, onRemove = watch::remove)
+            PhotoStrip(images, watch.attached.preparing, removable = !sending, onRemove = watch.attached::remove)
         }
         if (images.isNotEmpty() && !canAttach && connected) {
             Hint(if (images.size == 1) "This chat can’t take a photo now. Remove it to send." else "This chat can’t take photos now. Remove them to send.")
         }
         if (files.isNotEmpty() || readingFiles) {
-            FileStrip(files, watch.preparingFiles, removable = !sending, onRemove = watch::remove)
+            FileStrip(files, watch.attached.preparingFiles, removable = !sending, onRemove = watch.attached::remove)
         }
         if (files.isNotEmpty() && !canAttachFiles && connected) {
             val outdated = caps.updateFor(Feature.AttachFiles)
@@ -214,7 +214,7 @@ internal fun Composer(
         }
         if (loadedCommand && !sending) Hint("Send photos and files with a message, not a command.")
         watch.filesSent?.let { SendingFiles(it, onCancel = watch::cancelSending) }
-        watch.attachError?.let { Note(it, error = true, onDismiss = watch::dismissAttachError) }
+        watch.attached.error?.let { Note(it, error = true, onDismiss = watch.attached::dismissError) }
         DictationStatus(dictating)
         Row(verticalAlignment = Alignment.Bottom) {
             if (more) {

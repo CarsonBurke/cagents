@@ -73,6 +73,8 @@ const BUNDLED: &[&str] = &[
     "65e5db57eb19910fcdf75d8f38ff288113c4d4ba5d388d8d03dd3b8fb0d89d23",
     // #7498: `work show` says which session holds a pull request.
     "53976c4b37868ff1cedd6f8cfaa2ce1559df3dfd176897537dc21a8d321e45f5",
+    // The last answer shows the result, with pictures of a visible change.
+    "afc4f004d39feb54edc41d2916148d603b20f229fd703d1f3b62fcd8520f5073",
 ];
 
 /// Antigravity's plugin that gives an agent in a cagents terminal its

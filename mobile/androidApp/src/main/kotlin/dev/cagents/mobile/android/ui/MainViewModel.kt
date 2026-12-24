@@ -30,6 +30,9 @@ import dev.cagents.mobile.client.ConnectionLost
 import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.HistorySearch
 import dev.cagents.mobile.client.DefaultChoice
+import dev.cagents.mobile.client.LocalClock
+import dev.cagents.mobile.client.defaultMade
+import dev.cagents.mobile.client.undone
 import dev.cagents.mobile.client.LimitWaits
 import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.client.RequestFailed
@@ -65,6 +68,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.Dispatchers
@@ -624,6 +628,8 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
 
     suspend fun readDetail(request: Call.ReadDetail) = controller.readDetail(request)
 
+    /** Held while an image of a transcript is on its way from the computer. */
+    internal val readingImage = Mutex()
 
     fun interrupt(session: String) = change { controller.interrupt(session) }
 
@@ -722,6 +728,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
         NewWorkRun(
             sheet = target.sheet,
             keeper = DraftKeeper(drafts, settings.value.computer, target.draft, viewModelScope),
+            drafts = drafts,
             scope = viewModelScope,
             starter = WorkStarter(controller, { UUID.randomUUID().toString() }, kept?.memory ?: StartMemory()),
             restoredError = kept?.error,
@@ -827,12 +834,29 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
                 ?: AccountsReading(viewModelScope, controller::setDefaultAccount, controller::readAccounts).also { accounts = changes to it }
         }
 
-    /** Has new agents start as [choice] says. */
-    internal fun chooseDefault(choice: DefaultChoice) {
+    /** Has new agents start as [choice] says, and says so, with a way to [undo][undoable] it. */
+    internal fun chooseDefault(choice: DefaultChoice, clock: LocalClock, undoable: Boolean = true) {
         val reading = accountsReading
-        act(explain = { e ->
+        var made = false
+        val undo = {
+            val back = reading.shown.value.accounts?.let(choice::undone)
+            when {
+                // Another computer shows by now, whose accounts aren't these.
+                reading !== accountsReading || back == null ->
+                    _messages.trySend(ShortMessage("Couldn't undo that: the accounts may have changed since. Choose the account in Usage."))
+                else -> chooseDefault(back, clock, undoable = false)
+            }
+            Unit
+        }
+        act(onSuccess = {
+            if (made) {
+                _messages.trySend(ShortMessage(defaultMade(choice, computer(), clock), undo = undo.takeIf { undoable }))
+            } else if (!undoable) {
+                _messages.trySend(ShortMessage("Couldn't undo that while another choice is being saved. Choose the account in Usage."))
+            }
+        }, explain = { e ->
             if (mayHaveBeenDone(e)) "The answer was lost, so the default account may have changed. Look at which one it is before you choose again." else explain(e)
-        }) { reading.choose(choice) }
+        }) { made = reading.choose(choice) }
     }
 
     /** Follows how [session]'s conversation goes on once it ran out of usage. A change asked for is seen through, whatever shows meanwhile. */

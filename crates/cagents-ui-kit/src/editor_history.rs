@@ -14,7 +14,10 @@
 //! completion, discarding unsaved edits — is a step of its own.
 //!
 //! Memory is bounded per document by both the number of steps and the bytes
-//! they retain; the oldest steps are forgotten first.
+//! they retain; the oldest steps are forgotten first. One step too large for
+//! the whole byte budget, such as taking in a large file rewritten on disk,
+//! is kept beside it, so typing afterwards doesn't cost the reader the text
+//! that step replaced.
 //!
 //! A step may also carry *effects*: changes the document's owner made beside
 //! its text, such as taking an attachment off a draft, which undo reverses
@@ -200,6 +203,9 @@ pub struct History<E = ()> {
     open: bool,
     /// Bytes retained by both stacks, as [`Transaction::bytes`] counts them.
     bytes: usize,
+    /// Bytes of the one step kept although it alone exceeds the byte budget,
+    /// which the other steps then have to themselves; zero without one.
+    oversize: usize,
     max_transactions: usize,
     max_bytes: usize,
 }
@@ -224,6 +230,7 @@ impl<E> History<E> {
             redo: Vec::new(),
             open: false,
             bytes: 0,
+            oversize: 0,
             max_transactions: max_transactions.max(1),
             max_bytes,
         }
@@ -298,6 +305,7 @@ impl<E> History<E> {
         self.redo.clear();
         self.open = false;
         self.bytes = 0;
+        self.oversize = 0;
     }
 
     /// Records one edit that has just been applied to the buffer.
@@ -321,11 +329,12 @@ impl<E> History<E> {
         {
             let previous_bytes = last.bytes();
             if coalesce(last, &change, kind, now) {
-                self.bytes = self.bytes - previous_bytes + last.bytes();
+                let bytes = last.bytes();
                 last.after_revision = after_revision;
                 last.after = after;
                 last.last_edit = now;
-                self.enforce_limits();
+                self.bytes = self.bytes - previous_bytes + bytes;
+                self.admit(bytes);
                 return;
             }
         }
@@ -452,31 +461,64 @@ impl<E> History<E> {
     }
 
     fn push(&mut self, transaction: Transaction<E>, open: bool) {
-        self.bytes += transaction.bytes();
+        let bytes = transaction.bytes();
+        self.bytes += bytes;
         self.undo.push_back(transaction);
         self.open = open;
-        self.enforce_limits();
+        self.admit(bytes);
     }
 
     fn drop_redo(&mut self) {
+        let mut dropped_oversize = false;
         for transaction in self.redo.drain(..) {
-            self.bytes -= transaction.bytes();
+            let bytes = transaction.bytes();
+            self.bytes -= bytes;
+            dropped_oversize |= bytes > self.max_bytes;
         }
+        if dropped_oversize {
+            self.find_oversize();
+        }
+    }
+
+    /// Makes room for the newest step, which now takes `bytes`.
+    fn admit(&mut self, bytes: usize) {
+        if bytes > self.max_bytes {
+            self.oversize = bytes;
+        }
+        self.enforce_limits();
     }
 
     /// Forgets the oldest steps until the history fits its budget. The
     /// newest step is always kept, however large: the edit the user just
-    /// made is the one they are most likely to want back.
+    /// made is the one they are most likely to want back. The newest step
+    /// larger than the whole budget is kept too, beside it, until it is among
+    /// the steps the later ones push out.
     fn enforce_limits(&mut self) {
         while self.undo.len() > 1
             && (self.undo.len() + self.redo.len() > self.max_transactions
-                || self.bytes > self.max_bytes)
+                || self.bytes > self.max_bytes.saturating_add(self.oversize))
         {
             let Some(oldest) = self.undo.pop_front() else {
                 break;
             };
-            self.bytes -= oldest.bytes();
+            let bytes = oldest.bytes();
+            self.bytes -= bytes;
+            if bytes > self.max_bytes {
+                self.find_oversize();
+            }
         }
+    }
+
+    /// Finds the newest oversize step again, once one was forgotten.
+    fn find_oversize(&mut self) {
+        // The first step to redo is the newest one made.
+        self.oversize = self
+            .redo
+            .iter()
+            .chain(self.undo.iter().rev())
+            .map(Transaction::bytes)
+            .find(|bytes| *bytes > self.max_bytes)
+            .unwrap_or(0);
     }
 }
 
@@ -676,7 +718,8 @@ impl Excerpt {
         excerpt
     }
 
-    fn from_native_text(text: String, endings: &[usize]) -> Self {
+    /// `text` split at `endings`, the offsets just after each native ending.
+    pub fn from_native_text(text: String, endings: &[usize]) -> Self {
         let mut lines = Vec::with_capacity(endings.len() + 1);
         let mut start = 0;
         for &end in endings {
@@ -1407,6 +1450,56 @@ mod tests {
         model.edit(&mut history, 0, 0, "big paste", EditKind::Other, now);
         assert_eq!(undo_all(&mut history, &mut model), 1);
         assert_eq!(model.text, "");
+    }
+
+    /// #4339: a large file rewritten on disk is one step larger than the
+    /// whole budget, and the next keystroke must not cost it.
+    #[test]
+    fn typing_after_an_oversize_step_keeps_it() {
+        let now = Instant::now();
+        let budget = 3 * (TRANSACTION_OVERHEAD + std::mem::size_of::<TextChange>()) + 64;
+        let mut history = History::with_limits(usize::MAX, budget);
+        let mut model = Model::new("mine");
+        let reloaded = "x".repeat(4 * budget);
+        model.edit(&mut history, 0, 4, &reloaded, EditKind::Other, now);
+        for word in ["1 ", "2 ", "3 "] {
+            model.type_text(&mut history, word, now);
+            history.seal();
+        }
+        assert_eq!(undo_all(&mut history, &mut model), 4);
+        assert_eq!(model.text, "mine");
+        // Undone, it still counts beside the budget rather than against it.
+        while matches!(history.redo(&mut model), Replay::Applied) {}
+        assert_eq!(model.text, format!("{reloaded}1 2 3 "));
+
+        // It is forgotten in its turn, and its allowance with it.
+        for word in ["4 ", "5 ", "6 ", "7 "] {
+            model.type_text(&mut history, word, now);
+            history.seal();
+        }
+        assert_eq!(history.oversize, 0);
+        assert!(history.bytes <= budget);
+        undo_all(&mut history, &mut model);
+        assert!(model.text.starts_with(&reloaded));
+    }
+
+    /// Only one oversize step is kept, so rewriting a large file again and
+    /// again doesn't add a copy each time.
+    #[test]
+    fn a_newer_oversize_step_replaces_the_older_one() {
+        let now = Instant::now();
+        let mut history = History::with_limits(usize::MAX, 1024);
+        let mut model = Model::new("");
+        for letter in ["a", "b", "c"] {
+            let length = model.text.len();
+            let text = letter.repeat(4096);
+            model.edit(&mut history, 0, length, &text, EditKind::Other, now);
+        }
+        assert_eq!(undo_all(&mut history, &mut model), 1);
+        assert_eq!(model.text, "b".repeat(4096));
+        // Dropping it from the redo steps gives its allowance back.
+        model.type_text(&mut history, "typed", now);
+        assert_eq!(history.oversize, 0);
     }
 
     #[test]

@@ -46,6 +46,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -96,33 +97,54 @@ import dev.cagents.mobile.protocol.ToolStatus
 /**
  * One transcript item read in full: a message, an answer, a thought, a
  * delivery or an image. A step of work is one line until opened (see
- * [StepRow]). Without [onDetail], nothing opens; given [updateOn], the
- * computer whose cagents is too old to serve details, the item says so
- * where they would open.
+ * [StepRow]). What opens, and what says that the computer's cagents is too
+ * old to open it, is [context]'s to say.
  */
 @Composable
-internal fun TranscriptItem(
-    item: Item,
-    onDetail: ((TranscriptDetail) -> Unit)? = null,
-    streaming: Boolean = false,
-    updateOn: String? = null,
-) {
-    val hint = updateOn?.takeIf { onDetail == null }?.let { updateHint(item.body, it) }
+internal fun TranscriptItem(item: Item, context: TimelineContext) {
+    val onDetail = context.onDetail
+    val hint = context.updateOn?.takeIf { onDetail == null }?.let { updateHint(item.body, it) }
     if (item.isBlankThinking) return
     when (val body = item.body) {
         is ItemBody.Text -> when {
             item.role == Role.User -> UserMessage(item.id, body.text)
             body.thinking -> Thinking(item.id, body.text)
             item.role == Role.System -> SystemLine(body.text)
-            else -> AssistantText(body, finished = !streaming)
+            else -> AssistantText(item, body, context)
         }
         is ItemBody.Command, is ItemBody.Changes, is ItemBody.WebSearch, is ItemBody.Tool ->
-            StepRow(item, TimelineContext(onDetail, updateOn, null))
-        is ItemBody.Image -> ImageRow(item.id, body, onDetail, hint)
+            StepRow(item, context)
+        is ItemBody.Image -> {
+            val pictures = context.picturesOf(item)
+            if (pictures != null && pictures.pictures.isNotEmpty()) {
+                SentPicture(pictures, body.description, sent = item.role == Role.User)
+            } else {
+                ImageRow(item.id, body, onDetail, hint)
+            }
+        }
         is ItemBody.Delivery -> Delivery(item.id, body)
         is ItemBody.Unknown -> SystemLine("Something this app can't show yet (${body.kind.ifBlank { "unknown" }})")
     }
 }
+
+/** The pictures [item] shows; null on a computer too old to say. */
+@Composable
+private fun TimelineContext.picturesOf(item: Item): ItemPictures? =
+    remember(item.id, item.pictures, pictures) { pictures?.let { ItemPictures(item.id, item.pictures, it) } }
+
+/** A picture the person [sent], at the end edge as their messages are; smaller than an answer's, which they haven't seen yet. */
+@Composable
+private fun SentPicture(pictures: ItemPictures, description: String, sent: Boolean) {
+    Box(
+        Modifier.fillMaxWidth().padding(start = if (sent) 48.dp else 16.dp, end = if (sent) 12.dp else 16.dp, top = 6.dp, bottom = 6.dp),
+        contentAlignment = if (sent) Alignment.CenterEnd else Alignment.CenterStart,
+    ) {
+        OwnPicture(pictures, description, room = SENT_PICTURE, tallest = SENT_PICTURE)
+    }
+}
+
+/** The most a picture the person sent takes either way, in dp. */
+private const val SENT_PICTURE = 240f
 
 /** A name that ends as a file's does, though not a picture's. */
 private val otherFile = Regex("""\.(?!(?:png|jpe?g|gif|webp|bmp|heic|avif|svg|tiff?)$)[a-z0-9]{1,8}$""", RegexOption.IGNORE_CASE)
@@ -174,7 +196,8 @@ private fun ImageRow(id: String, body: ItemBody.Image, onDetail: ((TranscriptDet
  * full; and where more is saved on the computer, the way to read it.
  */
 @Composable
-internal fun StepDetail(item: Item, onDetail: ((TranscriptDetail) -> Unit)?, hint: String?) {
+internal fun StepDetail(item: Item, context: TimelineContext, hint: String?) {
+    val onDetail = context.onDetail
     when (val body = item.body) {
         is ItemBody.Command -> {
             if (body.label.isNotBlank() && body.label != body.command) {
@@ -242,10 +265,23 @@ internal fun StepDetail(item: Item, onDetail: ((TranscriptDetail) -> Unit)?, hin
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        is ItemBody.Image -> {
+            val pictures = context.picturesOf(item)
+            if (pictures != null && pictures.pictures.isNotEmpty()) {
+                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    OwnPicture(pictures, body.description, room = maxWidth.value, tallest = STEP_PICTURE)
+                }
+            } else if (hint == null) {
+                ImageRow(item.id, body, onDetail, null)
+            }
+        }
         else -> Unit
     }
     hint?.let { UpdateHint(it) }
 }
+
+/** The tallest a picture an agent's tool returned is drawn in its opened step, in dp. */
+private const val STEP_PICTURE = 360f
 
 private fun outputCaption(exitCode: Int?): String = if (exitCode != null && exitCode != 0) "Output · exit $exitCode" else "Output"
 
@@ -314,19 +350,27 @@ private fun UserMessage(id: String, text: String) {
 private const val USER_FOLD_LINES = 12
 
 @Composable
-private fun AssistantText(body: ItemBody.Text, finished: Boolean) {
+private fun AssistantText(item: Item, body: ItemBody.Text, context: TimelineContext) {
     val quiet = body.commentary
-    MarkdownText(
-        body.text,
-        finished = finished,
-        appendOrigin = body.appendOrigin,
-        style = if (quiet) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge,
-        color = if (quiet) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-    )
+    Column {
+        MarkdownText(
+            body.text,
+            finished = item.id != context.streaming,
+            pictures = context.picturesOf(item),
+            appendOrigin = body.appendOrigin,
+            style = if (quiet) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge,
+            color = if (quiet) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+        )
+        context.noPictures?.let { hint ->
+            if (remember(body.text) { namesPicture(body.text) }) {
+                Box(Modifier.padding(horizontal = 16.dp)) { UpdateHint(hint) }
+            }
+        }
+    }
 }
 
-/** [text] set as Markdown, as an answer is; [finished] once no more of it is coming. */
+/** [text] set as Markdown, as an answer is, with its [pictures] where it names them; [finished] once no more of it is coming. */
 @Composable
 internal fun MarkdownText(
     text: String,
@@ -335,9 +379,15 @@ internal fun MarkdownText(
     style: TextStyle = MaterialTheme.typography.bodyLarge,
     color: Color = MaterialTheme.colorScheme.onSurface,
     appendOrigin: Any? = null,
+    pictures: ItemPictures? = null,
 ) {
     val markdown = remember { IncrementalMarkdown() }
-    MarkdownBlocks(remember(text, finished, appendOrigin) { markdown.blocks(text, finished, appendOrigin) }, modifier, style, color)
+    val blocks = remember(text, finished, appendOrigin) { markdown.blocks(text, finished, appendOrigin) }
+    // Most answers show none, and keep the blocks they have.
+    if (pictures == null || "![" !in text) return MarkdownBlocks(blocks, modifier, style, color)
+    val shown = remember(blocks, pictures.pictures) { withFigures(blocks, pictures.pictures) }
+    val figures = remember(shown, pictures) { ItemFigures(pictures.item, figuresIn(shown), pictures.chat) }
+    CompositionLocalProvider(LocalItemFigures provides figures) { MarkdownBlocks(shown, modifier, style, color) }
 }
 
 /** [blocks] one beneath the other, as [MarkdownText] sets them; [whole], none of a block is left to scroll to or passed over: code and tables wrap, and stars stay. */
@@ -431,6 +481,7 @@ private fun MarkdownBlockView(block: MarkdownBlock, style: TextStyle, color: Col
                 whole,
             )
         }
+        is MarkdownBlock.Figures -> FigureGroup(block.figures, Modifier.padding(start = step * block.depth, top = 4.dp, bottom = 4.dp))
         MarkdownBlock.Rule -> HorizontalDivider(Modifier.padding(vertical = 4.dp))
         is MarkdownBlock.Table -> MarkdownTable(block, Modifier.padding(start = step * block.depth), whole)
     }
@@ -561,6 +612,7 @@ private val MarkdownBlock.inList: Boolean
         is MarkdownBlock.Code -> depth > 0
         is MarkdownBlock.Quote -> depth > 0
         is MarkdownBlock.Table -> depth > 0
+        is MarkdownBlock.Figures -> depth > 0
         else -> false
     }
 

@@ -237,11 +237,16 @@ pub enum Call {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<String>,
     },
-    /// Read a stored image named by an item in the watched transcript.
+    /// Read an image an item in the watched transcript holds or shows.
     #[serde(rename = "conversation.image")]
     ReadImage {
         session: String,
         item: String,
+        /// The [`Picture::id`] of one of the item's [`Item::pictures`].
+        /// Without it, the image the item itself is. Under
+        /// [`Feature::Pictures`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        picture: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<String>,
     },
@@ -510,6 +515,15 @@ pub enum Call {
         prompt: String,
         idempotency_key: String,
     },
+    /// Start a chat agent as `session.start` does, whose first message has
+    /// up to [`MAX_UPLOAD_IMAGES`] PNGs and then up to [`MAX_UPLOAD_FILES`]
+    /// files staged on this connection, at least one in all. The start and
+    /// its files are accepted together or not at all. A repeat with the same
+    /// key answers with the agent the first one started, whether or not the
+    /// files are still staged; `not_found` with none started says to stage
+    /// them again. Under [`Feature::StartAttachments`].
+    #[serde(rename = "session.start_attached")]
+    StartAttached(AttachedStart),
     /// Send a [`Event::Work`] now and whenever the work in progress changes.
     /// Under [`Feature::Work`], like the ops below.
     #[serde(rename = "work.watch")]
@@ -723,6 +737,7 @@ impl Call {
         "worktree.create",
         "channel.create",
         "session.start",
+        "session.start_attached",
         "work.watch",
         "work.unwatch",
         "work.pull_request",
@@ -798,6 +813,7 @@ impl Call {
             | Self::CreateWorktree { .. }
             | Self::CreateChannel { .. }
             | Self::StartSession { .. }
+            | Self::StartAttached(_)
             | Self::ReopenConversation { .. }
             | Self::ResumeConversation { .. }
             // Whose accounts the computer has is shown only to a phone that
@@ -871,6 +887,31 @@ pub enum MessageOutcome {
     /// The conversation may have it, or the outcome is from a newer server.
     #[serde(other)]
     Unknown,
+}
+
+/// A `session.start_attached`: `session.start`'s fields, and what the first
+/// message carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachedStart {
+    pub channel: String,
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Up to [`MAX_IMAGE_TEXT_BYTES`], and not blank: a client whose person
+    /// wrote nothing names what is attached.
+    pub prompt: String,
+    pub idempotency_key: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageUpload>,
+    /// Each file's [`FilePart::upload`], in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
 }
 
 /// One PNG of a `conversation.send_images` request.
@@ -1173,6 +1214,14 @@ pub enum Feature {
     /// [`Welcome::service`], the messages' `key` and the `message.outcome`
     /// op: finding out what became of a message whose answer was lost.
     MessageKeys,
+    /// The `session.start_attached` op, for a phone paired to allow
+    /// [`Feature::StartWork`]: images and files with a new agent's first
+    /// message.
+    StartAttachments,
+    /// Each [`Item::pictures`], and `conversation.image`'s `picture`: the
+    /// pictures an answer shows and those an agent's tools returned, with
+    /// their sizes, so they show in place.
+    Pictures,
     /// A feature from a newer server.
     #[serde(other)]
     Unknown,
@@ -2241,6 +2290,37 @@ pub struct Item {
     /// deliveries. Sent under [`Feature::StepTitles`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<StepTitle>,
+    /// The pictures the item shows: the files on the computer that an
+    /// agent's text names as Markdown images, or the one an image item is.
+    /// Sent under [`Feature::Pictures`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<Picture>,
+}
+
+/// A picture an [`Item`] shows, to read with `conversation.image`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Picture {
+    /// Names it within its item.
+    pub id: String,
+    /// The image address in the item's text that it stands for, as written
+    /// there. Empty for an image item's own.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub address: String,
+    /// Its size in pixels as it shows, turned as its file says; 0 when the
+    /// computer couldn't tell.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub width: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub height: u32,
+    /// Changes when the file does, so a copy kept under it stays right.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub version: String,
+    /// The file was written again after the text that shows it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub changed: bool,
+    /// Why it can't be read, in words for the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
 }
 
 /// A step as the desktop's row names it, "Read src/report.rs", and what it

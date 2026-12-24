@@ -82,6 +82,7 @@ import dev.cagents.mobile.client.FoundChannel
 import dev.cagents.mobile.client.RowMark
 import dev.cagents.mobile.client.RowState
 import dev.cagents.mobile.client.SessionEntry
+import dev.cagents.mobile.client.limitHeadline
 import dev.cagents.mobile.client.placeOf
 import dev.cagents.mobile.client.problemText
 import dev.cagents.mobile.protocol.Activity
@@ -596,11 +597,13 @@ private fun SidebarRow(
     dimmed: Boolean = false,
     why: String? = null,
 ) {
-    val about = mark.about.takeIf { mark.needsYou }
     val failed = mark.state == RowState.Failed
+    val limited = mark.state == RowState.Limited
+    val about = mark.about.takeIf { mark.needsYou || limited }
     // Only a limit says when, which takes the time.
-    val clock = if (failed && about?.limit != null) rememberLocalClock() else null
-    val detail = (why ?: about?.let { if (failed) clock?.let { now -> problemText(it, now) } ?: it.failure else askText(it) })?.takeIf { it.isNotBlank() }
+    val clock = if (about?.limit != null && (failed || limited)) rememberLocalClock() else null
+    val stopped = about?.let { clock?.let { now -> if (limited) limitHeadline(it, now) else problemText(it, now) } }
+    val detail = (why ?: stopped ?: about?.let { if (failed) it.failure else askText(it) })?.takeIf { it.isNotBlank() }
     Row(
         modifier
             .fillMaxWidth()
@@ -613,7 +616,8 @@ private fun SidebarRow(
                     title,
                     kind,
                     worktree?.let { "worktree $it" },
-                    mark.state?.let(::rowStateLabel),
+                    // A limit says so itself, and until when.
+                    mark.state?.takeUnless { limited && why == null }?.let(::rowStateLabel),
                     detail?.let { if (failed) "problem: $it" else it },
                 ).plus(extra).joinToString(", ")
                 this.selected = selected

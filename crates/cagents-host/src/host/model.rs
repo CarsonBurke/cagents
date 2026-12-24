@@ -66,8 +66,8 @@ mod lineage;
 mod mailbox;
 mod main_channel_names;
 pub(super) use execution::{
-    AgentRunUpdateRisk, EARLIER_MESSAGES, HeldRun, UNVERIFIED_BEHIND, UpdateSuspension,
-    ended_by_update,
+    AgentRunUpdateRisk, EARLIER_MESSAGES, HeldRun, RESUMED_SIGN_IN_KEY, Selection,
+    UNVERIFIED_BEHIND, UpdateSuspension, ended_by_update,
 };
 pub(super) use limit_waits::{KeptSettings, LimitWait, WaitPhase, WaitsFor};
 pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
