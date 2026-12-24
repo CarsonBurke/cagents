@@ -1420,6 +1420,16 @@ impl Cagents {
                 }
                 Task::none()
             }
+            ModelUpdate::NotSavedYet(error) => {
+                self.status = Some(
+                    TransientNotice::warning(
+                        Raised::Asked,
+                        "Your last change isn't saved yet. It is kept, and saved once there is room.",
+                    )
+                    .with_workspace_error(error),
+                );
+                Task::none()
+            }
             ModelUpdate::NavigationFailed(error) => {
                 self.status = Some(
                     TransientNotice::warning(Raised::Asked, "Could not reorder the sidebar")

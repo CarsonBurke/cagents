@@ -915,6 +915,63 @@ fn transport_error_after_refusal_retries_only_the_pending_edit_on_reconnect() {
     assert!(received.is_empty());
 }
 
+/// A rename made while the registry's disk is full is said once not to be
+/// saved, is asked again as it was, and lands when there is room.
+#[test]
+fn a_change_a_full_disk_refused_is_kept_and_asked_again() {
+    let rename = ModelEdit::RetitleChannel {
+        id: ChannelId::new(),
+        title: "Release checks".into(),
+    };
+    let (updates, received) = async_channel::unbounded();
+    let (queued, requests) = async_channel::unbounded();
+    queued.send_blocking(rename.clone().into()).unwrap();
+    drop(queued);
+    let mut pending = None;
+    for full in [true, true, false] {
+        let expected = rename.clone();
+        let (mut client, server) = publisher_connection(move |peer, proof| {
+            let request: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+            assert_eq!(
+                request.request,
+                ClientRequest::ApplyWorkspaceEdit { edit: expected }
+            );
+            let answer = if full {
+                ServerMessage::Error(ProtocolError::new(
+                    ProtocolErrorCode::StoreBusy,
+                    "database or disk is full",
+                    true,
+                ))
+            } else {
+                ServerMessage::Response {
+                    response: receipt_response(WorkspaceModel::default()),
+                }
+            };
+            publisher_reply(peer, proof, request.request_id, answer);
+        });
+        let error =
+            publish_with_client(&updates, &requests, &mut pending, &mut client).unwrap_err();
+        drop(client);
+        server.join().unwrap();
+        assert_eq!(
+            pending.as_ref().map(|(request, _)| &request.edit),
+            full.then_some(&rename)
+        );
+        if full {
+            assert_eq!(error, crate::terminal_ipc::DISK_FULL);
+        }
+    }
+    assert!(matches!(
+        received.try_recv().unwrap(),
+        ModelUpdate::NotSavedYet(why) if why == crate::terminal_ipc::DISK_FULL
+    ));
+    assert!(matches!(
+        received.try_recv().unwrap(),
+        ModelUpdate::Committed { .. }
+    ));
+    assert!(received.is_empty());
+}
+
 #[test]
 fn refused_titles_do_not_disconnect_or_block_later_model_edits() {
     use crate::terminal::ipc::{

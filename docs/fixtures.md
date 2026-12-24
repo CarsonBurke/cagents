@@ -2648,6 +2648,19 @@ prompts. The CI conversation continues before Claude rewrites its stopped
 prompt. The Settings conversation only rewrites an older prompt. The offer
 should include Settings and omit CI.
 
+## A disk that is full or doesn't answer
+
+`tests/fixtures/storage-scene.sh [full|stalled]` replaces a native-evidence
+session's daemon with one whose disk is full, or whose writes wait, for the
+fixture's own directory only. It sends, spawns and renames from the CLI and the
+window, makes a channel, then gives the disk back and looks again. Without a
+word it does both. What each command answered, and how long it took, is in the
+task's `logs/storage-*.txt`.
+
+The disk is `tests/fixtures/storage-fault.c`, preloaded into the daemon alone:
+write `full` or `stalled` to `$HOME/.cagents-fixture-storage` to change it while
+the session runs, and remove the file to give it back.
+
 ## A refused shared-view seed
 
 [`seed-refusal-scene.sh`](../tests/fixtures/seed-refusal-scene.sh) creates an

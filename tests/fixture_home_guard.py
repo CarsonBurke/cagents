@@ -104,6 +104,7 @@ SCENES = (
     "activity-timeline-scene.sh", "agent-arrange-scene.sh", "agent-file-open-scene.sh",
     "account-switch-busy-scene.sh",
     "busy-workspace-scene.sh",
+    "storage-scene.sh",
     "artifact-card-scene.sh",
     "chat-loop-scene.sh", "chat-names-scene.sh", "inspector-activity-scene.sh", "inspector-started-scene.sh",
     "automation-account-scene.sh", "automation-channel-scene.sh", "automation-missed-scene.sh",

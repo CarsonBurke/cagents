@@ -415,6 +415,9 @@ pub enum ModelUpdate {
         changes: EdgeChanges,
     },
     NavigationFailed(String),
+    /// The registry's disk has no room for a change of this window's. It is
+    /// kept and asked again; the daemon's words say why.
+    NotSavedYet(String),
     /// The registry answered, or refused, one of this window's project moves.
     /// It arrives after the receipt, or before the model read that restores the
     /// registry's order after a refusal.
@@ -1807,6 +1810,13 @@ fn publish_with_mirror(
                     // Cancel hung up to withdraw this open.
                     *pending = None;
                     return Ok(());
+                }
+                // Said once for a change, however often it is asked again.
+                if !publication.may_have_been_sent
+                    && let ControlError::Remote { message, .. } = &error
+                    && crate::terminal_ipc::says_disk_is_full(message)
+                {
+                    let _ = updates.send_blocking(ModelUpdate::NotSavedYet(message.clone()));
                 }
                 return Err(error.to_string());
             }

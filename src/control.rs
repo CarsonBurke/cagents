@@ -278,6 +278,7 @@ pub fn remote_display(code: ProtocolErrorCode, message: &str, retryable: bool) -
             .is_some()
         || code == ProtocolErrorCode::DaemonShutdownCommitted
         || is_daemon_stopping(code, message)
+        || crate::terminal_ipc::says_disk_is_full(message)
     {
         message.to_owned()
     } else {
