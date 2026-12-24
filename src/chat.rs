@@ -164,6 +164,9 @@ pub fn requires_sign_in(provider: Provider, message: &str) -> bool {
     if provider != Provider::Codex {
         return false;
     }
+    if let Some((code, _)) = failure::codex_error_parts(message) {
+        return code == failure::CodexErrorCode::Unauthorized;
+    }
     let lower = message.to_ascii_lowercase();
     [
         "access token could not be refreshed",

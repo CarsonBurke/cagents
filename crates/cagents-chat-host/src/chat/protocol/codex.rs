@@ -25,6 +25,7 @@ use std::{
 };
 
 mod adapter;
+mod errors;
 mod events;
 mod hooks;
 mod images;

@@ -1761,10 +1761,7 @@ impl Codex {
                     });
                 }
                 if turn["error"].is_object() {
-                    let message = turn["error"]["message"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| turn["error"].to_string());
+                    let message = errors::error_report(&turn["error"]);
                     // Codex repeats a child's final error notification in the
                     // turn's failed completion; one failure keeps one item.
                     let reported = self
@@ -2062,14 +2059,12 @@ impl Codex {
                 self.disconnect_thread(method, thread.is_some(), &mut step);
             }
             "error" => {
-                let message = params["error"]["message"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| params["error"].to_string());
+                let error = &params["error"];
                 if params["willRetry"] == true {
-                    let notice = self.retry_notice(&message, params);
+                    let notice = self.retry_notice(&errors::error_message(error), params);
                     step.events.push(notice);
                 } else if self.is_child {
+                    let message = errors::error_report(error);
                     // Child errors stay in the child timeline. Remember an
                     // explicit error so its later completion can restate it.
                     if let Some(turn) = params["turnId"].as_str() {
@@ -2078,7 +2073,7 @@ impl Codex {
                     step.events.push(provider_error_notice(message));
                 } else {
                     step.events.push(Event::Error {
-                        message,
+                        message: errors::error_report(error),
                         fatal: false,
                     });
                 }

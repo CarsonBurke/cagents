@@ -3853,6 +3853,127 @@ fn provider_warnings_are_readable_advisory_timeline_items() {
 }
 
 #[test]
+fn an_error_s_code_tells_its_kind_where_its_words_do_not() {
+    use chat::failure::{Failure, FailureKind, reported_text};
+    let error = |info: Value, message: &str, details: Value| json!({"message":message,"codexErrorInfo":info,"additionalDetails":details,"misalignment":null});
+    let reported = |error: &Value| {
+        let step = adapter()
+            .receive(json!({"method":"error","params":{"threadId":"thread-exact","turnId":"turn","willRetry":false,"error":error}}))
+            .unwrap();
+        let [
+            Event::Error {
+                message,
+                fatal: false,
+            },
+        ] = step.events.as_slice()
+        else {
+            panic!("{:?}", step.events)
+        };
+        message.clone()
+    };
+    for (info, words, kind) in [
+        (
+            json!("usageLimitExceeded"),
+            "Your workspace is out of credits. Add credits to continue.",
+            Some(FailureKind::AccountLimit),
+        ),
+        (
+            json!("organizationSpendLimitExceeded"),
+            "Your API organization has reached its spend limit.",
+            Some(FailureKind::AccountLimit),
+        ),
+        (
+            json!("flexUnavailable"),
+            "Flex capacity unavailable.",
+            Some(FailureKind::Capacity),
+        ),
+        (
+            json!({"httpConnectionFailed":{"httpStatusCode":401}}),
+            "unexpected status 401 Unauthorized: Missing bearer",
+            Some(FailureKind::Authentication),
+        ),
+        // The words say it better than the code, or it says nothing certain.
+        (
+            json!("usageLimitExceeded"),
+            "To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus.",
+            None,
+        ),
+        (
+            json!("rateLimitExceeded"),
+            "Too many tokens a minute.",
+            None,
+        ),
+        (
+            json!({"httpConnectionFailed":{"httpStatusCode":404}}),
+            "unexpected status 404 Not Found",
+            None,
+        ),
+        (json!("cyberPolicy"), "This request was refused.", None),
+        (Value::Null, "Something else failed", None),
+    ] {
+        let message = reported(&error(info, words, Value::Null));
+        assert_eq!(reported_text(&message), words);
+        assert_eq!(
+            Failure::parse(Provider::Codex, &message).map(|failure| failure.kind),
+            kind,
+            "{words}"
+        );
+        assert_eq!(message == words, kind.is_none());
+    }
+    // A sign-in Codex says needs renewing is offered one.
+    assert!(chat::requires_sign_in(
+        Provider::Codex,
+        &reported(&error(
+            json!("unauthorized"),
+            "Your session has ended.",
+            Value::Null
+        ))
+    ));
+    // Further details are kept, once.
+    let detailed = error(
+        json!("other"),
+        "The request failed",
+        json!("request id: exact"),
+    );
+    assert_eq!(
+        reported(&detailed),
+        "The request failed\n\nrequest id: exact"
+    );
+    let repeated = error(json!("other"), "Failed: why", json!("why"));
+    assert_eq!(reported(&repeated), "Failed: why");
+}
+
+#[test]
+fn a_child_s_failed_turn_repeats_its_coded_error_once() {
+    let mut parent = adapter();
+    let mut child = adapter();
+    child.thread = Some("child-thread".into());
+    child.is_child = true;
+    parent
+        .children
+        .insert("child-thread".into(), Box::new(child));
+    parent.receive(json!({"method":"turn/started","params":{"threadId":"child-thread","turn":{"id":"child-turn","items":[]}}})).unwrap();
+    let error = json!({"message":"Flex capacity unavailable.","codexErrorInfo":"flexUnavailable","additionalDetails":null});
+    let failures = |step: &Step| {
+        step.events
+            .iter()
+            .filter_map(|event| match event {
+                Event::SubagentItem { item, .. } => {
+                    chat::failure::provider_error_text(Provider::Codex, item)
+                }
+                _ => None,
+            })
+            .filter_map(|text| chat::failure::Failure::parse(Provider::Codex, text))
+            .map(|failure| failure.kind)
+            .collect::<Vec<_>>()
+    };
+    let step = parent.receive(json!({"method":"error","params":{"threadId":"child-thread","turnId":"child-turn","willRetry":false,"error":error}})).unwrap();
+    assert_eq!(failures(&step), [chat::failure::FailureKind::Capacity]);
+    let step = parent.receive(json!({"method":"turn/completed","params":{"threadId":"child-thread","turn":{"id":"child-turn","status":"failed","error":error,"items":[]}}})).unwrap();
+    assert!(failures(&step).is_empty());
+}
+
+#[test]
 fn a_rerouted_request_says_which_model_answers_and_why() {
     let mut adapter = adapter();
     let started = json!({"method":"turn/started","params":{"threadId":"thread-exact","turn":{"id":"turn","items":[]}}});

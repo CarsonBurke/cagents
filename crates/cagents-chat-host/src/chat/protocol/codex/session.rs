@@ -1113,9 +1113,9 @@ impl Codex {
                 step.events
                     .extend(parse_item(value, true, id)?.into_iter().map(Event::Item));
             }
-            if let Some(message) = turn["error"]["message"].as_str() {
+            if turn["error"]["message"].is_string() {
                 step.events.push(Event::Error {
-                    message: message.into(),
+                    message: errors::error_report(&turn["error"]),
                     fatal: false,
                 });
             }
