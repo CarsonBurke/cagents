@@ -202,6 +202,9 @@ impl State {
                         file.sync = ViewedSync::Settled;
                     }
                 }
+                if let Some(range) = self.range.clone() {
+                    self.read_marks(&page.files, &range);
+                }
                 // A successful page read settles the stale marks for its
                 // cursor even if GitHub no longer lists some of their paths.
                 self.pages.revalidate.retain(|_, origin| *origin != cursor);
@@ -471,7 +474,7 @@ mod tests {
         let mut state = thousand_files();
         let path = RepoPath::parse("file-0100.rs").unwrap();
         drop(state.update(Action::SelectFile(path.clone())));
-        drop(state.update(Action::ToggleViewedAndAdvance));
+        drop(state.update(Action::MarkViewedAndAdvance));
         assert_eq!(state.selected.as_ref(), Some(&path));
         assert_eq!(state.files[100].sync, ViewedSync::Unknown);
         state.selected = None;
@@ -1042,7 +1045,7 @@ mod tests {
     fn refresh_stays_lazy_after_full_hydration_finishes() {
         let mut state = thousand_files();
         drop(state.update(Action::SelectFile(RepoPath::parse("file-0105.rs").unwrap())));
-        drop(state.update(Action::ToggleViewedAndAdvance));
+        drop(state.update(Action::MarkViewedAndAdvance));
         assert!(state.pages.hydrate_all);
         answer(
             &mut state,

@@ -558,6 +558,7 @@ impl Runtime {
         }
         self.request_cards
             .follow(&snapshot.requests, self.syntax_theme);
+        self.leave_gone_request();
         self.aim_empty_draft();
         if snapshot.composer != self.snapshot.composer
             && self.composer.text().trim().is_empty()

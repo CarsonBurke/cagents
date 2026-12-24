@@ -3259,7 +3259,10 @@ impl RepositoryRuntime {
     /// working tree plays no part in that comparison, so staging and the
     /// basis switch are left out of the toolbar.
     pub fn reviews_pull_request(&self) -> bool {
-        matches!(self.diff_basis, DiffBasis::PullRequest { .. })
+        matches!(
+            self.diff_basis,
+            DiffBasis::PullRequest { .. } | DiffBasis::PullRequestSince { .. }
+        )
     }
 
     pub fn shows_diff(&self) -> bool {

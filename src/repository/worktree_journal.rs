@@ -17,7 +17,7 @@ pub enum WorktreeOperationState {
     LeaseConflict,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum WorktreeProgressStage {
     Validating,
     ResolvingBase,
@@ -33,7 +33,26 @@ pub struct WorktreeProgressEvent {
     pub stage: WorktreeProgressStage,
 }
 
-#[derive(Debug, Clone)]
+/// Where a creation says how far it got. Reporting never holds it up.
+pub trait WorktreeProgress {
+    fn report(&self, event: WorktreeProgressEvent);
+}
+
+/// A creation nobody follows.
+impl WorktreeProgress for () {
+    fn report(&self, _event: WorktreeProgressEvent) {}
+}
+
+/// A creation emits at most five events, so a bounded(8) channel of its own
+/// cannot drop a stage.
+#[cfg(feature = "ui")]
+impl WorktreeProgress for async_channel::Sender<WorktreeProgressEvent> {
+    fn report(&self, event: WorktreeProgressEvent) {
+        let _ = self.try_send(event);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeOperationReport {
     pub operation_id: OperationId,
     pub generation: u64,
@@ -76,7 +95,6 @@ pub(super) struct WorktreeJournal {
     pub(super) detail: String,
 }
 
-#[cfg(feature = "ui")]
 fn operation_timestamp() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -107,7 +125,6 @@ pub use crate::worktree_cleanup::RemovedWorktree;
 
 /// The worktree Git still has registered at `destination` although its folder
 /// is gone, found by the administrative directory whose `gitdir` names it.
-#[cfg(feature = "ui")]
 fn missing_registration_at(common_dir: &Path, destination: &Path) -> Option<RemovedWorktree> {
     if !matches!(fs::symlink_metadata(destination), Err(error) if error.kind() == io::ErrorKind::NotFound)
     {
@@ -169,6 +186,35 @@ pub fn release_deleted_worktree_creations<S: WorktreeOperationStore>(
     }
 }
 
+/// Releases the identities of applied creations at `destination` whose
+/// worktree is gone: no folder is there, and Git keeps no record of it at any
+/// path. For a journal on a computer that deletes worktrees without telling
+/// it, whose owner recognizes a request it already carried out by its
+/// operation.
+pub fn release_vanished_worktree_creations<S: WorktreeOperationStore>(
+    store: &S,
+    destination: &Path,
+) -> Result<(), S::Error> {
+    let gone = |path: &Path| matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound);
+    if !gone(destination) {
+        return Ok(());
+    }
+    for operation in store.journaled_worktree_operations()? {
+        if operation.status != PendingOperationStatus::Applied {
+            continue;
+        }
+        let vanished = WorktreeJournal::deserialize(&operation.payload).is_ok_and(|journal| {
+            journal.request.destination == destination
+                && journal.admin_dir.as_deref().is_none_or(gone)
+                && missing_registration_at(&journal.common_dir, destination).is_none()
+        });
+        if vanished {
+            store.release_worktree_creation(operation.id)?;
+        }
+    }
+    Ok(())
+}
+
 fn applied_worktree_creations<S: WorktreeOperationStore>(
     store: &S,
     removed: &RemovedWorktree,
@@ -225,7 +271,6 @@ pub(super) fn canonical_future_path(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-#[cfg(feature = "ui")]
 pub(super) fn worktree_lease(path: &Path, create: bool) -> io::Result<crate::instance::OwnedLock> {
     worktree_lease_with_grace(path, create, Duration::ZERO)
 }
@@ -285,7 +330,6 @@ pub(super) fn lock_worktree_lease(
 /// Settlement always requests EX, so SH still fences it. The process opens its
 /// independent SH description only after fork: unrelated parent forks can copy
 /// this guard, but cannot inherit an intended child's independent lock.
-#[cfg(feature = "ui")]
 pub(super) fn inherited_worktree_lease(lease: &fs::File) -> Result<i32, RepositoryError> {
     // flock conversion is not atomic. On contention the caller must abort the
     // operation before executing another command, even if EX was lost.
@@ -551,16 +595,15 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     }
 
     /// The production entrypoint. No caller may create the managed root first.
-    /// The retained token and generation belong to the UI; this emits at most
-    /// five events, so a per-operation bounded(8) channel cannot drop a stage.
-    #[cfg(feature = "ui")]
+    /// The retained token and generation belong to the caller, which follows
+    /// `progress`.
     pub fn create_worktree_journaled(
         &self,
         store: &impl WorktreeOperationStore,
         request: &CreateWorktreeRequest,
         generation: u64,
         cancellation: &CancellationToken,
-        progress: &async_channel::Sender<WorktreeProgressEvent>,
+        progress: &impl WorktreeProgress,
     ) -> WorktreeOperationReport {
         self.create_worktree_journaled_with_pr_consent(
             store,
@@ -574,7 +617,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
 
     /// Create the reviewed PR commit and source through the ordinary durable
     /// creation, tracking, setup and settlement pipeline.
-    #[cfg(feature = "ui")]
     pub fn create_worktree_journaled_for_pr(
         &self,
         store: &impl WorktreeOperationStore,
@@ -582,7 +624,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         consent: &PrWorktreeCreationConsent,
         generation: u64,
         cancellation: &CancellationToken,
-        progress: &async_channel::Sender<WorktreeProgressEvent>,
+        progress: &impl WorktreeProgress,
     ) -> WorktreeOperationReport {
         self.create_worktree_journaled_with_pr_consent(
             store,
@@ -594,7 +636,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         )
     }
 
-    #[cfg(feature = "ui")]
     pub(super) fn create_worktree_journaled_with_pr_consent(
         &self,
         store: &impl WorktreeOperationStore,
@@ -602,11 +643,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         consent: Option<&PrWorktreeCreationConsent>,
         generation: u64,
         cancellation: &CancellationToken,
-        progress: &async_channel::Sender<WorktreeProgressEvent>,
+        progress: &impl WorktreeProgress,
     ) -> WorktreeOperationReport {
         let created_at = operation_timestamp();
         let emit = |stage| {
-            let _ = progress.try_send(WorktreeProgressEvent {
+            progress.report(WorktreeProgressEvent {
                 operation_id: request.operation_id,
                 generation,
                 stage,
@@ -1066,7 +1107,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         self.guard_created_pr_checkout_report(&journal, report)
     }
 
-    #[cfg(feature = "ui")]
     pub(super) fn prepare_worktree_journal(
         &self,
         request: &CreateWorktreeRequest,
@@ -1351,7 +1391,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
 
     /// Only the original live request may clean up its own Git lock. Startup
     /// reconciliation deliberately never calls this mutating helper.
-    #[cfg(feature = "ui")]
     pub(super) fn unlock_created_worktree(&self, journal: &mut WorktreeJournal) {
         let cleanup = (|| -> Result<(), RepositoryError> {
             let lease = worktree_lease_with_grace(&journal.lease_path, false, CLEANUP_GRACE)

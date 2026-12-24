@@ -50,17 +50,16 @@ pub use operation_store::{
 #[cfg(all(test, feature = "ui"))]
 use worktree_journal::worktree_lease;
 pub use worktree_journal::{
-    RemovedWorktree, WorktreeOperationReport, WorktreeOperationState, WorktreeProgressEvent,
-    WorktreeProgressStage, release_deleted_worktree_creations,
+    RemovedWorktree, WorktreeOperationReport, WorktreeOperationState, WorktreeProgress,
+    WorktreeProgressEvent, WorktreeProgressStage, release_deleted_worktree_creations,
+    release_vanished_worktree_creations,
 };
 use worktree_journal::{
     WorktreeJournal, canonical_future_path, canonical_managed_directory,
-    destination_within_managed_root, journal_identity,
+    destination_within_managed_root, inherited_worktree_lease, journal_identity,
 };
 #[cfg(feature = "ui")]
-use worktree_journal::{
-    inherited_worktree_lease, lease_file_identity, lock_worktree_lease, open_worktree_lease,
-};
+use worktree_journal::{lease_file_identity, lock_worktree_lease, open_worktree_lease};
 mod private_index;
 pub use private_index::{IndexCopy, PrivateIndexes};
 #[cfg(feature = "ui")]
@@ -1231,7 +1230,7 @@ pub struct RemoteHead {
 }
 
 /// Everything one `for-each-ref` walk yields.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RefListing {
     pub local: Vec<LocalRefRecord>,
     pub remote: Vec<RemoteRefRecord>,
@@ -1664,9 +1663,25 @@ pub enum DiffBasis {
         head: Oid,
         merge_base: Oid,
     },
+    /// What a pull request changed in a file between the head it was viewed
+    /// at and the current one. It names the pull request for the chrome only;
+    /// Git is asked for it as [`Self::CommitToParent`], see [`Self::to_read`].
+    PullRequestSince { number: u64, head: Oid, viewed: Oid },
 }
 
 impl DiffBasis {
+    /// The comparison to ask Git, or a device's older cagents, for.
+    #[must_use]
+    pub fn to_read(&self) -> Self {
+        match self {
+            Self::PullRequestSince { head, viewed, .. } => Self::CommitToParent {
+                oid: head.clone(),
+                parent: Some(viewed.clone()),
+            },
+            basis => basis.clone(),
+        }
+    }
+
     /// Whether the comparison names immutable objects, so a working-tree
     /// mutation or a background refresh can neither change nor invalidate it.
     pub fn is_immutable(&self) -> bool {
@@ -1674,7 +1689,8 @@ impl DiffBasis {
             Self::IndexToWorktree | Self::HeadToIndex => false,
             Self::MergeBaseToHead { .. }
             | Self::CommitToParent { .. }
-            | Self::PullRequest { .. } => true,
+            | Self::PullRequest { .. }
+            | Self::PullRequestSince { .. } => true,
         }
     }
 }
@@ -2578,7 +2594,7 @@ fn missing_registration(worktree: &WorktreeRecord, destination: &Path) -> bool {
 }
 
 /// User intent, resolved without creating directories or changing Git refs.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeInput {
     pub repository: PathBuf,
     pub input: String,

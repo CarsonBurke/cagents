@@ -16,7 +16,7 @@ pub struct RemoteRecord {
     pub gh_resolved: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
 pub enum ValidationError {
     #[error("branch name is invalid: {0}")]
     InvalidBranch(String),

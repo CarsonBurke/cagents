@@ -772,6 +772,7 @@ impl Cagents {
         if self.modal_is_open() {
             return Task::none();
         }
+        let opens = !self.window_overlay_open();
         if self.palette.query.is_none() {
             self.chrome_ui.close();
             self.palette.open_page("/".into());
@@ -797,12 +798,14 @@ impl Cagents {
         self.palette.command_run = Some(flow);
         let next = if review && self.command_run_takes_subject() {
             let field = widget::Id::new(SUBJECT_FIELD);
-            iced::widget::operation::focus(field.clone())
-                .chain(iced::widget::operation::select_all(field))
-                .map(cosmic::Action::App)
+            self.focus_command_run(field.clone(), opens)
+                .chain(iced::widget::operation::select_all(field).map(cosmic::Action::App))
         } else if asking {
-            iced::widget::operation::focus(widget::Id::new(focus)).map(cosmic::Action::App)
+            self.focus_command_run(widget::Id::new(focus), opens)
         } else {
+            if opens {
+                self.enter_window_overlay_unfocused();
+            }
             self.submit_command_run()
         };
         Task::batch([next, save])
@@ -821,6 +824,16 @@ impl Cagents {
             .command_run
             .as_ref()
             .is_some_and(|flow| flow.subject_kind().is_some())
+    }
+
+    /// Gives the keyboard to `field` of the run on screen, noting where the
+    /// palette takes it from if it `opens` for the run.
+    fn focus_command_run(&mut self, field: widget::Id, opens: bool) -> Task<Message> {
+        if opens {
+            self.enter_window_overlay(field)
+        } else {
+            iced::widget::operation::focus(field).map(cosmic::Action::App)
+        }
     }
 
     /// Leaves the run on screen, if any: one with something typed for it
@@ -862,6 +875,7 @@ impl Cagents {
             flow.subject = Flow::first_subject(&flow.command, &context);
         }
         flow.context = context;
+        let opens = !self.window_overlay_open();
         self.chrome_ui.close();
         self.palette.open_page("/".into());
         self.palette.reset_mode();
@@ -869,9 +883,8 @@ impl Cagents {
         let field = widget::Id::new(flow.focus());
         self.palette.command_run = Some(flow);
         Some(
-            iced::widget::operation::focus(field.clone())
-                .chain(widget::text_input::move_cursor_to_end(field))
-                .map(cosmic::Action::App),
+            self.focus_command_run(field.clone(), opens)
+                .chain(widget::text_input::move_cursor_to_end(field).map(cosmic::Action::App)),
         )
     }
 

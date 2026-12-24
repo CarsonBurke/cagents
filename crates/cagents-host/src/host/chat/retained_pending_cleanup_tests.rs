@@ -205,9 +205,15 @@ fn cleanup_after_publication(installed: bool, unknown_installed: bool) {
         .prepared_claude_identity()
         .unwrap();
     let environment = spec.environment.clone();
-    let pending =
-        Handle::start_remote_owned(spec, source.clone(), Some(prepared), environment, |_| {})
-            .unwrap();
+    let pending = Handle::start_remote_owned(
+        spec,
+        source.clone(),
+        Some(prepared),
+        environment,
+        None,
+        |_| {},
+    )
+    .unwrap();
     let identity = pending.actor_identity().unwrap();
     struct Cleanup(crate::daemon::holder_registry::Record);
     impl Drop for Cleanup {

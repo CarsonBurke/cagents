@@ -1319,6 +1319,86 @@ fn commit_only_paths_open_read_only_and_keep_rename_identity_for_retry() {
     );
 }
 
+/// Only the new side of what changed since a file was viewed is the pull
+/// request's, so only its lines take a comment, and Git is asked for it as a
+/// comparison every device's cagents knows.
+#[test]
+fn a_comparison_since_viewed_takes_comments_on_new_lines_only() {
+    use crate::pull_request_review::{Action, test_support as review_support};
+    let card = CardId::new();
+    let (mut runtime, _) = diff_runtime(card);
+    let (mut review, _) = review_support::state();
+    drop(review.update(Action::Open(review_support::target(1))));
+    let loaded = review_support::loaded(
+        vec![review_support::entry("a.rs", ChangeKind::Modified)],
+        vec![],
+    );
+    let range = loaded.range.clone();
+    review_support::finish_load(&mut review, loaded);
+    let since = |head: &Oid| DiffBasis::PullRequestSince {
+        number: range.number,
+        head: head.clone(),
+        viewed: fixture_oid(2),
+    };
+    let model = crate::diff_view::build_diff("old\n", "new\n");
+    let offers = |runtime: &mut RepositoryRuntime, basis: DiffBasis| {
+        drop(runtime.update(RepositoryAction::OpenCommittedFile {
+            card,
+            path: RepoPath::parse("a.rs").unwrap(),
+            old_path: None,
+            basis,
+        }));
+        assert!(runtime.reviews_pull_request());
+        let context = DiffReviewContext::new(card, runtime, &review, "a.rs", &model);
+        [(Some(1), None), (None, Some(1))].map(|(old, new)| context.line_action(old, new).is_some())
+    };
+    assert_eq!(offers(&mut runtime, since(&range.head)), [false, true]);
+    assert_eq!(offers(&mut runtime, range.basis()), [true, true]);
+    assert_eq!(
+        offers(&mut runtime, since(&fixture_oid(3))),
+        [false, false],
+        "an earlier version's lines aren't the pull request's any more"
+    );
+
+    // So a comment being written on one stands above an earlier version.
+    drop(review.update(Action::SelectFile(RepoPath::parse("a.rs").unwrap())));
+    let begin = review.review_action(crate::pull_request_review::discussion_ui::Action::Begin(
+        crate::pull_request_review::discussion::Anchor {
+            path: "a.rs".into(),
+            side: crate::github::ReviewDiffSide::Right,
+            start_line: 1,
+            line: 1,
+        },
+    ));
+    drop(review.update(begin));
+    for (basis, above) in [(range.basis(), false), (since(&fixture_oid(3)), true)] {
+        drop(runtime.update(RepositoryAction::OpenCommittedFile {
+            card,
+            path: RepoPath::parse("a.rs").unwrap(),
+            old_path: None,
+            basis,
+        }));
+        let context = DiffReviewContext::new(card, &runtime, &review, "a.rs", &model);
+        assert_eq!(context.has_annotation(None, Some(1)), !above);
+        assert_eq!(context.has_leading_annotation(), above);
+    }
+
+    let request = crate::diff_view::diff_request(
+        Path::new("/repo"),
+        Path::new("a.rs"),
+        &since(&range.head),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        request.basis,
+        DiffBasis::CommitToParent {
+            oid: range.head.clone(),
+            parent: Some(fixture_oid(2)),
+        }
+    );
+}
+
 /// A review surface installs a pull request comparison over a working
 /// file list that knows nothing about it. The comparison is read-only,
 /// keeps its rename identity, survives the status refresh a background
@@ -5025,20 +5105,14 @@ async fn cached_offline_gutter_waits_for_verified_review_authority() {
         basis: basis.clone(),
     }));
     let model = crate::diff_view::build_diff("old\n", "new\n");
-    let line_counts = model.line_counts;
     runtime.set_diff_state(basis.clone(), DiffState::ready(staged_text_diff(model)));
     assert_eq!(runtime.selected.as_ref().unwrap().path, path.as_path());
     assert_eq!(runtime.selected_diff_basis(), basis);
     assert_eq!(review.selected(), Some(path));
     let path = path.as_path().to_str().unwrap();
-    let action = DiffReviewContext {
-        card,
-        runtime: &runtime,
-        review: &review,
-        path,
-        line_counts,
-    }
-    .line_action(None, Some(1));
+    let action =
+        DiffReviewContext::new(card, &runtime, &review, path, runtime.diff_model().unwrap())
+            .line_action(None, Some(1));
     // Dispatch before asserting availability so the unfixed path reaches its panic.
     if let Some(action) = action.clone() {
         dispatch_gutter(&mut runtime, &mut review, action).await;
@@ -5059,15 +5133,10 @@ async fn cached_offline_gutter_waits_for_verified_review_authority() {
             vec![],
         ),
     );
-    let action = DiffReviewContext {
-        card,
-        runtime: &runtime,
-        review: &review,
-        path,
-        line_counts,
-    }
-    .line_action(None, Some(1))
-    .expect("verified review authority restores gutter comments");
+    let action =
+        DiffReviewContext::new(card, &runtime, &review, path, runtime.diff_model().unwrap())
+            .line_action(None, Some(1))
+            .expect("verified review authority restores gutter comments");
     dispatch_gutter(&mut runtime, &mut review, action).await;
     assert!(review.has_annotation(path, None, Some(1), false));
 

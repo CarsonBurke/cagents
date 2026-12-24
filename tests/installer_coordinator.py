@@ -557,6 +557,22 @@ class InstallerCoordinator(unittest.TestCase):
         self.assertTrue((self.prefix / 'versions/old').is_dir())
         self.assertFalse(obsolete.exists())
 
+    def test_a_temporary_folder_programs_cannot_run_from_is_named(self):
+        # A noexec mount denies execute access whatever the mode. A chmod that
+        # leaves the coordinator without its execute bits looks the same.
+        self.executable(self.tools / 'chmod', """#!/bin/sh
+/usr/bin/chmod "$@"
+for path do case $path in */cagents-install-coordinator) /usr/bin/chmod 0600 "$path" ;; esac; done
+""")
+        for options in ((), ('--stage-only',)):
+            with self.subTest(options=options):
+                failed = self.install(*options)
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn(f"programs can't run from {self.downloads} on this computer.", failed.stderr)
+                self.assertIn('export TMPDIR="$HOME"', failed.stderr)
+                self.assertFalse((self.prefix / 'versions').exists())
+                self.assertEqual(list(self.downloads.iterdir()), [])
+
     def test_appimage_stages_only_over_the_selection_it_opened(self):
         self.installed_cli(guarded=True, version='9.9.8')
         for source in ('-', 'versions/9.9.7'):

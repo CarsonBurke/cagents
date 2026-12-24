@@ -289,6 +289,14 @@ class LaneIsolationTests(unittest.TestCase):
         }
         lanes = {name: (package, None, ("--features", ",".join(features)) if features else ())
                  for name, (package, features) in commands.items()}
+        self.package("crates/cagents-ui-kit", "cagents-ui-kit", features={"extra": []}, dependencies={
+            "cagents": '{ path = "../..", default-features = false, features = ["ui"] }',
+        })
+        workspace = self.root / "Cargo.toml"
+        workspace.write_text(workspace.read_text().replace('members = [', 'members = ["crates/cagents-ui-kit", ', 1))
+        for user in ("cagents-ui", "editor", "settings", "composer", "transcript"):
+            manifest = self.root / f"crates/{user}/Cargo.toml"
+            manifest.write_text(manifest.read_text() + 'cagents-ui-kit = { path = "../cagents-ui-kit" }\n')
         (self.root / "scripts").mkdir()
         (self.root / "scripts/test-lib").write_text(f"LANES = {lanes!r}\n")
 
@@ -315,7 +323,7 @@ class LaneIsolationTests(unittest.TestCase):
         self.use_marker_feature_in_the_daemon()
         result = self.run_check()
         self.assertEqual(result.returncode, 1)
-        self.assertIn("test:host and test:lib terminal-host each compile the shared library", result.stderr)
+        self.assertIn("test:host and test:lib terminal-host each compile cagents,", result.stderr)
         self.assertIn("test:host has rusqlite#0.1.0 (lib) with features: hooks", result.stderr)
         self.assertIn("test:lib terminal-host has rusqlite#0.1.0 (lib) with features: none", result.stderr)
         self.assertNotIn("test:lib chat-host", result.stderr)
@@ -328,6 +336,27 @@ class LaneIsolationTests(unittest.TestCase):
             'host = ["dep:ghostty-vt-sys", "dep:rusqlite", "rusqlite/hooks"]'))
         result = self.run_check()
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(sys.platform == "linux", "the libraries are compared where builds run")
+    def test_a_command_that_compiles_another_ui_kit_fails(self):
+        self.write_test_commands()
+        manifest = self.root / "crates/composer/Cargo.toml"
+        manifest.write_text(manifest.read_text().replace('path = "../cagents-ui-kit"', 'path = "../cagents-ui-kit", features = ["extra"]'))
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("test:ui and test:lib ui-composer each compile cagents_ui_kit,", result.stderr)
+        self.assertIn("cagents-ui-kit#0.1.0 (lib) with features: extra", result.stderr)
+        self.assertNotIn("each compile cagents,", result.stderr)
+
+    @unittest.skipUnless(sys.platform == "linux", "the libraries are compared where builds run")
+    def test_a_command_that_stops_linking_a_shared_library_fails(self):
+        self.write_test_commands()
+        manifest = self.root / "crates/composer/Cargo.toml"
+        manifest.write_text(manifest.read_text().replace('cagents-ui-kit = { path = "../cagents-ui-kit" }\n', ""))
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("test:lib ui-composer no longer links cagents_ui_kit", result.stderr)
+        self.assertNotIn("test:lib ui-settings", result.stderr)
 
     @unittest.skipUnless(sys.platform == "linux", "the libraries are compared where builds run")
     def test_a_command_cargo_cannot_resolve_is_reported_with_the_rest(self):
