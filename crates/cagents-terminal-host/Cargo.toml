@@ -37,7 +37,7 @@ portable-pty = { version = "0.9", features = ["serde_support"] }
 postcard = { workspace = true, features = ["use-std"] }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true, features = ["raw_value"] }
-socket2 = "0.6"
+socket2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true
