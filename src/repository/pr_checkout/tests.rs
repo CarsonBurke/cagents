@@ -174,6 +174,7 @@ impl Fixture {
             branch: ValidatedBranchName::parse("feature").unwrap(),
             head_repository: GitHubRepoKey::new("fixture.invalid", None, "owner", "repo").unwrap(),
             head_branch: ValidatedBranchName::parse("feature").unwrap(),
+            head_branch_deleted: false,
             expected_head,
             remote: "origin".into(),
             tracking: PrCheckoutTracking::RemoteBranch,
@@ -3141,6 +3142,81 @@ fn new_pr_creation_keeps_exact_reviewed_commit_tracking_and_setup_on_restart() {
                 .contains_key("pr_checkout")
         );
     }
+}
+
+/// A merged pull request's branch is often deleted, and its commit may never
+/// have been fetched here by name.
+#[test]
+#[cfg(feature = "ui")]
+fn a_deleted_branch_is_checked_out_at_the_reviewed_commit_without_an_upstream() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::a_deleted_branch_is_checked_out_at_the_reviewed_commit_without_an_upstream"
+    )) {
+        return;
+    }
+    let fixture = Fixture::new(false);
+    let (mut request, _, store) = creation_request(&fixture, false);
+    let head = fixture.advance(|producer| fs::write(producer.join("file"), "reviewed\n").unwrap());
+    run_git(&fixture.bare, &["update-ref", "-d", "refs/heads/feature"]);
+    request.base = BaseRevision::object_id(head.as_str()).unwrap();
+    let consent = PrWorktreeCreationConsent::of_deleted_branch(
+        GitHubRepoKey::new("fixture.invalid", None, "owner", "repo").unwrap(),
+        ValidatedBranchName::parse("feature").unwrap(),
+        head.clone(),
+        "origin".into(),
+    )
+    .unwrap();
+    let report = create_reviewed(&fixture, &request, &consent, &store);
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    assert_eq!(
+        git_text(&request.destination, &["rev-parse", "HEAD"]),
+        head.as_str()
+    );
+    assert!(
+        fixture
+            .service
+            .pr_values(
+                &request.destination,
+                "branch.reviewed.remote",
+                &CancellationToken::new(),
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        fixture
+            .service
+            .rehydrate_worktree_operations(&store)
+            .unwrap()[0]
+            .state,
+        WorktreeOperationState::Created
+    );
+}
+
+/// The person's own clean checkout of a deleted branch still catches up with
+/// what was merged.
+#[test]
+fn an_existing_checkout_of_a_deleted_branch_fast_forwards_to_the_reviewed_commit() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::an_existing_checkout_of_a_deleted_branch_fast_forwards_to_the_reviewed_commit"
+    )) {
+        return;
+    }
+    let fixture = Fixture::new(true);
+    let head = fixture.advance(|producer| fs::write(producer.join("file"), "reviewed\n").unwrap());
+    run_git(&fixture.bare, &["update-ref", "-d", "refs/heads/feature"]);
+    let plan = fixture.prepare(&ExistingPrCheckoutRequest {
+        head_branch_deleted: true,
+        ..fixture.request(head.clone())
+    });
+    assert_eq!(plan.disposition(), PrCheckoutDisposition::FastForward);
+    fixture.apply(&plan).unwrap();
+    assert_eq!(
+        git_text(&fixture.root, &["rev-parse", "HEAD"]),
+        head.as_str()
+    );
 }
 
 #[test]
