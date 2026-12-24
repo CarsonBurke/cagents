@@ -268,6 +268,116 @@ mod tests {
     }
 
     #[test]
+    fn a_warm_return_without_news_passes_over_no_messages() {
+        let (mut runtime, _handle) = shown(items());
+        let stamp = runtime.cache.stamp();
+        runtime.show(false);
+        assert!(runtime.warm_stamp().is_some());
+
+        let passes = transcript_passes();
+        runtime.show(true);
+        assert_eq!(transcript_passes(), passes);
+        assert_eq!(
+            runtime.cache.stamp(),
+            stamp,
+            "what was derived from it stands"
+        );
+
+        // A pass that is made anyway, and changes nothing, keeps it too.
+        let snapshot = runtime.snapshot.clone();
+        drop(runtime.prepare_transcript_cache(&snapshot));
+        assert_eq!(transcript_passes(), passes + 1);
+        assert_eq!(runtime.cache.stamp(), stamp);
+    }
+
+    #[test]
+    fn a_warm_return_with_news_passes_over_the_messages_once() {
+        let (mut runtime, handle) = shown(items());
+        let stamp = runtime.cache.stamp();
+        runtime.show(false);
+        let mut next = handle.snapshot().as_ref().clone();
+        next.generation += 1;
+        next.items.push(answer("new", "A new answer.".into()));
+        handle.deliver_snapshot_for_test(next);
+
+        let passes = transcript_passes();
+        runtime.show(true);
+        assert_eq!(transcript_passes(), passes + 1);
+        assert_ne!(runtime.cache.stamp(), stamp);
+        preparation::drain_fixture(&mut runtime);
+        assert!(runtime.cache.contains_key("new"));
+        assert!(runtime.cache.values().all(|cached| !cached.placeholder));
+    }
+
+    #[test]
+    fn a_syntax_theme_changed_while_hidden_recolours_on_return() {
+        const CODE: &str = "fn main() { let answer = 42; }\n";
+        let mut messages = items();
+        messages.push(answer("code", format!("Run this:\n\n```rust\n{CODE}```\n")));
+        let (mut runtime, _handle) = shown(messages);
+        let colours = |runtime: &Runtime| {
+            runtime.cache["code"]
+                .block(Some("rust"), CODE)
+                .expect("a highlighted fence")
+                .highlight(true)
+                .fingerprint()
+        };
+        let before = colours(&runtime);
+        runtime.show(false);
+        runtime.set_syntax_theme(crate::settings::SyntaxTheme::SolarizedDark);
+        assert!(runtime.warm_stamp().is_some());
+        assert!(runtime.cache["code"].preparing);
+
+        let passes = transcript_passes();
+        runtime.show(true);
+        assert_eq!(transcript_passes(), passes + 1);
+        preparation::drain_fixture(&mut runtime);
+        assert!(runtime.cache.values().all(|cached| !cached.preparing));
+        assert_ne!(colours(&runtime), before);
+    }
+
+    #[test]
+    fn a_message_still_loading_as_its_chat_hid_finishes_on_return() {
+        let (mut runtime, _handle) = attached(items());
+        assert!(runtime.cache.values().any(|cached| cached.placeholder));
+        runtime.show(false);
+        assert!(runtime.warm_stamp().is_some());
+
+        runtime.show(true);
+        preparation::drain_fixture(&mut runtime);
+        assert!(
+            runtime
+                .cache
+                .values()
+                .all(|cached| !cached.placeholder && !cached.preparing)
+        );
+    }
+
+    #[test]
+    fn pull_request_labels_that_changed_while_hidden_are_read_on_return() {
+        let mut messages = items();
+        messages.push(answer(
+            "link",
+            "Fixed in https://github.com/acme/widgets/pull/20.".into(),
+        ));
+        let (mut runtime, _handle) = shown(messages);
+        runtime.show(false);
+        runtime.set_pull_request_labels(Arc::new(pull_request_links::fixture::fixture()));
+        assert!(runtime.warm_stamp().is_some());
+        assert!(runtime.cache["link"].preparing);
+
+        let passes = transcript_passes();
+        runtime.show(true);
+        assert_eq!(transcript_passes(), passes + 1);
+        preparation::drain_fixture(&mut runtime);
+        assert!(runtime.cache.values().all(|cached| !cached.preparing));
+        let markdown::Item::Paragraph(text) = &runtime.cache["link"].markdown.items()[0] else {
+            panic!("a paragraph");
+        };
+        assert!(text.plain().contains("Retry stalled"));
+    }
+
+    #[test]
     fn a_warm_return_keeps_the_readers_place_disclosure_and_draft() {
         let (mut runtime, _handle) = shown(items());
         runtime.replace_draft(text_editor::Content::with_text("Unsent draft"));

@@ -2130,6 +2130,27 @@ mod tests {
     }
 
     #[test]
+    fn a_pass_that_changes_nothing_keeps_the_fast_path() {
+        fn draw(runtime: &Runtime) -> (usize, usize) {
+            let shortcuts = crate::settings::KeyboardShortcuts::default();
+            let renderer = crate::app::tests::headless_renderer();
+            let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(720.0, 600.0));
+            let mut element = super::super::tests::view_with(runtime, &shortcuts, 720.0);
+            let mut tree = Tree::new(&element);
+            let _ = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+            let memo = runtime.transcript_memo.borrow();
+            (memo.turn_rebuilds, memo.fast_hits)
+        }
+        let (mut runtime, _handle) = frame_cost::live_runtime(&seeded_turns(8));
+        let (rebuilds, hits) = draw(&runtime);
+        let snapshot = runtime.snapshot.clone();
+        drop(runtime.prepare_transcript_cache(&snapshot));
+        assert_eq!(draw(&runtime), (rebuilds, hits + 1));
+    }
+
+    #[test]
     fn streaming_into_last_turn_reuses_all_earlier_turns_and_preserves_shape_stamp() {
         let items = seeded_turns(20);
         let (mut runtime, handle) = frame_cost::live_runtime(&items);

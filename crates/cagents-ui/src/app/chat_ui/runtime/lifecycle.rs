@@ -160,10 +160,11 @@ impl Runtime {
         images::sync(self);
         let result = self.present();
         if visible {
+            let mut pass = TranscriptPass::Skipped;
             if changed {
                 // Times read while it was hidden may have moved on.
                 self.relabel_times(&crate::ui_controls::Calendar::now());
-                self.refresh();
+                pass = self.refresh_transcript();
                 if self.presentation_evicted
                     && (self.snapshot.error.is_some() || self.error.is_some())
                 {
@@ -173,10 +174,14 @@ impl Runtime {
                 }
                 self.observe_visible_limit();
             }
-            if rewarmed {
-                // Work that waited while hidden: items still loading when the
-                // chat hid, and a syntax theme changed meanwhile. Everything
-                // else is already prepared, so this only revisits the window.
+            if rewarmed
+                && (self.folded_report_unprepared()
+                    || pass == TranscriptPass::Skipped && self.owes_return_pass())
+            {
+                // Work that waited while hidden, such as items still loading
+                // when the chat hid or a syntax theme changed meanwhile.
+                // Everything else is already prepared, and what was published
+                // meanwhile was prepared as it was installed.
                 let snapshot = self.snapshot.clone();
                 drop(self.prepare_transcript_cache(&snapshot));
             }
@@ -417,10 +422,7 @@ impl Runtime {
             {
                 *status = logical_prose::MissingPrefix::Unavailable;
             }
-            if self.visible.load(Ordering::Relaxed) {
-                let snapshot = self.snapshot.clone();
-                self.prepare_transcript_cache(&snapshot);
-            }
+            self.prepare_again();
         }
     }
 
@@ -511,10 +513,12 @@ impl Runtime {
     }
 
     pub(in crate::app) fn show(&mut self, visible: bool) {
+        let shown_already = self.is_visible();
         if let Err(error) = self.set_visible(visible) {
             self.error = Some(error);
         }
-        if visible {
+        // Coming into view already refreshed it.
+        if visible && shown_already {
             self.refresh();
         }
     }
