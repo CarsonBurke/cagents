@@ -4400,20 +4400,54 @@ class AutomationWork(unittest.TestCase):
 
     def test_a_waiting_run_must_take_its_answer(self):
         rehearsal, asked = self.rehearsal("Waiting", "Succeeded")
-        self.assertEqual(self.automations.verify(rehearsal, self.seeded, timeout=0)[1], [])
+        self.assertEqual(self.automations.verify(rehearsal, self.seeded, timeout=0, settled=0)[1], [])
         self.assertIn(("agent", "answer", "agent", "r", "allow"), asked)
         for rehearsal, problem in ((self.rehearsal("Waiting", answer=1), "took no answer"),
                                    (self.rehearsal("Waiting", requests=()), "waits on nothing"),
                                    (self.rehearsal("Waiting", "Failed"), "took its answer but is failed")):
-            self.assertIn(problem, self.automations.verify(rehearsal[0], self.seeded, timeout=0)[1][0])
+            self.assertIn(problem, self.automations.verify(rehearsal[0], self.seeded, timeout=0, settled=0)[1][0])
 
     def test_an_ended_run_is_no_loss_but_a_changed_automation_is(self):
-        self.assertEqual(self.automations.verify(self.rehearsal("Cancelled")[0], self.seeded, timeout=0)[1], [])
+        self.assertEqual(self.automations.verify(self.rehearsal("Cancelled")[0], self.seeded, timeout=0, settled=0)[1], [])
         newer = {**self.saved, "definition": {**self.saved["definition"], "steward_queue": None}}
-        self.assertEqual(self.automations.verify(self.rehearsal("Succeeded", automation=newer)[0], self.seeded)[1], [])
+        self.assertEqual(self.automations.verify(self.rehearsal("Succeeded", automation=newer)[0], self.seeded, settled=0)[1], [])
         off = {**self.saved, "enabled": False}
         self.assertIn("the automation changed", self.automations.verify(
-            self.rehearsal("Succeeded", automation=off)[0], self.seeded)[1][0])
+            self.rehearsal("Succeeded", automation=off)[0], self.seeded, settled=0)[1][0])
+
+    def test_an_automation_its_run_turned_off_is_a_change(self):
+        rehearsal, _ = self.rehearsal("Interrupted")
+        automations = iter([self.saved, {**self.saved, "enabled": False}])
+        with patch.object(self.automations, "listed", lambda _: next(automations)):
+            _, errors = self.automations.verify(rehearsal, self.seeded, timeout=0, settled=0)
+        self.assertIn("changed as its run ended", errors[0])
+
+    def test_going_back_compares_everything_the_person_set(self):
+        def inventory(automation, state="Succeeded"):
+            def cli(*args, **_):
+                return 0, {"data": {"history": {"firings": [{"id": "f", "state": state}]}} if args[1] == "history" else {}}
+            with patch.object(self.automations, "listed", lambda _: automation):
+                return self.automations.inventory(SimpleNamespace(cli=cli), self.seeded)
+
+        newer = {**self.saved, "definition": {**self.saved["definition"], "steward_queue": None}}
+        self.assertEqual(inventory(self.saved), inventory(newer))
+        changed = {**self.saved, "definition": {**self.saved["definition"], "prompt": "Something else"}}
+        self.assertNotEqual(inventory(self.saved)["automations"], inventory(changed)["automations"])
+        self.assertNotEqual(inventory(self.saved)["runs"], inventory(self.saved, "Interrupted")["runs"])
+
+    def test_marked_work_has_a_worktree_and_waits_for_the_board(self):
+        answers, called = iter([1, 1, 0]), []
+
+        def cli(*args, **_):
+            if args[:3] == ("work", "steward", "add"):
+                return next(answers), {}
+            return 0, {"data": {"items": [{"id": "1", "item": self.automations.MARKED}]}}
+
+        rehearsal = SimpleNamespace(root=Path("/rehearsal"), cli=cli,
+                                    call=lambda *args, **_: (called.append(args), (0, "oid"))[1])
+        with patch.object(self.automations.time, "sleep"):
+            self.assertEqual(self.automations.mark(rehearsal, "/alpha"), [])
+        self.assertTrue(any("worktree" in args for args in called))
 
 
 class CarriedWork(unittest.TestCase):

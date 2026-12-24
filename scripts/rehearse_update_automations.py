@@ -69,6 +69,13 @@ def keeps(before, after):
     return before == after
 
 
+def shared(before, after):
+    """`after` with only the fields `before` has, which every version compared knows."""
+    if isinstance(before, dict) and isinstance(after, dict):
+        return {key: shared(value, after.get(key)) for key, value in before.items()}
+    return after
+
+
 def seed(rehearsal, project, *, timeout=60):
     """Create the automation and leave its run waiting; returns evidence and errors."""
     path = rehearsal.root/DEFINITION
@@ -91,8 +98,22 @@ def seed(rehearsal, project, *, timeout=60):
     return evidence, errors
 
 
-def verify(rehearsal, seeded, *, timeout=90):
-    """The automation as it was, and its run answered or over."""
+def verify(rehearsal, seeded, *, timeout=90, settled=10):
+    """The automation as it was, and its run answered or over.
+
+    An interrupted run, or one whose agent can't be let go, turns its
+    automation off, so what the person set is read again SETTLED seconds after."""
+    evidence, errors = verify_run(rehearsal, seeded, timeout)
+    if 'settings' in evidence:
+        time.sleep(settled)
+        now = listed(rehearsal)
+        evidence['settings_after_run'] = now and settings(now)
+        if not errors and not keeps(seeded['settings'], evidence['settings_after_run']):
+            errors.append(f'the automation changed as its run ended: {seeded["settings"]} became {evidence["settings_after_run"]}')
+    return evidence, errors
+
+
+def verify_run(rehearsal, seeded, timeout):
     automation = listed(rehearsal)
     if automation is None:
         return {}, [f'the automation {NAME} is gone']
@@ -124,13 +145,21 @@ def verify(rehearsal, seeded, *, timeout=90):
     return evidence, errors
 
 
-def mark(rehearsal, project):
-    """Mark a branch of PROJECT for the steward queue."""
+def mark(rehearsal, project, *, timeout=60):
+    """Mark work of PROJECT for the steward queue: a branch in its own worktree,
+    since the Work board leaves out one with neither that nor a pull request."""
     def git(*arguments):
         return rehearsal.call('env', 'git', '-C', project, '-c', 'user.name=Rehearsal',
                               '-c', 'user.email=rehearsal@example.invalid', *arguments)[1].strip()
     git('branch', MARKED, git('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'Work to steward'))
-    code, response = rehearsal.cli('work', 'steward', 'add', '--project', project, MARKED, check=False)
+    git('worktree', 'add', '--quiet', str(rehearsal.root/'steward-worktree'), MARKED)
+    # The board shows it once the project is read again.
+    deadline = time.monotonic()+timeout
+    while True:
+        code, response = rehearsal.cli('work', 'steward', 'add', '--project', project, MARKED, check=False)
+        if not code or time.monotonic() >= deadline:
+            break
+        time.sleep(2)
     if code or not marked(rehearsal):
         return [f'{MARKED} could not be marked for the steward queue: {json.dumps(response)[:300]}']
     return []
@@ -143,13 +172,14 @@ def marked(rehearsal):
                   for row in unfinished.data(response).get('items') or [])
 
 
-def inventory(rehearsal):
+def inventory(rehearsal, seeded):
     """What `--go-back` compares, by kind."""
     automation = listed(rehearsal)
     if automation is None:
         return {'automations': [], 'runs': [], 'steward queue': marked(rehearsal)}
     _, response = rehearsal.cli('automation', 'history', automation['id'], check=False)
     history = unfinished.data(response).get('history') or {}
-    return {'automations': [automation['id']+(' on' if automation['enabled'] else ' off')],
-            'runs': sorted(row['id'] for row in history.get('firings') or []),
+    return {'automations': [json.dumps(shared(seeded['settings'], settings(automation)), sort_keys=True)],
+            'runs': sorted(f'{row["id"]} {str(row.get("state") or "").lower()}'.strip()
+                           for row in history.get('firings') or []),
             'steward queue': marked(rehearsal)}

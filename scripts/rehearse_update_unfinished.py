@@ -262,9 +262,9 @@ def inventory(rehearsal):
     titles = sorted(row['title'] for row in data(channels).get('channels') or [] if row['title'])
     found = {'exit': code, 'channels': titles,
              'agents': sorted(agent.get('name') or agent['id'] for agent in rehearsal.listed_agents(start=True))}
-    if read(rehearsal.root).get('automation'):
+    if seeded := read(rehearsal.root).get('automation'):
         import rehearse_update_automations as automations
-        found.update(automations.inventory(rehearsal))
+        found.update(automations.inventory(rehearsal, seeded))
     return found
 
 
