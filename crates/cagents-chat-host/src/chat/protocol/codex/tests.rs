@@ -12085,7 +12085,13 @@ fn an_approval_that_asks_for_more_than_it_shows_says_so() {
 
 /// Asks to make `changes`, with `more` in the request, and returns it.
 fn asks_to_change(changes: Value, more: Value) -> chat::Request {
+    asks_to_change_in(None, changes, more)
+}
+
+/// [`asks_to_change`] in a thread whose permission mode is `mode`.
+fn asks_to_change_in(mode: Option<&str>, changes: Value, more: Value) -> chat::Request {
     let mut codex = adapter();
+    codex.permission_mode = mode.map(str::to_owned);
     codex
         .receive(
             json!({"method":"item/started","params":{"threadId":"thread-exact","turnId":"turn",
@@ -12106,6 +12112,32 @@ fn asks_to_change(changes: Value, more: Value) -> chat::Request {
             _ => None,
         })
         .unwrap()
+}
+
+/// A read-only chat's card says that is why it asks. Any other chat asks for
+/// a reason of its own, as one whose mode isn't known may.
+#[test]
+fn a_change_asked_for_in_a_read_only_chat_says_the_chat_is_read_only() {
+    let why = "This chat is read-only, so Codex asks before it changes a file.";
+    for (mode, said) in [
+        (Some("readOnly"), true),
+        (Some("untrusted/read-only"), true),
+        (Some("workspaceWrite"), false),
+        (None, false),
+    ] {
+        let edit = json!([{"path":"/work/a.rs","kind":{"type":"update"},
+            "diff":"@@ -1 +1 @@\n-old\n+new\n"}]);
+        let request = asks_to_change_in(mode, edit, json!({}));
+        let subject = request.subject.as_ref().unwrap();
+        assert_eq!(
+            subject.notes.iter().any(|note| note == why),
+            said,
+            "{mode:?}"
+        );
+        assert_eq!(request.description.contains(why), said, "{mode:?}");
+        // It leaves out nothing, so its answers stay as they were.
+        assert!(subject.is_whole() && request.main_answer().is_some());
+    }
 }
 
 #[test]

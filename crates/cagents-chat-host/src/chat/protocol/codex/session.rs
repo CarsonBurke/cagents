@@ -2333,6 +2333,17 @@ impl Codex {
                         description = format!("{}\n{}", description.trim_end(), said.trim());
                     }
                 }
+                // An agent it started can have a mode of its own.
+                if !child
+                    && self
+                        .permission_mode
+                        .as_deref()
+                        .is_some_and(chat::permission_mode::codex_reads_only)
+                {
+                    let why = "This chat is read-only, so Codex asks before it changes a file.";
+                    description = format!("{}\n{why}", description.trim_end());
+                    subject.notes.push(why.into());
+                }
                 if let Some(root) = root {
                     let beyond = "Codex also asks to write anywhere in the folder it names, \
                                   until this chat closes.";
