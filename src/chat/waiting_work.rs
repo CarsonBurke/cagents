@@ -1,0 +1,61 @@
+//! What others gave an agent that its provider has yet to be given: the
+//! prompts another agent or the CLI queued, for the queue of its conversation.
+use super::{Deserialize, Serialize};
+
+/// The bytes of a prompt that are sent, which is more than a row shows.
+pub const TEXT_BYTES: usize = 2048;
+
+/// One prompt that waits, in the order they go.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub id: uuid::Uuid,
+    /// `None` where who gave it is not known.
+    pub from: Option<Sender>,
+    /// The start of it, as it was written, up to [`TEXT_BYTES`].
+    pub text: String,
+    /// The files it carries.
+    #[serde(default)]
+    pub files: usize,
+    #[serde(default)]
+    pub waits: For,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sender {
+    /// The person, from the CLI outside every session.
+    Person,
+    /// cagents itself, of something it watches for the agent.
+    Cagents,
+    /// Another conversation or terminal, by its title if it has one.
+    Chat { title: Option<String> },
+}
+
+/// What an [`Entry`] waits for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum For {
+    /// A slot under the limit on agents at once.
+    Slot,
+    /// Usage on the agent's account.
+    Usage,
+    /// The agent's turn, or something a later daemon names.
+    #[default]
+    #[serde(other)]
+    Turn,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wait_a_later_daemon_names_reads_as_the_turn() {
+        let entry: Entry = serde_json::from_str(
+            r#"{"id":"00000000-0000-0000-0000-000000000001","from":null,"text":"Go on","waits":"moon","more":1}"#,
+        )
+        .unwrap();
+        assert_eq!(entry.waits, For::Turn);
+        assert_eq!(entry.files, 0);
+    }
+}

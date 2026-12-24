@@ -3931,6 +3931,7 @@ impl Cagents {
             Action::LimitWaitRead(target, asked, answer) => {
                 return self.limit_wait_read(target, &asked, answer);
             }
+            Action::WaitingWorkRead(answers) => self.waiting_work_read(answers),
             Action::SideQuestionSent(target, id, result) => {
                 return self.side_question_sent(target, id, result);
             }

@@ -594,6 +594,23 @@ impl Operation for ChatRunningCommands {
     type Reply = ChatRunningCommandsReply;
 }
 
+/// Reads what others gave the agent of a chat that still waits; see
+/// [`crate::chat::waiting_work`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatWaitingWork(pub TerminalId);
+
+/// In the order it goes; empty for a chat that is no agent's. As JSON, so an
+/// entry can gain fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatWaitingWorkReply(
+    #[serde(with = "automation_reply_json")] pub Vec<crate::chat::waiting_work::Entry>,
+);
+
+impl Operation for ChatWaitingWork {
+    const CAPABILITY: Capability = Capability::ChatWaitingWork;
+    type Reply = ChatWaitingWorkReply;
+}
+
 /// Asks what became of a message whose answer was lost; see
 /// [`crate::chat::sent`]. As JSON, so either side can gain fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4034,6 +4051,47 @@ mod tests {
         let recorded: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn chat_waiting_work_frames_match_the_recording() {
+        use crate::chat::waiting_work::{Entry, For, Sender};
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = ChatWaitingWork::CAPABILITY;
+        let request = ChatWaitingWork(TerminalId::from_uuid(uuid::Uuid::from_u128(1)));
+        let framed = NamedEnvelope::new(319, 47, proof.clone(), feature, &request).unwrap();
+        assert_eq!(framed.decode_payload::<ChatWaitingWork>().unwrap(), request);
+        let entry = |id, from, text: &str, files, waits| Entry {
+            id: uuid::Uuid::from_u128(id),
+            from,
+            text: text.into(),
+            files,
+            waits,
+        };
+        let reply = ChatWaitingWorkReply(vec![
+            entry(2, Some(Sender::Person), "Go on", 0, For::Turn),
+            entry(3, Some(Sender::Cagents), "Merged", 0, For::Slot),
+            entry(
+                4,
+                Some(Sender::Chat {
+                    title: Some("Lead".into()),
+                }),
+                "",
+                2,
+                For::Usage,
+            ),
+            entry(5, None, "Check", 0, For::Turn),
+        ]);
+        let response = NamedEnvelope::new(319, 47, proof, feature, &reply).unwrap();
+        assert_eq!(
+            response.decode_payload::<ChatWaitingWorkReply>().unwrap(),
+            reply
+        );
+        check_recorded_frames(feature, &framed, &response);
     }
 
     #[test]

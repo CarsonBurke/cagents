@@ -507,6 +507,8 @@ pub enum Action {
         Arc<()>,
         Result<Option<crate::terminal_ipc::named::LimitWaitsReply>, String>,
     ),
+    /// What the daemon says waits for agents, as others gave it to them.
+    WaitingWorkRead(Vec<waiting_work::Answer>),
     /// The provider took a side question, by its identifier, or refused it.
     SideQuestionSent(Target, String, Result<(), String>),
     SideQuestionExpired(Target, String),
@@ -1149,6 +1151,7 @@ impl Action {
             Self::DismissComposerNote(..) => "DismissComposerNote",
             Self::ChangeLimitWait(..) => "ChangeLimitWait",
             Self::LimitWaitRead(..) => "LimitWaitRead",
+            Self::WaitingWorkRead(..) => "WaitingWorkRead",
             Self::SideQuestionSent(..) => "SideQuestionSent",
             Self::SideQuestionExpired(..) => "SideQuestionExpired",
             Self::DismissSideQuestion(..) => "DismissSideQuestion",

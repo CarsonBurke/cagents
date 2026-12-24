@@ -1480,7 +1480,11 @@ impl Cagents {
                     return Task::none();
                 }
                 let closed = self.apply_closed_project_tombstones();
-                Task::batch([closed, self.reconcile_workspace_model()])
+                Task::batch([
+                    closed,
+                    self.reconcile_workspace_model(),
+                    self.read_all_waiting_work(),
+                ])
             }
             ModelUpdate::ReopenFailed {
                 reopen,
@@ -1554,7 +1558,12 @@ impl Cagents {
                 }
             }
         }
-        Task::batch([closed, reconciled, device_pick])
+        Task::batch([
+            closed,
+            reconciled,
+            device_pick,
+            self.read_all_waiting_work(),
+        ])
     }
 
     /// Installs one observed change and projects it once. A publishing window
@@ -1905,7 +1914,13 @@ impl Cagents {
         let mut restored_agents = Vec::new();
         let mut removed_agents = Vec::new();
         let mut withdrawn_agents = Vec::new();
+        let mut worked_on = HashSet::new();
         for agent in effects.agents {
+            // The edge also tells of the agent's runs, which its record, still
+            // the same, doesn't.
+            if execution_edge {
+                worked_on.extend(chat_ui::waiting_work::chat_of(&agent));
+            }
             if (stale_automation_edge && automation_agent(&agent))
                 || !accepts(MetadataKey::Agent(agent.id))
             {
@@ -1940,6 +1955,7 @@ impl Cagents {
             }
         }
         model.sequence = model.sequence.max(sequence);
+        tasks.push(self.read_waiting_work(&worked_on));
         for id in restored_agents {
             self.forget_withdrawn_automation_agent(id);
         }

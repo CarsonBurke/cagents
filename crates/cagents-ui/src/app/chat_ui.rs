@@ -251,6 +251,7 @@ pub(super) use unanswered::{AfterSignIn, send_again_id};
 mod update_held;
 mod update_recovery;
 mod view;
+pub(in crate::app) mod waiting_work;
 mod wakes;
 mod warm;
 mod worked;
@@ -4323,6 +4324,8 @@ pub(super) struct Runtime {
     usage_limit: Option<crate::agent_execution::directory::UsageLimit>,
     /// What the conversation waits for since one stopped it.
     limit_wait: limit_wait::Waits,
+    /// What others gave the conversation's agent that still waits.
+    waiting_work: waiting_work::Waiting,
     /// Where the conversation can go on while its account is out, as it was
     /// when the pane was last drawn.
     limit_ways: std::cell::RefCell<limit_wait::Ways>,

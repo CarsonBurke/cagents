@@ -155,6 +155,20 @@ pub(super) fn running_commands(
     reply::<ChatRunningCommands>(frame, proof, ChatRunningCommandsReply(running), Vec::new())
 }
 
+pub(super) fn waiting_work(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let ChatWaitingWork(chat) = payload::<ChatWaitingWork>(frame)?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    admit_shared_request(host, client_id, &ClientRequest::ReadNotifications)?;
+    let waiting = crate::host::chat_activity::waiting_work(host, client_id, chat)?;
+    reply::<ChatWaitingWork>(frame, proof, ChatWaitingWorkReply(waiting), Vec::new())
+}
+
 pub(super) fn sent(
     host: &SharedHost,
     client_id: ClientId,

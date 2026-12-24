@@ -5,15 +5,22 @@
 //! own project, as its other automation reads are.
 use crate::{
     agent_execution::{
-        Authority, Lineage, Origin,
+        Authority, Lineage, MESSAGE_RUN_KEY, Origin,
         children::{Child, Children},
+        mailbox::Party,
+        owner_run_session,
     },
     automations::RelatedAutomations,
+    chat::waiting_work::{Entry, Sender, TEXT_BYTES},
     model::TerminalId,
     terminal_ipc::{ProtocolError, ProtocolErrorCode},
 };
 
-use super::{agent_execution, model::AuthorityError, state::SharedHost};
+use super::{
+    agent_execution,
+    model::AuthorityError,
+    state::{ClientId, SharedHost},
+};
 
 fn denied(message: impl Into<String>) -> ProtocolError {
     ProtocolError::new(ProtocolErrorCode::PermissionDenied, message, false)
@@ -127,6 +134,75 @@ pub(super) fn automations(
         .unwrap_or_else(|p| p.into_inner())
         .chat_automations(reader.lineage, chat, project.as_deref())
         .map_err(failed)
+}
+
+/// What others gave the agent of `chat` that its provider has yet to be
+/// given, in the order it goes. For the person alone: it quotes what other
+/// sessions wrote.
+pub(super) fn waiting_work(
+    host: &SharedHost,
+    client: ClientId,
+    chat: TerminalId,
+) -> Result<Vec<Entry>, ProtocolError> {
+    if agent_execution::terminals::acting_for(host, client).is_some() {
+        return Err(denied(
+            "Only the person can read what waits for a conversation",
+        ));
+    }
+    let registry = agent_execution::registry(host).map_err(failed)?;
+    let (agent, runs) = {
+        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(agent) = store.agent_for_session(chat).map_err(failed)? else {
+            return Ok(Vec::new());
+        };
+        let runs = store.waiting_agent_runs(agent.id).map_err(failed)?;
+        (agent, runs)
+    };
+    if runs.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Listing them reads the host's own state, so not under this lock.
+    let live = agent_execution::live_sessions(host);
+    let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let mut entries = Vec::with_capacity(runs.len());
+    for run in runs {
+        let (from, mut text) = if let Some(id) = run.key.strip_prefix(MESSAGE_RUN_KEY) {
+            let id = id
+                .parse()
+                .map_err(|_| failed("A stored message ID is invalid"))?;
+            // Without its message only the sealed frame is left, which no
+            // window shows.
+            let Some(message) = store.message(id).map_err(failed)? else {
+                continue;
+            };
+            (Some(sender(message.from)), message.body)
+        } else if let Some(session) = owner_run_session(&run.key) {
+            let title = agent_execution::mailbox::session_title(&live, &store, session);
+            (Some(Sender::Chat { title }), run.prompt)
+        } else {
+            let person = matches!(agent.origin, Origin::User);
+            (person.then_some(Sender::Person), run.prompt)
+        };
+        text.truncate(text.floor_char_boundary(TEXT_BYTES));
+        entries.push(Entry {
+            id: run.id.as_uuid(),
+            from,
+            text,
+            files: run.files,
+            waits: run.waits,
+        });
+    }
+    Ok(entries)
+}
+
+fn sender(party: Party) -> Sender {
+    if party.is_cagents() {
+        Sender::Cagents
+    } else if party.lineage.is_none() && party.session.is_none() {
+        Sender::Person
+    } else {
+        Sender::Chat { title: party.title }
+    }
 }
 
 #[cfg(test)]

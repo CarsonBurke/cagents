@@ -11482,6 +11482,162 @@ fn queue_in_order(
         .collect()
 }
 
+fn waiting_work(host: &SharedHost, agent: AgentId) -> Vec<crate::chat::waiting_work::Entry> {
+    crate::host::chat_activity::waiting_work(host, 17, chat_of(host, agent)).unwrap()
+}
+
+/// The person's Stop in an agent's chat ends its turn and nothing else: what
+/// others queued goes on, in its order, and the chat's queue says so.
+#[test]
+fn the_persons_stop_keeps_what_others_queued() {
+    use crate::chat::waiting_work::{For, Sender};
+    if isolated("the_persons_stop_keeps_what_others_queued").is_some() {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    request.prompt = "HOLD_UNTIL_INTERRUPT".into();
+    let first = submit(&host, &Authority::default(), request.clone()).unwrap();
+    eventually(
+        || root.join("turn-open").exists(),
+        "the provider never began its open turn",
+    );
+    let agent = first.agent.id;
+    // The first run is the turn itself, which waits for nothing.
+    eventually(
+        || waiting_work(&host, agent).is_empty(),
+        "the run at work still reads as waiting",
+    );
+    let queued = queue_in_order(&host, &request, agent, &[1, 2]);
+    let courier = mailbox::Courier::start(&host).unwrap();
+    courier.wake_and_wait_for_scan();
+    let waiting = waiting_work(&host, agent);
+    let ids: Vec<_> = waiting.iter().map(|entry| entry.id).collect();
+    let runs: Vec<_> = queued.iter().map(|run| run.as_uuid()).collect();
+    assert_eq!(ids, runs);
+    for (entry, text) in waiting.iter().zip(["QUEUE_ORDER_1", "QUEUE_ORDER_2"]) {
+        // The message as it was written, without the frame its run has.
+        assert_eq!(entry.text, text);
+        assert_eq!(entry.from, Some(Sender::Person));
+        assert_eq!((entry.files, entry.waits), (0, For::Turn));
+    }
+
+    let Some(HostedSession::Chat(session)) = status(&host, &Authority::default(), agent)
+        .unwrap()
+        .0
+        .session
+    else {
+        panic!("expected the agent's chat");
+    };
+    let chat_id = session.id;
+    super::super::chat::process(&host, 17, ClientRequest::ChatAttach { session }).unwrap();
+    let stopped = super::super::chat::process(
+        &host,
+        17,
+        ClientRequest::ChatCommand {
+            chat_id,
+            command: Command::Interrupt,
+        },
+    );
+    assert!(
+        matches!(stopped, Ok(ServerResponse::Accepted)),
+        "{stopped:?}"
+    );
+    assert_eq!(settled(&host, first.run.id).state, State::Cancelled);
+    for run in queued {
+        assert_eq!(settled(&host, run).state, State::Succeeded);
+    }
+    assert_eq!(provider_order(root), [1, 2]);
+    assert!(waiting_work(&host, agent).is_empty());
+    drop(courier);
+}
+
+/// An agent's own prompt to one it started names it, and what cagents wrote
+/// names cagents.
+#[test]
+fn what_waits_for_an_agent_names_who_gave_it() {
+    use crate::chat::waiting_work::Sender;
+    if isolated("what_waits_for_an_agent_names_who_gave_it").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let first = busy_agent(&host, request, root);
+    let agent = first.agent.id;
+    let session = TerminalId::new();
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .submit_agent(
+            &Origin::User,
+            &Submit {
+                name: None,
+                destination: Destination::Existing(agent),
+                prompt: "é".repeat(crate::chat::waiting_work::TEXT_BYTES),
+                idempotency_key: crate::agent_execution::owner_run_key(session, "next"),
+            },
+            now(),
+        )
+        .unwrap();
+    cagents_says(&host, agent);
+    let courier = mailbox::Courier::start(&host).unwrap();
+    courier.wake_and_wait_for_scan();
+    let waiting = waiting_work(&host, agent);
+    let from: Vec<_> = waiting.iter().map(|entry| entry.from.clone()).collect();
+    assert_eq!(
+        from,
+        [Some(Sender::Chat { title: None }), Some(Sender::Cagents)]
+    );
+    assert_eq!(
+        waiting[0].text.len(),
+        crate::chat::waiting_work::TEXT_BYTES,
+        "a long prompt is cut"
+    );
+    assert_eq!(waiting[1].text, "Pull request #7 conflicts with main");
+    drop(courier);
+    std::fs::write(root.join("cleanup-release"), "").unwrap();
+    settled(&host, first.run.id);
+}
+
+#[test]
+fn work_waiting_for_a_slot_says_so_to_the_person_alone() {
+    use crate::{chat::waiting_work::For, terminal_ipc::ProtocolErrorCode};
+    if isolated("work_waiting_for_a_slot_says_so_to_the_person_alone").is_some() {
+        return;
+    }
+    let (host, request, _path) = fixture();
+    let idle = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, idle.run.id).state, State::Succeeded);
+    let agent = idle.agent.id;
+    take_the_only_slot(&host, &request);
+    super::prompt(
+        &host,
+        &Authority::default(),
+        Submit {
+            destination: Destination::Existing(agent),
+            idempotency_key: "waits".into(),
+            ..request
+        },
+        false,
+    )
+    .unwrap();
+    let waits: Vec<_> = waiting_work(&host, agent)
+        .iter()
+        .map(|entry| entry.waits)
+        .collect();
+    assert_eq!(waits, [For::Slot]);
+
+    let client = 52;
+    host.client_standing()
+        .lock()
+        .agent_clients
+        .insert(client, crate::agent_execution::Lineage(TerminalId::new()));
+    let refused =
+        crate::host::chat_activity::waiting_work(&host, client, chat_of(&host, agent)).unwrap_err();
+    assert_eq!(refused.code, ProtocolErrorCode::PermissionDenied);
+}
+
 /// Before it suspends an agent's turn, an update stops the turn's background
 /// subagents on their own, through a plain chat command (#5793). That stop is
 /// the update's, not a person taking the agent over, so the run still carries

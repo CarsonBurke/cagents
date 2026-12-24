@@ -1,4 +1,5 @@
 use super::*;
+use crate::chat::waiting_work::For;
 
 impl Runtime {
     /// One exchange's rows in a virtual transcript: each prompt, the step
@@ -1823,12 +1824,36 @@ impl Runtime {
                 ],
             });
         }
+        // What others gave the agent is not the reader's to change, and has no
+        // place in the order of what is.
+        let own = rows.len();
+        for waiting in self.waiting_work.rows() {
+            rows.push(QueueRow {
+                key: queue_row_key("waiting", waiting.id.as_bytes()),
+                timing: match waiting.waits {
+                    For::Usage => QueueTiming::WithUsage,
+                    For::Slot => QueueTiming::ForSlot,
+                    For::Turn if self.update_holds => QueueTiming::AfterUpdate,
+                    For::Turn if self.snapshot.stopping() && !waiting.by_cagents => {
+                        QueueTiming::AfterStop
+                    }
+                    For::Turn if self.snapshot.busy => QueueTiming::NextTurn,
+                    For::Turn => QueueTiming::Leaving,
+                },
+                text: waiting.line.as_str().into(),
+                full: &waiting.text,
+                attachments: &[],
+                copy: None,
+                controls: Vec::new(),
+            });
+        }
         debug_assert_eq!(rows.is_empty(), self.queue_is_empty());
         if rows.is_empty() {
             return None;
         }
         let count = rows.len();
         let (label, status) = self.queue_heading(count);
+        let status = status.filter(|_| own > 0);
         let send_now = self.send_now_control(transitioning, count, width);
         let padding = [step::GAP_XS, COMPOSER_TOOLBAR_PADDING];
         // On the composer's own surface, inside its one outline, set off
@@ -1959,15 +1984,17 @@ impl Runtime {
             // they go, and the first says when. Where some join this turn
             // and others the next, their places would not be that order, so
             // each says when it goes instead. The first need not where the
-            // heading already does.
+            // heading already does. Others' messages each say when they go.
             let mut timings = rows
                 .iter()
+                .take(own)
                 .map(|row| row.timing)
                 .filter(|timing| timing.waits());
             let first = timings.next();
             let mixed = timings.any(|timing| Some(timing) != first);
             let send_now = self.send_now_standing();
             let heading_says = match first {
+                _ if own < count => false,
                 // The heading tells of the turn's own while one runs.
                 Some(QueueTiming::Check) if self.snapshot.busy => false,
                 Some(
@@ -1984,17 +2011,19 @@ impl Runtime {
             let mut place = 0;
             let mut list: Vec<([u8; 32], Element<'a, Message>)> =
                 Vec::with_capacity(rows.len() + 1);
-            for row in rows {
+            for (index, row) in rows.into_iter().enumerate() {
+                let theirs = index >= own;
                 let waits = row.timing.waits();
                 place += usize::from(waits);
                 let says = match row.timing {
+                    _ if theirs => waits,
                     QueueTiming::Unconfirmed(_) => true,
                     // Beside others that still wait, it says it does not.
                     QueueTiming::WithAgent => first.is_some(),
                     _ => waits && (mixed || (place == 1 && !heading_says)),
                 };
                 let ends = QueueRowEnds {
-                    place: (waits && !mixed).then_some(place),
+                    place: (waits && !mixed && !theirs && own > 1).then_some(place),
                     status: says.then(|| row.timing.words().into()),
                     reason: None,
                     action: None,

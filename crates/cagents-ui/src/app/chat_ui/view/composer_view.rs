@@ -122,14 +122,21 @@ impl Runtime {
         } else {
             "without stopping the turn."
         };
+        let others = self.turn_running() && self.waiting_work.outlasts_stop();
+        let (queued, messages) = if others {
+            ("Your queued messages", "your queued messages")
+        } else {
+            ("Queued messages", "queued messages")
+        };
         let queued = match (returns, self.can_send_now()) {
             (true, true) => Some(format!(
-                "Queued messages return to the composer. Send now delivers them {spared}"
+                "{queued} return to the composer. Send now delivers them {spared}"
             )),
-            (true, false) => Some("Queued messages return to the composer.".to_owned()),
-            (false, true) => Some(format!("Send now delivers queued messages {spared}")),
+            (true, false) => Some(format!("{queued} return to the composer.")),
+            (false, true) => Some(format!("Send now delivers {messages} {spared}")),
             (false, false) => None,
         };
+        let others = others.then(|| "What others sent stays queued and goes next.".to_owned());
         // Stop leaves the turn's background subagents at work where the
         // provider spares them; each has its own Stop.
         let running_on = self
@@ -165,7 +172,7 @@ impl Runtime {
                 .note("Unsent messages return to the composer.")
         }
         .shortcut("Escape");
-        let notes = [running_on, queued].into_iter().flatten();
+        let notes = [running_on, queued, others].into_iter().flatten();
         let tooltip = notes
             .filter(|_| !stopping)
             .fold(tooltip, crate::interaction::RichTip::note);

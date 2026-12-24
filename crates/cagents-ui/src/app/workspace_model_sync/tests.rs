@@ -3276,6 +3276,41 @@ fn scoped_absence_removes_newer_window_data_and_preserves_later_recreation() {
     );
 }
 
+/// A run queued for an agent leaves the agent's record as it was, so only the
+/// edge says that something waits for its conversation now.
+#[test]
+fn a_queued_run_is_read_though_its_agent_did_not_change() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let card = super::super::chat_ui::tests::live_chat(&mut app, None);
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get(&card) else {
+        panic!("the card holds a chat");
+    };
+    let mut agent = super::super::channel_ui::close_tests::agent(&runtime.session);
+    agent.origin = crate::agent_execution::Origin::User;
+    app.workspace_model.agents.push(agent.clone());
+    let mut other = agent.clone();
+    other.id = crate::model::AgentId::new();
+    other.session = None;
+    app.workspace_model.agents.push(other.clone());
+    let mut sequence = 0;
+    let mut edge = |agent| {
+        sequence += 1;
+        let changes = EdgeChanges {
+            effects: EditEffects {
+                agents: vec![agent],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        app.install_edge(sequence, &ModelEdit::AgentsChanged, changes, true)
+            .unwrap()
+    };
+    let queued = edge(agent);
+    assert!(!queued.changed);
+    assert!(queued.task.units() > 0, "the chat reads what waits");
+    assert_eq!(edge(other).task.units(), 0, "no pane here shows it");
+}
+
 #[test]
 fn delayed_reconnect_baseline_never_resurrects_a_deleted_scope() {
     use crate::workspace_model::views::{Scope, View};

@@ -13,16 +13,16 @@ use crate::terminal_ipc::named::{
     ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
     ChatPendingRequestsReply, ChatRunningCommands, ChatRunningCommandsReply, ChatSent,
     ChatSentReply, ChatSettle, ChatStop, ChatStopReply, ChatUnfinished, ChatUnfinishedReply,
-    CheckoutChannel, HostedChat, InterruptAgent, LimitWaits, MergePullRequest,
-    MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope,
-    Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
-    PresentNotices, PresentNoticesReply, Recorded, RecoverTerminal, RemoveAgentName,
-    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
-    SessionListing, SessionListingV2, ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent,
-    StartAgentReply, StartAttached, StartAttachedReply, StewardQueue, StewardQueueReply,
-    TerminalHookActivity, UpdateInterruptionImpact, UsageReport, UsageReportReply, WorkHolders,
-    WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
-    WorkspaceSequenceReply,
+    ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel, HostedChat, InterruptAgent, LimitWaits,
+    MergePullRequest, MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2,
+    NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,
+    PrepareTerminalTranscript, PresentNotices, PresentNoticesReply, Recorded, RecoverTerminal,
+    RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat,
+    RoutingUsage, SessionListing, SessionListingV2, ShowDeviceNotices, ShowDeviceNoticesReply,
+    StartAgent, StartAgentReply, StartAttached, StartAttachedReply, StewardQueue,
+    StewardQueueReply, TerminalHookActivity, UpdateInterruptionImpact, UsageReport,
+    UsageReportReply, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow,
+    WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 mod accounts;
@@ -199,6 +199,7 @@ fn dispatch(
         Some(ChatRunningCommands::CAPABILITY) => {
             chats::running_commands(host, client_id, frame, proof)
         }
+        Some(ChatWaitingWork::CAPABILITY) => chats::waiting_work(host, client_id, frame, proof),
         Some(ChatSent::CAPABILITY) => chats::sent(host, client_id, frame, proof),
         Some(ChatFind::CAPABILITY) => chats::find(host, client_id, frame, proof),
         Some(HostedChat::CAPABILITY) => chats::hosted(host, client_id, frame, proof),

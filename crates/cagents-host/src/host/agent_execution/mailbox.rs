@@ -975,7 +975,7 @@ fn relayed_original(
 /// What a message names a session by: the name its tab and every listing
 /// have. A chat with no name yet has none here either, as its ID says more
 /// than that it is new.
-fn session_title(
+pub(in crate::host) fn session_title(
     live: &[directory::Live],
     registry: &crate::host::model::Registry,
     id: TerminalId,

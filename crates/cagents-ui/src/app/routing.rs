@@ -563,8 +563,11 @@ pub(super) fn defers_repository_reconciliation(message: &Message) -> bool {
 pub(super) fn shares_projection(message: &Message) -> bool {
     matches!(
         message,
-        Message::ChatUi(chat_ui::Action::Ready(..) | chat_ui::Action::LimitWaitRead(..))
-            | Message::GitUi(_)
+        Message::ChatUi(
+            chat_ui::Action::Ready(..)
+                | chat_ui::Action::LimitWaitRead(..)
+                | chat_ui::Action::WaitingWorkRead(..),
+        ) | Message::GitUi(_)
             | Message::RepositoryLoaded {
                 open_cards: false,
                 ..

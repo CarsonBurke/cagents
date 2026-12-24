@@ -154,6 +154,26 @@ fn a_held_run_is_sent_only_what_carries_it_on() {
     assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
 }
 
+/// What waits behind a run at its limit waits for usage too, until that run
+/// goes on. The run itself was given to its provider, so it isn't listed.
+#[test]
+fn a_run_behind_a_limited_one_waits_for_usage() {
+    use crate::chat::waiting_work::For;
+    let (mut registry, _directory, spawn) = fixture();
+    let (head, queued) = stopped_at_limit(&mut registry, &spawn, 5);
+    let waits = |registry: &Registry| -> Vec<_> {
+        registry
+            .waiting_agent_runs(head.agent.id)
+            .unwrap()
+            .into_iter()
+            .map(|run| (run.id, run.waits))
+            .collect()
+    };
+    assert_eq!(waits(&registry), [(queued, For::Usage)]);
+    go_on(&mut registry, head.run.id, 6);
+    assert_eq!(waits(&registry), [(queued, For::Turn)]);
+}
+
 fn said(text: &str, input_tokens: u64, output_tokens: u64) -> ResultSummary {
     ResultSummary {
         text: text.into(),

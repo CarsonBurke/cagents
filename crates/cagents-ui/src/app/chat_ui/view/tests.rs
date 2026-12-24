@@ -6,6 +6,7 @@ use crate::app::chat_ui::test_support::{
 };
 use crate::app::chat_ui::tests::chat_runtime;
 use crate::app::dialog_ui::tests::key_press;
+use crate::chat::waiting_work::{For, Sender};
 
 mod completion_choices;
 
@@ -16256,6 +16257,150 @@ fn a_queued_message_names_its_files_beside_its_controls() {
         .text
         .clear();
     says(&runtime, "Next turn. Sent when this turn ends");
+}
+
+fn waiting_on(
+    entries: impl IntoIterator<Item = (Option<Sender>, &'static str)>,
+) -> waiting_work::Waiting {
+    waiting_work::Waiting::of(
+        entries
+            .into_iter()
+            .map(|(from, text)| waiting_work::tests::entry(from, text))
+            .collect(),
+    )
+}
+
+fn lead() -> Option<Sender> {
+    Some(Sender::Chat {
+        title: Some("Lead".into()),
+    })
+}
+
+/// What another agent queued is a line of the queue which says whose it is
+/// and what it waits for. The person can't change it.
+#[test]
+fn what_others_sent_names_its_sender_and_offers_no_edit() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    assert!(runtime.queue_is_empty());
+    runtime.waiting_work = waiting_on([(lead(), "Check the build")]);
+    assert!(!runtime.queue_is_empty());
+    let size = iced::Size::new(900.0, 400.0);
+    let says = |runtime: &Runtime, expected: &str| {
+        let shown = texts(&mut runtime.queue_view(false, 900.0).unwrap(), size);
+        assert!(
+            shown.iter().any(|text| text == "Lead: Check the build"),
+            "{shown:?}"
+        );
+        let (_, names) = queue_shown(runtime, 900.0);
+        assert!(
+            names.iter().any(|name| name.starts_with(expected)),
+            "{expected} in {names:?}"
+        );
+        for control in ["Take back to edit", "Remove from the queue", "Send now"] {
+            assert!(!names.iter().any(|name| name == control), "{names:?}");
+        }
+    };
+    says(&runtime, "Sending…");
+    Arc::make_mut(&mut runtime.snapshot).busy = true;
+    says(&runtime, "Next turn");
+    runtime.update_holds = true;
+    says(&runtime, "After the update");
+    runtime.update_holds = false;
+    Arc::make_mut(&mut runtime.snapshot).detail = chat::TURN_STOPPING.into();
+    says(&runtime, "Goes after the stop");
+    for (waits, expected) in [
+        (For::Usage, "Waiting for usage"),
+        (For::Slot, "Waiting for an agent slot"),
+    ] {
+        runtime.waiting_work = waiting_work::Waiting::of(vec![crate::chat::waiting_work::Entry {
+            waits,
+            ..waiting_work::tests::entry(lead(), "Check the build")
+        }]);
+        says(&runtime, expected);
+    }
+}
+
+/// Taking everything back brings the person's own messages alone.
+#[test]
+fn what_others_sent_never_returns_to_the_composer() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.capabilities.queue_remove = true;
+    runtime.waiting_work = waiting_on([(lead(), "Check the build")]);
+    assert!(!runtime.can_take_back_all());
+    assert_eq!(runtime.send_now_count(), 0);
+}
+
+/// The heading counts every message, but what it says of when they go, and the
+/// numbers under it, are of the person's own. The others each say when.
+#[test]
+fn a_heading_over_mixed_senders_speaks_only_of_ones_own() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.capabilities.queue_remove = true;
+    snapshot.capabilities.send_queued_now = true;
+    snapshot.queued_messages = vec![chat::QueuedMessage::new("a".into(), "Mine".into())];
+    runtime.waiting_work = waiting_on([(lead(), "First"), (Some(Sender::Cagents), "Second")]);
+    let size = iced::Size::new(900.0, 400.0);
+    let shown = |runtime: &Runtime| texts(&mut runtime.queue_view(false, 900.0).unwrap(), size);
+    let lines = shown(&runtime);
+    for expected in [
+        "3 queued",
+        "Mine",
+        "Lead: First",
+        "cagents: Second",
+        "Send 1 now",
+    ] {
+        assert!(
+            lines.iter().any(|text| text == expected),
+            "{expected} in {lines:?}"
+        );
+    }
+    assert!(!lines.iter().any(|text| text == "1"), "{lines:?}");
+    Arc::make_mut(&mut runtime.snapshot)
+        .queued_messages
+        .push(chat::QueuedMessage::new("b".into(), "Mine too".into()));
+    let lines = shown(&runtime);
+    for (place, there) in [("1", true), ("2", true), ("3", false)] {
+        assert_eq!(
+            lines.iter().any(|text| text == place),
+            there,
+            "{place} in {lines:?}"
+        );
+    }
+}
+
+#[test]
+fn stop_says_that_what_others_sent_stays() {
+    const STAYS: &str = "What others sent stays queued and goes next.";
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.capabilities.queue_remove = true;
+    let stop = |runtime: &Runtime| {
+        described(runtime)
+            .into_iter()
+            .find(|(label, _)| label.starts_with("Cancel active turn"))
+            .expect("Stop")
+            .1
+    };
+    runtime.waiting_work = waiting_on([(lead(), "Check the build")]);
+    let says = stop(&runtime);
+    assert!(says.ends_with(STAYS), "{says}");
+    assert!(!says.contains("return to the composer"), "{says}");
+    Arc::make_mut(&mut runtime.snapshot).queued_messages =
+        vec![chat::QueuedMessage::new("a".into(), "Mine".into())];
+    let says = stop(&runtime);
+    assert!(
+        says.contains("Your queued messages return to the composer.") && says.ends_with(STAYS),
+        "{says}"
+    );
+    // A stop withdraws what cagents itself wrote.
+    runtime.waiting_work = waiting_on([(Some(Sender::Cagents), "Merged")]);
+    let says = stop(&runtime);
+    assert!(!says.contains(STAYS), "{says}");
 }
 
 /// Rows are numbered only while every message goes the same way, so a number

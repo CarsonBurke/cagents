@@ -1714,6 +1714,8 @@ enum QueueTiming {
     AfterUpdate,
     /// Held here until the conversation is on an account with usage.
     WithUsage,
+    /// Another's, which the daemon holds until another agent finishes.
+    ForSlot,
     /// Held here until the conversation's provider, which stopped, runs
     /// again.
     OnceRunning,
@@ -1789,6 +1791,10 @@ impl QueueTiming {
                 Some(Icon::Pending),
                 "Sent once this chat's account has usage, or it moves to one that has",
             ),
+            Self::ForSlot => (
+                Some(Icon::Pending),
+                "Every agent slot is taken. Sent once another agent finishes",
+            ),
             Self::OnceRunning => (
                 Some(Icon::Pending),
                 "Sent once this chat's agent is running again",
@@ -1825,6 +1831,7 @@ impl QueueTiming {
             Self::NextTurn => "Next turn",
             Self::AfterUpdate => "After the update",
             Self::WithUsage => "Waiting for usage",
+            Self::ForSlot => "Waiting for an agent slot",
             Self::OnceRunning => "Once the agent runs again",
             Self::Held | Self::Check => "Waiting for you",
             Self::AfterStop => "Goes after the stop",
@@ -1849,6 +1856,7 @@ impl QueueTiming {
             Self::NextTurn
             | Self::AfterUpdate
             | Self::WithUsage
+            | Self::ForSlot
             | Self::OnceRunning
             | Self::Held
             | Self::AfterStop
