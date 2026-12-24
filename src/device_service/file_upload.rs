@@ -855,7 +855,7 @@ pub(super) fn send_saved(
             Ok(())
         },
         &|| Ok(()),
-        None,
+        &Cancellation::default(),
     )
     .map_err(|error| {
         let (SendError::Refused(message) | SendError::Failed(message)) = error;
@@ -873,7 +873,7 @@ fn send_file(
     rule: Rule,
     sent: impl FnMut(u64, u64) -> Result<(), String>,
     active: &dyn Fn() -> Result<(), String>,
-    cancellation: Option<&Cancellation>,
+    cancellation: &Cancellation,
 ) -> Result<std::path::PathBuf, SendError> {
     send_source(
         || Source::open(path, rule, active),
