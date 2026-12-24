@@ -736,7 +736,7 @@ impl DaemonImpact {
             )
         } else {
             format!(
-                "The update starts once the background tasks it's waiting for have finished. If they're still running after {hours} hours, it gives up."
+                "The update can't start until the background tasks it's waiting for have finished. If they're still running after {hours} hours, it gives up."
             )
         })
     }
@@ -1887,7 +1887,7 @@ pub(super) mod tests {
         assert_eq!(daemon.sessions[0].review().label(), "Waits for tasks");
         assert_eq!(
             daemon.task_wait_notice().unwrap(),
-            "The update starts once the background tasks it's waiting for have finished. If they're still running after 2 hours, it gives up."
+            "The update can't start until the background tasks it's waiting for have finished. If they're still running after 2 hours, it gives up."
         );
 
         let mut interrupted = waiting().sessions.remove(0);
