@@ -100,7 +100,7 @@ impl Drop for AtWork {
 }
 
 fn owner_of(host: &SharedHost, agent: AgentId) -> crate::daemon::holder_registry::Record {
-    let chat = session_of(host, agent).id;
+    let chat = resume::session_of(host, agent).id;
     host.lock().unwrap().chats[&chat]
         .handle()
         .actor_identity()

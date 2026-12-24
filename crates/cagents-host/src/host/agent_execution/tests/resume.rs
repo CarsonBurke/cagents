@@ -150,7 +150,7 @@ pub(super) fn pane_in_a_new_channel(
         .unwrap();
 }
 
-fn session_of(host: &SharedHost, agent: AgentId) -> chat::Session {
+pub(super) fn session_of(host: &SharedHost, agent: AgentId) -> chat::Session {
     match registry(host)
         .unwrap()
         .lock()
