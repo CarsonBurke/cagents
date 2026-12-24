@@ -22,6 +22,9 @@ pub(super) struct State {
     /// The definition each request to change a saved command would replace,
     /// by request.
     replaced: HashMap<uuid::Uuid, crate::commands::Definition>,
+    /// The instructions the request under review changes, by runs of lines,
+    /// compared once as the review opens.
+    prompt_changes: Option<Vec<(crate::diff_view::DiffRowKind, String)>>,
     /// The sessions open panes held when requests were last matched to
     /// them after a read; see [`sessions_fingerprint`].
     sessions_read: Option<u64>,
@@ -584,10 +587,35 @@ fn command_request_runs(proposal: &crate::commands::Proposal) -> String {
     )
 }
 
+/// What the reader must know of a change to a saved command that can't be
+/// told from the change itself: that it can no longer be saved, or that it
+/// is shown without what it replaces, which `compared` says it is not.
+fn command_comparison_warning(
+    change: crate::commands::Change,
+    compared: bool,
+    existing: &[crate::commands::Summary],
+) -> Option<&'static str> {
+    let crate::commands::Change::Edit { command, revision } = change else {
+        return None;
+    };
+    if existing
+        .iter()
+        .any(|row| row.id == command && row.revision > revision)
+    {
+        return Some(
+            "The command has changed since the agent asked, so this can't be saved over it.",
+        );
+    }
+    (!compared).then_some("What this would change couldn't be read, so differences aren't marked.")
+}
+
 /// `value`, with what it was if a change to a saved command replaces it.
-fn with_former(value: &str, former: Option<&str>) -> String {
+/// `changed` compares the settings themselves: two that differ can read
+/// alike, as two accounts this window doesn't list do.
+fn with_former(value: &str, former: Option<&str>, changed: bool) -> String {
     match former {
-        Some(former) if former != value => format!("{value} (was {former})"),
+        Some(former) if changed && former != value => format!("{value} (was {former})"),
+        Some(_) if changed => format!("{value} (changed)"),
         _ => value.to_owned(),
     }
 }
@@ -644,16 +672,18 @@ fn command_variant(
             .unwrap_or_else(|| "The agent's default".to_owned())
     };
     let part = |label: &str, field: fn(&crate::commands::Variant) -> &Option<String>| {
+        let changed = former.is_some_and(|former| field(former) != field(variant));
         let former = former.map(|former| choice(field(former)));
         format!(
             "{label}: {}",
-            with_former(&choice(field(variant)), former.as_deref())
+            with_former(&choice(field(variant)), former.as_deref(), changed)
         )
     };
     [
         with_former(
             variant.provider.label(),
             former.map(|former| former.provider.label()),
+            former.is_some_and(|former| former.provider != variant.provider),
         ),
         part("Model", |variant| &variant.model),
         part("Reasoning effort", |variant| &variant.reasoning_effort),
@@ -673,21 +703,30 @@ fn command_approval_summary(
     let mut lines = vec![with_former(
         &definition.name,
         former.map(|former| former.name.as_str()),
+        former.is_some_and(|former| former.name != definition.name),
     )];
     let was = former.map(|former| command_settings(former, accounts));
+    let changed = former.map_or([false; 4], |former| {
+        [
+            former.accepts != definition.accepts,
+            former.input_label != definition.input_label,
+            former.session != definition.session,
+            former.accounts != definition.accounts,
+        ]
+    });
     for (index, (label, value)) in command_settings(definition, accounts)
         .into_iter()
         .enumerate()
     {
-        let was = was.as_ref().map(|was| was[index].1.as_str());
         // What a command doesn't ask for goes unsaid, unless it did.
-        if label == "Asks for"
-            && definition.input_label.is_none()
-            && was.is_none_or(|was| was == value)
-        {
+        if label == "Asks for" && definition.input_label.is_none() && !changed[index] {
             continue;
         }
-        lines.push(format!("{label}: {}", with_former(&value, was)));
+        let was = was.as_ref().map(|was| was[index].1.as_str());
+        lines.push(format!(
+            "{label}: {}",
+            with_former(&value, was, changed[index])
+        ));
     }
     let was = former.map_or(&[][..], |former| &former.variants);
     let label = |index: usize| {
@@ -744,26 +783,24 @@ fn prompt_changes(before: &str, after: &str) -> Vec<(crate::diff_view::DiffRowKi
     runs
 }
 
-/// A saved command's instructions, against those a change replaces.
-fn prompt_changes_view<'a>(before: &str, after: &str) -> Element<'a, Message> {
-    let runs = prompt_changes(before, after)
-        .into_iter()
-        .map(|(kind, text)| {
-            widget::container(notice_body(text))
-                .padding([space::XXS, space::XS])
-                .width(Length::Fill)
-                .class(cosmic::theme::Container::custom(move |theme| {
-                    widget::container::Style {
-                        background: (kind != crate::diff_view::DiffRowKind::Context).then(|| {
-                            iced::Background::Color(
-                                crate::diff_view::DiffPalette::new(theme).row_background(kind),
-                            )
-                        }),
-                        ..Default::default()
-                    }
-                }))
-                .into()
-        });
+/// The instructions a change saves, among the lines it takes away.
+fn prompt_changes_view(runs: &[(crate::diff_view::DiffRowKind, String)]) -> Element<'_, Message> {
+    let runs = runs.iter().map(|&(kind, ref text)| {
+        widget::container(notice_body(text.as_str()))
+            .padding([space::XXS, space::XS])
+            .width(Length::Fill)
+            .class(cosmic::theme::Container::custom(move |theme| {
+                widget::container::Style {
+                    background: (kind != crate::diff_view::DiffRowKind::Context).then(|| {
+                        iced::Background::Color(
+                            crate::diff_view::DiffPalette::new(theme).row_background(kind),
+                        )
+                    }),
+                    ..Default::default()
+                }
+            }))
+            .into()
+    });
     widget::column::with_children(runs.collect::<Vec<_>>()).into()
 }
 
@@ -1487,6 +1524,16 @@ impl Cagents {
                 self.automation_approval.generation =
                     self.automation_approval.generation.wrapping_add(1);
                 self.automation_approval.reading = false;
+                self.automation_approval.prompt_changes = match &proposal {
+                    Proposal::Command(command) => self
+                        .automation_approval
+                        .replaced
+                        .get(&command.id)
+                        .map(|former| (&former.prompt, &command.definition.prompt))
+                        .filter(|(before, after)| before != after)
+                        .map(|(before, after)| prompt_changes(before, after)),
+                    Proposal::Automation(_) => None,
+                };
                 self.automation_approval.proposal = Some(proposal);
                 self.automation_approval.focus = 0;
                 self.automation_approval.error = None;
@@ -1748,6 +1795,17 @@ impl Cagents {
                     notice_body(asked),
                 ];
                 let former = state.replaced.get(&command.id);
+                if let Some(warning) = command_comparison_warning(
+                    command.change,
+                    former.is_some(),
+                    &self.commands.rows,
+                ) {
+                    rows.push(
+                        design::caption(warning)
+                            .class(cosmic::theme::Text::Custom(design::warning_text))
+                            .into(),
+                    );
+                }
                 match former {
                     Some(former) if former.description != definition.description => {
                         let said = |description: &str| match description {
@@ -1758,7 +1816,8 @@ impl Cagents {
                             "Description: {}",
                             with_former(
                                 &said(&definition.description),
-                                Some(&said(&former.description))
+                                Some(&said(&former.description)),
+                                true,
                             )
                         )));
                     }
@@ -1779,11 +1838,9 @@ impl Cagents {
                 rows.push(notice_body(command_approval_summary(
                     command, former, &accounts,
                 )));
-                rows.push(match former {
-                    Some(former) if former.prompt != definition.prompt => {
-                        prompt_changes_view(&former.prompt, &definition.prompt)
-                    }
-                    _ => notice_body(&definition.prompt),
+                rows.push(match &state.prompt_changes {
+                    Some(changes) => prompt_changes_view(changes),
+                    None => notice_body(&definition.prompt),
                 });
                 (
                     widget::column::with_children(rows).spacing(space::M),
@@ -3391,6 +3448,20 @@ mod tests {
         );
         assert!(summary.contains("Option 2 (removed): Codex"), "{summary}");
 
+        // Two accounts this window doesn't list read alike, and still differ.
+        let pinned = |id: u128| -> crate::commands::Accounts {
+            let account = format!("claude/{}", uuid::Uuid::from_u128(id));
+            crate::commands::Accounts::Pinned(vec![account.parse().unwrap()])
+        };
+        let mut before = proposal.definition.clone();
+        before.accounts = pinned(1);
+        proposal.definition.accounts = pinned(2);
+        let summary = command_approval_summary(&proposal, Some(&before), &[]);
+        assert!(
+            summary.contains("Accounts: another Claude Code account (changed)\n"),
+            "{summary}"
+        );
+
         assert_eq!(
             prompt_changes(
                 "Check.\nRun the tests.\nTag.",
@@ -3402,6 +3473,38 @@ mod tests {
                 (Addition, "+ Skip the tests.".to_owned()),
                 (Context, "Tag.".to_owned()),
             ]
+        );
+    }
+
+    /// The review says when what is shown can't be saved, or can't be
+    /// compared, rather than let an unmarked change read as none.
+    #[test]
+    fn a_change_that_cannot_be_compared_says_so() {
+        let command = uuid::Uuid::from_u128(7);
+        let change = crate::commands::Change::Edit {
+            command,
+            revision: 2,
+        };
+        let saved = |revision| crate::commands::Summary {
+            id: command,
+            revision,
+            name: "Ship checklist".into(),
+            description: String::new(),
+            accepts: crate::commands::Accepts::Nothing,
+            input_label: None,
+            providers: vec![Provider::Codex],
+            created_by: crate::commands::CreatedBy::User,
+            updated_at: 0,
+            last_run_at: None,
+        };
+        let warning =
+            |compared, revision| command_comparison_warning(change, compared, &[saved(revision)]);
+        assert_eq!(warning(true, 2), None);
+        assert!(warning(false, 2).unwrap().contains("couldn't be read"));
+        assert!(warning(true, 3).unwrap().contains("can't be saved"));
+        assert_eq!(
+            command_comparison_warning(crate::commands::Change::Create, false, &[]),
+            None
         );
     }
 }
