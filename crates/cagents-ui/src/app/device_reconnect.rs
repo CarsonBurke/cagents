@@ -327,8 +327,8 @@ impl cosmic::Application for Reconnect {
                     self.woken += 1;
                     return self.connect();
                 }
-                if look == Look::Away {
-                    // Back to sleep; the next time it wakes counts afresh.
+                if self.away && look == Look::Away {
+                    // Out of reach again; the next time it wakes counts afresh.
                     self.woken = 0;
                 }
                 self.look_later()
@@ -754,6 +754,15 @@ mod tests {
         }
         fails(&mut screen, stuck, Reachability::Unresponsive);
         assert!(!screen.away, "it isn't only waking");
+        // It no longer looks for the device, so that it isn't found says
+        // nothing, and a press still starts the tries again.
+        drop(screen.update(ReconnectMessage::Looked(screen.wait, Look::Away)));
+        drop(screen.update(ReconnectMessage::Retry));
+        drop(screen.update(ReconnectMessage::Connected(Err((
+            stuck.into(),
+            Some(Reachability::Unresponsive),
+        )))));
+        assert!(screen.away);
         // SSH says no more than the last of these when the device took the
         // key and then refused the account.
         for refused in [
