@@ -4835,7 +4835,13 @@ pub fn repository_key(directory: &Path) -> Result<PathBuf, String> {
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .map_err(|error| format!("could not run git: {error}"))?;
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                crate::git_requirement::missing().to_owned()
+            } else {
+                format!("could not run git: {error}")
+            }
+        })?;
     if !output.status.success() {
         // Named without a hint about which argument to correct: the same
         // derivation serves `channel --repository` and a positional `project`
