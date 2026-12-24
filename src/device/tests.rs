@@ -1599,7 +1599,26 @@ fn a_changed_device_is_connected_anew_and_an_unchanged_one_is_not() {
     assert_ne!(second, first);
     assert_eq!(second.profile().unwrap().host, "10.0.0.9");
     assert_eq!(registry.remote_by_name("build"), Some(second));
-    assert_eq!(registry.connect_saved_from(path, "build").unwrap(), second);
+    assert_eq!(
+        registry.connect_saved_from(path.clone(), "build").unwrap(),
+        second
+    );
+
+    // Another computer took the address: removing the device and saving it
+    // again under its name lets go of the identity it had.
+    let binding = |endpoint: DeviceEndpoint| endpoint.0.unwrap().binding.as_ref().unwrap();
+    let saved = second.profile().unwrap();
+    let old = uuid::Uuid::new_v4().to_string().parse().unwrap();
+    binding(second).check(saved, Some(old)).unwrap();
+    assert_eq!(
+        registry.connect_saved_from(path.clone(), "build").unwrap(),
+        second
+    );
+    remove_at_path(&path, "build").unwrap();
+    save_to_path(&path, profile("build", "10.0.0.9", "cagents")).unwrap();
+    let third = registry.connect_saved_from(path, "build").unwrap();
+    assert_ne!(third, second);
+    assert_eq!(binding(third).expected(), None);
 }
 
 #[test]

@@ -6710,6 +6710,8 @@ fn connecting_waits_for_an_address_and_a_name_the_device_list_takes() {
 
 /// A saved device's address can be corrected and the device removed, except
 /// the one the window is on.
+// ProjectDirs uses the isolated XDG config directory on Linux.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_saved_device_can_be_edited_and_removed() {
     const CHILD: &str = "CAGENTS_TEST_EDIT_DEVICE";

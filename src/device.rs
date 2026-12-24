@@ -570,8 +570,9 @@ impl DeviceRegistry {
     /// The endpoint of the saved device `name`, connecting it to this process
     /// if it is not already. Its first handshake binds or verifies the
     /// profile's device ID, as the primary's does. Starting no bridge, this
-    /// reads only the profile. One connected before its profile was changed
-    /// is connected anew, except the primary, which the process stays with.
+    /// reads only the profile. One connected before its profile was changed,
+    /// or removed and saved again, is connected anew, except the primary,
+    /// which the process stays with.
     pub fn connect_saved(&self, name: &str) -> io::Result<DeviceEndpoint> {
         self.connect_saved_from(configuration_path()?, name)
     }
@@ -587,7 +588,12 @@ impl DeviceRegistry {
             let changed = !primary
                 && read_devices(&configuration).is_ok_and(|devices| {
                     devices.iter().any(|saved| {
-                        saved.device.name == name && !saved.connects_with(&context.device)
+                        saved.device.name == name
+                            && !(saved.connects_with(&context.device)
+                                && context
+                                    .binding
+                                    .as_ref()
+                                    .is_none_or(|binding| binding.matches_saved(saved.device_id)))
                     })
                 });
             if !changed {
@@ -3145,8 +3151,9 @@ pub fn save(device: Device) -> io::Result<()> {
     save_to_path(&configuration_path()?, device)
 }
 
-/// Changes how the saved device of `device`'s name is reached. A process
-/// already connected to it keeps its connection.
+/// Changes how the saved device of `device`'s name is reached. A window that is
+/// on the device keeps its connection; others use the new address the next time
+/// they connect.
 pub fn change(device: Device) -> io::Result<()> {
     change_at_path(&configuration_path()?, device)
 }

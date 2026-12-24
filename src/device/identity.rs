@@ -82,6 +82,17 @@ impl Binding {
         self.id.get().copied()
     }
 
+    /// Whether this is still the identity saved for the device: `false` once
+    /// the device was removed and its name given to one saved anew. A build
+    /// from before identities can drop a saved one, which only counts as
+    /// removed if it is gone from `device-bindings.json` as well.
+    pub(super) fn matches_saved(&self, saved: Option<DeviceId>) -> bool {
+        self.expected().is_none_or(|expected| match saved {
+            Some(saved) => saved == expected,
+            None => !self.mirrored.load(Ordering::Acquire),
+        })
+    }
+
     /// The saved device ID, consulting configuration if this process has not
     /// yet observed a binding for `profile`.
     pub(super) fn refresh_expected(&self, profile: &Device) -> Result<Option<DeviceId>, io::Error> {
