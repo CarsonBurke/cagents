@@ -514,7 +514,7 @@ impl Cagents {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::tests::{context_inspector_test_app, repository_runtime as runtime};
+    use crate::app::tests::{KeyPress, context_inspector_test_app, repository_runtime as runtime};
     use cosmic::iced::futures::StreamExt;
 
     async fn settle(app: &mut Cagents, task: Task<Message>) {
@@ -632,7 +632,7 @@ mod tests {
         assert_eq!(text(&app, preview).as_deref(), Some("first\nT two\n"));
 
         // Escape in a match gone to is back at the list, which stays as it
-        // is, and so does asking for the search with the match selected.
+        // is.
         let index = app
             .file_searches
             .panes
@@ -651,10 +651,23 @@ mod tests {
         let went = app.workspace.focused().unwrap();
         assert_ne!(went, from);
         assert_eq!(runtime(&app, went).selected_text().as_deref(), Some("tide"));
-        drop(app.search_files(None));
+        drop(
+            app.handle_context_section(context_sections::Action::ShowIn {
+                card: from,
+                view: WorkspaceView::Search,
+            }),
+        );
+        app.workspace.focus(went).unwrap();
+        let escape = || KeyPress::named(keyboard::key::Named::Escape).message(false);
+        drop(app.update(escape()));
+        assert_eq!(app.workspace.focused(), Some(from));
         let search = &app.file_searches.panes[&from].state;
         assert_eq!(search.query(), "tide");
         assert!(search.found(2).is_some() && !search.is_searching());
+        // It was answered, so Escape in the editor is its own again.
+        app.workspace.focus(went).unwrap();
+        drop(app.update(escape()));
+        assert_eq!(app.workspace.focused(), Some(went));
 
         // The match typed over is gone, and saying so moves nothing.
         app.status = None;
