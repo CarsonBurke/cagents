@@ -14964,7 +14964,7 @@ fn folder_projects_remain_selectable_without_git_actions_in_both_sidebar_modes()
 fn a_repository_with_nothing_under_its_heading_opens() {
     let mut entry = project();
     entry.worktrees.truncate(1);
-    entry.worktrees[0].path = entry.folder().to_owned();
+    entry.worktrees[0].path = entry.repository.clone();
     entry.channels.clear();
     entry.panes.clear();
     let opens = |entry: &SidebarProject, checkouts_shown| {

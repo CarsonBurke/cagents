@@ -526,7 +526,9 @@ fn parses_status_headers_changes_conflict_and_rename_source() {
 /// folder. The two are told apart, since staging a folder records a pointer.
 #[test]
 fn an_untracked_repository_is_not_an_untracked_file() {
-    let status = parse_status(b"? notes.md\0? vendored/\0").unwrap();
+    let status =
+        parse_status(b"# branch.oid (initial)\0# branch.head main\0? notes.md\0? vendored/\0")
+            .unwrap();
     let nested: Vec<_> = status.entries.iter().map(|entry| entry.submodule).collect();
     assert_eq!(nested, [false, true]);
 }

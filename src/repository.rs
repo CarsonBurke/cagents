@@ -2451,8 +2451,9 @@ pub struct WorktreeInput {
 }
 
 /// The branch a worktree request names: the input itself, with hyphens for
-/// the spaces Git refuses, or the branch a Linear issue URL implies. Pure, so a form can check it as the user types;
-/// what the repository already holds is settled by `resolve_worktree_request`.
+/// the spaces Git refuses, or the branch a Linear issue URL implies. Pure, so
+/// a form can check it as the user types; what the repository already holds is
+/// settled by `resolve_worktree_request`.
 pub fn worktree_branch_input(input: &str) -> Result<String, ValidationError> {
     let input = input.trim();
     if !input.contains("://") {
