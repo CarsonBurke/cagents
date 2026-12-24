@@ -25,7 +25,7 @@ use crate::{
     agent_execution::{Accepted, HostedSession},
     automations::{
         AWAITING_AGENT_SLOT, AWAITING_CAPACITY, AWAITING_SIGN_IN, AWAITING_USAGE, AccountReason,
-        Definition, LeftAccount, LeftBecause, RunAccount,
+        Definition, LeftAccount, LeftBecause, RunAccount, When,
     },
     chat,
     commands::RoutingReason,
@@ -297,9 +297,16 @@ pub(in crate::host) fn route(host: &SharedHost, definition: &Definition) -> Resu
             key.is_some_and(|key| accounts.freshly_read(&key))
         });
     if room_elsewhere && accounts.may_route(Some(&spec.target.repository), spec.provider) {
-        why.push_str(
-            " To use an account with room now, press Cancel run, choose Auto as the automation's account, then press Run now.",
-        );
+        // A merge can't be started again by hand, so its run is left to wait.
+        why.push_str(match definition.when {
+            When::Schedule(_) => {
+                " To use an account with room now, press Cancel run, choose Auto as the automation's account, then press Run now."
+            }
+            When::StewardQueue { .. } => {
+                " To use an account with room now, press Cancel run, choose Auto as the automation's account, press Enable, then queue the work again."
+            }
+            When::PullRequestMerged { .. } | When::PermissionPrompt { .. } => "",
+        });
     }
     Ok(Routed::to(AccountRoute::Wait {
         wait: AccountWait {

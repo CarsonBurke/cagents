@@ -376,7 +376,16 @@ mod steward {
     fn marking_moving_and_removing_change_only_what_waits() {
         let mut queue = Queue::new(1);
         queue.mark(&["a", "b", "c"], Mode::Soft);
+        let attempt = |queue: &Queue| queue.registry.waiting_for_steward().unwrap()[1].attempt;
+        let soft = attempt(&queue);
+        queue.mark(&["b"], Mode::Soft);
+        assert_eq!(attempt(&queue), soft);
         queue.mark(&["b"], Mode::Merge);
+        assert_ne!(
+            attempt(&queue),
+            soft,
+            "a run about to start on it as it was finds it gone"
+        );
         assert_eq!(queue.waiting(), ["a", "b", "c"], "it keeps its place");
         assert_eq!(queue.entry("b").mode, Mode::Merge);
 
