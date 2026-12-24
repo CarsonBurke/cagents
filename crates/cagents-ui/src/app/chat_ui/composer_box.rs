@@ -403,7 +403,7 @@ impl Cagents {
             }
         }
         if let Some(target) = self.quick_chat_target()
-            && self.quick_chat_holds_something(target)
+            && !self.chat_draft_is_empty(target.card)
         {
             return Ok((target, Task::none()));
         }
@@ -430,13 +430,6 @@ impl Cagents {
         let opened = self.open_quick_chat_draft(CardId::new(), session);
         let target = self.quick_chat_target().ok_or_else(Task::none)?;
         Ok((target, opened))
-    }
-
-    fn quick_chat_holds_something(&self, target: Target) -> bool {
-        !self.chat_draft_is_empty(target.card)
-            || self
-                .chat_runtime(target)
-                .is_some_and(|runtime| runtime.attachment_inserts.count() != 0)
     }
 
     fn open_quick_chat_draft(&mut self, card: CardId, session: chat::Session) -> Task<Message> {

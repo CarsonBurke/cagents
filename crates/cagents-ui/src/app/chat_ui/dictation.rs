@@ -2285,6 +2285,17 @@ mod tests {
         column: usize,
     ) -> (CardId, Target) {
         let card = super::super::tests::live_chat(app, Some(name));
+        (card, listen_in(app, card, id, draft, column))
+    }
+
+    /// Session `id` listening in `card`, at `column` of `draft`.
+    fn listen_in(
+        app: &mut Cagents,
+        card: CardId,
+        id: SessionId,
+        draft: &str,
+        column: usize,
+    ) -> Target {
         let target = super::super::tests::chat_runtime(app, card).target;
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.replace_draft(text_editor::Content::with_text(draft));
@@ -2305,7 +2316,7 @@ mod tests {
         }));
         app.chat_ui.dictation.active = Some(id);
         app.chat_ui.dictation.sessions.insert(id);
-        (card, target)
+        target
     }
 
     fn stopped(id: SessionId) -> Event {
@@ -3011,6 +3022,36 @@ mod tests {
 
     /// A draft kept beside the pane another conversation took is still the
     /// one being dictated into, and closing that pane leaves it be.
+    /// A new chat being dictated into, or with a paste still loading, is in
+    /// use before any of it is written: going elsewhere leaves it be.
+    #[test]
+    fn leaving_a_new_chat_keeps_what_is_on_its_way_into_it() {
+        let _admission = attachment_draft::test_admission();
+        for dictated in [true, false] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            drop(app.navigate_to_worktree("/workspace/chat-fixture".into(), true));
+            let card = app.workspace.focused().unwrap();
+            assert!(app.chat_is_unused_default(card));
+            let _loading = if dictated {
+                listen_in(&mut app, card, SESSION, "", 0);
+                None
+            } else {
+                let target = super::super::tests::chat_runtime(&app, card).target;
+                let runtime = app.chat_runtime_mut(target).unwrap();
+                Some(runtime.begin_clipboard_input().unwrap())
+            };
+            drop(app.navigate_to_worktree("/workspace/elsewhere".into(), true));
+            assert!(app.card_state(card).is_some(), "dictated: {dictated}");
+            if dictated {
+                hear(&mut app, final_text("Fix the build."));
+                assert_eq!(draft(&app, card), "Fix the build.");
+            } else {
+                let runtime = super::super::tests::chat_runtime(&app, card);
+                assert_eq!(runtime.attachment_inserts.count(), 1);
+            }
+        }
+    }
+
     #[test]
     fn dictation_follows_its_draft_to_another_pane() {
         let (mut app, card, old) = dictating("Hello", 5);
