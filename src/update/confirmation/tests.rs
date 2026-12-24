@@ -1490,6 +1490,32 @@ fn a_blocked_review_that_expires_records_its_reasons() {
     assert!(matches!(unblocked, Err(UpdateError::Invalid(message)) if message.contains("expired")));
 }
 
+/// A computer that slept with a review open wakes with the wall-clock expiry
+/// past and time still left before the deadline.
+#[test]
+fn a_review_left_open_through_sleep_can_be_answered_for_the_time_it_has_left() {
+    let left = Duration::from_secs(600);
+    let slept = |deadline| Lifetime {
+        deadline,
+        expires_at_unix_ms: now_ms() - 1,
+    };
+    let mut woken = slept(Instant::now() + left);
+    woken.keep_answerable();
+    assert!(woken.expires_at_unix_ms > now_ms());
+    assert!(woken.expires_at_unix_ms <= now_ms() + left.as_millis() as u64);
+
+    // One still answerable keeps its expiry, so nothing is published again.
+    let mut awake = Lifetime::from_now(left);
+    let expires = awake.expires_at_unix_ms;
+    awake.keep_answerable();
+    assert_eq!(awake.expires_at_unix_ms, expires);
+
+    let mut over = slept(Instant::now());
+    let expires = over.expires_at_unix_ms;
+    over.keep_answerable();
+    assert_eq!(over.expires_at_unix_ms, expires);
+}
+
 #[test]
 fn cancellation_overrides_pending_approval_and_remains_available_while_closing_windows() {
     let directory = tempfile::tempdir().unwrap();

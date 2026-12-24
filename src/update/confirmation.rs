@@ -832,6 +832,17 @@ impl Lifetime {
             expires_at_unix_ms: now_ms().saturating_add(duration.as_millis() as u64),
         }
     }
+
+    /// The deadline stands still while the computer sleeps, but the wall clock
+    /// an answer is checked against does not. A review still open after a sleep
+    /// can be answered for the time it has left.
+    fn keep_answerable(&mut self) {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        let now = now_ms();
+        if !left.is_zero() && now >= self.expires_at_unix_ms {
+            self.expires_at_unix_ms = now.saturating_add(left.as_millis() as u64);
+        }
+    }
 }
 
 /// The waiting update's message: which turns it still waits for.
@@ -953,6 +964,7 @@ fn wait_for(
             }
             _ => {}
         }
+        expiry.keep_answerable();
         if Instant::now() >= expiry.deadline {
             clear_park_idle_approval(state, &job.id);
             if let Some(refused) = refused(&review.preview, true) {
@@ -1270,8 +1282,7 @@ pub(super) fn wait_stop(
     terminal: bool,
     mut observe: impl FnMut() -> Result<(impact::Preview, Option<floor_display::StopList>), UpdateError>,
 ) -> Result<Option<ApprovedStop>, UpdateError> {
-    let deadline = Instant::now() + CONFIRMATION_LIFETIME;
-    let expires = now_ms().saturating_add(CONFIRMATION_LIFETIME.as_millis() as u64);
+    let mut expiry = Lifetime::from_now(CONFIRMATION_LIFETIME);
     check_review_closed(state, job)?;
     let (mut preview, initial_list) = observe()?;
     check_review_closed(state, job)?;
@@ -1299,7 +1310,8 @@ pub(super) fn wait_stop(
     let mut answered = None;
     let mut renewed = false;
     loop {
-        if Instant::now() >= deadline {
+        expiry.keep_answerable();
+        if Instant::now() >= expiry.deadline {
             return Err(invalid(
                 "Stop confirmation expired; nothing further was stopped",
             ));
@@ -1314,7 +1326,7 @@ pub(super) fn wait_stop(
                 preview: preview.clone(),
                 stop: Some(list.clone()),
                 terminal_command: None,
-                expires_at_unix_ms: expires,
+                expires_at_unix_ms: expiry.expires_at_unix_ms,
             };
             publish_review(
                 state,
