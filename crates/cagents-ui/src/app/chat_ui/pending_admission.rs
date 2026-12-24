@@ -380,19 +380,6 @@ impl Runtime {
         !self.unsent_attachments().is_empty() || !self.unsent_text().trim().is_empty()
     }
 
-    /// Whether a terminal running `recipe` goes on with this conversation.
-    pub(in crate::app) fn goes_on_in_terminal(&self, recipe: &LaunchRecipe) -> bool {
-        // The saved descriptor can lack the conversation its provider named.
-        let mut launch = self.session.launch.clone();
-        if let Some(id) = self
-            .handle()
-            .and_then(|handle| handle.snapshot().session_id.clone())
-        {
-            launch.session_id = Some(id);
-        }
-        launch.resumes_in_terminal(recipe)
-    }
-
     pub(super) fn pending_admission_view(
         &self,
         trailing_clearance: f32,

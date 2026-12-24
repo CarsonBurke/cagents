@@ -331,12 +331,58 @@ impl Cagents {
         ) {
             return;
         }
-        let Some(latest) = self.terminal_return_draft(source.id, None) else {
-            return;
-        };
         let origin = super::super::resume_ui::same_conversation(requested, confirmed)
             .then(|| self.terminal_return_draft(source.id, Some(confirmed)))
             .flatten();
+        self.reclaim_terminal_archive(card, source.id, origin);
+    }
+
+    /// Another window switched `card`'s chat to `terminal`. What this window
+    /// had not sent waits with its conversation, which that terminal can
+    /// leave for another before the pane is a chat again.
+    pub(in crate::app) fn keep_chat_on_shared_terminal(
+        &mut self,
+        card: CardId,
+        terminal: TerminalId,
+    ) {
+        if self.keep_chat_on_terminal_return(card, terminal, None) {
+            self.report_notice(TransientNotice::success(
+                Raised::Background,
+                "A chat was switched to its terminal in another window. What you hadn't sent comes back when it's a chat again.",
+            ));
+        }
+    }
+
+    /// Another window made a chat of `terminal`, shown in `card`. What this
+    /// window kept comes back only to the conversation it was written for.
+    pub(in crate::app) fn reclaim_shared_terminal_draft(
+        &mut self,
+        card: CardId,
+        terminal: TerminalId,
+        canonical: &chat::Session,
+    ) {
+        if self.chat_ui.parked.contains_key(&card) {
+            self.keep_chat_on_terminal_return(card, terminal, None);
+            self.chat_ui.parked.remove(&card);
+        }
+        let origin = canonical
+            .launch
+            .session_id
+            .is_some()
+            .then(|| self.terminal_return_draft(terminal, Some(canonical)))
+            .flatten();
+        self.reclaim_terminal_archive(card, terminal, origin);
+    }
+
+    fn reclaim_terminal_archive(
+        &mut self,
+        card: CardId,
+        terminal: TerminalId,
+        origin: Option<CardId>,
+    ) {
+        let Some(latest) = self.terminal_return_draft(terminal, None) else {
+            return;
+        };
         let reclaimed = origin.is_some_and(|origin| self.reclaim_kept_draft_for_actor(origin));
         if reclaimed || origin != Some(latest) {
             // The archive is authoritative when recovered. A different

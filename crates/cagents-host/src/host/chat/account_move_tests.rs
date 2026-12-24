@@ -903,6 +903,9 @@ fn windows_keep_what_is_typed_through_an_account_change() {
         chat.host
             .services()
             .set_execution_registry(Some(registry.clone()));
+        chat.host
+            .services()
+            .set_workspace_registry(Some(registry.clone()));
         let mut shown = chat.source.clone();
         if !named {
             shown.launch.session_id = None;
