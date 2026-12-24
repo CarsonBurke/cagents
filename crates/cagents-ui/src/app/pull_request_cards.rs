@@ -330,8 +330,26 @@ impl Cagents {
                 | pull_request_review::Action::Close
         ) {
             pane.pending_number = None;
+            // Opened again, it is seen again, and one the daemon couldn't
+            // keep the last time is told once more.
+            pane.read = None;
         }
+        let attends = attends(&action);
+        let wanted = match &action {
+            pull_request_review::Action::Open(target) => Some(target.pull_request.number),
+            pull_request_review::Action::OpenNumber(number)
+            | pull_request_review::Action::ShowDescription(number)
+            | pull_request_review::Action::ReviewChanges(number) => Some(*number),
+            _ => None,
+        };
         let (review_task, applied) = pane.review.apply_action(card, action, &mut pane.runtime);
+        // A draft can keep the pane from opening another. The person asked
+        // for that one, not for what is new in this.
+        let refused = wanted.is_some_and(|wanted| {
+            let shown = pane.review.target();
+            shown.is_some_and(|shown| shown.pull_request.number != wanted)
+        });
+        pane.attended |= attends && !refused;
         let observed_reads = pane.review.take_observed_reads();
         // A panel opened to go from the description to a file, or back, has
         // served its purpose where it leaves no room to read either.
@@ -410,6 +428,7 @@ impl Cagents {
         }
         self.cancel_stale_pr_creations();
         tasks.push(self.complete_closed_projects());
+        tasks.push(self.pull_request_read(card));
         Task::batch(tasks)
     }
 
@@ -675,6 +694,51 @@ impl Cagents {
     }
 }
 
+/// Whether the person is looking at the pull request as they do this, unlike
+/// a read that comes back or a refresh.
+fn attends(action: &pull_request_review::Action) -> bool {
+    use pull_request_review::{Action, discussion_ui::Action as Discussion};
+    match action {
+        Action::Fenced { action, .. } | Action::BrowserFenced { action, .. } => {
+            return attends(action);
+        }
+        Action::Description(action) => return !action.is_completion(),
+        Action::Discussion(action) => {
+            let mut action = action;
+            while let Discussion::Fenced { action: inner, .. } = action {
+                action = inner;
+            }
+            return !matches!(
+                action,
+                Discussion::Loaded { .. }
+                    | Discussion::Finished { .. }
+                    | Discussion::Reanchored { .. }
+                    | Discussion::HandedOver(_)
+            );
+        }
+        _ => {}
+    }
+    matches!(
+        action,
+        Action::Select(_)
+            | Action::Open(_)
+            | Action::OpenNumber(_)
+            | Action::ShowDescription(_)
+            | Action::ReviewChanges(_)
+            | Action::Merge(_)
+            | Action::Refresh
+            | Action::SelectFile(_)
+            | Action::NextFile
+            | Action::PreviousFile
+            | Action::NextUnviewed
+            | Action::NextChange
+            | Action::PreviousChange
+            | Action::ToggleViewed(_)
+            | Action::SetDirectoryViewed { .. }
+            | Action::ToggleViewedAndAdvance
+    )
+}
+
 /// The picture a pull request's description shows, from the commit in the
 /// repository `checkout` is in. Called off the UI thread.
 pub(super) fn read_picture(
@@ -879,6 +943,63 @@ mod tests {
             let selected = pane(&app, card).review.selected();
             assert_eq!(selected.map(|path| path.display()).as_deref(), file);
         }
+    }
+
+    /// What a refresh brings under a pane left open is read once the person
+    /// does something there.
+    #[test]
+    fn a_pull_request_is_read_when_the_person_looks_at_it() {
+        let (mut app, _) = pull_request_test_app(&[7]);
+        app.settings.candidates_enabled = true;
+        app.refresh_ui.focused = true;
+        drop(app.workspace.resize_viewport(3000.0));
+        let card = open_review(&mut app);
+        assert_eq!(
+            app.workspace.visibility(card),
+            Some(VisibilityClass::Visible)
+        );
+        let act = |app: &mut Cagents, action| {
+            drop(app.apply_pull_request_review(card, action));
+            let read = pane(app, card).read.as_ref();
+            read.map(|(_, commit)| commit.clone())
+        };
+        let commit = |letter: &str| Some(letter.repeat(40));
+        assert_eq!(act(&mut app, Action::DismissNotice), commit("a"));
+
+        let files = ["a.rs", "b.rs"].map(|file| review::entry(file, ChangeKind::Modified));
+        let mut pushed = review::loaded(files.into(), Vec::new());
+        pushed.pull_request = review::pull_request(7);
+        pushed.range.number = 7;
+        pushed.range.head = crate::repository::Oid::parse("d".repeat(40)).unwrap();
+        pushed.context.head_oid = "d".repeat(40);
+        let Some(CardRuntime::PullRequests(open)) = app.cards.get_mut(&card) else {
+            panic!("a pull request pane");
+        };
+        review::finish_load(&mut open.review, pushed);
+        assert_eq!(act(&mut app, Action::DismissNotice), commit("a"));
+        assert_eq!(act(&mut app, Action::NextFile), commit("d"));
+    }
+
+    #[test]
+    fn answering_a_pull_request_is_looking_at_it_and_a_reply_from_github_is_not() {
+        use crate::pull_request_review::{
+            discussion::Outcome, discussion_ui::Action as Discussion,
+        };
+        let fenced = |action| {
+            Action::Discussion(Discussion::Fenced {
+                generation: 1,
+                authority_revision: 1,
+                action: Box::new(action),
+            })
+        };
+        assert!(attends(&fenced(Discussion::PostComment)));
+        assert!(attends(&Action::Discussion(Discussion::ConfirmSubmit)));
+        assert!(attends(&Action::Refresh));
+        assert!(!attends(&Action::RefreshIfDue(std::time::Instant::now())));
+        assert!(!attends(&fenced(Discussion::Finished {
+            generation: 1,
+            outcome: Outcome::Unknown(String::new()),
+        })));
     }
 
     /// Beside its files a narrow card has no room to read, so they make way for

@@ -879,7 +879,8 @@ fn content_text(content: &Value) -> Option<String> {
         let Some(text) = part["text"].as_str() else {
             continue;
         };
-        if internal(text) {
+        // Told by its end, which the cut below takes from a long one.
+        if internal(text) || crate::agent_execution::mailbox::looks_like_delivery(text.trim()) {
             continue;
         }
         if !joined.is_empty() {
@@ -914,7 +915,7 @@ fn internal(text: &str) -> bool {
 }
 
 /// What the user wrote, without the context wrapped around it, or `None`
-/// for a message that is only context.
+/// for a message that is only context or that another session sent.
 pub fn clean_prompt(provider: Provider, text: &str) -> Option<String> {
     let mut text = text.to_owned();
     // Reminders may be wrapped around or inside what the user wrote.
@@ -925,7 +926,11 @@ pub fn clean_prompt(provider: Provider, text: &str) -> Option<String> {
         text.replace_range(start..end, "");
     }
     let trimmed = text.trim();
-    if trimmed.is_empty() || internal(trimmed) {
+    if trimmed.is_empty()
+        || internal(trimmed)
+        // cagents gave the conversation another session's message as a prompt.
+        || crate::agent_execution::mailbox::looks_like_delivery(trimmed)
+    {
         return None;
     }
     if provider == Provider::Claude && trimmed.contains("<command-name>") {
@@ -1109,6 +1114,42 @@ mod tests {
         assert_eq!(
             summary.asked,
             "Fix the token refresh race\nLeave the clock alone\nMatch this log"
+        );
+    }
+
+    /// Claude Code saves what cagents delivers from other sessions like what
+    /// the user types, whether it began a turn or was steered into one.
+    #[test]
+    fn a_message_from_another_session_is_not_the_users() {
+        let report = "[cagents message from Builder (1a2b3c4d)]\nThe release is blocked\n[Reply in a shell: cagents reply 5e6f7a8b \"…\"]";
+        let owner = "[cagents message from Builder (1a2b3c4d); it started you as its agent]\nCheck the release\n[Your final answer this turn is the result they read]";
+        let long = report.replace("release", &"release ".repeat(8 * 1024));
+        let mut quoted = report.to_owned();
+        quoted.push_str("\nWhat does this mean?");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("t.jsonl");
+        write(
+            &path,
+            &[
+                claude_user(json!(report)),
+                claude_reply("Noted."),
+                claude_user(json!("Fix the token refresh race")),
+                json!({"type":"attachment","sessionId":ID,"cwd":"/work/api","attachment":{
+                    "type":"queued_command","commandMode":"prompt","origin":{"kind":"human"},"prompt":report}}),
+                claude_reply("Done."),
+                claude_user(json!(owner)),
+                claude_user(json!([{"type":"text","text":long}])),
+            ],
+        );
+        let scan = read(Provider::Claude, &path, None);
+        let summary = scan.summary().unwrap();
+        assert_eq!((summary.prompts, summary.replies), (1, 2));
+        assert_eq!(summary.asked, "Fix the token refresh race");
+        assert_eq!(summary.first_prompt, summary.last_prompt);
+        assert_eq!(
+            clean_prompt(Provider::Codex, &quoted).as_deref(),
+            Some(quoted.as_str()),
+            "the user wrote on below what they pasted"
         );
     }
 

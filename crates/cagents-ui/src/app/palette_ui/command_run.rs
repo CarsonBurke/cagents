@@ -26,6 +26,8 @@ pub enum Action {
     Choose(Uuid),
     New,
     Manage,
+    /// Reads the saved commands again, after that failed.
+    LoadAgain,
     Subject(String),
     Input(String),
     Submit,
@@ -492,9 +494,9 @@ fn refusal(
             vec![("Open project…".into(), Action::OpenProject), back()],
         ),
         RunError::NoFocusedProject => (
-            "Select a project or worktree first, then run it again.".into(),
+            "Open or select a project first, then run it again.".into(),
             None,
-            vec![back()],
+            vec![("Open project…".into(), Action::OpenProject), back()],
         ),
         RunError::ContextUnavailable(reason) => (
             "Couldn't read it from GitHub.".into(),
@@ -800,6 +802,11 @@ impl Cagents {
             Action::New => {
                 self.close_command_palette();
                 self.new_command()
+            }
+            Action::LoadAgain => {
+                let read = self.command_pane_effect(Some(crate::command_ui::Effect::Reload));
+                self.refresh_palette();
+                read
             }
             Action::Manage => {
                 self.close_command_palette();

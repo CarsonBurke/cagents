@@ -3096,10 +3096,6 @@ struct WorkspaceSurface<'a, Message> {
     input: InputTrace,
     /// The strip viewport width the owner already holds, which is what the
     /// enclosing `view` laid this surface's content out against.
-    ///
-    /// Size reporting lives in this widget instead of a `widget::sensor`
-    /// wrapper because `sensor` reports no accessibility nodes, and wrapping
-    /// the strip in one hid every card from screen readers.
     reported_width: f32,
     on_resize: Box<dyn Fn(f32) -> Message + 'a>,
     initial_scroll: Option<(widget::Id, f32)>,

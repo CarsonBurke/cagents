@@ -8,9 +8,13 @@ use super::work_ui::transport;
 use super::*;
 use crate::agent::Provider;
 use crate::agent_execution::{Operation, Reply, directory::Scope};
-use crate::candidates::{self as wire, CandidateId, Request, Response};
+use crate::candidates::{
+    self as wire, CandidateId, Request, Response,
+    items::{ItemRef, ItemRequest, Look, MAX_ITEMS},
+};
 use crate::candidates_ui::{
-    Action, Dismissals, Effect, Halt, LIST_ID, Listed, MAX_LISTED, Session, TIMELINE_PAGE, git,
+    Action, Dismissals, Effect, Halt, LIST_ID, Listed, Looks, MAX_LISTED, Read, Session,
+    TIMELINE_PAGE, git,
     page::{Action as PageAction, Effect as PageEffect, Shown},
 };
 use crate::work_ui::{CardRef, Destination};
@@ -385,16 +389,21 @@ impl Cagents {
             Effect::Show(card) => self.open_candidate(card),
             Effect::Work(action) => self.update_work_ui(*action),
             Effect::SavePullRequestFilter(filter) => self.save_candidates_filter(filter),
-            Effect::List(ticket, known) => candidates_read(
-                super::request_failure::Activity::ViewCandidates,
-                move |client, authority| list(client, authority, known),
-                move |result| Action::Listed(ticket, result),
-            ),
+            Effect::List(ticket, known) => {
+                let items = self.candidates_ui.items();
+                candidates_read(
+                    super::request_failure::Activity::ViewCandidates,
+                    move |client, authority| list(client, authority, known, items),
+                    move |result| Action::Listed(ticket, result),
+                )
+            }
             Effect::Page(effect) => self.candidate_page_effect(effect),
             Effect::OpenChat(chat) => {
                 self.handle_chat_ui(chat_ui::Action::OpenSession(chat.to_string()))
             }
             Effect::Settle(chats) => self.mark_chats_done(&chats),
+            Effect::Opened(read) => remember_read(read).discard(),
+            Effect::MarkRead(read) => remember_read(read),
             Effect::Steward(command) => {
                 self.steward_command(command, steward_ui::Place::Candidates)
             }
@@ -464,6 +473,57 @@ impl Cagents {
             }
             None => Task::none(),
         }
+    }
+
+    /// Has the daemon remember the commit a pull request pane shows, once for
+    /// each, so that the list no longer has it as unread. One loaded out of
+    /// sight, or while the person is in another window, counts at the first
+    /// read once it is before them. A commit pushed while the pane stays open
+    /// counts only once they do something there: they may be elsewhere.
+    pub(super) fn pull_request_read(&mut self, card: CardId) -> Task<Message> {
+        if !self.candidates_enabled()
+            || !self.refresh_ui.focused
+            || self.workspace.visibility(card) != Some(VisibilityClass::Visible)
+        {
+            return Task::none();
+        }
+        let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
+            return Task::none();
+        };
+        if !pane.attended {
+            return Task::none();
+        }
+        let Some((pull_request, commit, read_at)) = pane.review.shown_commit() else {
+            return Task::none();
+        };
+        // What a read already on its way brings is part of the same look.
+        pane.attended = pane.review.review_is_refreshing();
+        let now = (pull_request.url.to_string(), commit.to_owned());
+        if pane.read.as_ref() == Some(&now) {
+            return Task::none();
+        }
+        // What was pushed since GitHub answered isn't on show.
+        let look = Look {
+            at_unix_ms: read_at,
+            head: Some(now.1.clone()),
+        };
+        let item = ItemRef::of_pull_request(now.0.clone(), &pull_request.head_ref_name);
+        let read = Read {
+            items: vec![(item, look)],
+            filed: Vec::new(),
+        };
+        pane.read = Some(now);
+        self.candidates_ui.take_read(&read);
+        remember_read(read).discard()
+    }
+
+    /// Opens a pull request where no pane here shows it.
+    pub(super) fn open_pull_request_on_github(&mut self, url: Url) -> Task<Message> {
+        let read = self.candidates_ui.opened_on_github(url.as_str());
+        Task::batch([
+            read.map_or_else(Task::none, |read| remember_read(read).discard()),
+            self.open_clicked_link(url),
+        ])
     }
 
     /// Remembers which work the view lists by its pull request.
@@ -729,6 +789,7 @@ fn list(
     client: &mut crate::control::ControlClient,
     authority: crate::agent_execution::Authority,
     known: Option<wire::Revision>,
+    items: Vec<ItemRef>,
 ) -> Result<Option<Listed>, crate::control::ControlError> {
     let Some(revision) = changed_since(client, known)? else {
         return Ok(None);
@@ -755,7 +816,57 @@ fn list(
         }
     }
     candidates.truncate(MAX_LISTED);
-    Ok(Some(Listed::new(candidates, sessions(client), revision)))
+    let looks = looks(client, authority, items);
+    Ok(Some(
+        Listed::new(candidates, sessions(client), revision).with_looks(looks),
+    ))
+}
+
+/// The person's last look at each of `items`. Not knowing costs only the
+/// rows' unread marks, so a failure reads as a daemon that keeps none.
+fn looks(
+    client: &mut crate::control::ControlClient,
+    authority: crate::agent_execution::Authority,
+    items: Vec<ItemRef>,
+) -> Option<Looks> {
+    let mut looks = Looks::with_capacity(items.len());
+    for asked in items.chunks(MAX_ITEMS) {
+        let request = ItemRequest::Read {
+            items: asked.to_vec(),
+        };
+        let records = client
+            .candidate_items(authority.clone(), request)
+            .ok()
+            .flatten()
+            .filter(|records| records.len() == asked.len())?;
+        let seen = records.into_iter().map(|record| record.seen);
+        looks.extend(asked.iter().cloned().zip(seen));
+    }
+    Some(looks)
+}
+
+/// Has the daemon remember that the person has seen this work.
+fn remember_read(read: Read) -> Task<Message> {
+    candidates_request(
+        false,
+        transport::Purpose::Mutation,
+        super::request_failure::Activity::ChangeCandidates,
+        move |client, authority| {
+            for (item, look) in read.items {
+                let seen = ItemRequest::Seen {
+                    item,
+                    head: look.head,
+                    at_unix_ms: Some(look.at_unix_ms),
+                };
+                client.candidate_items(authority.clone(), seen)?;
+            }
+            for (id, through_ms) in read.filed {
+                client.candidates(authority.clone(), Request::MarkViewed { id, through_ms })?;
+            }
+            Ok(())
+        },
+        Action::MarkedRead,
+    )
 }
 
 /// One candidate, its newest events and who is working; `None` when

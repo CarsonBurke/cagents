@@ -39,7 +39,7 @@ const CACHE_LIMIT: usize = 131_072;
 const STORE_LIMIT: u64 = 256 << 20;
 /// Changes when what a saved catalog holds changes meaning, so an older one
 /// is read again from the transcripts rather than misread.
-const STORE_FORMAT: u32 = 3;
+const STORE_FORMAT: u32 = 4;
 
 /// A transcript found by its file alone, before anything in it is read.
 pub struct Candidate {

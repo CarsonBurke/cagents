@@ -823,7 +823,7 @@ pub(super) fn report(saved: &[(String, Saved)], branch: &BranchOutcome) -> Trans
         BranchOutcome::Deleted => "Worktree and branch deleted",
     };
     let message = match saved {
-        [] if *branch == BranchOutcome::Kept => format!("{deleted}; branch retained."),
+        [] if *branch == BranchOutcome::Kept => format!("{deleted}; branch kept."),
         [] => format!("{deleted}."),
         [(label, one)] => format!(
             "{deleted}. Unsaved {} from {label} {} in a Git snapshot.",

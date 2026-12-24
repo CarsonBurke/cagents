@@ -4157,7 +4157,10 @@ enum Placement {
 /// check the account surfaces offer, since figures otherwise keep themselves
 /// current. While a retry would be refused as too soon after the last, it
 /// says so rather than doing nothing.
-fn retry_failed_check<'a>(account: &AccountState, now: Millis) -> Element<'a, Message> {
+fn retry_failed_check<'a>(
+    account: &AccountState,
+    now: Millis,
+) -> crate::ui_controls::button::Button<'a, Message> {
     crate::ui_controls::button::quiet("Try again")
         .on_press_maybe(
             account
@@ -4166,7 +4169,6 @@ fn retry_failed_check<'a>(account: &AccountState, now: Millis) -> Element<'a, Me
                 .then(|| Message::AccountUi(Action::Refresh(account.id.clone()))),
         )
         .disabled_reason("Checked moments ago")
-        .into()
 }
 
 fn usage_window_row<'a>(
