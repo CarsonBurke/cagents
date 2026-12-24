@@ -1910,16 +1910,17 @@ fn clicking_update_refreshes_the_feed_and_falls_back_gracefully_when_offline_or_
         ApplyFeedResolution::AlreadyCurrent { version } if version == "0.2.15"
     ));
 
-    // Bounded refresh returns timeout promptly instead of blocking Apply.
+    // Bounded refresh times out while the check still runs, rather than
+    // blocking Apply until it ends.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
         .unwrap();
-    let started = Instant::now();
+    let (finish_check, check_finishes) = std::sync::mpsc::channel();
     let timed_out = runtime.block_on(refresh_feed_bounded(
         Duration::from_millis(25),
         move |_cancel| {
-            std::thread::sleep(Duration::from_millis(250));
+            let _ = check_finishes.recv_timeout(crate::test_timing::EVENTUALLY);
             Ok(UpdateState::Current {
                 version: "0.2.15".into(),
             })
@@ -1929,10 +1930,9 @@ fn clicking_update_refreshes_the_feed_and_falls_back_gracefully_when_offline_or_
         timed_out.err().as_deref(),
         Some("release feed refresh timed out")
     );
-    assert!(
-        started.elapsed() < Duration::from_millis(200),
-        "bounded feed refresh must not block on a slow feed"
-    );
+    finish_check
+        .send(())
+        .expect("bounded feed refresh must not block on a slow feed");
 
     // ApplyRefreshed updates displayed target version & release notes URL seamlessly.
     let mut app = crate::app::tests::context_inspector_test_app(false);

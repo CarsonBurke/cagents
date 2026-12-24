@@ -921,7 +921,8 @@ impl Excerpt {
         (text_end, next)
     }
 
-    /// The buffer position of a byte offset into this excerpt.
+    /// The buffer position of a byte offset into this excerpt. Inside a line
+    /// break of two bytes there is none, so it is the one just after it.
     pub fn position(&self, offset: usize) -> Position {
         let index = self.line_of(offset);
         match self.lines.get(index) {
@@ -932,7 +933,7 @@ impl Excerpt {
             // Past the break that ends the excerpt: the start of the line
             // after it.
             _ => Position {
-                line: self.first_line + self.lines.len(),
+                line: self.first_line + (index + 1).min(self.lines.len()),
                 column: 0,
             },
         }
@@ -1047,6 +1048,27 @@ mod tests {
             position: at(line, column),
             selection: None,
         }
+    }
+
+    #[test]
+    fn a_place_inside_a_line_break_is_the_line_after_it() {
+        let excerpt = Excerpt::document("a\r\nb\n\rc");
+        let places: Vec<_> = (0..=excerpt.text().len())
+            .map(|offset| order(excerpt.position(offset)))
+            .collect();
+        assert_eq!(
+            places,
+            [
+                (0, 0),
+                (0, 1),
+                (1, 0),
+                (1, 0),
+                (1, 1),
+                (2, 0),
+                (2, 0),
+                (2, 1)
+            ]
+        );
     }
 
     /// A plain-string buffer with the editor's line rules, standing in for

@@ -2692,9 +2692,12 @@ impl Cagents {
                     .iter_mut()
                     .find(|project| project.id == project_id)
                 {
-                    project
-                        .worktrees
-                        .push(SidebarWorktree::from_repository(&worktree, None));
+                    // A read of the repository can list it first.
+                    if project.worktrees.iter().all(|row| row.id != worktree.id) {
+                        project
+                            .worktrees
+                            .push(SidebarWorktree::from_repository(&worktree, None));
+                    }
                 }
                 // The new row, its channel and that channel's first pane
                 // are projected after this update.
