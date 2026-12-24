@@ -2788,12 +2788,12 @@ GitHub's script contracts run the Python suites listed in
 `scripts/script-contracts` on every push to `main`, and on no pull request. As
 with the Rust lanes, a started run finishes and one queued run covers every push
 made meanwhile. Every job checks out the pushed commit, so the suite list and
-the files it tests always come from the same tree. There are at most four jobs,
+the files it tests always come from the same tree. There are at most six jobs,
 since everything the account runs shares its 20 hosted runners. Each job works
 out the same plan and runs its own part, five suites at once. The first, in
 `script-contracts.yml`, also makes the source checks: it refuses missing,
 symlinked or unlisted suites and shell syntax errors, then checks formatting and
-the protocol contract, before its suites start. The other three are in
+the protocol contract, before its suites start. The others are in
 `script-contracts-more.yml`; one that the plan doesn't need ends as soon as it
 has planned.
 
