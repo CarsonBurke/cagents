@@ -1654,7 +1654,7 @@ fn write_comment(state: &mut State, text: &str) {
     );
 }
 
-/// What pressing `name` in the comment box asks for, unfenced.
+/// What pressing `name` in the comment box asks for, unfenced, if it can be pressed.
 fn press_in_box(state: &State, name: &str) -> Option<Action> {
     let pressed = crate::pull_request_review::tests::press_named(
         || state.comment_box().expect("a pull request is open"),
@@ -1674,10 +1674,8 @@ fn press_in_box(state: &State, name: &str) -> Option<Action> {
             )
         })
         .collect();
-    let [action] = asked[..] else {
-        panic!("one action: {asked:?}");
-    };
-    Some(action.clone())
+    assert!(asked.len() < 2, "one action: {asked:?}");
+    asked.first().map(|action| (*action).clone())
 }
 
 #[test]
