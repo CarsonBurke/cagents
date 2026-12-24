@@ -2,7 +2,6 @@ package dev.cagents.mobile.android.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -16,14 +15,20 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.FilterList
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.InputChip
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -33,6 +38,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -56,6 +62,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.cagents.mobile.client.RowMark
 import dev.cagents.mobile.client.RowState
 import dev.cagents.mobile.client.byNextStep
+import dev.cagents.mobile.client.workHint
 import dev.cagents.mobile.protocol.NextStepGroup
 import dev.cagents.mobile.protocol.PullRequestState
 import dev.cagents.mobile.protocol.ReviewState
@@ -65,42 +72,83 @@ import dev.cagents.mobile.protocol.WorkPullRequest
 import dev.cagents.mobile.protocol.WorkSize
 
 /**
- * Work in progress across the computer's projects, last touched first, each
- * by what it does and its facts: the pull requests, by what comes next for them, or one press away the
- * branches without one, which are many and seldom say whether they are
- * finished. What nothing has touched for a while folds into the last row. A
- * computer whose cagents doesn't list its work shows its agents' branches.
+ * Work in progress in every computer's projects, last touched first, each by
+ * what it does and its facts: the pull requests, by what comes next for them,
+ * or one press away the branches without one, which are many and seldom say
+ * whether they are finished. What nothing has touched for a while folds into
+ * the last row.
  */
 @Composable
 fun WorkScreen(
-    vm: MainViewModel,
+    app: AppViewModel,
     snackbar: SnackbarHostState,
-    /** The item, or on an older computer the session, open beside the list. */
-    selected: String?,
-    onOpenWork: (item: String) -> Unit,
-    onOpen: (session: String) -> Unit,
-    onSettings: () -> Unit,
-    /** Changes which computer shows; null with only one. */
-    onChooseComputer: (() -> Unit)?,
+    /** The item open beside the list. */
+    selected: WorkItemRoute?,
+    onOpenWork: (computer: String, item: String) -> Unit,
+    /** Shows what to know or change of a computer. */
+    onComputer: (String) -> Unit,
 ) {
-    val computer by vm.name.collectAsStateWithLifecycle()
-    DestinationScaffold("Work", vm, snackbar, onSettings, onChooseComputer) { link, padding ->
-        if (!link.work) {
-            AgentBranches(vm, computer, selected, onOpen, padding)
-            return@DestinationScaffold
+    val all = everyComputer(app)
+    var project by rememberSaveable { mutableStateOf<String?>(null) }
+    val lists = all.filter { it.link.work }
+    val listed = lists.map { on ->
+        key(on.id) {
+            FollowWork(on.vm)
+            val work by on.vm.work.collectAsStateWithLifecycle()
+            val agents by on.vm.agents.collectAsStateWithLifecycle()
+            val states = remember(agents) { agents?.let { states(it) }.orEmpty() }
+            remember(on.name, work, on.link.live, states) { ListedWork(on.id, on.name, work.work, work.failure, on.link.live, states) }
         }
-        FollowWork(vm)
-        val listed by vm.work.collectAsStateWithLifecycle()
-        val agents by vm.agents.collectAsStateWithLifecycle()
-        val work = listed.work
-        val failure = listed.failure
+    }
+    val merged = remember(listed) { MergedWork.of(listed) }
+    val branches by app.showsBranches.collectAsStateWithLifecycle()
+    val (withPullRequest, without) = remember(merged) { merged.items.partition { it.item.pullRequest != null } }
+    val ofKind = if (branches) without else withPullRequest
+    // Only projects with something in progress are worth telling apart.
+    val busy = remember(ofKind) { ofKind.map { it.project }.filter { it.isNotBlank() }.distinctBy(::projectKey).sortedBy(::projectKey) }
+    val only = project?.takeIf { chosen -> busy.size > 1 && busy.any { projectKey(it) == projectKey(chosen) } }
+    DestinationScaffold(
+        "Work", all, snackbar, onComputer,
+        actions = { if (busy.size > 1) ProjectFilter(busy, only) { project = it } },
+    ) { padding ->
+        val outdated = all.filter { it.link.loaded && !it.link.work }.map { it.name }
         when {
-            work == null && failure == null -> Box(Modifier.fillMaxSize().padding(padding), Alignment.Center) { CircularProgressIndicator() }
-            work == null -> EmptyState(DesktopMark.PullRequest, "Couldn't list the work", "$failure Trying again.", Modifier.padding(padding).clearOfSides())
-            else -> {
-                val states = remember(agents) { agents?.let { states(it) }.orEmpty() }
-                val branches by vm.showsBranches.collectAsStateWithLifecycle()
-                WorkList(work, failure, branches, vm::showBranches, states, selected, onOpenWork, padding)
+            lists.isEmpty() && outdated.isNotEmpty() ->
+                EmptyState(DesktopMark.PullRequest, "No work to show yet", workHint(outdated.joinToString(" and ")), Modifier.padding(padding).clearOfSides())
+            listed.isNotEmpty() && listed.all { it.work == null && it.failure == null } && listed.any { it.live } ->
+                Box(Modifier.fillMaxSize().padding(padding), Alignment.Center) { CircularProgressIndicator() }
+            else -> WorkList(
+                merged, withPullRequest.size to without.size,
+                shown = remember(ofKind, only) { if (only == null) ofKind else ofKind.filter { projectKey(it.project) == projectKey(only) } },
+                named = only == null && busy.size > 1, only, { project = null },
+                branches, app::showBranches, selected, onOpenWork, padding,
+            ) {
+                if (outdated.isNotEmpty()) item(key = "outdated", contentType = "note") { FindNote(workHint(outdated.joinToString(" and "))) }
+                unreached(all, onComputer)
+            }
+        }
+    }
+}
+
+/** Narrows the list to one of [projects], [only] when chosen. */
+@Composable
+private fun ProjectFilter(projects: List<String>, only: String?, onChoose: (String?) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { open = true }) {
+            Icon(Icons.Outlined.FilterList, "Show one project", tint = if (only != null) MaterialTheme.colorScheme.primary else LocalContentColor.current)
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            (listOf<String?>(null) + projects).forEach { each ->
+                DropdownMenuItem(
+                    text = { Text(each ?: "All projects", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    trailingIcon = if (each == only) ({ Icon(Icons.Outlined.Check, null) }) else null,
+                    onClick = {
+                        open = false
+                        onChoose(each)
+                    },
+                    modifier = Modifier.semantics { selected = each == only },
+                )
             }
         }
     }
@@ -120,111 +168,91 @@ private fun states(agents: MainViewModel.Agents): Map<String, RowState> = buildM
 
 @Composable
 private fun WorkList(
-    work: Work,
-    /** Why [work] may be out of date. */
-    failure: String?,
+    work: MergedWork,
+    /** How many pull requests there are, and how many branches without one. */
+    counts: Pair<Int, Int>,
+    shown: List<PlacedWork>,
+    /** Whether rows say their project. */
+    named: Boolean,
+    only: String?,
+    onEveryProject: () -> Unit,
     branches: Boolean,
     onShowBranches: (Boolean) -> Unit,
-    states: Map<String, RowState>,
-    selected: String?,
-    onOpen: (String) -> Unit,
+    selected: WorkItemRoute?,
+    onOpen: (computer: String, item: String) -> Unit,
     padding: PaddingValues,
+    /** What follows the work. */
+    after: LazyListScope.() -> Unit,
 ) {
     val now = rememberNow()
-    var project by rememberSaveable { mutableStateOf<String?>(null) }
     var older by rememberSaveable { mutableStateOf(false) }
-    val names = remember(work.projects) { work.projects.associate { it.id to it.name } }
-    // Only projects with something in progress are worth telling apart.
-    val (withPullRequest, without) = remember(work) { work.items.partition { it.pullRequest != null } }
-    val ofKind = if (branches) without else withPullRequest
-    val busy = remember(work, ofKind) { work.projects.filter { project -> ofKind.any { it.project == project.id } } }
-    val only = project?.takeIf { chosen -> busy.size > 1 && busy.any { it.id == chosen } }
-    val shown = remember(ofKind, only) { if (only == null) ofKind else ofKind.filter { it.project == only } }
-    val (stale, fresh) = remember(shown) { shown.partition { it.stale } }
-    fun stateOf(item: WorkItem) = item.sessions.mapNotNull(states::get).minOrNull()
-    val steps = remember(fresh) { byNextStep(fresh) }
-    // Each problem once, with whose it is unless it is every project's.
-    val problems = remember(work, only) {
-        val asked = work.projects.filter { only == null || it.id == only }
-        asked.filter { it.problem != null }.groupBy { it.problem.orEmpty() }.map { (problem, having) ->
-            problem to having.takeIf { it.size < asked.size || only != null }?.joinToString { it.name }
-        }
-    }
-    val reading = remember(work, only) { work.projects.filter { it.reading && (only == null || it.id == only) } }
-    if (work.items.isEmpty() && problems.isEmpty() && failure == null) {
-        if (reading.isNotEmpty()) {
-            Column(Modifier.fillMaxSize().padding(padding).clearOfSides(), Arrangement.spacedBy(16.dp, Alignment.CenterVertically), Alignment.CenterHorizontally) {
-                CircularProgressIndicator()
-                Text("Looking for branches and pull requests", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            return
-        }
-        EmptyState(
-            DesktopMark.PullRequest,
-            "Nothing in progress",
-            "Open pull requests, and branches with changes of their own, show here once your agents make some.",
-            Modifier.padding(padding).clearOfSides(),
-        )
-        return
-    }
-    fun LazyListScope.rows(items: List<WorkItem>) = items(items, key = { it.id }, contentType = { "work" }) { item ->
+    val (stale, fresh) = remember(shown) { shown.partition { it.item.stale } }
+    val steps = remember(fresh) { byNextStep(fresh) { it.item } }
+    fun LazyListScope.rows(items: List<PlacedWork>) = items(items, key = { it.key }, contentType = { "work" }) { placed ->
+        val computer = LocalComputers.current[placed.computer]?.tellingApart(placed.project).takeIf { placed.item.pullRequest == null }
         WorkRow(
-            item,
-            // Said only where the list mixes projects.
-            projectName = names[item.project].takeIf { only == null && busy.size > 1 },
-            state = stateOf(item),
-            selected = selected == item.id,
+            placed.item,
+            // Said only where the list mixes projects, and whose only where a branch leaves it open.
+            projectName = listOfNotNull(placed.project.takeIf { named }, computer).joinToString(" on ").ifEmpty { null },
+            state = placed.state,
+            selected = selected?.computer == placed.computer && selected.item == placed.item.id,
             now = now,
-            onOpen = onOpen,
-            modifier = Modifier.animateItem(),
+            onOpen = { onOpen(placed.computer, placed.item.id) },
+            modifier = Modifier.animateItem().then(returnFocusTo(placed.item.id, placed.computer)),
         )
     }
+    val nothing = work.items.isEmpty() && work.reading.isEmpty() && work.problems.isEmpty()
     Column(Modifier.padding(top = padding.calculateTopPadding())) {
-        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().clearOfSides().padding(horizontal = 16.dp, vertical = 4.dp)) {
-            listOf("Pull requests" to withPullRequest.size, "Branches" to without.size).forEachIndexed { index, (kind, count) ->
-                SegmentedButton(
-                    selected = branches == (index == 1),
-                    onClick = { onShowBranches(index == 1) },
-                    shape = SegmentedButtonDefaults.itemShape(index, 2),
-                    icon = {},
-                    label = { Text("$kind $count", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                )
-            }
-        }
-        if (busy.size > 1) {
-            LazyRow(
-                Modifier.fillMaxWidth().clearOfSides(),
-                contentPadding = PaddingValues(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                item(key = "all") { FilterChip(only == null, onClick = { project = null }, label = { Text("All") }) }
-                items(busy, key = { it.id }) { listed ->
-                    FilterChip(only == listed.id, onClick = { project = listed.id.takeIf { only != it } }, label = { Text(listed.name) })
+        if (!nothing) {
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().clearOfSides().padding(horizontal = 16.dp, vertical = 4.dp)) {
+                listOf("Pull requests" to counts.first, "Branches" to counts.second).forEachIndexed { index, (kind, count) ->
+                    SegmentedButton(
+                        selected = branches == (index == 1),
+                        onClick = { onShowBranches(index == 1) },
+                        shape = SegmentedButtonDefaults.itemShape(index, 2),
+                        icon = {},
+                        label = { Text("$kind $count", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    )
                 }
             }
+        }
+        if (only != null) {
+            InputChip(
+                selected = true,
+                onClick = onEveryProject,
+                label = { Text(only, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                trailingIcon = { Icon(Icons.Outlined.Close, "Show all projects", Modifier.size(18.dp)) },
+                modifier = Modifier.clearOfSides().padding(horizontal = 16.dp),
+            )
         }
         LazyColumn(
             contentPadding = PaddingValues(bottom = padding.calculateBottomPadding() + 16.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
-            failure?.let { item(key = "failure", contentType = "problem") { Notice("This list may be out of date. $it") } }
-            items(problems, key = { "problem/${it.first}" }, contentType = { "problem" }) { (problem, names) ->
-                Notice(if (names == null) problem else "$names: $problem")
-            }
-            if (reading.isNotEmpty()) {
+            items(work.problems, key = { "problem/$it" }, contentType = { "problem" }) { Notice(it) }
+            if (work.reading.isNotEmpty()) {
                 item(key = "reading", contentType = "reading") {
                     Row(Modifier.clearOfSides().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
                         Spacer(Modifier.width(12.dp))
                         Text(
-                            "Still reading ${reading.singleOrNull()?.name ?: "${reading.size} projects"}",
+                            "Still reading ${work.reading.singleOrNull() ?: "${work.reading.size} projects"}",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }
             }
-            if (shown.isEmpty() && reading.isEmpty()) {
+            if (nothing) {
+                item(key = "nothing", contentType = "nothing") {
+                    EmptyState(
+                        DesktopMark.PullRequest,
+                        "Nothing in progress",
+                        "Open pull requests, and branches with changes of their own, show here once your agents make some.",
+                        Modifier.fillParentMaxHeight(0.8f).clearOfSides(),
+                    )
+                }
+            } else if (shown.isEmpty() && work.reading.isEmpty()) {
                 item(key = "none", contentType = "none") {
                     Text(
                         if (branches) "No branches without a pull request" else "No open pull requests",
@@ -249,6 +277,7 @@ private fun WorkList(
                 }
                 if (older) rows(stale)
             }
+            after()
         }
     }
 }
@@ -307,12 +336,13 @@ private fun OlderRow(count: Int, all: Boolean, open: Boolean, onToggle: () -> Un
 @Composable
 private fun WorkRow(
     item: WorkItem,
+    /** Whose it is, as far as that isn't plain. */
     projectName: String?,
     /** The most pressing state of the agents on it. */
     state: RowState?,
     selected: Boolean,
     now: Long,
-    onOpen: (String) -> Unit,
+    onOpen: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -331,8 +361,7 @@ private fun WorkRow(
     Row(
         modifier
             .fillMaxWidth()
-            .then(returnFocusTo(item.id))
-            .clickable(onClickLabel = "Read") { onOpen(item.id) }
+            .clickable(onClickLabel = "Read", onClick = onOpen)
             .clearAndSetSemantics {
                 contentDescription = spoken
                 this.selected = selected
