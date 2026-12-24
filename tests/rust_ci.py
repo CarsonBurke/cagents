@@ -362,7 +362,7 @@ class Running(unittest.TestCase):
         self.assertTrue(ends(0))
         self.assertTrue(ends(0, 0))
         # Cargo says 101 of a compiler that was killed as well as of a compile error.
-        for statuses in ((101,), (None,), (0, 101), (0, None)):
+        for statuses in ((101,), (None,), (101, 0), (0, 101), (0, None)):
             self.assertFalse(ends(*statuses), statuses)
 
     def test_the_longest_program_runs_beside_the_others_and_each_runs_once(self):
@@ -983,13 +983,16 @@ class WarmStart(unittest.TestCase):
         self.assertFalse((root / "target/debug/incremental").exists())
 
     def test_only_the_newest_session_of_a_crate_is_kept(self):
-        root = self.scratch / "sessions"
-        crate = root / warm.INCREMENTAL / "app-1"
-        for age, session in enumerate(("s-c-1-working", "s-b-1-hash", "s-a-1-hash")):
-            (crate / session).mkdir(parents=True)
+        ages = {"s-c-1-working": 0, "s-b-1-hash": 1, "s-a-1-hash": 2}
+        self.run_lane([f"incremental/app-1/{name}/part" for name in ages] + ["incremental/app-1/s-b-1.lock"])
+        crate = next(self.scratch.glob("run-*")) / "target" / warm.INCREMENTAL / "app-1"
+        for session, age in ages.items():
             os.utime(crate / session, ns=(self.now - age, self.now - age))
-        (crate / "s-b-1.lock").write_text("")
-        self.assertEqual({path.name for path in warm.superseded(root)}, {"s-c-1-working", "s-a-1-hash"})
+        self.runs.append(self.scratch / "kept-again")
+        warm.keep(self.origin, crate.parents[2], self.scratch / "rust-ci/warm.json", self.runs[-1], SHA, built=True)
+        root, _ = self.run_lane()
+        self.assertEqual({path.name for path in (root / "target" / warm.INCREMENTAL / "app-1").iterdir()}, {"s-b-1-hash", "s-b-1.lock"})
+        self.assertTrue((root / "target" / warm.INCREMENTAL / "app-1/s-b-1-hash/part").exists())
 
     def test_the_repositorys_vendored_crates_are_found(self):
         found = set(warm.vendored(ROOT))
