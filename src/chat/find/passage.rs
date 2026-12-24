@@ -564,6 +564,36 @@ mod tests {
         assert!(placed(&Passage::default(), &["needle"], "needle").is_empty());
     }
 
+    /// A cell or a list's line that is only the word reads as every passage
+    /// with the word does, until what stands around it is read too.
+    #[test]
+    fn a_passage_is_one_cell_of_a_column_that_repeats_its_word() {
+        let table = "| Step | Needs |\n|---|---|\n| load | memory |\n| check | memory |\n\
+                     | linker | memory |\n| strip | memory |";
+        let cells = [
+            "Step", "Needs", "load", "memory", "check", "memory", "linker", "memory", "strip",
+            "memory",
+        ];
+        let passage = Passage {
+            text: "… check memory linker …".into(),
+            marks: vec![10..16],
+        };
+        assert_eq!(placed(&passage, &cells, "memory"), [(5, "memory")]);
+
+        let whole = read(table, Reading::Prose, "linker memory").unwrap();
+        let places = placed(&whole, &cells, "linker memory");
+        assert_eq!(places.len(), 5, "the passage quotes the whole table");
+
+        let far = "It loads and checks every section of the file before it goes on. ".repeat(4);
+        let text = format!("- memory\n- {far}\n- linker\n- memory\n- {far}\n- memory");
+        let lines = ["memory", &far, "linker", "memory", &far, "memory"];
+        let passage = read(&text, Reading::Prose, "linker memory").unwrap();
+        assert_eq!(
+            placed(&passage, &lines, "linker memory"),
+            [(2, "linker"), (3, "memory")]
+        );
+    }
+
     #[test]
     fn a_passage_is_one_line_around_the_words() {
         let passage = read(
