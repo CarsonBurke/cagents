@@ -1541,9 +1541,10 @@ impl Omp {
                 }
             }
         }
-        if self.child(id).is_none() {
+        let Some(child) = self.child(id) else {
             return Ok(());
-        }
+        };
+        let detail = child.explain(progress, status, started);
         let was_finished = self.child_finished.iter().any(|finished| finished == id);
         if status == ToolStatus::Running {
             self.child_finished.retain(|finished| finished != id);
@@ -1565,9 +1566,18 @@ impl Omp {
             None => text(payload, "agent").trim(),
         };
         step.events.push(Event::Subagent {
-            model: None,
+            // With its provider, as the conversation's own model is named. An
+            // earlier version reports only the one with its thinking level.
+            model: [
+                text(progress, "resolvedModelIdentity"),
+                text(progress, "resolvedModel"),
+            ]
+            .into_iter()
+            .find(|model| !model.is_empty())
+            .map(str::to_owned),
+            // A subagent has nobody to ask, so it never waits on the reader.
             waiting: None,
-            detail: None,
+            detail,
             id: id.into(),
             kind: kind.into(),
             description: payload["task"]

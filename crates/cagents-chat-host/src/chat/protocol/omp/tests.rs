@@ -892,6 +892,86 @@ fn child_frame(adapter: &mut Omp, event: Value) -> Step {
         .unwrap()
 }
 
+/// The model and state detail the last frame of `step` gives the child.
+fn child_says(step: &Step) -> (Option<&str>, Option<&str>) {
+    step.events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            Event::Subagent { model, detail, .. } => Some((model.as_deref(), detail.as_deref())),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_subagent_says_its_model_and_what_it_retries_after_or_failed_on() {
+    let progress = |status: &str, more: Value| {
+        let mut progress = json!({"index":0,"id":"child","agent":"explore","status":status,
+            "resolvedModel":"openai/gpt-5:high","resolvedModelIdentity":"openai/gpt-5"});
+        for (key, value) in more.as_object().unwrap() {
+            progress[key] = value.clone();
+        }
+        json!({"type":"subagent_progress","payload":{"agent":"explore","progress":progress}})
+    };
+    let mut adapter = Omp::default();
+    let step = adapter.receive(progress("running", json!({}))).unwrap();
+    assert_eq!(child_says(&step), (Some("openai/gpt-5"), Some("")));
+    let step = adapter
+        .receive(progress(
+            "running",
+            json!({"retryState":{"attempt":2,"maxAttempts":10,"delayMs":4000,
+                "errorMessage":"Upstream closed","startedAtMs":1}}),
+        ))
+        .unwrap();
+    assert_eq!(child_says(&step).1, Some("Retry 2 of 10 · Upstream closed"));
+    let step = adapter.receive(progress("running", json!({}))).unwrap();
+    assert_eq!(child_says(&step).1, Some(""));
+
+    adapter
+        .receive(progress(
+            "failed",
+            json!({"retryFailure":{"attempt":10,"errorMessage":"Out of quota"}}),
+        ))
+        .unwrap();
+    // The frame that settles it repeats none of this.
+    let step = child_failed(&mut adapter);
+    assert_eq!(child_says(&step), (None, Some("Out of quota")));
+
+    // A wake turn starts over.
+    let step = adapter
+        .receive(json!({"type":"subagent_lifecycle",
+            "payload":{"id":"child","agent":"explore","status":"started"}}))
+        .unwrap();
+    assert_eq!(child_says(&step).1, Some(""));
+}
+
+#[test]
+fn a_subagent_that_fails_without_a_retry_says_the_error_it_ended_on() {
+    let mut adapter = Omp::default();
+    let requested = child_progress(&mut adapter, "running");
+    child_history_response(&mut adapter, &requested, &[], true);
+    let failed = child_reply(1, "error", "Invalid key");
+    for event in [
+        json!({"type":"agent_start"}),
+        json!({"type":"message_end","message":failed}),
+    ] {
+        child_frame(&mut adapter, event);
+    }
+    let ended = child_frame(
+        &mut adapter,
+        json!({"type":"agent_end","messages":[failed]}),
+    );
+    assert_eq!(child_says(&ended).1, Some("Invalid key"));
+    // Its last progress can still call it running.
+    let step = child_progress(&mut adapter, "running");
+    assert_eq!(child_says(&step).1, Some("Invalid key"));
+    assert_eq!(
+        child_says(&child_failed(&mut adapter)).1,
+        Some("Invalid key")
+    );
+}
+
 #[test]
 fn child_history_keeps_only_the_last_failure_of_each_failed_exchange() {
     let mut adapter = Omp::default();

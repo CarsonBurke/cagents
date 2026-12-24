@@ -432,6 +432,9 @@ pub(super) struct Child {
     // A terminal summary can repeat the last message after we reported its
     // error. Keep its identity without keeping the diagnostic body around.
     last_exchange: Option<ExchangeIdentity>,
+    /// Why its latest run failed. The frame that says it failed comes last and
+    /// doesn't say why.
+    failure: Option<String>,
 }
 
 pub(super) struct ExchangeIdentity {
@@ -467,6 +470,32 @@ impl ExchangeIdentity {
 }
 
 impl Child {
+    /// What `progress` adds to a subagent's state: the error it is retrying
+    /// after or the one it failed on. `None` leaves what was said before.
+    pub(super) fn explain(
+        &mut self,
+        progress: &Value,
+        status: ToolStatus,
+        started: bool,
+    ) -> Option<String> {
+        if started {
+            self.failure = None;
+        }
+        let gave_up = text(&progress["retryFailure"], "errorMessage").trim();
+        if !gave_up.is_empty() {
+            self.failure = Some(gave_up.into());
+        }
+        match status {
+            ToolStatus::Failed => self.failure.clone(),
+            ToolStatus::Running if progress["retryState"].is_object() => {
+                Some(retrying(&progress["retryState"]))
+            }
+            // An error it reported stands until it shows signs of life.
+            ToolStatus::Running => Some(self.failure.clone().unwrap_or_default()),
+            _ => None,
+        }
+    }
+
     pub(super) fn receive(
         &mut self,
         id: &str,
@@ -546,12 +575,13 @@ impl Child {
                             self.last_exchange = Some(exchange);
                         }
                     }
-                    self.report_error(id, step);
+                    self.report_error(id, true, step);
                 }
                 return Ok(());
             }
             "agent_start" => {
                 self.superseded_end = None;
+                self.failure = None;
                 return Ok(());
             }
             _ if saved_key.is_some() => return Ok(()),
@@ -654,19 +684,55 @@ impl Child {
                 .as_ref()
                 .is_some_and(|error| saved_error == Some(error.key.as_str()))
         {
-            self.report_error(id, step);
+            self.report_error(id, status == ToolStatus::Failed, step);
         } else {
             self.pending_error = None;
         }
     }
 
-    fn report_error(&mut self, id: &str, step: &mut Step) {
+    /// Shows the error the last exchange ended on, and, where the run
+    /// `failed` on it, keeps it as why.
+    fn report_error(&mut self, id: &str, failed: bool, step: &mut Step) {
         if let Some(error) = self.pending_error.take() {
+            if failed {
+                self.failure = Some(error.reason.clone());
+                step.events.push(Event::Subagent {
+                    id: id.into(),
+                    kind: String::new(),
+                    description: String::new(),
+                    status: None,
+                    background: None,
+                    model: None,
+                    waiting: None,
+                    detail: self.failure.clone(),
+                });
+            }
             step.events.push(Event::SubagentItem {
                 id: id.into(),
                 item: error.into_item(),
             });
         }
+    }
+}
+
+/// What a subagent waiting out `retry` says of itself.
+fn retrying(retry: &Value) -> String {
+    let attempt = retry["attempt"].as_u64().unwrap_or(1);
+    let of = retry["maxAttempts"]
+        .as_u64()
+        .map(|most| format!(" of {most}"))
+        .unwrap_or_default();
+    let error = text(retry, "errorMessage").trim();
+    // A provider's own JSON reads as nothing behind other words.
+    let error = if error.starts_with(['{', '[']) {
+        chat::failure::summary(crate::agent::Provider::Omp, error)
+    } else {
+        error.into()
+    };
+    if error.is_empty() {
+        format!("Retry {attempt}{of}")
+    } else {
+        format!("Retry {attempt}{of} · {error}")
     }
 }
 
