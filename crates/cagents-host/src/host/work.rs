@@ -1665,6 +1665,8 @@ impl Handle {
         recent: Duration,
     ) -> Result<(Board, bool), String> {
         let selected = self.resolve(host, &Scope::Project(repository.to_owned()))?;
+        let now = now_unix_ms();
+        let recent = u64::try_from(recent.as_millis()).unwrap_or(u64::MAX);
         let mut current = true;
         {
             let mut shared = self.shared();
@@ -1672,11 +1674,16 @@ impl Handle {
                 let Some(tracked) = shared.projects.get_mut(&project.repository) else {
                     continue;
                 };
-                if tracked.forge != Forge::NotGitHub
-                    && tracked.failures == 0
-                    && !tracked.paused()
-                    && tracked.last_poll.is_none_or(|at| at.elapsed() >= recent)
-                {
+                // By the wall clock, which goes on while the machine sleeps.
+                let old = match &tracked.forge {
+                    Forge::Synced {
+                        at_unix_ms,
+                        error: None,
+                    } => now.saturating_sub(*at_unix_ms) >= recent,
+                    Forge::Pending => true,
+                    _ => false,
+                };
+                if old {
                     tracked.poll_requested = true;
                     current = false;
                 }

@@ -70,7 +70,7 @@ taken() {
     before=$(opened)
     frames_for "$1"
     mark "$2" "${@:3}"
-    for _ in $(seq 60); do
+    for _ in $(seq 90); do
         [ "$(opened)" -gt "$before" ] && return
         sleep 0.5
     done

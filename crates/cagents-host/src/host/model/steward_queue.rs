@@ -626,6 +626,28 @@ impl Registry {
             .map_err(|error| error.to_string())
     }
 
+    /// Takes back any of `notes` that [`steward_item_says`] had an item still
+    /// waiting say, or only the one waiting as `only`.
+    ///
+    /// [`steward_item_says`]: Self::steward_item_says
+    pub(crate) fn steward_items_unsay(
+        &mut self,
+        notes: &[&str],
+        only: Option<Uuid>,
+    ) -> Result<(), String> {
+        let notes = serde_json::to_string(notes).map_err(|error| error.to_string())?;
+        self.db
+            .execute(
+                "UPDATE automation_steward_queue SET note = NULL
+                     WHERE firing IS NULL AND finished_ms IS NULL
+                       AND note IN (SELECT value FROM json_each(?1))
+                       AND (?2 IS NULL OR attempt = ?2)",
+                params![notes, only.map(|attempt| attempt.to_string())],
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
     /// Ends the item waiting as `attempt` without a run. Nothing changes if it
     /// got one, or was taken off, meanwhile.
     pub(crate) fn finish_unstarted_steward_item(

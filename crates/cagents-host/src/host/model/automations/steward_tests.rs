@@ -482,6 +482,20 @@ mod steward {
             .steward_item_says(attempt, Some("Waits"))
             .unwrap();
         assert_eq!(queue.entry("a").note.as_deref(), Some("Waits"));
+        queue
+            .registry
+            .steward_items_unsay(&["Something else"], Some(attempt))
+            .unwrap();
+        assert_eq!(queue.entry("a").note.as_deref(), Some("Waits"));
+        queue
+            .registry
+            .steward_items_unsay(&["Something else", "Waits"], None)
+            .unwrap();
+        assert_eq!(queue.entry("a").note, None);
+        queue
+            .registry
+            .steward_item_says(attempt, Some("Waits"))
+            .unwrap();
         queue.take();
         assert_eq!(queue.entry("a").note, None);
         queue

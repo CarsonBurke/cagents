@@ -157,3 +157,32 @@ fn an_item_waits_while_the_board_cannot_speak_for_it() {
         assert!(matches!(look, Look::Wait(_)), "{look:?}");
     }
 }
+
+#[test]
+fn a_pull_request_that_may_have_merged_since_it_was_read_waits_but_a_branch_does_not() {
+    let read = |state| {
+        let mut offline = board(vec![card("fix", state)]);
+        offline.projects[0].forge = Forge::Synced {
+            at_unix_ms: 1,
+            error: Some("Offline".into()),
+        };
+        look(Some(&offline), &waiting("fix", None))
+    };
+    let open = read(Some(PullRequestState::Open));
+    assert_eq!(open, Look::Wait(Some(GITHUB_UNREAD)));
+    assert!(matches!(read(None), Look::Work(_)));
+}
+
+#[test]
+fn a_part_of_a_checkout_is_that_checkout_and_a_worktree_in_it_is_not() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = directory.path().join("app");
+    let worktree = app.join(".worktrees/fix");
+    std::fs::create_dir_all(app.join(".git")).unwrap();
+    std::fs::create_dir_all(app.join("web/src")).unwrap();
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::write(worktree.join(".git"), "gitdir: elsewhere").unwrap();
+    assert_eq!(checkout_of(&app.join("web/src")), app);
+    assert_eq!(checkout_of(&app), app);
+    assert_eq!(checkout_of(&worktree), worktree);
+}

@@ -7,7 +7,7 @@
 //! without a run. One the board can't speak for yet, as before a project's
 //! first scan or while GitHub can't be read, waits.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, path::Path, time::Duration};
 
 use uuid::Uuid;
 
@@ -43,6 +43,8 @@ pub(super) fn tick(
     let registry = || registry.lock().unwrap_or_else(|p| p.into_inner());
     let mut stewards = registry().stewards()?;
     if stewards.is_empty() {
+        // What they waited for means nothing with no automation to start.
+        registry().steward_items_unsay(&WAITS, None)?;
         return Ok((false, None));
     }
     let waiting = registry().waiting_for_steward()?;
@@ -72,6 +74,7 @@ pub(super) fn tick(
             continue;
         }
         if !steward.has_room {
+            registry().steward_items_unsay(&WAITS, Some(item.attempt))?;
             // A run ending wakes this through the automations changing; the
             // slow look is only in case that wake is missed.
             again(BUSY_FALLBACK);
@@ -81,11 +84,7 @@ pub(super) fn tick(
             .entry(project.clone())
             .or_insert_with(|| work.last_read(host, project, RECENT).ok());
         let work = match look(board.as_ref().map(|(board, _)| board), item) {
-            Look::Work(work) if board.as_ref().is_some_and(|(_, current)| *current) => work,
-            Look::Work(_) => {
-                again(RETRY);
-                continue;
-            }
+            Look::Work(work) => work,
             Look::Wait(why) => {
                 registry().steward_item_says(item.attempt, why)?;
                 again(RETRY);
@@ -101,15 +100,29 @@ pub(super) fn tick(
                 continue;
             }
         };
+        if work.worktree.is_none() && work.root.is_none() && work.project != steward.repository {
+            registry().finish_unstarted_steward_item(
+                item.attempt,
+                State::NeedsMe,
+                "It has no worktree, and its project has no main checkout to work in",
+                super::service::now()?,
+            )?;
+            continue;
+        }
         // The ones after it may have a folder of their own.
-        let folder = work.folder(&steward.repository, &steward.directory);
+        let checkout = checkout_of(work.folder(&steward.repository, &steward.directory));
         if registry()
             .steward_folders()?
             .iter()
-            .any(|held| held == folder)
+            .any(|held| checkout_of(held) == checkout)
         {
             registry().steward_item_says(item.attempt, Some(FOLDER_IN_USE))?;
             again(BUSY_FALLBACK);
+            continue;
+        }
+        if board.as_ref().is_none_or(|(_, current)| !current) {
+            // GitHub is being asked, and its answer wakes this.
+            again(RETRY);
             continue;
         }
         let (id, name) = (steward.id, steward.name.clone());
@@ -138,6 +151,18 @@ pub(super) fn tick(
 }
 
 const FOLDER_IN_USE: &str = "Waits for the run that works in the same folder";
+const PROJECT_UNREAD: &str = "Its project can't be read. See the Candidates list";
+const GITHUB_UNREAD: &str = "Its pull request can't be read from GitHub";
+/// What may keep an item waiting where an automation would take it.
+const WAITS: [&str; 4] = [PROJECT_CLOSED, FOLDER_IN_USE, PROJECT_UNREAD, GITHUB_UNREAD];
+
+/// The checkout `folder` is in, as an automation may work in a part of one.
+fn checkout_of(folder: &Path) -> &Path {
+    folder
+        .ancestors()
+        .find(|above| above.join(".git").exists())
+        .unwrap_or(folder)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum Look {
@@ -161,12 +186,18 @@ fn look(board: Option<&Board>, waiting: &Waiting) -> Look {
     else {
         return Look::Wait(None);
     };
+    let unread = matches!(
+        project.forge,
+        Forge::Unavailable { .. } | Forge::Synced { error: Some(_), .. }
+    );
     if let Some(item) = find(&board.items, &waiting.item) {
         return match finished(item, &waiting.item) {
             Some(PullRequestState::Merged) => {
                 Look::Ended(State::Done, "Its pull request merged before its turn")
             }
             Some(_) => Look::Ended(State::Done, "Its pull request was closed before its turn"),
+            // It may have merged since it was last read.
+            None if unread && item.pull_request.is_some() => Look::Wait(Some(GITHUB_UNREAD)),
             None => Look::Work(Work {
                 project: item.project.clone(),
                 root: project.root.clone(),
@@ -182,17 +213,15 @@ fn look(board: Option<&Board>, waiting: &Waiting) -> Look {
         };
     }
     if project.scan_error.is_some() {
-        return Look::Wait(Some("Its project can't be read. See the Candidates list"));
+        return Look::Wait(Some(PROJECT_UNREAD));
     }
     if waiting.item.pull_request.is_none() {
         return Look::Ended(State::Failed, "Its branch was gone before its turn");
     }
     match &project.forge {
         Forge::Pending => Look::Wait(None),
-        Forge::Unavailable { .. } | Forge::Synced { error: Some(_), .. } => {
-            Look::Wait(Some("Its pull request can't be read from GitHub"))
-        }
-        Forge::NotGitHub | Forge::Synced { error: None, .. } => Look::Ended(
+        _ if unread => Look::Wait(Some(GITHUB_UNREAD)),
+        _ => Look::Ended(
             State::NeedsMe,
             "Its pull request was no longer listed when its turn came",
         ),

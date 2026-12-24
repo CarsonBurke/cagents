@@ -66,3 +66,30 @@ fn only_work_that_an_open_project_shows_is_marked() {
     let read = process(&daemon.host, &Authority::default(), Request::Read).unwrap();
     assert!(read.entries.is_empty());
 }
+
+#[test]
+fn what_github_said_a_while_ago_is_asked_again_before_a_run() {
+    const RECENT: Duration = Duration::from_secs(120);
+    let daemon = Daemon::new();
+    let repository = daemon.repository();
+    let read = |forge: Forge| {
+        {
+            let mut shared = daemon.work.shared();
+            let tracked = shared.projects.get_mut(&repository).unwrap();
+            tracked.forge = forge;
+            tracked.poll_requested = false;
+        }
+        let read = daemon.work.last_read(&daemon.host, &repository, RECENT);
+        let asked = daemon.work.shared().projects[&repository].poll_requested;
+        (read.unwrap().1, asked)
+    };
+    let synced = |ago_ms: u64, error: Option<&str>| Forge::Synced {
+        at_unix_ms: now_unix_ms() - ago_ms,
+        error: error.map(Into::into),
+    };
+    assert_eq!(read(synced(1_000, None)), (true, false));
+    assert_eq!(read(synced(600_000, None)), (false, true));
+    // The poller backs off by itself.
+    assert_eq!(read(synced(600_000, Some("Offline"))), (true, false));
+    assert_eq!(read(Forge::NotGitHub), (true, false));
+}

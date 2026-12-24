@@ -269,7 +269,7 @@ fn steward_hint(prompt: &str) -> String {
         .into_iter()
         .any(has)
     {
-        " So far it doesn’t say which item is meant."
+        " So far it names no item, so for one without a worktree, the agent can’t tell which is meant."
     } else if !has("{mode}") {
         " Without {mode}, the agent can’t tell which items you marked to be merged."
     } else {

@@ -1143,21 +1143,16 @@ impl Registry {
             .iter()
             .map(|(automation, firing)| {
                 let firing = firing.as_deref().map(decode::<Firing>).transpose()?;
-                // A run of the steward queue works in its item's worktree.
+                // A run of the steward queue works where its item is.
                 let work = firing
                     .as_ref()
                     .map(|firing| steward_queue::work_of(&self.db, firing))
                     .transpose()?
                     .flatten();
-                let directory = match work.and_then(|work| work.worktree) {
-                    Some(worktree) => worktree,
-                    None => {
-                        decode::<Automation>(automation)?
-                            .definition
-                            .agent
-                            .target
-                            .directory
-                    }
+                let own = decode::<Automation>(automation)?.definition.agent.target;
+                let directory = match &work {
+                    Some(work) => work.folder(&own.repository, &own.directory).to_owned(),
+                    None => own.directory,
                 };
                 Ok((directory, firing))
             })
