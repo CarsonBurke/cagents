@@ -805,6 +805,20 @@ impl SyntaxCache {
         SyntaxLease(syntaxes, self.clone())
     }
 
+    /// Whether a lease taken now joins a loaded grammar, which then stays for
+    /// the linger period. One that another thread is loading is not loaded
+    /// yet, and is not waited for.
+    fn is_loaded(self: &Arc<Self>) -> bool {
+        let Ok(mut current) = self.current.try_lock() else {
+            return false;
+        };
+        let Some(syntaxes) = current.shared.upgrade() else {
+            return false;
+        };
+        self.keep(&mut current, &syntaxes);
+        true
+    }
+
     /// Hold `syntaxes` for the linger period from now, which a lease taken
     /// or returned extends.
     fn keep(self: &Arc<Self>, current: &mut Retained, syntaxes: &Arc<parsing::SyntaxSet>) {
@@ -882,6 +896,12 @@ fn syntax_cache() -> &'static Arc<SyntaxCache> {
 
 pub fn syntax_lease() -> SyntaxLease {
     syntax_cache().acquire()
+}
+
+/// Whether highlighting can start without loading the grammars, which takes
+/// long enough to drop frames on the UI thread.
+pub fn syntaxes_loaded() -> bool {
+    syntax_cache().is_loaded()
 }
 
 fn syntax_for<'a>(syntaxes: &'a parsing::SyntaxSet, token: &str) -> &'a parsing::SyntaxReference {
@@ -1497,6 +1517,13 @@ pub fn build_document_diff(
     measure_diff(&mut model, font, cancellation).ok()?;
     check_cancelled(cancellation).ok()?;
     Some(model)
+}
+
+/// The lines of two short texts compared, without syntax colors or widths,
+/// for a surface that wraps them as prose.
+pub fn compare_text(before: &str, after: &str) -> DiffModel {
+    build_diff_rows(&before.into(), &after.into(), &CancellationToken::new())
+        .unwrap_or_else(|_| unreachable!("a fresh token is never cancelled"))
 }
 
 #[inline]

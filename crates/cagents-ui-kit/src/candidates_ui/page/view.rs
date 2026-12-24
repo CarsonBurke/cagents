@@ -1108,7 +1108,7 @@ impl Page {
                 popover_choice(
                     Icon::Plus.handle(),
                     "A new chat",
-                    "In its worktree and channel, on a provider chosen for you",
+                    "In its worktree and channel, with an agent chosen for you",
                     destination == Destination::New(None),
                     Action::Destination(Destination::New(None)),
                 )

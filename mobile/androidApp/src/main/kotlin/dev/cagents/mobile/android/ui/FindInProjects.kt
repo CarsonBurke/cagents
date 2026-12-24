@@ -1,26 +1,24 @@
 package dev.cagents.mobile.android.ui
 
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
@@ -30,132 +28,115 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import dev.cagents.mobile.client.AgentState
 import dev.cagents.mobile.client.HistoryQuery
 import dev.cagents.mobile.client.HistoryResults
 import dev.cagents.mobile.client.HistorySearch
-import dev.cagents.mobile.protocol.SavedConversation
 
 /** What the person looks for in Projects, and where they had read to before they did. */
 @Stable
-internal class Finding(query: String = "", state: AgentState? = null, private var index: Int = 0, private var offset: Int = 0) {
+internal class Finding(open: Boolean = false, query: String = "", private var index: Int = 0, private var offset: Int = 0) {
+    /** Whether the search shows in place of the title. */
+    var open by mutableStateOf(open)
+        private set
     var query by mutableStateOf(query)
         private set
 
-    /** The only state to show, when they chose one. */
-    var state by mutableStateOf(state)
+    /** Just opened, and to be typed in. */
+    var asked by mutableStateOf(false)
         private set
 
     val words: String get() = query.trim()
-    val active: Boolean get() = words.isNotEmpty() || state != null
+    val active: Boolean get() = words.isNotEmpty()
 
-    /** Looks for [query] in [state]. The best way to read what matches is from the top; done looking, [list] is back where it was. */
-    fun look(query: String, state: AgentState?, list: LazyListState) {
-        val wasActive = active
-        val before = words to this.state
-        if (!wasActive) {
+    fun open() {
+        open = true
+        asked = true
+    }
+
+    fun typing() {
+        asked = false
+    }
+
+    /** Looks for [query]. The best way to read what matches is from the top; done looking, [list] is back where it was. */
+    fun look(query: String, list: LazyListState) {
+        val before = words
+        if (!active) {
             index = list.firstVisibleItemIndex
             offset = list.firstVisibleItemScrollOffset
         }
         this.query = query.take(MAX_QUERY)
-        this.state = state
         when {
-            words to state == before -> Unit
+            words == before -> Unit
             active -> list.requestScrollToItem(0)
             else -> list.requestScrollToItem(index, offset)
         }
     }
 
+    fun close(list: LazyListState) {
+        look("", list)
+        open = false
+    }
+
     companion object {
         val Saver: Saver<Finding, Any> = listSaver<Finding, Any>(
-            save = { listOf(it.query, it.state?.name.orEmpty(), it.index, it.offset) },
-            restore = { (query, state, index, offset) ->
-                Finding(query as String, AgentState.entries.firstOrNull { it.name == state }, index as Int, offset as Int)
-            },
+            save = { listOf(it.open, it.query, it.index, it.offset) },
+            restore = { (open, query, index, offset) -> Finding(open as Boolean, query as String, index as Int, offset as Int) },
         )
     }
 }
 
-/** A state by the words its chip shows. */
-internal fun agentStateLabel(state: AgentState): String = when (state) {
-    AgentState.NeedsYou -> "Needs you"
-    AgentState.NotFinished -> "Not finished"
-    AgentState.Working -> "Working"
-    AgentState.Done -> "Done"
-}
-
-/** Searches the list beneath it. */
+/** The bar while the person searches [list]: the field, and the way back to the title. */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun FindField(
-    query: String,
-    onQuery: (String) -> Unit,
-    /** Whether to start typing here, as when asked to search from another screen. */
-    asked: Boolean,
-    onAsked: () -> Unit,
-) {
+internal fun SearchBar(finding: Finding, list: LazyListState) {
     val focus = LocalFocusManager.current
     val requester = remember { FocusRequester() }
-    LaunchedEffect(asked) {
-        if (asked) {
+    LaunchedEffect(finding.asked) {
+        if (finding.asked) {
             requester.requestFocus()
-            onAsked()
+            finding.typing()
         }
     }
-    OutlinedTextField(
-        value = query,
-        onValueChange = onQuery,
-        placeholder = { Text("Search projects, channels, chats…", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-        leadingIcon = { Icon(Icons.Outlined.Search, null) },
-        trailingIcon = if (query.isEmpty()) {
-            null
-        } else {
-            ({ IconButton(onClick = { onQuery("") }) { Icon(Icons.Outlined.Close, "Clear search") } })
+    val clear = Color.Transparent
+    TopAppBar(
+        navigationIcon = { IconButton(onClick = { finding.close(list) }) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Close search") } },
+        title = {
+            TextField(
+                value = finding.query,
+                onValueChange = { finding.look(it, list) },
+                placeholder = { Text("Search", maxLines = 1) },
+                trailingIcon = if (finding.query.isEmpty()) {
+                    null
+                } else {
+                    ({ IconButton(onClick = { finding.look("", list) }) { Icon(Icons.Outlined.Close, "Clear search") } })
+                },
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodyLarge,
+                colors = TextFieldDefaults.colors(
+                    focusedContainerColor = clear, unfocusedContainerColor = clear,
+                    focusedIndicatorColor = clear, unfocusedIndicatorColor = clear,
+                ),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(requester)
+                    .semantics { contentDescription = "Search projects, channels, chats and worktrees" }
+                    .escapeLeavesField(focus),
+            )
         },
-        singleLine = true,
-        shape = CircleShape,
-        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-        keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clearOfSides()
-            .padding(horizontal = 16.dp, vertical = 4.dp)
-            .focusRequester(requester)
-            .semantics { contentDescription = "Search projects, channels, chats and worktrees" }
-            .escapeLeavesField(focus),
     )
-}
-
-/** Narrows the list to the agents in one state: those that have any, and the [chosen] one, which tapped again lets go. */
-@Composable
-internal fun StateChips(counts: Map<AgentState, Int>, chosen: AgentState?, onChoose: (AgentState?) -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).clearOfSides().padding(horizontal = 16.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        AgentState.entries.forEach { state ->
-            val count = counts[state] ?: 0
-            if (count > 0 || state == chosen) {
-                FilterChip(
-                    selected = state == chosen,
-                    onClick = { onChoose(state.takeIf { it != chosen }) },
-                    label = { Text("${agentStateLabel(state)} $count") },
-                )
-            }
-        }
-    }
 }
 
 /** Keeps [search] looking for [words] as they are typed, and for nothing when they are null. */
@@ -173,47 +154,52 @@ internal fun LookForSaved(search: HistorySearch, words: String?, live: Boolean) 
     }
 }
 
-/** Whether a search for [words] has said all it will, and it is nothing. */
-internal fun HistoryResults.foundNone(words: String): Boolean =
-    answers != null && !answersAnother(HistoryQuery(words)) && conversations.isEmpty() && !searching && !reading && failure == null
+/** What one computer was asked of its saved chats, and what it found. */
+internal class FoundOn(val on: OnComputer, val search: HistorySearch, val results: HistoryResults)
 
-/** The conversations the computer keeps that match [words], beneath what is open: [shown] of [results], those not listed above. */
+/** The saved chats that match [words], beneath what is open: [shown], those of [found] not listed above. */
 internal fun LazyListScope.savedConversations(
     words: String,
-    results: HistoryResults,
-    shown: List<SavedConversation>,
-    live: Boolean,
-    computer: String,
-    showProject: Boolean,
+    found: List<FoundOn>,
+    shown: SavedChats,
+    /** Where a chat ran, where that tells it from others. */
+    place: @Composable (SavedChat) -> String?,
     now: Long,
-    explain: (Exception) -> String,
-    onAgain: () -> Unit,
-    onChoose: (SavedConversation) -> Unit,
+    onChoose: (SavedChat) -> Unit,
 ) {
-    val other = results.answers == null || results.answersAnother(HistoryQuery(words))
-    if (!live && other) {
-        // What was found for other words would pass for what these find.
-        item(key = "saved-note", contentType = "note") { FindNote("Saved chats are searched once $computer is connected again.") }
-        return
-    }
-    results.failure?.takeUnless { results.failedMore }?.let { failure ->
-        item(key = "saved-failure", contentType = "failure") { HistoryProblem(explain(failure), onAgain) }
-    }
-    items(shown, key = { "saved/${it.id}" }, contentType = { "conversation" }) { ConversationRow(it, showProject, now, onChoose) }
-    if (results.more && !results.reading) {
-        moreConversations(results, explain, onAgain)
-    } else if (shown.isEmpty() && results.failure == null) {
+    historyProblems(found.filter { !it.results.failedMore }, several = found.size > 1)
+    items(shown.chats, key = { "saved/${it.key}" }, contentType = { "conversation" }) { ConversationRow(it.chat, place(it), now) { _ -> onChoose(it) } }
+    historyProblems(found.filter { it.results.failedMore }, several = found.size > 1)
+    if (shown.waitsFor != null) {
+        moreConversations()
+    } else if (shown.chats.isEmpty() && found.none { it.results.failure != null }) {
+        val asked = found.filter { it.on.link.live }
         item(key = "saved-note", contentType = "note") {
             FindNote(
                 when {
-                    other || results.searching || results.reading -> "Looking through saved chats…"
-                    results.conversations.isEmpty() -> "No saved chats match."
+                    asked.isEmpty() -> "Saved chats are searched once connected again."
+                    asked.any { it.results.pending(HistoryQuery(words)) } -> "Looking through saved chats…"
+                    found.all { it.results.conversations.isEmpty() } -> "No saved chats match."
                     else -> "No others match."
                 },
             )
         }
     }
 }
+
+/** Why some of [found] couldn't be read, naming the computer where there are [several]. */
+internal fun LazyListScope.historyProblems(found: List<FoundOn>, several: Boolean) = found.forEach { one ->
+    val failure = one.results.failure ?: return@forEach
+    // One of several that can't be reached says so itself.
+    if (several && !one.on.link.live) return@forEach
+    item(key = "failure/${one.on.id}", contentType = "failure") {
+        val why = one.on.vm.explainHistory(failure)
+        HistoryProblem(if (several && one.on.name !in why) "${one.on.name}: $why" else why, one.search::again)
+    }
+}
+
+/** Whether an answer to [query] is still to come. */
+internal fun HistoryResults.pending(query: HistoryQuery): Boolean = answers == null || answersAnother(query) || searching || reading
 
 /** What a section of the results says in place of rows. */
 @Composable

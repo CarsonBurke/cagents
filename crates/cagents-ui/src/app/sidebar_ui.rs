@@ -609,7 +609,7 @@ impl Cagents {
                 // A pull request the project's GitHub state no longer
                 // lists can still be read on GitHub.
                 PullRequestOpenTarget::Review | PullRequestOpenTarget::Link => {
-                    self.open_clicked_link(url)
+                    self.open_pull_request_on_github(url)
                 }
             },
             SidebarAction::NewWorktree {

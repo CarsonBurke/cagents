@@ -3641,7 +3641,7 @@ fn obsolete_save_completion_cannot_change_document_or_release_navigation_fence()
         document
             .error
             .as_deref()
-            .is_some_and(|error| error.contains("disk state is unknown"))
+            .is_some_and(|error| error.contains("can't tell whether this file was saved"))
     );
     assert!(runtime.blocks_navigation());
 }
@@ -10088,7 +10088,7 @@ fn widget_nodes(element: &Element<'_, RepositoryAction>) -> usize {
     count(&iced::advanced::widget::Tree::new(element))
 }
 
-fn fixture_oid(seed: u8) -> Oid {
+pub(super) fn fixture_oid(seed: u8) -> Oid {
     Oid::parse_object(format!("{}{seed:02x}", "ab".repeat(19))).expect("a valid object id")
 }
 

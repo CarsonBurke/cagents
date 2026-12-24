@@ -307,7 +307,13 @@ impl RepositoryRuntime {
             .map(|(_, anchors)| anchors);
         self.retain_viewports();
         self.retain_current_file_history();
+        // What the reader looks for in one file of a review they look for in
+        // the next.
+        let find = self.find_carried_to_next_diff();
         self.push_lsp_close();
+        if let Some(find) = find {
+            self.carry_diff_find(find);
+        }
         self.viewports = retained.unwrap_or_default();
         self.preview_scroll_seen.set(None);
         self.preview_user_scrolled.set(false);
