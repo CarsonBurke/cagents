@@ -4744,3 +4744,13 @@ issue #4045. `mise run check:macos:LANE` type-checks a lane for
 anything, so behavior, and anything that needs Apple's frameworks, still has
 to be verified on a real Mac.
 
+The "macOS behavior" workflow runs `scripts/test-macos` on one of GitHub's
+standard Apple Silicon runners, which are free for a public repository, each
+night on `main` and by hand:
+`gh workflow run macos.yml --ref BRANCH`. It runs the libraries' tests, moves
+files to the Trash, detaches and reattaches a volume, and opens the window. The
+account can run five macOS jobs at once and releases need them, so don't start
+it for every pull request. The same script runs on any Mac:
+`scripts/test-macos system`, `daemon`, `ui` or `app`. A runner can't restart, sleep or be
+scrolled with a trackpad, so those still need a person at a Mac.
+
