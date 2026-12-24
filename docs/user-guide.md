@@ -640,7 +640,9 @@ review; **Preview** renders its Markdown before saving. Existing discussions
 appear below their lines, with file and outdated threads above the file.
 Resolved threads collapse. You can reply, resolve or reopen a thread, and edit
 or delete your own pending comments. After you cancel or delete a comment,
-**Undo** opens its text again as a draft until you leave the pull request.
+**Undo** opens its text again as a draft until you leave the pull request, the
+latest one first. A reply or an edit whose thread is gone comes back as a new
+comment on its line or file. Discarding a pending review can't be undone.
 Threads whose lines are unavailable,
 including non-text files, also appear above the file so their replies and
 resolution controls remain reachable.

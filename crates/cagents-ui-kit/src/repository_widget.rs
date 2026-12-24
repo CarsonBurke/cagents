@@ -1074,6 +1074,11 @@ pub enum RepositoryAction {
     RevealDiffTop {
         card: CardId,
     },
+    /// Scrolls the diff to a line of its new side, once it has loaded.
+    RevealDiffLine {
+        card: CardId,
+        line: u32,
+    },
     /// Reveals rows of a folded run of unchanged lines. `run` is the rows
     /// that run held in `mode` when the fold was drawn: a fold index names a
     /// run of one model, and a rebuilt model may number its runs differently.
@@ -1310,6 +1315,7 @@ impl RepositoryAction {
             | Self::PreviousChange { card }
             | Self::NextChange { card }
             | Self::RevealDiffTop { card }
+            | Self::RevealDiffLine { card, .. }
             | Self::WorkingDiffDue { card, .. }
             | Self::MarkdownDue { card, .. }
             | Self::ChooseLanguage { card, .. }

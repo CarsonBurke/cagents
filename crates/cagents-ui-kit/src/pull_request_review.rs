@@ -274,9 +274,9 @@ pub enum Action {
         generation: u64,
         order: u64,
         draft_version: Option<String>,
-        /// The version of the drafts cleared here that another window had
-        /// saved over.
-        superseded: Option<String>,
+        /// Whether another window had saved over the drafts this cleared, if
+        /// it cleared any.
+        superseded: Option<bool>,
         result: Result<(), String>,
     },
     RetryCacheSave,
@@ -443,6 +443,9 @@ pub enum Effect {
     /// A discussion of the whole file opened above the first diff row, so
     /// the diff scrolls back to it.
     RevealFileDiscussion,
+    /// A discussion of this line of the new version opened, so the diff
+    /// scrolls to it, once there is one.
+    RevealLineDiscussion(u32),
     /// Descriptions are to be shown with every section open, or folded, from
     /// now on.
     DescriptionsOpen(bool),
@@ -1145,6 +1148,7 @@ impl State {
             .then(|| uuid::Uuid::new_v4().to_string());
         snapshot.drafts_changed = draft_version.is_some();
         snapshot.drafts_version = draft_version.clone();
+        self.drafts_saving(draft_version.clone());
         let order = self.next_cache_order();
         let generation = self.generation;
         ActionTask::perform(
@@ -1152,15 +1156,12 @@ impl State {
                 let (result, superseded) = tokio::task::spawn_blocking(move || {
                     let result =
                         write_order.and_then(|write_order| cache.save(&snapshot, &write_order));
-                    let cleared = snapshot.drafts_changed && snapshot.drafts.is_none();
-                    let superseded = snapshot.drafts_basis.clone().filter(|_| {
-                        cleared
-                            && result.is_ok()
-                            && matches!(
-                                cache.load(&snapshot.key),
-                                Ok(Some(saved)) if saved.drafts_owner != snapshot.drafts_owner
-                            )
-                    });
+                    let cleared =
+                        result.is_ok() && snapshot.drafts_changed && snapshot.drafts.is_none();
+                    let saved = cleared.then(|| cache.load(&snapshot.key).ok().flatten());
+                    let superseded = saved
+                        .flatten()
+                        .map(|saved| saved.drafts_owner != snapshot.drafts_owner);
                     (result, superseded)
                 })
                 .await
@@ -1449,11 +1450,6 @@ impl State {
         self.notice = Some(format!("Could not prepare PR checkout. {error}"));
     }
 
-    /// The pane's notice, as text.
-    pub fn notice_text(&self) -> Option<&str> {
-        self.notice.as_deref()
-    }
-
     pub fn target(&self) -> Option<&ReviewTarget> {
         self.target.as_ref()
     }
@@ -1582,7 +1578,7 @@ pub struct AppliedRepositoryEffects {
 impl State {
     /// Drains all accumulated [`Effect`]s, applies the repository-runtime
     /// effects (`OpenFile`, `NextChange`, `PreviousChange`, `CloseFile`,
-    /// `RevealFileDiscussion`) directly to `runtime`, and returns the
+    /// `RevealFileDiscussion`, `RevealLineDiscussion`) directly to `runtime`, and returns the
     /// remaining shell-level actions (URLs, checkout, selection persistence).
     ///
     /// Shared by both `cagents-ui` and `ceditor` so review-to-diff routing stays
@@ -1632,6 +1628,9 @@ impl State {
                 Effect::RevealFileDiscussion => applied
                     .repository_tasks
                     .push(runtime.update(RepositoryAction::RevealDiffTop { card })),
+                Effect::RevealLineDiscussion(line) => applied
+                    .repository_tasks
+                    .push(runtime.update(RepositoryAction::RevealDiffLine { card, line })),
                 Effect::OpenUrl(url) => applied.open_urls.push(url),
                 Effect::Checkout(target) => applied.checkout = Some(target),
                 Effect::OpenCheckout(path) => applied.open_checkout = Some(path),
@@ -1765,10 +1764,13 @@ impl State {
                 superseded,
                 result,
             } => {
-                if generation == self.generation
-                    && let Some(basis) = &superseded
-                {
-                    self.drafts_superseded(basis);
+                if generation == self.generation {
+                    if let Some(superseded) = superseded {
+                        self.drafts_cleared(superseded);
+                    }
+                    if let (Err(_), Some(version)) = (&result, &draft_version) {
+                        self.drafts_not_saved(version);
+                    }
                 }
                 if generation == self.generation && order == self.cache_order {
                     match result {
@@ -3397,14 +3399,6 @@ impl State {
                 .on_press_maybe((!modal_open).then_some(Action::Close))
                 .into(),
         ]);
-        if self.unsaved_draft_reason().is_some() {
-            controls.insert(
-                0,
-                crate::ui_controls::button::secondary("Retry saving draft")
-                    .on_press_maybe((!modal_open).then(|| self.fenced(Action::RetryCacheSave)))
-                    .into(),
-            );
-        }
         let controls = crate::ui_controls::toolbar_actions(controls);
         widget::row::with_children(vec![
             identity,
@@ -3534,7 +3528,8 @@ impl State {
                     Cow::Owned(format!(
                         "Your review draft couldn't be saved{held}. {reason}"
                     )),
-                    widget::Space::new(),
+                    crate::ui_controls::button::quiet("Retry saving draft")
+                        .on_press_maybe((!modal_open).then(|| self.fenced(Action::RetryCacheSave))),
                 )
             }))
             .push(self.pane_notice(modal_open))

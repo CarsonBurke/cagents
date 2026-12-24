@@ -2294,6 +2294,18 @@ impl RepositoryRuntime {
                 self.realize_current_change();
                 self.scroll_to_change()
             }
+            RepositoryAction::RevealDiffLine { line, .. } => {
+                if self.selected.is_none() || self.source_surface != SourceSurface::Diff {
+                    return Task::none();
+                }
+                self.pending_diff_source = Some(SourceLineAnchor {
+                    line,
+                    fraction: 0.0,
+                    horizontal: self.live_diff_horizontal(),
+                });
+                self.settle_pending_diff_source();
+                self.restore_visible_scroll()
+            }
             RepositoryAction::RevealDiffTop { card } => {
                 if self.is_saving() || self.selected.is_none() || !self.can_show_diff() {
                     return Task::none();

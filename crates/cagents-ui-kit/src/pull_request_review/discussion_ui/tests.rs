@@ -125,6 +125,7 @@ fn submitting_waits_for_the_pending_comments_to_be_read() {
     drop(state.update_discussion(Action::PrepareSubmit));
     assert!(state.discussion.submit_error.is_some());
     assert_eq!(state.notice, None);
+    assert!(says(&state, READING), "it is read again");
 
     read_discussion(&mut state, pending_comment());
     assert!(!says(&state, READING));
@@ -733,7 +734,7 @@ fn failed_or_conflicted_cache_write_keeps_the_local_draft_and_restart_fence() {
     // reason stays in view and a refused press points at it.
     let blocked = state.restart_blocker().unwrap();
     assert!(blocked.contains("The reason"), "{blocked}");
-    assert!(blocked.contains("press Show review files"), "{blocked}");
+    assert!(blocked.contains("Retry saving draft"), "{blocked}");
     let said = |state: &State| {
         super::super::tests::element_texts(state.notice(false))
             .into_iter()
@@ -743,6 +744,11 @@ fn failed_or_conflicted_cache_write_keeps_the_local_draft_and_restart_fence() {
     assert_eq!(
         said(&state),
         ["Your review draft couldn't be saved. Draft changed in another window"]
+    );
+    assert!(
+        super::super::tests::element_texts(state.notice(false))
+            .iter()
+            .any(|text| text == "Retry saving draft")
     );
     drop(state.update(super::super::Action::Open(target(2))));
     assert_eq!(state.refused(2), Some(blocked));
@@ -1531,6 +1537,84 @@ fn every_cancelled_comment_can_be_taken_up_again() {
     assert_eq!(draft(&state).unwrap().1, "First");
 }
 
+/// The offer says what it brings back, and letting go of it leads to the one
+/// before.
+#[test]
+fn undo_says_what_it_brings_back() {
+    let mut state = ready();
+    read_discussion(&mut state, pending_comment());
+    let offer = |state: &State| {
+        crate::pull_request_review::tests::element_texts(state.notice(false))
+            .into_iter()
+            .find(|text| text.contains('“'))
+    };
+    for (action, text) in [
+        (Action::Begin(anchor()), "Why  twice?"),
+        (Action::Reply("thread".into()), "Agreed"),
+        (Action::Edit("comment".into()), "!".repeat(60).as_str()),
+    ] {
+        drop(state.update_discussion(action));
+        write_draft(&mut state, text);
+        drop(state.update_discussion(Action::Cancel));
+    }
+    let edited = format!("Edit discarded: “Rename this{}…”", "!".repeat(29));
+    for said in [
+        edited.as_str(),
+        "Reply discarded: “Agreed”",
+        "Comment discarded: “Why twice?”",
+    ] {
+        assert_eq!(offer(&state).as_deref(), Some(said));
+        drop(state.update_discussion(Action::Forget));
+    }
+    assert_eq!(offer(&state), None);
+
+    drop(state.update_discussion(Action::Delete("comment".into())));
+    drop(state.update_discussion(Action::Finished {
+        generation: state.generation,
+        outcome: Outcome::Applied,
+    }));
+    assert_eq!(
+        offer(&state).as_deref(),
+        Some("Comment deleted: “Rename this”")
+    );
+}
+
+/// A reply or an edit whose thread is gone comes back as a comment on its
+/// line, which the diff goes to.
+#[test]
+fn a_cancelled_reply_to_a_thread_that_is_gone_comes_back_on_its_line() {
+    for action in [
+        Action::Reply("thread".into()),
+        Action::Edit("comment".into()),
+    ] {
+        for gone in [false, true] {
+            let mut state = ready();
+            read_discussion(&mut state, pending_comment());
+            drop(state.update_discussion(action.clone()));
+            write_draft(&mut state, "Agreed");
+            let open = draft(&state).unwrap();
+            drop(state.update_discussion(Action::Cancel));
+            if gone {
+                read_discussion(&mut state, PullRequestConversation::default());
+            }
+            drop(state.take_effects());
+            drop(state.update_discussion(Action::Undo));
+            let (destination, text) = draft(&state).unwrap();
+            assert_eq!(text, open.1);
+            if gone {
+                let line = Anchor {
+                    start_line: 7,
+                    ..anchor()
+                };
+                assert_eq!(destination, Destination::Line(line));
+            } else {
+                assert_eq!(destination, open.0);
+            }
+            assert_eq!(state.take_effects(), [Effect::RevealLineDiscussion(7)]);
+        }
+    }
+}
+
 /// What another window saved over may have been sent from there.
 #[tokio::test]
 async fn a_cancelled_copy_of_another_windows_draft_is_not_offered_back() {
@@ -1544,24 +1628,82 @@ async fn a_cancelled_copy_of_another_windows_draft_is_not_offered_back() {
             drop(state.update_inner(action));
         }
     };
-    for elsewhere in [false, true] {
+    for (elsewhere, answered, rewritten) in [
+        (false, true, false),
+        (true, true, false),
+        (true, false, false),
+        (true, true, true),
+    ] {
         let mut state = ready();
         state.cache = Some(store.clone());
         drop(state.update_discussion(Action::Begin(anchor())));
         write_draft(&mut state, "Why twice?");
-        save(&mut state).await;
+        state.cache_dirty = true;
+        let task = state.persist_cache();
+        let mut answers = reanchor_receipt_tests::outputs(task).await;
+        let Some(super::super::Action::CacheSaved { draft_version, .. }) = answers.last() else {
+            panic!("a save's answer: {answers:?}");
+        };
+        let version = draft_version.clone();
+        if answered {
+            drop(state.update_inner(answers.remove(0)));
+        }
         let mut other = ready();
         other.cache = Some(store.clone());
         if elsewhere {
-            other.discussion.cache_version = state.discussion.cache_version.clone();
+            other.discussion.cache_version = version;
             other.discussion.drafts_saved = false;
             save(&mut other).await;
+        }
+        if rewritten {
+            write_draft(&mut state, " Once will do.");
         }
         drop(state.update_discussion(Action::Cancel));
         assert!(offers_undo(&state));
         save(&mut state).await;
-        assert_eq!(offers_undo(&state), !elsewhere);
+        assert_eq!(offers_undo(&state), !elsewhere || rewritten);
     }
+}
+
+/// Once its removal is saved, what was cancelled here is only here, whatever
+/// another window posts of its own.
+#[tokio::test]
+async fn a_cancelled_comment_can_be_taken_up_after_another_window_posted_its_own() {
+    let directory = tempfile::tempdir().unwrap();
+    let store: Arc<dyn cache::Store> =
+        Arc::new(cache::JsonStore::new(directory.path().join("cache")));
+    let save = async |state: &mut State| {
+        state.cache_dirty = true;
+        let task = state.persist_cache();
+        for action in reanchor_receipt_tests::outputs(task).await {
+            drop(state.update_inner(action));
+        }
+        assert_eq!(state.cache_save_error, None);
+    };
+    let mut state = ready();
+    state.cache = Some(store.clone());
+    drop(state.update_discussion(Action::Begin(anchor())));
+    write_draft(&mut state, "Why twice?");
+    save(&mut state).await;
+    drop(state.update_discussion(Action::Cancel));
+    save(&mut state).await;
+
+    // Saved, then cleared as it is once it is posted.
+    let mut other = ready();
+    other.cache = Some(store);
+    other.discussion.comment = text_editor::Content::with_text("Reads well.");
+    other.discussion.drafts_saved = false;
+    save(&mut other).await;
+    other.discussion.comment = text_editor::Content::new();
+    other.discussion.drafts_saved = false;
+    save(&mut other).await;
+
+    drop(state.update_discussion(Action::Undo));
+    save(&mut state).await;
+    assert!(!state.drafts_need_save());
+    drop(state.update_discussion(Action::Cancel));
+    save(&mut state).await;
+    assert!(offers_undo(&state));
 }
 
 #[test]
