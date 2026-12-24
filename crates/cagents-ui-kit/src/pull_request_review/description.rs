@@ -75,7 +75,7 @@ impl State {
     pub fn answer_id(&self) -> Option<&widget::Id> {
         let description = self.description.as_ref()?;
         let covered = self.is_submitting_review()
-            || self.steward_menu == Some(self.generation)
+            || (self.steward_menu == Some(self.generation) && self.offers_stewarding())
             || self.existing_checkout_question().is_some();
         (self.shows_description() && self.can_write_comment() && !covered)
             .then_some(&description.answer)

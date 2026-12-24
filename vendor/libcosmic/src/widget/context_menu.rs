@@ -63,7 +63,83 @@ pub struct ContextMenu<'a, Message> {
         Option<Arc<dyn Fn(crate::surface::Action) -> Message + Send + Sync + 'static>>,
 }
 
+/// One open menu of a [`ContextMenu`]: the menu itself, or a submenu.
+#[derive(Debug, Clone)]
+pub struct OpenMenu {
+    /// Where it is, in the space the overlay is drawn in.
+    pub bounds: iced::Rectangle,
+    /// Its named items, in order.
+    pub items: Vec<OpenMenuItem>,
+}
+
+/// An item of an [`OpenMenu`], as assistive technologies need it.
+#[derive(Debug, Clone)]
+pub struct OpenMenuItem {
+    /// Its place among all of the menu's rows, dividers included.
+    pub index: usize,
+    pub name: std::borrow::Cow<'static, str>,
+    /// Whether a checkbox item is checked.
+    pub checked: Option<bool>,
+    /// Whether it can be chosen, or opens a submenu.
+    pub enabled: bool,
+    /// Whether it opens a submenu.
+    pub folder: bool,
+    /// Whether the pointer or the keyboard is on it, or its submenu is open.
+    pub highlighted: bool,
+    pub bounds: iced::Rectangle,
+}
+
 impl<Message: Clone + 'static> ContextMenu<'_, Message> {
+    /// The menus open now, each a submenu of the highlighted item in the one
+    /// before it. `tree` is this widget's own. Empty while closed, and until
+    /// the overlay's first update has measured the menu.
+    pub fn open_menus(&self, tree: &Tree) -> Vec<OpenMenu> {
+        let state = tree.state.downcast_ref::<LocalState>();
+        state.menu_bar_state.inner.with_data(|state| {
+            let mut menus = Vec::new();
+            let Some(mut rows) = state
+                .active_root
+                .first()
+                .and_then(|root| self.context_menu.as_ref()?.get(*root))
+                .map(|root| &root.children)
+                .filter(|_| state.open)
+            else {
+                return menus;
+            };
+            for (depth, menu) in state.menu_states.iter().enumerate() {
+                let opened = state.active_root.get(depth + 1).copied();
+                let highlighted = opened
+                    .filter(|_| depth + 1 < state.menu_states.len())
+                    .or(menu.index);
+                let (bounds, items) = menu.item_bounds();
+                menus.push(OpenMenu {
+                    bounds,
+                    items: rows
+                        .iter()
+                        .zip(items)
+                        .enumerate()
+                        .filter_map(|(index, (row, bounds))| {
+                            Some(OpenMenuItem {
+                                index,
+                                name: row.name.clone()?,
+                                checked: row.checked,
+                                enabled: row.keyboard_selectable(),
+                                folder: !row.children.is_empty(),
+                                highlighted: highlighted == Some(index),
+                                bounds,
+                            })
+                        })
+                        .collect(),
+                });
+                let Some(next) = opened.and_then(|index| rows.get(index)) else {
+                    break;
+                };
+                rows = &next.children;
+            }
+            menus
+        })
+    }
+
     #[cfg(wayland_platform)]
     #[allow(clippy::too_many_lines)]
     fn create_popup(
