@@ -78,7 +78,7 @@ impl Runtime {
     }
     /// Whether signing in again can bring this conversation back in this
     /// pane: it is still running, reconnecting starts it again because its
-    /// daemon connection is gone, or its ended Claude actor resumes in place.
+    /// daemon connection is gone, or its ended actor resumes in place.
     /// A stopped conversation the daemon still holds would only attach to the
     /// same stopped view again (#4482).
     fn resumes_after_sign_in(&self) -> bool {

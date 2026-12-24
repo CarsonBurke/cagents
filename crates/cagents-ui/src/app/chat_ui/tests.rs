@@ -34243,38 +34243,45 @@ fn a_signed_out_draft_with_nothing_to_send_offers_only_sign_in() {
     assert!(app.chat_auth_recovery(chat_runtime(&app, card)).is_none());
 }
 
-/// A conversation that stopped for its sign-in while the daemon still holds it
-/// can't start again in its pane (#4482): reconnecting would attach to the
-/// same stopped view. Its sign-in bar offers no Resume chat and says to start
-/// a new chat; once the daemon connection is gone, resuming starts it again.
+/// An agent that stopped for its sign-in while the daemon still holds it
+/// starts again in its pane (#4482). Attaching to it would only bring back the
+/// stopped view, so Resume chat has the daemon start it.
 #[test]
-fn a_stopped_conversation_the_daemon_still_holds_offers_no_resume_after_sign_in() {
+fn an_agent_that_stopped_for_its_sign_in_resumes_in_its_pane() {
     let (mut app, card, target, handle) = history_app_for(Provider::Antigravity);
-    publish(&mut app, target, &handle, |snapshot| {
-        snapshot.error = Some(format!(
+    let stop = |app: &mut Cagents, error: String| {
+        publish(app, target, &handle, |snapshot| {
+            snapshot.error = Some(error.clone());
+            snapshot.exited = true;
+        });
+    };
+    stop(&mut app, "fixture: adapter crashed".into());
+    assert!(!chat_runtime(&app, card).resumes_in_place());
+    stop(
+        &mut app,
+        format!(
             "{}: sign in to Antigravity from cagents, then try again.",
             chat::ACP_SIGN_IN_PREFIX
-        ));
-        snapshot.exited = true;
-    });
+        ),
+    );
     assert!(!chat_runtime(&app, card).is_draft());
     assert!(app.chat_auth_recovery(chat_runtime(&app, card)).is_some());
-    assert!(!app.chat_auth_resume_enabled(target));
     let text = visible_text(&app, card).join("\n");
-    assert!(text.contains("Sign in, then start a new chat."), "{text}");
+    assert!(text.contains("Sign in, then resume this chat."), "{text}");
     let buttons = super::blocked_recovery_tests::buttons(&app, card);
-    assert!(
-        buttons.iter().all(|(label, _)| label != "Resume chat"),
-        "{buttons:?}"
+    for name in ["Sign in", "Resume chat"] {
+        assert!(
+            buttons
+                .iter()
+                .any(|(label, enabled)| label == name && *enabled),
+            "{buttons:?}"
+        );
+    }
+    drop(app.handle_chat_ui(Action::ResumeAfterSignIn(target)));
+    assert_eq!(
+        app.chat_ui.attempt(card).map(|attempt| attempt.intent),
+        Some(chat::Intent::Resume)
     );
-    assert!(
-        buttons
-            .iter()
-            .any(|(label, enabled)| label == "Sign in" && *enabled),
-        "{buttons:?}"
-    );
-    app.chat_runtime_mut(target).unwrap().disconnected = true;
-    assert!(app.chat_auth_resume_enabled(target));
 }
 
 /// A start that stops for any other reason keeps its plain report.
