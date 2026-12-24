@@ -245,4 +245,42 @@ class AgentAlertsTest {
         assertTrue(plan.post.isEmpty())
         assertTrue(plan.shown.isEmpty())
     }
+
+    @Test
+    fun onlyAlertsNotSeenInTheAppAreForALockedPhone() {
+        val first = alertFor("s", "r1").key
+        val other = alertFor("t", "r2").key
+        assertEquals(setOf("t"), AgentAlerts.unseen(mapOf("s" to first, "t" to other), seen = setOf(first)))
+        // A new request in the same session is new to the person.
+        assertEquals(setOf("s"), AgentAlerts.unseen(mapOf("s" to alertFor("s", "r3").key), seen = setOf(first)))
+    }
+
+    @Test
+    fun aSeenRequestStaysSeenOnceItsMessagesAreGone() {
+        val request = alertFor("s", "r1").key
+        val withMessage = "$request+notice/n1"
+        assertTrue(AgentAlerts.unseen(mapOf("s" to request), seen = setOf(withMessage)).isEmpty())
+        assertEquals(setOf(withMessage), AgentAlerts.retainSeen(setOf(withMessage, "notice/gone"), listOf(request)))
+        // One that came after it was seen is new.
+        assertEquals(setOf("s"), AgentAlerts.unseen(mapOf("s" to withMessage), seen = setOf(request)))
+    }
+
+    @Test
+    fun aFailedAnswerIsNewThoughItsRequestWasSeen() {
+        val request = alertFor("s", "r1").key
+        val other = alertFor("t", "r2").key
+        val seen = AgentAlerts.unsee(setOf("$request+notice/n1", other), request)
+        assertEquals(setOf("s"), AgentAlerts.unseen(mapOf("s" to request, "t" to other), seen))
+    }
+
+    @Test
+    fun whatWasSeenInTheAppBeforeItsAlertCameIsSeenOnce() {
+        val alert = alertFor("s", "r1")
+        val plan = AgentAlerts.plan(listOf(alert), posted = emptyList(), shown = emptySet())
+        val seenInApp = setOf(alert.key)
+        assertEquals(setOf(alert.key), AgentAlerts.seenBefore(plan.post, posted = emptyList(), seenInApp))
+        // Showing already, it may have more to say since, such as a failed answer.
+        assertTrue(AgentAlerts.seenBefore(plan.post, listOf(PostedAlert("s", alert.key)), seenInApp).isEmpty())
+        assertTrue(AgentAlerts.seenBefore(plan.post, emptyList(), seenInApp = emptySet()).isEmpty())
+    }
 }

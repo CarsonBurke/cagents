@@ -89,6 +89,7 @@ pub(in crate::app) fn prepare_texts(
     let side = |text: String| DiffSide::Text {
         bytes: text.len() as u64,
         text,
+        executable: false,
     };
     prepare(
         &DiffContent::Comparison {
@@ -167,6 +168,7 @@ mod tests {
         DiffSide::Text {
             text: text.into(),
             bytes: text.len() as u64,
+            executable: false,
         }
     }
 

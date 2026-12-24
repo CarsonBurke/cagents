@@ -600,8 +600,11 @@ impl Adapter for Claude {
                 }
                 // A Stop is taking it out of the queue already: it leaves
                 // rather than being held.
+                let held = self.holds_for_reader();
                 if self.take_back_from_stop(&id) {
-                    return Ok(Step::default());
+                    let mut step = Step::default();
+                    self.publish_hold_change(held, &mut step);
+                    return Ok(step);
                 }
                 self.control(json!({"subtype":"cancel_async_message", "message_uuid":id}))
             }
@@ -907,7 +910,9 @@ impl Adapter for Claude {
     }
 
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
+        let held = self.holds_for_reader();
         let mut step = self.receive_frame(frame)?;
+        self.publish_hold_change(held, &mut step);
         step.events.retain_mut(|event| {
             if let Event::Subagent {
                 id,

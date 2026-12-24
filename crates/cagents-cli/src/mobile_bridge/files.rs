@@ -296,6 +296,14 @@ pub struct Taken {
     files: Vec<(Uuid, File)>,
 }
 
+impl std::fmt::Debug for Taken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.files.iter().map(|(upload, _)| upload))
+            .finish()
+    }
+}
+
 impl Taken {
     pub fn attachments(&self) -> Vec<chat::Attachment> {
         self.files
@@ -380,6 +388,24 @@ pub struct Files {
 impl Files {
     pub fn new(ledger: Arc<Ledger>) -> Self {
         Self { ledger, jobs: None }
+    }
+
+    /// With one whole file staged, which the store has at `path`.
+    #[cfg(test)]
+    pub(super) fn holding(upload: Uuid, path: &str) -> Self {
+        let staged = Self::default();
+        staged.ledger.held().files.insert(
+            upload,
+            File {
+                stored: Uuid::new_v4(),
+                name: "build.log".into(),
+                total: 3,
+                sha256: "0".repeat(64),
+                received: 3,
+                path: Some(path.into()),
+            },
+        );
+        staged
     }
 
     /// Stores `part` off the bridge's thread, which answers request `id`.

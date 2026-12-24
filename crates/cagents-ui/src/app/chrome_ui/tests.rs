@@ -1714,6 +1714,11 @@ fn the_last_notice_going_moves_the_keyboard_off_its_control() {
                     )),
                 },
             ));
+            // Pressed with the mouse, as the keyboard is on the control. A
+            // cancel by key goes back to where the form was opened from.
+            let beside = iced::Point::new(-10.0, -10.0);
+            super::super::tests::click_at(app, beside);
+            assert!(crate::interaction::pointer_pressed_last());
             app.update(Message::AccountUi(
                 super::super::account_ui::Action::LinkCancel,
             ))

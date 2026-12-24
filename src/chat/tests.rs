@@ -209,6 +209,51 @@ fn only_the_prompt_cagents_sent_reads_as_its_note() {
     }
 }
 
+/// A provider records only that a turn was interrupted. What cagents asked
+/// next tells its own stops from the person's.
+#[test]
+fn a_stop_is_explained_by_what_cagents_asked_next() {
+    use super::{
+        CONTINUE_AFTER_CUT, CONTINUE_AFTER_UPDATE, CONTINUE_PAST_LIMIT, CUT_OFF_NOTICE, Item,
+        ItemContent, Phase, Role, STOPPED_BY_UPDATE_NOTICE, explain_stop, is_stopped_notice,
+        recognize_internal_prompt, stop_explained_by, stopped_notice,
+    };
+    let asked = |role, text: &str| Item {
+        id: "next".into(),
+        role,
+        content: ItemContent::Text {
+            text: text.into(),
+            thinking: false,
+            phase: Phase::default(),
+        },
+        started_at: None,
+        at: None,
+    };
+    for (text, notice) in [
+        (CONTINUE_AFTER_UPDATE, Some(STOPPED_BY_UPDATE_NOTICE)),
+        (CONTINUE_AFTER_CUT, Some(CUT_OFF_NOTICE)),
+        (CONTINUE_PAST_LIMIT, None),
+        ("Carry on", None),
+    ] {
+        let mut next = asked(Role::User, text);
+        assert_eq!(stop_explained_by(&next), notice, "{text}");
+        // The note it is shown as explains the stop as well.
+        recognize_internal_prompt(&mut next);
+        assert_eq!(stop_explained_by(&next), notice, "{text}");
+    }
+    assert_eq!(
+        stop_explained_by(&asked(Role::Assistant, CONTINUE_AFTER_UPDATE)),
+        None
+    );
+
+    let mut marker = stopped_notice("stop".into());
+    assert!(explain_stop(&mut marker, STOPPED_BY_UPDATE_NOTICE));
+    assert!(is_stopped_notice(&marker.content));
+    assert!(!explain_stop(&mut marker, STOPPED_BY_UPDATE_NOTICE));
+    let mut other = asked(Role::User, "Carry on");
+    assert!(!explain_stop(&mut other, STOPPED_BY_UPDATE_NOTICE));
+}
+
 #[test]
 fn a_side_answer_is_bounded_before_publication() {
     use super::{SideAnswer, SideOutcome};

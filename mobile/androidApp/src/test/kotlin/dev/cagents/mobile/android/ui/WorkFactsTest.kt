@@ -1,14 +1,20 @@
 package dev.cagents.mobile.android.ui
 
+import dev.cagents.mobile.client.WorkFile
+import dev.cagents.mobile.client.WorkStep
+import dev.cagents.mobile.protocol.BranchPush
 import dev.cagents.mobile.protocol.Check
 import dev.cagents.mobile.protocol.CheckCounts
 import dev.cagents.mobile.protocol.CheckState
+import dev.cagents.mobile.protocol.FileChange
 import dev.cagents.mobile.protocol.NextStep
 import dev.cagents.mobile.protocol.NextStepGroup
 import dev.cagents.mobile.protocol.PullRequestState
 import dev.cagents.mobile.protocol.ReviewState
 import dev.cagents.mobile.protocol.SentBack
+import dev.cagents.mobile.protocol.WorkCommit
 import dev.cagents.mobile.protocol.WorkItem
+import dev.cagents.mobile.protocol.WorkNext
 import dev.cagents.mobile.protocol.WorkPullRequest
 import dev.cagents.mobile.protocol.WorkSize
 import kotlin.test.Test
@@ -78,5 +84,24 @@ class WorkFactsTest {
     fun checksAreSummedUpFailedFirst() {
         val checks = listOf(CheckState.Passed, CheckState.Failed, CheckState.Passed, CheckState.Pending).map { Check("c", state = it) }
         assertEquals("1 failed, 1 running, 2 passed", checksSummary(checks))
+    }
+
+    @Test
+    fun aHeadingCountsTheFilesTooManyToList() {
+        val files = listOf(WorkFile(FileChange("a", addedLines = 14, removedLines = 3), null))
+        assertEquals("1 · +14 −3", filesSummary(files, 1))
+        // The lines would be those of the listed files alone.
+        assertEquals("1203", filesSummary(files, 1203))
+        assertEquals("1+", filesSummary(files, null))
+    }
+
+    @Test
+    fun aPushSaysWhatGoesBesideTheCommitsListed() {
+        val offer = BranchPush("1f0c", commits = listOf(WorkCommit("b")), remote = "fork")
+        fun said(offer: BranchPush) = unlistedCommits(offer) to stepLabel(WorkStep.Push, WorkNext(push = offer))
+        assertEquals(null to "Push 1 commit", said(offer))
+        assertEquals("12 earlier commits fork doesn’t have go with it." to "Push 13 commits", said(offer.copy(moreCommits = true, earlierCommits = 12)))
+        assertEquals("1 earlier commit fork doesn’t have goes with it." to "Push 2 commits", said(offer.copy(moreCommits = true, earlierCommits = 1)))
+        assertEquals("Any earlier commits fork doesn’t have go with it too." to "Push", said(offer.copy(moreCommits = true)))
     }
 }

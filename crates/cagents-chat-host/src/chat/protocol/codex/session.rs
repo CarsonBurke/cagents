@@ -1795,7 +1795,11 @@ impl Codex {
                 }
             }
             if turn["status"] == "interrupted" {
-                items.push(stopped_marker(turn_id));
+                let mut marker = stopped_marker(turn_id);
+                if self.stopped_by_updates.contains(turn_id) {
+                    chat::explain_stop(&mut marker, chat::STOPPED_BY_UPDATE_NOTICE);
+                }
+                items.push(marker);
             }
         }
         if !earlier {

@@ -2782,3 +2782,26 @@ fn results_show_their_end_unless_asked_for_all() {
     };
     assert_eq!(full.result(&text), text);
 }
+
+#[test]
+fn a_results_end_still_names_the_pictures_before_it() {
+    let tail = ShowArgs {
+        full: false,
+        tail: 2,
+    };
+    let inline = format!("![Inline](data:image/png;base64,{})", "A".repeat(2_000));
+    let text = format!(
+        "The button is blue now.\n![Before](/a/before.png)\n![After](/a/after.png)\n{inline}\n\nNot checked:\nthe phone"
+    );
+    assert_eq!(
+        tail.result(&text),
+        "… 5 earlier lines (--full for all), with these pictures:\n\
+         ![Before](/a/before.png)\n![After](/a/after.png)\n\n\
+         Not checked:\nthe phone"
+    );
+    // One the end shows is not named twice.
+    assert_eq!(
+        tail.result("Done\n\n![After](/a/after.png)\nNot checked: the phone"),
+        "… 2 earlier lines (--full for all)\n![After](/a/after.png)\nNot checked: the phone"
+    );
+}

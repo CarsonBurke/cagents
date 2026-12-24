@@ -3,7 +3,7 @@
 //! RunId rather than consulting whichever turn happens to be current.
 use super::{
     control_gate::OwnedShared,
-    model::Registry,
+    model::{Registry, Selection},
     state::{ClientId, HostState, SharedHost},
 };
 use crate::{
@@ -52,11 +52,11 @@ pub(super) mod working_directory;
 #[cfg(target_os = "linux")]
 pub(in crate::host) use ownership::claims_deferred_interaction;
 pub(super) use ownership::{
-    AutomationRelease, Reconciliation, cancel_agent_run_under_control, interactive,
+    AutomationRelease, Reconciliation, cancel_agent_run_under_control, interactive_unless,
     reconcile_agent_run_under_control, take_over,
 };
 #[cfg(test)]
-pub(super) use ownership::{cancel_agent_run, reconcile_agent_run};
+pub(super) use ownership::{cancel_agent_run, interactive, reconcile_agent_run};
 
 // Client IDs allocated to external sockets begin at one. This subscriber owns
 // only accepted execution sessions and never requests presentation delivery.
@@ -445,7 +445,7 @@ fn start_new(
     spec: &Spec,
     unnamed: Unnamed,
 ) -> Result<Started, AcceptanceError> {
-    spawn(host, authority, request, spec, unnamed, |refresh| {
+    spawn(host, authority, request, &[], spec, unnamed, |refresh| {
         refresh
             .run(host)
             .map_err(|error| AcceptanceError::from(error.message))
@@ -544,7 +544,10 @@ impl From<Accepted> for Started {
 /// Starts the agent `request` asks for. What a person's new chat leaves out
 /// is the default they set for new chats, if they set one: always its
 /// permission mode, and its model and effort where `unnamed` says so. An
-/// agent's own request keeps to its caller's mode instead.
+/// agent's own request keeps to its caller's mode instead. `attachments` go
+/// with its first message, which only the person may ask for: a repeated
+/// request finds its agent whatever they are, since a file sent again is kept
+/// at another path.
 ///
 /// The supplied callback can release control admission for the provider read.
 /// It must return with admission held again before the request can commit.
@@ -552,6 +555,7 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
     host: &SharedHost,
     authority: &Authority,
     request: &Submit,
+    attachments: &[chat::Attachment],
     spec: &Spec,
     unnamed: Unnamed,
     refresh_usage: impl FnOnce(account_selection::RoutingRefresh) -> Result<(), E>,
@@ -563,6 +567,19 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
         return Err(invalid(
             "Only the person can go on with a saved conversation".into(),
         ));
+    }
+    if !attachments.is_empty() {
+        crate::agent_execution::check_start_attachments(attachments).map_err(invalid)?;
+        if owner != Origin::User || !matches!(request.destination, Destination::New(_)) {
+            return Err(invalid(
+                "Only the person can attach files to a new agent's first message".into(),
+            ));
+        }
+        if spec.surface != crate::agent_execution::Surface::Chat {
+            return Err(invalid(
+                "Files can only be attached to an agent that starts as a chat".into(),
+            ));
+        }
     }
     ensure_spawn_open(host)?;
     let mut execution_registry = registry(host).map_err(invalid)?;
@@ -665,8 +682,11 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
         .submit_agent_with_spec(
             &owner,
             request,
-            Some(&selected),
-            Some(recorded),
+            Selection {
+                spec: Some(&selected),
+                directory: Some(recorded),
+                attachments,
+            },
             None,
             now(),
         )?;
@@ -820,8 +840,7 @@ fn accept_with_acknowledgment(
             store.submit_agent_with_spec(
                 &origin,
                 &request,
-                None,
-                None,
+                Selection::default(),
                 acknowledge_interrupted,
                 now(),
             )
@@ -1076,6 +1095,10 @@ fn start_with_interrupt(
         run: run.clone(),
         created: true,
     };
+    // Before its conversation is opened again, which can fail.
+    if cut_off && let Some(HostedSession::Chat(session)) = &agent.session {
+        count_cut_turn(host, &registry, id, session);
+    }
     match provider(host, &registry, &agent, interrupt)? {
         Some(Provider::Busy(target)) => Ok((Start::Queued { behind: None }, target)),
         None | Some(Provider::Ready) => {
@@ -1859,11 +1882,14 @@ fn dispatch(
                 .into(),
         ));
     }
-    let request = registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .agent_request(accepted.run.id)
-        .map_err(before)?;
+    let (request, attachments) = {
+        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let run = accepted.run.id;
+        (
+            store.agent_request(run).map_err(before)?,
+            store.agent_request_attachments(run).map_err(before)?,
+        )
+    };
     let (session, handle) = if let Some(HostedSession::Chat(session)) = &accepted.agent.session {
         let ended = registry
             .lock()
@@ -2066,9 +2092,6 @@ fn dispatch(
     });
     drop(admission);
     drop(dispatch);
-    if resumes {
-        count_cut_turn(host, &registry, accepted.run.id, session.id);
-    }
     let ready = {
         let _unwind = ClaimUnwind {
             gate: &gate,
@@ -2228,8 +2251,8 @@ fn dispatch(
             handle.command_for_run(
                 run,
                 Command::Prompt {
-                    text: request.prompt,
-                    attachments: Vec::new(),
+                    text: chat::naming_images(request.prompt, &attachments),
+                    attachments,
                     mode: PromptMode::Send,
                 },
             )
@@ -2253,15 +2276,25 @@ fn dispatch(
 
 /// Adds what the turn `run` was cut off in said and used to its result, from
 /// the conversation its provider saved: no process is left to report it. Once
-/// the run goes on, its owner hears only of what came after. Where it can't be
-/// read, the run goes on without it.
-fn count_cut_turn(host: &SharedHost, registry: &SharedRegistry, run: RunId, chat: TerminalId) {
+/// the run goes on or fails to, its owner hears nothing more of that turn.
+/// Where it can't be read, the run goes on without it.
+fn count_cut_turn(host: &SharedHost, registry: &SharedRegistry, run: RunId, chat: &chat::Session) {
     let locked = || registry.lock().unwrap_or_else(|p| p.into_inner());
     let counted = (|| {
         let uncounted = locked().uncounted_cut_turn(run)?;
         let Some(key) = uncounted else {
             return Ok(());
         };
+        // An agent's record keeps the descriptor it launched, which may not
+        // name the conversation; the pane that shows it does.
+        let pane = match chat.launch.session_id {
+            Some(_) => None,
+            None => locked().chat_pane_descriptor(chat.id)?,
+        };
+        let chat = pane
+            .as_ref()
+            .filter(|pane| crate::agent_execution::same_chat_process(pane, chat))
+            .unwrap_or(chat);
         // Read outside the registry: a long conversation takes a while.
         if let Some(turn) = transcript::turn(host, chat, &key)? {
             locked().count_cut_turn(run, &key, turn)?;

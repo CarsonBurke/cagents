@@ -599,10 +599,12 @@ fn cancelled_comparison_never_publishes_a_partial_diff() {
             old: crate::repository::DiffSide::Text {
                 text: "old\n".into(),
                 bytes: 4,
+                executable: false,
             },
             new: crate::repository::DiffSide::Text {
                 text: "new\n".into(),
                 bytes: 4,
+                executable: false,
             },
             old_label: "old".into(),
             new_label: "new".into(),
@@ -646,6 +648,7 @@ fn a_plain_comparison_gets_its_colors_later() {
     let side = |text: &str| crate::repository::DiffSide::Text {
         text: text.into(),
         bytes: text.len() as u64,
+        executable: false,
     };
     let content = DiffContent::Comparison {
         old: side("fn kept() {}\nlet old = 1;\n"),
@@ -1256,6 +1259,7 @@ fn only_text_and_absent_sides_become_rows() {
     let text = |text: &str| DiffSide::Text {
         text: text.into(),
         bytes: text.len() as u64,
+        executable: false,
     };
 
     assert!(matches!(

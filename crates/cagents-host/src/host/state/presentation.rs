@@ -1,6 +1,6 @@
 //! Per-attachment presentation. No observer can scroll another client's view.
 use super::*;
-use crate::terminal::ViewportAnchor;
+use crate::terminal::{LastAgentHint, ViewportAnchor};
 
 #[derive(Default)]
 pub(super) struct Viewport {
@@ -94,11 +94,16 @@ impl PresentationWorker {
     /// never serialize on `HostMutex<HostState>`. Unlike the live
     /// `TerminalRecord::session.resume_hint`, which relaunch and recovery act
     /// on, it outlives the agent: a shell the agent was typed into still shows
-    /// its conversation. Nothing may resume an agent from it.
+    /// its conversation. An agent that runs here without a hint has none, not
+    /// that of the one before it. Nothing may resume an agent from it.
     fn last_agent_hint(&self) -> Option<String> {
         use crate::model::agent_recovery::recipe_from_hint;
         let names_conversation = |hint: &String| recipe_from_hint(hint).is_some();
-        let seen = self.handle.last_agent_hint();
+        let seen = match self.handle.last_agent_hint() {
+            LastAgentHint::Seen(hint) => Some(hint),
+            LastAgentHint::Unseen => None,
+            LastAgentHint::Unidentified => return None,
+        };
         if seen.as_ref().is_some_and(names_conversation) {
             return seen;
         }

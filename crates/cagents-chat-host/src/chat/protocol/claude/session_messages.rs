@@ -276,6 +276,13 @@ impl Claude {
             if let Some(message) = message {
                 let start = step.events.len();
                 self.apply_message(message, &mut step, true, false);
+                if record.stopped_by_update {
+                    for event in &mut step.events[start..] {
+                        if let Event::Item(item) = event {
+                            chat::explain_stop(item, chat::STOPPED_BY_UPDATE_NOTICE);
+                        }
+                    }
+                }
                 if record.steered {
                     for event in &mut step.events[start..] {
                         if let Event::Item(item) = event {
