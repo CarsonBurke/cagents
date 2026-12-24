@@ -2052,7 +2052,7 @@ impl Runtime {
             pull_request_labels_built_from: None,
             turns: Revised::default(),
             reports: HashMap::new(),
-            held_results: HashMap::new(),
+            held_results: Revised::default(),
             selected_subagent: None,
             scroll_aliases: Default::default(),
             transcript_memo: Default::default(),
@@ -2195,6 +2195,7 @@ impl Runtime {
         self.turns = Revised::default();
         self.settled_folds.clear();
         self.reports.clear();
+        self.held_results = Revised::default();
         self.selected_subagent = None;
         self.dismiss_image_viewer();
         self.subagent_scroll.clear();
@@ -3777,7 +3778,9 @@ impl Runtime {
 
     pub(in crate::app) fn note_disclosure_item(&mut self, item: &chat::Item) {
         if self.selected_subagent.is_none() {
-            self.held_results.remove(&item.id);
+            if self.held_results.contains_key(&item.id) {
+                self.held_results.edit().remove(&item.id);
+            }
             let mut dirty = self.dirty_transcript_items.borrow_mut();
             if let Some(index) = self
                 .snapshot

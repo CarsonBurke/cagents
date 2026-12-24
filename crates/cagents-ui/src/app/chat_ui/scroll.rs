@@ -478,6 +478,13 @@ impl Memory {
         saved.shown_rows().any(|row| pending(&row.id))
     }
 
+    /// Has [`Action::ReadingMoved`] say when any of `rows`, in place of those
+    /// awaited before, leaves the reader's view of the main transcript, or
+    /// they reach its end.
+    pub(super) fn await_leaving(&self, rows: impl Iterator<Item = String>) {
+        self.0.borrow_mut().awaited = rows.collect();
+    }
+
     /// Whether the reader is at the end of the main transcript, which they
     /// then follow as it grows, or has yet to be shown it.
     pub(super) fn follows_end(&self) -> bool {
@@ -1840,6 +1847,9 @@ struct Anchor {
     landing: Option<Landing>,
     /// Where the reader goes back to, once its rows are laid out.
     returning: Option<Reading>,
+    /// The main transcript's rows whose leaving the model waits for; see
+    /// [`Memory::await_leaving`].
+    awaited: Vec<String>,
 }
 
 /// Where the reader asked to be in history that was not loaded yet.
@@ -1850,6 +1860,30 @@ struct Landing {
 }
 
 impl Anchor {
+    /// Forgets the awaited rows that have left the reader's view, all of them
+    /// at the end. Returns whether there were any.
+    fn awaited_left(&mut self) -> bool {
+        let before = self.awaited.len();
+        if before == 0 {
+            return false;
+        }
+        let Some(context) = self
+            .contexts
+            .iter()
+            .find(|context| context.subagent.is_none())
+        else {
+            return false;
+        };
+        let place = context.geometry.zip(context.top);
+        if place.is_some_and(|(geometry, top)| context.at_end(geometry, top)) {
+            self.awaited.clear();
+        } else {
+            self.awaited
+                .retain(|id| context.shown_rows().any(|row| row.id == *id));
+        }
+        self.awaited.len() < before
+    }
+
     /// Where the halves a page around `pivot` keeps end, from the rows
     /// `subagent`'s transcript last laid out. `items` is the transcript's
     /// ids, its items in order first. A row can hold several items, such as
@@ -3316,6 +3350,14 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                         || previous.top != top
                         || previous.geometry != geometry
                 });
+            if changed
+                && self.subagent.is_none()
+                && !self.restoration_pending
+                && anchor.awaited_left()
+                && let Some(target) = self.target
+            {
+                shell.publish(action(Action::ReadingMoved(target)));
+            }
             // Only navigation toward an edge can request its page. Content
             // scrollables own their gestures, including retries at their ends.
             let wheel = match event {

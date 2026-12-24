@@ -833,6 +833,10 @@ fn is_identifier(word: &str) -> bool {
     word.len() >= 4 && word.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 
+fn step_succeeded(item: &chat::Item, step: &Step) -> bool {
+    reported(item, step).0 == ToolStatus::Succeeded
+}
+
 /// How `step` of `item` went, as its reading reports it, and what it
 /// printed: the step's own part of the output where the item took several.
 fn reported<'a>(item: &'a chat::Item, step: &Step) -> (ToolStatus, &'a str) {
@@ -3713,8 +3717,9 @@ impl Runtime {
     /// moves as the conversation grows anyway. Until then the row's mark says
     /// that the step is done, and opening it shows the result.
     ///
-    /// Called with the conversation as it was drawn, before what is new.
-    pub(super) fn hold_results_in_view(&mut self) {
+    /// Called with the conversation as it was drawn, before what is new, and
+    /// as rows that wait leave the reader's view.
+    pub(in crate::app) fn hold_results_in_view(&mut self) {
         // Rows that lost their presentation do not say what they showed.
         if self.presentation_evicted {
             return;
@@ -3736,13 +3741,16 @@ impl Runtime {
                 }
             }
         }
-        let before = std::mem::replace(&mut self.held_results, held);
-        if before.is_empty() {
+        self.scroll_memory.await_leaving(held.keys().cloned());
+        if self.held_results == held {
             return;
         }
+        let before = std::mem::replace(&mut self.held_results, held.into());
         let mut dirty = self.dirty_transcript_items.borrow_mut();
         for (index, item) in self.snapshot.items.iter().enumerate() {
-            if before.contains_key(&item.id) && !self.held_results.contains_key(&item.id) {
+            if before.contains_key(&item.id)
+                && before.get(&item.id) != self.held_results.get(&item.id)
+            {
                 dirty.mark_item(index);
             }
         }
@@ -3755,7 +3763,9 @@ impl Runtime {
             .cache
             .get(super::row_cache_key(&self.parent_cache_keys, item));
         let Some(coordinated) = cached.and_then(|cached| cached.coordination.as_deref()) else {
-            return Vec::new();
+            // Its call changed, and is being read again: what waited does
+            // still.
+            return self.held_results.get(&item.id).cloned().unwrap_or_default();
         };
         coordinated
             .steps()
@@ -3765,11 +3775,7 @@ impl Runtime {
                     self.result_held(item, step)
                         || (!self.reports.contains_key(&item.id)
                             && self
-                                .replied(
-                                    item,
-                                    step,
-                                    reported(item, step).0 == ToolStatus::Succeeded,
-                                )
+                                .came_back(item, step, step_succeeded(item, step))
                                 .is_none())
                 }
                 Kind::Plan(_) | Kind::Artifact(_) | Kind::Act(_) => false,
@@ -3785,6 +3791,18 @@ impl Runtime {
             .is_some_and(|places| places.contains(&step.place))
     }
 
+    /// Whether `item`'s row leaves out something that came back, which it
+    /// shows once [`Self::hold_results_in_view`] lets go.
+    pub(super) fn holds_back(&self, item: &chat::Item, coordinated: &Coordinated) -> bool {
+        self.held_results.contains_key(&item.id)
+            && coordinated.steps().iter().any(|step| {
+                self.result_held(item, step)
+                    && self
+                        .came_back(item, step, step_succeeded(item, step))
+                        .is_some()
+            })
+    }
+
     /// The words [`Self::reply`] previews.
     fn replied<'s>(
         &'s self,
@@ -3795,6 +3813,16 @@ impl Runtime {
         if self.result_held(item, step) {
             return None;
         }
+        self.came_back(item, step, succeeded)
+    }
+
+    /// What came back to `step`, shown or held back.
+    fn came_back<'s>(
+        &'s self,
+        item: &chat::Item,
+        step: &'s Step,
+        succeeded: bool,
+    ) -> Option<&'s str> {
         match self.step_report(item, step) {
             Some((_, reported)) => reported.message_preview.as_deref(),
             None if !succeeded => None,
@@ -3824,7 +3852,7 @@ impl Runtime {
                 let replied = matches!(step.reading.kind, Kind::Spawn(_) | Kind::Message(_))
                     && !self.step_open(item, step.place)
                     && self
-                        .replied(item, step, reported(item, step).0 == ToolStatus::Succeeded)
+                        .replied(item, step, step_succeeded(item, step))
                         .is_some();
                 view::TIMELINE_ROW + if replied { design::LINE_CAPTION } else { 0.0 }
             })
