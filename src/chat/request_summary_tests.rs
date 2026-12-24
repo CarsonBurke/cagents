@@ -1232,6 +1232,22 @@ fn a_secret_beside_a_command_is_never_shown() {
             "mcp__ci__run: npm test (also env: \u{2026})",
         ),
         (
+            "environment: STRIPE_KEY=sk_live_abc",
+            "mcp__ci__run: npm test (also environment: \u{2026})",
+        ),
+        (
+            "environment: CI=1,STRIPE_KEY=sk_live_abc",
+            "mcp__ci__run: npm test (also environment: \u{2026})",
+        ),
+        (
+            "dsn: postgres://app:hunter2@db/prod",
+            "mcp__ci__run: npm test (also dsn: \u{2026})",
+        ),
+        (
+            "to: ops@example.com",
+            "mcp__ci__run: npm test (also to: ops@example.com)",
+        ),
+        (
             "githubToken: sk_live_abc",
             "mcp__ci__run: npm test (asks for more)",
         ),

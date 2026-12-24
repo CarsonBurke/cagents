@@ -636,8 +636,8 @@ const BESIDE_CHARS: usize = 40;
 const BESIDE_ARGUMENTS: usize = 2;
 
 /// Names the first of `arguments`, which the line doesn't show, among its
-/// `besides`, and says whether that leaves any out. A list or an object is
-/// named without what it holds, which may be secret under any name.
+/// `besides`, and says whether that leaves any out. One that is or may be
+/// secret is named without its value, as a list or an object always is.
 fn also<'a>(arguments: impl Iterator<Item = &'a Member<'a>>, besides: &mut Vec<String>) -> bool {
     let (mut named, mut left) = (0, false);
     for argument in arguments {
@@ -649,7 +649,11 @@ fn also<'a>(arguments: impl Iterator<Item = &'a Member<'a>>, besides: &mut Vec<S
             "\u{2026}".to_owned()
         } else {
             let value = script(&argument.value);
-            redact_credentials(&value).unwrap_or(value)
+            if holds_secret(&value) {
+                "\u{2026}".to_owned()
+            } else {
+                value
+            }
         };
         let argument = format!("{}: {value}", argument.key);
         let argument = presentation::line(&spelled_out(&argument), BESIDE_CHARS);
@@ -661,6 +665,23 @@ fn also<'a>(arguments: impl Iterator<Item = &'a Member<'a>>, besides: &mut Vec<S
         named += 1;
     }
     left
+}
+
+/// Whether `text` holds a credential under a name of its own, such as
+/// `STRIPE_KEY=…`, or an address with a sign-in, `postgres://app:…@db`.
+fn holds_secret(text: &str) -> bool {
+    let named = |part: &str| {
+        part.split_once(['=', ':'])
+            .is_some_and(|(name, _)| secret(name))
+    };
+    redact_credentials(text).is_some()
+        || text
+            .split(|c: char| !(c.is_alphanumeric() || "_-.=:".contains(c)))
+            .any(named)
+        || text.split_whitespace().any(|word| {
+            word.split_once("://")
+                .is_some_and(|(_, rest)| rest.contains('@'))
+        })
 }
 
 /// A tool's name where the line reads as a command or an edit and the name
