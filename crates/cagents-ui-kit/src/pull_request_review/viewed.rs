@@ -124,6 +124,8 @@ impl Version {
 pub enum ShownPart {
     SinceViewed,
     Whole,
+    /// Changes of a version since replaced, as going back can show.
+    Earlier,
 }
 
 /// The version each file was at when one account marked it viewed.
@@ -218,55 +220,54 @@ impl Seen {
     }
 }
 
-/// How the head under review compares with versions seen before.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Comparisons(BTreeMap<Version, Option<Compared>>);
+/// How the head under review compares with the versions its files were seen at.
+#[derive(Default)]
+pub(super) struct Comparisons {
+    known: BTreeMap<Version, Arc<Compared>>,
+    running: BTreeMap<Version, CancellationToken>,
+    /// Those of `running` with no task yet.
+    planned: Vec<Version>,
+    /// How often a version couldn't be compared.
+    failed: BTreeMap<Version, u8>,
+}
 
 /// The files that differ between two versions.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Compared {
+#[derive(Debug, PartialEq, Eq)]
+pub struct Compared {
     /// Files at both heads that differ.
     head: BTreeSet<RepoPath>,
     /// What the base changed, under either name a file has there.
     base: BTreeSet<RepoPath>,
 }
 
+/// How many earlier versions a head is compared with.
+const COMPARED_VERSIONS: usize = 8;
+/// How often one of them is tried. Git can have dropped it, as some time after
+/// a force push; a device can also have been out of reach for a moment.
+const COMPARE_ATTEMPTS: u8 = 3;
+/// How long a file waits to open on what changed since it was viewed.
+const COMPARE_WITHIN: Duration = Duration::from_secs(10);
+
 impl Comparisons {
-    /// As if `range` had been compared with the head `seen`, which had the
-    /// merge base `base`.
-    #[cfg(test)]
-    pub(super) fn of(seen: Oid, base: Oid, head: &[&str], based: &[&str]) -> Self {
-        let paths = |names: &[&str]| {
-            names
-                .iter()
-                .map(|name| RepoPath::parse(name).unwrap())
-                .collect()
-        };
-        let seen = Version {
-            head: seen,
-            merge_base: base,
-        };
-        let compared = Compared {
-            head: paths(head),
-            base: paths(based),
-        };
-        Self(BTreeMap::from([(seen, Some(compared))]))
-    }
-
-    fn with(&self, seen: &Version) -> Option<&Compared> {
-        self.0.get(seen)?.as_ref()
-    }
-
-    /// Whether `path` is known to be as it was in `seen`.
-    fn unchanged(&self, seen: &Version, path: &RepoPath) -> bool {
-        self.with(seen)
-            .is_some_and(|compared| !compared.head.contains(path))
+    fn plan(&mut self, now: &Version, seen: impl IntoIterator<Item = Version>) {
+        for version in seen.into_iter().take(COMPARED_VERSIONS) {
+            if version.head == now.head
+                || self.known.contains_key(&version)
+                || self.running.contains_key(&version)
+                || self.failed.get(&version) >= Some(&COMPARE_ATTEMPTS)
+            {
+                continue;
+            }
+            self.running
+                .insert(version.clone(), CancellationToken::new());
+            self.planned.push(version);
+        }
     }
 
     /// Whether the difference from `seen` is what the pull request changed in
     /// the file since.
     fn shows(&self, seen: &Version, entry: &DiffEntry) -> bool {
-        self.with(seen).is_some_and(|compared| {
+        self.known.get(seen).is_some_and(|compared| {
             compared.head.contains(&entry.path)
                 && !std::iter::once(&entry.path)
                     .chain(&entry.old_path)
@@ -275,49 +276,40 @@ impl Comparisons {
     }
 }
 
-/// How many earlier versions one load compares its head with.
-const COMPARED_VERSIONS: usize = 8;
+impl Drop for Comparisons {
+    fn drop(&mut self) {
+        for cancellation in self.running.values() {
+            cancellation.cancel();
+        }
+    }
+}
 
-/// Compares `loaded` with the versions its files were `seen` at. One that Git
-/// can't read any more, as after a force push long ago, offers nothing: the
-/// whole changes are there to read.
-pub(super) fn compare(
+fn compare(
     git: &dyn crate::repository::PullRequestGit,
     worktree: &Path,
-    loaded: &mut Loaded,
-    seen: Vec<Version>,
+    seen: &Version,
+    now: &Version,
     cancellation: &CancellationToken,
-) {
-    let range = &loaded.range;
-    let known = &mut loaded.compared.0;
-    for version in seen.into_iter().take(COMPARED_VERSIONS) {
-        if version.head == range.head || known.contains_key(&version) {
-            continue;
-        }
-        let entries = |old, new| git.range_diff_entries(worktree, old, new, cancellation);
-        let read = || {
-            let head = entries(&version.head, &range.head)?;
-            let base = if version.merge_base == range.merge_base {
-                Vec::new()
-            } else {
-                entries(&version.merge_base, &range.merge_base)?
-            };
-            Ok::<_, RepositoryError>(Compared {
-                head: head
-                    .into_iter()
-                    .filter(|entry| entry.old_path.is_none())
-                    .map(|entry| entry.path)
-                    .collect(),
-                base: base
-                    .into_iter()
-                    .flat_map(|entry| [Some(entry.path), entry.old_path])
-                    .flatten()
-                    .collect(),
-            })
-        };
-        let compared = read().ok();
-        known.insert(version, compared);
-    }
+) -> Result<Compared, RepositoryError> {
+    let entries = |old, new| git.range_diff_entries(worktree, old, new, cancellation);
+    let head = entries(&seen.head, &now.head)?;
+    let base = if seen.merge_base == now.merge_base {
+        Vec::new()
+    } else {
+        entries(&seen.merge_base, &now.merge_base)?
+    };
+    Ok(Compared {
+        head: head
+            .into_iter()
+            .filter(|entry| entry.old_path.is_none())
+            .map(|entry| entry.path)
+            .collect(),
+        base: base
+            .into_iter()
+            .flat_map(|entry| [Some(entry.path), entry.old_path])
+            .flatten()
+            .collect(),
+    })
 }
 
 /// What the task has yet to send, and how it went so far.
@@ -442,6 +434,10 @@ impl State {
             file.viewed = viewed;
             file.sync = ViewedSync::Pending;
             self.cache_dirty = true;
+            if viewed {
+                // The next changes to it are news again.
+                self.show_whole.remove(&file.entry.path);
+            }
             self.pages.revalidate.remove(&file.entry.path);
             if self.viewed.want(&file.entry.path, viewed) {
                 paths.push(file.entry.path.clone());
@@ -603,15 +599,13 @@ impl State {
     }
 
     /// Notes what GitHub just said of `files`: which changed after they were
-    /// marked viewed, and what was seen of those that are. `reread` says it
-    /// had answered for this head before, and may not have been behind.
+    /// marked viewed, and what was seen of those that are.
     pub(super) fn read_marks(
         &mut self,
         files: &[crate::github::PullRequestFile],
-        loaded: &Loaded,
-        reread: bool,
+        range: &PullRequestRange,
     ) {
-        let now = Arc::new(Version::of(&loaded.range));
+        let now = Arc::new(Version::of(range));
         for file in files {
             let Ok(path) = RepoPath::parse(&file.path) else {
                 continue;
@@ -626,13 +620,7 @@ impl State {
                     let marked_again = self.updated.remove(&path);
                     // Just after a push GitHub can still say viewed of a file
                     // that has changed, so what was seen of it stands.
-                    let behind = !reread
-                        && !marked_again
-                        && self
-                            .seen
-                            .of(&path)
-                            .is_some_and(|seen| !loaded.compared.unchanged(seen, &path));
-                    if !behind {
+                    if marked_again || self.seen.of(&path).is_none() {
                         self.cache_dirty |= self.seen.insert(path, &now);
                     }
                 }
@@ -664,6 +652,128 @@ impl State {
         }
     }
 
+    /// Sees to it that `range` is compared with what was seen before, the file
+    /// being read first.
+    pub(super) fn plan_comparisons(&mut self, range: &PullRequestRange) {
+        let reading = self
+            .selected
+            .as_ref()
+            .or(self.restore_selection.as_ref())
+            .and_then(|path| self.seen.of(path))
+            .map(|version| (**version).clone());
+        let mut versions = self.seen.versions();
+        if let Some(reading) = reading {
+            versions.retain(|version| *version != reading);
+            versions.insert(0, reading);
+        }
+        self.comparisons.plan(&Version::of(range), versions);
+    }
+
+    /// Starts the comparisons planned. They come after the review itself, which
+    /// can be read without them.
+    pub(super) fn start_comparisons(&mut self) -> ActionTask {
+        let planned = std::mem::take(&mut self.comparisons.planned);
+        let (Some(target), Some(range)) = (&self.target, &self.range) else {
+            return ActionTask::none();
+        };
+        let generation = self.generation;
+        let tasks: Vec<_> = planned
+            .into_iter()
+            .filter_map(|seen| {
+                let cancellation = self.comparisons.running.get(&seen)?.clone();
+                let git = self.git.clone();
+                let worktree = target.worktree.clone();
+                let now = Version::of(range);
+                Some(ActionTask::perform(
+                    async move {
+                        let read = tokio::task::spawn_blocking({
+                            let (seen, now) = (seen.clone(), now.clone());
+                            let cancellation = cancellation.clone();
+                            move || compare(git.as_ref(), &worktree, &seen, &now, &cancellation)
+                        });
+                        let read = tokio::time::timeout(COMPARE_WITHIN, read).await;
+                        if read.is_err() {
+                            cancellation.cancel();
+                        }
+                        let compared = read.ok().and_then(Result::ok).and_then(Result::ok);
+                        Action::Compared {
+                            generation,
+                            seen,
+                            now,
+                            compared: compared.map(Arc::new),
+                        }
+                    },
+                    |action| action,
+                ))
+            })
+            .collect();
+        ActionTask::batch(tasks)
+    }
+
+    pub(super) fn compared(
+        &mut self,
+        generation: u64,
+        seen: Version,
+        now: &Version,
+        compared: Option<Arc<Compared>>,
+    ) {
+        if generation != self.generation
+            || self.range.as_ref().map(Version::of).as_ref() != Some(now)
+            || self.comparisons.running.remove(&seen).is_none()
+        {
+            return;
+        }
+        if let Some(compared) = compared {
+            // A file that is as it was then has been seen as it is now.
+            let same: Vec<RepoPath> = self
+                .seen
+                .files
+                .iter()
+                .filter(|(path, version)| {
+                    ***version == seen
+                        && !compared.head.contains(*path)
+                        && !self.updated.contains(*path)
+                })
+                .map(|(path, _)| path.clone())
+                .collect();
+            let now = Arc::new(now.clone());
+            for path in same {
+                self.cache_dirty |= self.seen.insert(path, &now);
+            }
+            self.comparisons.known.insert(seen, compared);
+        } else {
+            *self.comparisons.failed.entry(seen).or_default() += 1;
+        }
+        if self.opening_waits
+            && let Some(index) = self
+                .selected
+                .as_ref()
+                .and_then(|path| self.file_index(path))
+        {
+            self.open_when_compared(index);
+        }
+    }
+
+    /// Opens the selected file without having been asked to, as after a push.
+    /// It waits to know what changed since the file was viewed, rather than
+    /// showing the one comparison and then the other.
+    pub(super) fn open_when_compared(&mut self, index: usize) {
+        let file = &self.files[index];
+        let path = &file.entry.path;
+        let waits = self.updated_since_viewed(file)
+            && !self.show_whole.contains(path)
+            && !self.writes_on_old_line_of(path)
+            && self
+                .seen
+                .of(path)
+                .is_some_and(|seen| self.comparisons.running.contains_key(&**seen));
+        if waits {
+            self.opening_waits = true;
+        } else {
+            self.emit_open(index);
+        }
+    }
+
     /// The head `file` was viewed at, where what it changed since can be shown
     /// by itself: the base hasn't changed the file too, and no comment is
     /// being written on a line only the whole changes have.
@@ -672,28 +782,44 @@ impl State {
             return None;
         }
         let seen = self.seen.of(&file.entry.path)?;
-        self.loaded_snapshot
-            .as_ref()?
-            .compared
+        self.comparisons
             .shows(seen, &file.entry)
             .then_some(&seen.head)
+    }
+
+    /// Whether `basis` compares the head under review, whose lines can take a
+    /// comment.
+    pub fn is_current(&self, basis: &DiffBasis) -> bool {
+        self.range.as_ref().is_some_and(|range| match basis {
+            DiffBasis::PullRequestSince { number, head, .. } => {
+                *number == range.number && *head == range.head
+            }
+            _ => *basis == range.basis(),
+        })
     }
 
     /// Which part of the changes in `path` a viewer comparing `basis` shows,
     /// where there is a choice.
     pub fn shown_part(&self, path: &Path, basis: &DiffBasis) -> Option<ShownPart> {
-        let selected = self.selected.as_ref()?;
-        if selected.as_path() != path {
+        let (DiffBasis::PullRequest { number, .. } | DiffBasis::PullRequestSince { number, .. }) =
+            basis
+        else {
+            return None;
+        };
+        if *number != self.range.as_ref()?.number {
             return None;
         }
-        match basis {
-            DiffBasis::PullRequestSince { .. } => Some(ShownPart::SinceViewed),
-            DiffBasis::PullRequest { .. } => {
-                let file = &self.files[self.file_index(selected)?];
-                self.viewed_head(file).map(|_| ShownPart::Whole)
-            }
-            _ => None,
+        let file = self
+            .files
+            .iter()
+            .find(|file| file.entry.path.as_path() == path)?;
+        if !self.is_current(basis) {
+            return (!self.opening_waits).then_some(ShownPart::Earlier);
         }
+        if matches!(basis, DiffBasis::PullRequestSince { .. }) {
+            return Some(ShownPart::SinceViewed);
+        }
+        self.viewed_head(file).map(|_| ShownPart::Whole)
     }
 
     /// Whether `file` changed after it was marked viewed and hasn't been
@@ -809,11 +935,39 @@ mod tests {
         loaded
     }
 
-    /// It once more after a push, which changed `changed` and the base `based`.
-    fn pushed(files: &[(&str, FileViewedState)], changed: &[&str], based: &[&str]) -> Loaded {
-        Loaded {
-            compared: Comparisons::of(oid("a"), oid("c"), changed, based),
-            ..at("d", files)
+    /// Loads it once more after a push, which changed `changed` since `a` and
+    /// the base `based`.
+    fn push(
+        state: &mut State,
+        files: &[(&str, FileViewedState)],
+        changed: &[&str],
+        based: &[&str],
+    ) {
+        finish_load(state, at("d", files));
+        answer(state, Some((changed, based)));
+    }
+
+    /// Git's answer to every comparison under way.
+    fn answer(state: &mut State, compared: Option<(&[&str], &[&str])>) {
+        let paths = |names: &[&str]| names.iter().map(|name| path(name)).collect();
+        for seen in state
+            .comparisons
+            .running
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            drop(state.update(Action::Compared {
+                generation: state.generation,
+                seen,
+                now: Version::of(state.range.as_ref().unwrap()),
+                compared: compared.map(|(head, base)| {
+                    Arc::new(Compared {
+                        head: paths(head),
+                        base: paths(base),
+                    })
+                }),
+            }));
         }
     }
 
@@ -854,9 +1008,11 @@ mod tests {
         let (mut state, _) = state();
         open_with(&mut state, at("a", &[("a.rs", Viewed), ("b.rs", Viewed)]));
         assert_eq!(select(&mut state, "a.rs"), None);
-        finish_load(
+        push(
             &mut state,
-            pushed(&[("a.rs", Dismissed), ("b.rs", Viewed)], &["a.rs"], &[]),
+            &[("a.rs", Dismissed), ("b.rs", Viewed)],
+            &["a.rs"],
+            &[],
         );
         assert_eq!(
             opened_since(&mut state),
@@ -886,11 +1042,16 @@ mod tests {
         assert_eq!(show(&mut state, false), Some(oid("a")));
 
         // Viewed again, it still says what is on the screen, and there is
-        // nothing more to offer once that is all of the changes.
+        // nothing more to offer once that is all of the changes. The next push
+        // starts over.
         drop(state.update(Action::ToggleViewed(path("a.rs"))));
         assert_eq!(shown(&state, &since), Some(ShownPart::SinceViewed));
         assert_eq!(show(&mut state, true), None);
         assert_eq!(shown(&state, &whole), None);
+        drop(state.update(Action::ToggleViewed(path("a.rs"))));
+        assert_eq!(shown(&state, &whole), Some(ShownPart::Whole));
+        drop(state.update(Action::ToggleViewed(path("a.rs"))));
+        assert!(state.show_whole.is_empty());
     }
 
     #[test]
@@ -898,20 +1059,70 @@ mod tests {
         for (changed, based) in [(&["a.rs"][..], &["a.rs"][..]), (&[][..], &[][..])] {
             let (mut state, _) = state();
             open_with(&mut state, at("a", &[("a.rs", Viewed)]));
-            finish_load(&mut state, pushed(&[("a.rs", Dismissed)], changed, based));
+            push(&mut state, &[("a.rs", Dismissed)], changed, based);
             assert_eq!(select(&mut state, "a.rs"), None, "{changed:?} {based:?}");
         }
-        // Git no longer has the version viewed.
+    }
+
+    #[test]
+    fn a_file_being_read_waits_for_the_comparison_and_one_asked_for_does_not() {
+        let files = [("a.rs", Dismissed), ("b.rs", Unviewed)];
+        let opened = || {
+            let (mut state, _) = state();
+            open_with(&mut state, at("a", &[("a.rs", Viewed), ("b.rs", Unviewed)]));
+            select(&mut state, "a.rs");
+            finish_load(&mut state, at("d", &files));
+            assert!(state.take_effects().is_empty(), "it opens once, not twice");
+            state
+        };
+        let mut state = opened();
+        assert_eq!(select(&mut state, "a.rs"), None);
+        answer(&mut state, Some((&["a.rs"][..], &[][..])));
+        assert!(state.take_effects().is_empty(), "it stays as it opened");
+        let whole = state.range.as_ref().unwrap().basis();
+        assert_eq!(
+            state.shown_part(Path::new("a.rs"), &whole),
+            Some(ShownPart::Whole)
+        );
+
+        // A device out of reach for a moment is asked again; a version Git no
+        // longer has isn't for ever.
+        let mut state = opened();
+        answer(&mut state, None);
+        assert_eq!(opened_since(&mut state), None);
+        for asked in [true, true, false] {
+            finish_load(&mut state, at("d", &files));
+            assert_eq!(!state.comparisons.running.is_empty(), asked);
+            answer(&mut state, None);
+        }
+    }
+
+    #[test]
+    fn a_comparison_gone_back_to_says_it_is_an_earlier_one() {
         let (mut state, _) = state();
         open_with(&mut state, at("a", &[("a.rs", Viewed)]));
-        finish_load(&mut state, at("d", &[("a.rs", Dismissed)]));
-        assert_eq!(select(&mut state, "a.rs"), None);
+        let whole = state.range.as_ref().unwrap().basis();
+        assert!(state.is_current(&whole));
+        push(&mut state, &[("a.rs", Dismissed)], &["a.rs"], &[]);
+        let since = |head: &str| DiffBasis::PullRequestSince {
+            number: 1,
+            head: oid(head),
+            viewed: oid("a"),
+        };
+        assert!(state.is_current(&since("d")));
+        for earlier in [whole, since("b")] {
+            assert!(!state.is_current(&earlier));
+            assert_eq!(
+                state.shown_part(Path::new("a.rs"), &earlier),
+                Some(ShownPart::Earlier)
+            );
+        }
     }
 
     #[test]
     fn a_mark_made_here_remembers_the_version_it_was_made_on() {
         let push = |state: &mut State| {
-            finish_load(state, pushed(&[("a.rs", Dismissed)], &["a.rs"], &[]));
+            push(state, &[("a.rs", Dismissed)], &["a.rs"], &[]);
             select(state, "a.rs")
         };
         let mark = |state: &mut State, viewed| {
@@ -942,9 +1153,10 @@ mod tests {
             Arc::make_mut(&mut target.pull_request).head_ref_oid = "d".repeat(40);
             drop(state.update(Action::Open(target)));
             state.adopt_cache(kept.clone());
-            let mut next = pushed(&[("a.rs", Dismissed)], &["a.rs"], &[]);
+            let mut next = at("d", &[("a.rs", Dismissed)]);
             next.context.viewer = viewer.into();
             finish_load(&mut state, next);
+            answer(&mut state, Some((&["a.rs"][..], &[][..])));
             assert_eq!(select(&mut state, "a.rs"), since, "{viewer}");
         }
     }
@@ -954,12 +1166,12 @@ mod tests {
     fn a_mark_github_has_yet_to_take_back_keeps_the_version_viewed() {
         let (mut state, _) = state();
         open_with(&mut state, at("a", &[("a.rs", Viewed)]));
-        finish_load(&mut state, pushed(&[("a.rs", Viewed)], &["a.rs"], &[]));
+        push(&mut state, &[("a.rs", Viewed)], &["a.rs"], &[]);
         assert_eq!(select(&mut state, "a.rs"), None);
-        finish_load(&mut state, pushed(&[("a.rs", Dismissed)], &["a.rs"], &[]));
+        push(&mut state, &[("a.rs", Dismissed)], &["a.rs"], &[]);
         assert_eq!(select(&mut state, "a.rs"), Some(oid("a")));
         // Marked on GitHub's own page since, it was seen as it is now.
-        finish_load(&mut state, pushed(&[("a.rs", Viewed)], &["a.rs"], &[]));
+        push(&mut state, &[("a.rs", Viewed)], &["a.rs"], &[]);
         assert_eq!(
             state.seen.versions(),
             [Version {
@@ -989,9 +1201,11 @@ mod tests {
             text_editor::Edit::Insert('?'),
         )));
         drop(state.update(write));
-        finish_load(
+        push(
             &mut state,
-            pushed(&[("a.rs", Dismissed), ("b.rs", Unviewed)], &["a.rs"], &[]),
+            &[("a.rs", Dismissed), ("b.rs", Unviewed)],
+            &["a.rs"],
+            &[],
         );
         assert_eq!(opened_since(&mut state), None);
 
@@ -1027,6 +1241,7 @@ mod tests {
         drop(state.update(Action::MarkViewedAndAdvance));
         assert_eq!(state.progress(), (3, 3));
         assert_eq!(state.selected, Some(path("c.rs")), "nothing is left");
+        assert_eq!(state.notice.as_deref(), Some("Every file is viewed."));
     }
 
     #[test]
@@ -1054,32 +1269,40 @@ mod tests {
         git(root, &["reset", "--quiet", "--hard", next_base.as_str()]);
         let head = commit(&[("a.rs", "two\n"), ("b.rs", "two\n"), ("c.rs", "one\n")]);
 
-        let mut loaded = at("d", &[]);
-        loaded.range.head = head.clone();
-        loaded.range.merge_base = next_base;
         let seen = Version {
             head: viewed,
             merge_base: base,
         };
-        let gone = Version {
-            head: oid("e"),
-            ..seen.clone()
+        let now = Version {
+            head,
+            merge_base: next_base,
         };
-        let now = Version::of(&loaded.range);
-        compare(
-            &RepositoryService::system("git"),
-            root,
-            &mut loaded,
-            vec![seen.clone(), gone.clone(), now],
-            &CancellationToken::new(),
+        let compared = |seen: &Version| {
+            compare(
+                &RepositoryService::system("git"),
+                root,
+                seen,
+                &now,
+                &CancellationToken::new(),
+            )
+        };
+        assert!(
+            compared(&Version {
+                head: oid("e"),
+                ..seen.clone()
+            })
+            .is_err(),
+            "Git doesn't have it"
         );
-        let compared = &loaded.compared;
-        let shows = |name| compared.shows(&seen, &entry(name, ChangeKind::Modified));
+        let mut comparisons = Comparisons::default();
+        comparisons.plan(&now, [seen.clone(), now.clone()]);
+        assert_eq!(comparisons.planned, [seen.clone()], "not with itself");
+        comparisons
+            .known
+            .insert(seen.clone(), Arc::new(compared(&seen).unwrap()));
+        let shows = |name| comparisons.shows(&seen, &entry(name, ChangeKind::Modified));
         assert!(shows("a.rs"));
         assert!(!shows("b.rs"), "the base changed it too");
         assert!(!shows("c.rs"), "it is as it was");
-        assert!(compared.unchanged(&seen, &path("c.rs")));
-        assert!(!compared.unchanged(&gone, &path("c.rs")), "nobody knows");
-        assert_eq!(compared.0.len(), 2, "its own version isn't compared");
     }
 }

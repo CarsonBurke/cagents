@@ -2657,8 +2657,8 @@ fn a_file_changed_since_it_was_viewed_says_so_until_marked_again() {
     drop(state.update(Action::ToggleViewed(path("b.rs"))));
     assert_eq!(state.updated_notice(), None, "taken back by hand");
 
-    let loaded = state.loaded_snapshot.clone().unwrap();
-    state.read_marks(&[changed("b.rs"), changed("c.rs")], &loaded, true);
+    let range = state.range.clone().unwrap();
+    state.read_marks(&[changed("b.rs"), changed("c.rs")], &range);
     assert_eq!(
         state.updated_notice().as_deref(),
         Some("2 files changed since you viewed them")

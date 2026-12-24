@@ -202,8 +202,8 @@ impl State {
                         file.sync = ViewedSync::Settled;
                     }
                 }
-                if let Some(loaded) = self.loaded_snapshot.clone() {
-                    self.read_marks(&page.files, &loaded, false);
+                if let Some(range) = self.range.clone() {
+                    self.read_marks(&page.files, &range);
                 }
                 // A successful page read settles the stale marks for its
                 // cursor even if GitHub no longer lists some of their paths.

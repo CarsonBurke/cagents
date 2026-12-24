@@ -1253,21 +1253,24 @@ fn shown_part_strip<'a>(
 ) -> Option<Element<'a, RepositoryAction>> {
     use crate::pull_request_review::{Action, ShownPart};
     let path = &runtime.selected.as_ref()?.path;
-    let (said, offer, whole) = match review.shown_part(path, &runtime.diff_basis)? {
+    let shown = review.shown_part(path, &runtime.diff_basis)?;
+    let path = RepoPath::parse(path).ok()?;
+    let (said, offer, action) = match shown {
         ShownPart::SinceViewed => (
             "Showing only what changed since you viewed this file.",
             "Show all changes",
-            true,
+            Action::ShowWhole { path, whole: true },
         ),
         ShownPart::Whole => (
             "Changed since you viewed it.",
             "Show only what changed",
-            false,
+            Action::ShowWhole { path, whole: false },
         ),
-    };
-    let action = Action::ShowWhole {
-        path: RepoPath::parse(path).ok()?,
-        whole,
+        ShownPart::Earlier => (
+            "The pull request has changed since this version.",
+            "Show the current one",
+            Action::SelectFile(path),
+        ),
     };
     Some(
         widget::container(
@@ -3108,13 +3111,7 @@ pub(super) fn diff_model_view<'a>(
             let palette = DiffPalette::new(&cosmic::theme::active());
             let context = review.and_then(|review| {
                 let path = runtime.selected.as_ref()?.path.to_str()?;
-                Some(DiffReviewContext {
-                    card,
-                    runtime,
-                    review,
-                    path,
-                    line_counts: DiffReviewContext::line_counts(runtime, model),
-                })
+                Some(DiffReviewContext::new(card, runtime, review, path, model))
             });
             // Only mounted rows and the sparse set of previously measured
             // annotations are inspected; large unchanged files stay virtual.
@@ -3421,14 +3418,35 @@ fn hunk_controls<'a>(
 
 #[derive(Clone, Copy)]
 pub(super) struct DiffReviewContext<'a> {
-    pub(super) card: CardId,
-    pub(super) runtime: &'a RepositoryRuntime,
-    pub(super) review: &'a crate::pull_request_review::State,
-    pub(super) path: &'a str,
-    pub(super) line_counts: [usize; 2],
+    card: CardId,
+    runtime: &'a RepositoryRuntime,
+    review: &'a crate::pull_request_review::State,
+    path: &'a str,
+    line_counts: [usize; 2],
+    /// Not while a review read offline waits for GitHub to verify it, nor
+    /// where the lines are an earlier version's.
+    takes_comments: bool,
 }
 
 impl<'a> DiffReviewContext<'a> {
+    pub(super) fn new(
+        card: CardId,
+        runtime: &'a RepositoryRuntime,
+        review: &'a crate::pull_request_review::State,
+        path: &'a str,
+        model: &DiffModel,
+    ) -> Self {
+        Self {
+            card,
+            runtime,
+            review,
+            path,
+            line_counts: Self::line_counts(runtime, model),
+            takes_comments: review.has_discussion_authority()
+                && review.is_current(&runtime.diff_basis),
+        }
+    }
+
     /// How many lines of each side can hold a comment. GitHub knows a file's
     /// old lines as the base has them, which a comparison with the version
     /// viewed before doesn't show: their discussions go above the diff.
@@ -3474,8 +3492,7 @@ impl<'a> DiffReviewContext<'a> {
         new: Option<u32>,
     ) -> Option<RepositoryAction> {
         use crate::github::ReviewDiffSide;
-        // A cached review read offline is read-only until GitHub verifies it.
-        if !self.review.has_discussion_authority() {
+        if !self.takes_comments {
             return None;
         }
         let (side, line) = if let Some(line) = new {
