@@ -240,12 +240,14 @@ impl ExecutionCoordination {
     }
 
     /// Records that `run`'s agent has a turn again, perhaps to read what its
-    /// subagents reported.
-    pub(in crate::host) fn turn_after_work(&self, run: RunId) {
+    /// subagents reported. How long ago they were first seen, or `None` if none
+    /// outlived the run's turn.
+    pub(in crate::host) fn turn_after_work(&self, run: RunId, now: Instant) -> Option<Duration> {
         let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(left) = inner.left_at_work.get_mut(&run) {
-            left.quiet = None;
-        }
+        let left = inner.left_at_work.get_mut(&run)?;
+        left.seen = now;
+        left.quiet = None;
+        Some(now.duration_since(left.since))
     }
 
     /// For how long both `run`'s subagents and its agent have been done.
@@ -447,7 +449,10 @@ mod tests {
             execution.quiet_after_work(run, start + minutes(81)),
             Some(minutes(1))
         );
-        execution.turn_after_work(run);
+        assert_eq!(
+            execution.turn_after_work(run, start + minutes(85)),
+            Some(minutes(85))
+        );
         assert_eq!(
             execution.quiet_after_work(run, start + minutes(90)),
             Some(minutes(0))
@@ -476,5 +481,23 @@ mod tests {
             execution.quiet_after_work(run, start + second),
             Some(second)
         );
+    }
+
+    /// The turn that reports may never end, so how long it is waited for counts
+    /// from when its subagents were first seen, whatever else goes on.
+    #[test]
+    fn a_report_that_never_ends_is_waited_for_no_longer_than_its_subagents() {
+        let execution = super::ExecutionCoordination::default();
+        let run = RunId::new();
+        let start = Instant::now();
+        let minutes = |minutes: u64| Duration::from_secs(minutes * 60);
+        assert_eq!(execution.turn_after_work(run, start), None);
+        execution.expect_last_report(run, start);
+        for at in (0..=360).step_by(40) {
+            let now = start + minutes(at);
+            assert_eq!(execution.turn_after_work(run, now), Some(minutes(at)));
+            // Another run's subagents have those forgotten that nobody looks at.
+            execution.left_at_work(RunId::new(), false, now + minutes(30));
+        }
     }
 }
