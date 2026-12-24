@@ -3,7 +3,7 @@
 //! window's sidebar and the daemon's Work board each own one.
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     ffi::OsStr,
     io,
     ops::Bound::{Included, Unbounded},
@@ -50,6 +50,7 @@ const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 cagents::test_binary_setup!();
 
 const DEFAULT_DIRECTORY_BUDGET: usize = 8192;
+#[cfg(any(target_os = "linux", test))]
 const MAX_DIRECTORY_BUDGET: usize = 32_768;
 const MAX_LINKED_ADMIN_ENTRIES: usize = 8192;
 /// How long metadata that evicting every content watch could not admit waits
@@ -57,21 +58,34 @@ const MAX_LINKED_ADMIN_ENTRIES: usize = 8192;
 /// meanwhile, but every eviction rewatches and rescans all content.
 const EVICTION_RETRY: Duration = Duration::from_secs(10 * 60);
 
-fn system_watch_limit() -> Option<usize> {
-    #[cfg(target_os = "linux")]
-    {
+#[cfg(target_os = "linux")]
+fn directory_budget() -> usize {
+    watch_budget(
         std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches")
-            .ok()?
-            .trim()
-            .parse()
             .ok()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
+            .and_then(|limit| limit.trim().parse().ok()),
+    )
 }
 
+/// FSEvents harms a process that watches more directories than about a tenth
+/// of its open-descriptor limit, so notify refuses more than a twelfth, over
+/// all of the process's watchers. A quarter of that is left for the others.
+#[cfg(not(target_os = "linux"))]
+fn directory_budget() -> usize {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a live rlimit for the call to fill in.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return DEFAULT_DIRECTORY_BUDGET;
+    }
+    usize::try_from(limit.rlim_cur / 16)
+        .unwrap_or(usize::MAX)
+        .min(DEFAULT_DIRECTORY_BUDGET)
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn watch_budget(user_limit: Option<usize>) -> usize {
     // The daemon and window have separate monitors, and the quota is shared
     // with the user's other processes. Cap the planning work even on hosts
@@ -1467,7 +1481,7 @@ impl Monitor {
                     }))
                 };
                 let mut watcher = create_watcher();
-                let budget = budget.unwrap_or_else(|| watch_budget(system_watch_limit()));
+                let budget = budget.unwrap_or_else(directory_budget);
                 let mut registered = BTreeMap::new();
                 let mut unadmitted = BTreeMap::new();
                 // What the last registration left unwatched, per project: a
@@ -1810,40 +1824,54 @@ fn reconcile<W: Watcher>(
     }
     if let Err(error) = backend {
         // Nothing is delivered for any path, not only for those of the batch
-        // that stopped the backend. Register them all again on the retry.
-        registered.clear();
+        // that stopped the backend. Register them all again on the retry,
+        // from none: a project may have closed by then.
+        let lost = std::mem::take(registered).into_keys();
+        unwatch_directories(watcher, lost, &mut Ok(()));
         for &id in desired.keys().filter_map(|path| owners.get(path)).flatten() {
             failures.insert(id, error.to_string());
         }
     }
 }
 
-/// Applies `operations` in order as one batch. FSEvents replaces its whole
-/// stream for every change, so registering a repository's directories one at a
-/// time costs a stream of every earlier directory for each one. An operation
-/// that fails goes to `refused`, which may return it to be tried again.
-/// `backend` holds why the watcher runs no more, if it doesn't.
+/// Applies `operations` in order, as one batch while none fails. FSEvents
+/// replaces its whole stream for every change, so registering a repository's
+/// directories one at a time costs a stream of every earlier directory for
+/// each one. An operation that fails goes to `refused`, which may return it to
+/// be tried again. A failure also hands back all that followed it, so batches
+/// then start again from one operation and double: a run of failures stays
+/// linear. `backend` holds why the watcher runs no more, if it doesn't.
 fn update_watches<W: Watcher>(
     watcher: &mut W,
-    mut operations: Vec<PathOp>,
+    operations: Vec<PathOp>,
     backend: &mut notify::Result<()>,
     mut refused: impl FnMut(&mut W, PathOp, notify::Error) -> Option<PathOp>,
 ) {
+    let mut operations = VecDeque::from(operations);
+    let mut size = operations.len();
     while !operations.is_empty() {
-        match watcher.update_paths(operations) {
+        let batch = operations.drain(..size.min(operations.len())).collect();
+        match watcher.update_paths(batch) {
             Ok(()) => {
                 *backend = Ok(());
-                return;
+                size = size.saturating_mul(2);
             }
             Err(error) => {
                 let Some(operation) = error.origin else {
                     *backend = Err(error.source);
+                    if error.remaining.is_empty() {
+                        // It took these, and a later batch may start it.
+                        continue;
+                    }
                     return;
                 };
-                operations = error.remaining;
-                if let Some(again) = refused(watcher, operation, error.source) {
-                    operations.insert(0, again);
+                for next in error.remaining.into_iter().rev() {
+                    operations.push_front(next);
                 }
+                if let Some(again) = refused(watcher, operation, error.source) {
+                    operations.push_front(again);
+                }
+                size = 1;
             }
         }
     }

@@ -2077,6 +2077,7 @@ impl LimitedWatcher {
 struct StreamWatcher {
     paths: LimitedWatcher,
     batches: usize,
+    submitted: usize,
     fail_to_start: bool,
 }
 
@@ -2097,18 +2098,16 @@ impl Watcher for StreamWatcher {
 
     fn update_paths(&mut self, operations: Vec<PathOp>) -> Result<(), notify::UpdatePathsError> {
         self.batches += 1;
+        self.submitted += operations.len();
         self.paths.update_paths(operations)?;
         if !self.fail_to_start {
             return Ok(());
         }
-        // Only the backend makes this error: borrow one and say what it says
-        // when no single path is at fault.
-        let mut error = LimitedWatcher::default()
-            .update_paths(vec![PathOp::unwatch("absent")])
-            .unwrap_err();
-        error.source = notify::Error::generic("unable to start FSEvent stream");
-        error.origin = None;
-        Err(error)
+        Err(notify::UpdatePathsError::new(
+            notify::Error::generic("unable to start FSEvent stream"),
+            None,
+            Vec::new(),
+        ))
     }
 
     fn kind() -> notify::WatcherKind {
@@ -2183,6 +2182,14 @@ fn a_repository_is_registered_in_batches_and_again_after_its_stream_stops() {
     );
     watcher.fail_to_start = false;
     assert_eq!(pass(&mut watcher, false, &fewer), (39, BTreeSet::new()));
+
+    // Refusing every directory costs no more than two tries of each.
+    watcher.paths.active.clear();
+    watcher.paths.capacity = 0;
+    watcher.submitted = 0;
+    let (kept, failed) = pass(&mut watcher, true, &fewer);
+    assert_eq!((kept, failed), (0, BTreeSet::from([first, second])));
+    assert!(watcher.submitted <= 4 * 39, "{}", watcher.submitted);
 }
 
 #[test]

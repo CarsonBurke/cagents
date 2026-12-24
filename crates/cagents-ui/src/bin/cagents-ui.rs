@@ -143,6 +143,11 @@ pub(crate) fn main_with_before_start(
     cagents::instance::install_panic_hook(PRODUCT);
     cagents::instance::install_tracing(PRODUCT, DEFAULT_LOG_FILTER);
     tracing::info!(version = cagents::version(), "starting cagents-ui");
+    // An application opened from the Dock may hold 256 descriptors, and a
+    // process may watch only a twelfth as many directories, which is less than
+    // one project has. Linux limits watches on their own.
+    #[cfg(target_os = "macos")]
+    cagents::descriptor_limit::raise();
     // The sidebar reads a worktree's status after each edit in it, and the
     // Repository pane after each change it shows.
     cagents::repository::PrivateIndexes::enable();
