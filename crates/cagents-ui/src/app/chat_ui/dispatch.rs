@@ -3966,6 +3966,12 @@ impl Cagents {
                 return self.limit_wait_read(target, &asked, answer);
             }
             Action::WaitingWorkRead(answers) => self.waiting_work_read(answers),
+            Action::RemoveWaitingWork(target, id) => {
+                return self.remove_waiting_work(target, id);
+            }
+            Action::WaitingWorkRemoved(target, id, result) => {
+                return self.waiting_work_removed(target, id, result);
+            }
             Action::SideQuestionSent(target, id, result) => {
                 return self.side_question_sent(target, id, result);
             }

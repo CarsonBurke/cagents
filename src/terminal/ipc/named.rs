@@ -594,10 +594,12 @@ impl Operation for ChatRunningCommands {
     type Reply = ChatRunningCommandsReply;
 }
 
-/// Reads what others gave the agent of a chat that still waits; see
-/// [`crate::chat::waiting_work`].
+/// Reads what others gave the agent of a chat that still waits, or drops one
+/// of it as the person; see [`crate::chat::waiting_work`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChatWaitingWork(pub TerminalId);
+pub struct ChatWaitingWork(
+    #[serde(with = "automation_reply_json")] pub crate::chat::waiting_work::Request,
+);
 
 /// In the order it goes; empty for a chat that is no agent's. As JSON, so an
 /// entry can gain fields.
@@ -4095,14 +4097,16 @@ mod tests {
 
     #[test]
     fn chat_waiting_work_frames_match_the_recording() {
-        use crate::chat::waiting_work::{Entry, For, Sender};
+        use crate::chat::waiting_work::{Entry, For, Request, Sender};
         let proof = HostSessionProof {
             host_session_id: "session".into(),
             boot_id: "boot".into(),
             host_incarnation: "incarnation".into(),
         };
         let feature = ChatWaitingWork::CAPABILITY;
-        let request = ChatWaitingWork(TerminalId::from_uuid(uuid::Uuid::from_u128(1)));
+        let request = ChatWaitingWork(Request::Read(TerminalId::from_uuid(uuid::Uuid::from_u128(
+            1,
+        ))));
         let framed = NamedEnvelope::new(319, 47, proof.clone(), feature, &request).unwrap();
         assert_eq!(framed.decode_payload::<ChatWaitingWork>().unwrap(), request);
         let entry = |id, from: Option<Sender>, text: &str, files, waits| Entry {

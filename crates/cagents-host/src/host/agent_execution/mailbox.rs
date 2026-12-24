@@ -558,6 +558,81 @@ fn withdraw_own(
     Ok(())
 }
 
+/// Tells the sender of the message `id` that the person removed it from the
+/// queue of `agent`'s chat. As a reply, that also ends a wait for an answer.
+/// The person already knows, so at a CLI hears of it only while one waits
+/// there.
+pub(super) fn tell_removed(
+    registry: &SharedRegistry,
+    agent: &crate::agent_execution::Agent,
+    id: MessageId,
+) -> Result<(), String> {
+    let (message, device) = {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        (registry.message(id)?, registry.carried_from(id)?)
+    };
+    let Some(message) = message else {
+        return Ok(());
+    };
+    let now = super::now();
+    let awaited = message.wait_until_ms.is_some_and(|until| until > now);
+    if message.from.is_cagents() || (message.from.is_user() && !awaited) {
+        return Ok(());
+    }
+    // Named, since a reply passed on to another computer loses which message
+    // it answers.
+    let body = format!(
+        "The person removed your message {} from the queue of {}'s chat before it was sent, so the agent won't get it.",
+        crate::agent_execution::mailbox::short(id),
+        agent
+            .name
+            .clone()
+            .unwrap_or_else(|| crate::agent_execution::mailbox::short(agent.id)),
+    );
+    let Some(device) = device else {
+        return registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .post_message(&Message {
+                id: MessageId::new(),
+                from: Party::cagents(),
+                to: message.from,
+                reply_to: Some(id),
+                body,
+                wait_until_ms: None,
+                state: State::Pending,
+                created_ms: now,
+            })
+            .map_err(|error| error.to_string());
+    };
+    // A device takes an answer only from the session it wrote to.
+    let Some(lineage) = message.to.lineage else {
+        return Ok(());
+    };
+    let reply = DeviceReply {
+        registry: registry.clone(),
+        device,
+        replier: devices::Replier {
+            lineage,
+            session: agent
+                .session
+                .as_ref()
+                .map(crate::agent_execution::HostedSession::id),
+            title: agent.name.clone(),
+        },
+        original: message,
+        body,
+        wait_ms: None,
+    };
+    // Reaching the device can take a while, which the person doesn't wait for.
+    std::thread::spawn(move || {
+        if let Err(error) = reply.send() {
+            tracing::warn!(%error, %id, "the sender of a removed message could not be told");
+        }
+    });
+    Ok(())
+}
+
 /// Whether `message`, about to be handed to `session` of `recipient`, is
 /// cagents' own and stays unsaid, since the person stopped that conversation.
 /// Any other message may set it to work again, and what cagents wrote does not

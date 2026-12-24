@@ -7,7 +7,8 @@
 use super::*;
 use crate::{
     agent_execution::{Agent, HostedSession},
-    chat::waiting_work::{Entry, For, Sender},
+    chat::waiting_work::{Entry, For, Request, Sender},
+    control::ControlError,
     model::TerminalId,
 };
 
@@ -20,9 +21,15 @@ pub(super) struct Waiting {
     rows: Vec<Row>,
     /// The last question asked. Answers to earlier ones are dropped.
     asked: Option<Arc<()>>,
+    /// The rows the daemon was asked to drop and hasn't answered for.
+    leaving: HashSet<uuid::Uuid>,
 }
 
 impl Waiting {
+    pub(super) fn is_leaving(&self, id: uuid::Uuid) -> bool {
+        self.leaving.contains(&id)
+    }
+
     pub(super) fn rows(&self) -> &[Row] {
         &self.rows
     }
@@ -39,7 +46,7 @@ impl Waiting {
     pub(super) fn of(entries: Vec<Entry>) -> Self {
         Self {
             rows: entries.into_iter().map(Row::new).collect(),
-            asked: None,
+            ..Self::default()
         }
     }
 }
@@ -134,7 +141,7 @@ fn ask(asked: Vec<(Target, Arc<()>, TerminalId)>) -> Vec<Answer> {
             asked,
             entries: daemon
                 .as_mut()
-                .map(|daemon| answered(daemon.chat_waiting_work(chat)))
+                .map(|daemon| answered(daemon.chat_waiting_work(Request::Read(chat))))
                 .unwrap_or_default(),
         })
         .collect()
@@ -142,13 +149,32 @@ fn ask(asked: Vec<(Target, Arc<()>, TerminalId)>) -> Vec<Answer> {
 
 /// What an answer lists: nothing where the question failed, or from a daemon
 /// that doesn't know it.
-fn answered(answer: Result<Option<Vec<Entry>>, crate::control::ControlError>) -> Vec<Entry> {
+fn answered(answer: Result<Option<Vec<Entry>>, ControlError>) -> Vec<Entry> {
     answer
         .unwrap_or_else(|error| {
             tracing::warn!(%error, "couldn't read what waits for an agent");
             None
         })
         .unwrap_or_default()
+}
+
+/// Asks the daemon to drop `id` from what waits for the agent of `chat`. An
+/// error is for the person to read.
+fn remove(chat: TerminalId, id: uuid::Uuid) -> Result<(), String> {
+    let mut daemon =
+        limit_wait::connect().map_err(|error| format!("Couldn't remove the message: {error}"))?;
+    removed(daemon.chat_waiting_work(Request::Remove { chat, id }))
+}
+
+fn removed(answer: Result<Option<Vec<Entry>>, ControlError>) -> Result<(), String> {
+    match answer {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err("The cagents daemon running now can't remove messages.".into()),
+        Err(ControlError::Remote { message, .. }) => Err(message),
+        Err(error) => Err(format!(
+            "cagents didn't say whether it removed the message: {error}"
+        )),
+    }
 }
 
 impl Cagents {
@@ -226,6 +252,46 @@ impl Cagents {
             return Task::none();
         }
         self.read_waiting_work(&HashSet::from([chat]))
+    }
+
+    /// Drops a row for the person, which leaves once the daemon has.
+    pub(super) fn remove_waiting_work(&mut self, target: Target, id: uuid::Uuid) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        runtime.drop_waiting_message_note();
+        // The keyboard goes from its row to the composer, where a second press
+        // would send what is written.
+        runtime.rest_composer_keys();
+        if !runtime.waiting_work.leaving.insert(id) {
+            return Task::none();
+        }
+        let chat = runtime.session.id;
+        cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(move || remove(chat, id))
+                .await
+                .unwrap_or_else(|error| Err(format!("Couldn't remove the message: {error}")));
+            Message::ChatUi(Action::WaitingWorkRemoved(target, id, result))
+        })
+    }
+
+    pub(super) fn waiting_work_removed(
+        &mut self,
+        target: Target,
+        id: uuid::Uuid,
+        result: Result<(), String>,
+    ) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        let waiting = &mut runtime.waiting_work;
+        waiting.leaving.remove(&id);
+        match result {
+            Ok(()) => waiting.rows.retain(|row| row.id != id),
+            Err(why) => runtime.note_waiting_message(why),
+        }
+        // Also drops the answer to a question asked before this.
+        self.read_waiting_work_of(target)
     }
 
     pub(super) fn waiting_work_read(&mut self, answers: Vec<Answer>) {

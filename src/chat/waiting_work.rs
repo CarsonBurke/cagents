@@ -1,6 +1,21 @@
 //! What others gave an agent that its provider has yet to be given: the
 //! prompts another agent or the CLI queued, for the queue of its conversation.
 use super::{Deserialize, Serialize};
+use crate::model::TerminalId;
+
+/// What a window asks about the work that waits for the agent of a chat.
+/// Either is answered with what waits then.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Request {
+    Read(TerminalId),
+    /// The person drops the [`Entry`] of this ID, which then never goes to
+    /// the agent. Whoever gave it can see that.
+    Remove {
+        chat: TerminalId,
+        id: uuid::Uuid,
+    },
+}
 
 /// The bytes of a prompt that are sent, which is more than a row shows.
 pub const TEXT_BYTES: usize = 2048;
@@ -19,7 +34,7 @@ pub struct Entry {
     #[serde(default)]
     pub waits: For,
     /// Whether it also waits for what the person has queued in the
-    /// conversation itself, as a message does and a prompt does not.
+    /// conversation itself, as a message does, and whatever is behind one.
     #[serde(default)]
     pub after_person: bool,
 }
@@ -65,5 +80,17 @@ mod tests {
         assert_eq!(entry.waits, For::Turn);
         assert_eq!(entry.files, 0);
         assert!(!entry.after_person);
+    }
+
+    #[test]
+    fn a_removal_keeps_its_form() {
+        let id = uuid::Uuid::from_u128(2);
+        let request = Request::Remove {
+            chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+            id,
+        };
+        let json = r#"{"remove":{"chat":"00000000-0000-0000-0000-000000000001","id":"00000000-0000-0000-0000-000000000002"}}"#;
+        assert_eq!(serde_json::to_string(&request).unwrap(), json);
+        assert_eq!(serde_json::from_str::<Request>(json).unwrap(), request);
     }
 }

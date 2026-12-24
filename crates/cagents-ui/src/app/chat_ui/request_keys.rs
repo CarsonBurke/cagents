@@ -954,9 +954,11 @@ mod tests {
     /// The row pressed goes, and the composer has the keyboard next.
     #[test]
     fn a_key_that_empties_the_queue_sends_no_draft() {
-        let presses: [fn(Target) -> Action; 2] = [Action::SendQueuedNow, |target| {
-            Action::RemoveQueued(target, QueueEntry::Provider("gone".into()))
-        }];
+        let presses: [fn(Target) -> Action; 3] = [
+            Action::SendQueuedNow,
+            |target| Action::RemoveQueued(target, QueueEntry::Provider("gone".into())),
+            |target| Action::RemoveWaitingWork(target, uuid::Uuid::nil()),
+        ];
         for pressed in presses {
             let mut chat = Chat::asked(&[]);
             assert!(!chat.runtime().composer_keys_rest());

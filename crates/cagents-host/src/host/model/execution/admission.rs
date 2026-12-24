@@ -10,7 +10,8 @@ use super::super::{
 use super::{
     Registry, SCHEDULED, Settler, UNACKNOWLEDGED_INTERRUPTION, UNSENT, UNVERIFIED_BEHIND,
     active_run, advance_agent_run_in, channel_open, decode, encode, is_live_agent, limits,
-    pin_agent_directory_in, read_agent, require_checkout, require_placement, saved_conversation,
+    pin_agent_directory_in, read_agent, read_agent_run, require_checkout, require_placement,
+    run_is_unsent, saved_conversation,
 };
 use crate::{
     agent_execution::{
@@ -675,6 +676,46 @@ impl Registry {
             });
         }
         Ok(waiting)
+    }
+
+    /// Ends `run`, one of `agent`'s [`Self::waiting_agent_runs`], for good
+    /// and for the reason `why`, as the person dropped it. Returns it, or
+    /// `None` where it may have gone to the provider. `undelivered` is
+    /// whether the dispatcher that claimed it is known to hold its prompt back.
+    pub(in crate::host) fn drop_waiting_run(
+        &mut self,
+        agent: AgentId,
+        run: RunId,
+        undelivered: bool,
+        why: &str,
+        now_ms: u64,
+    ) -> Result<Option<WaitingRun>, String> {
+        let Some(waiting) = self
+            .waiting_agent_runs(agent)?
+            .into_iter()
+            .find(|waiting| waiting.id == run)
+        else {
+            return Ok(None);
+        };
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        if !undelivered && !run_is_unsent(&tx, run)? {
+            return Ok(None);
+        }
+        mailbox::read_run_message_in(&tx, run)?;
+        let dropped = Update::Finished {
+            state: State::Cancelled,
+            result: ResultSummary {
+                diagnostic: Some(why.into()),
+                ..Default::default()
+            },
+        };
+        let revision = read_agent_run(&tx, run)?.revision;
+        advance_agent_run_in(&tx, run, revision, dropped, now_ms, Settler::PutAway)?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(Some(waiting))
     }
 }
 

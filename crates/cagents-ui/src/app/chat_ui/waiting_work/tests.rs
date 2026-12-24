@@ -66,8 +66,46 @@ fn a_long_sender_and_message_stay_within_a_row() {
 #[test]
 fn an_unanswered_question_lists_nothing() {
     assert!(answered(Ok(None)).is_empty());
-    assert!(answered(Err(crate::control::ControlError::ConnectionClosed)).is_empty());
+    assert!(answered(Err(ControlError::ConnectionClosed)).is_empty());
     assert_eq!(answered(Ok(Some(vec![entry(None, "Go on")]))).len(), 1);
+}
+
+/// A row's Remove takes it away once the daemon has dropped it, and says why
+/// where it couldn't.
+#[test]
+fn a_removed_row_leaves_and_a_refusal_is_told() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, None);
+    let target = chat_runtime(&app, card).target;
+    let waiting = Waiting::of(vec![
+        entry(titled("Lead"), "First"),
+        entry(titled("Lead"), "Second"),
+    ]);
+    let [first, second] = [waiting.rows[0].id, waiting.rows[1].id];
+    app.chat_runtime_mut(target).unwrap().waiting_work = waiting;
+    let shown = |app: &Cagents| {
+        let waiting = &chat_runtime(app, card).waiting_work;
+        waiting.rows().iter().map(|row| row.id).collect::<Vec<_>>()
+    };
+
+    drop(app.handle_chat_ui(Action::RemoveWaitingWork(target, first)));
+    assert_eq!(shown(&app), [first, second], "it stays until it is dropped");
+    assert!(chat_runtime(&app, card).waiting_work.is_leaving(first));
+    drop(app.handle_chat_ui(Action::WaitingWorkRemoved(target, first, Ok(()))));
+    assert_eq!(shown(&app), [second]);
+    assert_eq!(chat_runtime(&app, card).composer_note(), None);
+
+    drop(app.handle_chat_ui(Action::RemoveWaitingWork(target, second)));
+    let why = "That message was already sent to the agent, so it can't be removed.";
+    let refused = removed(Err(ControlError::Remote {
+        code: crate::terminal_ipc::ProtocolErrorCode::InvalidRequest,
+        message: why.into(),
+        retryable: false,
+    }));
+    drop(app.handle_chat_ui(Action::WaitingWorkRemoved(target, second, refused)));
+    assert_eq!(shown(&app), [second]);
+    assert!(!chat_runtime(&app, card).waiting_work.is_leaving(second));
+    assert_eq!(chat_runtime(&app, card).composer_note(), Some(why));
 }
 
 /// Two reads can finish out of order; the queue shows what the later found.

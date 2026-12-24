@@ -61,7 +61,7 @@ impl Action {
             Self::Quote(..) => "nothing was quoted",
             Self::Interrupt(_) => "nothing was stopped",
             Self::TakeBackQueued(..) | Self::TakeBackAllQueued(_) => "nothing was taken back",
-            Self::RemoveQueued(..) => "the message wasn't removed",
+            Self::RemoveQueued(..) | Self::RemoveWaitingWork(..) => "the message wasn't removed",
             Self::SendQueuedNow(_) => "the waiting messages weren't sent",
             Self::Answer(_) | Self::RefuseRequest(..) | Self::AskForChangesWithDraft(_) => {
                 "your answer wasn't sent"

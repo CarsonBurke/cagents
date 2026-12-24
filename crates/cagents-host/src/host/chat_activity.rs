@@ -12,7 +12,7 @@ use crate::{
     },
     automations::RelatedAutomations,
     chat::waiting_work::{Entry, Sender, TEXT_BYTES},
-    model::TerminalId,
+    model::{RunId, TerminalId},
     terminal_ipc::{ProtocolError, ProtocolErrorCode},
 };
 
@@ -136,6 +136,39 @@ pub(super) fn automations(
         .map_err(failed)
 }
 
+/// Refuses a connection that acts for a session, here or on a linked
+/// computer.
+fn persons_own(host: &SharedHost, client: ClientId) -> Result<(), ProtocolError> {
+    if agent_execution::terminals::acting_for(host, client).is_some() {
+        return Err(denied(
+            "Only the person can read or change what waits for a conversation",
+        ));
+    }
+    Ok(())
+}
+
+/// Drops the entry `id` of [`waiting_work`] for the person, and says what
+/// waits then.
+pub(super) fn remove_waiting_work(
+    host: &SharedHost,
+    client: ClientId,
+    chat: TerminalId,
+    id: uuid::Uuid,
+) -> Result<Vec<Entry>, ProtocolError> {
+    persons_own(host, client)?;
+    let agent = agent_execution::registry(host)
+        .and_then(|registry| {
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .agent_for_session(chat)
+        })
+        .map_err(failed)?
+        .ok_or_else(|| failed(agent_execution::LEFT_THE_QUEUE))?;
+    agent_execution::remove_waiting(host, &agent, RunId::from_uuid(id)).map_err(failed)?;
+    waiting_work(host, client, chat)
+}
+
 /// What others gave the agent of `chat` that its provider has yet to be
 /// given, in the order it goes. For the person alone: it quotes what other
 /// sessions wrote.
@@ -144,11 +177,7 @@ pub(super) fn waiting_work(
     client: ClientId,
     chat: TerminalId,
 ) -> Result<Vec<Entry>, ProtocolError> {
-    if agent_execution::terminals::acting_for(host, client).is_some() {
-        return Err(denied(
-            "Only the person can read what waits for a conversation",
-        ));
-    }
+    persons_own(host, client)?;
     let registry = agent_execution::registry(host).map_err(failed)?;
     let (agent, runs) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -165,10 +194,12 @@ pub(super) fn waiting_work(
     let live = agent_execution::live_sessions(host);
     let store = registry.lock().unwrap_or_else(|p| p.into_inner());
     let mut entries = Vec::with_capacity(runs.len());
+    // The courier lets what the person wrote go before any message, which
+    // whatever is behind the message then waits for too.
+    let mut after_person = false;
     for run in runs {
         let message = run.key.strip_prefix(MESSAGE_RUN_KEY);
-        // The courier lets what the person wrote go before any message.
-        let after_person = message.is_some();
+        after_person |= message.is_some();
         let (from, mut text) = if let Some(id) = message {
             let id = id
                 .parse()

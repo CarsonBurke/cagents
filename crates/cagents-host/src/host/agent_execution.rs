@@ -1923,6 +1923,61 @@ fn withdraw_undelivered(
 
 const UNDELIVERED_CANCELLATION: &str = "Cancelled before the provider received the prompt";
 const WITHDRAWN: &str = "Withdrawn by an interrupt before it was sent";
+const REMOVED: &str = "The person removed it from the chat's queue before it was sent";
+pub(super) const LEFT_THE_QUEUE: &str = "That message has left the queue, so it can't be removed.";
+
+/// Drops `run`, which waits for `agent`, as the person asked from the chat's
+/// queue. It never goes to the provider, and whoever gave it can see why: the
+/// run says [`REMOVED`], and the sender of a message is told. An error says
+/// why it can't be dropped.
+pub(super) fn remove_waiting(
+    host: &SharedHost,
+    agent: &crate::agent_execution::Agent,
+    run: RunId,
+) -> Result<(), String> {
+    let registry = registry(host)?;
+    let gate = agent_gate(host, agent.id);
+    let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
+    // Its dispatcher then finds the claim withdrawn, as after
+    // `withdraw_undelivered`.
+    let claim = dispatch
+        .as_mut()
+        .filter(|claim| claim.run == run && claim.admission.is_some());
+    let removed = {
+        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        match registry.drop_waiting_run(agent.id, run, claim.is_some(), REMOVED, now())? {
+            Some(removed) => removed,
+            None => {
+                let sent = registry.agent_run(run).is_ok_and(|run| {
+                    run.agent == agent.id
+                        && (run.provider_key.is_some() || !run.state.is_terminal())
+                });
+                return Err(if sent {
+                    "That message was already sent to the agent, so it can't be removed."
+                } else {
+                    LEFT_THE_QUEUE
+                }
+                .into());
+            }
+        }
+    };
+    if let Some(claim) = claim {
+        claim.admission = None;
+    }
+    drop(dispatch);
+    announce(host, &registry);
+    if let Some(message) = removed
+        .key
+        .strip_prefix(crate::agent_execution::MESSAGE_RUN_KEY)
+        .and_then(|id| id.parse().ok())
+        && let Err(error) = mailbox::tell_removed(&registry, agent, message)
+    {
+        tracing::warn!(%error, %run, "the sender of a removed message could not be told");
+    }
+    // Something may have waited behind it.
+    mailbox::wake(host);
+    Ok(())
+}
 
 /// Waits, without the agent's gate, until a bound provider can take its
 /// first prompt.

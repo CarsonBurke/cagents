@@ -10075,6 +10075,17 @@ fn deliver(host: &SharedHost, to: String, body: &str) -> crate::agent_execution:
 /// Leaves the agent a message from cagents itself, for the courier to hand
 /// over.
 fn cagents_says(host: &SharedHost, agent: AgentId) -> crate::model::MessageId {
+    let from = crate::agent_execution::mailbox::Party::cagents();
+    leaves_message(host, agent, from, "Pull request #7 conflicts with main")
+}
+
+/// Leaves the agent a message of `from`'s, for the courier to hand over.
+fn leaves_message(
+    host: &SharedHost,
+    agent: AgentId,
+    from: crate::agent_execution::mailbox::Party,
+    body: &str,
+) -> crate::model::MessageId {
     use crate::agent_execution::mailbox::{Message, Party, State as Delivery};
     let registry = registry(host).unwrap();
     let mut registry = registry.lock().unwrap();
@@ -10082,13 +10093,13 @@ fn cagents_says(host: &SharedHost, agent: AgentId) -> crate::model::MessageId {
     let lineage = registry.session_lineage(session).unwrap();
     let message = Message {
         id: crate::model::MessageId::new(),
-        from: Party::cagents(),
+        from,
         to: Party {
             lineage: Some(lineage.unwrap_or(crate::agent_execution::Lineage(session))),
             ..Party::user()
         },
         reply_to: None,
-        body: "Pull request #7 conflicts with main".into(),
+        body: body.into(),
         wait_until_ms: None,
         state: Delivery::Pending,
         created_ms: now(),
@@ -11826,20 +11837,20 @@ fn the_persons_stop_keeps_what_others_queued() {
         || waiting_work(&host, agent).is_empty(),
         "the run at work still reads as waiting",
     );
-    let queued = queue_in_order(&host, &request, agent, &[1, 2]);
+    let queued = queue_in_order(&host, &request, agent, &[1, 2, 3]);
     let courier = mailbox::Courier::start(&host).unwrap();
     courier.wake_and_wait_for_scan();
     let waiting = waiting_work(&host, agent);
     let ids: Vec<_> = waiting.iter().map(|entry| entry.id).collect();
     let runs: Vec<_> = queued.iter().map(|run| run.as_uuid()).collect();
     assert_eq!(ids, runs);
-    // The first is a prompt and the second a message, which lets what the
-    // person wrote in the chat go first.
+    // The second is a message, which lets what the person wrote in the chat
+    // go first. The prompt behind it then waits for that too.
     let after: Vec<_> = waiting.iter().map(|entry| entry.after_person).collect();
-    assert_eq!(after, [false, true]);
-    for (entry, text) in waiting.iter().zip(["QUEUE_ORDER_1", "QUEUE_ORDER_2"]) {
+    assert_eq!(after, [false, true, true]);
+    for (entry, order) in waiting.iter().zip(1..) {
         // The message as it was written, without the frame its run has.
-        assert_eq!(entry.text, text);
+        assert_eq!(entry.text, format!("QUEUE_ORDER_{order}"));
         assert_eq!(entry.from, Some(Sender::Person));
         assert_eq!((entry.files, entry.waits), (0, For::Turn));
     }
@@ -11869,9 +11880,149 @@ fn the_persons_stop_keeps_what_others_queued() {
     for run in queued {
         assert_eq!(settled(&host, run).state, State::Succeeded);
     }
-    assert_eq!(provider_order(root), [1, 2]);
+    assert_eq!(provider_order(root), [1, 2, 3]);
     assert!(waiting_work(&host, agent).is_empty());
     drop(courier);
+}
+
+/// The person at `client` removes `run` from the queue of `agent`'s chat.
+fn remove_waiting_work(
+    host: &SharedHost,
+    client: u64,
+    agent: AgentId,
+    run: RunId,
+) -> Result<Vec<RunId>, crate::terminal_ipc::ProtocolError> {
+    let chat = chat_of(host, agent);
+    crate::host::chat_activity::remove_waiting_work(host, client, chat, run.as_uuid()).map(|left| {
+        left.iter()
+            .map(|entry| RunId::from_uuid(entry.id))
+            .collect()
+    })
+}
+
+/// What the person removes from the chat's queue never goes to the agent, nor
+/// comes back as a message, and whoever gave it can see so. The rest goes on.
+#[test]
+fn what_the_person_removes_from_the_queue_never_goes() {
+    use crate::{
+        agent_execution::{
+            Lineage,
+            mailbox::{Inbox, Party, State as Delivery},
+        },
+        terminal_ipc::ProtocolErrorCode,
+    };
+    if isolated("what_the_person_removes_from_the_queue_never_goes").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let _chats = records_chats(&host, root);
+    let first = busy_agent(&host, request.clone(), root);
+    let agent = first.agent.id;
+    eventually(
+        || waiting_work(&host, agent).is_empty(),
+        "the run at work still reads as waiting",
+    );
+    let prompt = queue_in_order(&host, &request, agent, &[1])[0];
+    let lead = Party {
+        lineage: Some(Lineage(TerminalId::new())),
+        title: Some("Lead".into()),
+        ..Party::user()
+    };
+    let message = leaves_message(&host, agent, lead.clone(), "QUEUE_ORDER_2");
+    let courier = mailbox::Courier::start(&host).unwrap();
+    courier.wake_and_wait_for_scan();
+    let kept = queue_in_order(&host, &request, agent, &[3])[0];
+    let waiting: Vec<_> = waiting_work(&host, agent)
+        .iter()
+        .map(|entry| RunId::from_uuid(entry.id))
+        .collect();
+    let [_, given, _] = waiting[..] else {
+        panic!("a prompt, a message and a prompt wait: {waiting:?}");
+    };
+    assert_eq!(waiting, [prompt, given, kept]);
+
+    let session = 52;
+    host.client_standing()
+        .lock()
+        .agent_clients
+        .insert(session, Lineage(TerminalId::new()));
+    let refused = remove_waiting_work(&host, session, agent, prompt).unwrap_err();
+    assert_eq!(refused.code, ProtocolErrorCode::PermissionDenied);
+    let sent = remove_waiting_work(&host, 17, agent, first.run.id).unwrap_err();
+    assert!(sent.message.contains("already sent"), "{sent:?}");
+    assert_eq!(
+        waiting_work(&host, agent).len(),
+        3,
+        "a refusal drops nothing"
+    );
+
+    assert_eq!(
+        remove_waiting_work(&host, 17, agent, prompt).unwrap(),
+        [given, kept]
+    );
+    assert_eq!(
+        remove_waiting_work(&host, 17, agent, given).unwrap(),
+        [kept]
+    );
+    let gone = remove_waiting_work(&host, 17, agent, given).unwrap_err();
+    assert_eq!(gone.message, LEFT_THE_QUEUE);
+    courier.wake_and_wait_for_scan();
+    assert_eq!(waiting_work(&host, agent).len(), 1, "it came back");
+    for run in [prompt, given] {
+        let run = settled(&host, run);
+        assert_eq!(run.state, State::Cancelled);
+        assert_eq!(run.result.diagnostic.as_deref(), Some(REMOVED));
+    }
+    {
+        let registry = registry(&host).unwrap();
+        let registry = registry.lock().unwrap();
+        assert_eq!(
+            registry.message(message).unwrap().unwrap().state,
+            Delivery::Read
+        );
+        let replies = Inbox {
+            all: false,
+            replies_to: Some(message),
+        };
+        let told = registry.peek_messages(lead.lineage, &replies).unwrap();
+        let [told] = &told[..] else {
+            panic!("its sender is told once: {told:?}");
+        };
+        assert!(told.from.is_cagents());
+        assert!(told.body.contains("removed your message"), "{}", told.body);
+    }
+
+    std::fs::write(root.join("cleanup-release"), "").unwrap();
+    assert_eq!(settled(&host, kept).state, State::Succeeded);
+    assert_eq!(provider_order(root), [3]);
+    drop(courier);
+}
+
+/// A run whose provider is still starting has gone nowhere yet, so it can be
+/// removed too.
+#[test]
+fn the_person_removes_what_a_starting_provider_was_to_get() {
+    if isolated("the_person_removes_what_a_starting_provider_was_to_get").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    hold_provider_initialization(root);
+    let accepted = submit(&host, &Authority::default(), request).unwrap();
+    await_undelivered(&host, &accepted);
+    let agent = accepted.agent.id;
+    let left = remove_waiting_work(&host, 17, agent, accepted.run.id).unwrap();
+    assert!(left.is_empty(), "{left:?}");
+    std::fs::write(root.join("initialize-release"), "").unwrap();
+    eventually(
+        || agent_gate(&host, agent).lock().unwrap().is_none(),
+        "its dispatcher never gave up",
+    );
+    let removed = settled(&host, accepted.run.id);
+    assert_eq!(removed.state, State::Cancelled);
+    assert_eq!(removed.result.diagnostic.as_deref(), Some(REMOVED));
+    assert_eq!(prompts(root), 0);
 }
 
 /// An agent's own prompt to one it started names it, and what cagents wrote

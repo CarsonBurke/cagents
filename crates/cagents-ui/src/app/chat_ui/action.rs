@@ -490,6 +490,10 @@ pub enum Action {
     /// it again.
     ToggleQueue(Target),
     RemoveQueued(Target, QueueEntry),
+    /// Drops what another agent or the CLI queued for this chat's agent.
+    RemoveWaitingWork(Target, uuid::Uuid),
+    /// What the daemon said of that, or why it wasn't dropped.
+    WaitingWorkRemoved(Target, uuid::Uuid, Result<(), String>),
     /// Hands everything the provider holds queued to the running turn now,
     /// without stopping its subagents.
     SendQueuedNow(Target),
@@ -1149,6 +1153,8 @@ impl Action {
             Self::TakeBackAllQueued(..) => "TakeBackAllQueued",
             Self::ToggleQueue(..) => "ToggleQueue",
             Self::RemoveQueued(..) => "RemoveQueued",
+            Self::RemoveWaitingWork(..) => "RemoveWaitingWork",
+            Self::WaitingWorkRemoved(..) => "WaitingWorkRemoved",
             Self::SendQueuedNow(..) => "SendQueuedNow",
             Self::DismissRestoredWaiting(..) => "DismissRestoredWaiting",
             Self::DismissComposerNote(..) => "DismissComposerNote",
@@ -1535,6 +1541,7 @@ impl Action {
             | Self::TakeBackAllQueued(target)
             | Self::ToggleQueue(target)
             | Self::RemoveQueued(target, _)
+            | Self::RemoveWaitingWork(target, _)
             | Self::SendQueuedNow(target)
             | Self::Model(target, _)
             | Self::Reasoning(target, _, _)

@@ -80,6 +80,23 @@ pub(super) fn return_run_message_in(
     .map_err(Into::into)
 }
 
+/// Counts the message `run` was made of as read, in the transaction that ends
+/// the run for good: [`return_run_message_in`] then returns it to no queue.
+pub(super) fn read_run_message_in(
+    db: &Connection,
+    run: crate::model::RunId,
+) -> Result<(), super::ExecutionError> {
+    db.execute(
+        "UPDATE messages SET state = 'read'
+         WHERE state = 'delivered' AND delivery_claim IS NULL AND id = (
+             SELECT substr(idempotency_key, length(?2) + 1) FROM agent_runs
+             WHERE id = ?1 AND substr(idempotency_key, 1, length(?2)) = ?2)",
+        params![run.to_string(), MESSAGE_RUN_KEY],
+    )
+    .map(|_| ())
+    .map_err(Into::into)
+}
+
 /// Marks message `?1` read by session `?2` at `?3`. One still pending is
 /// settled by the read; one already handed to a conversation keeps where and
 /// when it was given, and is read there: should that hand-over be refused

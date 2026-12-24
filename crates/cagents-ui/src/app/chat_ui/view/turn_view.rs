@@ -1824,8 +1824,8 @@ impl Runtime {
                 ],
             });
         }
-        // What others gave the agent is not the reader's to change, and has no
-        // place in the order of what is.
+        // What others gave the agent is the reader's to drop but not to
+        // change, and has no place in the order of what is.
         let own = rows.len();
         let own_wait = rows.iter().any(|row| row.timing.turn() == Some(1));
         for waiting in self.waiting_work.rows() {
@@ -1847,7 +1847,13 @@ impl Runtime {
                 full: &waiting.text,
                 attachments: &[],
                 copy: None,
-                controls: Vec::new(),
+                controls: vec![control(
+                    Icon::Close,
+                    "Remove from the queue",
+                    "Remove from the queue",
+                    Action::RemoveWaitingWork(target, waiting.id),
+                    !transitioning && !self.waiting_work.is_leaving(waiting.id),
+                )],
             });
         }
         debug_assert_eq!(rows.is_empty(), self.queue_is_empty());
@@ -2019,7 +2025,7 @@ impl Runtime {
                 let waits = row.timing.waits();
                 place += usize::from(waits);
                 let says = match row.timing {
-                    _ if theirs => waits,
+                    _ if theirs => true,
                     QueueTiming::Unconfirmed(_) => true,
                     // Beside others that still wait, it says it does not.
                     QueueTiming::WithAgent => first.is_some(),

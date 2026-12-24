@@ -16277,9 +16277,9 @@ fn lead() -> Option<Sender> {
 }
 
 /// What another agent queued is a line of the queue which says whose it is
-/// and what it waits for. The person can't change it.
+/// and what it waits for. The person can drop it, not change it.
 #[test]
-fn what_others_sent_names_its_sender_and_offers_no_edit() {
+fn what_others_sent_names_its_sender_and_can_only_be_removed() {
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
     assert!(runtime.queue_is_empty());
     runtime.waiting_work = waiting_on([(lead(), "Check the build")]);
@@ -16296,8 +16296,12 @@ fn what_others_sent_names_its_sender_and_offers_no_edit() {
             names.iter().any(|name| name.starts_with(expected)),
             "{expected} in {names:?}"
         );
-        for control in ["Take back to edit", "Remove from the queue", "Send now"] {
-            assert!(!names.iter().any(|name| name == control), "{names:?}");
+        for (control, there) in [
+            ("Remove from the queue", true),
+            ("Take back to edit", false),
+            ("Send now", false),
+        ] {
+            assert_eq!(names.iter().any(|name| name == control), there, "{names:?}");
         }
     };
     says(&runtime, "Sending…");
