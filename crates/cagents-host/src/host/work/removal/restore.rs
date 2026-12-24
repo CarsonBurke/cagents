@@ -87,11 +87,15 @@ fn origin(
     if !names_snapshot(snapshot) {
         return Err(format!("{snapshot} is not the name of a snapshot"));
     }
+    // `git show` reads the files of a commit with several parents even without
+    // printing a patch, so one damaged file would hide all of the snapshot.
     let shown = read(
         repository,
         &[
-            "show",
+            "log",
+            "--no-walk",
             "--no-patch",
+            "--no-diff-merges",
             "--no-show-signature",
             "--format=%P%x00%s%x00%(trailers:key=Cagents-Worktree,valueonly,separator=%x00)",
             snapshot,
