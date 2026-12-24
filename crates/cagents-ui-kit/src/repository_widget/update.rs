@@ -590,10 +590,7 @@ impl RepositoryRuntime {
                     {
                         document.history = retained.history;
                         document.saved_history_revision = document.history.revision();
-                        // The history is of a buffer that held the file.
-                        if let Some(basis) = document.history.basis() {
-                            document.file_basis = basis.clone();
-                        }
+                        document.file_basis = retained.file_basis;
                     }
                     if opening && let Some(unsaved) = unsaved {
                         let edits = document.recover_unsaved(unsaved);
@@ -1463,7 +1460,9 @@ impl RepositoryRuntime {
                             document.disk_hash = content_hash;
                             document.saved_history_revision = ticket.history_revision;
                             document.saved_snapshot = ticket.snapshot_source;
-                            document.file_holds(ticket.basis);
+                            if let Some(basis) = ticket.basis {
+                                basis.choose_over(&document.file_basis);
+                            }
                             document.refresh_dirty();
                             // With the text safe where it came from, the
                             // reader's link is followed to where it leads.

@@ -393,6 +393,7 @@ impl RepositoryRuntime {
             document.disk_revision(),
             FileHistory {
                 history: std::mem::take(&mut document.history),
+                file_basis: document.file_basis.clone(),
                 line_layout: document.history_line_layout(),
             },
         );

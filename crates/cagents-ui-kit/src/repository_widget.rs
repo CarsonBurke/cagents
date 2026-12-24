@@ -1486,9 +1486,9 @@ struct EditorDocument {
     disk_version: Option<DiskVersion>,
     /// Why the file can't be read, while the buffer keeps its text.
     disk_problem: Option<DiskProblem>,
-    /// What the text the file holds was made from: the version last read into
-    /// the buffer, or what the text the reader last saved or chose was made
-    /// from. Text made from an earlier version is older than the file.
+    /// The newest version of the file the buffer took, or the reader chose
+    /// their text over. Text made from an earlier one is older than the file
+    /// until the reader chooses it over this one.
     file_basis: Arc<Basis>,
     /// The copy kept of the unsaved text, while no file is about to hold it.
     unsaved_copy: crate::editor::unsaved::UnsavedCopy,

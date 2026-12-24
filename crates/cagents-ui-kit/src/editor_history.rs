@@ -27,7 +27,7 @@
 use std::collections::VecDeque;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -174,13 +174,16 @@ pub trait EditBuffer<E = ()> {
 /// version of the text it edits, until the text is taken from the file again.
 ///
 /// Versions are in the order they were read, so text made from an earlier one
-/// than what the file holds is recognized as older whichever way the buffer
+/// than the file's newest is recognized as older whichever way the buffer
 /// comes to it.
 #[derive(Debug)]
 pub struct Basis {
     order: u64,
     disk: blake3::Hash,
-    recovered: AtomicBool,
+    recovered: bool,
+    /// The newest version the reader chose text made from this one over, or
+    /// zero.
+    chosen_over: AtomicU64,
 }
 
 impl Basis {
@@ -196,11 +199,12 @@ impl Basis {
     }
 
     fn new(disk: blake3::Hash, recovered: bool) -> Arc<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         Arc::new(Self {
             order: NEXT.fetch_add(1, Ordering::Relaxed),
             disk,
-            recovered: AtomicBool::new(recovered),
+            recovered,
+            chosen_over: AtomicU64::new(0),
         })
     }
 
@@ -208,19 +212,21 @@ impl Basis {
         self.disk
     }
 
-    pub fn precedes(&self, other: &Self) -> bool {
-        self.order < other.order
+    /// Whether text made from it is older than the file, whose newest version
+    /// is `file`, and the reader has not chosen such text over that one.
+    pub fn is_older_than(&self, file: &Self) -> bool {
+        self.order.max(self.chosen_over.load(Ordering::Relaxed)) < file.order
+    }
+
+    /// The reader chose text made from it over the version `file`.
+    pub fn choose_over(&self, file: &Self) {
+        self.chosen_over.fetch_max(file.order, Ordering::Relaxed);
     }
 
     /// Whether the edits made to it were left behind by a window, and the
-    /// reader has not chosen them.
+    /// reader has never chosen them.
     pub fn is_recovered(&self) -> bool {
-        self.recovered.load(Ordering::Relaxed)
-    }
-
-    /// The reader chose text made from it.
-    pub fn choose(&self) {
-        self.recovered.store(false, Ordering::Relaxed);
+        self.recovered && self.chosen_over.load(Ordering::Relaxed) == 0
     }
 }
 
@@ -1208,7 +1214,18 @@ mod tests {
         while history.redo(&mut model) == Replay::Applied {
             assert_eq!(history.basis(), expected.next());
         }
-        assert!(first.precedes(&second) && !second.precedes(&first));
+    }
+
+    #[test]
+    fn text_is_older_until_it_is_chosen_over_the_newest_version() {
+        let [first, second, third] =
+            ["1", "2", "3"].map(|text| Basis::read(blake3::hash(text.as_bytes())));
+        assert!(first.is_older_than(&second) && !second.is_older_than(&first));
+        assert!(!first.is_older_than(&first));
+        first.choose_over(&second);
+        assert!(!first.is_older_than(&second));
+        assert!(first.is_older_than(&third));
+        assert!(second.is_older_than(&third));
     }
 
     #[test]

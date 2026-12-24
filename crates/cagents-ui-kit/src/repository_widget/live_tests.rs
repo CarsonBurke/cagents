@@ -1006,6 +1006,49 @@ async fn text_older_than_the_file_is_always_asked_about() {
             (Discard, "v2", QUIET),
             (Undo, "own", ASKS),
         ],
+        // An agent puts back the text on screen, which makes the redone one
+        // older.
+        &[
+            (Agent("v2"), "v2", QUIET),
+            (Agent("v3"), "v3", QUIET),
+            (Undo, "v2", ASKS),
+            (Agent("v2"), "v2", QUIET),
+            (Redo, "v3", ASKS),
+            (Undo, "v2", QUIET),
+            (Undo, "v1", ASKS),
+        ],
+        // Choosing one version chooses none in between.
+        &[
+            (Agent("v2"), "v2", QUIET),
+            (Agent("v3"), "v3", QUIET),
+            (Undo, "v2", ASKS),
+            (Undo, "v1", ASKS),
+            (Keep, "v1", QUIET),
+            (Redo, "v2", ASKS),
+            (Redo, "v3", QUIET),
+            (Undo, "v2", ASKS),
+            (Undo, "v1", QUIET),
+        ],
+        // A choice lasts until the file changes again.
+        &[
+            (Agent("v2"), "v2", QUIET),
+            (Undo, "v1", ASKS),
+            (Save, "v1", QUIET),
+            (Redo, "v2", QUIET),
+            (Save, "v2", QUIET),
+            (Undo, "v1", QUIET),
+            (Save, "v1", QUIET),
+            (Agent("v3"), "v3", QUIET),
+            (Undo, "v1", ASKS),
+        ],
+        // Edits dropped while the file stayed the same are no older than it.
+        &[
+            (Type("own"), "own", QUIET),
+            (Discard, "v1", QUIET),
+            (Undo, "own", QUIET),
+            (Reload, "v1", QUIET),
+            (Undo, "own", QUIET),
+        ],
         // Nothing is asked about edits the reader kept from the start.
         &[
             (Type("own"), "own", QUIET),
@@ -1071,11 +1114,20 @@ async fn text_older_than_the_file_is_always_asked_about() {
             (Undo, "v1", QUIET),
             (Undo, "mine", ASKS),
         ],
+        &[
+            (Reload, "v1", QUIET),
+            (Undo, "mine", ASKS),
+            (Undo, "v1", QUIET),
+            (Type("own"), "own", QUIET),
+            (Type("more"), "more", QUIET),
+            (Undo, "own", QUIET),
+            (Undo, "v1", QUIET),
+        ],
         // Typed back to the file's text by hand.
         &[
             (Undo, "v1", QUIET),
             (Redo, "mine", ASKS),
-            (Type("v1"), "v1", ASKS),
+            (Type("v1"), "v1", QUIET),
             (Undo, "mine", ASKS),
             (Refused, "mine", ASKS),
         ],

@@ -652,10 +652,11 @@ impl EditorDocument {
     }
 
     pub(super) fn refresh_dirty(&mut self) {
-        self.dirty = self.history.revision() != self.saved_history_revision;
-        if self.dirty && self.content.text_snapshot().same_text(&self.saved_snapshot) {
-            // Signature inequality is constant-time on ordinary edits. Only
-            // a possible return to the saved bytes pays for exact equality.
+        // Signature inequality is constant-time on ordinary edits. Only a
+        // possible return to the saved bytes pays for exact equality.
+        self.dirty = self.history.revision() != self.saved_history_revision
+            && !self.content.text_snapshot().same_text(&self.saved_snapshot);
+        if !self.dirty {
             self.hold_saved_text();
         }
         self.settle_unsaved_copy();
@@ -670,6 +671,24 @@ impl EditorDocument {
         if self.made_from_older().is_some() {
             self.history.set_basis(self.file_basis.clone());
         }
+        self.settle_question();
+    }
+
+    /// Withdraws a question about the buffer's text and the file as last
+    /// read, once the one is no longer older than the other.
+    fn settle_question(&mut self) {
+        if self
+            .disk_version
+            .as_ref()
+            .is_some_and(|version| version.is_baseline() && version.disk_hash == self.disk_hash)
+        {
+            if self.disk_problem.is_some() {
+                // The file still can't be read, which is said on its own.
+                self.disk_version = None;
+            } else {
+                self.resolve_disk_state();
+            }
+        }
     }
 
     /// Gives up the copy of the unsaved text once there is none.
@@ -680,12 +699,12 @@ impl EditorDocument {
     }
 
     /// The version the buffer's text was made from, if the file has moved on
-    /// from it.
+    /// from it and the reader has not chosen the text.
     fn made_from_older(&self) -> Option<&Basis> {
         self.history
             .basis()
             .map(Arc::as_ref)
-            .filter(|basis| basis.precedes(&self.file_basis))
+            .filter(|basis| basis.is_older_than(&self.file_basis))
     }
 
     /// How the buffer came to hold unsaved text older than the file, which
@@ -705,12 +724,12 @@ impl EditorDocument {
         self.made_from_older().map_or(self.disk_hash, Basis::disk)
     }
 
-    /// The file holds, or by the reader's choice is to hold, text made from
-    /// `basis`.
-    pub(super) fn file_holds(&mut self, basis: Option<Arc<Basis>>) {
-        if let Some(basis) = basis {
-            basis.choose();
-            self.file_basis = basis;
+    /// The file was read, or its last read is now taken account of, and has
+    /// the hash `disk_hash`.
+    fn file_read(&mut self, disk_hash: blake3::Hash) {
+        if self.disk_hash != disk_hash {
+            self.disk_hash = disk_hash;
+            self.file_basis = Basis::read(disk_hash);
         }
     }
 
@@ -810,14 +829,9 @@ impl EditorDocument {
         }
         if self.older_than_file().is_some() {
             self.ask_if_older();
-        } else if (was_older || !self.dirty)
-            && self
-                .disk_version
-                .as_ref()
-                .is_some_and(|version| version.is_baseline() && version.disk_hash == self.disk_hash)
-        {
-            // The buffer holds the file's text again, or edits of it.
-            self.resolve_disk_state();
+        } else if was_older {
+            // The buffer holds edits of the file again.
+            self.settle_question();
         }
         Some(edits)
     }
@@ -855,8 +869,7 @@ impl EditorDocument {
     ) -> Vec<Option<LspTextEdit>> {
         self.closers = Default::default();
         self.saved_text = text;
-        self.disk_hash = disk_hash;
-        let replaced = self.history.revision();
+        self.file_read(disk_hash);
         let edits = self.replace_with_saved_text();
         // The file's own lines may now show another indentation.
         self.forget_indentation();
@@ -866,13 +879,7 @@ impl EditorDocument {
         self.settle_unsaved_copy();
         self.durability_warning = None;
         self.resolve_disk_state();
-        // A buffer that already held the file's text took nothing from it.
-        if self.history.revision() == replaced {
-            self.file_holds(self.history.basis().cloned());
-        } else {
-            self.file_basis = Basis::read(disk_hash);
-            self.history.set_basis(self.file_basis.clone());
-        }
+        self.history.set_basis(self.file_basis.clone());
         edits
     }
 
@@ -908,13 +915,13 @@ impl EditorDocument {
             && content_matches(&self.content, &text)
         {
             self.saved_text = text;
-            self.disk_hash = disk_hash;
+            self.file_read(disk_hash);
             self.device_revision = device_revision;
             self.settle_unconfirmed(device_revision);
             self.saved_snapshot = self.content.text_snapshot();
             self.saved_history_revision = self.history.revision();
             self.dirty = false;
-            self.file_holds(self.history.basis().cloned());
+            self.history.set_basis(self.file_basis.clone());
             self.settle_unsaved_copy();
             self.resolve_disk_state();
             return;
@@ -954,10 +961,12 @@ impl EditorDocument {
         self.saved_snapshot =
             text_editor::Content::<cosmic::Renderer>::with_text(&text).text_snapshot();
         self.saved_text = text;
-        self.disk_hash = disk_hash;
+        self.file_read(disk_hash);
         self.device_revision = device_revision;
         self.settle_unconfirmed(device_revision);
-        self.file_holds(self.history.basis().cloned());
+        if let Some(basis) = self.history.basis() {
+            basis.choose_over(&self.file_basis);
+        }
         // No state in the history holds the disk's bytes, so none may claim
         // to be saved until it is shown to match.
         self.saved_history_revision = self.history.reserve_revision();
