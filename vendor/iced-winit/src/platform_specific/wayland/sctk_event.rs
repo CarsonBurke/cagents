@@ -1007,6 +1007,9 @@ impl SctkEvent {
                                 ),
                             ))
                             .expect("Send control message");
+                        if takes_keys {
+                            route_accessibility(control_sender, surface_id);
+                        }
 
                         if clipboard.window_id().is_none() {
                             *clipboard = Clipboard::connect(
@@ -1178,6 +1181,7 @@ impl SctkEvent {
                                 &toplevel_id,
                                 popup,
                             );
+                            route_accessibility(control_sender, popup);
                         }
                     }
                     PopupEventVariant::Size(_, _) => {}
@@ -1813,6 +1817,22 @@ fn forget_accessibility(
     #[cfg(not(feature = "a11y"))]
     {
         _ = (control_sender, id);
+    }
+}
+
+/// Has the reader's focus follow the keys to `popup`, whose adapter exists:
+/// see [`crate::a11y::HostFocus`].
+fn route_accessibility(
+    control_sender: &mut mpsc::UnboundedSender<Control>,
+    popup: window::Id,
+) {
+    #[cfg(feature = "a11y")]
+    {
+        _ = control_sender.start_send(Control::RoutesKeyboard(popup));
+    }
+    #[cfg(not(feature = "a11y"))]
+    {
+        _ = (control_sender, popup);
     }
 }
 
