@@ -70,6 +70,11 @@ impl EditorDocument {
             conflict: false,
             disk_version: None,
             disk_problem: None,
+            superseded: None,
+            unsaved_copy: Default::default(),
+            left_link: false,
+            write_protection: WriteProtection::default(),
+            executable: 0,
             reload_undo: None,
             error: None,
             error_from_document_watch: false,
@@ -124,9 +129,13 @@ impl EditorDocument {
         if !self
             .disk_version
             .as_ref()
-            .is_some_and(|version| version.undone)
+            .is_some_and(DiskVersion::is_baseline)
         {
             self.disk_version = None;
+        }
+        // The file being back settles nothing about edits of an older one.
+        if self.superseded.is_some() {
+            self.ask_about_recovered();
         }
     }
 
@@ -179,6 +188,16 @@ impl EditorDocument {
                 if let Some(applied) = self.apply_indentation(&edit) {
                     return applied;
                 }
+                let edit = match edit {
+                    text_editor::Edit::Paste(text) => {
+                        let line = ordered(self.content.selected_cursor()).0.line;
+                        text_editor::Edit::Paste(match self.with_buffer_endings(line, &text) {
+                            Cow::Borrowed(_) => text,
+                            Cow::Owned(text) => Arc::new(text),
+                        })
+                    }
+                    edit => edit,
+                };
                 let kind = edit_kind(&edit, self.content.cursor());
                 let trailing_cr = trailing_carriage_return(&self.content).is_some();
                 let Some(recorded) = self.content.perform_edit(edit) else {
@@ -282,6 +301,34 @@ impl EditorDocument {
                 self.close_bracket(*character)
             }
             _ => None,
+        }
+    }
+
+    /// `text`, about to be put in at `line`, with its line breaks written the
+    /// way the lines around `line` end: a file written with CRLF stays one,
+    /// whatever wrote the text. Where no line around ends in LF or CRLF,
+    /// `text` is taken as it is.
+    pub(super) fn with_buffer_endings<'t>(&self, line: usize, text: &'t str) -> Cow<'t, str> {
+        use text_editor::LineEnding;
+        if !text.contains('\n') {
+            return Cow::Borrowed(text);
+        }
+        // The last line has no ending of its own, so the one above it speaks
+        // for it.
+        let last = self.content.line_count().saturating_sub(1);
+        let ending = |index| {
+            self.content
+                .with_line(index, |_, ending| ending)
+                .filter(|ending| {
+                    index < last && matches!(ending, LineEnding::Lf | LineEnding::CrLf)
+                })
+        };
+        let ending = ending(line).or_else(|| line.checked_sub(1).and_then(ending));
+        let has_crlf = text.contains("\r\n");
+        match ending {
+            Some(LineEnding::CrLf) => Cow::Owned(text.replace("\r\n", "\n").replace('\n', "\r\n")),
+            Some(_) if has_crlf => Cow::Owned(text.replace("\r\n", "\n")),
+            _ => Cow::Borrowed(text),
         }
     }
 
@@ -498,7 +545,8 @@ impl EditorDocument {
             line: start.line,
             column: plan.keep,
         };
-        let measured = self.replace_measured(from, end, &plan.inserted)?;
+        let inserted = self.with_buffer_endings(start.line, &plan.inserted);
+        let measured = self.replace_measured(from, end, &inserted)?;
         let caret = text_editor::Position {
             line: start.line + 1,
             column: plan.caret - 1,
@@ -602,6 +650,67 @@ impl EditorDocument {
             self.history.adopt_revision(self.saved_history_revision);
             self.dirty = false;
         }
+        self.settle_unsaved_copy();
+    }
+
+    /// Gives up the copy of the unsaved text once there is none.
+    fn settle_unsaved_copy(&mut self) {
+        if !self.dirty {
+            self.superseded = None;
+            self.unsaved_copy.clear();
+        }
+    }
+
+    /// The version of the file the buffer's edits were made to, as far as
+    /// the reader has not chosen them over a newer one.
+    pub(super) fn edited_version(&self) -> blake3::Hash {
+        self.superseded.unwrap_or(self.disk_hash)
+    }
+
+    /// Asks the reader to choose between the recovered edits and the file.
+    fn ask_about_recovered(&mut self) {
+        self.conflict = true;
+        self.disk_version = Some(DiskVersion {
+            text: self.saved_text.clone(),
+            disk_hash: self.disk_hash,
+            device_revision: self.device_revision,
+            origin: DiskVersionOrigin::Recovered,
+        });
+    }
+
+    /// Puts text a window that is gone never saved over the file just read,
+    /// as edits the reader decides about. Reported like
+    /// [`EditorDocument::step_history`].
+    pub(super) fn recover_unsaved(
+        &mut self,
+        recovered: crate::editor::unsaved::Recovered,
+    ) -> Vec<Option<LspTextEdit>> {
+        let edits = self.carry_text(&recovered.text);
+        let superseded = Some(recovered.base).filter(|base| *base != self.disk_hash);
+        self.unsaved_copy = crate::editor::unsaved::UnsavedCopy::recovered(recovered);
+        self.settle_unsaved_copy();
+        if self.dirty {
+            self.superseded = superseded;
+            self.ask_about_recovered();
+        }
+        edits
+    }
+
+    /// Puts `text` over a clean buffer as one step the user can undo.
+    pub(super) fn carry_text(&mut self, text: &str) -> Vec<Option<LspTextEdit>> {
+        match self
+            .replace_changed_lines(text)
+            .or_else(|| self.replace_text_in_place(text, |_, _, cursor, scroll| (cursor, scroll)))
+        {
+            Some(edits) => {
+                self.text_changed();
+                edits
+            }
+            None => {
+                self.replace_text(text);
+                vec![None]
+            }
+        }
     }
 
     /// Steps through the edit history, reporting what changed for the
@@ -642,13 +751,13 @@ impl EditorDocument {
                 text: self.saved_text.clone(),
                 disk_hash: self.disk_hash,
                 device_revision: self.device_revision,
-                undone: true,
+                origin: DiskVersionOrigin::Undone,
             });
         } else if !self.dirty
             && self
                 .disk_version
                 .as_ref()
-                .is_some_and(|version| version.undone && version.disk_hash == self.disk_hash)
+                .is_some_and(|version| version.is_baseline() && version.disk_hash == self.disk_hash)
         {
             // Redone: the buffer holds the file's text again.
             self.resolve_disk_state();
@@ -665,6 +774,7 @@ impl EditorDocument {
         let edits = self.replace_with_saved_text();
         self.history.adopt_revision(self.saved_history_revision);
         self.dirty = false;
+        self.settle_unsaved_copy();
         debug_assert!(self.active_save.is_none());
         let problem = self.disk_problem.take();
         self.resolve_disk_state();
@@ -696,6 +806,7 @@ impl EditorDocument {
         self.saved_snapshot = self.content.text_snapshot();
         self.saved_history_revision = self.history.revision();
         self.dirty = false;
+        self.settle_unsaved_copy();
         self.durability_warning = None;
         self.resolve_disk_state();
         // Only a recorded step can be undone back to the replaced text; a
@@ -742,6 +853,7 @@ impl EditorDocument {
             self.saved_snapshot = self.content.text_snapshot();
             self.saved_history_revision = self.history.revision();
             self.dirty = false;
+            self.settle_unsaved_copy();
             self.resolve_disk_state();
             return;
         }
@@ -753,7 +865,7 @@ impl EditorDocument {
             text,
             disk_hash,
             device_revision,
-            undone: false,
+            origin: DiskVersionOrigin::Changed,
         });
     }
 
@@ -799,6 +911,7 @@ impl EditorDocument {
         self.error_from_document_watch = false;
         self.disk_version = None;
         self.disk_problem = None;
+        self.superseded = None;
         self.reload_undo = None;
     }
 
@@ -841,12 +954,11 @@ impl EditorDocument {
     ///
     /// Answers `None`, with the buffer untouched, where lines cannot be
     /// matched one to one: a bare carriage return splits a native line
-    /// where a line diff does not, and very many separate changes are
-    /// cheaper as the one change [`Self::replace_text_in_place`] measures.
+    /// where a line diff does not.
     pub(super) fn replace_changed_lines(&mut self, text: &str) -> Option<Vec<Option<LspTextEdit>>> {
-        use imara_diff::{Algorithm, Diff, InternedInput};
-        /// Beyond this many separate changes the text was rewritten rather
-        /// than edited, and one replacement places the caret as well.
+        use imara_diff::{Algorithm, Diff, Hunk, InternedInput};
+        /// Beyond this many separate changes, neighbours are made as one: the
+        /// caret then moves by the lines added above its group.
         const MAX_HUNKS: usize = 1024;
         let current = self.content.text();
         if current == text {
@@ -906,9 +1018,19 @@ impl EditorDocument {
         let mut diff = Diff::compute(Algorithm::Histogram, &input);
         diff.postprocess_lines(&input);
         let hunks = diff.hunks().collect::<Vec<_>>();
-        if hunks.is_empty() || hunks.len() > MAX_HUNKS {
+        if hunks.is_empty() {
             return None;
         }
+        let hunks = hunks
+            .chunks(hunks.len().div_ceil(MAX_HUNKS))
+            .map(|group| {
+                let (first, last) = (&group[0], &group[group.len() - 1]);
+                Hunk {
+                    before: first.before.start..last.before.end,
+                    after: first.after.start..last.after.end,
+                }
+            })
+            .collect::<Vec<_>>();
         // The byte a diff line starts at; the last line has no line after it.
         let offset = |starts: &[usize], text: &str, line: u32| {
             starts.get(line as usize).copied().unwrap_or(text.len())

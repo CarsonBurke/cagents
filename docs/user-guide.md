@@ -1928,6 +1928,10 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   durability warnings stop autosave and stay visible; autosave never silently
   overwrites external changes. Turn off **Save files automatically** in Settings
   to save manually.
+- Unsaved edits are kept in a private file on this computer while you type. If
+  the app or the computer goes down, opening the file again brings them back as
+  unsaved edits, and you choose between them and the file.
+- A read-only file is never written over by autosave. Saving it asks first.
 - **Wrap long lines** is off by default. Editor and terminal text default to 14
   logical pixels; a terminal font size you already saved is kept.
 - Editor settings can override the terminal font family and size. **Ctrl+=**,

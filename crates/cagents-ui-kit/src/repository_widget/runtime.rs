@@ -3040,9 +3040,12 @@ impl RepositoryRuntime {
             let Some(span) = completion_span(&text, edit) else {
                 return false;
             };
-            edits.push((span, edit.new_text.as_str(), edit.range));
+            // Servers write LF whatever the file does.
+            let new_text =
+                document.with_buffer_endings(edit.range.start.line as usize, &edit.new_text);
+            edits.push((span, new_text, edit.range));
         }
-        let primary = edits[0].0.clone();
+        let (primary, chosen_len) = (edits[0].0.clone(), edits[0].1.len());
         edits.sort_by(|left, right| left.0.start.cmp(&right.0.start));
         if edits.windows(2).any(|pair| pair[0].0.end > pair[1].0.start) {
             // Overlapping edits have no defined joint meaning; applying them
@@ -3065,7 +3068,7 @@ impl RepositoryRuntime {
             .fold((0, 0), |(inserted, removed), (span, new_text, _)| {
                 (inserted + new_text.len(), removed + (span.end - span.start))
             });
-        let caret = primary.start + item.edit.new_text.len() + inserted - removed;
+        let caret = primary.start + chosen_len + inserted - removed;
 
         // One version for the whole application: the server is told about a
         // completion as the single document transition the user performed, not
@@ -3077,7 +3080,7 @@ impl RepositoryRuntime {
             edits
                 .iter()
                 .rev()
-                .map(|(span, new_text, _)| (span.clone(), *new_text)),
+                .map(|(span, new_text, _)| (span.clone(), new_text.as_ref())),
         );
         if changes.is_none() {
             document.replace_text(&updated);
@@ -3107,7 +3110,7 @@ impl RepositoryRuntime {
             self.lsp_edits
                 .extend(edits.iter().rev().map(|(_, new_text, range)| LspTextEdit {
                     range: *range,
-                    new_text: (*new_text).to_owned(),
+                    new_text: new_text.as_ref().to_owned(),
                 }));
             self.lsp_intents.push(LspIntent::Change {
                 version,
@@ -3117,7 +3120,7 @@ impl RepositoryRuntime {
         for (_, new_text, range) in edits.iter().rev() {
             self.record_buffer_edit(Some(LspTextEdit {
                 range: *range,
-                new_text: (*new_text).to_owned(),
+                new_text: new_text.as_ref().to_owned(),
             }));
         }
         // The one buffer mutation that does not pass through
@@ -4825,18 +4828,7 @@ impl RepositoryRuntime {
         if document.path != path || document.dirty || document.active_save.is_some() {
             return false;
         }
-        let edits = match document.replace_changed_lines(text).or_else(|| {
-            document.replace_text_in_place(text, |_, _, cursor, scroll| (cursor, scroll))
-        }) {
-            Some(edits) => {
-                document.text_changed();
-                edits
-            }
-            None => {
-                document.replace_text(text);
-                vec![None]
-            }
-        };
+        let edits = document.carry_text(text);
         self.push_lsp_edits(edits);
         true
     }

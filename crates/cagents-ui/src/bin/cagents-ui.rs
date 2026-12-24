@@ -676,6 +676,9 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
                 notice_shown = true;
                 show_startup_wait_notice(StartupWaitKind::Daemon);
             })?;
+        if !first_frame_probe && let Some(dirs) = cagents::instance::project_dirs() {
+            cagents_ui_kit::editor::unsaved::keep_in(dirs.data_dir().join("unsaved-edits"));
+        }
         // Only the process that owns the window should start renderer preparation.
         #[cfg(target_os = "linux")]
         if !first_frame_probe {
