@@ -377,7 +377,9 @@ impl Runtime {
     /// Whether the unsent draft holds anything worth keeping: text other
     /// than whitespace, or an attachment.
     pub(super) fn has_unsent_words_or_attachments(&self) -> bool {
-        !self.unsent_attachments().is_empty() || !self.unsent_text().trim().is_empty()
+        !self.unsent_attachments().is_empty()
+            || self.attachment_inserts.unsent.is_some()
+            || !self.unsent_text().trim().is_empty()
     }
 
     pub(super) fn pending_admission_view(
