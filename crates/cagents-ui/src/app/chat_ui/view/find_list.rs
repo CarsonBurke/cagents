@@ -4,7 +4,7 @@
 use super::*;
 use crate::chat::find::Author;
 use crate::ui_controls::{Calendar, FadeText, listbox};
-use find_navigation::whole::{Hit, ROWS};
+use find_navigation::whole::{Fits, Hit, ROWS};
 
 const PADDING: f32 = space::XS;
 const RULE: f32 = 2.0 * space::XS + design::BORDER_WIDTH;
@@ -19,18 +19,33 @@ const COMPOSER_AND_FIELD: f32 = 220.0;
 const TIMED: f32 = 460.0;
 const SIGNED: f32 = 320.0;
 
-/// How many rows a pane `height` tall has room for, and whether the last
-/// line fits under them.
-fn room(height: f32) -> (usize, bool) {
+/// What a pane `height` tall has room for.
+fn room(height: f32) -> Fits {
     if !height.is_finite() {
-        return (ROWS, true);
+        return Fits::default();
     }
     let room = (height * SHARE).min((height - COMPOSER_AND_FIELD) * SHARE_LEFT) - 2.0 * PADDING;
     let rows = |room: f32| ((room / design::ROW_HEIGHT).max(0.0) as usize).min(ROWS);
     match rows(room - RULE - LAST_LINE) {
-        0 => (rows(room), false),
-        rows => (rows, true),
+        0 => Fits {
+            rows: rows(room),
+            last_line: false,
+        },
+        rows => Fits {
+            rows,
+            last_line: true,
+        },
     }
+}
+
+/// How tall a list of `rows` is, with its last line or without.
+pub(in crate::app::chat_ui) fn height(rows: usize, last_line: bool) -> f32 {
+    let last_line = match (last_line, rows) {
+        (false, _) => 0.0,
+        (true, 0) => LAST_LINE,
+        (true, _) => RULE + LAST_LINE,
+    };
+    2.0 * PADDING + rows as f32 * design::ROW_HEIGHT + last_line
 }
 
 /// The list box the field moves through.
@@ -59,10 +74,9 @@ impl Runtime {
         self.find.as_ref()?;
         let target = self.target;
         let whole = &self.find_navigation.whole;
-        let (fits, last_line_fits) = room(pane_height);
-        whole.fit(fits);
+        whole.fit(room(pane_height));
         let (rows, more) = self.find_list()?;
-        let more = more.filter(|_| last_line_fits || rows == 0);
+        let height = height(rows, more.is_some());
         let calendar = Calendar::now();
         let columns = Columns {
             author: (width >= SIGNED).then(|| {
@@ -95,7 +109,6 @@ impl Runtime {
                     .into(),
             );
         }
-        let mut height = 2.0 * PADDING + rows as f32 * design::ROW_HEIGHT;
         let mut list = Vec::new();
         if rows > 0 {
             list.push(listbox::listbox(
@@ -112,11 +125,16 @@ impl Runtime {
                         .align_y(Alignment::Center)
                         .into(),
                 );
-                height += RULE;
             }
             list.push(self.find_last_line(more));
-            height += LAST_LINE;
         }
+        // Only drawing it tells how tall the pane has it be.
+        list.push(
+            iced::widget::sensor(widget::Space::new())
+                .key(height.to_bits())
+                .on_show(move |_| action(Action::FindListShown(target)))
+                .into(),
+        );
         let list = iced::widget::mouse_area(widget::column::with_children(list))
             .on_scroll(move |delta| action(Action::FindListScrolled(target, delta)));
         let list = widget::container(list)

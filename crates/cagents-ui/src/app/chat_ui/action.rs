@@ -589,6 +589,8 @@ pub enum Action {
     /// Lists the matches in commands and their output too.
     FindSteps(Target),
     FindListScrolled(Target, iced::mouse::ScrollDelta),
+    /// The list of matches is drawn as tall as it wasn't before.
+    FindListShown(Target),
     FindAvailable,
     FindRetry(Target),
     FindGroups(Target, u64, u64, u64, Option<find_navigation::RawResult>),
@@ -860,6 +862,7 @@ impl Action {
             | Self::FindGroups(target, ..)
             | Self::FindWhole(target, ..)
             | Self::FindFrom(target, ..)
+            | Self::FindListShown(target)
             | Self::FindHighlight(target, ..)
             | Self::FindHighlighted(target, ..)
             | Self::SelectionRequested(target, ..)
@@ -1147,6 +1150,7 @@ impl Action {
             Self::FindChoose(..) => "FindChoose",
             Self::FindSteps(..) => "FindSteps",
             Self::FindListScrolled(..) => "FindListScrolled",
+            Self::FindListShown(..) => "FindListShown",
             Self::FindAvailable => "FindAvailable",
             Self::FindRetry(..) => "FindRetry",
             Self::FindGroups(..) => "FindGroups",

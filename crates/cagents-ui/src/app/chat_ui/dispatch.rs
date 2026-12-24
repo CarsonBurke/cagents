@@ -2025,6 +2025,7 @@ impl Cagents {
                     runtime.scroll_find_list(delta);
                 }
             }
+            Action::FindListShown(target) => return self.find_list_shown(target),
             Action::FindRetry(target) => return self.retry_find(target),
             Action::FindTryAgain(target) => return self.try_whole_find_again(target),
             Action::FindWhole(target, epoch, ask, found) => {

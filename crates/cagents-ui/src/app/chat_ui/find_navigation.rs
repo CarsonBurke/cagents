@@ -45,9 +45,9 @@ pub(super) struct State {
     /// What was searched for when Find was last closed.
     last: String,
     list: List,
-    /// How much of the transcript's place the list of matches took when the
-    /// reader was last brought to one.
-    covers: usize,
+    /// How much of the transcript's height the list of matches took when it
+    /// was last seen to it that the match the reader is at is clear of it.
+    covers: f32,
     /// How far the wheel turned over the list towards its next row.
     wheel: f32,
 }
@@ -718,8 +718,9 @@ impl Cagents {
         let ask = self.ask_whole_find(target);
         if let Some(runtime) = self.chat_runtime_mut(target) {
             // A list that has grown may cover the match they are at.
-            let covers =
-                (runtime.find_list()).map_or(0, |(rows, more)| rows + usize::from(more.is_some()));
+            let covers = (runtime.find_list()).map_or(0.0, |(rows, more)| {
+                view::find_list_height(rows, more.is_some())
+            });
             let navigation = &mut runtime.find_navigation;
             if std::mem::replace(&mut navigation.covers, covers) < covers {
                 navigation.whole.uncover();
@@ -731,6 +732,11 @@ impl Cagents {
             runtime.mark_ticks();
         }
         Task::batch([ask, go])
+    }
+    /// Has the match the reader is at brought clear of the list, which a pane
+    /// that changed its height has made longer.
+    pub(super) fn find_list_shown(&mut self, target: Target) -> Task<Message> {
+        self.follow_whole_find(target)
     }
     fn ask_whole_find(&mut self, target: Target) -> Task<Message> {
         use whole::Loaded;
@@ -1617,8 +1623,8 @@ impl Runtime {
         }
     }
     /// How many rows of matches the list shows, and how many matches in
-    /// commands and their output its last line offers. `None` while there is
-    /// no list.
+    /// commands and their output its last line offers, where it has one.
+    /// `None` while there is no list.
     pub(super) fn find_list(&self) -> Option<(usize, Option<usize>)> {
         let whole = &self.find_navigation.whole;
         if self.find_navigation.list != List::Open
@@ -1627,7 +1633,7 @@ impl Runtime {
         {
             return None;
         }
-        let (rows, more) = (whole.rows(), whole.more());
+        let (rows, more) = (whole.rows(), whole.last_line());
         (rows > 0 || more.is_some()).then_some((rows, more))
     }
     fn find_list_open(&self) -> bool {
@@ -1689,7 +1695,7 @@ impl Runtime {
         self.find_navigation.whole.clear();
         self.mark_ticks();
         self.find_navigation.list = List::Away;
-        self.find_navigation.covers = 0;
+        self.find_navigation.covers = 0.0;
         self.restore_find_disclosures();
         if let Some(query) = self.find.take().filter(|query| !query.is_empty()) {
             self.find_navigation.last = query;

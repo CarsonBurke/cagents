@@ -179,6 +179,51 @@ fn the_list_never_covers_the_transcript_and_leaves_it_room() {
     }
 }
 
+/// A pane that grows makes the list longer, over the match the reader is at,
+/// and they are brought to it again without searching for anything.
+#[test]
+fn a_list_that_a_taller_pane_makes_longer_leaves_the_match_in_view() {
+    let renderer = crate::app::tests::headless_renderer();
+    let (mut app, target, _handle) = searched(12);
+    let mut drawn = |height: f32| {
+        let size = iced::Size::new(900.0, height);
+        let mut messages = vec![];
+        let mut element = view_in(app.chat_runtime(target).unwrap(), size);
+        let (mut tree, node) = laid_out(&mut element, &renderer, size);
+        element.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now())),
+            Layout::new(&node),
+            Cursor::Unavailable,
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut iced::advanced::Shell::new(&mut messages),
+            &iced::Rectangle::with_size(size),
+        );
+        drop(element);
+        let was = app
+            .chat_runtime(target)
+            .unwrap()
+            .find_navigation
+            .intent_epoch();
+        let mut told = 0;
+        for message in messages {
+            if let Message::ChatUi(shown @ Action::FindListShown(_)) = message {
+                told += 1;
+                drop(app.handle_chat_ui(shown));
+            }
+        }
+        assert_eq!(told, 1, "the list says it is drawn at another height");
+        let runtime = app.chat_runtime(target).unwrap();
+        assert_eq!(runtime.find_count(), "1 of 24");
+        assert!(find_navigation::lands_on_for_test(runtime, "answer-11"));
+        runtime.find_navigation.intent_epoch() != was
+    };
+    assert!(!drawn(300.0), "a short list covers nothing more");
+    assert!(drawn(900.0), "a longer one does");
+    assert!(!drawn(900.0), "they are brought to it once");
+}
+
 /// A screen reader hears what each row is, which one the reader is at and of
 /// how many, and a press on a row goes to its match.
 #[test]

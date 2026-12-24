@@ -57,6 +57,12 @@ fn show_named(
             .collect(),
     );
 }
+fn rows_fit(rows: usize) -> Fits {
+    Fits {
+        rows,
+        last_line: true,
+    }
+}
 /// Asks as the window does, and takes `found` for the answer.
 fn reply(whole: &mut Whole, found: Found) -> Start {
     let now = Instant::now();
@@ -316,6 +322,27 @@ fn a_window_that_has_not_heard_of_earlier_messages_counts_each_match_once() {
         whole.step(false);
         assert_eq!(whole.go(), Some(95));
     }
+}
+
+/// The row the reader is at stays in a list that gets shorter, and one that
+/// gets longer is filled.
+#[test]
+fn the_list_shows_the_match_in_whatever_room_there_is() {
+    let mut whole = typed(&(80..100).collect::<Vec<_>>());
+    reply(&mut whole, answer(100, 0, &[], true));
+    whole.go();
+    for _ in 0..19 {
+        whole.step(false);
+        whole.go();
+    }
+    let shown = |rows| {
+        whole.fit(rows_fit(rows));
+        whole.shown()
+    };
+    assert_eq!(whole.index(), Some(19));
+    assert_eq!(shown(8), 12..20);
+    assert_eq!(shown(2), 18..20);
+    assert_eq!(shown(30), 0..20);
 }
 
 #[test]
@@ -600,7 +627,7 @@ fn slot(whole: &Whole) -> Option<usize> {
 #[test]
 fn rows_arrive_around_the_row_the_reader_is_at() {
     let mut whole = typed(&[85, 90, 97]);
-    whole.fit(4);
+    whole.fit(rows_fit(4));
     whole.go();
     whole.step(false);
     assert_eq!(whole.go(), Some(90));
@@ -637,7 +664,7 @@ fn rows_arrive_around_the_row_the_reader_is_at() {
 #[test]
 fn the_list_follows_the_reader_a_row_at_a_time() {
     let mut whole = typed(&[81, 83, 85, 87, 90, 97]);
-    whole.fit(3);
+    whole.fit(rows_fit(3));
     reply(&mut whole, answer(100, 0, &[], true));
     let mut at = |forward| {
         whole.step(forward);
@@ -684,7 +711,7 @@ fn going_on_past_the_oldest_row_lists_commands_and_their_output() {
         whole.list_steps(false);
         whole.begin();
         whole.set_origin(Some((95, 99)));
-        whole.fit(4);
+        whole.fit(rows_fit(4));
         show(&mut whole, 80..100, 100, &[]);
         let mut all = answer(100, 0, &[], true);
         all.matches = matches;

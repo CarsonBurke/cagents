@@ -141,6 +141,22 @@ enum Adrift {
 /// How many rows the list of matches shows where there is room.
 pub(in crate::app::chat_ui) const ROWS: usize = 8;
 
+/// How many rows of the list there is room for, and whether its last line
+/// fits under them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::app::chat_ui) struct Fits {
+    pub rows: usize,
+    pub last_line: bool,
+}
+impl Default for Fits {
+    fn default() -> Self {
+        Self {
+            rows: ROWS,
+            last_line: true,
+        }
+    }
+}
+
 /// Which match the reader is at, from one at the newest, and of how many.
 pub(in crate::app::chat_ui) type Count = (Option<usize>, usize);
 
@@ -174,8 +190,8 @@ pub(in crate::app::chat_ui) struct Whole {
     /// The match the list was scrolled to show first, until the reader goes
     /// to one.
     top: Option<u64>,
-    /// How many rows there was room for when the list was last drawn.
-    fits: Cell<Option<usize>>,
+    /// What there was room for when the list was last drawn.
+    fits: Cell<Fits>,
     /// How many rows to keep room for until a new search has an answer.
     held: usize,
     current: Option<u64>,
@@ -254,12 +270,18 @@ impl Whole {
 
     /// Which of the listed matches the list shows, from the newest.
     pub(in crate::app::chat_ui) fn shown(&self) -> Range<usize> {
+        let (fits, len) = (self.fits(), self.listed.len());
         let start = match (self.top, self.current) {
             (Some(top), _) => self.newer_than(top),
-            (None, Some(current)) => self.newer_than(current).saturating_sub(self.slot),
+            // A list that was longer may have had it further down.
+            (None, Some(current)) => {
+                (self.newer_than(current)).saturating_sub(self.slot.min(fits.saturating_sub(1)))
+            }
             (None, None) => 0,
         };
-        start..self.listed.len().min(start + self.fits())
+        // One that was shorter ended before the oldest did.
+        let start = start.min(len.saturating_sub(fits));
+        start..len.min(start + fits)
     }
     /// How many rows the list takes, some of them empty while a new search
     /// has no answer yet.
@@ -285,11 +307,17 @@ impl Whole {
         self.listed.partition_point(|listed| *listed > at)
     }
     fn fits(&self) -> usize {
-        self.fits.get().unwrap_or(ROWS)
+        self.fits.get().rows
     }
-    /// Takes how many rows there is room for.
-    pub(in crate::app::chat_ui) fn fit(&self, rows: usize) {
-        self.fits.set(Some(rows));
+    /// Takes what there is room for.
+    pub(in crate::app::chat_ui) fn fit(&self, fits: Fits) {
+        self.fits.set(fits);
+    }
+    /// The matches the list's last line offers, where that is shown: under
+    /// the rows if it fits, and alone if there are none.
+    pub(in crate::app::chat_ui) fn last_line(&self) -> Option<usize> {
+        self.more()
+            .filter(|_| self.fits.get().last_line || self.rows() == 0)
     }
     /// Whether the pane has room for a list at all.
     pub(in crate::app::chat_ui) fn has_room(&self) -> bool {

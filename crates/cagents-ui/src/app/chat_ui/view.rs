@@ -7,6 +7,7 @@ mod composer_view;
 mod default_footer;
 mod find_bar;
 mod find_list;
+pub(super) use find_list::height as find_list_height;
 mod model_picker;
 mod new_chat_row;
 mod request_plan;
