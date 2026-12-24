@@ -1376,8 +1376,8 @@ A release signs and publishes a bundle fw16 has already built and checked
 `cagents-prebuild` user service, makes those bundles. The sentinel starts the
 service, without waiting for it, before it runs a commit's tests and again at
 every tick. The service bundles the newest main commit that compiled. If that
-commit's tests fail, it looks for a passing first-parent commit of the same
-version. It skips versions already tagged on origin, as happens between a
+commit's tests or GitHub's Rust run of it fail, it looks for a passing
+first-parent commit of the same version. It skips versions already tagged on origin, as happens between a
 release and main's version bump. A request can still build an already released
 version with a passing or pending verdict. Each bundle is exactly what
 `scripts/build-release-linux` makes of the commit with the commit's own scripts,
