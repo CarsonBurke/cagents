@@ -216,6 +216,20 @@ started from, one device at a time. When this computer cannot update the
 device, such as one whose cagents was not installed with `install.sh`, the
 banner says why instead of offering to.
 
+## Links to a device's localhost
+
+In a device's window, a link to `http://localhost:5173` or another loopback
+address means the device, where the server that printed it runs. Opening one
+makes that port listen on this computer too, on its loopback addresses only,
+and each connection goes to the device through SSH. The same port is used where
+it is free here; otherwise the link opens on another, and a notice says which.
+
+Only opening such a link does this, for that port alone. The port stays open to
+programs on this computer until the window closes. An address typed in a
+browser pane, or a pane restored after a restart, still means this computer
+until the link is opened again. The device's SSH server must allow forwarding
+(`AllowTcpForwarding`), which it does by default.
+
 ## Starting a chat on another device
 
 Once you have saved another device, the one named above a new chat's message is
