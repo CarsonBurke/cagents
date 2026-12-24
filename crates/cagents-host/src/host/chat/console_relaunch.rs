@@ -278,7 +278,7 @@ pub(in crate::host) fn require_ended(
             .terminals
             .get(&console.id)
             .and_then(|record| record.handle.holder_identity().cloned());
-        (state.is_live(&console.id), view)
+        (state.terminal_is_live(&console.id), view)
     };
     // It exits by itself once its daemon is gone, which can be a moment ago.
     let exited = view.is_some_and(|view| view.root.exits_within(CONSOLE_EXIT));

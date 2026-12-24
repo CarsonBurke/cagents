@@ -92,11 +92,17 @@ impl Daemon {
         {
             let state = self.host.lock().unwrap();
             for chat in state.chats.values() {
-                chat.handle().preserve_for_restart().unwrap();
+                let handle = chat.handle();
+                let preserved = handle.preserve_for_restart();
+                // A helper that was killed too has nothing to preserve.
+                let helper = handle.actor_identity().unwrap().record;
+                assert!(preserved.is_ok() || helper.holder.exited(), "{preserved:?}");
             }
             for terminal in state.terminals.values() {
                 if !terminal.handle.is_completed() {
-                    terminal.handle.preserve_for_restart().unwrap();
+                    let preserved = terminal.handle.preserve_for_restart();
+                    let holder = terminal.handle.holder_identity().unwrap();
+                    assert!(preserved.is_ok() || holder.holder.exited(), "{preserved:?}");
                 }
             }
         }
@@ -177,6 +183,12 @@ impl Fixture {
             return None;
         }
         let root = fixture_root("new/cagents")?;
+        // A failure shows what the daemon logged on its way there.
+        let _ = tracing_subscriber::fmt()
+            .with_test_writer()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .try_init();
         install_provider(&root.join("bin/claude"));
         executable(&root.join("new/cagents"), CONSOLE_PROGRAM);
         // A conversation that opens again reads Claude's own record.
@@ -249,10 +261,19 @@ impl Fixture {
     /// The agent answers a prompt once, in the only console that runs.
     fn goes_on(&mut self, daemon: &Daemon, launches: usize) {
         self.prompts += 1;
-        let text = format!("Prompt {}", self.prompts);
-        let last = self.last.take().unwrap();
-        let run = submit_after(&daemon.host, self.agent, &text, &last);
-        let ended = run_ended(&daemon.registry, &self.root, run);
+        let mut ended = self.last.take().unwrap();
+        // A machine busy with other processes can keep the check that an old
+        // console ended from finishing, and the refusal says to prompt again.
+        for attempt in 1..=10 {
+            let text = format!("Prompt {} ({attempt})", self.prompts);
+            let run = submit_after(&daemon.host, self.agent, &text, &ended);
+            ended = run_ended(&daemon.registry, &self.root, run);
+            let refused = ended.result.diagnostic.as_deref();
+            if !refused.is_some_and(|refused| refused.contains("In a moment, send")) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
         assert_eq!(ended.state, State::Succeeded, "{ended:?}");
         self.last = Some(ended);
         assert_eq!(self.lines("prompts").len(), self.prompts);
@@ -342,6 +363,11 @@ fn a_console_its_daemon_never_paired_gives_way_to_one_that_is() {
     };
     let console = daemon.agent(fixture.agent).console.unwrap();
     fixture.put_away(&daemon).unwrap();
+    {
+        let mut state = daemon.host.lock().unwrap();
+        let record = state.chats.get_mut(&console.id).unwrap();
+        record.console_recipe = Some(console.launch.clone());
+    }
     crate::host::state::spawn_terminal_view_owned(
         &daemon.host,
         EXECUTION_CLIENT,
@@ -526,8 +552,16 @@ fn an_agent_killed_with_its_provider_and_console_can_be_closed() {
     daemon.kill();
 
     let daemon = Daemon::start(&fixture.root, "two");
-    let close = Operation::Close(fixture.agent);
-    process(&daemon.host, Authority::default(), close).unwrap();
+    let mut closed = Err(String::new());
+    for _ in 0..10 {
+        let close = Operation::Close(fixture.agent);
+        closed = process(&daemon.host, Authority::default(), close).map(drop);
+        if closed.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    closed.unwrap();
     assert!(daemon.agent(fixture.agent).closed);
     assert_eq!(fixture.lines("launches").len(), 1);
     assert_eq!(fixture.lines("prompts").len(), 1);

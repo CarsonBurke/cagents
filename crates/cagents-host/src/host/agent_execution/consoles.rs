@@ -212,8 +212,9 @@ pub(super) fn drop_ended(
 }
 
 /// Drops the console `agent` still records although its conversation `session`,
-/// which runs here, has none: this daemon ended that console, and couldn't save
-/// that it did. Returns whether the agent has none now.
+/// which runs here, has none: a pair stands until its console is proved ended,
+/// so this daemon ended that console and couldn't save that it did. Returns
+/// whether the agent has none now.
 fn forget_ended(
     host: &SharedHost,
     registry: &SharedRegistry,
@@ -230,9 +231,17 @@ fn forget_ended(
     {
         return Ok(false);
     }
-    crate::host::chat::require_console_ended(host, console)?;
-    unbind(host, registry, agent, session, console)?;
-    Ok(true)
+    let ended = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        !state.terminal_is_live(&console.id)
+            && state.chats.get(&session.id).is_some_and(|record| {
+                record.paired_terminal.is_none() && record.session().terminal.is_none()
+            })
+    };
+    if ended {
+        unbind(host, registry, agent, session, console)?;
+    }
+    Ok(ended)
 }
 
 /// Whether `agent`, which is to have a console and is about to be prompted in

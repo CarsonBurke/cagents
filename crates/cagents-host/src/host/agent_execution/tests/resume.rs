@@ -334,6 +334,18 @@ fn a_prompt_reopens_a_conversation_an_earlier_boot_ran() {
     assert_eq!(after.proof.as_ref(), Some(host.lock().unwrap().proof()));
 }
 
+/// An agent that ended with an earlier boot, whose pane the person closed. Its
+/// own record names its conversation.
+fn put_away_agent() -> (SharedHost, Accepted) {
+    let (host, accepted, _) = run_and_stop(BootId::new("a-later-boot"), false);
+    let agent = accepted.agent.id;
+    let project = accepted.agent.spec.target.repository.clone();
+    let card = crate::model::CardId::from_uuid(agent.as_uuid());
+    pane_in_a_new_channel(&host, &project, card, session_of(&host, agent));
+    close_pane(&host, agent);
+    (host, accepted)
+}
+
 /// Closes the agent's pane, which leaves its record open while nothing runs.
 fn close_pane(host: &SharedHost, agent: AgentId) {
     let registry = registry(host).unwrap();
@@ -392,9 +404,8 @@ fn a_report_waits_for_an_agent_the_person_put_away_to_be_reopened() {
     if in_child("a_report_waits_for_an_agent_the_person_put_away_to_be_reopened") {
         return;
     }
-    let (host, accepted, _) = stopped_agent(BootId::new("a-later-boot"));
+    let (host, accepted) = put_away_agent();
     let agent = accepted.agent.id;
-    close_pane(&host, agent);
     let report = child_reports(&host, agent);
     let state = || {
         let registry = registry(&host).unwrap();
@@ -438,8 +449,7 @@ fn the_persons_message_still_starts_an_agent_they_put_away() {
     if in_child("the_persons_message_still_starts_an_agent_they_put_away") {
         return;
     }
-    let (host, accepted, _) = stopped_agent(BootId::new("a-later-boot"));
-    close_pane(&host, accepted.agent.id);
+    let (host, accepted) = put_away_agent();
     let handed = deliver(&host, accepted.agent.id.to_string(), "Go on after all");
     let Some(crate::agent_execution::mailbox::Handoff::Run { run, .. }) = handed.agent else {
         panic!("{handed:?}");
