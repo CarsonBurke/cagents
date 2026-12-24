@@ -2445,6 +2445,12 @@ class Rehearsal:
             self.notes += [f'held approval of {row["name"]}: '
                            + (f'still waiting, answered, {row["after"]["state"]}' if row['requests'] else f'gone, {row["after"]["state"]}')
                            for row in saved['held_updated']]
+        unfinished.write(self.root, saved)
+
+    def verify_automation(self, label):
+        """The automation, its waiting run and the marked work
+        (rehearse_update_automations), after the update and after a restart."""
+        saved = unfinished.read(self.root)
         if saved.get('automation'):
             alpha = str(self.root/'home/src/alpha')
             if label == 'updated':
@@ -3285,11 +3291,15 @@ class Rehearsal:
             code, _ = self.call('compare','before','after',timeout=30,check=False)
             if code:
                 self.errors.append('comparison found regressions or missing evidence; see comparison step')
+            # Answered only now: a run that ends takes its background agent off
+            # the inventory just compared.
+            self.verify_automation('updated')
             # A terminal the comparison misses says nothing of what a restart
             # keeps, so only another failure skips it.
             if args.restart_after_update and len(self.errors) == bool(code):
                 self.restart_after_update(args.new_version,reopened)
                 self.verify_unfinished('restarted')
+                self.verify_automation('restarted')
             if args.reopen_existing_only and not self.errors:
                 self.reopen_existing_only(args.new_version)
             if args.new_terminal_after_restore and not self.errors:
