@@ -272,11 +272,11 @@ impl RepositoryRuntime {
             let path = RepoPath::parse(&place.path).ok()?;
             return Some(self.open_committed_file(card, path, old_path, basis));
         }
-        let file = self
+        let mut file = self
             .file(&place.path)
             .cloned()
             .unwrap_or_else(|| RepositoryFile {
-                path: place.path,
+                path: place.path.clone(),
                 ..RepositoryFile::default()
             });
         if let View::Changes(basis) = &place.view {
@@ -286,10 +286,26 @@ impl RepositoryRuntime {
                 DiffBasis::HeadToIndex => DiffBasis::IndexToWorktree,
                 _ => DiffBasis::HeadToIndex,
             };
-            if let Some(basis) = [basis.clone(), other]
-                .into_iter()
-                .find(|basis| self.file_has_basis(&file, basis))
-            {
+            let basis = if matches!(self.files, FileListState::Loading) {
+                // What has changed is being read, as it is just after
+                // staging. The list puts the comparison right once it's in.
+                file.staged = *basis == DiffBasis::HeadToIndex;
+                file.unstaged = !file.staged;
+                Some(basis.clone())
+            } else {
+                [basis.clone(), other]
+                    .into_iter()
+                    .find(|basis| self.file_has_basis(&file, basis))
+            };
+            if let Some(basis) = basis {
+                let place = Place {
+                    pane: place.pane,
+                    path: place.path,
+                    view: View::Changes(basis.clone()),
+                };
+                if self.place().is_some_and(|here| here.same_as(&place)) {
+                    return None;
+                }
                 return Some(self.update_inner(RepositoryAction::OpenWorkingDiff {
                     card,
                     file,
@@ -511,7 +527,34 @@ mod tests {
             shown(&runtime),
             ("b.rs".into(), View::Changes(DiffBasis::IndexToWorktree))
         );
+        // Its changes on screen already, back goes past them.
+        let file = runtime.file(Path::new("a.rs")).unwrap().clone();
+        runtime.trail.travelling = true;
+        drop(runtime.update(RepositoryAction::OpenWorkingDiff {
+            card,
+            file,
+            basis: DiffBasis::HeadToIndex,
+        }));
+        runtime.trail.travelling = false;
+        load(&mut runtime, card, "a.rs");
+        runtime.trail.stack(Travel::Back).clear();
+        let (mut before, shown_now) = (runtime.place().unwrap(), shown(&runtime));
+        before.view = View::Changes(DiffBasis::IndexToWorktree);
+        runtime.trail.stack(Travel::Back).push(before);
+        travel(&mut runtime, card, Travel::Back);
+        assert_eq!(shown(&runtime), shown_now);
+        assert!(!runtime.can_travel(Travel::Back));
+
+        // Its status still being read, it opens as it was left.
+        open(&mut runtime, card, "b.rs");
+        let files = std::mem::replace(&mut runtime.files, FileListState::Loading);
+        travel(&mut runtime, card, Travel::Back);
+        load(&mut runtime, card, "a.rs");
+        assert_eq!(shown(&runtime), shown_now);
+        runtime.files = files;
+
         // Committed meanwhile, it has no changes left to show.
+        open(&mut runtime, card, "b.rs");
         set(&mut runtime, false, false);
         travel(&mut runtime, card, Travel::Back);
         load(&mut runtime, card, "a.rs");
