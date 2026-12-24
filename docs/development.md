@@ -320,7 +320,6 @@ the root package depends on for its tests may depend on it either: a contract
 that needs such a package belongs to that package. The check compares the
 commands on Linux, where builds run, and its failure names the features to add.
 
-
 Cargo lints and tests only the packages a command selects, so every workspace
 member belongs to a `check:*` task, a `test:*` task, and a check and a test
 lane that runs on `main`, on GitHub or in the main build sentinel; `tests/mise_tasks.py` fails when a member is

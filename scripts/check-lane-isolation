@@ -96,6 +96,8 @@ SHARED_LIBRARY = {
 }
 # The libraries each group's commands share, by crate name.
 SHARED_CRATES = {"cli": ("cagents",), "host": ("cagents",), "ui": ("cagents", "cagents_ui_kit")}
+# A crate's own tests, whose harness is its only compile.
+OWN_HARNESS = {("test:lib ui-kit", "cagents_ui_kit")}
 # The library's own tests under each graph.
 OWN_TESTS = {"cli": "shared-cli", "host": "shared-host", "ui": "shared-ui"}
 
@@ -161,7 +163,7 @@ def linked_libraries(cargo, root, arguments, crates):
         if len(pending) > 1:
             raise RuntimeError(f"it compiles {crate} {len(pending)} times")
         if not pending:
-            continue  # Its own tests, whose harness is its only compile.
+            continue
         reached = set()
         while pending:
             index = pending.pop()
@@ -189,6 +191,10 @@ def differing_libraries(cargo, root, variables, group):
         except RuntimeError as error:
             problems.append(f"{name}: {error}")
             continue
+        for crate in SHARED_CRATES[group]:
+            if crate not in libraries and (name, crate) not in OWN_HARNESS:
+                problems.append(f"{name} no longer links {crate}: update the shared libraries "
+                                "scripts/check-lane-isolation compares")
         for crate, library in libraries.items():
             first, wanted = expected.setdefault(crate, (name, library))
             if library == wanted:
@@ -197,7 +203,8 @@ def differing_libraries(cargo, root, variables, group):
                      for command, only in ((first, wanted - library), (name, library - wanted))
                      for package, kind, _, features in sorted(only)]
             problems.append(f"{first} and {name} each compile {crate}, because its dependencies' features differ. "
-                            "Name the missing ones in that package's Cargo.toml:\n" + "\n".join(lines))
+                            "Name a missing dependency feature in that crate's Cargo.toml, and a missing "
+                            "`test-support` where the command's package depends on it:\n" + "\n".join(lines))
     own = f"test:lib {OWN_TESTS[group]}"
     try:
         if linked_libraries(cargo, root, selections[OWN_TESTS[group]], ("cagents",)):
