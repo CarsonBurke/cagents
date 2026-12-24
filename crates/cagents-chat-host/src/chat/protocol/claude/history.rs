@@ -282,6 +282,16 @@ impl History {
                 .filter(|block| string(block, "type") == "tool_result")
                 .count()
                 > self.result_calls.get(&offset).map_or(0, Vec::len)
+            // The same for a skill's instructions, which load into their call.
+            || (model_only(frame)
+                && frame["sourceToolUseID"].is_string()
+                && matches!(
+                    injected(&frame["message"]["content"]),
+                    Injected::Skill { .. }
+                )
+                && !self.result_calls.get(&offset).is_some_and(|calls| {
+                    calls.iter().any(|(block, _)| *block == SKILL_INSTRUCTIONS)
+                }))
             || recorded_notification(frame).is_some_and(|content| {
                 notification_heads(&content).iter().any(|head| {
                     notification_field(head, "tool-use-id").is_some_and(|id| missing(&id))

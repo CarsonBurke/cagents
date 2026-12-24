@@ -15884,6 +15884,60 @@ fn the_end_of_a_transcript_never_reads_differently_from_the_whole() {
     assert!(read > starts.len() / 2, "{read} pages came from an end");
 }
 
+/// Another branch's call can share the ID of one made before the indexed end.
+#[test]
+fn the_end_of_a_transcript_never_answers_a_call_on_another_branch() {
+    let session = "00000000-0000-4000-8000-000000000001";
+    let answers = [
+        json!({"type":"user","message":{"role":"user",
+            "content":[correlation_result("shared", false)]}}),
+        json!({"type":"user","isMeta":true,"sourceToolUseID":"shared",
+            "message":{"role":"user","content":[{"type":"text","text":SKILL_BODY}]}}),
+    ];
+    for answer in answers {
+        let mut file = tempfile::tempfile().unwrap();
+        let mut write = |uuid: &str, parent: Value, mut record: Value| {
+            record["uuid"] = json!(uuid);
+            record["parentUuid"] = parent;
+            record["sessionId"] = json!(session);
+            let start = file.stream_position().unwrap();
+            writeln!(file, "{record}").unwrap();
+            start
+        };
+        let say = |content: Value| json!({"type":"assistant","message":{"role":"assistant","content":content}});
+        let call = || say(json!([correlation_call("shared", "/project/a.rs")]));
+        write("call", Value::Null, call());
+        let mut parent = json!("call");
+        let mut starts = Vec::new();
+        for index in 0..150 {
+            let uuid = format!("say-{index}");
+            let text = say(json!([{"type":"text","text":format!("Step {index}")}]));
+            starts.push(write(&uuid, parent, text));
+            parent = json!(uuid);
+        }
+        write("elsewhere", json!("say-100"), call());
+        write("answer", parent, answer);
+        write(
+            "last",
+            json!("answer"),
+            say(json!([{"type":"text","text":"Done"}])),
+        );
+        let end = file.stream_position().unwrap();
+        let page = |bytes: u64| {
+            let mut file = file.try_clone().unwrap();
+            file.rewind().unwrap();
+            History::index_ending(file, session, Vec::new(), &HashSet::new(), bytes)
+                .unwrap()
+                .page()
+        };
+        assert_eq!(page(u64::MAX).unwrap().len(), 100);
+        assert_eq!(
+            page(end - starts[10]).err().as_deref(),
+            Some(super::history::BEFORE_ENDING)
+        );
+    }
+}
+
 /// A conversation that outgrows the index opens on its newest part.
 #[test]
 fn a_transcript_too_long_to_index_whole_opens_on_its_end() {
