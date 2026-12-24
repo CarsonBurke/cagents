@@ -585,7 +585,8 @@ internal data class ProjectChoice(
 )
 
 /**
- * The projects of every computer the phone is paired with, in their order.
+ * The projects of every computer the phone is paired with, in their order
+ * but namesakes together.
  * A computer is named only where that matters: beside a project another
  * computer has by the same name, and where it can't be reached or has no
  * project to start in.
@@ -594,10 +595,10 @@ internal fun projectChoices(computers: List<Standing>): List<ProjectChoice> {
     val several = computers.size > 1
     val (open, closed) = computers.partition { it.link.canStartChat }
     // By each name, the computers that have it.
-    val named = open.flatMap { on -> on.link.projects.orEmpty().map { it.name to on.id } }.groupBy({ it.first }, { it.second })
-    return open.flatMap { on ->
+    val named = open.flatMap { on -> on.link.projects.orEmpty().map { projectKey(it.name) to on.id } }.groupBy({ it.first }, { it.second })
+    val choices = open.flatMap { on ->
         on.link.projects.orEmpty().map { project ->
-            val having = named.getValue(project.name)
+            val having = named.getValue(projectKey(project.name))
             val where = when {
                 on.away -> "On ${on.name}, which can’t be reached"
                 several && having.any { it != on.id } -> "On ${on.name}"
@@ -607,7 +608,8 @@ internal fun projectChoices(computers: List<Standing>): List<ProjectChoice> {
             val folder = project.id.removeSuffix("/.git").takeIf { project.name.isBlank() || having.count { it == on.id } > 1 }
             ProjectChoice(on.id, project.id, project.name.ifBlank { "Untitled project" }, listOfNotNull(where, folder).joinToString(" · ").ifEmpty { null })
         }
-    } + closed.map { on ->
+    }
+    return besideNamesakes(choices) { it.name } + closed.map { on ->
         val link = on.link
         val why = when {
             on.away -> "Can’t be reached"

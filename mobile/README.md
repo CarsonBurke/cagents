@@ -46,14 +46,24 @@ What it does:
 - **Conversations.** Follow a chat as it streams. Commands, edits and tool
   calls stay one line each until you tap them. On supported computers, open
   saved output, full file patches and stored images when you need them.
+- **New chat.** The button on Projects asks for a message and starts a chat
+  with it. The title names the project; tap it for another, on any of your
+  computers. The model's button lists every agent's models, so choosing one
+  also chooses the agent, with its reasoning effort beneath. It starts as
+  the last chat on that computer did. Permissions, the account and a new
+  worktree are behind **+**, and what differs from the computer's own
+  choice is said above the message.
 - **Older computers.** The app shows only what the computer's cagents
   serves. Where a newer one would do more, such as opening a command's
-  output, it says to update cagents on that computer, by name.
+  output, it says to update cagents on that computer, by name. One that
+  doesn't list its models has a row for each agent, on its default model.
 - **Decisions.** Answer approvals and questions with the options the agent
   offers. Nothing is approved by default.
-- **Messages.** Send a message. While a turn runs, steer it now or queue the
-  message for after it, or stop the turn. Use the attachment button to send
-  a photo to a conversation that accepts images.
+- **Messages.** The message box is the same in a new chat and in one under
+  way: the message with its photos and files, and beneath it **+**, the
+  model, dictation and Send. While a turn runs, send while it works or when
+  it's done, or stop the turn. **+** attaches photos and files where the chat
+  takes them, and has its commands and permissions.
 - **Sharing.** Share text or files from another app to cagents and choose the
   chat they go to. They join the message you are writing there;
   nothing is sent until you send it. Text can start a new chat instead.
