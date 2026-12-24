@@ -380,6 +380,7 @@ impl Runtime {
         !self.unsent_attachments().is_empty()
             || self.attachment_inserts.owes_device()
             || !self.unsent_text().trim().is_empty()
+            || !self.history.set_aside().is_empty()
     }
 
     pub(super) fn pending_admission_view(

@@ -42,6 +42,9 @@ impl Cagents {
                     runtime.unqueue();
                 }
             }
+            if closed {
+                runtime.return_set_aside();
+            }
         }
         if let Some(runtime) = self.chat_ui.parked.get_mut(&card) {
             runtime.closed_elsewhere = closed;
@@ -120,6 +123,7 @@ impl Runtime {
             && self.queued.is_none()
             && self.followups.is_empty()
             && self.recalling.is_empty()
+            && self.history.set_aside().is_empty()
             && !self.choosing_attachments()
             && self.attachment_inserts.count() == 0
             && self.attachment_inserts.image_saves() == 0

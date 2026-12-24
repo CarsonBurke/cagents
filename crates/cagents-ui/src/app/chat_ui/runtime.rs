@@ -1791,8 +1791,8 @@ impl Runtime {
     }
 
     /// The composer's text and attachments, after `queued`, the messages on
-    /// their way the provider has not taken yet, and the held follow-ups,
-    /// each part on its own line, every attachment once.
+    /// their way the provider has not taken yet, the held follow-ups and the
+    /// drafts set aside, each part on its own line, every attachment once.
     pub(super) fn unsent_with_held(&self, queued: Option<&Queued>) -> (String, Vec<Attachment>) {
         self.unsent_with(queued, commands::Leaving::Chat, |_| true)
     }
@@ -1828,6 +1828,12 @@ impl Runtime {
                 followups
                     .iter()
                     .map(|(text, attachments)| (text.as_str(), attachments.as_slice())),
+            )
+            .chain(
+                self.history
+                    .set_aside()
+                    .iter()
+                    .map(|draft| (draft.text.as_str(), draft.attachments.as_slice())),
             );
         let draft = self.unsent_text();
         let mut text = String::new();

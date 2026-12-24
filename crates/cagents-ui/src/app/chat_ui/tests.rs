@@ -15328,51 +15328,85 @@ fn editing_a_recalled_prompt_makes_it_the_draft_and_keeps_undo() {
     assert_eq!(runtime.unsent_text(), "sent prompt");
 }
 
-/// Changing a recalled message in any way keeps the draft it replaced: Up
-/// shows it, and it returns by itself once the changed message is sent.
+/// Changing a recalled message in any way keeps the draft it replaced: it is
+/// saved, Up shows it, and it returns by itself once the message is sent.
 #[test]
 fn a_draft_survives_changing_a_recalled_prompt() {
     chat::attachment_assets::with_test_image(|image| {
         let draft = format!("long draft {}", image.reference.as_ref().unwrap().token());
         let notes = Attachment::file("/fixture/notes.txt");
-        for (change, expected) in [("type", "!sent prompt"), ("remove file", "sent prompt")] {
+        let both = [image.clone(), notes.clone()];
+        let typed = || text_editor::Action::Edit(text_editor::Edit::Insert('!'));
+        for (typing, edited) in [(true, "!sent prompt"), (false, "sent prompt")] {
             for looks_first in [false, true] {
                 let (mut app, card, target) = live_app(Some("changed-recall"));
                 let runtime = app.chat_runtime_mut(target).unwrap();
                 runtime.remember("sent prompt".into());
                 runtime.replace_draft(text_editor::Content::with_text(&draft));
-                runtime.replace_attachments(vec![image.clone(), notes.clone()]);
+                runtime.replace_attachments(both.to_vec());
                 drop(app.handle_chat_ui(Action::HistoryOlder(target)));
                 let runtime = app.chat_runtime_mut(target).unwrap();
-                assert_eq!(runtime.attachments, [notes.clone()]);
-                match change {
-                    "type" => runtime
-                        .composer_action(text_editor::Action::Edit(text_editor::Edit::Insert('!'))),
-                    _ => assert!(runtime.remove_attachment(0)),
+                assert_eq!(runtime.attachments, std::slice::from_ref(&notes));
+                if typing {
+                    runtime.composer_action(typed());
+                } else {
+                    assert!(runtime.remove_attachment(0));
                 }
                 assert!(!runtime.history.is_browsing());
-                assert_eq!(runtime.unsent_text(), expected, "{change}");
+                assert_eq!(runtime.unsent_text(), edited);
+                let (saved, _) = runtime.persistent_draft();
+                assert_eq!(saved, format!("{draft}\n{edited}"));
 
                 if looks_first {
                     drop(app.handle_chat_ui(Action::HistoryOlder(target)));
                     let runtime = chat_runtime(&app, card);
-                    assert_eq!(runtime.composer.text(), draft, "{change}");
-                    assert_eq!(runtime.attachments, [image.clone()], "{change}");
-                    assert_eq!(runtime.unsent_text(), expected, "{change}");
+                    assert_eq!(runtime.composer.text(), draft);
+                    assert_eq!(runtime.attachments, both);
                     drop(app.handle_chat_ui(Action::HistoryNewer(target)));
-                    assert_eq!(chat_runtime(&app, card).composer.text(), expected);
+                    assert_eq!(chat_runtime(&app, card).composer.text(), edited);
                 }
 
                 submit(&mut app, card);
-                let runtime = app.chat_runtime_mut(target).unwrap();
-                assert_eq!(runtime.composer.text(), draft, "{change}");
-                assert_eq!(runtime.attachments, [image.clone()], "{change}");
-                // It is the draft again, so the history holds no second copy.
-                runtime.recall(true);
-                assert_ne!(runtime.composer.text(), draft, "{change}");
+                let runtime = chat_runtime(&app, card);
+                assert_eq!(runtime.composer.text(), draft);
+                // The file went with the message, unless it was taken off it.
+                assert_eq!(runtime.attachments, both[..if typing { 1 } else { 2 }]);
+                assert!(runtime.history.set_aside().is_empty());
             }
         }
     });
+}
+
+/// Writing on in a draft that waits makes it the draft again, with the arrow
+/// keys its own, and the message edited meanwhile is the one that waits.
+#[test]
+fn a_waiting_draft_that_is_written_on_changes_places() {
+    let (mut app, card, target) = live_app(Some("changed-places"));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.remember("sent prompt".into());
+    let typed = || text_editor::Action::Edit(text_editor::Edit::Insert('!'));
+    write(&mut app, card, "long draft");
+    for _ in 0..2 {
+        drop(app.handle_chat_ui(Action::HistoryOlder(target)));
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .composer_action(typed());
+    }
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.unsent_text(), "!long draft");
+    assert!(!runtime.history.is_browsing());
+    submit(&mut app, card);
+    assert_eq!(chat_runtime(&app, card).composer.text(), "!sent prompt");
+
+    // Closed in another window, nothing more is sent from here, so all of it
+    // is in the composer to copy or discard.
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.remember("newest prompt".into());
+    runtime.recall(true);
+    runtime.composer_action(typed());
+    runtime.return_set_aside();
+    assert_eq!(runtime.composer.text(), "!sent prompt\n!newest prompt");
+    assert!(runtime.history.set_aside().is_empty());
 }
 
 /// Sends what the composer of `card` holds.

@@ -48,9 +48,10 @@ impl Runtime {
         }
     }
 
-    /// Editing a sent prompt makes it the draft, and the draft it replaces
-    /// waits in the history until then. A recovered submission is separate,
-    /// so its edits leave the walk and the parked draft as they are.
+    /// Editing a recalled prompt makes it the draft, and the draft it
+    /// replaces waits in the history until that prompt is sent. A recovered
+    /// submission is separate, so its edits leave the walk and the parked
+    /// draft as they are.
     pub(super) fn adopt_recalled_prompt(&mut self) {
         if !self.history.recalling_recoverable() {
             self.history.adopt_recalled(|editor| editor.composer.text());
@@ -61,6 +62,18 @@ impl Runtime {
     pub(super) fn end_history_walk(&mut self) {
         if !self.history.recalling_recoverable() {
             drop(self.history.take_draft());
+        }
+    }
+
+    /// Puts the drafts that wait back in the composer, ahead of what is
+    /// there, once nothing more will be sent from it.
+    pub(super) fn return_set_aside(&mut self) {
+        if self.history.set_aside().is_empty() {
+            return;
+        }
+        self.restore_unsent_after_recall();
+        while let Some(draft) = self.history.take_set_aside() {
+            self.prepend_to_draft(&draft.text, draft.attachments);
         }
     }
 
@@ -138,7 +151,13 @@ impl Runtime {
     }
 
     pub(super) fn finish_history_walk_after_send(&mut self, sent: &[Attachment]) {
-        if let Some(draft) = self.history.finish_send(sent) {
+        let parked = self.history.finish_send(sent);
+        // An empty draft doesn't hold back one that waits.
+        if let Some(draft) = parked.filter(|draft| {
+            !draft.editor.composer.is_empty()
+                || !draft.attachments.is_empty()
+                || self.history.set_aside().is_empty()
+        }) {
             self.restore_history_draft(draft);
         } else if let Some(draft) = self.history.take_set_aside() {
             let mut composer = text_editor::Content::with_text(&draft.text);
