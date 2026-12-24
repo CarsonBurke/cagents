@@ -4686,7 +4686,7 @@ fn panel_row<'a>(
             .align_y(Alignment::Center)
             .height(Length::Fill),
         )
-        .class(sidebar_button_style(selected))
+        .class(pinning_row_style(selected))
         .name(name)
         .selected(selected)
         .padding([0.0, space::XS])

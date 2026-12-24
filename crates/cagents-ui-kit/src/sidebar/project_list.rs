@@ -1752,8 +1752,8 @@ impl RowGrid {
         }
         button::custom(content)
             .class(match self.kind {
-                RowKind::Project => row_button_style::<false, false, SIDEBAR_FILL>(selected),
-                RowKind::Child => row_button_style::<true, false, SIDEBAR_FILL>(selected),
+                RowKind::Project => row_button_style::<false, false, PINNING_FILL>(selected),
+                RowKind::Child => pinning_row_style(selected),
             })
             .selected(selected)
             .padding([0.0, self.gutter()])

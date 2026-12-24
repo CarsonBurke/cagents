@@ -613,6 +613,24 @@ pub fn focus_ring(
     }
 }
 
+/// A [`focus_ring`] drawn just inside the control, for one that can sit flush
+/// with the edge of its scroll area, as a header pinned to the top does: that
+/// edge cuts what is drawn outside the control.
+pub fn focus_ring_within(
+    style: widget::button::Style,
+    focused: bool,
+    theme: &cosmic::Theme,
+) -> widget::button::Style {
+    if !focused {
+        return style;
+    }
+    widget::button::Style {
+        border_width: design::BORDER_WIDTH,
+        border_color: design::accent_color(theme),
+        ..style
+    }
+}
+
 /// The height of the count [`counted`] pins to a control.
 const COUNT_HEIGHT: f32 = 14.0;
 
