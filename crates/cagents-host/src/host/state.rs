@@ -1501,15 +1501,17 @@ impl TerminalRecord {
             .map(|(_, title)| title.as_str())
     }
 
-    /// What names a channel that has no chat: what the provider calls its
+    /// What names a channel that has no chat while an agent works here, not
+    /// after it left for the shell: what the provider calls its
     /// agent's conversation here, else what the terminal's title does, which
     /// ranks below any provider's name. Muse titles its terminal with a name
     /// it picks at random.
     pub(super) fn channel_name(&self) -> Option<(String, crate::model::ChannelTitleSource)> {
         use crate::model::ChannelTitleSource::{Prompt, Provider};
+        let provider = self.agent_provider?;
         let (title, source) = match self.conversation_title() {
             Some(title) => (title, Provider),
-            None if self.agent_provider == Some(crate::agent::Provider::Muse) => return None,
+            None if provider == crate::agent::Provider::Muse => return None,
             None => (self.agent_terminal_title()?, Prompt),
         };
         crate::workspace_model::channel_title(title).map(|title| (title, source))
