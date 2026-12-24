@@ -352,12 +352,12 @@ impl Cagents {
         if self.put_away.cards.is_empty() {
             return;
         }
-        let durable = &self.durable;
+        let (cards, indices) = (&self.durable.cards, &self.card_indices);
         self.put_away.cards.retain(|away| {
-            durable
-                .cards
-                .iter()
-                .any(|state| state.id == away.card && state.existence.is_open())
+            indices
+                .position(cards, away.card)
+                .and_then(|index| cards.get(index))
+                .is_some_and(|state| state.existence.is_open())
         });
     }
 }
