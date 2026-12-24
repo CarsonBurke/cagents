@@ -74,6 +74,17 @@ fn answering_a_waiting_background_run_leaves_it_with_its_automation() {
     };
     assert!(kept());
 
+    // Scrolling off the live end and back, and asking for older history.
+    for command in [
+        Command::Seek { index: 0 },
+        Command::LoadLater,
+        Command::LoadEarlier,
+    ] {
+        let read = format!("{command:?}");
+        send(command);
+        assert!(kept(), "{read} took the conversation over");
+    }
+
     // No pending approval has this ID, so it is answered as a question is.
     send(Command::Answer {
         request_id: "a-question".into(),

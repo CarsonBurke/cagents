@@ -5429,6 +5429,15 @@ fn answering_a_background_run_leaves_it_and_typing_claims_it() {
     assert!(claim(&app).is_none());
     drop(app.handle_chat_ui(Action::CloseDenialNote(target, "request".into())));
     assert!(claim(&app).is_none(), "an answer claims nothing");
+    for command in [
+        crate::chat::Command::Seek { index: 0 },
+        crate::chat::Command::LoadLater,
+        crate::chat::Command::LoadEarlier,
+    ] {
+        let read = format!("{command:?}");
+        drop(app.handle_chat_ui(Action::Command(target, command)));
+        assert!(claim(&app).is_none(), "{read} claims nothing");
+    }
 
     let draft = "Something else";
     drop(app.handle_chat_ui(Action::Composer(
