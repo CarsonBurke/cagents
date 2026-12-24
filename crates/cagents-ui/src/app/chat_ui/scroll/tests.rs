@@ -4877,6 +4877,92 @@ fn moving_into_unloaded_history_lands_where_the_reader_asked() {
     assert_eq!(anchor.contexts[0].top, Some(8_800.0));
 }
 
+/// A reader brought back goes to the rows they saw and as far down them,
+/// though others they see now are still there, and once: where a window is
+/// still on its way they stay until it has come.
+#[test]
+fn a_reader_brought_back_sees_the_rows_they_saw() {
+    fn settle(
+        memory: &Memory,
+        rows: &[(&str, Rectangle)],
+        top: Option<f32>,
+        landing: Option<&str>,
+    ) -> Option<f32> {
+        let history = History {
+            landing: landing.map(Cow::Borrowed),
+            ..History::default()
+        };
+        match memory.0.borrow_mut().layout_following(
+            None,
+            rows,
+            &Names::default(),
+            geometry(4_000.0),
+            top,
+            true,
+            true,
+            &history,
+        ) {
+            Placement::Settled(pair) => pair.map(|(bottom, _)| bottom),
+            Placement::Estimated(_) => unreachable!("a settling pass decides"),
+        }
+    }
+    let top = |memory: &Memory| memory.0.borrow().contexts[0].top;
+    let window = rows(&[
+        ("a", 0.0, 1_000.0),
+        ("b", 1_000.0, 1_000.0),
+        ("c", 2_000.0, 2_000.0),
+    ]);
+    let memory = Memory::default();
+    settle(&memory, &window, None, None);
+    assert!(memory.reading(None).unwrap().at_end);
+    settle(&memory, &window, Some(1_100.0), None);
+    let mut reading = memory.reading(None).unwrap();
+    assert!(!reading.at_end);
+    assert_eq!(reading.rows().collect::<Vec<_>>(), [("b", -100.0)]);
+
+    // They went on to where `c` is, and `a` has grown since.
+    settle(&memory, &window, Some(2_500.0), None);
+    memory.go_back(reading.clone());
+    let grown = rows(&[
+        ("a", 0.0, 1_300.0),
+        ("b", 1_300.0, 1_000.0),
+        ("c", 2_300.0, 1_700.0),
+    ]);
+    assert_eq!(
+        settle(&memory, &grown, Some(2_500.0), None),
+        Some(3_600.0 - 1_400.0)
+    );
+    assert_eq!(top(&memory), Some(1_400.0));
+    settle(&memory, &grown, Some(2_000.0), None);
+    assert_eq!(top(&memory), Some(2_000.0), "they are free to go on");
+
+    // Of a window that is on its way, the rows they see now say nothing.
+    reading.item = Some(ReadItem {
+        id: "b".into(),
+        index: 7,
+        at: -100.0,
+    });
+    let away = rows(&[("x", 0.0, 2_000.0), ("y", 2_000.0, 2_000.0)]);
+    settle(&memory, &away, Some(500.0), None);
+    memory.go_back(reading.clone());
+    memory.land(7, -100.0);
+    assert_eq!(memory.returning(), Some((7, -100.0)));
+    settle(&memory, &away, Some(500.0), None);
+    assert_eq!(top(&memory), Some(500.0));
+    settle(&memory, &window, Some(500.0), Some("b"));
+    assert_eq!(top(&memory), Some(1_100.0));
+    assert_eq!(memory.returning(), None);
+    assert_eq!(memory.landing(), None);
+
+    // Whatever else takes the reader somewhere goes before it.
+    memory.go_back(reading.clone());
+    memory.land(9, 0.0);
+    assert_eq!(memory.returning(), None);
+    memory.go_back(reading);
+    memory.request_edge(None, Edge::Latest);
+    assert_eq!(memory.returning(), None);
+}
+
 /// A reader taken to the conversation's start while its earliest history is
 /// still on its way, as the top of the track or Home take them, stays at the
 /// top as each page arrives, rather than with the rows they saw there (#3102).

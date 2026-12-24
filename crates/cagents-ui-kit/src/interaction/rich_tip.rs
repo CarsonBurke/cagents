@@ -383,6 +383,11 @@ pub mod find {
         RichTip::new("Close find").shortcut("Escape")
     }
 
+    /// Where Escape goes back to what was read before instead.
+    pub fn close_here() -> RichTip<'static> {
+        RichTip::new("Close find and stay here")
+    }
+
     pub fn replace() -> RichTip<'static> {
         RichTip::new("Replace this match").shortcut("Enter")
     }

@@ -2048,19 +2048,20 @@ impl Cagents {
             Action::CloseFind(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.keep_find_place();
-                    runtime.find_navigation.cancel_all();
-                    runtime.cancel_find_jump();
-                    runtime.find_navigation.whole.clear();
-                    runtime.restore_find_disclosures();
-                    runtime.find = None;
-                    runtime.refresh_failure_previews();
-                    runtime.find_matches.edit().clear();
+                    runtime.close_find();
                 }
                 return iced::widget::operation::focus(card_control_id(
                     target.card,
                     "chat-composer",
                 ))
                 .map(cosmic::Action::App);
+            }
+            Action::LeaveFind(target) => {
+                return Task::batch([
+                    self.leave_find(target),
+                    iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
+                        .map(cosmic::Action::App),
+                ]);
             }
             Action::HistoryNewer(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {

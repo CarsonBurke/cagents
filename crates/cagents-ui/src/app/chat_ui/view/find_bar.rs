@@ -25,7 +25,7 @@ impl Runtime {
                     return None;
                 };
                 match key {
-                    keyboard::key::Named::Escape => Some(action(Action::CloseFind(target))),
+                    keyboard::key::Named::Escape => Some(action(Action::LeaveFind(target))),
                     keyboard::key::Named::Enter
                         if !modifiers.control() && !modifiers.alt() && !modifiers.logo() =>
                     {
@@ -68,7 +68,7 @@ impl Runtime {
             ),
             small_icon(
                 Icon::Close,
-                crate::interaction::find_tips::close(),
+                crate::interaction::find_tips::close_here(),
                 Action::CloseFind(target),
             ),
         ])

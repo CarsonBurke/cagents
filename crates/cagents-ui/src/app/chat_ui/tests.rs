@@ -4906,6 +4906,119 @@ fn a_match_that_is_not_reached_says_so_until_it_is_tried_again() {
     assert_eq!(note(&app), None);
 }
 
+/// The window around a match a hundred items before the live one.
+fn publish_around_the_match(app: &mut Cagents, target: Target, handle: &ClientHandle) {
+    publish(app, target, handle, |snapshot| {
+        snapshot.history.before = 36;
+        snapshot.history.after = 164;
+        snapshot.items = (36..164)
+            .map(|index| {
+                presentation_text(
+                    &format!("old-{index}"),
+                    if index == 100 { "a needle" } else { "hay" },
+                )
+            })
+            .collect();
+    });
+}
+
+#[test]
+fn escape_goes_back_to_what_was_read_before_find_moved_it() {
+    for busy in [false, true] {
+        let (mut app, card, target, handle) = history_app();
+        publish_live_history(&mut app, target, &handle);
+        chat_runtime(&app, card)
+            .scroll_memory
+            .save_window(None, &["step-30", "step-31"]);
+        drop(find_navigation::find_for_test(
+            &mut app,
+            target,
+            "needle".into(),
+        ));
+        drop(found_before_the_window(&mut app, target));
+        drop(find_navigation::step_for_test(&mut app, target, true));
+        settle(&mut app, card, Ok(()));
+        publish_around_the_match(&mut app, target, &handle);
+        drop(find_navigation::settle_current_find_for_test(
+            &mut app, target,
+        ));
+        // They looked at the match, and typed on.
+        chat_runtime(&app, card)
+            .scroll_memory
+            .save_window(None, &["old-100"]);
+        drop(find_navigation::find_for_test(
+            &mut app,
+            target,
+            "a needle".into(),
+        ));
+        if busy {
+            drop(app.chat_send(
+                target,
+                Command::SetPermissionMode {
+                    mode: "manual".into(),
+                },
+                false,
+            ));
+        }
+
+        drop(app.handle_chat_ui(Action::LeaveFind(target)));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.find, None);
+        assert_eq!(runtime.scroll_memory.returning(), Some((230, 0.0)));
+        if busy {
+            // Their place is asked for once the chat can be asked.
+            assert!(!runtime.commands.repeats(&Command::Seek { index: 230 }));
+            assert_eq!(runtime.deferred_page, Some(HistoryNavigation::Seek));
+        } else {
+            assert!(runtime.commands.repeats(&Command::Seek { index: 230 }));
+            assert_eq!(runtime.scroll_memory.landing(), Some(230));
+        }
+    }
+}
+
+#[test]
+fn escape_leaves_a_reader_find_never_moved() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    chat_runtime(&app, card)
+        .scroll_memory
+        .save_window(None, &["step-30"]);
+    drop(find_navigation::find_for_test(
+        &mut app,
+        target,
+        "nowhere".into(),
+    ));
+    drop(app.handle_chat_ui(Action::LeaveFind(target)));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.find, None);
+    assert_eq!(runtime.scroll_memory.returning(), None);
+    assert!(runtime.commands.is_idle());
+}
+
+#[test]
+fn find_opens_with_the_last_search_and_moves_nobody() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    drop(app.open_find(target));
+    assert_eq!(chat_runtime(&app, card).find.as_deref(), Some(""));
+    drop(find_navigation::find_for_test(
+        &mut app,
+        target,
+        "commands".into(),
+    ));
+    for close in [Action::CloseFind as fn(Target) -> Action, Action::LeaveFind] {
+        drop(app.handle_chat_ui(close(target)));
+        assert_eq!(chat_runtime(&app, card).find, None);
+        drop(find_navigation::open_for_test(&mut app, target));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.find.as_deref(), Some("commands"));
+        assert_eq!(runtime.find_count(), "128 matches");
+        // The first step goes to the match nearest to what they read.
+        drop(find_navigation::step_for_test(&mut app, target, true));
+        assert_eq!(chat_runtime(&app, card).find_count(), "128 of 128");
+    }
+}
+
 #[test]
 fn closing_find_on_the_way_to_a_match_leaves_the_reader_where_they_are() {
     for close in [Action::CloseFind as fn(Target) -> Action, |target| {

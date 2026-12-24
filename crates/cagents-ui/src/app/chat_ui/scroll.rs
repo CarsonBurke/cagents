@@ -136,6 +136,7 @@ impl Memory {
     pub(super) fn request_edge(&self, subagent: Option<&str>, edge: Edge) {
         let mut anchor = self.0.borrow_mut();
         anchor.revision = anchor.revision.wrapping_add(1);
+        anchor.returning = None;
         let index = anchor.context_index(subagent);
         anchor.clock += 1;
         anchor.contexts[index].used = anchor.clock;
@@ -162,6 +163,13 @@ impl Memory {
         let mut anchor = self.0.borrow_mut();
         anchor.revision = anchor.revision.wrapping_add(1);
         anchor.landing = Some(Landing { index, at });
+        // Only a window asked for to bring them back does so.
+        anchor.returning = anchor.returning.take().filter(|reading| {
+            reading
+                .item
+                .as_ref()
+                .is_some_and(|item| item.index == index)
+        });
     }
     /// Forget where the reader asked to land: they are back in loaded rows.
     pub(super) fn cancel_landing(&self) {
@@ -173,6 +181,52 @@ impl Memory {
     /// The conversation index the reader is waiting to land on.
     pub(super) fn landing(&self) -> Option<u64> {
         self.0.borrow().landing.map(|landing| landing.index)
+    }
+    /// Where the reader is in `subagent`'s transcript, once it was laid out.
+    pub(super) fn reading(&self, subagent: Option<&str>) -> Option<Reading> {
+        let anchor = self.0.borrow();
+        let context = anchor
+            .contexts
+            .iter()
+            .find(|context| context.subagent.as_deref() == subagent)?;
+        let (geometry, top) = context.geometry.zip(context.top)?;
+        let at_end = match context.edge {
+            Some(Edge::Start) => false,
+            Some(Edge::End | Edge::Latest) => true,
+            None => context.follow_end && geometry.travel() - top <= 0.5,
+        };
+        Some(Reading {
+            subagent: context.subagent.clone(),
+            geometry,
+            top,
+            rows: context.shown_rows().cloned().collect(),
+            spaced: context.spaced,
+            at_end,
+            item: None,
+        })
+    }
+    /// Bring the reader back to where `reading` was, once the rows they saw
+    /// are laid out.
+    pub(super) fn go_back(&self, reading: Reading) {
+        let mut anchor = self.0.borrow_mut();
+        anchor.revision = anchor.revision.wrapping_add(1);
+        anchor.landing = None;
+        if let Some(context) = anchor
+            .contexts
+            .iter_mut()
+            .find(|context| context.subagent == reading.subagent)
+        {
+            context.edge = None;
+            context.pending_wheel = None;
+        }
+        anchor.returning = Some(reading);
+    }
+    /// The conversation's item the reader is on the way back to, and how far
+    /// below the viewport's top it was.
+    pub(super) fn returning(&self) -> Option<(u64, f32)> {
+        let anchor = self.0.borrow();
+        let item = anchor.returning.as_ref()?.item.as_ref()?;
+        Some((item.index, item.at))
     }
     /// Let the main transcript's reader go from `edge`, if they are held
     /// there.
@@ -1379,6 +1433,47 @@ impl Anchored<'_> {
     }
 }
 
+/// Where a reader was in a transcript: the rows they saw, and how far down it
+/// they were.
+#[derive(Clone)]
+pub(super) struct Reading {
+    subagent: Option<String>,
+    geometry: Geometry,
+    top: f32,
+    rows: Vec<Row>,
+    spaced: bool,
+    /// They were at its end, following what is added.
+    pub(super) at_end: bool,
+    /// The first of the conversation's items they saw, by which the window
+    /// is brought back where it moved on since.
+    pub(super) item: Option<ReadItem>,
+}
+#[derive(Clone)]
+pub(super) struct ReadItem {
+    pub(super) id: String,
+    /// Its place in the conversation.
+    pub(super) index: u64,
+    /// How far below the viewport's top it was.
+    pub(super) at: f32,
+}
+impl Reading {
+    pub(super) fn subagent(&self) -> Option<&str> {
+        self.subagent.as_deref()
+    }
+    /// The measured rows the reader saw, from the top, and how far below the
+    /// viewport's top each was.
+    pub(super) fn rows(&self) -> impl Iterator<Item = (&str, f32)> {
+        self.rows
+            .iter()
+            .filter(|row| !row.placeholder)
+            .map(|row| (row.id.as_str(), row.bounds.y - self.top))
+    }
+    fn is_among(&self, rows: &[(&str, Rectangle)]) -> bool {
+        rows.iter()
+            .any(|(id, _)| self.rows.iter().any(|row| row.id == *id))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Geometry {
     viewport: Size,
@@ -1395,6 +1490,7 @@ impl Geometry {
     }
 }
 
+#[derive(Clone)]
 struct Row {
     id: String,
     bounds: Rectangle,
@@ -1679,6 +1775,8 @@ struct Anchor {
     /// scrollbar thumb is dragged.
     held: bool,
     landing: Option<Landing>,
+    /// Where the reader goes back to, once its rows are laid out.
+    returning: Option<Reading>,
 }
 
 /// Where the reader asked to be in history that was not loaded yet.
@@ -1872,8 +1970,26 @@ impl Anchor {
         }
         self.clock += 1;
         let seed = self.seed.take();
+        // The saved place takes over from the one they are at, as if this
+        // layout were the first since they left it.
+        let returned = self
+            .returning
+            .take_if(|reading| reading.subagent() == subagent && reading.is_among(rows));
+        let goes_back = returned.is_some();
+        if goes_back {
+            self.landing = None;
+        }
         let landing = self.landing;
         let context = &mut self.contexts[index];
+        if let Some(reading) = returned {
+            context.geometry = Some(reading.geometry);
+            context.top = Some(reading.top);
+            context.rows = reading.rows;
+            context.spaced = reading.spaced;
+            context.follow_end = false;
+            context.edge = None;
+            context.preserve = None;
+        }
         if context.geometry.is_none()
             && let Some(seed) = seed
         {
@@ -1948,12 +2064,15 @@ impl Anchor {
             self.pending_input = None;
         }
         if landing_used {
+            // Where the window they were to go back to no longer draws what
+            // they saw, this is as near as they come.
             self.landing = None;
+            self.returning = None;
         }
         // The next layout reads the native offset back. Leaving a fractional
         // correction unapplied loses it, so repeated changes can drift by
         // whole pixels even when the total height stays unchanged.
-        let explicit_jump = position.landed || edge.is_some() || switched;
+        let explicit_jump = position.landed || edge.is_some() || switched || goes_back;
         let anchor_delta = (!explicit_jump)
             .then(|| old_bottom.map(|old| bottom - old))
             .flatten();
@@ -2442,6 +2561,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             && self.anchors.is_empty()
             && self.preparing.is_empty()
             && anchor.landing.is_none()
+            && anchor.returning.is_none()
             && let Some(steady) = &state.steady
             && steady.aliases.as_ptr() == Rc::as_ptr(&self.items)
             && steady.subagent.as_deref() == self.subagent_str()
@@ -2502,6 +2622,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 .active
                 .into_iter()
                 .flat_map(|index| anchor.contexts[index].shown_rows())
+                .chain(anchor.returning.iter().flat_map(|reading| &reading.rows))
                 .filter_map(|row| {
                     row.id
                         .strip_prefix("virtual-chunk-")
@@ -3078,6 +3199,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 if self.subagent.is_none() {
                     anchor.landing = None;
                 }
+                anchor.returning = None;
                 if let Some(context) = anchor
                     .contexts
                     .iter_mut()

@@ -40,6 +40,10 @@ pub(super) struct State {
     /// The [`owner`] of the match the reader is at, or zero.
     marked: Arc<AtomicU64>,
     pub(super) whole: whole::Whole,
+    /// Where the reader was before the search first moved them.
+    left: Option<scroll::Reading>,
+    /// What was searched for when Find was last closed.
+    last: String,
 }
 impl State {
     #[cfg(test)]
@@ -550,20 +554,56 @@ impl Cagents {
         };
         Task::batch([navigation, whole])
     }
+    /// Opens Find with what was last searched for. The reader stays where they
+    /// are until they type or go to a match.
+    pub(super) fn open_find(&mut self, target: Target) -> Task<Message> {
+        let Some(runtime) = self
+            .chat_runtime_mut(target)
+            .filter(|runtime| runtime.find.is_none())
+        else {
+            return Task::none();
+        };
+        let last = std::mem::take(&mut runtime.find_navigation.last);
+        runtime.search_for(last);
+        runtime.find_navigation.whole.stay();
+        self.find_wanted(target)
+    }
+    /// Closes Find and brings the reader back to where they were before it
+    /// moved them.
+    pub(super) fn leave_find(&mut self, target: Target) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        let left = runtime.find_navigation.left.take();
+        runtime.close_find();
+        let Some(left) =
+            left.filter(|left| left.subagent() == runtime.selected_subagent.as_deref())
+        else {
+            return Task::none();
+        };
+        if left.at_end {
+            return self.handle_chat_action(Action::Latest(target));
+        }
+        let away = left
+            .item
+            .as_ref()
+            .filter(|item| {
+                !raw_items(runtime)
+                    .iter()
+                    .any(|loaded| canonical(&loaded.id) == item.id)
+            })
+            .map(|item| (item.index, item.at));
+        runtime.scroll_memory.go_back(left);
+        away.map_or_else(Task::none, |(index, at)| {
+            self.seek_history(target, index, Some(at))
+        })
+    }
     /// Searches for the text just typed, from where the reader is.
     pub(super) fn find_typed(&mut self, target: Target, query: String) -> Task<Message> {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
-        runtime.find_navigation.cancel_all();
-        runtime.restore_find_disclosures();
-        if query.is_empty() {
-            runtime.cancel_find_jump();
-        }
-        runtime.find = Some(query);
-        runtime.find_navigation.whole.begin();
-        runtime.find_navigation.mark();
-        runtime.refresh_find();
+        runtime.search_for(query);
         self.find_wanted(target)
     }
     /// Goes to the next match, or the one before.
@@ -779,6 +819,7 @@ impl Cagents {
             if runtime.find_navigation.whole.arriving() == Some(at) {
                 runtime.settle_find_seek(at);
             }
+            runtime.leave_place();
             runtime.find_navigation.whole.arrived();
             runtime.find_index = runtime.find_matches.get_index_of(&key).unwrap_or_default();
             runtime.restore_find_disclosures();
@@ -817,6 +858,7 @@ impl Cagents {
         if !runtime.find_navigation.whole.arrive(at) {
             return Task::none();
         }
+        runtime.leave_place();
         runtime.scroll_memory.cancel_history_wheel();
         self.seek_history(target, at, Some(crate::interaction::OVERFLOW_FADE))
     }
@@ -1486,6 +1528,56 @@ impl Runtime {
                 register_highlights(self);
             }
         }
+    }
+    /// Has everything searched for `query` anew.
+    fn search_for(&mut self, query: String) {
+        self.find_navigation.cancel_all();
+        self.restore_find_disclosures();
+        if query.is_empty() {
+            self.cancel_find_jump();
+        }
+        self.find = Some(query);
+        self.find_navigation.whole.begin();
+        self.find_navigation.mark();
+        self.refresh_find();
+    }
+    /// Ends the search, and keeps its text for when Find is opened again.
+    pub(super) fn close_find(&mut self) {
+        self.find_navigation.cancel_all();
+        self.cancel_find_jump();
+        self.find_navigation.whole.clear();
+        self.find_navigation.left = None;
+        self.restore_find_disclosures();
+        if let Some(query) = self.find.take().filter(|query| !query.is_empty()) {
+            self.find_navigation.last = query;
+        }
+        self.refresh_failure_previews();
+        self.find_matches.edit().clear();
+    }
+    /// Remembers where the reader is as the search is about to move them,
+    /// unless it already has.
+    fn leave_place(&mut self) {
+        let context = self.selected_subagent.as_deref();
+        if (self.find_navigation.left.as_ref()).is_some_and(|left| left.subagent() == context) {
+            return;
+        }
+        let mut left = self.scroll_memory.reading(context);
+        if let Some(left) = &mut left
+            && context.is_none()
+            && !left.at_end
+        {
+            let (_, places) = find_places(self);
+            let item = left.rows().find_map(|(row, at)| {
+                let id = canonical(row);
+                Some(scroll::ReadItem {
+                    id: id.to_owned(),
+                    index: *places.get(id)?,
+                    at,
+                })
+            });
+            left.item = item;
+        }
+        self.find_navigation.left = left;
     }
     /// Leaves the reader where they are, though the window may already be on
     /// its way to a match.
@@ -2963,6 +3055,13 @@ pub(super) fn find_for_test(app: &mut Cagents, target: Target, query: String) ->
     if empty {
         return task;
     }
+    finish_raw_find_for_test(app, target, task)
+}
+
+/// Opens Find with what was last searched for, and searches for it.
+#[cfg(test)]
+pub(super) fn open_for_test(app: &mut Cagents, target: Target) -> Task<Message> {
+    let task = app.open_find(target);
     finish_raw_find_for_test(app, target, task)
 }
 

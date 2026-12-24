@@ -616,7 +616,11 @@ pub enum Action {
         find_navigation::DocumentEpoch,
         Option<scroll::LogicalLocation>,
     ),
+    /// Closes Find and stays at the match.
     CloseFind(Target),
+    /// Closes Find and goes back to where the reader was before it moved
+    /// them.
+    LeaveFind(Target),
     Tick,
     /// Time has passed: reread "5 min ago" and the like where one is due.
     RelabelTimes,
@@ -1143,6 +1147,7 @@ impl Action {
             Self::FindIndexed(..) => "FindIndexed",
             Self::FindLocated(..) => "FindLocated",
             Self::CloseFind(..) => "CloseFind",
+            Self::LeaveFind(..) => "LeaveFind",
             Self::Tick => "Tick",
             Self::ClearCopied(..) => "ClearCopied",
             Self::DropHover(..) => "DropHover",
