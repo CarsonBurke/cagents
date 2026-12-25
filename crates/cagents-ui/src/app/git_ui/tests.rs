@@ -193,7 +193,7 @@ fn reordered_catalog_membership_preserves_closure_order_and_surviving_heads() {
     // Identity survives both a reordered listing and changed durable fields.
     listed[0].0.path = PathBuf::from("/fixture/moved-checkout");
     listed[0].0.branch = Some("refs/heads/renamed".into());
-    let removed = records_removed_outside(project, &previous, &listed);
+    let removed = records_removed_outside(project, &previous, None, &listed);
     assert_eq!(
         removed.iter().map(|record| record.id).collect::<Vec<_>>(),
         previous
@@ -234,7 +234,7 @@ fn reordered_catalog_membership_preserves_closure_order_and_surviving_heads() {
     assert!(plan.is_none());
     assert_eq!(updated.worktrees, listed);
     assert_eq!(updated.heads, expected_heads);
-    assert!(records_removed_outside(project, &updated, &updated.worktrees).is_empty());
+    assert!(records_removed_outside(project, &updated, None, &updated.worktrees).is_empty());
 }
 
 #[test]
@@ -746,7 +746,7 @@ fn a_worktree_gone_from_the_listing_is_closed_unless_the_application_deleted_it(
     state.forget_worktree(project, inside);
     let listed = read(previous).worktrees;
     assert_eq!(listed.len(), 1);
-    let closed = records_removed_outside(project, &state.entries[&project].snapshot, &listed);
+    let closed = records_removed_outside(project, &state.entries[&project].snapshot, None, &listed);
     assert_eq!(closed.len(), 1);
     assert_eq!(closed[0].project_id, project);
     assert_eq!(closed[0].path, root.as_path().join("outside"));
@@ -954,11 +954,141 @@ fn a_failed_read_of_a_folder_still_there_leaves_its_row_alone() {
     let entry = &app.refresh_ui.git.entries[&project.id];
     assert!(entry.read_failure.is_some() && entry.read_retry_at.is_some());
 
-    let missing = |path: PathBuf| repository_load::missing_root(&path).is_some();
+    let missing = |path: PathBuf| repository_load::missing_root(&path, None).is_some();
     assert!(missing(directory.path().join("nothing")));
     assert!(!missing(root.join(".git")));
     // Not a folder to look in, which is no answer to whether it is there.
     assert!(!missing(root.join("tracked.txt").join("repo")));
+}
+
+/// A main checkout kept apart from its Git directory can go while that stays.
+/// The project says so, unless it has linked worktrees, which still work.
+#[test]
+fn a_moved_checkout_kept_apart_from_its_git_directory_is_gone() {
+    for has_linked in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path().canonicalize().unwrap();
+        let [root, metadata, linked] = ["repo", "metadata", "linked"].map(|name| parent.join(name));
+        let mut snapshot = fixture(&root);
+        git(
+            &root,
+            &["init", "--separate-git-dir", metadata.to_str().unwrap()],
+        );
+        if has_linked {
+            git(
+                &root,
+                &["worktree", "add", "--detach", linked.to_str().unwrap()],
+            );
+        }
+        snapshot.repository = RepositoryService::system("git")
+            .discover(&root, &CancellationToken::default())
+            .unwrap();
+        assert_eq!(snapshot.repository.common_dir, metadata);
+        snapshot.primary = Some(root.clone());
+        let (mut app, project) = catalog_app(&snapshot);
+        app.sidebar_model.projects[0].primary = Some(root.clone());
+        fs::rename(&root, parent.join("moved")).unwrap();
+
+        let action = finished_read(&mut app, project.id);
+        assert_eq!(
+            matches!(action, Action::Gone { .. }),
+            !has_linked,
+            "{action:?}"
+        );
+        drop(app.update_git(action));
+        let row = app.sidebar_model.project(project.id).unwrap();
+        assert_eq!(row.unreachable.is_some(), !has_linked);
+        if let Some(reason) = &row.unreachable {
+            assert!(reason.contains("repo isn't there. "), "{reason}");
+            // Nor does the look for its folder take the Git directory for it.
+            let look = app.look_for_unread_project(project.id);
+            let Message::RefreshUi(action) = super::super::tests::task_app_message(look) else {
+                panic!("expected a look for the folder");
+            };
+            assert!(
+                matches!(
+                    action,
+                    refresh_ui::Action::RootChecked { present: false, .. }
+                ),
+                "{action:?}"
+            );
+        }
+    }
+}
+
+/// While a separate main checkout is missing, its record stays open beside the
+/// linked worktree's, so that one is not taken for it once it is gone too.
+#[test]
+fn a_missing_main_checkout_leaves_no_linked_worktree_to_pass_for_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let parent = directory.path().canonicalize().unwrap();
+    let [root, metadata, linked] = ["repo", "metadata", "linked"].map(|name| parent.join(name));
+    fixture(&root);
+    git(
+        &root,
+        &["init", "--separate-git-dir", metadata.to_str().unwrap()],
+    );
+    git(
+        &root,
+        &["worktree", "add", "--detach", linked.to_str().unwrap()],
+    );
+    let cancellation = CancellationToken::default();
+    let loaded = super::super::load_repository_checkout(&root, None, &cancellation).unwrap();
+    assert_eq!(loaded.primary.as_ref(), Some(&root));
+    let snapshot = Snapshot {
+        repository: loaded.repository.unwrap(),
+        primary: loaded.primary,
+        worktrees: loaded.worktrees,
+        unavailable_checkouts: BTreeSet::new(),
+        status_reads: HashMap::new(),
+        heads: HashMap::new(),
+        tracks: HashMap::new(),
+        pushed: None,
+        archived: Arc::default(),
+    };
+    let (mut app, project) = catalog_app(&snapshot);
+    app.sidebar_model.projects[0].primary = Some(root.clone());
+    let (writer, _) = SessionRuntime::open(
+        parent.join("window.sqlite3"),
+        crate::model::BootId::new("missing-main-checkout"),
+    )
+    .unwrap();
+    let store = writer.operation_store();
+    writer.save_project(project.clone());
+    writer.save_worktrees(
+        snapshot
+            .worktrees
+            .iter()
+            .map(|(record, _)| worktree_ui::worktree_state(project.id, record, Existence::Open)),
+    );
+    app.session = Some(writer);
+    fs::rename(&root, parent.join("moved")).unwrap();
+
+    let action = finished_read(&mut app, project.id);
+    drop(app.update_git(action));
+    app.session
+        .as_ref()
+        .unwrap()
+        .flush(Duration::from_secs(5))
+        .unwrap();
+    // The project goes on through its linked worktree, and lists only that.
+    let row = app.sidebar_model.project(project.id).unwrap();
+    assert_eq!(row.unreachable, None);
+    let listed = row.worktrees.iter().map(|row| &row.path);
+    assert_eq!(listed.collect::<Vec<_>>(), [&linked]);
+
+    let saved = |path: &Path| {
+        store
+            .load_worktree(crate::repository::stable_worktree_id(path))
+            .unwrap()
+            .unwrap()
+    };
+    let mut rows = [&root, &linked].map(|path| saved(path));
+    assert!(rows.iter().all(|row| row.existence.is_open()));
+    fs::remove_dir_all(&linked).unwrap();
+    let projects = std::slice::from_ref(&project);
+    worktree_ui::retire_missing_worktrees(projects, &mut rows);
+    assert_eq!(worktree_ui::restored_primary(&project, &rows), None);
 }
 
 /// A read that began before the project was read anew says nothing about it.

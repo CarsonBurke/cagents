@@ -63,22 +63,40 @@ pub(super) fn reconcile_restored_projects(
     }
 }
 
+/// Whether `project`'s key doesn't name its main checkout: that of a bare
+/// repository, a submodule or one made with `--separate-git-dir`.
+pub(super) fn keeps_git_directory_apart(project: &ProjectState) -> bool {
+    !crate::device::is_remote()
+        && project.kind == ProjectKind::Git
+        && crate::workspace_model::primary_checkout(&project.repository) == project.repository
+}
+
 /// The main checkout of a restored project whose key doesn't name it, among
 /// its saved rows, so that it is never taken for a linked worktree before the
-/// project is read again, or when it can't be.
+/// project is read again, or when it can't be. One that is missing is known by
+/// being the only row: beside linked worktrees there is always one for the
+/// main checkout, or for the key where that was never found.
 pub(super) fn saved_primary<'a>(
     project: &ProjectState,
-    mut rows: impl Iterator<Item = &'a Path>,
+    rows: impl Iterator<Item = &'a Path>,
 ) -> Option<PathBuf> {
     let repository = &project.repository;
-    if crate::device::is_remote()
-        || project.kind != ProjectKind::Git
-        || crate::workspace_model::primary_checkout(repository) != repository
-    {
+    if !keeps_git_directory_apart(project) {
         return None;
     }
-    rows.find(|path| crate::project_location::is_primary_checkout(path, repository))
-        .map(Path::to_path_buf)
+    let rows: Vec<_> = rows.collect();
+    rows.iter()
+        .find(|path| crate::project_location::is_primary_checkout(path, repository))
+        .or_else(|| match rows.as_slice() {
+            [only]
+                if *only != repository.as_path()
+                    && !worktree_ui::worktree_directory_available(only) =>
+            {
+                Some(only)
+            }
+            _ => None,
+        })
+        .map(|path| path.to_path_buf())
 }
 
 /// Record a failed repository read on the project it belongs to.
@@ -162,6 +180,7 @@ pub(super) fn load_project(
         name_from_checkout: true,
         repository: None,
         primary: None,
+        missing_checkout: None,
         worktrees: Vec::new(),
         canonical_paths,
         github: GitHubAvailability::NotAssociated,
@@ -294,15 +313,36 @@ fn unread_repository(shown: &str) -> String {
     )
 }
 
-/// Why `repository`, the path a project is registered by, is not there.
-/// `None` while it is, and when that cannot be told, as for a folder nobody
-/// may look into or a disk that fails. Asks the filesystem, so never on the
-/// interface's thread.
-pub(super) fn missing_root(repository: &Path) -> Option<std::io::Error> {
-    repository
-        .metadata()
-        .err()
-        .filter(|error| error.kind() == std::io::ErrorKind::NotFound)
+/// Which of `repository`, the path a project is registered by, and
+/// `checkout`, its main checkout where that is kept apart, is not there.
+/// `None` while both are, and when that cannot be told, as for a folder
+/// nobody may look into or a disk that fails. Asks the filesystem, so never
+/// on the interface's thread.
+pub(super) fn missing_root<'a>(
+    repository: &'a Path,
+    checkout: Option<&'a Path>,
+) -> Option<(&'a Path, std::io::Error)> {
+    std::iter::once(repository)
+        .chain(checkout)
+        .find_map(|path| {
+            let error = path.metadata().err()?;
+            (error.kind() == std::io::ErrorKind::NotFound).then_some((path, error))
+        })
+}
+
+/// Whether the project at the Git directory `repository` goes on without the
+/// main checkout known for it: it is bare now, a linked worktree is there, or
+/// Git names a main checkout elsewhere.
+pub(super) fn outlives_checkout(repository: &Path, cancellation: &CancellationToken) -> bool {
+    let listed = RepositoryService::system("git").list_worktrees(repository, cancellation);
+    listed.is_ok_and(|records| {
+        records.iter().any(|record| {
+            record.bare
+                || (record.path != repository
+                    && worktree_ui::worktree_directory_available(&record.path))
+        })
+    }) || crate::project_location::primary_git_checkout(repository, repository, cancellation)
+        .is_some()
 }
 
 pub(super) fn project_path_error(
@@ -435,6 +475,7 @@ pub(super) fn load_repository_checkout(
         name_from_checkout: named.is_some(),
         repository: Some(repository),
         primary,
+        missing_checkout: None,
         worktrees,
         canonical_paths,
         github: GitHubAvailability::Loading { confirmed: None },

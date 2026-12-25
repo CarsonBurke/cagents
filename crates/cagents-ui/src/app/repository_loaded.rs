@@ -279,6 +279,9 @@ impl Cagents {
             return ControlFlow::Break(Task::none());
         };
         self.refresh_ui.projects.remove(&project_id);
+        if result.is_ok() {
+            self.refresh_ui.gone.remove(&project_id);
+        }
         if shared_repository.is_some()
             && result
                 .as_ref()
@@ -399,22 +402,39 @@ impl Cagents {
                         &[][..]
                     } else {
                         // An earlier read couldn't find the main checkout this
-                        // one did, and listed the key in its place.
+                        // one did, and listed the key in its place, or the one
+                        // it knew has moved here.
                         found = loaded
                             .relocated_checkout()
                             .filter(|_| {
                                 existing.repository == loaded.project.repository
-                                    && !existing.is_relocated()
+                                    && (!existing.is_relocated()
+                                        || (loaded.missing_checkout.is_some()
+                                            && loaded.missing_checkout == existing.primary))
                             })
                             .map(Path::to_path_buf);
                         if found.is_some() {
                             if let Some(session) = &self.session {
-                                session.save_worktrees(worktree_ui::retired_key_row(existing));
+                                session.save_worktrees(
+                                    worktree_ui::retired_key_row(existing).into_iter().chain(
+                                        existing
+                                            .primary
+                                            .as_deref()
+                                            .filter(|path| *path != existing.repository)
+                                            .and_then(|path| {
+                                                worktree_ui::retired_main_row(existing, path)
+                                            }),
+                                    ),
+                                );
                             }
-                            existing
-                                .worktrees
-                                .retain(|row| row.path != existing.repository);
-                            existing.primary.clone_from(&found);
+                            let left = std::mem::replace(&mut existing.primary, found.clone());
+                            existing.worktrees.retain(|row| {
+                                // One opened beside the old one comes back
+                                // below, where its record opens too.
+                                row.path != existing.repository
+                                    && Some(&row.path) != left.as_ref()
+                                    && Some(&row.path) != found.as_ref()
+                            });
                         }
                         // This read reached the same repository, so
                         // whatever an earlier failure recorded about
@@ -448,19 +468,23 @@ impl Cagents {
                         // without replacing fresher status/PR data,
                         // pending operations, or cached project chrome.
                         if let Some(session) = &self.session {
-                            session.save_worktrees([WorktreeState {
-                                id: record.id,
-                                project_id: existing.id,
-                                generation: 0,
-                                path: record.path.clone(),
-                                branch: record.branch.as_deref().map(|branch| {
-                                    branch
-                                        .strip_prefix("refs/heads/")
-                                        .unwrap_or(branch)
-                                        .to_owned()
-                                }),
-                                existence: Existence::Open,
-                            }]);
+                            // Git lists no copy of the main checkout, so one
+                            // has a row only until the next read. Saved open,
+                            // a start could take it for the main checkout;
+                            // closed, it still says whose its panes are.
+                            let copy = existing.is_relocated()
+                                && loaded.relocated_checkout() == Some(record.path.as_path())
+                                && existing.primary.as_ref() != Some(&record.path);
+                            let existence = if copy {
+                                project_ui::removed_existence("copy of the main checkout")
+                            } else {
+                                Existence::Open
+                            };
+                            session.save_worktrees([worktree_ui::worktree_state(
+                                existing.id,
+                                record,
+                                existence,
+                            )]);
                         }
                         existing
                             .worktrees
@@ -761,27 +785,34 @@ impl Cagents {
                 self.repository_load
                     .github_availability
                     .insert(project_id, unavailable);
-                let row = self.sidebar_model.project(project_id);
-                let message = match row {
-                    Some(project) => {
-                        format!("Couldn't read {}. It stays in the sidebar.", project.name)
-                    }
-                    // A folder just picked has no row yet.
-                    None if open_cards => "Couldn't open the folder.".to_owned(),
-                    None => {
-                        "Couldn't read one of your projects. It stays in the sidebar.".to_owned()
-                    }
-                };
-                self.status = Some(TransientNotice::failure(
-                    Raised::asked_if(open_cards),
-                    message,
-                    &error,
-                ));
+                let returning = self
+                    .refresh_ui
+                    .returning_read_failed(project_id, Instant::now());
+                // The row says why already, and goes on saying it while its
+                // folder is tried again by itself.
+                if returning != Some(true) {
+                    let message = match self.sidebar_model.project(project_id) {
+                        Some(project) => {
+                            format!("Couldn't read {}. It stays in the sidebar.", project.name)
+                        }
+                        // A folder just picked has no row yet.
+                        None if open_cards => "Couldn't open the folder.".to_owned(),
+                        None => "Couldn't read one of your projects. It stays in the sidebar."
+                            .to_owned(),
+                    };
+                    self.status = Some(TransientNotice::failure(
+                        Raised::asked_if(open_cards),
+                        message,
+                        &error,
+                    ));
+                }
                 finish_repository_load_failure(&mut self.sidebar_model, project_id, error);
-                task = Task::batch([
-                    self.apply_closed_project_tombstones(),
-                    self.look_for_unread_project(project_id),
-                ]);
+                let look = if returning.is_none() {
+                    self.look_for_unread_project(project_id)
+                } else {
+                    Task::none()
+                };
+                task = Task::batch([self.apply_closed_project_tombstones(), look]);
             }
         }
         ControlFlow::Continue(task)

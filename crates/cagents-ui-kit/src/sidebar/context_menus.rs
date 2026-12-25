@@ -128,11 +128,33 @@ pub(super) struct ProjectMenus<'a> {
     pub(super) device: Option<&'a str>,
     /// The row is the project's main checkout, which can't be deleted.
     pub(super) primary: bool,
+    /// The row is a checkout of a project that could not be read, so nothing
+    /// that works in the checkout or on its repository can run.
+    pub(super) unreadable: bool,
+    /// How many of the selected rows are such checkouts or main ones, which a
+    /// deletion of the selection leaves out.
+    pub(super) selected_undeletable: usize,
     /// The row's worktree has a pull request, which opens though GitHub refuses
     /// new ones.
     pub(super) known_pull_request: bool,
     /// The daemon keeps a steward queue to put a worktree's work on.
     pub(super) steward: bool,
+}
+
+/// How many rows Delete in a row's menu deletes, or `None` where it has
+/// nothing to delete.
+fn deletion_count(
+    worktree_id: Option<WorktreeId>,
+    menus: &ProjectMenus<'_>,
+    selection_count: usize,
+) -> Option<usize> {
+    match selection_count {
+        1 => (!menus.primary && !menus.unreadable).then_some(1),
+        count if worktree_id.is_some() => {
+            Some(count.saturating_sub(menus.selected_undeletable)).filter(|count| *count > 0)
+        }
+        count => Some(count),
+    }
 }
 
 /// The commands a project or checkout row's menu lists, before grouping.
@@ -217,10 +239,22 @@ pub(super) fn project_menu_commands(
             ProjectCommand::RepositoryUrl,
         ));
     }
+    if menus.unreadable {
+        // What the row itself says is all there is left to act on.
+        commands.retain(|(_, _, command)| {
+            matches!(
+                command,
+                ProjectCommand::CopyPath | ProjectCommand::CopyBranch
+            )
+        });
+    }
     if selection_count != Some(1) {
         commands.clear();
     }
-    if let Some(count) = selection_count.filter(|count| *count > 1 || !menus.primary) {
+    // A selection may hold rows of other projects, which can still go.
+    if let Some(selected) = selection_count
+        && let Some(count) = deletion_count(worktree_id, &menus, selected)
+    {
         // Every row names its own kind, so one label covers both counts.
         let (row, command) = match worktree_id {
             Some(worktree_id) => (
@@ -229,7 +263,7 @@ pub(super) fn project_menu_commands(
             ),
             None => (SelectionRow::Project(project_id), ProjectCommand::Remove),
         };
-        let label = if count > 1 {
+        let label = if selected > 1 {
             row.deletion_label(count)
         } else {
             format!("{} {}", row.deletion_verb(), row.noun(1))
@@ -285,9 +319,13 @@ pub(super) fn context_controls_with_display<'a>(
     use widget::menu::{Item, items};
     let editors = menus.editors.to_vec();
     let device = menus.device.map(str::to_owned);
-    let (primary, steward) = (menus.primary, menus.steward);
+    let (primary, unreadable, steward) = (menus.primary, menus.unreadable, menus.steward);
     let known_pull_request = menus.known_pull_request;
-    if modal_open || selection_count.is_none() {
+    let selected_undeletable = menus.selected_undeletable;
+    // A selection's menu only deletes, so one with nothing to delete has none.
+    let offers_nothing = selection_count
+        .is_none_or(|count| count > 1 && deletion_count(worktree_id, &menus, count).is_none());
+    if modal_open || offers_nothing {
         return content.into();
     }
     crate::interaction::context_menu_lazy(content, move || {
@@ -300,6 +338,8 @@ pub(super) fn context_controls_with_display<'a>(
                 editors: &editors,
                 device: device.as_deref(),
                 primary,
+                unreadable,
+                selected_undeletable,
                 known_pull_request,
                 steward,
             },
