@@ -1236,54 +1236,60 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
         choices_only,
     };
     let question = "Which color should I use?";
-    let request = chat::Request {
-        kind: chat::RequestKind::Question,
-        id: "ask".into(),
-        title: "Questions".into(),
-        description: chat::CLAUDE_QUESTION_WAITING.into(),
-        fields: vec![
-            field("closed", vec![choice("warm"), choice("dry")], true),
-            chat::Field {
-                label: "Color".into(),
-                description: question.into(),
-                ..field(question, vec![choice("green"), choice("red")], false)
-            },
-            // A field with nothing to choose takes text whatever it says.
-            field("plain", vec![], true),
-        ],
-        actions: vec![choice("accept")],
-        subject: None,
-    };
     let answers = Answers::new();
     let target = Target {
         card: CardId::new(),
         generation: 1,
     };
     let answer_context = AnswerContext::fixture(TerminalId::new());
-    let mut element = RequestCard::new(target, answer_context.clone(), &request, &answers).view();
     let renderer = crate::app::tests::headless_renderer();
-    let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 1000.0));
-    let inputs = operated(&mut element, &mut tree, &node, &renderer, Inputs::default());
-    let typed_into: Vec<&str> = ["closed", question, "plain"]
-        .into_iter()
-        .enumerate()
-        .filter(|(index, _)| {
-            inputs
-                .0
-                .contains(&Some(question_text_id(target, &request, *index)))
-        })
-        .map(|(_, field)| field)
-        .collect();
-    assert_eq!(typed_into, [question, "plain"], "{:?}", inputs.0);
-    let nodes =
-        element
-            .as_widget()
-            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
-    let names: Vec<_> = a11y_nodes(&nodes)
-        .filter(|node| node.node().role() == iced_accessibility::accesskit::Role::TextInput)
-        .filter_map(|node| node.node().label())
-        .collect();
-    assert_eq!(names, [question, "plain"]);
+    for waiting in [
+        chat::CLAUDE_QUESTION_WAITING,
+        chat::CLAUDE_SINGLE_QUESTION_WAITING,
+    ] {
+        let request = chat::Request {
+            kind: chat::RequestKind::Question,
+            id: "ask".into(),
+            title: "Questions".into(),
+            description: waiting.into(),
+            fields: vec![
+                field("closed", vec![choice("warm"), choice("dry")], true),
+                chat::Field {
+                    label: "Color".into(),
+                    description: question.into(),
+                    ..field(question, vec![choice("green"), choice("red")], false)
+                },
+                // A field with nothing to choose takes text whatever it says.
+                field("plain", vec![], true),
+            ],
+            actions: vec![choice("accept")],
+            subject: None,
+        };
+        let mut element =
+            RequestCard::new(target, answer_context.clone(), &request, &answers).view();
+        let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 1000.0));
+        let inputs = operated(&mut element, &mut tree, &node, &renderer, Inputs::default());
+        let typed_into: Vec<&str> = ["closed", question, "plain"]
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                inputs
+                    .0
+                    .contains(&Some(question_text_id(target, &request, *index)))
+            })
+            .map(|(_, field)| field)
+            .collect();
+        assert_eq!(typed_into, [question, "plain"], "{waiting}: {:?}", inputs.0);
+        let nodes =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let names: Vec<_> = a11y_nodes(&nodes)
+            .filter(|node| node.node().role() == iced_accessibility::accesskit::Role::TextInput)
+            .filter_map(|node| node.node().label())
+            .collect();
+        assert_eq!(names, [question, "plain"], "{waiting}");
+    }
 
     // A refusal can carry a note, whose box waits to be asked for.
     let approval = chat::Request {

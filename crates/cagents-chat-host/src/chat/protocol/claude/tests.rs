@@ -5932,7 +5932,11 @@ fn questions_use_exact_question_keys_and_string_multiselect() {
         panic!("question request");
     };
     assert_eq!(request.kind, chat::RequestKind::Question);
-    assert_eq!(request.title, "Claude questions");
+    assert_eq!(request.title, "Claude question");
+    assert_eq!(
+        request.description,
+        crate::chat::CLAUDE_SINGLE_QUESTION_WAITING
+    );
     assert!(!request.description.contains("```"));
     // The header is the field's short label and the question its body, as
     // Codex's fields have them, so the question reads as what is asked.
@@ -5948,7 +5952,7 @@ fn questions_use_exact_question_keys_and_string_multiselect() {
             .iter()
             .map(|choice| choice.label.as_str())
             .collect::<Vec<_>>(),
-        vec!["Submit answers", "Skip question"]
+        vec!["Submit answer", "Skip question"]
     );
     assert!(
         adapter
@@ -6047,6 +6051,8 @@ fn skipping_several_questions_is_named_for_them_all() {
     let Event::Request(request) = &requested.events[0] else {
         panic!("question request");
     };
+    assert_eq!(request.title, "Claude questions");
+    assert_eq!(request.description, crate::chat::CLAUDE_QUESTION_WAITING);
     assert_eq!(
         request
             .actions
@@ -14223,7 +14229,7 @@ fn notification_questions_use_real_claude_prompts_across_pending_requests() {
             content.request,
             Some(crate::notifications::RequestType::Question)
         );
-        assert!(!content.preview.contains("waiting for your answers"));
+        assert!(!content.preview.contains("waiting for your answer"));
     }
 }
 
