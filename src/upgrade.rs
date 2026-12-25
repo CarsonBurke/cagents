@@ -4165,7 +4165,7 @@ fn abandon_from(
     // An updater holds this also while its daemons change and nobody holds the
     // locks below.
     let _launch = crate::instance::try_shared_launch_fence().map_err(|error| {
-        format!("The update can't be set aside while cagents is starting or updating, so nothing was changed. Try again in a moment. ({error})")
+        format!("The update can't be set aside while cagents is starting or updating, so nothing was changed. Try again when that has finished. ({error})")
     })?;
     #[cfg(target_os = "macos")]
     let _publication =
@@ -4186,7 +4186,7 @@ fn abandon_from(
     #[cfg(not(target_os = "macos"))]
     let job_runs = executable.is_some_and(crate::update::job_runs);
     if job_runs {
-        return Err("The update can't be set aside while cagents is updating, so nothing was changed. Try again in a moment.".into());
+        return Err("The update can't be set aside while cagents is updating, so nothing was changed. Try again when that has finished.".into());
     }
     admit()?;
     let store = handoff::Store::discover()?;

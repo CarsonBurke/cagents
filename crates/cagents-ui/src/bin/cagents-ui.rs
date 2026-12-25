@@ -1023,6 +1023,10 @@ struct StartupError {
     retry_failure: Option<String>,
 }
 
+fn startup_error_text() -> cosmic::widget::Id {
+    cosmic::widget::Id::new("startup-error.text")
+}
+
 #[derive(Debug, Clone, Copy)]
 enum StartupErrorMessage {
     Retry,
@@ -1097,7 +1101,11 @@ impl cosmic::Application for StartupError {
                     Ok(()) => iced::exit().map(cosmic::Action::App),
                     Err(error) => {
                         self.retry_failure = Some(error);
-                        cosmic::app::Task::none()
+                        iced::widget::operation::snap_to(
+                            startup_error_text(),
+                            iced::widget::scrollable::RelativeOffset::START,
+                        )
+                        .map(cosmic::Action::App)
                     }
                 }
             }
@@ -1106,19 +1114,34 @@ impl cosmic::Application for StartupError {
 
     fn view(&self) -> cosmic::Element<'_, StartupErrorMessage> {
         let (title, happened, advice) = self.trouble.words(&self.message);
-        let mut rows = vec![
-            cagents_ui_kit::design::title(title).into(),
-            cagents_ui_kit::design::body(happened).into(),
-        ];
-        rows.extend(
+        // The text scrolls, so that the buttons stay in the window at any text
+        // size. Why the last press failed comes first, where it is seen.
+        let mut text: Vec<cosmic::Element<'_, StartupErrorMessage>> = Vec::new();
+        text.extend(
+            self.retry_failure
+                .as_deref()
+                .map(|failure| cagents_ui_kit::design::body(failure).into()),
+        );
+        text.push(cagents_ui_kit::design::body(happened).into());
+        text.extend(
             advice
                 .into_iter()
                 .map(|line| cagents_ui_kit::design::body(line).into()),
         );
-        if let Some(failure) = &self.retry_failure {
-            rows.push(cagents_ui_kit::design::body(failure.as_str()).into());
-        }
-        rows.push(
+        let rows = vec![
+            cagents_ui_kit::design::title(title).into(),
+            cosmic::widget::scrollable(
+                cosmic::widget::container(
+                    cosmic::widget::column::with_children(text).spacing(space::L),
+                )
+                .padding(cagents_ui_kit::design::with_vertical_rail(
+                    iced::Padding::ZERO,
+                )),
+            )
+            .id(startup_error_text())
+            .width(iced::Length::Fill)
+            .height(iced::Length::Fill)
+            .into(),
             cosmic::widget::row::with_children(vec![
                 cagents_ui::ui_controls::button::primary(self.trouble.action())
                     .on_press(StartupErrorMessage::Retry)
@@ -1129,7 +1152,7 @@ impl cosmic::Application for StartupError {
             ])
             .spacing(space::S)
             .into(),
-        );
+        ];
         cosmic::widget::container(cosmic::widget::column::with_children(rows).spacing(space::L))
             .padding(space::XL)
             .width(iced::Length::Fill)
@@ -1299,8 +1322,8 @@ fn relaunch() -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-/// Some refusals take a paragraph and name a path, and the dialog doesn't
-/// scroll.
+/// Some refusals take a paragraph and name a path. The text scrolls where this
+/// isn't enough, as at a larger text size.
 fn startup_error_height(message: &str) -> f32 {
     const LINE_CHARACTERS: usize = 75;
     const LINE_HEIGHT: f32 = 20.0;
@@ -1542,7 +1565,7 @@ mod startup_trouble_tests {
     /// By estimate: lines of 68 characters, and 20 points for each, between a
     /// header, a title and buttons that take 255 with their spacing.
     #[test]
-    fn a_refusal_to_open_leaves_the_buttons_in_the_window() {
+    fn a_refusal_to_open_needs_no_scrolling_at_the_usual_text_size() {
         // The longest name six programs and a command with its path, or the
         // path of an ownership record that can't be read.
         let refusal = "a".repeat(600);
