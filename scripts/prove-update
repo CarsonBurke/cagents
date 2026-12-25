@@ -467,6 +467,16 @@ def typing_issues(lines, answered, unanswered):
     return issues
 
 
+def start_steps(said):
+    """What each part of the last start took in milliseconds, by the line in which a service says that it is over."""
+    *_, start = [line for line in said.splitlines() if "cagents daemon is ready" in line]
+    parts = re.search(r'parts_ms="([^"]*)"', start)[1]
+    return {
+        **{name: int(took) for name, took in re.findall(r"\b(answering_ms|ready_ms)=(\d+)", start)},
+        "parts_ms": {name: float(took) for name, took in (part.rsplit(" ", 1) for part in parts.split(", "))},
+    }
+
+
 def refusals(done):
     """The commands that failed, as (what, why) -> when each ended."""
     failed = {}
@@ -940,6 +950,12 @@ class Proof(torture.TortureRun):
 
     def start_daemon(self, **options):
         folder = self.runtime_subdir
+        if self.options.steps:
+            # Whoever comes after it writes where it does.
+            with open(self.root / "service.log", "ab") as log:
+                subprocess.Popen([str(self.daemon_bin)], env={**self.env(), "CAGENTS_LOCAL_DEBUG": "1"},
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
+                                 start_new_session=True)
         pid = super().start_daemon(**options)
         if folder is not None and folder != self.runtime_subdir:
             raise RuntimeError(
@@ -1043,6 +1059,8 @@ class Proof(torture.TortureRun):
                                     f"it had the launch fence at {leg['installer_ms']} ms, and the new version served "
                                     f"after {(usable - pressed) * 1000.0:.0f}", kill_index=leg["leg"])
         leg["traffic"] = traffic.summary() if traffic else {}
+        if self.options.steps:
+            leg["steps"] = start_steps((self.root / "service.log").read_text(encoding="utf-8", errors="replace"))
         if trace:
             wall = time.time() - time.monotonic()
             leg["flushes"] = flushes.summary(trace.calls(), self.root, pressed + wall, usable + wall)
@@ -1611,6 +1629,8 @@ def build_parser():
     parser.add_argument("--flushes", action="store_true",
                         help="count what the service flushes to disk during each switch, and how often it looks "
                              "through all processes; strace slows it, so its times don't count (--way update)")
+    parser.add_argument("--steps", action="store_true",
+                        help="note what each part of the new version's start took (--way update)")
     parser.add_argument("--rounds", type=int, default=1, help="walk the route this many times (default: 1)")
     parser.add_argument("--profile", choices=sorted(torture.PROFILES), default="full")
     parser.add_argument("--terminals", type=int)
@@ -1647,6 +1667,8 @@ def main(argv=None):
         parser.error("--flushes are counted with --way update, and without --strikes")
     if options.flushes and (why := flushes.cant_trace()):
         parser.error(f"--flushes: {why}")
+    if options.steps and (options.way != "update" or options.strikes or options.install):
+        parser.error("--steps goes with a --route, --way update and without --strikes")
     if options.unasked and not options.strikes:
         parser.error("--unasked goes with --strikes")
     if options.installer and (options.way != "update" or options.strikes):

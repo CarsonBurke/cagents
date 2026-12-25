@@ -369,6 +369,17 @@ class Strikes(unittest.TestCase):
         self.assertEqual(first, second)
 
 
+class Steps(unittest.TestCase):
+    def test_the_last_start_that_is_over_names_its_parts(self):
+        said = "".join(
+            f'2026-12-25T13:21:3{at}Z  INFO cagents_host::host: cagents daemon is ready instance="production" '
+            f'answering_ms=14 ready_ms={ready} parts_ms="process 0.2, Work board {took}"\n'
+            for at, ready, took in ((1, 1985, 23.2), (2, 529, 1.3))
+        )
+        self.assertEqual(proof.start_steps(said + "2026 INFO cagents_host::host: starting cagentsd\n"),
+                         {"answering_ms": 14, "ready_ms": 529, "parts_ms": {"process": 0.2, "Work board": 1.3}})
+
+
 class Families(unittest.TestCase):
     def test_a_service_and_its_supervisor_are_told_apart_and_seen_to_end(self):
         with tempfile.TemporaryDirectory(dir="/var/tmp") as version:

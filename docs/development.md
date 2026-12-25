@@ -4907,6 +4907,7 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --back
   Some flushes run side by side, so their times add up to more than a client waits.
   `strace` slows the switch, so no time limit applies, and a traced service takes
   every caller for a sandboxed one.
+- `--steps` keeps what each part of the new version's start took, by its own account.
 - `--computers 3` links three private users, over an `ssh` of its own, and presses
   Update on the first.
 
