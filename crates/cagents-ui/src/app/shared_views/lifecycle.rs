@@ -964,8 +964,9 @@ impl Cagents {
                             // when the reader never saw the intermediate draft.
                             // What the runtime shows decides, not the stored
                             // descriptor, which may already name a started
-                            // conversation. Text written to a started
-                            // conversation is not handed to a different one.
+                            // conversation. Text written to a connected
+                            // conversation is not handed to a different one;
+                            // one still opening keeps it, and says so.
                             if let CardKind::Chat(canonical) = &pane.kind
                                 && matches!(self.cards.get(&pane.id),
                                     Some(CardRuntime::Chat(runtime)) if runtime.session.is_unstarted())
@@ -993,6 +994,10 @@ impl Cagents {
                             ) = (&*saved, &pane.kind)
                             {
                                 self.reclaim_shared_terminal_draft(pane.id, terminal.id, canonical);
+                            } else if let CardKind::Chat(canonical) = &pane.kind
+                                && self.page_awaits_first_start(pane.id)
+                            {
+                                self.release_superseded_page(pane.id, canonical);
                             }
                             self.cards.remove(&pane.id);
                             self.lifecycle.remove(pane.id);
@@ -1065,6 +1070,14 @@ impl Cagents {
                         // Its start attaches the card, or the close it waits
                         // behind does once it has stopped its conversation.
                     } else if !self.cards.contains_key(&pane.id) && !starting {
+                        tasks.push(self.attach_shared_pane(pane));
+                    } else if let CardKind::Chat(session) = &pane.kind
+                        && !starting
+                        && self.page_awaits_first_start(pane.id)
+                    {
+                        // Its saved page is there already, but of the
+                        // conversation that start was for.
+                        self.release_superseded_page(pane.id, session);
                         tasks.push(self.attach_shared_pane(pane));
                     } else if let CardKind::Chat(session) = &pane.kind {
                         if self.release_chat_returned_to_draft(pane.id, session)
