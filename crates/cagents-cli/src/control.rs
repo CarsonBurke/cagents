@@ -1618,9 +1618,10 @@ fn launch_ui(
     let _notice = PredecessorNotice;
     loop {
         let mut command = Command::new(&executable);
-        if let Some(device) = &device {
-            command.args(["--device", device, "--device-window-scoped"]);
-        }
+        command.args(window_device_arguments(
+            device.as_deref(),
+            cagents::device::local_chosen(),
+        ));
         if new_window {
             command.arg("--new-window");
         }
@@ -1889,6 +1890,16 @@ fn already_running_ui_output() -> CommandOutput {
         command: "ui",
         data: json!({ "launched": true, "already_running": true }),
         human: "cagents is already running".to_owned(),
+    }
+}
+
+/// The arguments that tell a new window where it runs. One asked for on this
+/// computer is told so: it says nothing of a device it may have been on.
+fn window_device_arguments(device: Option<&str>, local_chosen: bool) -> Vec<&str> {
+    match device {
+        Some(device) => vec!["--device", device, "--device-window-scoped"],
+        None if local_chosen => vec!["--device", "local"],
+        None => Vec::new(),
     }
 }
 

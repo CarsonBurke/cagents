@@ -3206,3 +3206,24 @@ fn opening_cagents_waits_for_a_closed_window_as_long_as_the_person_knows_why() {
     let exit = PredecessorWait::new().wait(|| Ok(true), || true, || panic!("told at once"));
     assert_eq!(exit.unwrap(), PredecessorExit::Raised);
 }
+
+#[test]
+fn a_window_is_told_that_this_computer_was_chosen() {
+    let options = |device, local_chosen| {
+        let arguments: Vec<String> = window_device_arguments(device, local_chosen)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let options = instance::ui_options::parse(&arguments).unwrap().unwrap();
+        (
+            options.device.map(str::to_owned),
+            options.device_window_scoped,
+        )
+    };
+    assert_eq!(options(None, true), (Some("local".to_owned()), false));
+    // Nobody named a computer, so the window may say why it opened here.
+    assert_eq!(options(None, false), (None, false));
+    let device = (Some("build-host".to_owned()), true);
+    assert_eq!(options(Some("build-host"), false), device);
+    assert_eq!(options(Some("build-host"), true), device);
+}
