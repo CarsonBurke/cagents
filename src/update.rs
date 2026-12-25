@@ -78,9 +78,14 @@ pub use recovery::TargetRecoveryRequired;
 pub mod source;
 #[cfg(feature = "host")]
 pub mod stopped_turns;
+mod stuck;
 pub use confirmation::{
     Choice as UpdateChoice, Confirmation as UpdateConfirmation, cancel, decide,
 };
+pub use stuck::settle_for_installer;
+#[cfg(test)]
+pub(crate) use stuck::settle_for_installer_with;
+pub(crate) use stuck::{Locks, explain as explain_interrupted_update};
 pub mod impact;
 mod review;
 pub mod source_inspection;
@@ -1016,7 +1021,11 @@ fn installed_candidate_version(
         && (source_protocol != crate::terminal_ipc::PROTOCOL_VERSION
             || daemon.is_some_and(|owner| owner.version_root != served));
     if !replaces_daemon && served == window.version_root {
-        return Err(invalid("the installed application is already running"));
+        return Err(invalid(if source_proof.is_some() {
+            "the installed application is already running"
+        } else {
+            "This version is already installed, but its background service isn't running. Your chats are kept. Open Cagents to start it, or close Cagents first if it is open."
+        }));
     }
     served
         .file_name()

@@ -1247,31 +1247,67 @@ impl RestartTarget {
             std::time::Duration::from_secs(5),
         )
     }
+
     fn terminate_at(
         &self,
         paths: &RuntimePaths,
         grace: std::time::Duration,
     ) -> Result<(), PlatformError> {
-        let process = self
-            .process
-            .as_ref()
-            .ok_or_else(|| io::Error::other("the inert restart fixture names no process"))?;
-        lease_owner(&paths.lock, &self.proof)?;
-        process.signal(libc::SIGTERM)?;
-        if !process.wait_for_exit(grace)? {
-            // If ownership changed during the wait, do not kill anything on
-            // behalf of an obsolete confirmation.
-            lease_owner(&paths.lock, &self.proof)?;
-            process.signal(libc::SIGKILL)?;
-            if !process.wait_for_exit(std::time::Duration::from_secs(5))? {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "the confirmed daemon did not exit",
-                )
-                .into());
+        self.terminate_while(paths, grace, || Ok(()))
+    }
+
+    /// [`Self::terminate`] for a confirmation that rests on more than who the
+    /// daemon is: `holds` is asked before each of the two signals, and an error
+    /// sends none.
+    pub(crate) fn terminate_while<E: From<PlatformError>>(
+        &self,
+        paths: &RuntimePaths,
+        grace: std::time::Duration,
+        mut holds: impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
+        let process = self.process().map_err(PlatformError::from)?;
+        let mut confirm = || -> Result<(), E> {
+            holds()?;
+            // Last, as it is what says that this process is still the daemon.
+            if lease_owner(&paths.lock, &self.proof)? != process.pid() {
+                return Err(
+                    PlatformError::from(io::Error::other("daemon ownership changed")).into(),
+                );
             }
+            Ok(())
+        };
+        let signal = |signal| process.signal(signal).map_err(PlatformError::from);
+        let exits = |wait| process.wait_for_exit(wait).map_err(PlatformError::from);
+        confirm()?;
+        signal(libc::SIGTERM)?;
+        if exits(grace)? {
+            return Ok(());
+        }
+        // If ownership changed during the wait, do not kill anything on
+        // behalf of an obsolete confirmation.
+        if let Err(error) = confirm() {
+            return if exits(std::time::Duration::ZERO)? {
+                Ok(())
+            } else {
+                Err(error)
+            };
+        }
+        signal(libc::SIGKILL)?;
+        if !exits(std::time::Duration::from_secs(5))? {
+            return Err(PlatformError::from(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the confirmed daemon did not exit",
+            ))
+            .into());
         }
         Ok(())
+    }
+
+    /// The pinned daemon.
+    pub(crate) fn process(&self) -> io::Result<&PinnedProcess> {
+        self.process
+            .as_ref()
+            .ok_or_else(|| io::Error::other("the inert restart fixture names no process"))
     }
 }
 
