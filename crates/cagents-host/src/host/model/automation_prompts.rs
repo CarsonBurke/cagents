@@ -449,6 +449,62 @@ impl Registry {
         record_decision(&self.db, decision)
     }
 
+    /// Records `decision` and, when `forget_settled` is given, removes that
+    /// answered prompt from `automation_prompt_settled` in the same
+    /// transaction so a crash or error never drops the settled fence before
+    /// the decision commits.
+    pub(crate) fn record_prompt_decision_and_forget_settled(
+        &mut self,
+        decision: &Decision,
+        forget_settled: Option<(TerminalId, &str)>,
+    ) -> Result<(), String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        record_decision(&tx, decision)?;
+        if let Some((session, request_id)) = forget_settled {
+            tx.execute(
+                "DELETE FROM automation_prompt_settled WHERE session = ?1 AND request_id = ?2",
+                params![session.to_string(), request_id],
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())?;
+        }
+        tx.commit().map_err(|error| error.to_string())
+    }
+
+    /// Decisions recorded within `retention_ms` of `now_ms`, newest first,
+    /// and whether every matching row could be read: false when one kept
+    /// can't be parsed.
+    pub(crate) fn recent_prompt_decisions(
+        &self,
+        now_ms: u64,
+        retention_ms: u64,
+    ) -> Result<(Vec<Decision>, bool), String> {
+        let oldest = now_ms.saturating_sub(retention_ms) as i64;
+        let records: Vec<String> = self
+            .db
+            .prepare_cached(
+                "SELECT record FROM automation_prompt_decisions
+                 WHERE at_ms > ?1
+                 ORDER BY at_ms DESC, id DESC",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map([oldest], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()
+            })
+            .map_err(|error| error.to_string())?;
+        let kept = records.len();
+        let decisions: Vec<Decision> = records
+            .into_iter()
+            .filter_map(|record| serde_json::from_str(&record).ok())
+            .collect();
+        let complete = decisions.len() == kept;
+        Ok((decisions, complete))
+    }
+
     /// Newest first, at most [`crate::automations::prompts::MAX_HISTORY`].
     pub(crate) fn prompt_decisions(
         &self,
@@ -504,20 +560,39 @@ impl Registry {
         )
     }
 
-    /// Forgets that `session`'s prompt `request_id` was settled, once an
-    /// automation has answered it: nothing of it is left to the person.
-    pub(crate) fn forget_answered_prompt(
+    /// The settled entry for `(session, request_id)` within `retention_ms` of
+    /// `now_ms`, if any. Errors if a matching row cannot be read.
+    pub(crate) fn settled_prompt(
         &self,
         session: TerminalId,
         request_id: &str,
-    ) -> Result<(), String> {
-        self.db
-            .execute(
-                "DELETE FROM automation_prompt_settled WHERE session = ?1 AND request_id = ?2",
-                params![session.to_string(), request_id],
+        now_ms: u64,
+        retention_ms: u64,
+    ) -> Result<Option<Settled>, String> {
+        let oldest = now_ms.saturating_sub(retention_ms) as i64;
+        let row: Option<(i64, String)> = self
+            .db
+            .query_row(
+                "SELECT at_ms, record FROM automation_prompt_settled
+                 WHERE session = ?1 AND request_id = ?2 AND at_ms > ?3",
+                params![session.to_string(), request_id, oldest],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .map(drop)
-            .map_err(|error| error.to_string())
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let Some((at_ms, record)) = row else {
+            return Ok(None);
+        };
+        let request = serde_json::from_str(&record)
+            .map_err(|error| format!("cannot read settled prompt record: {error}"))?;
+        let at_ms =
+            u64::try_from(at_ms).map_err(|_| "settled prompt timestamp is negative".to_string())?;
+        Ok(Some(Settled {
+            session,
+            request_id: request_id.to_owned(),
+            request,
+            at_ms,
+        }))
     }
 
     /// Forgets the prompts settled `retention_ms` before `now_ms` or earlier.
@@ -1021,6 +1096,43 @@ fn settle_in(db: &rusqlite::Connection, settled: &Settled) -> Result<(), String>
     )
     .map(drop)
     .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+impl Registry {
+    pub(in crate::host) fn set_settle_prompt_failure_for_test(
+        &self,
+        refuse: bool,
+    ) -> Result<(), String> {
+        self.db
+            .execute_batch(if refuse {
+                "CREATE TEMP TRIGGER refuse_settle_prompt
+                 BEFORE INSERT ON main.automation_prompt_settled
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected settle_prompt failure');
+                 END;"
+            } else {
+                "DROP TRIGGER IF EXISTS temp.refuse_settle_prompt"
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    pub(in crate::host) fn set_record_decision_failure_for_test(
+        &self,
+        refuse: bool,
+    ) -> Result<(), String> {
+        self.db
+            .execute_batch(if refuse {
+                "CREATE TEMP TRIGGER refuse_record_decision
+                 BEFORE INSERT ON main.automation_prompt_decisions
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected record_decision failure');
+                 END;"
+            } else {
+                "DROP TRIGGER IF EXISTS temp.refuse_record_decision"
+            })
+            .map_err(|error| error.to_string())
+    }
 }
 
 #[cfg(test)]
