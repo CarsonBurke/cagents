@@ -3033,8 +3033,8 @@ struct FileViewportAnchors {
 /// the file has changed by the time they return.
 #[derive(Debug, Clone, Copy)]
 struct LeftLine {
-    /// Digest of the texts compared, whose rows are the same rows.
-    texts: u64,
+    /// [`DiffModel::rows_digest`] of the comparison its row was counted in.
+    rows: u64,
     /// One-based new-side source line.
     line: u32,
     /// Digests of that line and those after it, zero for a blank one.

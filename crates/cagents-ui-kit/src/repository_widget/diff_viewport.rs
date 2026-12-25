@@ -982,7 +982,7 @@ impl RepositoryRuntime {
         else {
             return;
         };
-        if left.texts == LeftLine::texts(model) {
+        if left.rows == model.rows_digest {
             return;
         }
         let line = left.find(&model.after);
@@ -1727,19 +1727,11 @@ impl LeftLine {
             *digest = line_digest(text);
         }
         Some(Self {
-            texts: Self::texts(model),
+            rows: model.rows_digest,
             line,
             lines,
             folded,
         })
-    }
-
-    fn texts(model: &DiffModel) -> u64 {
-        digest(&(
-            &model.before,
-            &model.after,
-            model.ignored_whitespace.is_some(),
-        ))
     }
 
     /// The number the line has in `text`, going by where most of the lines from
@@ -1774,15 +1766,13 @@ impl LeftLine {
 
 /// Zero for a blank line, which looks like any other.
 fn line_digest(line: &str) -> u64 {
+    use std::hash::BuildHasher;
     match line.trim() {
         "" => 0,
-        text => digest(text).max(1),
+        text => std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default()
+            .hash_one(text)
+            .max(1),
     }
-}
-
-fn digest<T: std::hash::Hash + ?Sized>(value: &T) -> u64 {
-    use std::hash::BuildHasher;
-    std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default().hash_one(value)
 }
 
 /// The row of `to`, a newer comparison of the same file, that shows what `row`
