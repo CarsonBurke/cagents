@@ -1059,6 +1059,8 @@ struct StreamFailure {
     /// Older bridges reported only the lease, which counts as presence.
     held_lease_daemon_present: Option<bool>,
     old_cli: bool,
+    /// The login shell printed this before cagents there could answer.
+    printed: Option<String>,
     /// The diagnostic for any other failure of this stream.
     diagnostic: Option<String>,
 }
@@ -2591,6 +2593,7 @@ impl Forwarding {
                         line.trim_start()
                             .starts_with("error: unexpected argument '--no-start'")
                     }),
+                printed: None,
                 diagnostic: Some(diagnostic),
             };
         }
@@ -3214,6 +3217,12 @@ pub fn prepare() -> io::Result<()> {
                 ));
             }
             let context = primary_context().expect("selected remote device");
+            if let Some(printed) = &failure.printed {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    shell_printed(&context.device, printed),
+                ));
+            }
             let (silence, carrier) = stream.as_ref().map_or_else(
                 || (None, context.carrier.diagnostics()),
                 |stream| stream.assess(&failure),
@@ -3239,6 +3248,44 @@ pub fn prepare() -> io::Result<()> {
             ))
         }
     }
+}
+/// Whether `character` changes the direction of the text around it, or can't
+/// be seen in it.
+fn hidden(character: char) -> bool {
+    matches!(
+        character,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// `text` from elsewhere as it can stand between cagents' quotes: nothing in
+/// it ends them early or changes the direction of what follows.
+fn quotable(text: &str) -> String {
+    text.chars()
+        .filter(|character| !hidden(*character))
+        .map(|character| match character {
+            '"' | '\u{201C}'..='\u{201F}' => '\'',
+            character => character,
+        })
+        .collect()
+}
+
+/// Why a device whose login shell printed `printed` can't be used, and what to
+/// change there.
+fn shell_printed(device: &Device, printed: &str) -> String {
+    let Device { name, host, .. } = device;
+    let quoted = if printed.is_empty() {
+        String::new()
+    } else {
+        format!(": “{printed}”")
+    };
+    format!(
+        "{name} printed text where cagents expected its own answer{quoted}. If it comes from the login shell's startup files there, such as ~/.bashrc, have them print only in a terminal. `ssh {host} true` should print nothing; then try again."
+    )
 }
 /// What the first request established about how far the connection got.
 fn failed_request_error(

@@ -17,8 +17,11 @@ ssh build-host hostname
 SSH host aliases, ProxyCommand, Tailscale, keys, host verification, and agent
 configuration remain under your SSH configuration. cagents uses noninteractive
 SSH (`BatchMode=yes`); authenticate and accept the verified host key with SSH
-before opening a device window. It does not expose a TCP daemon listener or copy
-provider credential files to your desktop.
+before opening a device window. To verify it, compare the fingerprint `ssh`
+shows with the one `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` prints, or
+the file of the key type `ssh` names. Run that at the device itself or over a
+connection you already trust. cagents does not expose a TCP daemon listener or
+copy provider credential files to your desktop.
 
 Use the current-device control at the bottom right of the status bar. Its menu
 lists **This computer** and your saved devices, with a check beside the one this
@@ -516,7 +519,10 @@ Other work can wait until idle or require a decision. Run the command in a
 terminal to review it, or pass `--yes` to accept it; active turns are then
 interrupted and resumed after the update. Add `--wait-for-idle` to let them
 finish first. `--check` reports what would happen
-without changing the device.
+without changing the device. It succeeds also when it finds that an install or
+update can't be done from here, so a script must check with `--json` that
+`blocked` is null. Otherwise `blocked` is the reason, and `install_command` is what
+to run on a Mac that needs the installer first.
 
 An update started from a window can be cancelled while it checks, sends and
 unpacks. The device keeps running its old version, and the temporary folder is

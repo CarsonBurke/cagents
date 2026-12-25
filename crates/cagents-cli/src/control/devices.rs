@@ -158,9 +158,12 @@ fn check_update(name: &str) -> Result<CommandOutput, AppError> {
     let (check, note) = cagents::device::provision::check(&device)
         .map_err(|error| AppError::new("device", error))?;
     let ours = cagents::terminal_ipc::PROTOCOL_VERSION;
-    let (older, blocked) = match &check {
-        Check::Older { version, blocked } => (Some(version.clone()), blocked.clone()),
-        _ => (None, None),
+    let (older, blocked, install_command) = match &check {
+        Check::Older { version, blocked } => (Some(version.clone()), blocked.clone(), None),
+        Check::Install {
+            blocked: Some(blocked),
+        } => (None, Some(blocked.reason.clone()), blocked.command.clone()),
+        _ => (None, None, None),
     };
     let (state, protocol, human) = match check {
         Check::Compatible => (
@@ -198,11 +201,18 @@ fn check_update(name: &str) -> Result<CommandOutput, AppError> {
             }
             .to_string(),
         ),
-        Check::Install => (
+        Check::Install { blocked } => (
             "install",
             None,
-            format!(
-                "{name} has no cagents; `cagents device update {name}` installs this computer's version there."
+            blocked.map_or_else(
+                || {
+                    format!(
+                        "{name} has no cagents; `cagents device update {name}` installs this computer's version there."
+                    )
+                },
+                |blocked| {
+                    format!("{name} has no cagents, and it can't be installed from here: {blocked}")
+                },
             ),
         ),
         Check::Newer { protocol } => (
@@ -222,6 +232,7 @@ fn check_update(name: &str) -> Result<CommandOutput, AppError> {
             "expected": ours,
             "version": older,
             "blocked": blocked,
+            "install_command": install_command,
             "note": note,
         }),
         human: match &note {

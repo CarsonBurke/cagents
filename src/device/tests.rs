@@ -1178,6 +1178,25 @@ fn a_failed_first_request_names_how_far_it_got() {
     );
 }
 
+#[test]
+fn a_login_shell_that_prints_is_named_with_what_to_change() {
+    let device = Device {
+        name: "build-host".into(),
+        host: "me@build-host".into(),
+        executable: "cagents".into(),
+    };
+    assert_eq!(
+        shell_printed(&device, "Welcome back"),
+        "build-host printed text where cagents expected its own answer: “Welcome back”. If it comes from the login shell's startup files there, such as ~/.bashrc, have them print only in a terminal. `ssh me@build-host true` should print nothing; then try again."
+    );
+    assert!(shell_printed(&device, "").contains("its own answer. If"));
+    // It was reached, and trying again by itself won't help.
+    assert_eq!(
+        Reachability::from_legacy_message("build-host", &shell_printed(&device, "x")),
+        None
+    );
+}
+
 /// A command the messages suggest runs as written on this computer:
 /// the device's shell reads `~/`, and nothing is split here.
 #[test]

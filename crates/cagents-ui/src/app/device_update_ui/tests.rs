@@ -80,6 +80,16 @@ fn an_update_check_names_what_the_device_lacks() {
     };
     assert_eq!(older("null"), Some(Need::Behind("0.0.1".into())));
     assert_eq!(older(r#""It wasn't installed with install.sh.""#), None);
+    // One without cagents that this computer can't install it on says why.
+    let refused = checked(
+        r#"{"ok":true,"data":{"state":"install","protocol":null,"blocked":"rr is a Linux aarch64 computer.","note":null}}"#,
+    )
+    .unwrap();
+    assert_eq!(refused.need, Some(Need::Install));
+    assert_eq!(
+        refused.blocked,
+        Some("rr is a Linux aarch64 computer.".to_owned().into())
+    );
     // A check that refused, as a development build or a device not installed
     // with install.sh does, inspected nothing.
     assert!(checked(r#"{"ok":false,"error":{"kind":"device","message":"…"}}"#).is_none());
@@ -283,7 +293,11 @@ fn an_update_this_computer_cannot_send_is_never_started() {
     let _ = app.update_device_update(Action::Offer {
         device: "rr".into(),
         need: Need::Update(Some(208)),
-        blocked: Some("cagents on rr was not installed with install.sh.".into()),
+        blocked: Some(
+            "cagents on rr was not installed with install.sh."
+                .to_owned()
+                .into(),
+        ),
         replace: true,
         computer: None,
     });
