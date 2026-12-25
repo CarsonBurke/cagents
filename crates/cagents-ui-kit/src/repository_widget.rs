@@ -3247,13 +3247,32 @@ enum BufferEdits {
     Inexact,
 }
 
+/// The chat a comparison was opened from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenedFrom {
+    /// The file compared. It says nothing about any other file.
+    pub file: PathBuf,
+    pub chat: CardId,
+    /// The chat reported changing the file, and that is what was opened. A
+    /// row of its Changes panel can be anyone's work.
+    pub reported: bool,
+}
+
+/// Selected lines on their way to a chat, until the host knows which.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskedLines {
+    pub quote: String,
+    /// The file on screen when they were asked about.
+    pub file: Option<PathBuf>,
+    /// The chat its comparison was opened from, if it can still be asked.
+    pub opener: Option<CardId>,
+}
+
 pub struct RepositoryRuntime {
     pub descriptor: RepositoryView,
-    /// The file whose comparison the host last opened here from a chat, and
-    /// that chat. It says nothing about any other file shown here.
-    pub opened_from: Option<(PathBuf, CardId)>,
-    /// Selected lines on their way to a chat, until the host knows which.
-    pub asking_about: Vec<String>,
+    /// The chat the host last opened a comparison here from.
+    pub opened_from: Option<OpenedFrom>,
+    pub asking_about: Vec<AskedLines>,
     /// The file and Changes group the host last opened a working diff of
     /// here from. Once the file leaves that group, as staging it does, its
     /// review still steps through the group it was in.

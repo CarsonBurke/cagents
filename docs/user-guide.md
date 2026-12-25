@@ -2276,11 +2276,15 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   when a selection has both. **Open in editor** goes to the line in the file.
   An entry that can't be used says why beneath its name.
 - **Ask about these lines** puts the selected lines, and where they
-  are, in the message box of the chat you opened the diff from. Otherwise they
-  go to an open chat known to have worked on that worktree's branch, or on the
-  pull request, wherever that chat was started. With none known, they go to
-  the chat you used last among the panes beside the diff that work in the same
-  folder, or to a new one. If you go to another pane before the chat is found,
+  are, in the message box of a chat. When you opened the diff from a change a
+  chat reported, that chat gets them. Otherwise they go to an open chat known
+  to have worked on that worktree's branch, or on the pull request, wherever
+  that chat was started. With none known, they go to the chat whose **Changes**
+  you opened the diff from, to the chat you used last among the panes beside
+  the diff that work in the same folder, or to a new one. The status bar says
+  while the chat is being found. If you go on to another file meanwhile, the
+  lines are added and you stay where you are, unless they need a new chat,
+  which opens with them. If you go to another pane,
   nothing is added and a notice says so. They stand folded above what you
   write, each quote as one chip: press it to see the lines, and its **×** or
   Delete to take it off. Several can go in one message, and so can lines
