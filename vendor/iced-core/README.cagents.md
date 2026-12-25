@@ -282,3 +282,25 @@ inside a character. `Text` also asks `Paragraph::highlight` for each selected
 line instead of the first alone. Covered by
 `plain_text_is_selected_on_the_line_that_was_pressed` in cagents-ui-kit.
 Remove both when upstream selects across lines.
+
+## Duplicate-free widget ID reconciliation across sibling shifts
+
+Positional diffing in `Tree::diff` used to stamp `self.id` unconditionally onto
+a shifted same-tag neighbor. When a sibling before a wrapped stored-`Id::unique()`
+widget was inserted or removed, both widgets ended up sharing the same numeric
+widget/AccessKit ID, panicking `accesskit_consumer::tree::State::update` with
+`TreeUpdate includes duplicate child` and clobbering focus/scroll targets; a
+departed wrapped `Internal::Custom` widget also stamped its custom ID onto an
+anonymous neighbor. `Tree::diff` (and direct `Tree::diff_children` /
+`Tree::diff_children_custom` calls) now scopes numeric ID tracking across the
+active diff pass, never stamps `Internal::Custom` onto a non-matching widget,
+reserves IDs of newly constructed and tag-mismatched subtrees (and shifted
+direct stored-`Unique` children) before positional diffing, and prevents
+duplicate numeric widget IDs across all shifts while keeping anonymous widgets'
+IDs stable across unchanged frames. Owner preservation holds for direct
+children, leftward shifts, appended slots, and tag-mismatched slots (a wrapped
+stored `Id::unique()` shifting right into an existing same-tag sibling cannot
+be pre-reserved in single-pass `Tree::diff` without inspecting descendant
+widgets, though duplicate IDs are still prevented). Covered by
+`reconciliation_tests` in `vendor/iced-core/src/widget/tree.rs` and
+`sibling_shift_identity` in `crates/iced-contracts/src/lib.rs`.

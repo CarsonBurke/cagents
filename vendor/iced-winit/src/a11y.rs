@@ -5,6 +5,7 @@ use iced_accessibility::accesskit::{
     ActivationHandler, Node, NodeId, Role, Tree, TreeId, TreeUpdate,
 };
 use iced_runtime::core;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 pub struct WinitActivationHandler {
     pub event_loop: winit::event_loop::EventLoopProxy,
@@ -142,7 +143,6 @@ pub(crate) fn tree_update(
                 .map(|node| NodeId::from(node.id().clone()))
         })
         .unwrap_or(root);
-    let focus = modal_focus(&widgets, focus).unwrap_or(focus);
     let mut window = Node::new(Role::Window);
     window.set_label(title);
     window.set_transform(iced_accessibility::accesskit::Affine::scale(
@@ -155,14 +155,118 @@ pub(crate) fn tree_update(
             .map(|node| NodeId::from(node.id().clone()))
             .collect::<Vec<_>>(),
     );
-    let mut nodes: Vec<_> = widgets.into();
-    nodes.push((root, window));
+    let (nodes, focus) =
+        sanitize_tree_nodes(root, window, widgets.into(), focus);
+    let focus = modal_focus(&nodes, focus).unwrap_or(focus);
     TreeUpdate {
         tree_id: TreeId::ROOT,
         nodes,
         tree: Some(Tree::new(root)),
         focus,
     }
+}
+
+/// Defense-in-depth tree sanitizer before handing a snapshot to AccessKit.
+///
+/// `accesskit_consumer::tree::State::update` panics if any `NodeId` appears
+/// twice as a child across the update, if a child ID has no matching node, or
+/// if an emitted node is unreachable from `root`. Walk from `root`, keeping the
+/// first node emitted for each ID and pruning duplicate, cyclic, dangling, or
+/// orphaned entries while leaving `(root, window)` at the end of `nodes`.
+fn sanitize_tree_nodes(
+    root: NodeId,
+    mut window: Node,
+    widget_nodes: Vec<(NodeId, Node)>,
+    focus: NodeId,
+) -> (Vec<(NodeId, Node)>, NodeId) {
+    let mut by_id: FxHashMap<NodeId, Node> =
+        FxHashMap::with_capacity_and_hasher(
+            widget_nodes.len(),
+            Default::default(),
+        );
+    let mut had_anomaly = false;
+    for (id, node) in widget_nodes {
+        if id == root || by_id.contains_key(&id) {
+            had_anomaly = true;
+            continue;
+        }
+        let _ = by_id.insert(id, node);
+    }
+
+    let mut visited: FxHashSet<NodeId> =
+        FxHashSet::with_capacity_and_hasher(by_id.len() + 1, Default::default());
+    let _ = visited.insert(root);
+
+    let filter_children = |node: &mut Node,
+                           by_id: &FxHashMap<NodeId, Node>,
+                           visited: &mut FxHashSet<NodeId>,
+                           had_anomaly: &mut bool| {
+        if node.children().is_empty() {
+            return;
+        }
+        let mut needs_rewrite = false;
+        let mut kept: Vec<NodeId> = Vec::new();
+        let raw_children = node.children();
+        for (index, &child_id) in raw_children.iter().enumerate() {
+            let valid =
+                by_id.contains_key(&child_id) && visited.insert(child_id);
+            if valid {
+                if needs_rewrite {
+                    kept.push(child_id);
+                }
+            } else {
+                *had_anomaly = true;
+                if !needs_rewrite {
+                    needs_rewrite = true;
+                    kept = raw_children[..index].to_vec();
+                }
+            }
+        }
+        if needs_rewrite {
+            node.set_children(kept);
+        }
+    };
+
+    filter_children(&mut window, &by_id, &mut visited, &mut had_anomaly);
+
+    let mut sanitized: Vec<(NodeId, Node)> = Vec::with_capacity(by_id.len() + 1);
+    let mut stack: Vec<NodeId> =
+        window.children().iter().copied().rev().collect();
+
+    while let Some(id) = stack.pop() {
+        let Some(mut node) = by_id.remove(&id) else {
+            continue;
+        };
+        filter_children(&mut node, &by_id, &mut visited, &mut had_anomaly);
+        for &child_id in node.children().iter().rev() {
+            stack.push(child_id);
+        }
+        sanitized.push((id, node));
+    }
+
+    if !by_id.is_empty() {
+        had_anomaly = true;
+    }
+
+    if had_anomaly {
+        log::warn!(
+            "a11y tree_update sanitized duplicate, dangling, or unreachable node IDs"
+        );
+    }
+
+    let focus = if focus != root
+        && visited.contains(&focus)
+        && (!had_anomaly
+            || sanitized
+                .iter()
+                .any(|(id, node)| *id == focus && !node.is_hidden()))
+    {
+        focus
+    } else {
+        root
+    };
+    sanitized.push((root, window));
+    (sanitized, focus)
 }
 
 /// cagents patch: the node a displayed modal holds the reader's focus on,
@@ -175,17 +279,18 @@ pub(crate) fn tree_update(
 /// node itself is published as focused; it names its highlighted item as
 /// its active descendant. Of several, as an open list in a dialog, the inner
 /// one holds it, and of others the last found.
-fn modal_focus(widgets: &iced_accessibility::A11yTree, focus: NodeId) -> Option<NodeId> {
-    let nodes = || widgets.root().iter().chain(widgets.children());
-    let modals: Vec<NodeId> = nodes()
-        .filter(|node| node.node().is_modal() && !node.node().is_hidden())
-        .map(|node| NodeId::from(node.id().clone()))
+fn modal_focus(nodes: &[(NodeId, Node)], focus: NodeId) -> Option<NodeId> {
+    let modals: Vec<NodeId> = nodes
+        .iter()
+        .filter(|(_, node)| node.is_modal() && !node.is_hidden())
+        .map(|(id, _)| *id)
         .collect();
     if modals.is_empty() {
         return None;
     }
-    let children: std::collections::HashMap<NodeId, &[NodeId]> = nodes()
-        .map(|node| (NodeId::from(node.id().clone()), node.node().children()))
+    let children: FxHashMap<NodeId, &[NodeId]> = nodes
+        .iter()
+        .map(|(id, node)| (*id, node.children()))
         .collect();
     // Whether something beneath `modal` answers to `wanted`.
     let holds = |modal: NodeId, wanted: &dyn Fn(NodeId) -> bool| {
@@ -624,5 +729,200 @@ mod tests {
             Control::AccessibilityEnabled(core::window::Id::unique(), false),
             || panic!("closed runner must not be woken"),
         );
+    }
+
+    fn assert_valid_accesskit_update(update: &TreeUpdate, root: NodeId) {
+        let mut by_id = std::collections::HashMap::new();
+        for (id, node) in &update.nodes {
+            assert!(
+                by_id.insert(*id, node).is_none(),
+                "duplicate node ID {id:?} in TreeUpdate"
+            );
+        }
+        assert!(by_id.contains_key(&root), "missing root node {root:?}");
+        assert!(
+            by_id.contains_key(&update.focus),
+            "focus {:?} not present in TreeUpdate",
+            update.focus
+        );
+        let mut seen_children = std::collections::HashSet::new();
+        for (_, node) in &update.nodes {
+            for &child_id in node.children() {
+                assert_ne!(child_id, root, "root cannot appear as a child");
+                assert!(
+                    by_id.contains_key(&child_id),
+                    "dangling child ID {child_id:?}"
+                );
+                assert!(
+                    seen_children.insert(child_id),
+                    "duplicate child ID {child_id:?} in TreeUpdate"
+                );
+            }
+        }
+        assert_eq!(
+            seen_children.len() + 1,
+            by_id.len(),
+            "every non-root node must be reachable as a child exactly once"
+        );
+    }
+
+    #[test]
+    fn tree_update_deduplicates_duplicate_root_children() {
+        let root = core::id::window_node_id();
+        let dup = Id::unique();
+        let dup_node =
+            NodeId::from(iced_accessibility::A11yId::from(dup.clone()));
+        let widgets = A11yTree::join(
+            [
+                A11yTree::leaf(Node::new(Role::Button), dup.clone()),
+                A11yTree::leaf(Node::new(Role::Button), dup.clone()),
+            ]
+            .into_iter(),
+        );
+
+        let update = tree_update(
+            root,
+            "Window".into(),
+            widgets,
+            Some(dup),
+            1.0,
+        );
+        assert_valid_accesskit_update(&update, NodeId(root));
+        assert_eq!(update.focus, dup_node);
+        assert_eq!(update.nodes.len(), 2);
+        assert_eq!(update.nodes[1].0, NodeId(root));
+        assert_eq!(update.nodes[1].1.children(), &[dup_node]);
+    }
+
+    #[test]
+    fn tree_update_deduplicates_shared_child_across_parents_and_prunes_orphans()
+    {
+        use iced_accessibility::A11yNode;
+
+        let root = core::id::window_node_id();
+        let group_a = Id::unique();
+        let group_b = Id::unique();
+        let shared = Id::unique();
+        let kept_child = Id::unique();
+        let orphan_child = Id::unique();
+
+        let node_id =
+            |id: &Id| NodeId::from(iced_accessibility::A11yId::from(id.clone()));
+
+        let branch_a = A11yTree::node_with_child_tree(
+            A11yNode::new(Node::new(Role::Group), group_a.clone()),
+            A11yTree::node_with_child_tree(
+                A11yNode::new(Node::new(Role::Button), shared.clone()),
+                A11yTree::leaf(Node::new(Role::Label), kept_child.clone()),
+            ),
+        );
+        let branch_b = A11yTree::node_with_child_tree(
+            A11yNode::new(Node::new(Role::Group), group_b.clone()),
+            A11yTree::node_with_child_tree(
+                A11yNode::new(Node::new(Role::Button), shared.clone()),
+                A11yTree::leaf(Node::new(Role::Label), orphan_child.clone()),
+            ),
+        );
+
+        let update = tree_update(
+            root,
+            "Window".into(),
+            A11yTree::join([branch_a, branch_b].into_iter()),
+            Some(orphan_child.clone()),
+            1.0,
+        );
+        assert_valid_accesskit_update(&update, NodeId(root));
+        // Focus pointed at a pruned orphan under the duplicate branch and must
+        // fall back to the window root rather than referencing a missing node.
+        assert_eq!(update.focus, NodeId(root));
+        assert!(
+            update
+                .nodes
+                .iter()
+                .any(|(id, _)| *id == node_id(&kept_child))
+        );
+        assert!(
+            !update
+                .nodes
+                .iter()
+                .any(|(id, _)| *id == node_id(&orphan_child))
+        );
+        let group_b_node = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == node_id(&group_b))
+            .map(|(_, node)| node)
+            .expect("second group stays present");
+        assert!(group_b_node.children().is_empty());
+    }
+
+    #[test]
+    fn tree_update_prunes_cycles_dangling_children_and_hidden_duplicate_focus()
+    {
+        use iced_accessibility::A11yNode;
+
+        let root = core::id::window_node_id();
+        let node_a_id = Id::unique();
+        let node_b_id = Id::unique();
+        let dangling_id = Id::unique();
+        let dup_id = Id::unique();
+
+        let to_node_id =
+            |id: &Id| NodeId::from(iced_accessibility::A11yId::from(id.clone()));
+
+        let mut node_a = Node::new(Role::Group);
+        node_a.set_children(vec![to_node_id(&node_b_id), to_node_id(&dangling_id)]);
+
+        let mut node_b = Node::new(Role::Group);
+        node_b.set_children(vec![to_node_id(&node_a_id), NodeId(root)]);
+
+        let mut hidden_dup = Node::new(Role::Button);
+        hidden_dup.set_hidden();
+        let visible_dup = Node::new(Role::Button);
+
+        let widgets = A11yTree::new(
+            vec![
+                A11yNode::new(node_a, node_a_id.clone()),
+                A11yNode::new(hidden_dup, dup_id.clone()),
+                A11yNode::new(visible_dup, dup_id.clone()),
+            ],
+            vec![A11yNode::new(node_b, node_b_id.clone())],
+        );
+
+        let update = tree_update(
+            root,
+            "Window".into(),
+            widgets,
+            Some(dup_id.clone()),
+            1.0,
+        );
+        assert_valid_accesskit_update(&update, NodeId(root));
+        // The retained first duplicate node is hidden, so focus must fall back
+        // to the window root rather than focusing a hidden node.
+        assert_eq!(update.focus, NodeId(root));
+
+        let kept_a = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == to_node_id(&node_a_id))
+            .map(|(_, node)| node)
+            .expect("node A stays present");
+        assert_eq!(kept_a.children(), &[to_node_id(&node_b_id)]);
+
+        let kept_b = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == to_node_id(&node_b_id))
+            .map(|(_, node)| node)
+            .expect("node B stays present");
+        assert!(kept_b.children().is_empty());
+
+        let kept_dup = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == to_node_id(&dup_id))
+            .map(|(_, node)| node)
+            .expect("first duplicate node stays present");
+        assert!(kept_dup.is_hidden());
     }
 }

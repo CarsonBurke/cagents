@@ -1,6 +1,7 @@
 //! Store internal widget state in a state tree to ensure continuity.
 use crate::Widget;
 use crate::id::{Id, Internal};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::any::{self, Any};
 use std::borrow::{Borrow, BorrowMut, Cow};
 use std::collections::{HashMap, VecDeque};
@@ -10,6 +11,367 @@ use std::{fmt, mem};
 thread_local! {
     /// A map of named widget states.
 pub static NAMED: std::cell::RefCell<HashMap<Cow<'static, str>, (State, Vec<(usize, Tree)>)>> = std::cell::RefCell::new(HashMap::new());
+
+    /// Tracks widget numeric IDs across the active outermost [`Tree::diff`]
+    /// pass so positional reconciliation never stamps an ID already owned or
+    /// reserved by another widget in the same frame.
+    static DIFF_IDS: std::cell::RefCell<Option<DiffIds>> = const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Default)]
+struct DiffIds {
+    /// Numeric `Unique` IDs present in the non-isolated old tree (and extracted
+    /// `NAMED` subtrees) before the active diff pass started.
+    old_unique: FxHashSet<u64>,
+    /// Numeric IDs (`Unique` or `Custom`) already assigned to a widget in the
+    /// current frame.
+    claimed: FxHashSet<u64>,
+    /// Numeric IDs (`Unique` or `Custom`) owned by newly constructed subtrees
+    /// or shifted direct children awaiting their `diff` in this pass.
+    reserved: FxHashMap<u64, usize>,
+}
+
+impl DiffIds {
+    fn reserve(&mut self, id: u64) {
+        *self.reserved.entry(id).or_insert(0) += 1;
+    }
+
+    fn unreserve(&mut self, id: u64) {
+        if self.reserved.is_empty() {
+            return;
+        }
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            self.reserved.entry(id)
+        {
+            if *entry.get() <= 1 {
+                let _ = entry.remove();
+            } else {
+                *entry.get_mut() -= 1;
+            }
+        }
+    }
+
+    fn is_taken(&self, id: u64) -> bool {
+        self.claimed.contains(&id)
+            || (!self.reserved.is_empty() && self.reserved.contains_key(&id))
+    }
+
+    fn alloc_unique(&mut self) -> Internal {
+        loop {
+            let Id(Internal::Unique(fresh)) = Id::unique() else {
+                unreachable!();
+            };
+            if !self.is_taken(fresh) {
+                let _ = self.claimed.insert(fresh);
+                return Internal::Unique(fresh);
+            }
+        }
+    }
+
+    fn alloc_custom(&mut self, name: Cow<'static, str>) -> Internal {
+        loop {
+            let Id(Internal::Custom(fresh, name_owned)) = Id::new(name.clone())
+            else {
+                unreachable!();
+            };
+            if !self.is_taken(fresh) {
+                let _ = self.claimed.insert(fresh);
+                return Internal::Custom(fresh, name_owned);
+            }
+        }
+    }
+
+    fn claim_internal(&mut self, new: &Internal) -> (Internal, bool) {
+        match new {
+            Internal::Unique(new_u) => {
+                self.unreserve(*new_u);
+                if self.claimed.insert(*new_u) {
+                    (Internal::Unique(*new_u), false)
+                } else {
+                    (self.alloc_unique(), true)
+                }
+            }
+            Internal::Custom(new_n, name) => {
+                self.unreserve(*new_n);
+                if self.claimed.insert(*new_n) {
+                    (Internal::Custom(*new_n, name.clone()), false)
+                } else {
+                    (self.alloc_custom(name.clone()), true)
+                }
+            }
+            Internal::Set(items) => {
+                let mut changed = false;
+                let resolved = items
+                    .iter()
+                    .map(|item| {
+                        let (r, c) = self.claim_internal(item);
+                        changed |= c;
+                        r
+                    })
+                    .collect();
+                (Internal::Set(resolved), changed)
+            }
+        }
+    }
+
+    fn reconcile_internal(
+        &mut self,
+        old: &Internal,
+        new: &Internal,
+    ) -> (Internal, bool) {
+        match (old, new) {
+            (Internal::Unique(old_u), Internal::Unique(new_u)) => {
+                self.unreserve(*new_u);
+                if old_u == new_u || self.old_unique.contains(new_u) {
+                    // Explicit/stored Unique ID (or freshly built Tree::new):
+                    // preserve the widget's own ID instead of overwriting it
+                    // with an unrelated slot's previous ID.
+                    if self.claimed.insert(*new_u) {
+                        (Internal::Unique(*new_u), false)
+                    } else {
+                        (self.alloc_unique(), true)
+                    }
+                } else if !self.is_taken(*old_u) {
+                    // Anonymous widget keeping its slot: preserve the stable
+                    // previous ID when no other widget owns or reserved it.
+                    let _ = self.claimed.insert(*old_u);
+                    (Internal::Unique(*old_u), true)
+                } else if self.claimed.insert(*new_u) {
+                    (Internal::Unique(*new_u), false)
+                } else {
+                    (self.alloc_unique(), true)
+                }
+            }
+            (
+                Internal::Custom(old_n, old_name),
+                Internal::Custom(new_n, new_name),
+            ) if old_name == new_name => {
+                self.unreserve(*new_n);
+                if old_n == new_n {
+                    if self.claimed.insert(*new_n) {
+                        (Internal::Custom(*new_n, new_name.clone()), false)
+                    } else {
+                        (self.alloc_custom(new_name.clone()), true)
+                    }
+                } else if !self.is_taken(*old_n) {
+                    let _ = self.claimed.insert(*old_n);
+                    (Internal::Custom(*old_n, old_name.clone()), true)
+                } else if self.claimed.insert(*new_n) {
+                    (Internal::Custom(*new_n, new_name.clone()), false)
+                } else {
+                    (self.alloc_custom(new_name.clone()), true)
+                }
+            }
+            (Internal::Set(old_items), Internal::Set(new_items))
+                if old_items.len() == new_items.len() =>
+            {
+                let mut changed = false;
+                let resolved = old_items
+                    .iter()
+                    .zip(new_items.iter())
+                    .map(|(o, n)| {
+                        let (r, c) = self.reconcile_internal(o, n);
+                        changed |= c;
+                        r
+                    })
+                    .collect();
+                (Internal::Set(resolved), changed)
+            }
+            _ => self.claim_internal(new),
+        }
+    }
+}
+
+/// Panic-safe guard that scopes [`DIFF_IDS`] to the outermost [`Tree::diff`].
+struct DiffIdsGuard {
+    active: bool,
+}
+
+impl DiffIdsGuard {
+    fn enter(root: &Tree) -> Self {
+        let needs_init = DIFF_IDS.with(|cell| cell.borrow().is_none());
+        if !needs_init {
+            return Self { active: false };
+        }
+        let mut state = DiffIds::default();
+        collect_old_unique(root, true, &mut state.old_unique);
+        NAMED.with(|named| {
+            for (_, children) in named.borrow().values() {
+                for (_, child) in children {
+                    collect_old_unique(child, false, &mut state.old_unique);
+                }
+            }
+        });
+        DIFF_IDS.with(|cell| {
+            *cell.borrow_mut() = Some(state);
+        });
+        Self { active: true }
+    }
+}
+
+impl Drop for DiffIdsGuard {
+    fn drop(&mut self) {
+        if self.active {
+            DIFF_IDS.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
+    }
+}
+
+fn for_each_unique_id(internal: &Internal, f: &mut impl FnMut(u64)) {
+    match internal {
+        Internal::Unique(id) => f(*id),
+        Internal::Custom(_, _) => {}
+        Internal::Set(items) => {
+            for item in items {
+                for_each_unique_id(item, f);
+            }
+        }
+    }
+}
+
+fn for_each_numeric_id(internal: &Internal, f: &mut impl FnMut(u64)) {
+    match internal {
+        Internal::Unique(id) | Internal::Custom(id, _) => f(*id),
+        Internal::Set(items) => {
+            for item in items {
+                for_each_numeric_id(item, f);
+            }
+        }
+    }
+}
+
+fn contains_custom(internal: &Internal) -> bool {
+    match internal {
+        Internal::Unique(_) => false,
+        Internal::Custom(_, _) => true,
+        Internal::Set(items) => items.iter().any(contains_custom),
+    }
+}
+
+fn has_mismatched_custom(old: &Internal, new: &Internal) -> bool {
+    match (old, new) {
+        (Internal::Custom(_, old_name), Internal::Custom(_, new_name)) => {
+            old_name != new_name
+        }
+        (Internal::Custom(_, _), _) | (_, Internal::Custom(_, _)) => true,
+        (Internal::Set(old_items), Internal::Set(new_items)) => {
+            if old_items.len() != new_items.len() {
+                old_items.iter().any(contains_custom)
+                    || new_items.iter().any(contains_custom)
+            } else {
+                old_items
+                    .iter()
+                    .zip(new_items.iter())
+                    .any(|(o, n)| has_mismatched_custom(o, n))
+            }
+        }
+        _ => false,
+    }
+}
+
+fn collect_old_unique(root: &Tree, is_root: bool, out: &mut FxHashSet<u64>) {
+    let mut stack = vec![(root, is_root)];
+    while let Some((tree, root_node)) = stack.pop() {
+        if !root_node && tree.isolated_named {
+            continue;
+        }
+        if let Some(id) = &tree.id {
+            for_each_unique_id(&id.0, &mut |u| {
+                let _ = out.insert(u);
+            });
+        }
+        stack.extend(tree.children.iter().map(|child| (child, false)));
+    }
+}
+
+fn collect_old_unique_into_active(root: &Tree) {
+    DIFF_IDS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(state) = guard.as_mut() else {
+            return;
+        };
+        collect_old_unique(root, true, &mut state.old_unique);
+        NAMED.with(|named| {
+            for (_, children) in named.borrow().values() {
+                for (_, child) in children {
+                    collect_old_unique(child, false, &mut state.old_unique);
+                }
+            }
+        });
+    });
+}
+
+fn reserve_tree(root: &Tree) {
+    reserve_trees(std::slice::from_ref(root));
+}
+
+fn reserve_trees(roots: &[Tree]) {
+    if roots.is_empty() {
+        return;
+    }
+    DIFF_IDS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(state) = guard.as_mut() else {
+            return;
+        };
+        let mut stack: Vec<&Tree> = roots.iter().collect();
+        while let Some(tree) = stack.pop() {
+            if let Some(id) = &tree.id {
+                for_each_numeric_id(&id.0, &mut |n| state.reserve(n));
+            }
+            stack.extend(tree.children.iter());
+        }
+    });
+}
+
+fn reserve_moved_old_children(children: &[Tree], new_ids: &[Option<Id>]) {
+    if children.len() <= 1 || new_ids.len() <= 1 {
+        return;
+    }
+    DIFF_IDS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(state) = guard.as_mut() else {
+            return;
+        };
+        if state.old_unique.is_empty() {
+            return;
+        }
+        for (child, new_id) in children.iter().zip(new_ids.iter()) {
+            if let Some(id) = new_id
+                && child.id.as_ref() != Some(id)
+            {
+                for_each_unique_id(&id.0, &mut |u| {
+                    if state.old_unique.contains(&u) {
+                        state.reserve(u);
+                    }
+                });
+            }
+        }
+    });
+}
+
+fn claim_fresh_id(id: &Id) -> (Id, bool) {
+    DIFF_IDS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(state) = guard.as_mut() else {
+            return (id.clone(), false);
+        };
+        let (resolved, changed) = state.claim_internal(&id.0);
+        (Id(resolved), changed)
+    })
+}
+
+fn reconcile_id(old: &Id, new: &Id) -> (Id, bool) {
+    DIFF_IDS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(state) = guard.as_mut() else {
+            return (new.clone(), false);
+        };
+        let (resolved, changed) = state.reconcile_internal(&old.0, &new.0);
+        (Id(resolved), changed)
+    })
 }
 
 /// A persistent state widget tree.
@@ -255,6 +617,7 @@ impl Tree {
         let was_isolated = self.isolated_named;
         let named = self.take_all_named();
         let _guard = NamedGuard::swap(named);
+        collect_old_unique_into_active(self);
         self.diff(new);
         self.isolated_named = was_isolated;
         self.restore_cached_named_states();
@@ -271,6 +634,7 @@ impl Tree {
     {
         let was_isolated = self.isolated_named;
         let _guard = NamedGuard::swap(HashMap::new());
+        collect_old_unique_into_active(self);
         self.diff(new);
         self.isolated_named = was_isolated;
     }
@@ -303,95 +667,149 @@ impl Tree {
     ) where
         Renderer: crate::Renderer,
     {
+        let _diff_ids = DiffIdsGuard::enter(self);
         let borrowed: &mut dyn Widget<Message, Theme, Renderer> =
             new.borrow_mut();
 
         let mut tag_match = self.tag == borrowed.tag();
 
         if tag_match {
-            if let Some(Id(Internal::Custom(_, n))) = borrowed.id() {
-                if let Some((mut state, children)) = NAMED
-                    .with(|named| named.borrow_mut().remove(&n))
-                    .or_else(|| {
-                        //check self.id
-                        if let Some(Id(Internal::Custom(_, ref name))) = self.id
-                        {
-                            if name == &n {
-                                Some((
-                                    mem::replace(&mut self.state, State::None),
-                                    self.children
-                                        .iter_mut()
-                                        .map(|s| {
-                                            // take the data
-                                            mem::replace(
-                                                s,
-                                                Tree {
-                                                    id: s.id.clone(),
-                                                    tag: s.tag,
-                                                    isolated_named: s
-                                                        .isolated_named,
-                                                    ..Tree::empty()
-                                                },
-                                            )
-                                        })
-                                        .enumerate()
-                                        .collect(),
-                                ))
+            let new_id = borrowed.id();
+            match new_id {
+                Some(new_id) if matches!(new_id.0, Internal::Custom(_, _)) => {
+                    let Id(Internal::Custom(_, ref n)) = new_id else {
+                        unreachable!();
+                    };
+                    if let Some((mut state, children)) = NAMED
+                        .with(|named| named.borrow_mut().remove(n))
+                        .or_else(|| {
+                            //check self.id
+                            if let Some(Id(Internal::Custom(_, ref name))) =
+                                self.id
+                            {
+                                if name == n {
+                                    Some((
+                                        mem::replace(
+                                            &mut self.state,
+                                            State::None,
+                                        ),
+                                        self.children
+                                            .iter_mut()
+                                            .map(|s| {
+                                                // take the data
+                                                mem::replace(
+                                                    s,
+                                                    Tree {
+                                                        id: s.id.clone(),
+                                                        tag: s.tag,
+                                                        isolated_named: s
+                                                            .isolated_named,
+                                                        ..Tree::empty()
+                                                    },
+                                                )
+                                            })
+                                            .enumerate()
+                                            .collect(),
+                                    ))
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }
-                        } else {
-                            None
-                        }
-                    })
-                {
-                    // The retained state still belongs to this named widget.
-                    // Keep its native numeric ID too: a queued accessibility
-                    // action cannot carry the custom name across the backend.
-                    if let Some(Id(Internal::Custom(_, name))) = &self.id
-                        && name == &n
-                        && let Some(id) = self.id.clone()
+                        })
                     {
-                        borrowed.set_id(id);
-                    }
-                    std::mem::swap(&mut self.state, &mut state);
-                    // The tag already matches. Restore existing children;
-                    // Widget::diff below reconciles them without constructing
-                    // and discarding a fresh subtree.
-                    for (old_i, mut old) in children {
-                        let Some(my_state) = self.children.get_mut(old_i)
-                        else {
-                            continue;
+                        // The retained state still belongs to this named widget.
+                        // Keep its native numeric ID too when unclaimed: a
+                        // queued accessibility action cannot carry the custom
+                        // name across the backend.
+                        let kept_same_name = matches!(
+                            &self.id,
+                            Some(Id(Internal::Custom(_, name))) if name == n
+                        );
+                        let (resolved, changed) = if kept_same_name
+                            && let Some(old_id) = self.id.as_ref()
+                        {
+                            reconcile_id(old_id, &new_id)
+                        } else {
+                            claim_fresh_id(&new_id)
                         };
-                        if my_state.tag != old.tag || {
-                            !match (&old.id, &my_state.id) {
-                                (
-                                    Some(Id(Internal::Custom(_, old_name))),
-                                    Some(Id(Internal::Custom(_, my_name))),
-                                ) => old_name == my_name,
-                                (
-                                    Some(Id(Internal::Set(a))),
-                                    Some(Id(Internal::Set(b))),
-                                ) => a.len() == b.len(),
-                                (
-                                    Some(Id(Internal::Unique(_))),
-                                    Some(Id(Internal::Unique(_))),
-                                ) => true,
-                                (None, None) => true,
-                                _ => false,
-                            }
-                        } {
-                            continue;
+                        if changed {
+                            borrowed.set_id(resolved.clone());
                         }
+                        self.id = Some(resolved);
+                        std::mem::swap(&mut self.state, &mut state);
+                        // The tag already matches. Restore existing children;
+                        // Widget::diff below reconciles them without constructing
+                        // and discarding a fresh subtree.
+                        for (old_i, mut old) in children {
+                            let Some(my_state) = self.children.get_mut(old_i)
+                            else {
+                                continue;
+                            };
+                            if my_state.tag != old.tag || {
+                                !match (&old.id, &my_state.id) {
+                                    (
+                                        Some(Id(Internal::Custom(_, old_name))),
+                                        Some(Id(Internal::Custom(_, my_name))),
+                                    ) => old_name == my_name,
+                                    (
+                                        Some(Id(Internal::Set(a))),
+                                        Some(Id(Internal::Set(b))),
+                                    ) => a.len() == b.len(),
+                                    (
+                                        Some(Id(Internal::Unique(_))),
+                                        Some(Id(Internal::Unique(_))),
+                                    ) => true,
+                                    (None, None) => true,
+                                    _ => false,
+                                }
+                            } {
+                                continue;
+                            }
 
-                        mem::swap(my_state, &mut old);
+                            mem::swap(my_state, &mut old);
+                        }
+                    } else {
+                        tag_match = false;
                     }
-                } else {
+                }
+                _ if matches!(self.id, Some(Id(Internal::Custom(_, _)))) => {
+                    // Never stamp a departed named widget's Custom ID (or keep
+                    // its state/children) onto an anonymous widget that shifted
+                    // into this slot.
                     tag_match = false;
                 }
-            } else {
-                if let Some(id) = self.id.clone() {
-                    borrowed.set_id(id);
+                Some(new_id) => {
+                    if let Some(old_id) = self.id.as_ref() {
+                        if has_mismatched_custom(&old_id.0, &new_id.0) {
+                            tag_match = false;
+                        } else {
+                            let (resolved, changed) =
+                                reconcile_id(old_id, &new_id);
+                            if changed {
+                                borrowed.set_id(resolved.clone());
+                            }
+                            self.id = Some(resolved);
+                        }
+                    } else {
+                        let (resolved, changed) = claim_fresh_id(&new_id);
+                        if changed {
+                            borrowed.set_id(resolved.clone());
+                        }
+                        self.id = Some(resolved);
+                    }
+                }
+                None => {
+                    if self
+                        .id
+                        .as_ref()
+                        .is_some_and(|id| contains_custom(&id.0))
+                    {
+                        tag_match = false;
+                    } else {
+                        self.id = None;
+                    }
                 }
             }
         }
@@ -410,6 +828,12 @@ impl Tree {
         } else {
             *self = Self::new(borrowed);
             let borrowed = new.borrow_mut();
+            if let Some((resolved, true)) = self.id.as_ref().map(claim_fresh_id)
+            {
+                borrowed.set_id(resolved.clone());
+                self.id = Some(resolved);
+            }
+            reserve_trees(&self.children);
             borrowed.diff(self);
         }
     }
@@ -423,9 +847,28 @@ impl Tree {
     ) where
         Renderer: crate::Renderer,
     {
+        let _diff_ids = DiffIdsGuard::enter(self);
+        let new_ids: Vec<Option<Id>> =
+            new_children.iter().map(|c| c.borrow().id()).collect();
+        let is_named =
+            |id: &Option<Id>| matches!(id, Some(Id(Internal::Custom(_, _))));
+        for ((child, new), new_id) in self
+            .children
+            .iter_mut()
+            .zip(new_children.iter())
+            .zip(new_ids.iter())
+        {
+            if !is_named(&child.id)
+                && !is_named(new_id)
+                && child.tag != new.borrow().tag()
+            {
+                *child = Self::new(new.borrow());
+                reserve_tree(child);
+            }
+        }
         self.diff_children_custom(
             new_children,
-            new_children.iter().map(|c| c.borrow().id()).collect(),
+            new_ids,
             |tree, widget| {
                 let borrowed: &mut dyn Widget<_, _, _> = widget.borrow_mut();
 
@@ -447,6 +890,7 @@ impl Tree {
         diff: impl Fn(&mut Tree, &mut T),
         new_state: impl Fn(&T) -> Self,
     ) {
+        let _diff_ids = DiffIdsGuard::enter(self);
         // Most rows/columns have no named children. Preserve their vector
         // allocation and positional reconciliation without building an index.
         let is_named =
@@ -455,9 +899,17 @@ impl Tree {
             && !self.children.iter().any(|child| is_named(&child.id))
         {
             self.children.truncate(new_children.len());
+            let existing_len = self.children.len();
             self.children.extend(
-                new_children[self.children.len()..].iter().map(&new_state),
+                new_children[existing_len..].iter().map(&new_state),
             );
+            reserve_trees(&self.children[existing_len..]);
+            if existing_len > 1 && new_children.len() > 1 {
+                reserve_moved_old_children(
+                    &self.children[..existing_len],
+                    &new_ids,
+                );
+            }
             for (child, new) in self.children.iter_mut().zip(new_children) {
                 diff(child, new);
             }
@@ -478,22 +930,35 @@ impl Tree {
             }
         }
 
-        let mut ids = new_ids.into_iter();
         self.children = new_children
-            .iter_mut()
+            .iter()
             .enumerate()
             .map(|(index, new)| {
-                let previous = match ids.next().flatten() {
+                let new_id = new_ids.get(index).and_then(Option::as_ref);
+                let previous = match new_id {
                     Some(Id(Internal::Custom(_, name))) => named
                         .get_mut(name.as_ref())
                         .and_then(VecDeque::pop_front),
                     _ => positional.get_mut(index).and_then(Option::take),
                 };
-                let mut child = previous.unwrap_or_else(|| new_state(new));
-                diff(&mut child, new);
-                child
+                match previous {
+                    Some(child) => child,
+                    None => {
+                        let child = new_state(new);
+                        reserve_tree(&child);
+                        child
+                    }
+                }
             })
             .collect();
+
+        if new_children.len() > 1 {
+            reserve_moved_old_children(&self.children, &new_ids);
+        }
+
+        for (child, new) in self.children.iter_mut().zip(new_children) {
+            diff(child, new);
+        }
     }
 }
 
@@ -516,6 +981,7 @@ pub fn diff_children_custom_with_search<T>(
 
     if current_children.is_empty() {
         current_children.extend(new_children.iter().map(new_state));
+        reserve_trees(current_children);
         return;
     }
 
@@ -548,9 +1014,11 @@ pub fn diff_children_custom_with_search<T>(
         let last_maybe_changed = maybe_changed(current_children.len() - 1);
 
         if !first_maybe_changed && last_maybe_changed {
+            let existing_len = current_children.len();
             current_children.extend(
-                new_children[current_children.len()..].iter().map(new_state),
+                new_children[existing_len..].iter().map(new_state),
             );
+            reserve_trees(&current_children[existing_len..]);
         } else {
             let difference_index = if first_maybe_changed {
                 0
@@ -559,14 +1027,17 @@ pub fn diff_children_custom_with_search<T>(
                     .find(|&i| maybe_changed(i))
                     .unwrap_or(0)
             };
+            let inserted_len = new_children.len() - current_children.len();
 
             let _ = current_children.splice(
                 difference_index..difference_index,
-                new_children[difference_index
-                    ..difference_index
-                        + (new_children.len() - current_children.len())]
+                new_children[difference_index..difference_index + inserted_len]
                     .iter()
                     .map(new_state),
+            );
+            reserve_trees(
+                &current_children
+                    [difference_index..difference_index + inserted_len],
             );
         }
     }
@@ -791,5 +1262,778 @@ mod reconciliation_tests {
         assert_eq!(values(&tree), [1, 2]);
         reconcile(&mut tree, &[]);
         assert!(tree.children.is_empty());
+    }
+
+    struct TestRenderer;
+
+    impl crate::Renderer for TestRenderer {
+        fn start_layer(&mut self, _bounds: crate::Rectangle) {}
+        fn end_layer(&mut self) {}
+        fn start_transformation(
+            &mut self,
+            _transformation: crate::Transformation,
+        ) {
+        }
+        fn end_transformation(&mut self) {}
+        fn fill_quad(
+            &mut self,
+            _quad: crate::renderer::Quad,
+            _background: impl Into<crate::Background>,
+        ) {
+        }
+        fn reset(&mut self, _new_bounds: crate::Rectangle) {}
+        fn allocate_image(
+            &mut self,
+            _handle: &crate::image::Handle,
+            _callback: impl FnOnce(
+                Result<crate::image::Allocation, crate::image::Error>,
+            ) + Send
+            + 'static,
+        ) {
+        }
+    }
+
+    struct PopoverTag;
+    struct TooltipTag;
+    struct ButtonTag;
+    struct ScrollTag;
+    struct RowTag;
+
+    struct TestButton {
+        id: Id,
+    }
+
+    impl TestButton {
+        fn fresh() -> Self {
+            Self { id: Id::unique() }
+        }
+
+        fn with_id(id: Id) -> Self {
+            Self { id }
+        }
+    }
+
+    impl Widget<(), (), TestRenderer> for TestButton {
+        fn size(&self) -> crate::Size<crate::Length> {
+            crate::Size::new(crate::Length::Shrink, crate::Length::Shrink)
+        }
+
+        fn tag(&self) -> Tag {
+            Tag::of::<ButtonTag>()
+        }
+
+        fn state(&self) -> State {
+            State::new(0_u32)
+        }
+
+        fn id(&self) -> Option<Id> {
+            Some(self.id.clone())
+        }
+
+        fn set_id(&mut self, id: Id) {
+            self.id = id;
+        }
+
+        fn layout(
+            &mut self,
+            _tree: &mut Tree,
+            _renderer: &TestRenderer,
+            _limits: &crate::layout::Limits,
+        ) -> crate::layout::Node {
+            crate::layout::Node::new(crate::Size::ZERO)
+        }
+
+        fn draw(
+            &self,
+            _tree: &Tree,
+            _renderer: &mut TestRenderer,
+            _theme: &(),
+            _style: &crate::renderer::Style,
+            _layout: crate::Layout<'_>,
+            _cursor: crate::mouse::Cursor,
+            _viewport: &crate::Rectangle,
+        ) {
+        }
+    }
+
+    struct TestTooltip {
+        id: Id,
+        content: TestButton,
+    }
+
+    impl TestTooltip {
+        fn new(content: TestButton) -> Self {
+            Self {
+                id: Id::unique(),
+                content,
+            }
+        }
+    }
+
+    impl Widget<(), (), TestRenderer> for TestTooltip {
+        fn size(&self) -> crate::Size<crate::Length> {
+            crate::Size::new(crate::Length::Shrink, crate::Length::Shrink)
+        }
+
+        fn tag(&self) -> Tag {
+            Tag::of::<TooltipTag>()
+        }
+
+        fn state(&self) -> State {
+            State::new(0_u32)
+        }
+
+        fn id(&self) -> Option<Id> {
+            Some(self.id.clone())
+        }
+
+        fn set_id(&mut self, id: Id) {
+            self.id = id;
+        }
+
+        fn children(&self) -> Vec<Tree> {
+            vec![Tree::new(
+                &self.content as &dyn Widget<(), (), TestRenderer>,
+            )]
+        }
+
+        fn diff(&mut self, tree: &mut Tree) {
+            let mut children =
+                [&mut self.content as &mut dyn Widget<(), (), TestRenderer>];
+            tree.diff_children(&mut children);
+        }
+
+        fn layout(
+            &mut self,
+            _tree: &mut Tree,
+            _renderer: &TestRenderer,
+            _limits: &crate::layout::Limits,
+        ) -> crate::layout::Node {
+            crate::layout::Node::new(crate::Size::ZERO)
+        }
+
+        fn draw(
+            &self,
+            _tree: &Tree,
+            _renderer: &mut TestRenderer,
+            _theme: &(),
+            _style: &crate::renderer::Style,
+            _layout: crate::Layout<'_>,
+            _cursor: crate::mouse::Cursor,
+            _viewport: &crate::Rectangle,
+        ) {
+        }
+    }
+
+    struct TestPopover {
+        id: Id,
+    }
+
+    impl TestPopover {
+        fn fresh() -> Self {
+            Self { id: Id::unique() }
+        }
+    }
+
+    impl Widget<(), (), TestRenderer> for TestPopover {
+        fn size(&self) -> crate::Size<crate::Length> {
+            crate::Size::new(crate::Length::Shrink, crate::Length::Shrink)
+        }
+
+        fn tag(&self) -> Tag {
+            Tag::of::<PopoverTag>()
+        }
+
+        fn state(&self) -> State {
+            State::new(0_u32)
+        }
+
+        fn id(&self) -> Option<Id> {
+            Some(self.id.clone())
+        }
+
+        fn set_id(&mut self, id: Id) {
+            self.id = id;
+        }
+
+        fn layout(
+            &mut self,
+            _tree: &mut Tree,
+            _renderer: &TestRenderer,
+            _limits: &crate::layout::Limits,
+        ) -> crate::layout::Node {
+            crate::layout::Node::new(crate::Size::ZERO)
+        }
+
+        fn draw(
+            &self,
+            _tree: &Tree,
+            _renderer: &mut TestRenderer,
+            _theme: &(),
+            _style: &crate::renderer::Style,
+            _layout: crate::Layout<'_>,
+            _cursor: crate::mouse::Cursor,
+            _viewport: &crate::Rectangle,
+        ) {
+        }
+    }
+
+    struct TestScrollable {
+        id: Id,
+        scrollbar_id: Id,
+    }
+
+    impl TestScrollable {
+        fn with_id(id: Id) -> Self {
+            Self {
+                id,
+                scrollbar_id: Id::unique(),
+            }
+        }
+    }
+
+    impl Widget<(), (), TestRenderer> for TestScrollable {
+        fn size(&self) -> crate::Size<crate::Length> {
+            crate::Size::new(crate::Length::Shrink, crate::Length::Shrink)
+        }
+
+        fn tag(&self) -> Tag {
+            Tag::of::<ScrollTag>()
+        }
+
+        fn state(&self) -> State {
+            State::new(0_u32)
+        }
+
+        fn id(&self) -> Option<Id> {
+            Some(Id(Internal::Set(vec![
+                self.id.0.clone(),
+                self.scrollbar_id.0.clone(),
+            ])))
+        }
+
+        fn set_id(&mut self, id: Id) {
+            if let Id(Internal::Set(list)) = id
+                && list.len() == 2
+            {
+                self.id = Id(list[0].clone());
+                self.scrollbar_id = Id(list[1].clone());
+            }
+        }
+
+        fn layout(
+            &mut self,
+            _tree: &mut Tree,
+            _renderer: &TestRenderer,
+            _limits: &crate::layout::Limits,
+        ) -> crate::layout::Node {
+            crate::layout::Node::new(crate::Size::ZERO)
+        }
+
+        fn draw(
+            &self,
+            _tree: &Tree,
+            _renderer: &mut TestRenderer,
+            _theme: &(),
+            _style: &crate::renderer::Style,
+            _layout: crate::Layout<'_>,
+            _cursor: crate::mouse::Cursor,
+            _viewport: &crate::Rectangle,
+        ) {
+        }
+    }
+
+    enum RowItem {
+        Popover(TestPopover),
+        Tooltip(TestTooltip),
+        Scrollable(TestScrollable),
+    }
+
+    impl RowItem {
+        fn as_widget(&self) -> &dyn Widget<(), (), TestRenderer> {
+            match self {
+                Self::Popover(popover) => popover,
+                Self::Tooltip(tooltip) => tooltip,
+                Self::Scrollable(scrollable) => scrollable,
+            }
+        }
+
+        fn as_widget_mut(&mut self) -> &mut dyn Widget<(), (), TestRenderer> {
+            match self {
+                Self::Popover(popover) => popover,
+                Self::Tooltip(tooltip) => tooltip,
+                Self::Scrollable(scrollable) => scrollable,
+            }
+        }
+
+        fn tooltip_button_id(&self) -> &Id {
+            match self {
+                Self::Tooltip(tooltip) => &tooltip.content.id,
+                _ => panic!("expected tooltip item"),
+            }
+        }
+
+        fn tooltip_id(&self) -> &Id {
+            match self {
+                Self::Tooltip(tooltip) => &tooltip.id,
+                _ => panic!("expected tooltip item"),
+            }
+        }
+
+        fn scrollable_id(&self) -> &Id {
+            match self {
+                Self::Scrollable(scrollable) => &scrollable.id,
+                _ => panic!("expected scrollable item"),
+            }
+        }
+    }
+
+    struct TestRow {
+        children: Vec<RowItem>,
+    }
+
+    impl Widget<(), (), TestRenderer> for TestRow {
+        fn size(&self) -> crate::Size<crate::Length> {
+            crate::Size::new(crate::Length::Shrink, crate::Length::Shrink)
+        }
+
+        fn tag(&self) -> Tag {
+            Tag::of::<RowTag>()
+        }
+
+        fn children(&self) -> Vec<Tree> {
+            self.children
+                .iter()
+                .map(|child| Tree::new(child.as_widget()))
+                .collect()
+        }
+
+        fn diff(&mut self, tree: &mut Tree) {
+            let mut children: Vec<&mut dyn Widget<(), (), TestRenderer>> = self
+                .children
+                .iter_mut()
+                .map(RowItem::as_widget_mut)
+                .collect();
+            tree.diff_children(&mut children);
+        }
+
+        fn layout(
+            &mut self,
+            _tree: &mut Tree,
+            _renderer: &TestRenderer,
+            _limits: &crate::layout::Limits,
+        ) -> crate::layout::Node {
+            crate::layout::Node::new(crate::Size::ZERO)
+        }
+
+        fn draw(
+            &self,
+            _tree: &Tree,
+            _renderer: &mut TestRenderer,
+            _theme: &(),
+            _style: &crate::renderer::Style,
+            _layout: crate::Layout<'_>,
+            _cursor: crate::mouse::Cursor,
+            _viewport: &crate::Rectangle,
+        ) {
+        }
+    }
+
+    fn assert_tree_numeric_ids_unique(tree: &Tree) {
+        let mut seen = FxHashSet::default();
+        let mut stack = vec![tree];
+        while let Some(node) = stack.pop() {
+            if let Some(id) = &node.id {
+                for_each_numeric_id(&id.0, &mut |n| {
+                    assert!(
+                        seen.insert(n),
+                        "duplicate numeric widget ID {n} in state tree"
+                    );
+                });
+            }
+            stack.extend(node.children.iter());
+        }
+    }
+
+    #[test]
+    fn removing_leading_sibling_before_stored_unique_does_not_duplicate_ids() {
+        let stored = Id::unique();
+        let frame1 = TestRow {
+            children: vec![
+                RowItem::Popover(TestPopover::fresh()),
+                RowItem::Tooltip(TestTooltip::new(TestButton::with_id(
+                    stored.clone(),
+                ))),
+                RowItem::Tooltip(TestTooltip::new(TestButton::fresh())),
+            ],
+        };
+        let mut tree = Tree::new(&frame1 as &dyn Widget<(), (), TestRenderer>);
+
+        let neighbor_fresh = Id::unique();
+        let mut frame2 = TestRow {
+            children: vec![
+                RowItem::Tooltip(TestTooltip::new(TestButton::with_id(
+                    stored.clone(),
+                ))),
+                RowItem::Tooltip(TestTooltip::new(TestButton::with_id(
+                    neighbor_fresh.clone(),
+                ))),
+            ],
+        };
+        tree.diff(&mut frame2 as &mut dyn Widget<(), (), TestRenderer>);
+
+        assert_eq!(frame2.children[0].tooltip_button_id(), &stored);
+        assert_eq!(frame2.children[1].tooltip_button_id(), &neighbor_fresh);
+        assert_ne!(
+            frame2.children[0].tooltip_button_id(),
+            frame2.children[1].tooltip_button_id()
+        );
+        assert_eq!(tree.children[0].children[0].id, Some(stored));
+        assert_eq!(tree.children[1].children[0].id, Some(neighbor_fresh));
+        assert_tree_numeric_ids_unique(&tree);
+    }
+
+    #[test]
+    fn inserting_leading_sibling_before_stored_unique_preserves_owner_without_duplicates()
+    {
+        let stored = Id::unique();
+        let frame1 = TestRow {
+            children: vec![RowItem::Tooltip(TestTooltip::new(
+                TestButton::with_id(stored.clone()),
+            ))],
+        };
+        let mut tree = Tree::new(&frame1 as &dyn Widget<(), (), TestRenderer>);
+
+        let inserted_fresh = Id::unique();
+        let mut frame2 = TestRow {
+            children: vec![
+                RowItem::Tooltip(TestTooltip::new(TestButton::with_id(
+                    inserted_fresh.clone(),
+                ))),
+                RowItem::Tooltip(TestTooltip::new(TestButton::with_id(
+                    stored.clone(),
+                ))),
+            ],
+        };
+        tree.diff(&mut frame2 as &mut dyn Widget<(), (), TestRenderer>);
+
+        assert_eq!(frame2.children[0].tooltip_button_id(), &inserted_fresh);
+        assert_eq!(frame2.children[1].tooltip_button_id(), &stored);
+        assert_eq!(tree.children[0].children[0].id, Some(inserted_fresh));
+        assert_eq!(tree.children[1].children[0].id, Some(stored));
+        assert_tree_numeric_ids_unique(&tree);
+    }
+
+    #[test]
+    fn shifting_stored_unique_across_same_length_siblings_preserves_owner() {
+        let stored = Id::unique();
+        // Mismatched-tag later sibling becomes Tooltip(Button(stored)).
+        let frame1 = TestRow {
+            children: vec![
+                RowItem::Tooltip(TestTooltip::new(TestButton::with_id(
+                    stored.clone(),
+                ))),
+                RowItem::Popover(TestPopover::fresh()),
+            ],
+        };
+        let mut tree = Tree::new(&frame1 as &dyn Widget<(), (), TestRenderer>);
+        let fresh = Id::unique();
+        let mut frame2 = TestRow {
+            children: vec![
+                RowItem::Tooltip(TestTooltip::new(TestButton::with_id(
+                    fresh.clone(),
+                ))),
+                RowItem::Tooltip(TestTooltip::new(TestButton::with_id(
+                    stored.clone(),
+                ))),
+            ],
+        };
+        tree.diff(&mut frame2 as &mut dyn Widget<(), (), TestRenderer>);
+        assert_eq!(frame2.children[0].tooltip_button_id(), &fresh);
+        assert_eq!(frame2.children[1].tooltip_button_id(), &stored);
+        assert_tree_numeric_ids_unique(&tree);
+
+        // Moving stored left into an existing same-tag slot also keeps stored.
+        let fresh2 = Id::unique();
+        let mut frame3 = TestRow {
+            children: vec![
+                RowItem::Tooltip(TestTooltip::new(TestButton::with_id(
+                    stored.clone(),
+                ))),
+                RowItem::Tooltip(TestTooltip::new(TestButton::with_id(
+                    fresh2.clone(),
+                ))),
+            ],
+        };
+        tree.diff(&mut frame3 as &mut dyn Widget<(), (), TestRenderer>);
+        assert_eq!(frame3.children[0].tooltip_button_id(), &stored);
+        assert_eq!(frame3.children[1].tooltip_button_id(), &fresh2);
+        assert_tree_numeric_ids_unique(&tree);
+    }
+
+    #[test]
+    fn wrapped_custom_widget_moving_out_never_stamps_custom_onto_anonymous_neighbor()
+    {
+        for extract_named in [false, true] {
+            NAMED.with(|named| named.borrow_mut().clear());
+            let frame1 = TestRow {
+                children: vec![
+                    RowItem::Popover(TestPopover::fresh()),
+                    RowItem::Tooltip(TestTooltip::new(TestButton::with_id(
+                        Id::new("wrapped-action"),
+                    ))),
+                    RowItem::Tooltip(TestTooltip::new(TestButton::fresh())),
+                ],
+            };
+            let mut tree =
+                Tree::new(&frame1 as &dyn Widget<(), (), TestRenderer>);
+            if extract_named {
+                NAMED.with(|named| *named.borrow_mut() = tree.take_all_named());
+            }
+
+            let mut frame2 = TestRow {
+                children: vec![
+                    RowItem::Tooltip(TestTooltip::new(TestButton::with_id(
+                        Id::new("wrapped-action"),
+                    ))),
+                    RowItem::Tooltip(TestTooltip::new(TestButton::fresh())),
+                ],
+            };
+            tree.diff(&mut frame2 as &mut dyn Widget<(), (), TestRenderer>);
+            NAMED.with(|named| named.borrow_mut().clear());
+
+            assert!(matches!(
+                frame2.children[0].tooltip_button_id(),
+                Id(Internal::Custom(_, name)) if name == "wrapped-action"
+            ));
+            assert!(matches!(
+                frame2.children[1].tooltip_button_id(),
+                Id(Internal::Unique(_))
+            ));
+            assert!(matches!(
+                tree.children[1].children[0].id,
+                Some(Id(Internal::Unique(_)))
+            ));
+            assert_tree_numeric_ids_unique(&tree);
+
+            // Subsequent take_all_named must see only one "wrapped-action".
+            let extracted = tree.take_all_named();
+            assert_eq!(extracted.len(), 1);
+            assert!(extracted.contains_key("wrapped-action"));
+        }
+    }
+
+    #[test]
+    fn anonymous_widgets_preserve_stable_unique_ids_across_unchanged_frames() {
+        let frame1 = TestRow {
+            children: vec![
+                RowItem::Tooltip(TestTooltip::new(TestButton::fresh())),
+                RowItem::Tooltip(TestTooltip::new(TestButton::fresh())),
+            ],
+        };
+        let expected_tip_0 = frame1.children[0].tooltip_id().clone();
+        let expected_btn_0 = frame1.children[0].tooltip_button_id().clone();
+        let expected_tip_1 = frame1.children[1].tooltip_id().clone();
+        let expected_btn_1 = frame1.children[1].tooltip_button_id().clone();
+
+        let mut tree = Tree::new(&frame1 as &dyn Widget<(), (), TestRenderer>);
+        let mut frame2 = TestRow {
+            children: vec![
+                RowItem::Tooltip(TestTooltip::new(TestButton::fresh())),
+                RowItem::Tooltip(TestTooltip::new(TestButton::fresh())),
+            ],
+        };
+        tree.diff(&mut frame2 as &mut dyn Widget<(), (), TestRenderer>);
+
+        assert_eq!(frame2.children[0].tooltip_id(), &expected_tip_0);
+        assert_eq!(frame2.children[0].tooltip_button_id(), &expected_btn_0);
+        assert_eq!(frame2.children[1].tooltip_id(), &expected_tip_1);
+        assert_eq!(frame2.children[1].tooltip_button_id(), &expected_btn_1);
+        assert_tree_numeric_ids_unique(&tree);
+    }
+
+    #[test]
+    fn set_ids_do_not_duplicate_stored_unique_or_leak_custom_onto_anonymous_sibling()
+    {
+        let stored_scroll = Id::unique();
+        let frame1 = TestRow {
+            children: vec![
+                RowItem::Popover(TestPopover::fresh()),
+                RowItem::Scrollable(TestScrollable::with_id(
+                    stored_scroll.clone(),
+                )),
+                RowItem::Scrollable(TestScrollable::with_id(Id::new(
+                    "named-scroll",
+                ))),
+                RowItem::Scrollable(TestScrollable::with_id(Id::unique())),
+            ],
+        };
+        let mut tree = Tree::new(&frame1 as &dyn Widget<(), (), TestRenderer>);
+
+        let mut frame2 = TestRow {
+            children: vec![
+                RowItem::Scrollable(TestScrollable::with_id(
+                    stored_scroll.clone(),
+                )),
+                RowItem::Scrollable(TestScrollable::with_id(Id::new(
+                    "named-scroll",
+                ))),
+                RowItem::Scrollable(TestScrollable::with_id(Id::unique())),
+            ],
+        };
+        tree.diff(&mut frame2 as &mut dyn Widget<(), (), TestRenderer>);
+
+        assert_eq!(frame2.children[0].scrollable_id(), &stored_scroll);
+        assert!(matches!(
+            frame2.children[1].scrollable_id(),
+            Id(Internal::Custom(_, name)) if name == "named-scroll"
+        ));
+        assert!(matches!(
+            frame2.children[2].scrollable_id(),
+            Id(Internal::Unique(_))
+        ));
+        assert_ne!(
+            frame2.children[2].scrollable_id(),
+            &stored_scroll
+        );
+        assert_tree_numeric_ids_unique(&tree);
+    }
+
+    struct IdlessTooltipTag;
+
+    /// Matches `iced_widget::Tooltip`, which returns `None` from `Widget::id()`
+    /// while wrapping a child button carrying an `Id`.
+    struct IdlessTooltip {
+        content: TestButton,
+    }
+
+    impl IdlessTooltip {
+        fn new(content: TestButton) -> Self {
+            Self { content }
+        }
+    }
+
+    impl Widget<(), (), TestRenderer> for IdlessTooltip {
+        fn size(&self) -> crate::Size<crate::Length> {
+            crate::Size::new(crate::Length::Shrink, crate::Length::Shrink)
+        }
+
+        fn tag(&self) -> Tag {
+            Tag::of::<IdlessTooltipTag>()
+        }
+
+        fn state(&self) -> State {
+            State::new(0_u32)
+        }
+
+        fn children(&self) -> Vec<Tree> {
+            vec![Tree::new(
+                &self.content as &dyn Widget<(), (), TestRenderer>,
+            )]
+        }
+
+        fn diff(&mut self, tree: &mut Tree) {
+            let mut children =
+                [&mut self.content as &mut dyn Widget<(), (), TestRenderer>];
+            tree.diff_children(&mut children);
+        }
+
+        fn layout(
+            &mut self,
+            _tree: &mut Tree,
+            _renderer: &TestRenderer,
+            _limits: &crate::layout::Limits,
+        ) -> crate::layout::Node {
+            crate::layout::Node::new(crate::Size::ZERO)
+        }
+
+        fn draw(
+            &self,
+            _tree: &Tree,
+            _renderer: &mut TestRenderer,
+            _theme: &(),
+            _style: &crate::renderer::Style,
+            _layout: crate::Layout<'_>,
+            _cursor: crate::mouse::Cursor,
+            _viewport: &crate::Rectangle,
+        ) {
+        }
+    }
+
+    #[test]
+    fn prepending_before_two_same_tag_wrapped_siblings_prevents_duplicates() {
+        let stored = Id::unique();
+        let frame1 = TestRow {
+            children: vec![
+                RowItem::Tooltip(TestTooltip::new(TestButton::with_id(
+                    stored.clone(),
+                ))),
+                RowItem::Tooltip(TestTooltip::new(TestButton::fresh())),
+            ],
+        };
+        let mut tree = Tree::new(&frame1 as &dyn Widget<(), (), TestRenderer>);
+
+        let mut frame2 = TestRow {
+            children: vec![
+                RowItem::Tooltip(TestTooltip::new(TestButton::fresh())),
+                RowItem::Tooltip(TestTooltip::new(TestButton::with_id(
+                    stored.clone(),
+                ))),
+                RowItem::Tooltip(TestTooltip::new(TestButton::fresh())),
+            ],
+        };
+        tree.diff(&mut frame2 as &mut dyn Widget<(), (), TestRenderer>);
+
+        let ids: FxHashSet<&Id> = frame2
+            .children
+            .iter()
+            .map(RowItem::tooltip_button_id)
+            .collect();
+        assert_eq!(ids.len(), 3, "every wrapped button must have a distinct ID");
+        assert_tree_numeric_ids_unique(&tree);
+    }
+
+    #[test]
+    fn direct_diff_children_and_idless_wrapper_prevent_duplicate_ids() {
+        // Exercises direct `Tree::diff_children` outside an enclosing
+        // `Tree::diff` (e.g. widgets that reconcile children in `layout()`)
+        // with an ID-less wrapper (`Widget::id() == None`), matching
+        // `iced_widget::Tooltip`.
+        let stored = Id::unique();
+        let mut tree = Tree::empty();
+        let mut pop = TestPopover::fresh();
+        let mut tip1 = IdlessTooltip::new(TestButton::with_id(stored.clone()));
+        let mut tip2 = IdlessTooltip::new(TestButton::fresh());
+        let mut frame1: Vec<&mut dyn Widget<(), (), TestRenderer>> =
+            vec![&mut pop, &mut tip1, &mut tip2];
+        tree.diff_children(&mut frame1);
+
+        // Leading mismatched-tag removal preserves stored owner with no dupes.
+        let neighbor = Id::unique();
+        let mut next1 = IdlessTooltip::new(TestButton::with_id(stored.clone()));
+        let mut next2 =
+            IdlessTooltip::new(TestButton::with_id(neighbor.clone()));
+        let mut frame2: Vec<&mut dyn Widget<(), (), TestRenderer>> =
+            vec![&mut next1, &mut next2];
+        tree.diff_children(&mut frame2);
+
+        assert_eq!(next1.content.id, stored);
+        assert_eq!(next2.content.id, neighbor);
+        assert_tree_numeric_ids_unique(&tree);
+
+        // Prepending before two same-tag ID-less wrappers prevents duplicates.
+        let mut p1 = IdlessTooltip::new(TestButton::fresh());
+        let mut p2 = IdlessTooltip::new(TestButton::with_id(stored.clone()));
+        let mut p3 = IdlessTooltip::new(TestButton::fresh());
+        let mut frame3: Vec<&mut dyn Widget<(), (), TestRenderer>> =
+            vec![&mut p1, &mut p2, &mut p3];
+        tree.diff_children(&mut frame3);
+
+        let ids: FxHashSet<&Id> =
+            [&p1.content.id, &p2.content.id, &p3.content.id]
+                .into_iter()
+                .collect();
+        assert_eq!(ids.len(), 3);
+        assert_tree_numeric_ids_unique(&tree);
     }
 }

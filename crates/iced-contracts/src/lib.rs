@@ -1123,3 +1123,468 @@ mod isolated_subtree_primitives {
         assert!(!clean);
     }
 }
+
+/// Positional sibling shifts must never stamp a stored `Id::unique()` or a
+/// departed `Internal::Custom` ID onto a neighboring widget in the same frame.
+#[cfg(test)]
+mod sibling_shift_identity {
+    use iced_core::id::{Id, Internal};
+    use iced_core::widget::{
+        Tree,
+        tree::{NAMED, State, Tag},
+    };
+    use iced_core::{Layout, Length, Rectangle, Size, Widget, layout, mouse, renderer};
+    use std::collections::HashSet;
+
+    enum Renderer {}
+
+    impl renderer::Renderer for Renderer {
+        fn start_layer(&mut self, _: Rectangle) {
+            match *self {}
+        }
+
+        fn end_layer(&mut self) {}
+
+        fn start_transformation(&mut self, _: iced_core::Transformation) {
+            match *self {}
+        }
+
+        fn end_transformation(&mut self) {}
+
+        fn fill_quad(&mut self, _: renderer::Quad, _: impl Into<iced_core::Background>) {
+            match *self {}
+        }
+
+        fn reset(&mut self, _: Rectangle) {
+            match *self {}
+        }
+
+        fn allocate_image(
+            &mut self,
+            _: &iced_core::image::Handle,
+            _: impl FnOnce(Result<iced_core::image::Allocation, iced_core::image::Error>)
+            + Send
+            + 'static,
+        ) {
+            match *self {}
+        }
+    }
+
+    struct PopoverTag;
+    struct TooltipTag;
+    struct ButtonTag;
+    struct RowTag;
+
+    struct Button {
+        id: Id,
+    }
+
+    impl Button {
+        fn fresh() -> Self {
+            Self { id: Id::unique() }
+        }
+
+        fn with_id(id: Id) -> Self {
+            Self { id }
+        }
+    }
+
+    impl Widget<(), (), Renderer> for Button {
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Shrink, Length::Shrink)
+        }
+
+        fn tag(&self) -> Tag {
+            Tag::of::<ButtonTag>()
+        }
+
+        fn state(&self) -> State {
+            State::new(0_u32)
+        }
+
+        fn id(&self) -> Option<Id> {
+            Some(self.id.clone())
+        }
+
+        fn set_id(&mut self, id: Id) {
+            self.id = id;
+        }
+
+        fn layout(&mut self, _: &mut Tree, _: &Renderer, _: &layout::Limits) -> layout::Node {
+            layout::Node::new(Size::ZERO)
+        }
+
+        fn draw(
+            &self,
+            _: &Tree,
+            _: &mut Renderer,
+            _: &(),
+            _: &renderer::Style,
+            _: Layout<'_>,
+            _: mouse::Cursor,
+            _: &Rectangle,
+        ) {
+        }
+    }
+
+    struct Tooltip {
+        id: Id,
+        content: Button,
+    }
+
+    impl Tooltip {
+        fn new(content: Button) -> Self {
+            Self {
+                id: Id::unique(),
+                content,
+            }
+        }
+    }
+
+    impl Widget<(), (), Renderer> for Tooltip {
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Shrink, Length::Shrink)
+        }
+
+        fn tag(&self) -> Tag {
+            Tag::of::<TooltipTag>()
+        }
+
+        fn state(&self) -> State {
+            State::new(0_u32)
+        }
+
+        fn id(&self) -> Option<Id> {
+            Some(self.id.clone())
+        }
+
+        fn set_id(&mut self, id: Id) {
+            self.id = id;
+        }
+
+        fn children(&self) -> Vec<Tree> {
+            vec![Tree::new(&self.content as &dyn Widget<(), (), Renderer>)]
+        }
+
+        fn diff(&mut self, tree: &mut Tree) {
+            let mut children = [&mut self.content as &mut dyn Widget<(), (), Renderer>];
+            tree.diff_children(&mut children);
+        }
+
+        fn layout(&mut self, _: &mut Tree, _: &Renderer, _: &layout::Limits) -> layout::Node {
+            layout::Node::new(Size::ZERO)
+        }
+
+        fn draw(
+            &self,
+            _: &Tree,
+            _: &mut Renderer,
+            _: &(),
+            _: &renderer::Style,
+            _: Layout<'_>,
+            _: mouse::Cursor,
+            _: &Rectangle,
+        ) {
+        }
+    }
+
+    struct Popover {
+        id: Id,
+    }
+
+    impl Popover {
+        fn fresh() -> Self {
+            Self { id: Id::unique() }
+        }
+    }
+
+    impl Widget<(), (), Renderer> for Popover {
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Shrink, Length::Shrink)
+        }
+
+        fn tag(&self) -> Tag {
+            Tag::of::<PopoverTag>()
+        }
+
+        fn state(&self) -> State {
+            State::new(0_u32)
+        }
+
+        fn id(&self) -> Option<Id> {
+            Some(self.id.clone())
+        }
+
+        fn set_id(&mut self, id: Id) {
+            self.id = id;
+        }
+
+        fn layout(&mut self, _: &mut Tree, _: &Renderer, _: &layout::Limits) -> layout::Node {
+            layout::Node::new(Size::ZERO)
+        }
+
+        fn draw(
+            &self,
+            _: &Tree,
+            _: &mut Renderer,
+            _: &(),
+            _: &renderer::Style,
+            _: Layout<'_>,
+            _: mouse::Cursor,
+            _: &Rectangle,
+        ) {
+        }
+    }
+
+    enum Item {
+        Popover(Popover),
+        Tooltip(Tooltip),
+    }
+
+    impl Item {
+        fn as_widget(&self) -> &dyn Widget<(), (), Renderer> {
+            match self {
+                Self::Popover(popover) => popover,
+                Self::Tooltip(tooltip) => tooltip,
+            }
+        }
+
+        fn as_widget_mut(&mut self) -> &mut dyn Widget<(), (), Renderer> {
+            match self {
+                Self::Popover(popover) => popover,
+                Self::Tooltip(tooltip) => tooltip,
+            }
+        }
+
+        fn button_id(&self) -> &Id {
+            match self {
+                Self::Tooltip(tooltip) => &tooltip.content.id,
+                Self::Popover(_) => panic!("expected tooltip item"),
+            }
+        }
+
+        fn tooltip_id(&self) -> &Id {
+            match self {
+                Self::Tooltip(tooltip) => &tooltip.id,
+                Self::Popover(_) => panic!("expected tooltip item"),
+            }
+        }
+    }
+
+    struct Row {
+        children: Vec<Item>,
+    }
+
+    impl Widget<(), (), Renderer> for Row {
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Shrink, Length::Shrink)
+        }
+
+        fn tag(&self) -> Tag {
+            Tag::of::<RowTag>()
+        }
+
+        fn children(&self) -> Vec<Tree> {
+            self.children
+                .iter()
+                .map(|child| Tree::new(child.as_widget()))
+                .collect()
+        }
+
+        fn diff(&mut self, tree: &mut Tree) {
+            let mut children: Vec<&mut dyn Widget<(), (), Renderer>> =
+                self.children.iter_mut().map(Item::as_widget_mut).collect();
+            tree.diff_children(&mut children);
+        }
+
+        fn layout(&mut self, _: &mut Tree, _: &Renderer, _: &layout::Limits) -> layout::Node {
+            layout::Node::new(Size::ZERO)
+        }
+
+        fn draw(
+            &self,
+            _: &Tree,
+            _: &mut Renderer,
+            _: &(),
+            _: &renderer::Style,
+            _: Layout<'_>,
+            _: mouse::Cursor,
+            _: &Rectangle,
+        ) {
+        }
+    }
+
+    fn collect_numeric(internal: &Internal, seen: &mut HashSet<u64>) {
+        match internal {
+            Internal::Unique(n) | Internal::Custom(n, _) => {
+                assert!(seen.insert(*n), "duplicate numeric widget ID {n}");
+            }
+            Internal::Set(items) => {
+                for item in items {
+                    collect_numeric(item, seen);
+                }
+            }
+        }
+    }
+
+    fn assert_unique_tree_ids(tree: &Tree) {
+        let mut seen = HashSet::new();
+        let mut stack = vec![tree];
+        while let Some(node) = stack.pop() {
+            if let Some(id) = &node.id {
+                collect_numeric(&id.0, &mut seen);
+            }
+            stack.extend(node.children.iter());
+        }
+    }
+
+    #[test]
+    fn removing_leading_sibling_before_stored_unique_never_duplicates_ids() {
+        let stored = Id::unique();
+        let frame1 = Row {
+            children: vec![
+                Item::Popover(Popover::fresh()),
+                Item::Tooltip(Tooltip::new(Button::with_id(stored.clone()))),
+                Item::Tooltip(Tooltip::new(Button::fresh())),
+            ],
+        };
+        let mut tree = Tree::new(&frame1 as &dyn Widget<(), (), Renderer>);
+
+        let neighbor = Id::unique();
+        let mut frame2 = Row {
+            children: vec![
+                Item::Tooltip(Tooltip::new(Button::with_id(stored.clone()))),
+                Item::Tooltip(Tooltip::new(Button::with_id(neighbor.clone()))),
+            ],
+        };
+        tree.diff(&mut frame2 as &mut dyn Widget<(), (), Renderer>);
+
+        assert_eq!(frame2.children[0].button_id(), &stored);
+        assert_eq!(frame2.children[1].button_id(), &neighbor);
+        assert_unique_tree_ids(&tree);
+    }
+
+    #[test]
+    fn inserting_leading_sibling_before_stored_unique_preserves_owner() {
+        let stored = Id::unique();
+        let frame1 = Row {
+            children: vec![Item::Tooltip(Tooltip::new(Button::with_id(stored.clone())))],
+        };
+        let mut tree = Tree::new(&frame1 as &dyn Widget<(), (), Renderer>);
+
+        let inserted = Id::unique();
+        let mut frame2 = Row {
+            children: vec![
+                Item::Tooltip(Tooltip::new(Button::with_id(inserted.clone()))),
+                Item::Tooltip(Tooltip::new(Button::with_id(stored.clone()))),
+            ],
+        };
+        tree.diff(&mut frame2 as &mut dyn Widget<(), (), Renderer>);
+
+        assert_eq!(frame2.children[0].button_id(), &inserted);
+        assert_eq!(frame2.children[1].button_id(), &stored);
+        assert_unique_tree_ids(&tree);
+    }
+
+    struct NamedReset;
+
+    impl NamedReset {
+        fn new() -> Self {
+            NAMED.with(|named| named.borrow_mut().clear());
+            Self
+        }
+    }
+
+    impl Drop for NamedReset {
+        fn drop(&mut self) {
+            NAMED.with(|named| named.borrow_mut().clear());
+        }
+    }
+
+    #[test]
+    fn wrapped_custom_moving_out_does_not_stamp_custom_onto_anonymous_sibling() {
+        let _reset = NamedReset::new();
+        let frame1 = Row {
+            children: vec![
+                Item::Popover(Popover::fresh()),
+                Item::Tooltip(Tooltip::new(Button::with_id(Id::new("action")))),
+                Item::Tooltip(Tooltip::new(Button::fresh())),
+            ],
+        };
+        let mut tree = Tree::new(&frame1 as &dyn Widget<(), (), Renderer>);
+        NAMED.with(|named| *named.borrow_mut() = tree.take_all_named());
+
+        let mut frame2 = Row {
+            children: vec![
+                Item::Tooltip(Tooltip::new(Button::with_id(Id::new("action")))),
+                Item::Tooltip(Tooltip::new(Button::fresh())),
+            ],
+        };
+        tree.diff(&mut frame2 as &mut dyn Widget<(), (), Renderer>);
+
+        assert!(matches!(
+            frame2.children[0].button_id(),
+            Id(Internal::Custom(_, name)) if name == "action"
+        ));
+        assert!(matches!(
+            frame2.children[1].button_id(),
+            Id(Internal::Unique(_))
+        ));
+        assert_unique_tree_ids(&tree);
+        assert_eq!(tree.take_all_named().len(), 1);
+    }
+
+    #[test]
+    fn prepending_before_two_same_tag_wrapped_siblings_prevents_duplicates() {
+        let stored = Id::unique();
+        let frame1 = Row {
+            children: vec![
+                Item::Tooltip(Tooltip::new(Button::with_id(stored.clone()))),
+                Item::Tooltip(Tooltip::new(Button::fresh())),
+            ],
+        };
+        let mut tree = Tree::new(&frame1 as &dyn Widget<(), (), Renderer>);
+
+        let mut frame2 = Row {
+            children: vec![
+                Item::Tooltip(Tooltip::new(Button::fresh())),
+                Item::Tooltip(Tooltip::new(Button::with_id(stored.clone()))),
+                Item::Tooltip(Tooltip::new(Button::fresh())),
+            ],
+        };
+        tree.diff(&mut frame2 as &mut dyn Widget<(), (), Renderer>);
+
+        let ids: HashSet<&Id> = frame2.children.iter().map(Item::button_id).collect();
+        assert_eq!(ids.len(), 3);
+        assert_unique_tree_ids(&tree);
+    }
+
+    #[test]
+    fn anonymous_siblings_keep_stable_unique_ids_across_unchanged_frames() {
+        let frame1 = Row {
+            children: vec![
+                Item::Tooltip(Tooltip::new(Button::fresh())),
+                Item::Tooltip(Tooltip::new(Button::fresh())),
+            ],
+        };
+        let tip0 = frame1.children[0].tooltip_id().clone();
+        let btn0 = frame1.children[0].button_id().clone();
+        let tip1 = frame1.children[1].tooltip_id().clone();
+        let btn1 = frame1.children[1].button_id().clone();
+
+        let mut tree = Tree::new(&frame1 as &dyn Widget<(), (), Renderer>);
+        let mut frame2 = Row {
+            children: vec![
+                Item::Tooltip(Tooltip::new(Button::fresh())),
+                Item::Tooltip(Tooltip::new(Button::fresh())),
+            ],
+        };
+        tree.diff(&mut frame2 as &mut dyn Widget<(), (), Renderer>);
+
+        assert_eq!(frame2.children[0].tooltip_id(), &tip0);
+        assert_eq!(frame2.children[0].button_id(), &btn0);
+        assert_eq!(frame2.children[1].tooltip_id(), &tip1);
+        assert_eq!(frame2.children[1].button_id(), &btn1);
+        assert_unique_tree_ids(&tree);
+    }
+}
