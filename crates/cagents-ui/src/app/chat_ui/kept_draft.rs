@@ -500,6 +500,12 @@ impl Cagents {
         card: CardId,
         terminal: &TerminalSession,
     ) {
+        // A message on its way back is kept with the queue that lists it. One
+        // the provider has let go of is only here.
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
+            let last = runtime.latest_snapshot();
+            runtime.settle_recalls(&last);
+        }
         // A message written in a draft goes with the conversation that was
         // started from it, though this window never saw it as a chat.
         let started = self

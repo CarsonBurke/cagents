@@ -186,6 +186,7 @@ mod disclosure;
 mod edits;
 mod failed_reply;
 mod failure;
+mod field_value;
 mod file_suggestions;
 mod filed_turn;
 mod find_navigation;
@@ -196,6 +197,7 @@ pub(super) mod images;
 mod kept_draft;
 pub(in crate::app) mod limit_wait;
 mod reported_reset;
+use field_value::FieldValue;
 use kept_draft::ConfirmedLoss;
 pub(super) use kept_draft::KeptWork;
 use revised::Revised;
@@ -564,6 +566,7 @@ mod draft_start;
 mod lifecycle;
 mod runtime;
 mod unsent_answers;
+use account_routing::MenuKey;
 pub use action::{Action, AnswerContext, AnswerSubmission, CapacityRouteOutcome};
 
 /// Why the daemon does not host a pane's conversation yet; see
@@ -1600,6 +1603,16 @@ impl State {
         }
         self
     }
+    /// Settles what is saved of `card`'s queue against the one its chat ended
+    /// with; see [`SavedQueue::settle`].
+    fn settle_waiting(&mut self, card: CardId, named: impl Fn(&str) -> bool) {
+        if let Some(queue) = self.waiting.get_mut(&card) {
+            queue.settle(named);
+            if queue.messages.is_empty() {
+                self.waiting.remove(&card);
+            }
+        }
+    }
     pub(super) fn with_draft_models(mut self, models: HashMap<CardId, ChatDraftModel>) -> Self {
         self.draft_models = models;
         self
@@ -1628,7 +1641,7 @@ impl State {
     /// is gone, so this holds nothing the reader is looking at; only work that
     /// replaces the daemon or the process hearing its answer waits for it.
     /// A stop parked while its computer is away waits for nothing here: it
-    /// is saved, and the next window resumes it.
+    /// is saved, and the next window offers it again.
     pub(super) fn closing_in_background(&self) -> bool {
         self.background_closes
             .values()
@@ -4734,8 +4747,9 @@ pub(super) struct Runtime {
     /// last said.
     keyboard_card: Option<(u64, request_keys::CardFocus)>,
     /// Until when the composer ignores Enter and Escape: see
-    /// [`request_keys::SECOND_PRESS`].
-    composer_rests: std::cell::Cell<Option<Instant>>,
+    /// [`request_keys::SECOND_PRESS`]. With the count of the pointer's presses
+    /// then, as the next press ends it sooner.
+    composer_rests: std::cell::Cell<Option<(Instant, u64)>>,
     commands: commands::Commands,
     next_command: u64,
     disconnected: bool,
@@ -4937,6 +4951,8 @@ pub(super) const PERMISSION_PICKER_CONTROL: &str = "chat-permission-picker";
 pub(super) const PERMISSION_RESOLVE_CONTROL: &str = "chat-permission-resolve";
 /// The `+` menu's search field.
 pub(super) const COMPOSER_SEARCH: &str = "chat-actions-search";
+/// What the open `+` menu, or its fork chooser, holds.
+const COMPOSER_MENU: &str = "chat-actions-menu";
 /// The way from the fork chooser back to the `+` menu.
 const FORK_BACK_CONTROL: &str = "chat-fork-back";
 /// The permission mode in which a provider plans before it changes anything.
@@ -5117,7 +5133,7 @@ fn succession_root(session: &chat::Session) -> TerminalId {
 }
 
 fn return_terminal(session: &chat::Session) -> Result<TerminalSession, String> {
-    session.launch.session_id.as_ref().ok_or_else(|| "This chat can't go back to a terminal yet: its agent hasn't said which chat to resume. Try again in a moment.".to_owned())?;
+    session.launch.session_id.as_ref().ok_or_else(|| "This chat can't open in a terminal yet: its agent hasn't said which chat to resume. Try again in a moment.".to_owned())?;
     if session.launch.provider == Provider::Codex
         && let Some(source) = &session.terminal
         && source.continuity.live_proof().is_some()
@@ -5127,7 +5143,7 @@ fn return_terminal(session: &chat::Session) -> Result<TerminalSession, String> {
     let recipe = session
         .launch
         .terminal_recipe()
-        .ok_or_else(|| "Can't return this chat to a terminal: cagents couldn't build a command that resumes exactly this chat.".to_owned())?;
+        .ok_or_else(|| "Can't open this chat in a terminal: cagents couldn't build a command that resumes exactly this chat.".to_owned())?;
     let id = TerminalId::new();
     let mut terminal = session
         .terminal
@@ -5374,7 +5390,7 @@ fn local_return_launch(
             recipe.arguments = interactive;
         }
         let mut recipe = crate::model::agent_recovery::fresh_recipe(&recipe)
-            .ok_or_else(|| "Can't return this chat to a terminal: cagents couldn't build a command that starts the agent's CLI.".to_owned())?;
+            .ok_or_else(|| "Can't open this chat in a terminal: cagents couldn't build a command that starts the agent's CLI.".to_owned())?;
         chat::apply_terminal_permission_mode(&mut recipe, session.launch.provider, mode)?;
         return Ok(recipe);
     }
@@ -5470,4 +5486,12 @@ thread_local! { static REPORT_COLLAPSE_VISITS: std::cell::Cell<usize> = const { 
 #[cfg(test)]
 pub(super) fn report_collapse_visits() -> usize {
     REPORT_COLLAPSE_VISITS.with(std::cell::Cell::get)
+}
+#[cfg(test)]
+thread_local! { static TRANSCRIPT_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+/// How many times chats on this thread passed over their whole transcript to
+/// prepare its messages.
+#[cfg(test)]
+fn transcript_passes() -> usize {
+    TRANSCRIPT_PASSES.with(std::cell::Cell::get)
 }

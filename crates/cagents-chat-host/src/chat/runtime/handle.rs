@@ -1,6 +1,8 @@
 //! One handle for a daemon-local actor or its authenticated retained owner.
 use super::retained_actor::journal::OutboxEntry;
-use super::retained_actor::transport::{ActorIdentity, RemoteActor, WeakRemote};
+use super::retained_actor::transport::{
+    ActorIdentity, RemoteActor, RetirementUnconfirmed, WeakRemote,
+};
 use super::{
     CourierEntry, IdleCloseOutcome, LocalHandle, Rejection, Store, TitleUnavailable, TurnState,
     Update, UpdateReadiness, UpgradeRestoreQueueBudget,
@@ -769,6 +771,14 @@ impl Handle {
             Owner::Remote(remote) => remote.observe_next_update(),
         }
     }
+    /// Counts generations on from `generation`, the last that the actor this
+    /// one replaces reached, so a window that followed that one takes what
+    /// this one says for newer. A helper counts its own.
+    pub fn continue_from(&self, generation: u64) {
+        if let Owner::Local(local) = &self.0 {
+            local.continue_from(generation);
+        }
+    }
     /// Answer a changed files query from the cached edit metadata. Only
     /// [`Command::queries_file_changes`] commands are queries.
     pub fn file_query(&self, command: &Command) -> Result<chat::FileChangeReply, ReadFailure> {
@@ -925,14 +935,16 @@ impl Handle {
         self.provider_state() == ProviderState::Parked
     }
 
+    /// Whether the provider, if it is idle, was asked to end and leave its chat
+    /// paused. Where its helper didn't answer, the caller decides who waits.
     pub fn try_retire_idle_provider(
         &self,
         generation: u64,
         detached: crate::daemon::owned_children::DetachedWork,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, RetirementUnconfirmed> {
         match &self.0 {
             Owner::Remote(remote) => remote.try_retire_idle_provider(generation, detached),
-            Owner::Local(local) => local.try_retire_idle_provider(generation, detached),
+            Owner::Local(local) => Ok(local.try_retire_idle_provider(generation, detached)?),
         }
     }
     pub fn usage(&self) -> chat::Usage {
@@ -1316,6 +1328,33 @@ impl Handle {
             Owner::Remote(remote) => remote
                 .snapshot(None)
                 .and_then(|snapshot| snapshot.permission_mode),
+        }
+    }
+
+    /// The permission mode the person chose last, where the provider stopped
+    /// without having shown it.
+    pub fn unanswered_permission_mode(&self) -> Option<String> {
+        match &self.0 {
+            Owner::Local(local) => local.unanswered_permission_mode(),
+            Owner::Remote(_) => None,
+        }
+    }
+
+    /// Whether the chat ended without cagents asking it to. Also true where it
+    /// only lost its connection, and the server still runs.
+    pub fn ended_by_itself(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => local.ended_by_itself(),
+            Owner::Remote(_) => false,
+        }
+    }
+
+    /// Whether a server that ended by itself may have left work that starts as
+    /// soon as the conversation is open again.
+    pub fn may_begin_when_reopened(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => local.may_begin_when_reopened(),
+            Owner::Remote(_) => false,
         }
     }
 

@@ -922,6 +922,40 @@ fn a_board_read_during_a_rate_limit_waits_for_the_reset() {
 }
 
 #[test]
+fn only_a_persons_refresh_has_tickets_that_could_not_be_read_tried_again() {
+    const PERSON: ClientId = 1;
+    const AGENT: ClientId = 2;
+    let directory = tempfile::tempdir().unwrap();
+    let registry =
+        super::super::model::Registry::at(&directory.path().join("registry.sqlite3")).unwrap();
+    let host = super::super::service::test_host();
+    let work = Handle::idle(Arc::downgrade(&host));
+    host.services().set_work(Some(work.clone()));
+    host.services()
+        .set_execution_registry(Some(Arc::new(Mutex::new(registry))));
+    for (client, in_agent_session) in [(PERSON, false), (AGENT, true)] {
+        host.lock().unwrap().register_client(client);
+        host.client_standing()
+            .record_peer(client, None, in_agent_session, false, None);
+    }
+    let retries = |client, fresh| {
+        crate::host::client::process_request(
+            &host,
+            client,
+            crate::terminal_ipc::ClientRequest::Work(Request::Board {
+                scope: Scope::All,
+                fresh,
+            }),
+        )
+        .unwrap();
+        std::mem::take(&mut work.shared().refresh_tickets)
+    };
+    assert!(retries(PERSON, true));
+    assert!(!retries(PERSON, false));
+    assert!(!retries(AGENT, true));
+}
+
+#[test]
 fn work_watcher_reconnect_preserves_failed_backoff_but_refreshes_healthy_stale_data() {
     let handle = polling_handle();
     let selected = [test_project("/fixture/repo")];
@@ -1199,6 +1233,8 @@ fn pins_outlive_their_card_only_until_git_and_the_forge_disagree() {
     assert!(tracked.live_pin("branch:draft"));
     assert!(!tracked.live_pin("branch:merged"));
     assert!(tracked.live_pin("branch:switched-away"));
+    assert!(tracked.live_pin("branch:open:1"));
+    assert!(!tracked.live_pin("branch:open:2"));
     assert!(!tracked.live_pin("branch:gone"));
     assert!(tracked.live_pin("worktree:/repo"));
     assert!(!tracked.live_pin("worktree:/repo/.worktrees/gone"));
