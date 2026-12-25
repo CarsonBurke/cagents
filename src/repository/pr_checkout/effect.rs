@@ -194,8 +194,14 @@ pub(super) fn lock_at(root: &fs_safety::Root, relative: &Path) -> Result<GitFile
     })
 }
 
+/// How long an operation waits for what its commands left running. Past this
+/// it is a program that means to stay, such as one a hook started on purpose
+/// or Git's credential cache, which can live for hours.
+const LEFTOVER_WAIT: Duration = Duration::from_secs(10);
+
 #[cfg(test)]
 thread_local! {
+    pub(super) static LEFTOVER_WAIT_IN_TEST: std::cell::Cell<Duration> = const { std::cell::Cell::new(LEFTOVER_WAIT) };
     pub(super) static RECONCILIATION_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(&str)>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -206,6 +212,13 @@ fn test_phase(_phase: &str) {
             hook(_phase);
         }
     });
+}
+
+fn leftover_wait() -> Duration {
+    #[cfg(test)]
+    return LEFTOVER_WAIT_IN_TEST.get();
+    #[cfg(not(test))]
+    LEFTOVER_WAIT
 }
 
 fn unchanged_source(
@@ -533,24 +546,43 @@ fn transaction<E: ProcessExecutor>(
     Ok(())
 }
 
-/// Keep accepted-operation ownership until every holder has closed the original
-/// flock description. Cancellation requests do not mean detached children exited.
+/// What became of the operation's lease once its own commands had returned.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeaseSettlement {
+    Free,
+    /// Something held it for a while after them.
+    Released,
+    /// Something they started holds it still.
+    Held,
+}
+
+/// Waits at most `patience` for every holder to close the original flock
+/// description. Cancellation requests do not mean detached children exited.
 /// A flock cannot attribute the holder: an unrelated fork can inherit this
-/// CLOEXEC descriptor until exec. Unknown holders still require a refusal.
-fn settle_lease(observer: &fs::File) -> bool {
+/// CLOEXEC descriptor until exec. Unknown holders still require a refusal, so
+/// waiting longer could never turn into a success.
+fn settle_lease(observer: &fs::File, patience: Duration) -> LeaseSettlement {
+    let deadline = Instant::now() + patience;
     let mut observed_holder = false;
     loop {
         // SAFETY: observer is an independent, owned open description of the
         // original lease inode, retained before any subprocess can replace it.
         if unsafe { libc::flock(observer.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return observed_holder;
+            return if observed_holder {
+                LeaseSettlement::Released
+            } else {
+                LeaseSettlement::Free
+            };
         }
         if !observed_holder {
             test_phase("retained_lease_observed");
             observed_holder = true;
         }
-        // A noncooperating policy child deliberately leaves this operation
-        // unsettled. Do not clear UI busy/close guards or directory protection.
+        // It is left running, and keeps the worktree from being removed: it
+        // inherited the protection's locks along with this lease.
+        if Instant::now() >= deadline {
+            return LeaseSettlement::Held;
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -908,11 +940,17 @@ pub(super) fn reconcile<E: ProcessExecutor>(
         .join(private_name);
     drop(lease);
     test_phase("before_lease_observation");
-    let observed_holder = settle_lease(&lease_observer);
-    let lease_settlement = if observed_holder {
-        Err("The operation lease remained held after its command and has now been released. Its holder could not be identified; a policy or Git descendant, or an unrelated child before exec, may have inherited it. Refresh and inspect the checkout before continuing".to_owned())
-    } else {
-        Ok(())
+    let settlement = settle_lease(&lease_observer, leftover_wait());
+    let attempt = match settlement {
+        LeaseSettlement::Free => attempt,
+        LeaseSettlement::Released => attempt.and(Err("The operation lease remained held after its command and has now been released. Its holder could not be identified; a policy or Git descendant, or an unrelated child before exec, may have inherited it. Refresh and inspect the checkout before continuing".to_owned())),
+        LeaseSettlement::Held => {
+            const LEFT_RUNNING: &str = "Something this checkout started is still running, such as a program left by a Git hook or Git's credential cache. It was not stopped, and may still change the worktree. Refresh and inspect the checkout before continuing";
+            Err(match attempt {
+                Ok(()) => LEFT_RUNNING.to_owned(),
+                Err(detail) => format!("{detail}. {LEFT_RUNNING}"),
+            })
+        }
     };
     let state = || -> String {
         match service.recheck_existing_pr_checkout(
@@ -932,7 +970,7 @@ pub(super) fn reconcile<E: ProcessExecutor>(
     let effects = changed
         || private.path().join("checkout-started").exists()
         || private.path().join("ref-committed").exists();
-    if let Err(detail) = attempt.and(lease_settlement) {
+    if let Err(detail) = attempt {
         let current = state();
         let detail = format!(
             "{detail}. {current}. Operation evidence: {}",
@@ -940,7 +978,7 @@ pub(super) fn reconcile<E: ProcessExecutor>(
         );
         let _retained_path = private.keep();
         return Err(PrCheckoutFailure {
-            kind: if effects || observed_holder {
+            kind: if effects || settlement != LeaseSettlement::Free {
                 PrCheckoutFailureKind::PartialOrUnknown
             } else {
                 PrCheckoutFailureKind::Refused
@@ -951,7 +989,7 @@ pub(super) fn reconcile<E: ProcessExecutor>(
         });
     }
     // The prior native proof may precede the last owned policy child's
-    // effects. Re-read only after all inherited leases have truly retired,
+    // effects. Reached only once all inherited leases have truly retired,
     // including children that exited before the first observer flock.
     let final_state = service.recheck_existing_pr_checkout(
         &plan.request,

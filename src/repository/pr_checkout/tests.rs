@@ -2339,6 +2339,92 @@ fn detached_policy_descendant_is_retained_through_settlement(cancelled: bool) {
 }
 
 #[test]
+fn a_program_a_hook_leaves_running_does_not_hold_the_checkout_open() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::",
+        stringify!(a_program_a_hook_leaves_running_does_not_hold_the_checkout_open)
+    )) {
+        return;
+    }
+    let fixture = Fixture::new(true);
+    let new = fixture.advance(|root| fs::write(root.join("file"), "new\n").unwrap());
+    let policy = fixture.root.join(".git/leftover-policy");
+    fs::create_dir(&policy).unwrap();
+    run_git(
+        &fixture.root,
+        &["config", "core.hooksPath", policy.to_str().unwrap()],
+    );
+    let hook = policy.join("post-index-change");
+    // In the hook's own process group, as a hook starts one with `&`. It ends
+    // by itself, so a failing test leaves nothing behind.
+    fs::write(
+        &hook,
+        r#"#!/bin/sh
+[ "${CAGENTS_PR_MODE:-}" = effect ] || exit 0
+/bin/sh -c '
+ printf started > "$CAGENTS_PR_PRIVATE/leftover-started"
+ turns=0
+ while [ ! -e "$CAGENTS_PR_PRIVATE/release-leftover" ] && [ "$turns" -lt 600 ]; do
+  /bin/sleep 0.1
+  turns=$((turns + 1))
+ done
+ printf ended > "$CAGENTS_PR_PRIVATE/leftover-ended"
+' </dev/null >/dev/null 2>&1 &
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+    let plan = fixture.prepare(&fixture.request(new.clone()));
+    effect::LEFTOVER_WAIT_IN_TEST.set(Duration::from_millis(200));
+    let failure = fixture.apply(&plan).unwrap_err();
+
+    let operation = fs::read_dir(fixture.root.join(".git"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.join("leftover-started").exists())
+        .expect("the operation's evidence is kept");
+    assert!(
+        !operation.join("leftover-ended").exists(),
+        "the checkout must neither wait for the program nor stop it"
+    );
+    assert_eq!(failure.kind, PrCheckoutFailureKind::PartialOrUnknown);
+    assert!(
+        failure.detail.contains("is still running"),
+        "{}",
+        failure.detail
+    );
+    assert_eq!(
+        git_text(&fixture.root, &["rev-parse", "HEAD"]),
+        new.as_str()
+    );
+    assert_eq!(fs::read(fixture.root.join("file")).unwrap(), b"new\n");
+    let removable = || {
+        cagents_os::worktree_protection::acquire(
+            &cagents_os::user_runtime::runtime_directory().unwrap(),
+            &fixture.root.canonicalize().unwrap(),
+            true,
+        )
+        .is_ok()
+    };
+    assert!(
+        !removable(),
+        "the worktree stays protected while the program runs in it"
+    );
+
+    fs::write(operation.join("release-leftover"), b"release").unwrap();
+    let deadline = Instant::now() + crate::test_timing::EVENTUALLY;
+    while !removable() {
+        assert!(
+            Instant::now() < deadline,
+            "the program's exit frees the worktree"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(operation.join("leftover-ended").exists());
+}
+
+#[test]
 fn policy_child_finishing_before_first_lease_probe_cannot_authorize_a_stale_receipt() {
     if isolated_fixture_case(concat!(
         module_path!(),
