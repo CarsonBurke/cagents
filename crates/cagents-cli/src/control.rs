@@ -63,6 +63,7 @@ mod terminal_list;
 #[cfg(test)]
 mod terminal_start_authority_tests;
 mod transcript;
+mod update;
 mod usage;
 mod work;
 use cagents::{
@@ -743,7 +744,8 @@ where
                     | DaemonCommand::Restart { .. }
                     | DaemonCommand::StoreSchema
                     | DaemonCommand::DowngradeStore { .. },
-            } | TopCommand::Mobile { .. }
+            } | TopCommand::Update { .. }
+                | TopCommand::Mobile { .. }
                 | TopCommand::Provider {
                     command: ProviderCommand::Storage { .. },
                 }
@@ -1283,6 +1285,7 @@ fn routes_to_staged_owner(command: &TopCommand) -> bool {
         command,
         TopCommand::Completions { .. }
             | TopCommand::Diagnostics
+            | TopCommand::Update { .. }
             | TopCommand::Gh { .. }
             | TopCommand::Device { .. }
             // A paired console already has its exact daemon endpoint and
@@ -1526,6 +1529,7 @@ fn execute_with_model_context(
             command,
             &project_channel_context.unwrap_or_else(ProjectChannelContext::capture),
         ),
+        TopCommand::Update { version } => update::execute(version),
         TopCommand::UpdateWorker { job_id } => {
             cagents::update::run_worker(&job_id).map_err(|error| AppError::new("update", error))?;
             Ok(CommandOutput {

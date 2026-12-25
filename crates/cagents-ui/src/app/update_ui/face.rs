@@ -1,0 +1,337 @@
+//! The one button, and the few words, of an update that the background service
+//! carries out by itself; see [`crate::update::face`].
+//!
+//! The window shows what this computer's service says and decides nothing: it
+//! neither looks for versions nor asks anybody anything.
+
+use super::*;
+use crate::{
+    control::ControlClient,
+    update::{
+        direct::Answer,
+        face::{Button, Question, Status},
+    },
+};
+
+const CARRY_ON: &str = "Chats and terminals carry on";
+
+#[derive(Default)]
+pub(super) struct Face {
+    status: Option<Status>,
+    /// The version the person pressed for, until the service has it.
+    pressed: Option<String>,
+    /// The button's label and its shaped width, measured as it changes rather
+    /// than on every layout of the tab strip.
+    chip: Option<(String, f32)>,
+    /// Whether this window said that it was updated, and so also says when
+    /// the linked computers have followed.
+    said_updated: bool,
+    news: Option<async_channel::Receiver<Status>>,
+}
+
+impl Face {
+    /// What to press, or what that led to.
+    fn button(&self) -> Option<Button> {
+        if let Some(version) = self.pressed.clone() {
+            return Some(Button::Updating { version });
+        }
+        self.status.as_ref()?.button()
+    }
+
+    pub(super) fn is_shown(&self) -> bool {
+        self.chip.is_some()
+    }
+
+    pub(super) fn width(&self) -> Option<f32> {
+        let (_, text) = self.chip.as_ref()?;
+        Some(design::ROW_ICON_SIZE as f32 + space::XS + 2.0 * space::S + text + 4.0)
+    }
+
+    fn measure(&mut self) {
+        let label = self.button().map(|button| button.label());
+        if label.as_ref() != self.chip.as_ref().map(|(label, _)| label) {
+            self.chip = label.map(|label| {
+                let width = chrome_ui::measure_tab_title(&label);
+                (label, width)
+            });
+        }
+    }
+}
+
+/// Asks this computer's service for as long as the window is open, whichever
+/// computer the window works with.
+fn follow(news: &async_channel::Sender<Status>) {
+    let mut known: Option<String> = None;
+    while !news.is_closed() {
+        let followed: Result<(), String> =
+            notification_ui::connect_here().and_then(|mut service| {
+                loop {
+                    let asked = Instant::now();
+                    let question = Question {
+                        known: known.clone(),
+                        told: None,
+                        hold_seconds: Question::HOLD.as_secs(),
+                    };
+                    let Some(status) = service
+                        .update_status(question)
+                        .map_err(|error| error.to_string())?
+                    else {
+                        return Ok(());
+                    };
+                    if known.as_ref() != Some(&status.revision) {
+                        known = Some(status.revision.clone());
+                        if news.send_blocking(status).is_err() {
+                            return Ok(());
+                        }
+                    }
+                    // A later service may see this otherwise, and must not be
+                    // asked without a pause.
+                    if asked.elapsed() < Duration::from_millis(100) {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            });
+        // Either the window is gone, or the service is older than this
+        // question and brings a window of its own version.
+        let Err(error) = followed else {
+            return;
+        };
+        tracing::debug!(%error, "lost sight of updates");
+        crate::daemon_health::wait_to_retry(|| news.is_closed());
+    }
+}
+
+/// Sends the service on this computer one request.
+async fn ask<T: Send + 'static>(
+    request: impl FnOnce(&mut ControlClient) -> Result<T, crate::control::ControlError> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut service = notification_ui::connect_here()?;
+        request(&mut service).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Tells the service that the person has seen the news about `version`, so
+/// that no other window brings it.
+fn seen(version: String) -> Task<Message> {
+    cosmic::Task::future(async move {
+        let question = Question {
+            told: Some(version),
+            ..Question::default()
+        };
+        if let Err(error) = ask(move |service| service.update_status(question)).await {
+            tracing::info!(%error, "could not say that the news of an update was seen");
+        }
+    })
+    .discard()
+}
+
+struct News(async_channel::Receiver<Status>);
+
+impl PartialEq for News {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.same_channel(&other.0)
+    }
+}
+
+impl Eq for News {}
+
+impl std::hash::Hash for News {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::any::TypeId::of::<Self>().hash(state);
+    }
+}
+
+impl Cagents {
+    pub(in crate::app) fn follow_updates(&mut self) {
+        let (sender, receiver) = async_channel::bounded(4);
+        self.update_ui.face.news = Some(receiver);
+        let _ = std::thread::Builder::new()
+            .name("cagents-updates".into())
+            .spawn(move || follow(&sender));
+    }
+
+    pub(super) fn update_news(&self) -> Subscription<Message> {
+        let Some(news) = &self.update_ui.face.news else {
+            return Subscription::none();
+        };
+        Subscription::run_with(News(news.clone()), |news| {
+            iced::futures::stream::unfold(news.0.clone(), |news| async move {
+                news.recv().await.ok().map(|status| (status, news))
+            })
+        })
+        .map(|status| Message::UpdateUi(Action::Stands(Box::new(status))))
+    }
+
+    /// The service says where updates stand.
+    pub(super) fn update_stands(&mut self, status: Status) -> Task<Message> {
+        let mut task = Task::none();
+        let running = &status.here.running;
+        let news = if status.here.updated.is_some() {
+            self.update_ui.face.said_updated = status.all_run().is_none();
+            task = seen(running.clone());
+            Some(status.updated())
+        } else if self.update_ui.face.said_updated {
+            status.all_run().inspect(|_| {
+                self.update_ui.face.said_updated = false;
+            })
+        } else {
+            None
+        };
+        if let Some(news) = news {
+            let mut notice = TransientNotice::success(Raised::Asked, news)
+                .with_key(NoticeKey::Updated(running.clone()));
+            let exceptions = status.exceptions();
+            if !exceptions.is_empty() {
+                notice = notice.with_details(exceptions.join("\n"));
+            }
+            self.notices.record(notice);
+        }
+        let before = self
+            .update_ui
+            .face
+            .status
+            .as_ref()
+            .and_then(|status| status.here.went_back.clone());
+        if before != status.here.went_back {
+            if let Some(before) = before {
+                self.resolve_notice(NoticeKey::WentBack(before.version));
+            }
+            if let (Some(words), Some(now)) = (status.went_back(), &status.here.went_back) {
+                self.notices.record(
+                    TransientNotice::new(Raised::Asked, NoticeSeverity::Warning, words)
+                        .with_key(NoticeKey::WentBack(now.version.clone())),
+                );
+            }
+        }
+        let face = &mut self.update_ui.face;
+        if let Some(pressed) = &face.pressed
+            && (status.here.updating.is_some()
+                || status.here.running == *pressed
+                || status
+                    .here
+                    .went_back
+                    .as_ref()
+                    .is_some_and(|it| it.version == *pressed))
+        {
+            face.pressed = None;
+        }
+        face.status = Some(status);
+        face.measure();
+        task
+    }
+
+    /// Someone pressed "Update to `version`".
+    pub(super) fn update_to(&mut self, version: String) -> Task<Message> {
+        let face = &mut self.update_ui.face;
+        if face.pressed.is_some() {
+            return Task::none();
+        }
+        face.pressed = Some(version.clone());
+        face.measure();
+        self.resolve_notice(NoticeKey::UpdateRefused);
+        cosmic::task::future(async move {
+            let wanted = version.clone();
+            let answer = ask(move |service| service.start_update(Some(wanted))).await;
+            Message::UpdateUi(Action::Answered { version, answer })
+        })
+    }
+
+    pub(super) fn update_answered(
+        &mut self,
+        version: &str,
+        answer: Result<Option<Answer>, String>,
+    ) {
+        // Once an update has begun the status says so, before the answer does.
+        let face = &mut self.update_ui.face;
+        face.pressed = None;
+        face.measure();
+        let reason = match answer {
+            Ok(Some(Answer::Started(_) | Answer::Newest)) => None,
+            Ok(Some(Answer::Failed(reason))) | Err(reason) => Some(reason),
+            Ok(None) => Some("The background service is an older version.".to_owned()),
+        };
+        if let Some(reason) = reason {
+            self.notices.record(
+                TransientNotice::failure(
+                    Raised::Asked,
+                    format!("Couldn't update to {version}"),
+                    reason,
+                )
+                .with_key(NoticeKey::UpdateRefused),
+            );
+        }
+    }
+
+    /// Someone puts away the notice `id`, or every one. A version that didn't
+    /// work here is then no news in any window.
+    pub(in crate::app) fn put_update_news_aside(&self, id: Option<u64>) -> Task<Message> {
+        Task::batch(self.notices.recent().filter_map(|entry| {
+            let Some(NoticeKey::WentBack(version)) = &entry.notice.key else {
+                return None;
+            };
+            id.is_none_or(|id| entry.id == id)
+                .then(|| seen(version.clone()))
+        }))
+    }
+
+    pub(super) fn face_control(&self) -> Option<Element<'_, Message>> {
+        let button = self.update_ui.face.button()?;
+        let (hint, press) = match &button {
+            Button::Update { version } => (
+                CARRY_ON,
+                (!self.modal_is_open())
+                    .then(|| Message::UpdateUi(Action::UpdateTo(version.clone()))),
+            ),
+            Button::Updating { .. } => (CARRY_ON, None),
+        };
+        let label = button.label();
+        let content = widget::row::with_children(vec![
+            widget::icon(Icon::Update.into())
+                .size(design::ROW_ICON_SIZE)
+                .into(),
+            widget::text(label.clone())
+                .size(design::TEXT_BODY)
+                .line_height(iced::widget::text::LineHeight::Absolute(
+                    design::LINE_BODY.into(),
+                ))
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into(),
+        ])
+        .spacing(space::XS)
+        .align_y(Alignment::Center);
+        let control = widget::button::custom(
+            widget::container(content)
+                .class(design::transparent())
+                .center_y(Length::Fill),
+        )
+        .name(label)
+        .selected(true)
+        .class(crate::ui_controls::control_style(true, None))
+        .height(design::PRIMARY_CONTROL_SIZE)
+        .padding([0.0, space::S])
+        .id(widget::Id::new(WAITING_CONTROL_ID))
+        .on_press_maybe(press);
+        Some(crate::interaction::tooltip(control, hint))
+    }
+
+    /// Where updates stand, for About, once the service has something to say.
+    pub(super) fn face_summary(&self) -> Option<UpdateFace> {
+        let status = self.update_ui.face.status.as_ref()?;
+        let button = self.update_ui.face.button();
+        (status.speaks() || button.is_some()).then(|| UpdateFace {
+            stands: match &button {
+                Some(updating @ Button::Updating { .. }) => updating.label(),
+                _ => status.stands(),
+            },
+            offer: match button {
+                Some(Button::Update { version }) => Some(version),
+                _ => None,
+            },
+            notes: status.offer.as_ref().and_then(|offer| offer.notes.clone()),
+            computers: status.exceptions(),
+        })
+    }
+}

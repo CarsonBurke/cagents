@@ -333,21 +333,26 @@ package, About also says when a new release is out and where to get it.
 ### From the command line
 
 ```sh
-cagents daemon upgrade --version 0.2.19
+cagents update
 ```
 
-Name the [release](https://github.com/CarsonBurke/cagents/releases) you want. This
-shows the same review as the app, asks you to confirm, and waits until it is done.
-Agents that are working stop and carry on after the update; `--wait-for-idle` lets them
-finish first. `--yes` skips the question. Without `--version`, it finishes an update
-that is already downloaded.
+This updates to the newest release without asking, and waits until it is done. Agents
+that are working carry on after the update. To get another
+newer [release](https://github.com/CarsonBurke/cagents/releases), name it:
+`cagents update 0.2.21`. If an update already runs, the command waits for that one.
+cagents 0.2.19 and older don't have this command; update them with
+`cagents daemon upgrade --version 0.2.20`.
 
-On Linux, running the installer again also updates. If cagents is
-running, your chats and terminals keep running and the background service stays on the
-earlier version. Run
-`cagents daemon upgrade` to update it too; it shows what that affects and asks first.
-If the new version needs a new service, the installer says so, and the update notice
-offers the same.
+An agent with **Full approvals** on this computer can run it too. The background
+service then does the update, so it goes on when the agent's own session stops for it.
+Other agents are refused.
+
+`cagents daemon upgrade --version 0.2.21` shows the app's review first and asks you to
+confirm; `--wait-for-idle` lets agents that are working finish.
+
+On Linux, running the installer again also updates. If cagents is running, the new
+version is installed beside it and your chats and terminals keep running. Run
+`cagents update` to switch to it. The update notice offers the same.
 
 On a Mac, the installer doesn't replace a running installation. Finish or close every
 chat and terminal, quit cagents, and stop the background service before you run it:
@@ -518,7 +523,7 @@ nothing.
 
 `--restart-daemon` saves and closes the windows, records the running sessions and
 replaces the daemon at once, interrupting agents that can't continue. Prefer the
-app or `cagents daemon upgrade`, which show you each session first.
+app or `cagents update`.
 [Daemon and upgrades](daemon.md#full-daemon-upgrades) describes it in full.
 
 | Option | Effect |
