@@ -22,12 +22,12 @@ pub(super) struct State {
     cards: Vec<Away>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Away {
     card: CardId,
-    /// The pane this window had closed last by then, which Reopen closed pane
-    /// orders the two by.
-    after: Option<CardId>,
+    /// The closed panes this window could reopen by then. Reopen closed pane
+    /// takes any other as closed after this tab.
+    closed_before: Vec<CardId>,
 }
 
 /// Whether an agent in `state` still has something running or waiting.
@@ -39,7 +39,10 @@ impl State {
     pub(super) fn restore(&mut self, cards: Vec<CardId>) {
         self.cards = cards
             .into_iter()
-            .map(|card| Away { card, after: None })
+            .map(|card| Away {
+                card,
+                closed_before: Vec::new(),
+            })
             .collect();
     }
 
@@ -56,6 +59,14 @@ impl State {
         let held = self.holds(card);
         self.cards.retain(|away| away.card != card);
         held
+    }
+
+    /// Counts `card`, which just closed, as closed after every tab here, even
+    /// when it had closed before.
+    pub(super) fn note_closed(&mut self, card: CardId) {
+        for away in &mut self.cards {
+            away.closed_before.retain(|closed| *closed != card);
+        }
     }
 }
 
@@ -119,17 +130,9 @@ impl Cagents {
             .cards
             .iter()
             .rfind(|away| self.is_put_away(away.card))?;
-        let newer = match (away.after, reopenable) {
-            (_, None) => true,
-            (None, Some(_)) => false,
-            // A pane reopened since had closed after all that are left.
-            (Some(after), Some(reopenable)) => self
-                .recently_closed
-                .iter()
-                .position(|(closed, _)| closed.id == after)
-                .is_none_or(|at| at >= reopenable),
-        };
-        newer.then_some(away.card)
+        reopenable
+            .is_none_or(|at| away.closed_before.contains(&self.recently_closed[at].0.id))
+            .then_some(away.card)
     }
 
     /// Whether `card` runs an agent, natively or in a terminal, which End chat
@@ -188,8 +191,15 @@ impl Cagents {
     /// workspace.
     fn hide_tab(&mut self, card: CardId) -> Task<Message> {
         self.put_away.remove(card);
-        let after = self.recently_closed.last().map(|(closed, _)| closed.id);
-        self.put_away.cards.push(Away { card, after });
+        let closed_before = self
+            .recently_closed
+            .iter()
+            .map(|(closed, _)| closed.id)
+            .collect();
+        self.put_away.cards.push(Away {
+            card,
+            closed_before,
+        });
         if self.slots_shown() {
             return if self.is_workspace_slot(card) {
                 self.handle_slots(slots::Action::Remove(card))

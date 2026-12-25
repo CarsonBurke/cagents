@@ -730,6 +730,7 @@ no pull requests and no review requests except those seeded below:
 | `gh pr create -R OWNER/NAME --base B --head H --title T --body-file -` | adds an open pull request of `H` by `fixture`, numbered after the repository's highest seed, to the seeds and prints its URL; gh's `already exists` error when `H` has an open one into `B` |
 | `gh api graphql` | seeded pull requests, then seeded issues, by number for `CagentsNumbered`, with GitHub's `NOT_FOUND` for a number neither has, and what finished each of them for `CagentsIssueStatus`, seeded open pull requests, browser search results and review-request history, and review and checkout data for pull requests with `fixtureReviewFiles`, whose files `markFileAsViewed` and `unmarkFileAsViewed` mark in the seed |
 | `gh api graphql` with `mergePullRequest`, and what its commit would say | merges a seeded pull request that is open, at the expected head and ready as its `mergeStateStatus` says, which rewrites the seed, or refuses in GitHub's words; the seed's `fixtureViewerPermission`, `fixtureMergeMethods` and `fixtureMergeMessage` set who may, how, and the message |
+| `gh api graphql` with a review write, and `gh api --method POST repos/OWNER/NAME/pulls/N/comments` | starts, submits or discards the viewer's pending review, adds, answers, edits or deletes its comments and published ones, resolves a thread, or posts a comment alone, in the seed's `fixtureReviews` and `fixtureReviewThreads`; GitHub's `NOT_FOUND` for what is gone, `FORBIDDEN` for someone else's comment and `UNPROCESSABLE` for a second pending review or one already submitted |
 | `gh api repos/OWNER/NAME/issues?creator=LOGIN&...` | the creator's most recently updated seeded pull request, with an `Etag` that changes when that row does, and gh's `HTTP 304` failure when `If-None-Match` still matches it |
 | `gh api repos/OWNER/NAME/releases` | `[]`; any other REST endpoint is `404 Not Found` |
 
@@ -760,6 +761,13 @@ the reset in its headers and a `RATE_LIMITED` error in its body, and
 `gh repo view` and `gh pr`, which read GraphQL, with gh's rate-limit message
 and those headers on stderr. REST, a quota of its own, still answers, as does
 `gh auth status`. Remove the file, or let the time pass, to give it back.
+
+Each review write is a line of `home/.config/fixture-review-writes.tsv`:
+epoch time, the mutation (`comment` for one posted alone) and what it said,
+with `refused` or `limited` before one GitHub didn't make. To spend the quota
+partway through a review, write a number of seconds to
+`home/.config/fixture-review-limit-after`: the next comment added to a pending
+review is taken, and GraphQL's quota is then spent for that long.
 
 To fail only the Work board's authored listing, write what gh should say to
 `home/.config/fixture-forge-listing-error`. Every other read still answers;
@@ -866,9 +874,10 @@ The pull request browser lists the open seeds in file order, fifty a page, so
 beyond the browser's loaded pages appears under those filters as its own
 request row.
 
-Seeds still cannot support evidence of the review itself. Opening a seeded
-pull request's review asks for its conversation, which the forge answers as
-not found. Like any failed GitHub read, that pauses the app's GitHub refreshes
+A seed supports evidence of the review itself only with `fixtureReviewFiles`,
+as [a fresh review](#a-fresh-review-from-the-offline-forge) has. Without it,
+opening the review asks for its conversation, which the forge answers as not
+found. Like any failed GitHub read, that pauses the app's GitHub refreshes
 for a while. That failure is exactly what
 [an offline cached review](#an-offline-cached-review) needs.
 
@@ -1260,7 +1269,8 @@ server's elicitation: the file's `"message"` and `"requestedSchema"`. The turn
 stays working until the form is answered, then says what came back. To ask
 whether an MCP tool may run, as Codex does, give an empty object schema, a
 `"serverName"`, and `"_meta"` such as
-`{"codex_approval_kind": "mcp_tool_call", "persist": ["session", "always"]}`.
+`{"codex_approval_kind": "mcp_tool_call", "persist": ["session", "always"],
+"tool_name": "deploy", "tool_params": {"berth": "north quay"}}`.
 
 The `tool-rows` peer also reads an optional `model/list` result from
 `home/.codex/fixture-models.json`. Its nonempty `data` array needs a `model`
@@ -1271,7 +1281,8 @@ entry when none is marked), and reports an effort only when the launch chose
 one. Model and effort overrides sent with later turns are retained when the
 fixture thread resumes. Without the file, it keeps the usual `fixture-mini`
 catalog. This exercises catalog and selection handling, without checking
-which models or efforts a live account can use.
+which models or efforts a live account can use. Permissions chosen in the
+chat are retained too, and count over `home/.codex/fixture-permissions.json`.
 With `home/.codex/fixture-unconfirmed-model` present, thread start/resume omits
 the model field while turns keep their ordinary activity and completion frames.
 Remove the marker to report the selected model on the next start/resume.
@@ -1287,7 +1298,14 @@ a `turn/steer` naming its active turn. With `home/.codex/fixture-user-items`
 present, the peer reports each prompt and steer as a `userMessage` item of its
 turn, as Codex does, so the reader's own messages appear in the transcript.
 Without it, a sent prompt and its attachments never show, so create it before
-capturing anything sent from the composer.
+capturing anything sent from the composer. With `home/.codex/fixture-unread-steers`
+also present, a steer is accepted but not reported, as Codex takes one in only
+after the step under way, so pressing Stop shows what becomes of a message Codex
+never read.
+While `home/.codex/fixture-hold-thread-resume` is present, and for at most 30
+seconds, the peer leaves each `thread/resume` unanswered and appends its thread
+to that file, as when Codex reads a long conversation it reopens. Remove the
+file to let it answer.
 `home/.codex/fixture-turn.json` replaces the peer's tool and subagent rows with
 one ordinary turn: `{"name", "items", "answer"}` name the thread, list completed
 app-server items such as `commandExecution` and `fileChange`, and give the

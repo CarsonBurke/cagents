@@ -30,9 +30,19 @@ impl Adapter for Codex {
             && !self.selection_dirty
             && self.queue_available
             && !self.queue_stale
-            && self.pending.is_empty()
+            && !self.awaits_answer()
             && self.requests.is_empty()
             && self.execution.is_none()
+    }
+
+    fn mode_pending(&self) -> bool {
+        self.pending
+            .values()
+            .any(|pending| matches!(pending, Pending::PermissionMode { .. }))
+            || self
+                .mode_unreported
+                .as_ref()
+                .is_some_and(|(_, taken)| taken.elapsed() < MODE_REPORT_WAIT)
     }
 
     fn inspect_idle_retirement(&mut self) -> Result<Option<Step>, String> {
@@ -41,7 +51,7 @@ impl Adapter for Codex {
             || !self.idle_retirement.policy_confirmed()
             || self.idle_retirement.goal_finished
             || self.selection_dirty
-            || !self.pending.is_empty()
+            || self.awaits_answer()
             || !self.direct_input
         {
             return Ok(None);
@@ -213,6 +223,21 @@ impl Adapter for Codex {
                 .any(|pending| matches!(pending, Pending::Compact))
     }
 
+    fn stop_unconfirmed(&self) -> bool {
+        self.pending
+            .values()
+            .any(|pending| matches!(pending, Pending::GoalStop { until: Some(_), .. }))
+            || self.unwanted_turn_runs()
+    }
+
+    fn outcome_deadline(&self) -> Option<std::time::Instant> {
+        self.goal_stop_deadline()
+    }
+
+    fn expire_outcome(&mut self, now: std::time::Instant) -> Option<Step> {
+        self.give_up_goal_stop(now)
+    }
+
     fn compacting(&self) -> bool {
         self.compaction_item.as_ref().is_some_and(|(turn, _)| {
             self.activity.is_busy() && self.turn_boundary.current() == Some(turn)
@@ -221,8 +246,9 @@ impl Adapter for Codex {
 
     fn courier_steers(&self) -> bool {
         // A turn Codex has named, with nothing about to start or compact
-        // ahead of the message. Once it answers `turn/steer`, it records
-        // what it took into that turn even if the turn then ends.
+        // ahead of the message. Once it answers `turn/steer`, it records what
+        // it took before that turn ends by itself; one stopped first drops it
+        // unread.
         let Some(turn) = self.confirmed_turn() else {
             return false;
         };
@@ -257,10 +283,10 @@ impl Adapter for Codex {
             &mut step,
             "turn/steer",
             json!({"threadId":self.thread,"expectedTurnId":turn,"clientUserMessageId":client,"input":input}),
-            Pending::CourierSteer { turn },
+            Pending::CourierSteer { turn: turn.clone() },
         )?;
         self.submissions
-            .sent(client, sent_request(&step, "turn/steer")?, None);
+            .steered(turn, client, sent_request(&step, "turn/steer")?, None);
         Ok(step)
     }
 
@@ -268,12 +294,11 @@ impl Adapter for Codex {
         self.pending
             .values()
             .any(|pending| matches!(pending, Pending::CourierSteer { .. }))
+            || self.submissions.courier_unread()
     }
 
     fn take_courier_steer(&mut self) -> Option<Result<(), crate::chat::runtime::Rejection>> {
-        self.courier_steer
-            .take()
-            .map(|outcome| outcome.map_err(crate::chat::runtime::Rejection::Refused))
+        self.courier_steer.take()
     }
 
     fn compaction_admission_pending(&self) -> bool {
@@ -388,6 +413,7 @@ impl Adapter for Codex {
             // Only the exact start reply names this request's turn, so a Stop
             // asked before a turn is known waits for that reply.
             Command::Interrupt => {
+                self.goals.keep_turn();
                 match self.turn().map(str::to_owned) {
                     Some(turn) => self.call(&mut step, "turn/interrupt", json!({"threadId":self.thread,"turnId":turn}), Pending::Other)?,
                     None if self.starting_turn() => self.held_stop = HeldStop::Waiting,
@@ -423,6 +449,8 @@ impl Adapter for Codex {
             }
             operation @ (Command::RemoveQueued { .. } | Command::StartQueued { .. }) => {
                 if !self.queue_available || !self.direct_input { return Err("Codex queue controls are unavailable".into()); }
+                // It would join the turn that the stop can still interrupt.
+                if matches!(operation, Command::StartQueued { .. }) && self.stop_unconfirmed() { return Err(STILL_STOPPING.into()); }
                 let (method, id, pending) = match operation {
                     Command::RemoveQueued { id } => ("thread/queue/delete", id.clone(), Pending::QueueDelete(id)),
                     Command::StartQueued { id } => ("thread/queue/start", id, Pending::QueueStart),
@@ -492,10 +520,7 @@ impl Adapter for Codex {
                 // sandbox's network access and writable roots. While another
                 // choice is on its way, this one may undo it, so it is sent.
                 if self.permission_mode.as_deref() == Some(mode.as_str())
-                    && !self
-                        .pending
-                        .values()
-                        .any(|pending| matches!(pending, Pending::PermissionMode))
+                    && !self.mode_pending()
                 {
                     return Ok(step);
                 }
@@ -503,10 +528,11 @@ impl Adapter for Codex {
                     "threadId": self.thread,
                     "approvalPolicy": approval,
                     "sandboxPolicy": {"type": sandbox},
-                }), Pending::PermissionMode)?;
+                }), Pending::PermissionMode { mode })?;
                 self.idle_retirement.changed_settings = true;
             }
             Command::Compact => {
+                if self.stop_unconfirmed() { return Err(STILL_STOPPING.into()); }
                 if !self.capabilities().compact || self.activity.is_busy() || self.compaction_admission_pending() { return Err("Codex compaction requires an idle, writable thread".into()); }
                 self.call(&mut step, "thread/compact/start", json!({"threadId":self.thread}), Pending::Compact)?;
                 self.compaction_starting = true;
@@ -588,7 +614,17 @@ impl Adapter for Codex {
     }
 }
 
+const STILL_STOPPING: &str = "Codex is still stopping. Try again in a moment.";
+
 impl Codex {
+    /// Whether an answer from Codex is still waited for. One to a stop that was
+    /// given up may never come.
+    fn awaits_answer(&self) -> bool {
+        self.pending
+            .values()
+            .any(|pending| !matches!(pending, Pending::GoalStop { until: None, .. }))
+    }
+
     fn send_prompt(
         &mut self,
         text: String,
@@ -600,11 +636,19 @@ impl Codex {
             return Err("This Codex thread does not advertise direct input support".into());
         }
         let input = self.input(text, attachments.clone())?;
-        let steered = matches!(mode, PromptMode::Steer);
         let mode = match mode {
             PromptMode::Send if self.activity.is_busy() => {
                 return Err("A Codex turn is active; explicitly steer or queue instead".into());
             }
+            // The goal can have begun another turn, which the stop then
+            // interrupts together with any message Codex added to it. In the
+            // queue it waits for that.
+            PromptMode::Steer | PromptMode::Queue
+                if self.stop_unconfirmed() && self.queue_available =>
+            {
+                PromptMode::Queue
+            }
+            _ if self.stop_unconfirmed() => return Err(STILL_STOPPING.into()),
             // Written for a turn that has just ended, it starts the next one.
             PromptMode::Steer if !self.activity.is_busy() => PromptMode::Send,
             // Codex has yet to name the turn a steered message must target.
@@ -648,14 +692,12 @@ impl Codex {
                         tier: self.service_tier.clone(),
                         early: BTreeMap::new(),
                         terminal_ids_overflowed: false,
-                        steered,
                     },
                 )?;
                 let request = sent_request(step, "turn/start")?;
-                self.submissions.sent(client, request.clone(), Some(input));
-                if steered {
-                    step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(request));
-                }
+                self.submissions.sent(client, request.clone(), input);
+                self.goals.turn_prompted();
+                step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(request));
                 self.activity.set_reserved(true);
                 self.turn_boundary.retire();
                 step.notification_preview = Some(Default::default());
@@ -666,10 +708,12 @@ impl Codex {
             PromptMode::Steer => {
                 let turn = self
                     .turn()
-                    .ok_or("There is no known active Codex turn to steer")?;
+                    .ok_or("There is no known active Codex turn to steer")?
+                    .to_owned();
                 self.call(step, "turn/steer", json!({"threadId":self.thread,"expectedTurnId":turn,"clientUserMessageId":client,"input":input}), Pending::Steer)?;
                 let request = sent_request(step, "turn/steer")?;
-                self.submissions.sent(client, request.clone(), Some(input));
+                self.submissions
+                    .steered(turn, client, request.clone(), Some(input));
                 step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(request));
             }
             PromptMode::Queue => {
@@ -683,6 +727,7 @@ impl Codex {
                     step,
                     "thread/queue/add",
                 )?));
+                step.prompt_queued = true;
                 if let Some(stopped) = &mut self.stopped {
                     stopped.written.push(client);
                 }

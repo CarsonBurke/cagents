@@ -408,6 +408,9 @@ impl Cagents {
                         }
                     } else {
                         runtime.doubt_recalls();
+                        // What the daemon says of them already is taken here:
+                        // a chat out of sight reads no snapshot until shown.
+                        runtime.settle_recalls(&snapshot);
                         waiting.clear();
                     }
                     runtime.preparation.clear();

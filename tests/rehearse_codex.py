@@ -168,7 +168,7 @@ class PersistenceTests(unittest.TestCase):
             self.assertEqual(resumed["initialTurnsPage"]["data"], [first.latest])
             self.assertEqual(successor.child, first.child)
 
-    def test_model_and_effort_survive_listener_restart_and_thread_resume(self):
+    def test_model_effort_and_permissions_survive_listener_restart_and_thread_resume(self):
         with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
             Path(directory, ".cagents-fixture-root").touch()
             storage = Path(directory) / "state"
@@ -176,6 +176,9 @@ class PersistenceTests(unittest.TestCase):
             first.request({"id": 1, "method": "thread/start"}, directory)
             first.request({"id": 2, "method": "turn/start", "params": {
                 "threadId": first.thread, "model": "fixture-mini", "effort": "high"}}, directory)
+            first.request({"id": 4, "method": "thread/settings/update", "params": {
+                "threadId": first.thread, "approvalPolicy": "never",
+                "sandboxPolicy": {"type": "dangerFullAccess"}}}, directory)
             restarted = adapter.scenario_class(peer, storage, Path("/first/control.sock"))()
             self.assertEqual((restarted.model, restarted.reasoning), ("fixture-mini", "high"))
             successor = adapter.scenario_class(peer, storage, Path("/second/control.sock"))()
@@ -183,6 +186,8 @@ class PersistenceTests(unittest.TestCase):
                 "threadId": first.thread}}, directory)[0]["result"]
             self.assertEqual(resumed["model"], "fixture-mini")
             self.assertEqual(resumed["reasoningEffort"], "high")
+            self.assertEqual((resumed["approvalPolicy"], resumed["sandbox"]),
+                             ("never", {"type": "dangerFullAccess"}))
             self.assertEqual(successor.state(), first.state())
 
     def test_invalid_model_effort_and_unknown_state_keys_are_rejected(self):
@@ -194,7 +199,9 @@ class PersistenceTests(unittest.TestCase):
             baseline = scenario.state()
             index = next(storage.glob("listener-*.json"))
             for extra in ({"unknown": True}, {"model": None}, {"model": ""}, {"model": 42},
-                          {"reasoning": ""}, {"reasoning": 42}, {"reasoning": []}):
+                          {"reasoning": ""}, {"reasoning": 42}, {"reasoning": []},
+                          {"permissions": None}, {"permissions": []}, {"permissions": {"sandbox": {}}},
+                          {"permissions": {"approvalPolicy": "never", "sandbox": "readOnly"}}):
                 index.write_text(json.dumps({**baseline, **extra}))
                 with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "invalid persisted rehearsal"):
                     adapter.scenario_class(peer, storage, Path("/first/control.sock"))()
