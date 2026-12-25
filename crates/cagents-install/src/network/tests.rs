@@ -1,8 +1,9 @@
 use super::*;
-use crate::{Checked, Install, State, Withdrawn, layout::tests::Fixture};
+use crate::{Install, State, Tree, Wanted, Withdrawn, layout::tests::Fixture};
 use std::{
+    cell::RefCell,
     io::{BufRead, BufReader, Write},
-    path::PathBuf,
+    time::Duration,
 };
 
 /// What 0.2.20 says, letter by letter. A later version adds lines here for
@@ -14,9 +15,10 @@ const ASKS_0_2_20: [&str; 5] = [
     r#"{"ask":"go","version":"0.2.21","press":"5e1f","by":"laptop"}"#,
     r#"{"ask":"watch"}"#,
 ];
-const ANSWERS_0_2_20: [&str; 8] = [
+const ANSWERS_0_2_20: [&str; 9] = [
     r#"{"hello":{"version":"0.2.20","target":"x86_64-unknown-linux-gnu","asks":["hello","status","prepare","go","watch"]}}"#,
-    r#"{"status":{"running":"0.2.20","serving":true,"selected":"0.2.20","ready":"0.2.21","wanted":"0.2.21","press":"5e1f","failed":[{"version":"0.2.21","reason":"it did not open","press":"5e1e"}],"withdrawn":["0.2.18"],"trouble":"it needs 300 MB more space on the disk"}}"#,
+    r#"{"status":{"running":"0.2.20","serving":true,"selected":"0.2.20","ready":"0.2.21","preparing":{"state":"fetching","version":"0.2.22","received":5,"size":9},"wanted":"0.2.21","presses":["5e1e","5e1f"],"failed":[{"version":"0.2.19","reason":"It did not open"}],"withdrawn":["0.2.18"]}}"#,
+    r#"{"status":{"running":"0.2.20","serving":true,"selected":"0.2.20","preparing":{"state":"failed","why":"It needs 300 MB more space on the disk"}}}"#,
     r#"{"status":{"serving":false,"cant":"It was built from source"}}"#,
     r#"{"prepare":{"accepted":true}}"#,
     r#"{"go":{"accepted":true}}"#,
@@ -80,9 +82,41 @@ fn outcome(answer: &Answer) -> &str {
     }
 }
 
+/// A service that a test has say what it likes.
+#[derive(Default)]
+struct Told {
+    running: Option<Running>,
+    prepares: RefCell<Vec<String>>,
+}
+
+impl Told {
+    fn runs(tree: &Tree) -> Self {
+        Self {
+            running: Some(Running {
+                version: tree.version().into(),
+                serving: true,
+                tree: Some(tree.root().into()),
+                preparing: None,
+            }),
+            ..Self::default()
+        }
+    }
+}
+
+impl Service for Told {
+    fn running(&self) -> Option<Running> {
+        self.running.clone()
+    }
+
+    fn prepare(&self, version: &str) -> Result<(), Refused> {
+        self.prepares.borrow_mut().push(version.to_owned());
+        Ok(())
+    }
+}
+
 struct Asked {
     fixture: Fixture,
-    trees: Vec<crate::Tree>,
+    trees: Vec<Tree>,
 }
 
 impl Asked {
@@ -100,7 +134,22 @@ impl Asked {
         self.install().update_state(&lock, change).unwrap();
     }
 
-    fn here<'a>(&self, service: &'a dyn Fn() -> Option<Service>) -> Here<'a> {
+    fn wants(&self, version: &str) {
+        let wanted = Wanted {
+            version: version.into(),
+            ..Wanted::default()
+        };
+        self.change(|state| {
+            assert!(state.want(wanted));
+        });
+    }
+
+    fn is_ready(&self, tree: usize) {
+        let next = Some(&self.trees[tree]);
+        self.install().set_next(&self.fixture.lock(), next).unwrap();
+    }
+
+    fn here<'a>(&self, service: &'a Told) -> Here<'a> {
         Here {
             version: "0.2.20",
             install: Install::at(self.install().prefix()),
@@ -110,20 +159,7 @@ impl Asked {
     }
 
     fn answer(&self, ask: &Ask) -> Answer {
-        let tree = self.trees[0].root().to_owned();
-        self.answer_while(ask, "0.2.20", tree)
-    }
-
-    /// While the service is of `version`, in `tree`.
-    fn answer_while(&self, ask: &Ask, version: &str, tree: PathBuf) -> Answer {
-        let service = || {
-            Some(Service {
-                version: version.into(),
-                serving: true,
-                tree: Some(tree.clone()),
-            })
-        };
-        answer_to(ask, &self.here(&service))
+        answer_to(ask, &self.here(&Told::runs(&self.trees[0])))
     }
 
     fn status(&self) -> Status {
@@ -139,18 +175,16 @@ fn a_press_is_followed_once() {
     assert_eq!(outcome(&asked.answer(&go("0.2.21", "one"))), "accepted");
     let status = asked.status();
     assert_eq!(status.wanted.as_deref(), Some("0.2.21"));
-    assert_eq!(status.press.as_deref(), Some("one"));
+    assert_eq!(status.presses, ["one"]);
     let by = |asked: &Asked| asked.install().state().wanted.unwrap().by;
     assert_eq!(by(&asked).as_deref(), Some("laptop"));
 
-    let refuse = |asked: &Asked| {
-        let lock = asked.fixture.lock();
-        asked
-            .install()
-            .refuse(&lock, &asked.trees[1], "it did not open", None)
-            .unwrap();
-    };
-    refuse(&asked);
+    let lock = asked.fixture.lock();
+    asked
+        .install()
+        .refuse(&lock, &asked.trees[1], "it did not open", None)
+        .unwrap();
+    drop(lock);
     assert_eq!(asked.status().wanted, None);
     let again = asked.answer(&go("0.2.21", "one"));
     assert_eq!(outcome(&again), Refused::FAILED);
@@ -159,8 +193,13 @@ fn a_press_is_followed_once() {
     assert_eq!(asked.status().failed.len(), 1);
 
     assert_eq!(outcome(&asked.answer(&go("0.2.21", "two"))), "accepted");
-    assert_eq!(asked.status().press.as_deref(), Some("two"));
+    assert_eq!(asked.status().presses, ["one", "two"]);
     assert!(asked.status().failed.is_empty());
+    let nameless = Ask {
+        press: Some("\n".into()),
+        ..go("0.2.21", "")
+    };
+    assert_eq!(outcome(&asked.answer(&nameless)), Refused::UNREADABLE);
 }
 
 #[test]
@@ -172,7 +211,7 @@ fn what_is_asked_for_is_no_way_back_and_no_way_around() {
     assert_eq!(outcome(&asked.answer(&go("0.2.22", "b"))), "accepted");
     assert_eq!(outcome(&asked.answer(&go("0.2.21", "c"))), "accepted");
     assert_eq!(asked.status().wanted.as_deref(), Some("0.2.22"));
-    assert_eq!(asked.status().press.as_deref(), Some("b"));
+    assert_eq!(asked.status().presses, ["b"]);
 
     asked.change(|state| {
         state.withdrawn = vec![Withdrawn {
@@ -189,7 +228,7 @@ fn what_is_asked_for_is_no_way_back_and_no_way_around() {
     }
     assert_eq!(asked.status().wanted.as_deref(), Some("0.2.22"));
 
-    let nobody = || None;
+    let nobody = Told::default();
     let agent = Here {
         agent: true,
         ..asked.here(&nobody)
@@ -229,51 +268,48 @@ fn names_from_elsewhere_are_kept_short_and_plain() {
 }
 
 #[test]
-fn it_says_whether_it_is_ready_and_what_is_in_the_way() {
+fn the_service_gets_ready_what_isnt_yet() {
     let asked = Asked::new();
-    let prepare = Ask {
-        version: Some("0.2.21".into()),
-        ..Ask::new(PREPARE)
+    let mut service = Told::runs(&asked.trees[0]);
+    let prepare = |service: &Told, version: &str| {
+        let ask = Ask {
+            version: Some(version.into()),
+            ..Ask::new(PREPARE)
+        };
+        let answer = answer_to(&ask, &asked.here(service));
+        (outcome(&answer).to_owned(), service.prepares.take())
     };
-    let looked = |error: Option<&str>, at| {
-        asked.change(|state| {
-            state.checked = Some(Checked {
-                at,
-                version: None,
-                error: error.map(Into::into),
-            });
-        });
-    };
-    // What went wrong before it was asked is no answer.
-    looked(Some("no network"), 5);
-    assert_eq!(outcome(&asked.answer(&prepare)), "accepted");
-    assert_eq!(asked.status().trouble, None);
-    let state = asked.install().state();
-    assert!(to_prepare(asked.install(), &state));
-    let at = state.prepare.unwrap().at;
-    looked(Some("no space"), at + 1);
-    assert_eq!(asked.status().trouble.as_deref(), Some("no space"));
-    // Asked once more, it looks once more.
-    asked.change(|state| state.prepare.as_mut().unwrap().at = 1);
-    assert_eq!(outcome(&asked.answer(&prepare)), "accepted");
-    assert!(asked.install().state().prepare.unwrap().at >= at);
+    let accepted = "accepted".to_owned();
+    let told = |version: &str| (accepted.clone(), vec![version.to_owned()]);
+    let nothing_to_do = (accepted.clone(), Vec::new());
+    assert_eq!(prepare(&service, "0.2.21"), told("0.2.21"));
+    assert_eq!(prepare(&service, "0.2.20"), nothing_to_do);
+    asked.is_ready(1);
+    assert_eq!(prepare(&service, "0.2.21"), nothing_to_do);
+    assert_eq!(prepare(&service, "0.2.22"), told("0.2.22"));
+    // Wanting to run it is another question.
+    assert_eq!(asked.install().state(), State::default());
 
-    let next = &asked.trees[1];
-    let lock = asked.fixture.lock();
-    asked.install().set_next(&lock, Some(next)).unwrap();
-    drop(lock);
-    assert!(!to_prepare(asked.install(), &asked.install().state()));
-    let status = asked.status();
-    assert_eq!(status.ready.as_deref(), Some("0.2.21"));
-    assert_eq!(status.trouble, None);
+    let status = |service: &Told| {
+        let answer = answer_to(&Ask::new(STATUS), &asked.here(service));
+        answer.status.unwrap()
+    };
+    let preparing = Preparing {
+        state: "fetching".into(),
+        version: Some("0.2.22".into()),
+        received: 5,
+        size: 9,
+        why: None,
+    };
+    service.running.as_mut().unwrap().preparing = Some(preparing.clone());
+    let both = status(&service);
+    assert_eq!(both.ready.as_deref(), Some("0.2.21"));
+    assert_eq!(both.preparing, Some(preparing));
     // In its first minute it runs already and isn't kept yet.
-    let status = asked
-        .answer_while(&Ask::new(STATUS), "0.2.21", next.root().to_owned())
-        .status
-        .unwrap();
-    assert_eq!(status.ready, None);
-    assert_eq!(status.running.as_deref(), Some("0.2.21"));
-    assert_eq!(status.selected.as_deref(), Some("0.2.20"));
+    let first_minute = status(&Told::runs(&asked.trees[1]));
+    assert_eq!(first_minute.ready, None);
+    assert_eq!(first_minute.running.as_deref(), Some("0.2.21"));
+    assert_eq!(first_minute.selected.as_deref(), Some("0.2.20"));
 }
 
 #[test]
@@ -292,7 +328,7 @@ fn a_connection_carries_many_questions_and_tells_what_changes() {
         let here = Here {
             version: "0.2.20",
             install: Install::at(&prefix),
-            service: &|| None,
+            service: &Told::default(),
             agent: false,
         };
         serve(questions, output, &here)
@@ -305,7 +341,7 @@ fn a_connection_carries_many_questions_and_tells_what_changes() {
 
     ask.write_all(Ask::new(WATCH).line().as_bytes()).unwrap();
     assert_eq!(hear().status.unwrap().wanted, None);
-    asked.change(|state| state.want("0.2.21", None));
+    asked.wants("0.2.21");
     assert_eq!(hear().status.unwrap().wanted.as_deref(), Some("0.2.21"));
     // The next question ends that.
     ask.write_all(go("0.2.22", "a").line().as_bytes()).unwrap();
@@ -353,13 +389,13 @@ fn a_computer_is_told_only_what_it_doesnt_know_yet() {
     assert_eq!(stands(&ready, &pressed), (Step::Go, Is::UPDATING, false));
     let told = Status {
         wanted: some("0.2.21"),
-        press: some("one"),
+        presses: vec!["one".into()],
         ..ready.clone()
     };
     assert_eq!(stands(&told, &pressed), (Step::Wait, Is::UPDATING, false));
     // Somebody pressed there as well, for the same version or a later one.
     let other = Status {
-        press: some("two"),
+        presses: vec!["two".into()],
         ..told.clone()
     };
     assert_eq!(stands(&other, &pressed).0, Step::Go);
@@ -372,15 +408,23 @@ fn a_computer_is_told_only_what_it_doesnt_know_yet() {
     let starting = Status {
         running: some("0.2.21"),
         serving: false,
-        ..told
+        ..told.clone()
     };
     assert_eq!(
         stands(&starting, &pressed),
         (Step::Wait, Is::UPDATING, false)
     );
-    let done = Status {
+    let first_minute = Status {
         serving: true,
         ..starting
+    };
+    assert_eq!(
+        stands(&first_minute, &pressed),
+        (Step::Wait, Is::UPDATED, false)
+    );
+    let done = Status {
+        selected: some("0.2.21"),
+        ..first_minute
     };
     assert_eq!(stands(&done, &pressed), (Step::Done, Is::UPDATED, false));
     let off = Status {
@@ -392,21 +436,47 @@ fn a_computer_is_told_only_what_it_doesnt_know_yet() {
     let failed = Status {
         failed: vec![Failure {
             version: "0.2.21".into(),
-            reason: "it did not open".into(),
-            press: some("one"),
+            reason: "It did not open".into(),
         }],
-        ..old.clone()
+        wanted: None,
+        ready: None,
+        ..told.clone()
     };
     assert_eq!(stands(&failed, &pressed), (Step::Done, Is::WENT_BACK, true));
+    assert_eq!(stands(&failed, &prepare), (Step::Done, Is::CANT, true));
     let again = Target {
         press: some("two"),
         ..pressed.clone()
     };
     assert_eq!(stands(&failed, &again).0, Step::Go);
-    let full = Status {
-        trouble: some("no space"),
+    // Somebody there chose another version meanwhile.
+    let otherwise = Status {
+        wanted: None,
+        ..told
+    };
+    assert_eq!(stands(&otherwise, &pressed), (Step::Done, Is::READY, false));
+
+    let at_it = |state: &str, why: Option<&str>| Status {
+        preparing: Some(Preparing {
+            state: state.into(),
+            why: why.map(Into::into),
+            ..Preparing::default()
+        }),
         ..old.clone()
     };
+    for goes_on in ["fetching", "a later word"] {
+        let status = at_it(goes_on, None);
+        assert_eq!(
+            stands(&status, &prepare),
+            (Step::Wait, Is::PREPARING, false)
+        );
+    }
+    let offline = at_it(Preparing::OFFLINE, Some("there is no network"));
+    assert_eq!(
+        stands(&offline, &prepare),
+        (Step::Wait, Is::PREPARING, true)
+    );
+    let full = at_it(Preparing::FAILED, Some("no space"));
     assert_eq!(stands(&full, &prepare), (Step::Prepare, Is::CANT, true));
     assert_eq!(stands(&full, &pressed), (Step::Go, Is::PREPARING, true));
     for never in [
@@ -416,7 +486,7 @@ fn a_computer_is_told_only_what_it_doesnt_know_yet() {
         },
         Status {
             withdrawn: vec!["0.2.21".into()],
-            ..old
+            ..old.clone()
         },
     ] {
         assert_eq!(stands(&never, &pressed), (Step::Done, Is::CANT, true));
@@ -451,32 +521,35 @@ fn a_later_version_is_followed_once_it_has_proven_itself() {
     let asked = Asked::new();
     let lock = asked.fixture.lock();
     let install = asked.install();
-    install
-        .refuse(&lock, &asked.trees[1], "you went back", None)
-        .unwrap();
-    assert_eq!(follows("0.2.20", &install.state(), &there), None);
+    let refuse = |pause| {
+        install
+            .refuse(&lock, &asked.trees[1], "you went back", pause)
+            .unwrap();
+        follows("0.2.20", &install.state(), &there)
+    };
+    assert_eq!(refuse(None), None);
+    assert_eq!(refuse(Some(Duration::from_secs(60))), None);
+    // What may be offered again may be followed again.
+    assert_eq!(refuse(Some(Duration::ZERO)), later);
 }
 
 #[test]
 fn it_goes_on_once_it_is_ready_and_has_proven_itself() {
     let asked = Asked::new();
-    let (install, trees) = (asked.install(), &asked.trees);
-    let due = |running: usize| {
-        let due = due(install, &trees[running]).unwrap();
-        due.map(|tree| tree.version().to_owned())
+    let has_to = |running: usize| match own(asked.install(), &asked.trees[running]).unwrap() {
+        Own::Nothing => "nothing".to_owned(),
+        Own::Prepare(version) => format!("prepare {version}"),
+        Own::Update(tree) => format!("update to {}", tree.version()),
     };
-    let later = Some("0.2.22".to_owned());
-    install
-        .set_next(&asked.fixture.lock(), Some(&trees[2]))
-        .unwrap();
-    assert_eq!(due(0), None, "nobody asked");
+    asked.is_ready(2);
+    assert_eq!(has_to(0), "nothing", "nobody asked");
     // A later one than was asked for will do.
-    asked.change(|state| state.want("0.2.21", None));
-    assert_eq!(due(0), later);
-    assert_eq!(due(1), None, "it runs what was asked for");
-    asked.change(|state| state.want("0.2.22", None));
-    assert_eq!(due(1), None, "it has yet to prove itself");
-    assert_eq!(due(2), None);
-    asked.change(|state| state.want("0.2.23", None));
-    assert_eq!(due(0), None, "that one isn't ready");
+    asked.wants("0.2.21");
+    assert_eq!(has_to(0), "update to 0.2.22");
+    assert_eq!(has_to(1), "nothing", "it runs what was asked for");
+    asked.wants("0.2.22");
+    assert_eq!(has_to(1), "nothing", "it has yet to prove itself");
+    assert_eq!(has_to(2), "nothing");
+    asked.wants("0.2.23");
+    assert_eq!(has_to(0), "prepare 0.2.23");
 }

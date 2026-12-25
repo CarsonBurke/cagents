@@ -4,9 +4,10 @@
 //! The command reads one JSON object per line and answers with one, for as
 //! long as the connection lasts. It answers from the installation's files and
 //! from what the service there says about itself, so it works while that is
-//! off, being replaced or of another version. It starts and changes nothing
-//! but [`State::wanted`] and [`State::prepare`]: the service brings itself to
-//! what is wanted there.
+//! off, being replaced or of another version. It starts nothing. The service
+//! gets a version ready when it is told to, and brings itself to the one that
+//! [`State::wanted`](crate::State::wanted) names, which is all that is written
+//! here.
 //!
 //! Nobody sends a program or an address. Every computer finds a version,
 //! verifies and tries it itself, so the worst a hostile one can do to another
@@ -19,8 +20,8 @@
 mod answer;
 mod plan;
 
-pub use answer::{Here, Service, answer_to, serve, to_prepare};
-pub use plan::{Computer, Step, Target, due, follows, stands};
+pub use answer::{Here, Running, Service, answer_to, serve};
+pub use plan::{Computer, Own, Step, Target, follows, own, stands};
 
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -40,8 +41,8 @@ pub struct Ask {
     /// With [`PREPARE`] and [`GO`]: the release that is meant.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
-    /// With [`GO`]: which press of the button it is. The same one again is no
-    /// new wish.
+    /// With [`GO`]: which press of a button it is, a name nobody gave another
+    /// one. Hearing of the same one again is no new wish.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub press: Option<String>,
     /// With [`GO`]: the name of the computer it was pressed on.
@@ -118,7 +119,8 @@ pub struct Hello {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Status {
-    /// The version of the service. Absent where none runs.
+    /// The version of the service. Absent where none runs, and no version for
+    /// one that doesn't say.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub running: Option<String>,
     /// Whether that service answers ordinary requests.
@@ -129,11 +131,16 @@ pub struct Status {
     /// The version it can go on to at once.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ready: Option<String>,
-    /// The version it is to bring itself to, and the press that asked for it.
+    /// How far it is with getting one ready; absent when it isn't at it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preparing: Option<Preparing>,
+    /// The version it is to bring itself to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wanted: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub press: Option<String>,
+    /// The last presses it heard of. One that is here while its version is
+    /// neither wanted nor running has had its outcome.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub presses: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub failed: Vec<Failure>,
     /// Versions it knows their publisher took back.
@@ -142,23 +149,47 @@ pub struct Status {
     /// Why this computer never updates itself, in one sentence.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cant: Option<String>,
-    /// Why it isn't ready although it was asked to be, in one sentence.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub trouble: Option<String>,
 }
 
-/// A version that did not work there.
+/// The words are those its service uses for itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preparing {
+    /// `looking`, `fetching`, `verifying`, `trying`, or one of the words
+    /// below. A reader takes one it doesn't know for one that goes on.
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Of `size` bytes that have to be fetched.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub received: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub size: u64,
+    /// Why it doesn't go on, in one sentence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+impl Preparing {
+    /// It goes on by itself once there is a network.
+    pub const OFFLINE: &str = "offline";
+    pub const FAILED: &str = "failed";
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+/// A version that did not work there, or that somebody went back from.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Failure {
     pub version: String,
     /// One sentence for a person.
     pub reason: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub press: Option<String>,
 }
 
-/// It was understood and is remembered. How it goes is in [`Status`].
+/// It was understood and begins. How it goes is in [`Status`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Accepted {
