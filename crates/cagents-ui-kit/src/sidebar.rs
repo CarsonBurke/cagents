@@ -1618,8 +1618,12 @@ impl SidebarProject {
         {
             return checkout;
         }
+        // Saved rows have no Git order, so one at the key itself, as of a
+        // folder that became a repository, is looked for first.
         self.worktrees
-            .first()
+            .iter()
+            .find(|worktree| worktree.path == checkout)
+            .or_else(|| self.worktrees.first())
             .map_or(checkout, |worktree| worktree.path.as_path())
     }
 
