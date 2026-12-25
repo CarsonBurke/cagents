@@ -557,8 +557,8 @@ fn outlives_its_terminal(daemon: &mut Command) {
 /// An update in the moment in which another version stands by. The service was
 /// asked to let go, and hears it once it is
 /// [`continued`](Self::continue_service). The supervisor hears nothing until
-/// the service has ended. Then the kernel hangs up on it, which ends it, and
-/// has it go on.
+/// the service has ended. Then the kernel has it go on, but hangs up on it
+/// first, which ends it unless it [`outlives_its_terminal`].
 #[cfg(target_os = "linux")]
 struct Between {
     service: Service,
