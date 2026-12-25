@@ -222,16 +222,29 @@ impl PullRequest {
         }
     }
 
-    /// Shows the checks of `known` where they are the same commit's and were
-    /// read after these, and otherwise what [`Self::keep_listed_checks`] does.
-    /// This came with `read` and `known` with `known_read`: GitHub can confirm
-    /// that a list hasn't changed long after its checks were read.
+    /// Shows the checks of `known` as [`Self::take_newer_checks`] does, and
+    /// otherwise as [`Self::keep_listed_checks`] does.
     pub fn keep_newer_checks(
         &mut self,
         read: Option<Read>,
         known: &Self,
         known_read: Option<Read>,
     ) {
+        if !self.take_newer_checks(read, known, known_read) {
+            self.keep_listed_checks(known, known_read.map(|read| read.checks_at_unix_ms));
+        }
+    }
+
+    /// Shows the checks of `known` where they are the same commit's and were
+    /// read after these, and says whether it does. This came with `read` and
+    /// `known` with `known_read`: GitHub can confirm that a list hasn't
+    /// changed long after its checks were read.
+    pub fn take_newer_checks(
+        &mut self,
+        read: Option<Read>,
+        known: &Self,
+        known_read: Option<Read>,
+    ) -> bool {
         let read_at = |row: &Self, read: Option<Read>| {
             row.checks_read_at
                 .or(read.map(|read| read.checks_at_unix_ms))
@@ -243,14 +256,14 @@ impl PullRequest {
             && read
                 .zip(known_read)
                 .is_some_and(|(read, known_read)| read.reader == known_read.reader)
-            && known_at > read_at(self, read);
-        // Nor does a later read that only calls them failing say more than
-        // checks that show the failure was replaced.
-        if newer && !known.failure_is_explained_by(self) {
+            && known_at > read_at(self, read)
+            // A later read that only calls them failing says no more than
+            // checks that show the failure was replaced.
+            && !known.failure_is_explained_by(self);
+        if newer {
             self.take_checks(known, known_at);
-        } else {
-            self.keep_listed_checks(known, known_at);
         }
+        newer
     }
 
     /// Whether all this says is that GitHub calls its checks failing, and
