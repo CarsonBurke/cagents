@@ -39,7 +39,7 @@
 #   home/.config/fixture-forge-issues.json  An array of issues, each with
 #       number, url (https://github.com/OWNER/NAME/issues/N), title, state
 #       (OPEN or CLOSED) and updatedAt, and optionally stateReason
-#       (COMPLETED, NOT_PLANNED or DUPLICATE) and author.login. A lookup by
+#       (COMPLETED, NOT_PLANNED or DUPLICATE), author.login and body. A lookup by
 #       number answers a number no pull request is seeded with as its issue.
 #       fixtureClosedBy says what closed a CLOSED one: the number of a seeded
 #       pull request or a commit's SHA; without it, a person did. An open seed
@@ -1190,17 +1190,19 @@ api() {
             item=$(seeded "$slug" | jq -c --argjson number "$number" --arg kind "$kind" '
                 map(select(.number == $number)) | .[0] // empty
                 | (.url | split("/") | .[3:5] | join("/")) as $base
-                | {number, title, body: (.body // null), html_url: .url,
+                | {number, title, body: (.body // null), html_url: .url, updated_at: .updatedAt,
                     state: (if .state == "OPEN" then "open" else "closed" end)}
                     + if $kind == "issues" then {pull_request: {html_url: .url}} else {
-                        head: {ref: .headRefName,
+                        merged: (.state == "MERGED"), draft: (.isDraft // false),
+                        mergeable: null, mergeable_state: "unknown",
+                        head: {ref: .headRefName, sha: .headRefOid,
                             repo: {full_name: "\(.headRepositoryOwner.login)/\(.headRepository.name)"}},
                         base: {ref: .baseRefName, repo: {full_name: $base}}} end')
             if [ -z "$item" ] && [ "$kind" = issues ]; then
                 found_issues=$(seeded_issues "$slug")
                 item=$(printf '%s\n' "$found_issues" | jq -c --argjson number "$number" '
                     map(select(.number == $number)) | .[0] // empty
-                    | {number, title, body: (.body // null), html_url: .url,
+                    | {number, title, body: (.body // null), html_url: .url, updated_at: .updatedAt,
                         state: (.state | ascii_downcase)}')
             fi
             [ -n "$item" ] || not_found

@@ -731,6 +731,7 @@ no pull requests and no review requests except those seeded below:
 | `gh api graphql` | seeded pull requests, then seeded issues, by number for `CagentsNumbered`, with GitHub's `NOT_FOUND` for a number neither has, and what finished each of them for `CagentsIssueStatus`, seeded open pull requests, browser search results and review-request history, and review and checkout data for pull requests with `fixtureReviewFiles`, whose files `markFileAsViewed` and `unmarkFileAsViewed` mark in the seed |
 | `gh api graphql` with `mergePullRequest`, and what its commit would say | merges a seeded pull request that is open, at the expected head and ready as its `mergeStateStatus` says, which rewrites the seed, or refuses in GitHub's words; the seed's `fixtureViewerPermission`, `fixtureMergeMethods` and `fixtureMergeMessage` set who may, how, and the message |
 | `gh api repos/OWNER/NAME/issues?creator=LOGIN&...` | the creator's most recently updated seeded pull request, with an `Etag` that changes when that row does, and gh's `HTTP 304` failure when `If-None-Match` still matches it |
+| `gh api repos/OWNER/NAME/pulls/N` and `.../issues/N` | the seeded pull request or issue, through the caller's `--jq`, as a saved command reads what it runs on; `issues/N` answers for pull requests too, and an unknown number is `404 Not Found` |
 | `gh api repos/OWNER/NAME/releases` | `[]`; any other REST endpoint is `404 Not Found` |
 
 Anything else, including every other write, fails and names the command. A project
@@ -824,8 +825,8 @@ Issues a chat names by number come from `home/.config/fixture-forge-issues.json`
 an array of issues each with `number`, `url` (under
 `https://github.com/OWNER/NAME/issues/`), `title`, `state` (`OPEN` or
 `CLOSED`) and `updatedAt`, and optionally `stateReason` (`COMPLETED`,
-`NOT_PLANNED` or `DUPLICATE`) and `author.login`. A number seeded as a pull
-request is answered as that pull request.
+`NOT_PLANNED` or `DUPLICATE`), `author.login` and `body`. A number seeded as a
+pull request is answered as that pull request.
 
 For `cagents gh issue-status`, a closed issue's `fixtureClosedBy` says what
 closed it: the number of a seeded pull request, or a commit's SHA. Without it, a
