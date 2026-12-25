@@ -9344,12 +9344,23 @@ fn an_antigravity_that_approves_everything_is_shown_in_that_mode() {
             .unwrap_err();
         assert!(error.contains("can't be put back to asking"), "{error}");
     }
-    // What it is in is a no-op.
-    let step = acp
-        .command(Command::SetPermissionMode {
+    // Choosing it again has Antigravity accept edits again, once, and what it
+    // is in is a no-op.
+    let choose = |acp: &mut Acp| {
+        acp.command(Command::SetPermissionMode {
             mode: "bypassPermissions".into(),
         })
+        .unwrap()
+    };
+    let step = choose(&mut acp);
+    assert!(step.events.is_empty());
+    let setting = only_write(&step);
+    assert_eq!(setting["params"]["value"], "accept-edits");
+    let mut options = agy_new()["configOptions"].clone();
+    options[2]["currentValue"] = json!("accept-edits");
+    acp.receive(reply(setting, json!({"configOptions": options})))
         .unwrap();
+    let step = choose(&mut acp);
     assert!(step.writes.is_empty() && step.events.is_empty());
 
     // What the launch names wins over the setting, and shows as it is.
@@ -9549,6 +9560,9 @@ fn an_antigravity_that_approves_everything_also_accepts_edits() {
                 opened["configOptions"].as_array_mut().unwrap().pop();
             }
             let mut step = acp.receive(reply(only_write(&opening), opened)).unwrap();
+            // A resumed conversation also asks for its saved title.
+            step.writes
+                .retain(|write| write["method"] != "session/list");
             if outcome == "no modes" {
                 assert!(step.writes.is_empty(), "{:?}", step.writes);
             } else {
@@ -9576,7 +9590,7 @@ fn an_antigravity_that_approves_everything_also_accepts_edits() {
             assert!(step.events.contains(&Event::Ready(true)));
             let warned = step.events.iter().any(|event| {
                 matches!(event, Event::Error { message, fatal: false }
-                    if message.contains("may still ask before it edits files"))
+                    if message.ends_with(". It may still ask before it edits files."))
             });
             assert_eq!(
                 warned,
@@ -9588,7 +9602,11 @@ fn an_antigravity_that_approves_everything_also_accepts_edits() {
                 Event::PermissionMode(mode) => mode.as_deref() == Some(BYPASS),
                 _ => true,
             }));
-            assert_eq!(records.permission_mode(&session).as_deref(), Some(BYPASS));
+            // Opening it again keeps that the reader chose it.
+            assert_eq!(
+                records.permission_choice(&session),
+                Some((BYPASS.to_owned(), resumed))
+            );
 
             // The agent leaving that mode by itself doesn't refuse a message.
             acp.receive(update(

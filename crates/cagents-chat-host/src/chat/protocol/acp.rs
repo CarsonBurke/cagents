@@ -361,8 +361,23 @@ fn prepare_startup(
         reasoning,
         mode,
     } = startup.settings;
+    let shown = if bypass {
+        Some(BYPASS)
+    } else {
+        mode.as_deref().map(|own| profile.mode_meaning(own))
+    };
+    // A reopened conversation still in the mode the reader chose for it keeps
+    // that receipt, so that opening it once more follows the choice too.
+    let chosen_mode = launch
+        .session_id
+        .as_deref()
+        .and_then(|id| antigravity_records.as_ref()?.permission_choice(id))
+        .filter(|(saved, chosen)| *chosen && Some(saved.as_str()) == shown)
+        .map(|(saved, _)| saved);
     let mode = if bypass {
-        Some(crate::agent::antigravity::BYPASS_SESSION_MODE.to_owned())
+        // Only a launch from outside cagents names Plan beside the switch.
+        mode.filter(|own| own == "plan")
+            .or_else(|| Some(crate::agent::antigravity::BYPASS_SESSION_MODE.to_owned()))
     } else {
         mode
     };
@@ -384,6 +399,7 @@ fn prepare_startup(
             separate_antigravity_home: launch.provider == crate::agent::Provider::Antigravity
                 && crate::agent::antigravity::selected_home(&launch.recipe.arguments)?.is_some(),
             bypass,
+            chosen_mode,
             antigravity_launch: (launch.provider == crate::agent::Provider::Antigravity)
                 .then(|| launch.clone()),
             permission_arguments,
@@ -1465,7 +1481,13 @@ impl Acp {
         let required = match setting {
             // The switch still approves what it can on its own.
             Setting::Mode(_) if self.bypass => {
-                message.push_str(" It may still ask before it edits files.");
+                if !message.starts_with(chat::ACP_SIGN_IN_PREFIX)
+                    && !message.starts_with(chat::ACP_NO_ALLOWANCE_PREFIX)
+                {
+                    let end = message.trim_end().trim_end_matches('.').len();
+                    message.truncate(end);
+                    message.push_str(". It may still ask before it edits files.");
+                }
                 false
             }
             Setting::Mode(_) => self.stage == Stage::Configuring,

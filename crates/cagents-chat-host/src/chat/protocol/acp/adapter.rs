@@ -294,6 +294,13 @@ impl Acp {
                 }
                 self.chosen_mode = Some(mode.clone());
                 if self.bypass {
+                    // The conversation can have left the mode that goes with
+                    // the switch, as `/plan` does; choosing again returns.
+                    let own = crate::agent::antigravity::BYPASS_SESSION_MODE;
+                    if self.config.offers_mode(own) && self.config.current_mode() != Some(own) {
+                        self.settings.push_back(Setting::Mode(own.into()));
+                        self.advance_settings(&mut step);
+                    }
                     return Ok(step);
                 }
                 let own = self.profile.own_mode(&mode).to_owned();
