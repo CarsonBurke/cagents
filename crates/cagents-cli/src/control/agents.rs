@@ -1739,8 +1739,7 @@ pub(super) fn execute_with_context(
             }
             if let Some(applied) = applied {
                 let name = session.handles(&[agent.to_string()]).name(agent);
-                output.human = format!("{}\n{}", settings_line(&name, &applied), output.human);
-                output.data["settings"] = json!(applied);
+                add_settings(&mut output, &name, &applied);
             }
             Ok(output)
         }
@@ -2091,6 +2090,17 @@ fn interrupted_queue(
         ));
     }
     said
+}
+
+/// Adds to a follow-up's `output` the settings it changed, after the first
+/// line, which readers of the output parse.
+fn add_settings(
+    output: &mut CommandOutput,
+    name: &str,
+    applied: &cagents::agent_execution::AppliedSettings,
+) {
+    output.human = with_second_line(&output.human, &settings_line(name, applied));
+    output.data["settings"] = json!(applied);
 }
 
 /// What an agent's settings are now, and when they apply.

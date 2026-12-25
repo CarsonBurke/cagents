@@ -2035,6 +2035,26 @@ fn a_settings_change_says_what_the_agent_uses_and_when() {
         settings_line("reviewer", &applied),
         "Agent reviewer now uses model opus, effort high, fast mode off"
     );
+    // A chat showing the command still reads the run it was sent as.
+    for human in [
+        "Accepted agent 1a2b3c4d run 5e6f7a8b",
+        "agent 1a2b3c4d (claude) run 5e6f7a8b Succeeded\n\nDone",
+    ] {
+        let mut output = CommandOutput {
+            command: "agent.send",
+            data: json!({}),
+            human: human.into(),
+        };
+        add_settings(&mut output, "1a2b3c4d", &applied);
+        assert!(
+            output
+                .human
+                .contains("\nAgent 1a2b3c4d now uses model opus")
+        );
+        assert_eq!(output.data["settings"]["model"], "opus");
+        assert_eq!(read_run(&output.human), read_run(human));
+        assert_eq!(read_run(human).unwrap().agent, "1a2b3c4d");
+    }
     assert_eq!(
         settings_line(
             "reviewer",
