@@ -492,6 +492,94 @@ fn an_edit_during_switch_keeps_the_source_open_until_finish_uses_the_same_window
     assert!(app.core.main_window_id().is_none());
 }
 
+/// A switch closes this window, and with it what the unreachable device
+/// never took, so it asks as closing does. A device's own window beside this
+/// one leaves it open, and asks nothing.
+#[test]
+fn a_switch_asks_before_it_loses_changes_the_device_never_took() {
+    use crate::workspace_model::ModelEdit;
+
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let (publisher, _requests) = super::super::workspace_model_sync::test_model_channel();
+    app.workspace_model_tx = publisher;
+    app.daemon_health_ui.health = super::super::tests::DAEMON_OUTAGE;
+    let window = window::Id::unique();
+    app.core.set_main_window_id(Some(window));
+    app.device_ui.devices = vec!["fixture-device".into()];
+    let rename = |app: &mut Cagents, title: &str| {
+        assert!(app.publish_model_edit(ModelEdit::RetitleChannel {
+            id: crate::model::ChannelId::new(),
+            title: title.into(),
+        }));
+    };
+    let answer = |app: &mut Cagents| {
+        let asked = app.dialogs.automation_close_generation;
+        drop(app.update(Message::DiscardUnsentChangesAndLeave(asked)));
+        assert!(app.dialogs.transient_work_close.is_none());
+    };
+    rename(&mut app, "Lexer");
+
+    drop(app.update(Message::Device(Action::OpenDeviceWindow(0))));
+    assert!(app.dialogs.transient_work_close.is_none());
+    drop(app.update(Message::Device(Action::DeviceOpened {
+        device: "fixture-device".into(),
+        result: Ok(None),
+        replace: false,
+        source_token: None,
+    })));
+    assert!(app.window_exit.exit.is_none());
+
+    drop(app.update(Message::Device(Action::Device(0))));
+    assert_eq!(app.dialogs.transient_work_close, Some(window));
+    assert_eq!(
+        app.dialogs.leaving,
+        Leaving::Switch("fixture-device".into())
+    );
+    assert!(app.device_ui.switching.is_none(), "nothing starts yet");
+    drop(app.update(Message::CancelTransientWorkClose));
+    assert!(!app.device_ui.busy());
+
+    drop(app.update(Message::Device(Action::Device(0))));
+    answer(&mut app);
+    drop(app.update(Message::Device(Action::Device(0))));
+    assert_eq!(app.device_ui.switching.as_deref(), Some("fixture-device"));
+
+    // One made while the device was connecting is asked about by itself, and
+    // the device's window waits.
+    rename(&mut app, "Later");
+    let (_, opened) = OpenedSwitch::target(
+        "fixture-device",
+        WindowOrigin {
+            name: "primary".into(),
+            takes_place: true,
+        },
+    );
+    let slot = opened.slot.clone();
+    drop(app.update(Message::Device(Action::DeviceOpened {
+        device: "fixture-device".into(),
+        result: Ok(Some(opened)),
+        replace: true,
+        source_token: None,
+    })));
+    assert!(app.window_exit.exit.is_none());
+    assert_eq!(app.dialogs.leaving, Leaving::FinishSwitch);
+    let lost = app.unsent_changes_lost_by(&Leaving::FinishSwitch).unwrap();
+    assert!(
+        lost.ends_with("will be lost if you switch now: naming a channel “Later”."),
+        "{lost}"
+    );
+    answer(&mut app);
+    drop(app.update(Message::Device(Action::FinishSwitch)));
+    drop(
+        app.update(Message::Device(Action::SwitchDestinationChecked {
+            slot,
+            result: Ok(true),
+            source_token: None,
+        })),
+    );
+    assert!(app.window_exit.exit.is_some());
+}
+
 #[test]
 fn finishing_with_a_closed_destination_preserves_the_source() {
     let mut app = super::super::tests::context_inspector_test_app(false);

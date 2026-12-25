@@ -1,10 +1,10 @@
 //! What of the person's changes to the shared sidebar is still on its way to
 //! the background service. The publisher keeps them in memory until they are
-//! answered, so a window that closes first loses them, and says so.
+//! answered, so a window that goes first loses them, and says so.
 
 use super::*;
 use std::sync::Weak;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// How long a change may take to be answered before it counts as held up. A
 /// window closed right after a change that is going through asks nothing.
@@ -13,14 +13,19 @@ const ANSWERED_WITHIN: Duration = Duration::from_secs(2);
 /// How many changes the question names before it only counts them.
 const NAMED: usize = 5;
 
+/// How much of the question an update that is refused passes on: the updater
+/// reads at most 4 KiB.
+const REFUSAL_CHARS: usize = 800;
+
 /// A change the person made that only its request holds: the request carries
 /// this wherever it waits, and drops it once the registry took or refused it.
 #[derive(Debug)]
 pub(super) struct UnsentChange {
     change: Change,
     queued: Instant,
-    /// The person closes the window knowing it goes.
-    given_up: AtomicBool,
+    /// The [`Leaving::bit`]s the person chose knowing it goes. One that then
+    /// fails to happen settles nothing for another.
+    given_up: AtomicU8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,12 +106,15 @@ impl UnsentChanges {
         self.0.push(change);
     }
 
-    /// Those the person hasn't given up, oldest first.
+    /// Oldest first.
     fn iter(&self) -> impl Iterator<Item = Arc<UnsentChange>> + '_ {
-        self.0
-            .iter()
-            .filter_map(Weak::upgrade)
-            .filter(|change| !change.given_up.load(Ordering::Relaxed))
+        self.0.iter().filter_map(Weak::upgrade)
+    }
+
+    /// Those the person hasn't given up for the [`Leaving::bit`] `bit`.
+    fn lost_by(&self, bit: u8) -> impl Iterator<Item = Arc<UnsentChange>> + '_ {
+        self.iter()
+            .filter(move |change| change.given_up.load(Ordering::Relaxed) & bit == 0)
     }
 }
 
@@ -151,18 +159,27 @@ impl Cagents {
         Some(Arc::new(UnsentChange {
             change,
             queued: Instant::now(),
-            given_up: AtomicBool::new(false),
+            given_up: AtomicU8::new(0),
         }))
     }
 
     /// Names the changes that closing the window loses, while there are any:
     /// the background service can't take them, or is taking too long to.
     pub(in crate::app) fn unsent_changes_at_close(&self) -> Option<String> {
-        self.unsent_changes_at(Instant::now())
+        self.unsent_changes_lost_by(&Leaving::Close)
     }
 
-    fn unsent_changes_at(&self, now: Instant) -> Option<String> {
-        let unsent: Vec<_> = self.workspace_model_tx.unsent.iter().collect();
+    /// As [`Self::unsent_changes_at_close`], for any way this window goes.
+    pub(in crate::app) fn unsent_changes_lost_by(&self, leaving: &Leaving) -> Option<String> {
+        self.unsent_changes_at(leaving, Instant::now())
+    }
+
+    fn unsent_changes_at(&self, leaving: &Leaving, now: Instant) -> Option<String> {
+        let unsent: Vec<_> = self
+            .workspace_model_tx
+            .unsent
+            .lost_by(leaving.bit())
+            .collect();
         // They go in order, so one held up holds up those behind it.
         let held_up = self.daemon_health_ui.health.unavailable()
             || unsent
@@ -196,17 +213,43 @@ impl Cagents {
         };
         let place = crate::device::selected()
             .map_or("the background service", |device| device.name.as_str());
+        let leave = leaving.verb();
         Some(format!(
-            "{these} {have} reached {place} and will be lost if you close now: {named}."
+            "{these} {have} reached {place} and will be lost if you {leave} now: {named}."
         ))
     }
 
-    /// The person closes the window although it loses these. A change made
-    /// after this asks again.
-    pub(in crate::app) fn give_up_unsent_changes(&self) {
+    /// The person leaves although it loses these. A change made after this
+    /// asks again.
+    pub(in crate::app) fn give_up_unsent_changes(&self, leaving: &Leaving) {
         for change in self.workspace_model_tx.unsent.iter() {
-            change.given_up.store(true, Ordering::Relaxed);
+            change.given_up.fetch_or(leaving.bit(), Ordering::Relaxed);
         }
+    }
+
+    /// Why this window refuses an update that would lose changes nobody was
+    /// asked about here: it was started in another window or a terminal, or
+    /// they were made since. It does so once. The person who starts the update
+    /// again has read why, so nothing more is held until all of them are sent.
+    pub(in crate::app) fn refuse_update_for_unsent_changes(&mut self) -> Option<String> {
+        if self.workspace_model_tx.unsent.iter().next().is_none() {
+            self.window_exit.update_refused_for_unsent = false;
+            return None;
+        }
+        let lost = self.unsent_changes_lost_by(&Leaving::Update)?;
+        if std::mem::replace(&mut self.window_exit.update_refused_for_unsent, true) {
+            return None;
+        }
+        self.give_up_unsent_changes(&Leaving::Update);
+        // The answer to the update is one short line.
+        let mut lost = lost.replace(['\n', '\r'], " ");
+        if let Some((end, _)) = lost.char_indices().nth(REFUSAL_CHARS) {
+            lost.truncate(end);
+            lost.push('…');
+        }
+        Some(format!(
+            "{lost} To go ahead anyway, start the update again."
+        ))
     }
 }
 
@@ -273,13 +316,13 @@ mod tests {
         drop(app.update(Message::WindowCloseRequested(window)));
         assert_eq!(app.dialogs.transient_work_close, Some(window));
         let asked = app.dialogs.automation_close_generation;
-        drop(app.update(Message::DiscardUnsentChangesAndClose(asked - 1)));
+        drop(app.update(Message::DiscardUnsentChangesAndLeave(asked - 1)));
         assert_eq!(
             app.dialogs.transient_work_close,
             Some(window),
             "an answer to an earlier question gives nothing up"
         );
-        drop(app.update(Message::DiscardUnsentChangesAndClose(asked)));
+        drop(app.update(Message::DiscardUnsentChangesAndLeave(asked)));
         assert!(app.dialogs.transient_work_close.is_none());
 
         let saving = app.update(Message::WindowCloseRequested(window));
@@ -321,8 +364,11 @@ mod tests {
         let (mut app, _window, channel, _requests, _directory) = fixture();
         rename(&mut app, channel, "Lexer");
         let made = Instant::now();
-        assert_eq!(app.unsent_changes_at(made), None);
-        assert!(app.unsent_changes_at(made + ANSWERED_WITHIN).is_some());
+        assert_eq!(app.unsent_changes_at(&Leaving::Close, made), None);
+        assert!(
+            app.unsent_changes_at(&Leaving::Close, made + ANSWERED_WITHIN)
+                .is_some()
+        );
     }
 
     #[test]
@@ -351,7 +397,7 @@ mod tests {
         );
 
         // A change made after the others were given up asks again, alone.
-        app.give_up_unsent_changes();
+        app.give_up_unsent_changes(&Leaving::Close);
         assert_eq!(app.unsent_changes_at_close(), None);
         for name in 0..NAMED + 2 {
             rename(&mut app, ChannelId::new(), &format!("Channel {name}"));
@@ -362,5 +408,89 @@ mod tests {
             lost.ends_with("naming a channel “Channel 4” and 2 more."),
             "{lost}"
         );
+    }
+
+    fn prepare_update(app: &mut Cagents) -> Option<String> {
+        let (response, answer) = std::sync::mpsc::sync_channel(1);
+        drop(
+            app.update(Message::UiUpdate(crate::instance::UiUpdateRequest {
+                action: crate::instance::UiUpdateAction::Prepare,
+                response,
+            })),
+        );
+        answer.try_recv().ok()
+    }
+
+    /// The person agreed in this window, so the update they then start isn't
+    /// held for what they gave up.
+    #[tokio::test]
+    async fn updating_asks_first_and_then_goes_through() {
+        let (mut app, window, channel, requests, _directory) = fixture();
+        app.daemon_health_ui.health = DAEMON_OUTAGE;
+        app.update_ui.superseded = Some("/nonexistent/current/bin/cagents-ui".into());
+        rename(&mut app, channel, "Lexer");
+
+        let reopen = || Message::UpdateUi(update_ui::Action::Restart);
+        drop(app.update(reopen()));
+        assert_eq!(app.dialogs.transient_work_close, Some(window));
+        assert_eq!(app.dialogs.leaving, Leaving::Reopen);
+        assert!(!app.update_ui.updating());
+        assert!(
+            app.unsent_changes_lost_by(&Leaving::Reopen)
+                .unwrap()
+                .contains("will be lost if you reopen now: naming a channel “Lexer”")
+        );
+        let asked = app.dialogs.automation_close_generation;
+        drop(app.update(Message::DiscardUnsentChangesAndLeave(asked)));
+        assert!(app.dialogs.transient_work_close.is_none());
+        drop(app.update(reopen()));
+        assert!(app.dialogs.transient_work_close.is_none(), "asked once");
+
+        // An update that then goes wrong leaves closing to ask for itself.
+        assert!(app.unsent_changes_at_close().is_some());
+        assert_eq!(prepare_update(&mut app), None, "it is saving the window");
+        assert!(app.window_exit.update_prepared);
+        drop(requests);
+    }
+
+    /// An update started elsewhere reads what this window would lose, and is
+    /// held for it a single time, whatever is changed meanwhile.
+    #[tokio::test]
+    async fn an_update_started_elsewhere_is_refused_once() {
+        let (mut app, _window, channel, requests, _directory) = fixture();
+        app.daemon_health_ui.health = DAEMON_OUTAGE;
+        rename(&mut app, channel, "Lexer");
+
+        let refused = prepare_update(&mut app).unwrap();
+        assert_eq!(
+            refused,
+            "error: This change hasn't reached the background service and will be lost if you \
+             update now: naming a channel “Lexer”. To go ahead anyway, start the update again."
+        );
+        assert!(!app.window_exit.update_prepared);
+        assert!(app.dialogs.transient_work_close.is_none());
+
+        rename(&mut app, ChannelId::new(), "Later");
+        assert_eq!(prepare_update(&mut app), None);
+        assert!(app.window_exit.update_prepared);
+        app.window_exit.cancel_update_prepare();
+
+        // Once they were all sent, new ones are news again.
+        while requests.try_recv_request().is_ok() {}
+        assert_eq!(app.refuse_update_for_unsent_changes(), None);
+        rename(&mut app, channel, "Tokens");
+        assert!(app.refuse_update_for_unsent_changes().is_some());
+    }
+
+    #[test]
+    fn a_refused_update_answers_in_one_short_line() {
+        let (mut app, _window, _channel, _requests, _directory) = fixture();
+        app.daemon_health_ui.health = DAEMON_OUTAGE;
+        for _ in 0..NAMED {
+            rename(&mut app, ChannelId::new(), &"长\n".repeat(400));
+        }
+        let refused = app.refuse_update_for_unsent_changes().unwrap();
+        assert!(refused.len() < 4096 && !refused.contains('\n'));
+        assert!(refused.ends_with("start the update again."));
     }
 }

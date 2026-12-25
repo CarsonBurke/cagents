@@ -428,6 +428,40 @@ impl InspectorTransition {
     }
 }
 
+/// How the window goes, taking along what of the person's changes wasn't sent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) enum Leaving {
+    #[default]
+    Close,
+    /// For the device of this name, whose window hasn't been opened yet.
+    Switch(String),
+    /// For the device window that is open already.
+    FinishSwitch,
+    Update,
+    /// For the build that is installed already.
+    Reopen,
+}
+
+impl Leaving {
+    /// The same for what the person sees as one step.
+    pub(super) fn bit(&self) -> u8 {
+        match self {
+            Self::Close => 1,
+            Self::Switch(_) | Self::FinishSwitch => 1 << 1,
+            Self::Update | Self::Reopen => 1 << 2,
+        }
+    }
+
+    pub(super) fn verb(&self) -> &'static str {
+        match self {
+            Self::Close => "close",
+            Self::Switch(_) | Self::FinishSwitch => "switch",
+            Self::Update => "update",
+            Self::Reopen => "reopen",
+        }
+    }
+}
+
 pub(super) struct WindowCloseSave {
     pub(super) window: window::Id,
     pub(super) writer: crate::session::WriterIdentity,

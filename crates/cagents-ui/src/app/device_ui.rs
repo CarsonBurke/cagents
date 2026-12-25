@@ -1976,6 +1976,9 @@ impl Cagents {
             return self.refuse_device_switch(reason);
         }
         let slot = opened.slot.clone();
+        if let Some(asking) = self.ask_before_losing_changes(Leaving::FinishSwitch) {
+            return asking;
+        }
         let window = self.core.main_window_id();
         self.device_ui.busy = true;
         Self::switch_activation_token(window).then(move |source_token| {
@@ -2160,6 +2163,14 @@ impl Cagents {
                             self.device_ui.ready_switch = Some(opened);
                             return self.return_to_switch_source(source_token);
                         }
+                        if let Some(asking) = self.ask_before_losing_changes(Leaving::FinishSwitch)
+                        {
+                            self.device_ui.ready_switch = Some(opened);
+                            return Task::batch([
+                                self.return_to_switch_source(source_token),
+                                asking,
+                            ]);
+                        }
                         return self.commit_application_exit(opened.placement());
                     }
                     Ok(false) => {
@@ -2295,6 +2306,14 @@ impl Cagents {
                             self.device_ui.ready_switch = Some(opened);
                             return self.return_to_switch_source(source_token);
                         }
+                        if let Some(asking) = self.ask_before_losing_changes(Leaving::FinishSwitch)
+                        {
+                            self.device_ui.ready_switch = Some(opened);
+                            return Task::batch([
+                                self.return_to_switch_source(source_token),
+                                asking,
+                            ]);
+                        }
                         return self.commit_application_exit(opened.placement());
                     }
                     Ok(None) => {}
@@ -2337,6 +2356,12 @@ impl Cagents {
                 }
                 if replace && let Some(reason) = self.device_switch_blocker() {
                     return self.refuse_device_switch(reason);
+                }
+                if replace
+                    && let Some(asking) =
+                        self.ask_before_losing_changes(Leaving::Switch(name.clone()))
+                {
+                    return asking;
                 }
                 let source = (name
                     == crate::device::selected()

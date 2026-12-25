@@ -72,6 +72,8 @@ pub(super) struct ExitState {
     pub(super) update_flush_pending: bool,
     pub(super) update_generation: u64,
     pub(super) update_committed: bool,
+    /// This window has refused an update over changes that weren't sent.
+    pub(super) update_refused_for_unsent: bool,
     pub(super) window_close_save: Option<WindowCloseSave>,
     pub(super) window_close_attempt: u64,
     pub(super) verified_exit_snapshot: Option<(u64, Arc<WorkspaceState>)>,
@@ -812,17 +814,30 @@ impl Cagents {
         if self.window_close_transient_blocker().is_some()
             || self.unsent_changes_at_close().is_some()
         {
-            self.dialogs.automation_close_generation =
-                self.dialogs.automation_close_generation.wrapping_add(1);
-            self.dialogs.transient_work_close = Some(window);
-            return dialog_ui::Question::CloseWithUnsavedWork.focus(
-                widget::Id::new(TRANSIENT_CLOSE_CANCEL),
-                widget::Id::new(TRANSIENT_CLOSE_DISCARD),
-            );
+            return self.ask_to_leave(window, Leaving::Close);
         }
         self.dialogs.transient_work_close = None;
         let dirty = self.dirty_window_editors().collect();
         self.begin_dirty_close(DirtyCloseIntent::Application(window), dirty)
+    }
+
+    fn ask_to_leave(&mut self, window: window::Id, leaving: Leaving) -> Task<Message> {
+        self.dialogs.automation_close_generation =
+            self.dialogs.automation_close_generation.wrapping_add(1);
+        self.dialogs.transient_work_close = Some(window);
+        self.dialogs.leaving = leaving;
+        dialog_ui::Question::CloseWithUnsavedWork.focus(
+            widget::Id::new(TRANSIENT_CLOSE_CANCEL),
+            widget::Id::new(TRANSIENT_CLOSE_DISCARD),
+        )
+    }
+
+    /// Asks before `leaving` loses changes the background service never took.
+    /// `None` when it loses none, or the person has already said it may.
+    pub(super) fn ask_before_losing_changes(&mut self, leaving: Leaving) -> Option<Task<Message>> {
+        self.unsent_changes_lost_by(&leaving)?;
+        let window = self.core.main_window_id()?;
+        Some(self.ask_to_leave(window, leaving))
     }
 
     pub(super) fn dirty_window_editors(&self) -> impl Iterator<Item = CardId> + '_ {
