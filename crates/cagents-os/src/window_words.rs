@@ -96,6 +96,9 @@ pub enum Word {
     LetGo(Ask),
     /// The old program: released.
     Gone(Facts),
+    /// The old program, after [`Self::Stay`]: another one has changed what I
+    /// released, so start my program anew, as after a crash. I end now.
+    Again,
     /// To the new program: the window is yours, and this is what the old one
     /// said, nothing if it crashed.
     Yours(Facts),
@@ -133,6 +136,7 @@ impl Word {
             Self::Show => ("show", true.into()),
             Self::LetGo(_) => ("let_go", true.into()),
             Self::Gone(facts) => ("gone", facts.into()),
+            Self::Again => ("again", true.into()),
             Self::Yours(facts) => ("yours", facts.into()),
             Self::End => ("end", true.into()),
             Self::Stay(..) => ("stay", true.into()),
@@ -153,6 +157,7 @@ impl Word {
             ("show", Value::Bool(true)) => Self::Show,
             ("let_go", Value::Bool(true)) => Self::LetGo(ask),
             ("gone", Value::Object(facts)) => Self::Gone(facts),
+            ("again", Value::Bool(true)) => Self::Again,
             ("yours", Value::Object(facts)) => Self::Yours(facts),
             ("end", Value::Bool(true)) => Self::End,
             ("stay", Value::Bool(true)) => Self::Stay(ask, crashed.map(str::to_owned)),
@@ -552,6 +557,7 @@ mod tests {
             Word::Show,
             Word::LetGo(None),
             Word::Gone(facts.clone()),
+            Word::Again,
             Word::Yours(facts),
             Word::Yours(Facts::new()),
             Word::End,
@@ -615,6 +621,7 @@ mod tests {
             (r#"{"show":true}"#, Word::Show),
             (r#"{"let_go":true}"#, Word::LetGo(None)),
             (r#"{"gone":{}}"#, Word::Gone(Facts::new())),
+            (r#"{"again":true}"#, Word::Again),
             (r#"{"yours":{}}"#, Word::Yours(Facts::new())),
             (r#"{"end":true}"#, Word::End),
             (r#"{"stay":true}"#, Word::Stay(None, None)),

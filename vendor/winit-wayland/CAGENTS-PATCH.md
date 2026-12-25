@@ -22,10 +22,14 @@ Create the client-side decoration frame when a window first enables
 decorations. An undecorated window can open without waiting for Adwaita to
 read the color scheme and button layout from the desktop settings portal.
 
+`connect_over` has the event loop use a connection the application was started
+with. cagents' window keeper (`crates/cagents-window-keeper`) is the compositor
+of such a program.
+
 A window opened both maximized and full screen asks for both, so that it is
 maximized again once it leaves full screen.
 
 Cargo.toml expands the upstream workspace metadata/dependencies. Shared dpi,
 winit-core and winit-common stay on the original pinned COSMIC dependency graph.
 Remove this override when the pinned upstream includes equivalent cleanup,
-backpressure handling and lazy decoration setup.
+backpressure handling, lazy decoration setup and a way to hand it a connection.

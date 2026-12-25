@@ -741,9 +741,10 @@ impl Cagents {
                 self.end_at_once()
             }
             How::Lost => {
-                // A keeper sees to it as after a crash.
                 let keeper = (self.succession.host.as_ref()).is_some_and(|host| host.own.is_none());
-                if !keeper {
+                if keeper {
+                    self.succession.tell_host(Word::Again);
+                } else {
                     let again = window_host::start_again(
                         &self.succession.me,
                         self.succession.following.tried(),
