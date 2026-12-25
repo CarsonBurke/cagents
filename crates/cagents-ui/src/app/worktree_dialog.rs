@@ -21,7 +21,6 @@ mod branch_field;
 mod kept;
 mod linear_issue;
 
-pub(super) use kept::KeptWorktreeDialog;
 pub(super) use linear_issue::IssueAnswer;
 
 /// What the user typed, kept verbatim so a failed attempt never has to be

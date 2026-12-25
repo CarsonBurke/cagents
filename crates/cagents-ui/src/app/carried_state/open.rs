@@ -8,19 +8,19 @@
 use super::*;
 use serde::de::DeserializeOwned;
 
-/// A [`device_ui::KeptFiles`].
+/// `KeptFiles` of `device_ui`.
 pub(super) const FILES: &str = "open.files";
-/// A [`worktree_dialog::KeptWorktreeDialog`].
+/// `KeptWorktreeDialog` of `worktree_dialog`.
 pub(super) const WORKTREE: &str = "open.worktree";
-/// An [`unsent_pull_request::KeptPullRequest`].
+/// `KeptPullRequest` of `unsent_pull_request`.
 pub(super) const PULL_REQUEST: &str = "open.pull-request";
-/// A [`resume_ui::KeptResume`].
+/// `KeptResume` of `resume_ui`.
 pub(super) const RESUME: &str = "open.resume";
-/// A [`chat_ui::composer_box::KeptQuickChat`].
+/// `KeptQuickChat` of `chat_ui::composer_box`.
 pub(super) const QUICK_CHAT: &str = "open.quick-chat";
-/// A [`palette_ui::KeptPalette`].
+/// `KeptPalette` of `palette_ui`.
 pub(super) const PALETTE: &str = "open.palette";
-/// An [`automation_ui::KeptAutomations`].
+/// `KeptAutomations` of `automation_ui`.
 pub(super) const AUTOMATIONS: &str = "open.automations";
 
 impl State {
@@ -149,7 +149,8 @@ mod tests {
         };
         let project = app.sidebar_model.projects[0].id;
         drop(app.open_worktree_dialog(project, "/repo".into(), draft, None));
-        app.dialogs.worktree.as_mut().unwrap().advanced = true;
+        // They would show by themselves with these.
+        app.dialogs.worktree.as_mut().unwrap().toggle_options();
     }
 
     #[test]

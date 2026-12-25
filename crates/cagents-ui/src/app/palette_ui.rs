@@ -1,6 +1,5 @@
 use super::*;
 use crate::interaction::{Ends, ListStep};
-pub(super) use kept::KeptPalette;
 use sidebar::{
     SelectionRow,
     navigation::{Activation, Current},

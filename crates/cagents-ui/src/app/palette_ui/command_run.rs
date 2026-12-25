@@ -194,6 +194,12 @@ impl Flow {
         self.command.id
     }
 
+    /// Whether it still asks what the command needs, so that nothing has been
+    /// sent for it.
+    pub(super) fn asks(&self) -> bool {
+        matches!(self.stage, Stage::Asking(_))
+    }
+
     /// What the subject starts as: the context's, for a command that takes
     /// one of its kind.
     fn first_subject(command: &Chosen, context: &Context) -> String {

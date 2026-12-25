@@ -4,7 +4,6 @@ use cosmic::iced::futures::SinkExt;
 
 mod kept;
 pub(super) mod transport;
-pub(super) use kept::KeptAutomations;
 
 #[cfg(test)]
 mod tests;

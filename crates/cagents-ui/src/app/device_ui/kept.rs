@@ -50,7 +50,7 @@ impl Cagents {
             return Task::none();
         }
         let path = (!kept.directory.as_os_str().is_empty()).then_some(kept.directory);
-        self.update_device(match (path, kept.file) {
+        let opened = self.update_device(match (path, kept.file) {
             (Some(folder), Some(file)) if kept.panel == Panel::Files => Action::OpenFile {
                 path: folder.join(file),
                 fragment: None,
@@ -59,6 +59,8 @@ impl Cagents {
                 path,
                 panel: kept.panel,
             },
-        })
+        });
+        self.device_ui.linked_again = self.device_ui.linked_file.is_some();
+        opened
     }
 }

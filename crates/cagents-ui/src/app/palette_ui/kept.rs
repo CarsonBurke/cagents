@@ -27,11 +27,13 @@ impl Cagents {
     /// The open palette, for the window's next process. A shortcut being
     /// recorded isn't among it: that process would take the first key pressed
     /// in it. Nor is the picker of a slot's pane, which is about a layout that
-    /// may be another by then.
+    /// may be another by then, nor a saved command that was sent to run: Enter
+    /// would run it a second time.
     pub(in crate::app) fn kept_palette(&self) -> Option<KeptPalette> {
         let palette = &self.palette;
         let query = palette.query.as_ref()?;
-        if palette.slot_pick.is_some() {
+        let sent = (palette.command_run.as_ref()).is_some_and(|run| !run.asks());
+        if palette.slot_pick.is_some() || sent {
             return None;
         }
         let selected = match (&palette.command_run, &palette.returning) {

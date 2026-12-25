@@ -7,7 +7,6 @@ use crate::model::UnsentPullRequest;
 use cosmic::app::Task;
 
 mod kept;
-pub(super) use kept::KeptPullRequest;
 
 impl PullRequestDialog {
     /// Whether `unsent` was written for this dialog's checkout and branch.

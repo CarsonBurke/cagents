@@ -21,7 +21,6 @@ mod heard;
 mod kept;
 mod unsent;
 mod view;
-pub(super) use kept::KeptResume;
 
 /// Conversations read before the first found ones are listed, so the newest
 /// appear at once, and between later listings.
