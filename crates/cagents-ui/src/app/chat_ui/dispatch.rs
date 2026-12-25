@@ -3757,7 +3757,7 @@ impl Cagents {
                     }
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
-                        "This agent is closed or not open on this device.",
+                        "This agent is closed or not open on this computer.",
                     ));
                     return Task::none();
                 };

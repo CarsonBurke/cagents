@@ -2402,6 +2402,60 @@ fn a_terminal_opened_in_another_project_is_marked_with_where_it_works() {
     assert_eq!(works_in("/repo-fix"), None, "the same project's checkout");
 }
 
+/// A folder that isn't a Git project lists no checkouts, and a shell in its
+/// channel that works in a directory no project holds is marked all the same.
+/// One inside the folder is at home, also when it got there by a link.
+#[cfg(unix)]
+#[test]
+fn a_terminal_opened_outside_a_folder_project_is_marked_with_where_it_works() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    let folder = root.join("notes");
+    let drafts = folder.join("drafts");
+    let outside = root.join("elsewhere");
+    let link = root.join("link");
+    std::fs::create_dir_all(&drafts).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&folder, &link).unwrap();
+    let works_in = |directory: &Path| {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let project = ProjectId::new();
+        *app.sidebar_model.projects = vec![
+            SidebarProject::new(
+                project,
+                RepositoryId::new(),
+                "notes".into(),
+                folder.clone(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .with_kind(ProjectKind::Folder),
+        ];
+        drop(app.update(Message::Sidebar(SidebarAction::OpenRepository {
+            project_id: project,
+            repository: folder.clone(),
+        })));
+        assert!(app.durable.active_channel.is_some(), "the folder's channel");
+        let CardKind::Terminal(session) = &terminal(directory.to_str().unwrap()).kind else {
+            unreachable!()
+        };
+        drop(app.add_terminal_recipe(session.launch.clone()));
+        let shell = app.workspace.focused().unwrap();
+        app.refresh_worktree_paths();
+        drop(app.sync_chrome());
+        app.card_chrome[&shell].works_in.clone()
+    };
+    assert_eq!(
+        works_in(&outside),
+        Some(format!(
+            "Works in {}",
+            crate::ui_controls::display_path(&outside)
+        ))
+    );
+    assert_eq!(works_in(&drafts), None, "inside the folder");
+    assert_eq!(works_in(&link.join("drafts")), None, "inside, by a link");
+}
+
 /// Workspace home keeps a new terminal no worktree claims beside the
 /// panes it holds, and opens the view of one a worktree claims, which
 /// home cannot hold.
@@ -3008,6 +3062,7 @@ async fn repository_loaded_for_unchanged_roots_performs_no_canonicalize_calls() 
             github: GitHubAvailability::NotAssociated,
             review_binding: None,
             head_repositories: HashMap::new(),
+            default_remote: None,
         }
     };
 

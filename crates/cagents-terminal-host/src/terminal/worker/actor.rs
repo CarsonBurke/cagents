@@ -219,6 +219,9 @@ impl Worker {
         let (child_exit_tx, child_exit_rx) = crossbeam_channel::bounded(1);
         let mut applied_parser_size = current_size;
         let mut recorder = None;
+        let mut pending_crash_history = None;
+        let mut adopted_detached_len = 0;
+        let mut crash_adopted = false;
         let mut unrecorded = None;
         let (mut held, output, redraw_on_promotion) = match &config.adoption {
             Some(socket) => {
@@ -229,10 +232,13 @@ impl Worker {
                     holder::attach(socket, child_exit_tx, config.holder_recovery.clone())?
                         .into_worker()
                 };
+                adopted_detached_len = adopted.output.len();
+                crash_adopted = adopted.screen_lost || adopted.replay_history;
                 // Drawing the screen again is not news, except for the title
-                // it sets: whatever it provoked, a reply or a bell, happened
-                // when its predecessor drew it.
+                // and working directory it sets: whatever it provoked, a reply
+                // or a bell, happened when its predecessor drew it.
                 effects.borrow_mut().replaying = true;
+                let mut replay_failed = false;
                 let replayed = adopted
                     .held
                     .history
@@ -243,7 +249,7 @@ impl Worker {
                             Ok(replayed) => Some(replayed),
                             Err(error) => {
                                 tracing::warn!(%error, "terminal history could not be replayed");
-                                history.invalidate();
+                                replay_failed = true;
                                 None
                             }
                         }
@@ -276,20 +282,21 @@ impl Worker {
                         lost_output_marker(&mut terminal, !adopted.screen.is_empty())?;
                     }
                     terminal.vt_write(&adopted.screen);
-                    recorder = adopted.held.history.clone().map(|history| {
-                        // A carried screen is the history's baseline. Without
-                        // one, count from this parser until a checkpoint.
-                        if history.available().is_none() {
-                            history.rebase();
+                    // Keep Worker::prepare strictly read-only on shared History;
+                    // rebase and Recorder::new run in commit_start once custody
+                    // is committed.
+                    pending_crash_history = adopted.held.history.clone().map(|history| {
+                        if replay_failed {
+                            DeferredCrashHistory::Rebase(history)
+                        } else {
+                            DeferredCrashHistory::Adopt(history)
                         }
-                        let written = history.written();
-                        crash_history::Recorder::new(history, written)
                     });
                 }
                 {
                     let mut effects = effects.borrow_mut();
                     effects.replaying = false;
-                    effects.retain_title();
+                    effects.retain_replay_metadata();
                 }
                 if adopted.screen_lost && !parked {
                     // A crash has no emulator snapshot. Nudge full-screen
@@ -498,10 +505,14 @@ impl Worker {
         // The holder reaps the root, so its pid identifies it only while the
         // pin still reaches an unreaped process: checked after the capture,
         // that proves the capture read the root and not a reused pid.
-        let child_identity =
-            RootIdentity::capture(held.child.pid(), executable, held.child.reaper())
-                .ok()
-                .filter(|_| held.child.unreaped());
+        let child_identity = RootIdentity::capture(
+            held.child.pid(),
+            executable,
+            held.child.reaper(),
+            held.child.freeze_scope().cloned(),
+        )
+        .ok()
+        .filter(|_| held.child.unreaped());
         let mut startup = FreshWorkerStartup {
             held: &mut held,
             identity: child_identity.as_ref(),
@@ -531,6 +542,7 @@ impl Worker {
         }
         // Output an adopted terminal produced between daemons comes first, as
         // any other output would.
+        let adopted_output_pending = config.adoption.is_some() && !output.is_empty();
         let reader = Reader::prepare(
             &preparing.master,
             config.pty_capacity,
@@ -615,6 +627,10 @@ impl Worker {
 
         startup.armed = false;
         drop(startup);
+        let mut pending_input = input_queue::PendingInput::default();
+        if crash_adopted {
+            pending_input.allow_adopted_releases();
+        }
         let worker = Self {
             terminal_id: session.id,
             // An adopted terminal may have left its launch's conversation, and
@@ -668,10 +684,17 @@ impl Worker {
             applied_pty_size: current_size,
             applied_parser_size,
             crash_history: recorder.or_else(|| {
-                held.history
-                    .clone()
-                    .map(|history| crash_history::Recorder::new(history, 0))
+                if pending_crash_history.is_some() {
+                    None
+                } else {
+                    held.history
+                        .clone()
+                        .map(|history| crash_history::Recorder::new(history, 0))
+                }
             }),
+            pending_crash_history,
+            adopted_detached_len,
+            adopted_output_pending,
             commands,
             pty_rx: reader.output,
             events,
@@ -680,7 +703,7 @@ impl Worker {
             published,
             master: held.master,
             writer,
-            pending_input: input_queue::PendingInput::default(),
+            pending_input,
             writer_failed: false,
             #[cfg(any(test, feature = "test-support"))]
             test_write_budget: None,
@@ -718,6 +741,7 @@ impl Worker {
     /// Called only with the entire original Worker owned OUTSIDE the caller's
     /// panic guard. No error/panic can unwind its replay prefix out of custody.
     pub(super) fn commit_start(&mut self) -> Option<String> {
+        let was_parked = self.startup_effects.is_some();
         if let Some(effects) = self.startup_effects.take() {
             if let Err(error) = nonblocking_writer(&self.writer) {
                 return Some(error);
@@ -736,6 +760,24 @@ impl Worker {
                     Err(error) => self.error("open transcript", error),
                 }
             }
+        }
+        if let Some(pending) = self.pending_crash_history.take() {
+            let (history, force_rebase) = match pending {
+                DeferredCrashHistory::Rebase(history) => (history, true),
+                DeferredCrashHistory::Adopt(history) => (history, false),
+            };
+            if force_rebase || history.available().is_none() {
+                history.rebase();
+            }
+            let written = history.written();
+            self.crash_history = Some(crash_history::Recorder::new(history, written));
+        }
+        if let Some(recorder) = &mut self.crash_history {
+            recorder.checkpoint_for_adoption(
+                &self.terminal,
+                self.applied_parser_size,
+                self.adopted_detached_len,
+            );
         }
         super::hit_torture_fault_if(
             self.holder.adoption_pending(),
@@ -764,7 +806,7 @@ impl Worker {
             && let Some(recorder) = &mut self.crash_history
         {
             // An adopter that could not replay starts its history here.
-            recorder.checkpoint(&mut self.terminal, self.applied_parser_size);
+            recorder.checkpoint(&self.terminal, self.applied_parser_size);
         }
         if retained.is_none()
             && let Some(start) = self.reader.as_mut().and_then(|reader| reader.start.take())
@@ -775,12 +817,22 @@ impl Worker {
             );
         }
         if retained.is_none() {
+            if !was_parked && self.crash_history.is_none() {
+                self.holder.clear_retained_replay();
+            }
             if let Some(reports) = &mut self.conversation_reports {
                 reports.resume();
             }
             #[cfg(any(test, feature = "test-support"))]
             drop(self.test_startup_queue.take());
             self.holder.finish_fresh_start();
+            // Only now is no other daemon writing to this terminal.
+            let execution = self.published.execution_instance;
+            let typed = self
+                .holder
+                .typed(execution)
+                .unwrap_or_else(|| typed::Ledger::memory(execution));
+            let _ = self.published.typed.set(typed);
         }
         retained
     }
@@ -958,6 +1010,8 @@ impl Worker {
     }
 
     pub(super) fn run_to_completion(mut self) -> WorkerCompletion {
+        // Dropped before `self` and its unwritten input, also by a panic.
+        let _typed = FreezeTyped(Arc::clone(&self.published));
         // An adopted terminal's title, set by drawing its screen again.
         self.drain_effects();
         self.publish_fallback_title();
@@ -986,13 +1040,7 @@ impl Worker {
                 break;
             }
             if self.published.interrupt_requested.load(Ordering::Acquire) {
-                let boundary = self.interrupt_input_with_carried(carried_command.as_ref());
-                if carried_command
-                    .as_ref()
-                    .is_some_and(|command| is_cancelable_input_before(command, boundary))
-                {
-                    carried_command = None;
-                }
+                self.interrupt_input_with_carried(&mut carried_command);
             }
             let close = self
                 .published
@@ -1169,6 +1217,10 @@ impl Worker {
         }
         // Other session members can survive PTY EOF, whether they closed their
         // own slave descriptors or the kernel revoked the controlling tty.
+        if !exited && let Ok(exit) = self.child_exit_rx.try_recv() {
+            self.handle_child_exit(&mut exited, exit);
+        }
+        let exited_before_shutdown = exited;
         let natural_census = !shutting_down && self.pty_eof && self.exit_completion.is_some();
         let shutdown_cleanup_confirmed = if (shutting_down || natural_census) && !self.carried {
             #[cfg(target_os = "macos")]
@@ -1382,6 +1434,15 @@ impl Worker {
             drop(self.holder);
             None
         } else {
+            if exited_before_shutdown
+                && family_cleanup_confirmed
+                && completion.is_some()
+                && !self.carried
+                && self.holder.registered()
+                && !holder_lost
+            {
+                self.holder.prove_cleanup();
+            }
             drop(self.holder);
             None
         };
@@ -1422,9 +1483,13 @@ impl Worker {
     pub(super) fn handle_pty_message(&mut self, message: Option<PtyMessage>) -> bool {
         match message {
             Some(PtyMessage::Bytes(mut bytes)) => {
+                let mut live_pty = !self.adopted_output_pending;
+                self.adopted_output_pending = false;
+                let mut open = true;
                 while bytes.len() < PTY_BATCH_LIMIT {
                     match self.pty_rx.try_recv() {
                         Ok(PtyMessage::Bytes(next)) => {
+                            live_pty = true;
                             if let Some(reader) = &self.reader {
                                 reader.consumed();
                             }
@@ -1432,23 +1497,26 @@ impl Worker {
                         }
                         Ok(PtyMessage::Eof) => {
                             self.pty_eof = true;
-                            self.process_output(bytes);
-                            return false;
+                            open = false;
+                            break;
                         }
                         Ok(PtyMessage::Error(error)) => {
                             self.error("read PTY", error);
-                            self.process_output(bytes);
-                            return false;
+                            open = false;
+                            break;
                         }
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => {
-                            self.process_output(bytes);
-                            return false;
+                            open = false;
+                            break;
                         }
                     }
                 }
+                if live_pty && self.crash_history.is_none() {
+                    self.holder.clear_retained_replay();
+                }
                 self.process_output(bytes);
-                true
+                open
             }
             Some(PtyMessage::Eof) => {
                 self.pty_eof = true;
@@ -1499,7 +1567,7 @@ impl Worker {
             recorder.parsed(&bytes);
             // Format a checkpoint only once the parser has caught up.
             if self.pty_rx.is_empty() {
-                recorder.checkpoint(&mut self.terminal, self.applied_parser_size);
+                recorder.checkpoint(&self.terminal, self.applied_parser_size);
             }
         }
         if let Some(started) = parse_started {
@@ -1591,7 +1659,7 @@ impl Worker {
                 return self.handle_command(*input);
             }
             Command::Interrupt(key) => {
-                self.published.request_interrupt(key);
+                self.published.request_interrupt(key, None);
             }
 
             Command::ReadViewport {
@@ -1858,6 +1926,7 @@ impl Worker {
                     return false;
                 }
                 self.carried = true;
+                self.published.freeze_typed();
                 self.complete_input_handoff();
                 drop(self.conversation_reports.take());
                 self.holder.leave_for_successor();
@@ -1882,6 +1951,7 @@ impl Worker {
             Command::Paste(text, origin) => self.paste(&text, origin),
             Command::Key(input) => self.encode_key(input),
             Command::Mouse(input) => self.encode_mouse(input),
+            Command::OwedRelease(release) => self.write_owed_release(release),
             Command::Focus(focused) => {
                 if focused {
                     self.refresh_resume_hint(true);
@@ -1930,13 +2000,6 @@ impl Worker {
                             Ok(()) => {
                                 self.theme.set(theme);
                                 self.minimum_contrast = minimum_contrast;
-                                if let Some(recorder) = &mut self.crash_history {
-                                    // Replay cannot repeat a theme change; start
-                                    // again from the themed screen.
-                                    recorder.invalidate();
-                                    recorder
-                                        .checkpoint(&mut self.terminal, self.applied_parser_size);
-                                }
                                 // A palette following the app's pane changes
                                 // with the desktop's colors; only a change of
                                 // tone is news to a program that asked.
@@ -2147,6 +2210,30 @@ impl Worker {
                 self.flush_pty_input();
             }
             Err(error) => self.error("encode mouse event", error.to_string()),
+        }
+    }
+
+    /// A release whose press an earlier daemon wrote has no owner here, and
+    /// the program still holds the key or button down.
+    pub(super) fn write_owed_release(&mut self, release: input_queue::Release) {
+        match encode_release(
+            &self.terminal,
+            &mut self.key_encoder,
+            &mut self.mouse_encoder,
+            &release,
+        ) {
+            Ok(encoded) => {
+                self.flush_pty_input();
+                if !self
+                    .pending_input
+                    .admit_owed_release(&encoded, self.current_admission.clone())
+                {
+                    self.input_backpressure("write encoded release");
+                    return;
+                }
+                self.flush_pty_input();
+            }
+            Err(error) => self.error("encode release", error.to_string()),
         }
     }
 
@@ -2732,17 +2819,21 @@ impl Worker {
             self.refresh_resume_hint(true);
             self.stop_reading()?;
             self.release_holds_for_handoff()?;
-            // Formatting can leave the parser in the primary screen even
-            // when the holder refuses to detach.
+            // Formatting can leave the parser in the primary screen, when an
+            // unfinished sequence rules out a copy, even if the holder then
+            // refuses to detach.
             self.viewport_cache.clear();
             let screen = carry::screen(&mut self.terminal, holder::MAX_SCREEN)?;
             if let Some(reports) = &mut self.conversation_reports {
                 reports.suspend();
             }
+            // The next daemon reads the record as soon as the holder is free.
+            self.published.freeze_typed();
             if let Err(error) = self
                 .holder
                 .detach(socket, &screen, Some(self.applied_parser_size))
             {
+                self.published.thaw_typed();
                 if let Some(reports) = &mut self.conversation_reports {
                     reports.resume();
                 }
@@ -2979,18 +3070,11 @@ impl Worker {
         let key_encoder = &mut self.key_encoder;
         let mouse_encoder = &mut self.mouse_encoder;
         self.pending_input.settle_holds(|release| {
-            match release {
-                input_queue::Release::Key(input) => {
-                    encode_key_input(terminal, key_encoder, input.clone())
-                }
-                input_queue::Release::Mouse(input) => {
-                    encode_mouse_input(terminal, mouse_encoder, input)
-                }
-            }
-            .inspect_err(|error| {
-                tracing::warn!(%error, "Could not encode a held input's release for a handoff");
-            })
-            .ok()
+            encode_release(terminal, key_encoder, mouse_encoder, release)
+                .inspect_err(|error| {
+                    tracing::warn!(%error, "Could not encode a held input's release for a handoff");
+                })
+                .ok()
         });
         self.flush_pty_input();
     }
@@ -3762,7 +3846,12 @@ impl Worker {
         if let Some(limit) = self.test_write_budget {
             budget = limit;
         }
+        let mut made_progress = false;
         while !self.pending_input.is_empty() && budget > 0 {
+            let chunk = self.pending_input.front_chunk(budget, made_progress);
+            if chunk.is_empty() {
+                break;
+            }
             let mut ready = libc::pollfd {
                 fd: self.writer.as_raw_fd(),
                 events: libc::POLLOUT,
@@ -3773,10 +3862,11 @@ impl Worker {
             {
                 break;
             }
-            let front = self.pending_input.front();
-            match self.writer.write(&front[..front.len().min(budget)]) {
+            self.pending_input.writing();
+            match self.writer.write(chunk) {
                 Ok(0) => {
                     self.writer_failed = true;
+                    self.published.writer_failed.store(true, Ordering::Release);
                     self.error(
                         "write terminal input",
                         "PTY write returned zero bytes".into(),
@@ -3786,13 +3876,20 @@ impl Worker {
                 Ok(written) => {
                     self.pending_input.consume(written);
                     budget -= written;
+                    made_progress = true;
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(error) => {
-                    self.writer_failed = true;
-                    self.error("write terminal input", error.to_string());
-                    return false;
+                    self.pending_input.wrote_nothing();
+                    match error.kind() {
+                        std::io::ErrorKind::Interrupted => continue,
+                        std::io::ErrorKind::WouldBlock => break,
+                        _ => {
+                            self.writer_failed = true;
+                            self.published.writer_failed.store(true, Ordering::Release);
+                            self.error("write terminal input", error.to_string());
+                            return false;
+                        }
+                    }
                 }
             }
         }
@@ -3801,11 +3898,12 @@ impl Worker {
 
     #[cfg(test)]
     pub(super) fn interrupt_input(&mut self) -> u64 {
-        self.interrupt_input_with_carried(None)
+        self.interrupt_input_with_carried(&mut None)
     }
 
-    pub(super) fn interrupt_input_with_carried(&mut self, carried: Option<&Command>) -> u64 {
-        let (boundary, mut key, interrupt_claim, _interrupt_ticket) = {
+    /// `carried` is the loop's own next command, dropped if it is older input.
+    pub(super) fn interrupt_input_with_carried(&mut self, carried: &mut Option<Command>) -> u64 {
+        let (boundary, mut key, interrupt_claim, _interrupt_ticket, typed) = {
             let mut order = self
                 .published
                 .input_order
@@ -3819,6 +3917,7 @@ impl Worker {
                 order.interrupt_key.take(),
                 order.interrupt_claim.take(),
                 order.interrupt_ticket.take(),
+                order.interrupt_typed.take(),
             )
         };
         if let Some(input) = &mut key
@@ -3841,10 +3940,12 @@ impl Worker {
         let can_flush_kernel = self.pending_input.can_flush_kernel();
         let pending_before_cancel = self.pending_input.len();
         self.pending_input.cancel();
-        // The loop drops its coalesced local owner after this call. Account
-        // for that exact older-generation input without moving its custody.
-        let mut discarded_unsent = self.pending_input.len() < pending_before_cancel
-            || carried.is_some_and(|command| is_cancelable_input_before(command, boundary));
+        // All of it goes before the interrupt is sent: what is still there
+        // when this daemon dies would be typed after it.
+        let older = carried.take_if(|command| is_cancelable_input_before(command, boundary));
+        let mut discarded_unsent =
+            self.pending_input.len() < pending_before_cancel || older.is_some();
+        drop(older);
         self.retained_commands.retain(|command| {
             let keep = !is_cancelable_input_before(command, boundary);
             discarded_unsent |= !keep;
@@ -3900,6 +4001,10 @@ impl Worker {
             self.handle_command(command);
         }
         let _admitted = if conventional_interrupt {
+            // Settled once it's sent, as it is dropped after this.
+            if let Some(typed) = &typed {
+                typed.writing(0, 1);
+            }
             // Reply and cleanup sends above may have started a protocol
             // frame since the original cancellation decision.
             self.signal_interrupt(!can_flush_kernel || !self.pending_input.can_flush_kernel())
@@ -3909,11 +4014,16 @@ impl Worker {
             release.text = None;
             let paired = encode_key_input(&self.terminal, &mut self.key_encoder, release)
                 .is_ok_and(|bytes| !bytes.is_empty());
+            let admission = if typed.is_some() {
+                Some(self.published.priority_permit.numbered(typed))
+            } else {
+                self.current_admission.clone()
+            };
             let admitted = self.pending_input.admit_key(
                 &input,
                 &encoded,
                 paired,
-                self.current_admission.clone(),
+                admission,
                 interrupt_claim.clone(),
             );
             if !admitted {
@@ -3923,7 +4033,7 @@ impl Worker {
         } else {
             let previous = self
                 .current_admission
-                .replace(self.published.priority_permit.clone());
+                .replace(self.published.priority_permit.numbered(typed));
             let admitted = self.write_user_input(&encoded, "interrupt terminal");
             self.current_admission = previous;
             admitted

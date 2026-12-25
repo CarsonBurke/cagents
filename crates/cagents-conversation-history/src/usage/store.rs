@@ -423,6 +423,64 @@ impl Store {
     }
 }
 
+/// Opens a copy of the file, and reads what counting and reports read.
+pub fn try_out(path: &Path) -> Result<(), String> {
+    let mut store = Store::open(path)?;
+    store.places()?;
+    store.settled()?;
+    store.read(0, i64::MAX)?;
+    Ok(())
+}
+
+/// Counts what two made-up conversations used in a copy of the file.
+pub fn try_writing(path: &Path) -> Result<(), String> {
+    let mut store = Store::open(path)?;
+    let provider = Provider::Claude;
+    let names = [(u64::MAX, "try-out/one"), (u64::MAX - 1, "try-out/two")];
+    for (id, name) in names {
+        let transcript = Path::new(name);
+        for (at_ms, output) in [(1, 1), (2, 2)] {
+            let used = Used {
+                id,
+                at_ms,
+                conversation: name.into(),
+                directory: name.into(),
+                model: name.into(),
+                speed: Speed::Standard,
+                context: Context::Short,
+                helper: true,
+                tokens: Response {
+                    output,
+                    ..Response::default()
+                },
+                reported: None,
+            };
+            store.advance(provider, name, transcript, &[used], &Place::default())?;
+            store.settle(&Turn {
+                provider,
+                session: name,
+                account: name,
+                directory: transcript,
+                model: name,
+                counted: false,
+                since: None,
+                now: Live {
+                    cost: Some(output),
+                    input: output,
+                    output,
+                    at_ms,
+                },
+            })?;
+        }
+        store.hosted([(provider, name)])?;
+    }
+    let progress = store.progress()?;
+    for left in [progress.left + 1, progress.left] {
+        store.set_progress(Progress { left, ..progress })?;
+    }
+    store.forget(names.map(|(_, name)| Path::new(name)))
+}
+
 /// A live conversation's totals at the end of a turn.
 #[derive(Debug, Clone, Copy)]
 pub struct Turn<'a> {

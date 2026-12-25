@@ -3,12 +3,14 @@
 use super::worktree_dialog::{error_note, error_text, field};
 use super::*;
 use crate::device_service::{FileSaveFailure, GitOperation, Operation, ReadFailure, Reply, editor};
+use crate::editor::unsaved::{self, UnsavedCopy};
 use crate::fs_safety::FileRevision;
 use cosmic::widget::text_editor;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 
 mod diagnostics_and_launch;
+mod kept;
 mod types;
 use diagnostics_and_launch::*;
 pub(super) use diagnostics_and_launch::{cli_json, diagnose, open_counterpart};
@@ -18,6 +20,13 @@ pub(super) use types::{MENU_CONTROL_ID, POPOVER_WIDTH, SidebarRoute, sidebar_rou
 const FILE_LIST_SCROLL: &str = "device.files.scroll";
 /// Shown until the open file is edited again.
 const SAVED_ON_DEVICE: &str = "Saved on device";
+/// Over unsaved edits a window that is gone left, for as long as the file is
+/// another version than what they were made to. It can be the older one: a
+/// power cut takes back a save the device's disk didn't confirm.
+const OTHER_ON_DEVICE: &str = "The file on the device isn't the version these unsaved edits were made to. Saving replaces it; discarding the edits shows it.";
+/// How long the open file is typed in before its text is read out to keep a
+/// copy of it, so a long file isn't read out on every key.
+const COPY_DELAY: Duration = Duration::from_millis(100);
 /// Beside the open file's Save while its text is on its way.
 const SAVING: &str = "Saving…";
 const FILE_ROW_PADDING_Y: f32 = 6.0;
@@ -100,6 +109,30 @@ fn selected_device() -> Option<String> {
     crate::device::selected().map(|device| device.name.clone())
 }
 
+/// Which file `path` on this window's device is, for the copy of its unsaved
+/// text. An editor pane of the same file finds the same copy.
+fn device_place(path: PathBuf) -> unsaved::Place {
+    unsaved::Place::new(selected_device(), path)
+}
+
+/// What a read of `place` answers, with the edits of it that a window that is
+/// gone left unsaved.
+fn editor_loaded(
+    generation: u64,
+    place: &unsaved::Place,
+    read: Result<editor::Loaded, String>,
+) -> Action {
+    let unsaved = read
+        .as_ref()
+        .ok()
+        .and_then(|read| unsaved::find_other_than(&read.text, None, place));
+    Action::EditorLoaded {
+        generation,
+        result: read.map(editor::Reply::Read),
+        unsaved,
+    }
+}
+
 pub(super) fn file_editor_id() -> widget::Id {
     widget::Id::new("device-file-editor")
 }
@@ -131,6 +164,17 @@ pub(super) struct State {
     /// Whether `content` currently differs from `original`, maintained on
     /// edits and baseline changes so `dirty()` stays O(1) on every frame.
     content_dirty: bool,
+    /// The version of the file `content` is an edit of, where the device holds
+    /// another one.
+    edited_other: Option<blake3::Hash>,
+    /// Counts what `content` and `original` have been.
+    content_revision: u64,
+    /// The copy of the open file's unsaved text on this computer.
+    unsaved_copy: UnsavedCopy,
+    /// The `content_revision` last handed to `unsaved_copy`.
+    copied_revision: u64,
+    /// Whether an [`Action::KeepUnsaved`] is on its way.
+    copy_due: bool,
     #[cfg(test)]
     dirty_recomputes: usize,
     /// The open Markdown file rendered, while it is read rather than edited.
@@ -188,6 +232,9 @@ pub(super) struct State {
     pub(super) comparison: Option<super::device_copy::Comparison>,
     linked_file: Option<PathBuf>,
     linked_fragment: Option<String>,
+    /// The linked file is one the window's last process had open, so the
+    /// keyboard isn't for it unless it was in it.
+    linked_again: bool,
     /// A folder being opened to show where a file in it is, and that file,
     /// whose row takes the keyboard once the folder is listed.
     shown_file: Option<(PathBuf, String)>,
@@ -739,6 +786,11 @@ impl Default for State {
             unconfirmed_save: None,
             content: text_editor::Content::new(),
             content_dirty: false,
+            edited_other: None,
+            content_revision: 0,
+            unsaved_copy: UnsavedCopy::default(),
+            copied_revision: 0,
+            copy_due: false,
             #[cfg(test)]
             dirty_recomputes: 0,
             preview: None,
@@ -774,6 +826,7 @@ impl Default for State {
             viewed_entry: None,
             comparison: None,
             linked_file: None,
+            linked_again: false,
             shown_file: None,
             linked_fragment: None,
             notice: None,
@@ -2542,6 +2595,17 @@ impl Cagents {
     }
 
     pub(super) fn update_device(&mut self, action: Action) -> Task<Message> {
+        if matches!(action, Action::KeepUnsaved) {
+            return self.device_ui.keep_unsaved();
+        }
+        let task = self.handle_device_action(action);
+        match self.device_ui.schedule_unsaved_copy() {
+            Some(copy) => Task::batch([task, copy]),
+            None => task,
+        }
+    }
+
+    fn handle_device_action(&mut self, action: Action) -> Task<Message> {
         if let Action::FilesScrolled { offset, height } = action {
             self.device_ui.file_list.scroll.reported(offset, height);
             return Task::none();
@@ -2729,6 +2793,7 @@ impl Cagents {
             }
             Action::FilesScrolled { .. } => unreachable!("file viewport handled above"),
             Action::RecreationDue { .. } => unreachable!("recreation handled above"),
+            Action::KeepUnsaved => unreachable!("handled by update_device"),
             Action::HeldWindowReported { .. }
             | Action::WindowHeld(_)
             | Action::WindowReleased(_)
@@ -3022,6 +3087,7 @@ impl Cagents {
                 self.device_ui.panel = Panel::Files;
                 self.device_ui.choosing = false;
                 self.device_ui.linked_file = Some(file.into());
+                self.device_ui.linked_again = false;
                 self.device_ui.linked_fragment = fragment;
                 self.device_ui.path = directory.display().to_string();
                 self.device_ui.open = true;
@@ -3420,10 +3486,12 @@ impl Cagents {
                         UnconfirmedFileSave {
                             root,
                             path,
-                            submissions: HashSet::new(),
+                            submissions: Vec::new(),
                         }
                     });
-                    save.submissions.insert(blake3::hash(content.as_bytes()));
+                    let submitted = blake3::hash(content.as_bytes());
+                    save.submissions.retain(|earlier| *earlier != submitted);
+                    save.submissions.push(submitted);
                 }
                 self.device_ui.notice = Some(failure.message);
                 return Task::none();
@@ -3432,10 +3500,18 @@ impl Cagents {
                 return self.finish_device_save_verification(generation, result);
             }
             loaded @ (Action::Loaded { .. } | Action::EditorLoaded { .. }) => {
+                let mut left_unsaved = None;
                 let (generation, result, file_revision) = match loaded {
                     Action::Loaded { generation, result } => (generation, result, None),
-                    Action::EditorLoaded { generation, result } => match result {
+                    Action::EditorLoaded {
+                        generation,
+                        result,
+                        unsaved,
+                    } => match result {
                         Ok(editor::Reply::Read(loaded)) => {
+                            // A device that takes no saves leaves them for one
+                            // that does.
+                            left_unsaved = unsaved.filter(|_| loaded.revision.is_some());
                             (generation, Ok(Reply::Text(loaded.text)), loaded.revision)
                         }
                         Ok(editor::Reply::Saved(saved)) => {
@@ -3622,14 +3698,21 @@ impl Cagents {
                         self.device_ui.refused = None;
                         self.device_ui.unconfirmed_save = None;
                         self.device_ui.file_revision = file_revision;
-                        let linked = self.device_ui.linked_file.take().is_some();
+                        let linked = self.device_ui.linked_file.take().is_some()
+                            && !self.device_ui.linked_again;
                         let fragment = self.device_ui.linked_fragment.take();
                         // Markdown opens rendered, as in a repository pane,
                         // unless a link asked for a place in it, which only
                         // the text can show.
                         self.device_ui.preview = (self.device_ui.markdown() && fragment.is_none())
-                            .then(|| Preview::of(&text, self.settings.syntax_theme()));
+                            .then(|| {
+                                let shown = left_unsaved.as_ref().map_or(&text, |left| &left.text);
+                                Preview::of(shown, self.settings.syntax_theme())
+                            });
                         self.device_ui.load_file_content(text);
+                        if let Some(left) = left_unsaved {
+                            self.device_ui.recover_unsaved(left);
+                        }
                         if let Some(fragment) = fragment {
                             self.device_ui.jump_to_fragment(&fragment);
                         }
@@ -4046,6 +4129,7 @@ impl Cagents {
                         Ok(saved) => Action::EditorLoaded {
                             generation,
                             result: Ok(editor::Reply::Saved(saved)),
+                            unsaved: None,
                         },
                         Err(failure) => Action::SaveFailed {
                             generation,
@@ -4064,22 +4148,34 @@ impl Cagents {
             let read = Task::perform(
                 async move {
                     tokio::task::spawn_blocking(move || {
-                        crate::device_service::request_editor_read(root, path)
+                        let place = device_place(root.join(&path));
+                        let read = crate::device_service::request_editor_read(root, path);
+                        if checking_save {
+                            return Action::SaveVerified {
+                                generation,
+                                result: read,
+                            };
+                        }
+                        editor_loaded(generation, &place, read)
                     })
                     .await
-                    .unwrap_or_else(|error| Err(error.to_string()))
-                },
-                move |result| {
-                    let action = if checking_save {
-                        Action::SaveVerified { generation, result }
-                    } else {
-                        Action::EditorLoaded {
-                            generation,
-                            result: result.map(editor::Reply::Read),
+                    .unwrap_or_else(|error| {
+                        let error = error.to_string();
+                        if checking_save {
+                            Action::SaveVerified {
+                                generation,
+                                result: Err(error),
+                            }
+                        } else {
+                            Action::EditorLoaded {
+                                generation,
+                                result: Err(error),
+                                unsaved: None,
+                            }
                         }
-                    };
-                    cosmic::Action::App(Message::Device(action))
+                    })
                 },
+                move |action| cosmic::Action::App(Message::Device(action)),
             );
             return if writing_file {
                 Task::batch([
@@ -5251,7 +5347,15 @@ impl Cagents {
                 "Discard unsaved changes",
                 Action::DiscardChanges,
             ),
-            file_action(Icon::Save, "Save on device", Action::Save),
+            file_action(
+                Icon::Save,
+                if state.edited_other.is_some() {
+                    "Replace the version on the device"
+                } else {
+                    "Save on device"
+                },
+                Action::Save,
+            ),
             {
                 let control =
                     crate::ui_controls::icon_button(Icon::PopOut, "Open in this computer's app")
@@ -5303,10 +5407,20 @@ impl Cagents {
                 .height(Length::Fill)
                 .into(),
         };
-        widget::column::with_children(vec![
+        // The warning goes with the header, so the text keeps its place, and
+        // the keyboard, when it goes away.
+        let mut above: Vec<Element<'_, Message>> = vec![
             widget::row::with_children(header)
                 .spacing(space::S)
                 .align_y(Alignment::Center)
+                .into(),
+        ];
+        if state.edited_other.is_some() {
+            above.push(error_note(OTHER_ON_DEVICE));
+        }
+        widget::column::with_children(vec![
+            widget::column::with_children(above)
+                .spacing(space::S)
                 .into(),
             content,
         ])

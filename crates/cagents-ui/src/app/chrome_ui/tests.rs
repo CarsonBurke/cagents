@@ -35,6 +35,40 @@ fn an_application_pages_tab_menu_offers_only_what_applies_to_it() {
     }
 }
 
+/// What the palette offers of the tab menu does what the menu does (#1110).
+#[test]
+fn the_palette_sends_what_the_tab_menu_sends() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    crate::app::chat_ui::tests::draft_chat(&mut app);
+    let chat = crate::app::chat_ui::tests::draft_chat(&mut app);
+    crate::app::chat_ui::tests::set_forkable(&mut app, chat, false);
+    assert_eq!(app.workspace.focused(), Some(chat));
+
+    let offered = app.palette_entries();
+    let menu = app.pane_menu_entries(chat);
+    // A chat's action is written without what it holds.
+    let written = |message: &Message| match message {
+        Message::ChatUi(chat_ui::Action::BranchPicker(target, open)) => {
+            format!("BranchPicker({target:?}, {open})")
+        }
+        message => format!("{message:?}"),
+    };
+    for wanted in ["Copy path", "Close other panes", "Fork chat…"] {
+        let in_palette = offered
+            .iter()
+            .find(|(label, ..)| label.as_str() == wanted)
+            .map(|(_, _, message)| written(message));
+        let in_menu = menu.iter().find_map(|entry| match entry {
+            widget::menu::Item::Button(label, _, action) if label.as_str() == wanted => {
+                Some(written(&widget::menu::Action::message(action)))
+            }
+            _ => None,
+        });
+        assert!(in_menu.is_some(), "the menu has {wanted}");
+        assert_eq!(in_palette, in_menu, "{wanted}");
+    }
+}
+
 /// A close that starts under a rename would have its message dropped, so the
 /// pane stays queued until the rename ends.
 #[test]
@@ -3375,6 +3409,27 @@ fn a_tabs_description_repeats_nothing_its_name_says() {
     assert_eq!(description, "");
 }
 
+/// An `alert` while the page loads leaves it loading until it is answered.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_shrunk_tab_marks_what_a_loading_page_asks_rather_than_its_loading() {
+    let (mut app, card) = super::super::tests::app_showing_a_page();
+    let Some(CardRuntime::Browser(browser)) = app.cards.get_mut(&card) else {
+        panic!("the pane has a browser");
+    };
+    browser.load_state = Some("interactive".into());
+    let mark = |app: &Cagents, compact| {
+        let status = app.tab_status(card, "Starting");
+        super::status_mark(status.as_ref(), app.tab_attention(card), compact)
+    };
+    assert_eq!(mark(&app, true), Some(super::TabMark::Spinner));
+    app.sidebar_state
+        .set_page_dialogs(std::collections::BTreeSet::from([card]));
+    assert_eq!(mark(&app, true), None);
+    // A wider one shows both.
+    assert_eq!(mark(&app, false), Some(super::TabMark::Spinner));
+}
+
 /// A chat's tab says that it is out of usage only where neither its
 /// channel's row in the sidebar nor the line above its composer does.
 #[test]
@@ -4049,15 +4104,14 @@ fn settings_reset_opened_over_palette_or_popup_restores_keyboard_nav() {
     let _ = app.update(Message::Palette(palette_ui::Action::Dismiss));
     assert!(app.core.keyboard_nav());
 
-    // Opened over an open chrome popup that closes before the dialog ends.
+    // An open menu takes the press aimed past it, so nothing is asked under it.
     let _ = app.update(Message::ChromeUi(Action::ToggleNewTab));
     assert_eq!(app.chrome_ui.popup, Some(Popup::NewTab));
     assert!(!app.core.keyboard_nav());
     let _ = app.update(Message::ResetSettings);
-    assert!(!app.core.keyboard_nav());
-    assert_eq!(app.settings_ui.reset_keyboard_nav, Some(true));
+    assert!(!app.settings_ui.reset_confirm);
+    assert_eq!(app.settings_ui.reset_keyboard_nav, None);
     let _ = app.update(Message::ChromeUi(Action::Close));
-    let _ = app.update(Message::CancelResetSettings);
     assert!(app.core.keyboard_nav());
 
     // A shell that had keyboard navigation off keeps it off.

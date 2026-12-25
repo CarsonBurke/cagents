@@ -205,8 +205,9 @@ cagents daemon stop --confirm
 | --- | --- |
 | `ui [--new-window \| --window NAME]` | Launch the UI, open another window, or open a named window |
 | `daemon start` | Start the background service if it is not already running; one that is still closing is waited for, up to 30 seconds |
-| `daemon status` | Report whether the background service runs, with `cli_version` and `daemon_version` |
+| `daemon status` | Report whether the background service runs, or is about to start again, with `cli_version` and `daemon_version` |
 | `daemon boot enable [--resume-sessions \| --no-resume-sessions]`, `disable`, `status` | Start the background service at boot through a systemd user unit, and optionally resume stopped chats and agents when this computer starts (Linux; see [Starting at boot](#starting-at-boot)) |
+| `update [VERSION \| --back]` | Update to the newest release, or to a newer VERSION, without asking whether to, and wait for completion. An installed version that the service doesn't run yet goes first. `--back` returns to the version this computer ran before |
 | `daemon upgrade [--yes] [--wait-for-idle]` | Review a staged installation, save windows, replace the service when needed, and wait for completion |
 | `daemon stop` | Stop the background service and wait for exit (see below) |
 | `daemon restart [--check \| --confirm DAEMON]` | Stop the background service and start it again, even when it doesn't answer (see below) |
@@ -303,7 +304,7 @@ By default, `install.sh` verifies the staged CLI against the running daemon
 before switching the `current` symlink. Compatible upgrades keep the daemon PID,
 session proof, and PTYs. An incompatible default upgrade stages the new matched
 set and keeps the running daemon and its matching UI alive. Finish the update
-from the application's update notice or with `cagents daemon upgrade`. The
+from the application's update notice or with `cagents update`. The
 coordinator retains the running daemon's own CLI, including across successive
 staged installs, so a protocol change does not require manually composing shell
 commands. Unknown ownership refuses the switch. If publishing launchers fails, the installer
@@ -332,16 +333,17 @@ ownership refuses recovery instead of selecting an incompatible host. Status,
 preflight and stop commands route to the old CLI without starting a stopped
 daemon. Unsaved windows are neither closed nor rewritten by this recovery.
 
-A window that receives an explicitly incompatible daemon protocol shows a
-persistent explanation with the required and observed versions. **Restart
-daemon** opens the same ownership-verified confirmation used for an unresponsive
+A window that receives an explicitly incompatible daemon protocol says so for
+as long as it lasts, and asks to be closed and opened again, which keeps the
+chats and terminals. **Restart background service** opens the same ownership-verified confirmation used for an unresponsive
 daemon; it never restarts automatically. Confirmation stops only the pinned
-daemon and starts this window's matched sibling executable. Active hosted work
-can stop, as the confirmation explains. Connection loss does not erase the
-mismatch; a compatible reply clears it. An undecodable frame does not establish
-a protocol version. Public staged-install routing remains the preferred recovery
-path; direct daemon startup admission across surviving versions remains tracked
-in [#956](https://github.com/CarsonBurke/cagents/issues/956).
+daemon and starts the selected version, or this window's own when it shares no
+protocol with the selected one. Active hosted work can stop, as the confirmation
+explains. Connection loss does not erase the mismatch; a compatible reply clears
+it. An undecodable frame does not establish a protocol version. Public
+staged-install routing remains the preferred recovery path; direct daemon startup
+admission across surviving versions remains tracked in
+[#956](https://github.com/CarsonBurke/cagents/issues/956).
 
 The application shows available updates above the workspace. Dismissing the
 notice moves it into the notices popover; it remains available there. Release
@@ -350,12 +352,12 @@ protocol. Locally installed builds use the same flow with a verified matched
 set of executables.
 
 Before replacing a daemon, the confirmation names each affected session and
-whether it continues, resumes, waits for idle, or is blocked. Supported held
-Codex servers keep their process, active turn, and approvals. By default the
-update interrupts other native providers' active turns and resumes their saved
-conversations on the new daemon. The update first records the exact agent run
-it stops, then interrupts it without withdrawing anything queued behind it.
-Whichever daemon serves next carries that run on as the same run once the
+whether it continues, resumes, waits for idle, or is blocked. Chats under a
+[helper](#helpers-of-other-versions) keep their process, active turn, and
+approvals, and so do Codex chats whose server has stated its version. By default the update interrupts the turns of the
+others and resumes their saved conversations on the new daemon. The update first
+records the exact agent run it stops, then interrupts it without withdrawing
+anything queued behind it. Whichever daemon serves next carries that run on as the same run once the
 update ends: it asks the conversation to check what it had done and continue
 from where the update stopped it, and the run's result is the continuation's.
 This needs no acknowledgment, even when the old daemon exits before the
@@ -429,23 +431,44 @@ interactive prompt and accepts the default, which interrupts active native
 turns and resumes them; `--wait-for-idle` waits for them to finish instead.
 Saved panes that cannot reconnect reopen stopped, with a reason and a recovery
 action in the review. A changed inventory requires another review.
-Unsaved window work blocks replacement, and failures remain visible in the
-application's update state. A compatible update closes and reopens windows
-without replacing the daemon or recovering sessions.
+Window work that the next process couldn't bring back blocks replacement, and
+failures remain visible in the application's update state. A compatible update
+closes and reopens windows without replacing the daemon or recovering sessions.
 
 Recovery windows first attach saved panes to existing work or display retained
 history, without starting replacement providers. Once startup finishes, new
 terminals and later reconnects use ordinary daemon startup behavior. Initial
 restores already in progress retain their attachment-only intent.
 
-## Older CLIs across an update
+## Older clients across an update
 
-A session carried across an update keeps running the `cagents` CLI it was
-launched with. The daemon still serves that CLI when its protocol is listed as
-an older client: currently protocol 128, the 0.1.3+local.c68275e94 line. Only
+An update replaces the daemon first. Windows, commands that wait, the tool
+servers of running chats and linked computers change over later. From
+`OLDEST_PROTOCOL` (`src/terminal/ipc.rs`) on, the daemon serves each of them in
+full, in the protocol it opened its connection with, including the optional
+requests both know by name. It refuses such a client only the requests that
+prepare it for an update, which belong to the version that installs it.
+
+Going back to an earlier version leaves clients that are newer than the daemon.
+The newer side always speaks the older one's protocol: the daemon refuses the
+first greeting in its own protocol, and the client greets it again in that one
+on the same connection.
+
+What a session starts keeps calling the `cagents` it began with, for as long as
+the session lives. An update can leave the two without a protocol they share, so
+an installed CLI first asks the daemon which protocols it reads. If this CLI
+speaks none of them, the CLI of the version that serves takes its place,
+with the same arguments, input and environment. A session's hooks and its
+scheduling tools do the same. Commands that start, stop, update or describe the
+daemon stay with the CLI they were given to.
+
+A session carried across an update may also keep running a `cagents` CLI from
+before that. The daemon still serves it when its protocol is listed as
+an older client: currently protocols 128, the 0.1.3+local.c68275e94 line, and
+318, release 0.2.19. Only
 a peer running the `cagents` executable is served this way, and not one
-running `cagents daemon bridge`, which relays a remote device's window. An
-older window or daemon is still refused at its handshake, which is how a stale window learns
+running `cagents daemon bridge`, which relays a remote device's window. A
+window or daemon from before the range is still refused at its handshake, which is how a stale window learns
 that an update superseded it. The daemon answers that CLI in its protocol's
 version. It refuses requests to stop, update or hand off the daemon, and requests whose
 reply the CLI couldn't read, such as `automation history`, `automation run` and
@@ -475,7 +498,7 @@ encoding, not meaning, and not JSON carried as text inside a message.
 A full upgrade replaces the daemon without ending its terminals: each one is
 carried across, processes, screen and scrollback intact. Native chats, and
 terminals a chat owns, are resumed in new processes. The in-app **Update** action coordinates saving and closing windows
-automatically, and `cagents daemon upgrade` does the same from the command line
+automatically, and `cagents update` does the same from the command line
 (see [Updating](installation.md#updating)). The verified installer's
 `--restart-daemon` replaces the daemon at once, without that review.
 
@@ -493,7 +516,7 @@ an ordinary `daemon stop`.
 `--yes` it refuses before contacting the daemon. Its JSON success command is
 `daemon.prepare_upgrade`, with `terminals` and `chats` checkpoint counts.
 Success means the checkpoint was persisted and shutdown requested, so callers
-must still wait for `daemon status` to report stopped. Prefer `cagents daemon upgrade`
+must still wait for `daemon status` to report stopped. Prefer `cagents update`
 when replacing an installed release.
 
 A terminal is carried by handing it to its holder process, which keeps its
@@ -524,33 +547,33 @@ Close to finish after daemon restart. A terminal receipt proves its root and PTY
 owner were released (active close also stops the inspected terminal family); it
 makes no claim about previously disowned processes outside that family. Native
 provider holders separately reap all owned provider/tool descendants before
-confirming their release. While they run, native holders and retained Claude
-actors also reap tool processes that their provider left behind and that have
-exited, without signalling any process that is still running. They reap when a
-child exits, read from a signalfd, rather than on a timer, so an idle actor
-does not wake.
+confirming their release. While they run, native holders and chat helpers also
+reap tool processes that their provider left behind and that have exited,
+without signalling any process that is still running. They reap when a child
+exits, read from a signalfd, rather than on a timer, so an idle helper does not
+wake.
 On Linux, a registered terminal holder keeps a shared 1 MiB ring of PTY
-output and a baseline: the emulator's screen and up to 128 KiB of its newest
+output and a baseline: the emulator's screens and up to 128 KiB of its newest
 scrollback, formatted at a point in that output, plus a bounded list of the
 emulator resizes and scrollback clears since. After each 512 KiB of output,
-once the parser has caught up and is between escape sequences on the primary
-screen, the daemon formats a new baseline, so the ring only has to hold the
-output since the last one. A planned handover makes the carried screen the
-baseline. The replacement daemon draws the baseline and replays the ring
-without repeating replies or bells, then processes the bytes the holder read
-while detached and resumes reading the same PTY. The shared history lives
-only as long as the holder. If the daemon dies after parsing a terminal query
-but before writing its reply, recovery does not resend that reply, since the
-child may already have received it.
+once the parser has caught up and is between escape sequences, the daemon
+formats a new baseline, so the ring only has to hold the output since the last
+one. It formats a copy of the emulator, because reading the screen a
+full-screen program covers means leaving that program's own. A planned handover
+makes the carried screen the baseline. The replacement daemon draws the
+baseline and replays the ring without repeating replies or bells, then
+processes the bytes the holder read while detached and resumes reading the same
+PTY. The shared history lives only as long as the holder. If the daemon dies
+after parsing a terminal query but before writing its reply, recovery does not
+resend that reply, since the child may already have received it.
 
-A baseline keeps what a planned handover carries; images drawn with an
-image protocol and palette colours a program set are not kept. While a
-program holds the alternate screen, or a long escape sequence such as an
-image is arriving, no baseline is taken; once 1 MiB of output has gone by
-since the last one, the history cannot be replayed until the next. The pane
-then marks the missing output after reattachment. The same fallback covers
-an interrupted PTY read and holders without shared history. A changed
-terminal theme takes a new baseline at once. The UI also warns once for that
+A baseline keeps what a planned handover carries; images drawn with an image
+protocol are not kept. While a long escape sequence such as an image is
+arriving, no baseline is taken, and none is kept of screens that take more than
+1 MiB to draw; once 1 MiB of output has gone by since the last one, the history
+cannot be replayed until the next. The pane then marks the missing output after
+reattachment. The same fallback covers an interrupted PTY read and holders
+without shared history. The UI also warns once for that
 pane and requests a redraw from foreground programs. The redraw temporarily toggles one pixel-size
 bit and restores the exact rows, columns, and pixel dimensions.
 
@@ -591,7 +614,47 @@ provider-confirmation allowance for each native chat. A missing listening socket
 does not mean shutdown is complete while the daemon still holds its inventory
 lease.
 
+### While the daemon is away
+
+A daemon that is replaced is back within a moment, so whoever loses it asks
+again for up to 15 seconds instead of failing: a command, an agent's tool call,
+a terminal's hook or a bridge whose connection ends, or that is told that the
+daemon is stopping. One that finds no daemon waits only while another process
+holds the daemon's lock or an update is under way. Otherwise none is on its way,
+and a command that starts none says so at once. What only reads is simply asked
+again. What changes something is sent again only where the daemon refused it
+because it was stopping, or recognizes it from the first time. Otherwise the
+command says that it may have been carried out. A
+change that never left whole goes to the next daemon without a word, and is
+reported as not done if there is none. None of them starts a daemon while
+another process holds the daemon's lock.
+
+A daemon that leaves says so on each connection, `host_shutting_down`, also in
+place of the greeting on a new one. It says that first and then finishes what it
+has begun, so a change it hasn't answered may still be made. While a supervisor
+is about to start a daemon that ended unasked, `cagents daemon status` says so
+instead of waiting for an answer, and has `restarting` in its JSON.
+
 ### When the daemon stops without an upgrade
+
+On Linux, a daemon that crashes or is killed is started again at once. Once it
+serves, it starts a small supervisor process, `cagents-keeper`, and hands it
+copies of its listening socket and its lease. They outlast the daemon, so
+clients that connect meanwhile wait for the next daemon instead of being
+refused, and no other daemon can take the place. The supervisor starts the same
+program again, waiting longer each time daemons in a row end within a minute of
+their start. It gives up after three in a row that ended before they served, and
+whoever starts the next daemon then learns why it fails. Between two daemons the
+lease names the supervisor, so `SIGTERM` to the process it names and `cagents
+daemon stop-for-rebuild` then stop the supervisor instead, and none comes back.
+`cagents daemon stop` asks a daemon that serves, so it works again with the next
+one. If the supervisor ends while a daemon serves, the daemon starts another.
+
+A daemon that is meant to stop says so to its supervisor first: from the signal
+handler on `SIGTERM`, `SIGINT` and `SIGHUP`, before an update takes over, and
+when a client asks it to stop. The supervisor then lets go of the lease and the
+socket and ends. `CAGENTS_DAEMON_SUPERVISOR=off` starts a daemon without a
+supervisor, for a test that kills it and looks at what is left.
 
 A daemon that crashes or is killed first restores authenticated same-boot
 holders as described above. After a reboot, or for older sessions without a
@@ -665,8 +728,9 @@ serializes on one internal lock; if a single hold keeps another thread waiting
 for two minutes, the daemon aborts immediately, leaving
 a core dump (`coredumpctl info cagentsd`) that names the thread holding it. The
 application then starts a replacement, which recovers as described here. Native
-conversations survive this only with [durable continuity](#native-provider-continuity);
-the others lose their running turn and resume from disk. A
+conversations go on through this under their [helpers](#native-provider-continuity).
+Only a Codex one without durable continuity loses its running turn and resumes
+from disk. A
 thread that tries to take that lock twice panics on its own instead, which is
 recorded as a payload-free typed panic in [private diagnostics](diagnostics.md)
 and ends that thread's work rather than the daemon's. Raw tracing and backtraces
@@ -683,6 +747,63 @@ Private production evidence is available through `cagents diagnostics`; it recor
 closed lifecycle and failure categories without terminal commands or working
 directories. Detailed checkpoint and card-recovery tracing requires explicit
 local debug capture; see [private diagnostics](diagnostics.md).
+
+### Trying a version on what is saved
+
+Whether another version can use what is saved here, and whether the one that
+runs could go on after it, is found out on copies before an update is offered:
+
+1. The new version's `cagentsd --try-out DIR` copies the databases, opens the
+   copies as a start would, and reads what a start and the windows read. It also
+   saves a copy of the accounts. The daemon that runs goes on; its files are only
+   read.
+2. The installed version's `cagentsd --try-out DIR --back` then opens what the
+   new one left there, reads it, and tries its own changes on further copies of
+   it.
+
+Three databases in the data directory aren't tried:
+`pull-request-memory.sqlite3`, `update-resume.sqlite3`, and the
+`permission-review.sqlite3` that versions before 0.2.13 left.
+
+`DIR` must be empty, private to it from then on, on a disk with several times
+the room the databases take, and apart from the data directory. It holds:
+
+| Path | What |
+|------|------|
+| `DIR/data` | The copies, laid out as in the data directory, and `accounts.toml` from the settings as the version that tried it last saves it. That file is missing if the new version can't read the accounts |
+| `DIR/run` | Reserved for the runtime directory of a start on the copies |
+| `DIR/try-out.json` | Empty until the new version has tried the copies to the end; then its version, the databases it copied (`stores`), those of them it can't open (`unopened`), and the rows its lists leave out because it can't read them, by table and id (`left_out`) |
+
+`--back` needs that file complete and every database it lists. It refuses a new
+version that can't open a database or read a row which the installed one can,
+and one that leaves either so that the installed one no longer can. What the
+installed version can't read, open or change anyway is no reason, so in doubt
+`--back` looks at a fresh copy of the original. The new version can't tell, so
+it only notes what it can't use itself. The workspace store is the exception:
+nothing starts without it, so both refuse if they can't open it.
+
+Later versions may add fields to the file, which older ones ignore, but never
+change or drop one. A file without `unopened` says that all were opened.
+
+Neither deletes the copies: whoever asked deletes `DIR`, also when no answer
+came. They keep the standard input open while they wait, since both end at once
+when it closes. Neither changes anything outside `DIR`, though reading a
+database that nobody has open can leave an empty `-wal` and a `-shm` file beside
+it. Each prints one line of JSON within three minutes, and exits with 0 if it
+can and with 1 if it can't:
+
+```json
+{"ok":true,"store":{"before":73,"after":73}}
+{"ok":false,"reason":"cagents 0.2.21 can't open candidates, which cagents 0.2.20 can.","passing":false}
+```
+
+`passing` says that the version isn't at fault, as with a full or failing disk
+or a `DIR` that isn't empty, so that it is worth trying again soon. `store` is
+the shared workspace store's number before and after. An installed version can
+take a store back only if the number stayed. A damaged database counts against
+no version. Each copy is checked for damage before it is opened: a damaged one
+is left out, and if it is the workspace store, the answer is a passing no. No
+answer, log or file here holds what a person saved, other than the copies.
 
 ### Failure and rollback
 
@@ -822,6 +943,11 @@ they do not need to be opened for every release.
 
 ## Native provider continuity
 
+What a chat's provider does doesn't depend on the daemon. Claude, Antigravity,
+Muse and Oh My Pi each run under a [helper](#helpers-of-other-versions) that
+also holds the turn, its approvals and the messages waiting in it. Codex keeps
+those in its own server.
+
 A newly owned native Codex server runs under a small dedicated holder. Once
 durable continuity is confirmed for it, as described below, the holder remains
 alive when its daemon connection disappears; a holder without that confirmation
@@ -851,25 +977,34 @@ entry and its private directory at startup and every six hours, so
 `systemd-tmpfiles` does not remove the published symlink from a server that is
 still running.
 
-Durable continuity is enabled only after the actual server confirms its exact
-thread, account directory, process identity, and a tested version. The
-allowlist is `VERIFIED_CODEX_VERSIONS` in `chat/native_holder.rs`, currently
-Codex **0.157.1**, **0.160.1**, **0.161.0**, **0.162.0**, **0.172.0**, and **0.177.1**.
-It names exact versions, so every Codex update leaves it behind until that
-version is qualified.
+Durable continuity is enabled once the actual server confirms its exact
+thread, account directory, process identity, and version. Any version will do.
+There used to be a list of tested ones, and every Codex update left it behind:
+a conversation on a newer Codex lost its turn, its running commands and its
+approvals with the daemon, though that Codex would have kept them. A daemon
+doesn't compare a holder's version with those it knows either, as a later
+release may have left that holder with a Codex newer than this build.
 
-A Codex conversation on any other version does not acquire this claim, and its
-server does not outlive the daemon. When the daemon crashes, is killed, or
-aborts itself, the holder ends the server's process tree: the turn in progress,
-its running commands and its pending approvals are lost, and the conversation
-returns by resuming from disk. With explicit local debug capture enabled, the
-daemon emits a foreground warning naming the thread and reported version when
-a conversation starts without durable continuity for this reason, once per
-conversation. Other providers
-retain their existing reconnect/resume behavior.
+A server that doesn't say its version can't be recognized later, so its holder
+ends its process tree when the daemon crashes, is killed, or aborts itself; the
+conversation then returns by resuming from disk. With explicit local debug
+capture enabled, the daemon emits a foreground warning naming such a
+conversation, once.
 
-To qualify a version, add it to the allowlist locally and run the
-qualification against the native Codex executable:
+Releases up to 0.2.19 ran Antigravity, Muse and Oh My Pi in the daemon itself,
+and their turns ended with it. A chat that such a daemon left behind resumes
+from disk. A prompt to its agent first makes sure that the provider's own
+process has ended: the one that leads its own group and carries the authority
+that this chat was given. A command it left running doesn't count. It is told
+apart by the session it runs in, and Antigravity's also by a variable that
+Antigravity sets for them. One of Muse or Oh My Pi that leads its own group, as
+`timeout` does, and has outlived its session's leader can't be told apart. It
+holds the chat back until it ends too.
+
+Codex **0.157.1**, **0.160.1**, **0.161.0**, **0.162.0**, **0.172.0**, and
+**0.177.1** have passed the qualification below. Run it against the native
+Codex executable of a new version; a failure is something to handle in
+cagents, not a reason to leave that version out:
 
 ```sh
 CAGENTS_QUALIFY_CODEX=/path/to/native/codex cargo test --locked \
@@ -886,9 +1021,8 @@ command, during a poll of a yielded command, and while an approval is pending.
 Each case passes only if the replacement daemon reattaches the same server
 process and thread, the turn finishes there, the model endpoint received each
 prompt once and no request it did not need, and the approval stayed unanswered
-until a client answered it. Keep the entry only if all three pass. A killed
-daemon is how a server meets connection loss in practice, so there is no
-separate connection-loss case.
+until a client answered it. A killed daemon is how a server meets connection
+loss in practice, so there is no separate connection-loss case.
 
 A replacement daemon must hold the installation's exclusive lease and match
 the private holder's boot, process identities, and exact issued descriptor
@@ -918,6 +1052,49 @@ interrupted and are never resent. A scheduler's held working-directory file
 descriptor reaches the provider launch through the holder. After recovery,
 read-only attachment and cancellation remain available if that path changed,
 while new work and approvals still require the saved directory identity.
+
+### Helpers of other versions
+
+The provider of a Claude, Antigravity, Muse or Oh My Pi chat runs under a helper
+process, `cagents-native --cagents-native-actor`, which holds the turn, its
+approvals and the outcomes the daemon hasn't stored yet. The helper outlives the
+daemon, and an update doesn't replace it: it keeps the version it started with
+until its chat closes or is put to rest. Any daemon can therefore meet a helper
+of any other version, older or, after going back to an earlier release, newer.
+The same goes for a terminal's holder and a Codex server's.
+
+If you change what a helper answers or is asked:
+
+- Leave the protocol numbers alone: 2 for chat helpers, 3 for Codex holders and
+  5 for terminal holders. A daemon refuses a number it doesn't know, and with
+  it everything running behind it.
+- A terminal whose `HISTORY_VERSION` differs is still taken over, and a planned
+  handover keeps its screen and scrollback. After a daemon crash its output
+  can't be replayed: the pane marks it as missing and asks the program to
+  redraw.
+- Add a new method, or an optional field whose absence means what helpers did
+  before. Ask for it only when the helper names the capability. A helper refuses
+  a request it can't read instead of doing part of it.
+- A new word in an existing answer, such as another kind of item, state or
+  request, costs an older daemon only the part that says it. `reading.rs` in
+  `retained_actor` leaves that part out or shows that something is there; read
+  new kinds of answers through it too.
+- Who a helper is and what it owns has no such leeway. Those fields are
+  compared exactly, and a new `NativeContinuity` value makes earlier versions
+  treat the chat as one they can't keep.
+
+The answers of released helpers are kept in `released/VERSION.json` beside
+`reading.rs`, and `every_released_helper_is_read_whole` reads each of them. Add
+a release that changed them, from a shell outside cagents:
+
+```sh
+scripts/record-helper-answers BIN_DIR OUTPUT.json
+```
+
+`BIN_DIR` holds that release's `cagents` and `cagentsd`. Name the file in
+`RELEASED` in `reading_tests.rs`. When the test fails, the code has stopped
+reading a helper that people still have running; recording it again would only
+hide that.
 
 ### Switching between terminal and chat
 
@@ -998,13 +1175,11 @@ Use matched CLI, UI, daemon, and ceditor builds when enabling this option (wire 
 
 ### Direct daemon admission
 
-A direct `cagentsd` start also observes surviving local windows. Before taking
-mutable daemon ownership, it holds the existing update launch fence and checks
-an authenticated protocol capability in each live window lease. The capability
-belongs to the exact kernel lease owner, process lifetime, boot, and executable;
-it does not depend on the installation pathname. Compatible windows can
-reconnect to a matched daemon, including development builds in their separate
-runtime namespace.
+A direct `cagentsd` start holds the existing update launch fence before it
+takes mutable daemon ownership, so no update runs and no window opens until its
+listener is ready. No open window keeps it from starting: compatible windows
+reconnect, and a window that speaks another protocol is told so when it
+connects.
 
 A daemon that takes the fence itself declares it as an admission until its
 listener is ready, and so does a worktree removal that briefly checks the
@@ -1023,12 +1198,9 @@ is waiting therefore still opens the update progress window. A standalone
 editor does not wait: while a daemon is starting it opens without its folders
 and says they cannot be opened safely yet.
 
-An incompatible window, or an older window without this capability, refuses
-startup before socket or daemon state changes. Close that window through the
-reviewed handoff before starting the replacement. Unlocked stale lease records
-do not block startup. Public staged-owner routing and explicit reviewed update
-handoffs keep their existing ownership checks; admission does not stop windows
-or hosted terminals automatically.
+Public staged-owner routing and explicit reviewed update handoffs keep their
+own checks of the open windows; admission does not stop windows or hosted
+terminals.
 
 ## Explicit daemon endpoints
 

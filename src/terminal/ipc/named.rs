@@ -10,10 +10,35 @@ use super::{
     FrameError, MAX_FRAME_BYTES, ServerEnvelope, capabilities::Capability, read_frame_decoding,
 };
 
+/// What a request whose answer was lost is to the daemon that takes over from
+/// the one it was sent to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked {
+    /// It reads, or leaves everything as the first time did.
+    Again,
+    /// It does something each time, so only the first daemon may be asked.
+    Once,
+    /// It concerns the connection or the daemon it was sent to. A connection
+    /// that has asked it can't be replaced by one to another daemon.
+    Here,
+}
+
+impl Asked {
+    /// [`Self::Again`] for what only reads.
+    pub fn reading(reads: bool) -> Self {
+        if reads { Self::Again } else { Self::Once }
+    }
+}
+
 /// Connects a capability's stable name to both ends of its wire contract.
 pub trait Operation: Serialize + DeserializeOwned {
     const CAPABILITY: Capability;
     type Reply: Serialize + DeserializeOwned;
+
+    /// Whether a client that lost the answer may ask the next daemon.
+    fn asked(&self) -> Asked {
+        Asked::Once
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -28,6 +53,10 @@ pub struct WorkspaceSequenceReply {
 impl Operation for WorkspaceSequence {
     const CAPABILITY: Capability = Capability::WorkspaceSequenceNamed;
     type Reply = WorkspaceSequenceReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Refreshes the selected device's stale usage for one registered account.
@@ -43,6 +72,10 @@ impl Operation for RoutingUsage {
     // Outcome is shared with the ordinary account probe; it uses JSON to
     // represent optional inventory fields.
     type Reply = String;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// The models each of these accounts can choose from now, by its ID in the
@@ -64,6 +97,10 @@ impl Operation for AccountModels {
     const CAPABILITY: Capability = Capability::DeviceAccountModels;
     // `ListedModels` as JSON, whose optional fields postcard cannot leave out.
     type Reply = String;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Checks one of the device's accounts, as
@@ -348,6 +385,10 @@ impl Operation for crate::workspace_model::arrange::Arrangement {
 impl Operation for crate::work::PlanClearing {
     const CAPABILITY: Capability = Capability::WorktreeClearing;
     type Reply = crate::work::ClearingPlan;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Makes a removed worktree again from the snapshot its removal kept.
@@ -373,6 +414,10 @@ impl Operation for UpdateInterruptionImpact {
     const CAPABILITY: Capability = Capability::UpdateInterruptionImpact;
     /// No projection was possible within the supplied inventory generation.
     type Reply = Option<UpdateInterruptionImpactReply>;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Earlier update sources always use the frozen lifecycle handshake.
@@ -384,6 +429,10 @@ pub struct AccountsHistory;
 impl Operation for AccountsHistory {
     const CAPABILITY: Capability = Capability::DeviceAccountsHistory;
     type Reply = crate::account::history::UsageHistory;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Carries the visibility setting alongside the original automation request.
@@ -413,6 +462,10 @@ impl AutomationWithVisibility {
 impl Operation for AutomationWithVisibility {
     const CAPABILITY: Capability = Capability::AutomationVisibility;
     type Reply = AutomationWithVisibilityReply;
+
+    fn asked(&self) -> Asked {
+        Asked::reading(self.operation.only_reads())
+    }
 }
 
 /// Any automation request and its reply, whole, in their saved JSON form, so
@@ -429,6 +482,10 @@ pub struct AutomationJson {
 impl Operation for AutomationJson {
     const CAPABILITY: Capability = Capability::AutomationJson;
     type Reply = AutomationWithVisibilityReply;
+
+    fn asked(&self) -> Asked {
+        Asked::reading(self.operation.only_reads())
+    }
 }
 
 /// Use the map-based representation so definitions and rows carry visibility.
@@ -458,6 +515,10 @@ pub struct AutomationRunDetailReply(
 impl Operation for AutomationRunDetail {
     const CAPABILITY: Capability = Capability::AutomationRunDetail;
     type Reply = AutomationRunDetailReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Opens an exact automation conversation on explicit user request.
@@ -572,6 +633,10 @@ pub struct ChatUnfinishedReply(
 impl Operation for ChatUnfinished {
     const CAPABILITY: Capability = Capability::ChatUnfinished;
     type Reply = ChatUnfinishedReply;
+
+    fn asked(&self) -> Asked {
+        Asked::reading(matches!(self.0, crate::chat::unfinished::Request::Read))
+    }
 }
 
 /// Settles what stopped agents left unfinished, as the person, where it is
@@ -598,6 +663,10 @@ pub struct ChatReopens {
 impl Operation for ChatReopens {
     const CAPABILITY: Capability = Capability::ChatReopens;
     type Reply = ();
+
+    fn asked(&self) -> Asked {
+        Asked::Here
+    }
 }
 
 /// Reads what each chat was last asked and last said, as far as it changed;
@@ -614,6 +683,10 @@ pub struct ChatLatestReply(
 impl Operation for ChatLatest {
     const CAPABILITY: Capability = Capability::ChatLatest;
     type Reply = ChatLatestReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Reads the commands agents run in the background, for a confirmation that
@@ -630,6 +703,10 @@ pub struct ChatRunningCommandsReply(
 impl Operation for ChatRunningCommands {
     const CAPABILITY: Capability = Capability::ChatRunningCommands;
     type Reply = ChatRunningCommandsReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Reads what others gave the agent of a chat that still waits, or drops one
@@ -649,6 +726,13 @@ pub struct ChatWaitingWorkReply(
 impl Operation for ChatWaitingWork {
     const CAPABILITY: Capability = Capability::ChatWaitingWork;
     type Reply = ChatWaitingWorkReply;
+
+    fn asked(&self) -> Asked {
+        Asked::reading(matches!(
+            self.0,
+            crate::chat::waiting_work::Request::Read(_)
+        ))
+    }
 }
 
 /// Asks what became of a message whose answer was lost; see
@@ -662,6 +746,10 @@ pub struct ChatSentReply(#[serde(with = "automation_reply_json")] pub crate::cha
 impl Operation for ChatSent {
     const CAPABILITY: Capability = Capability::ChatSent;
     type Reply = ChatSentReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Finds text in a conversation the client has attached and shown; see
@@ -678,6 +766,10 @@ pub struct ChatFindReply(
 impl Operation for ChatFind {
     const CAPABILITY: Capability = Capability::ChatFind;
     type Reply = ChatFindReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Here
+    }
 }
 
 /// Reads a conversation the client has attached and shown from a place of its
@@ -689,6 +781,10 @@ pub struct ChatOwnWindow(#[serde(with = "automation_reply_json")] pub crate::cha
 impl Operation for ChatOwnWindow {
     const CAPABILITY: Capability = Capability::ChatOwnWindow;
     type Reply = crate::chat::own_window::Reply;
+
+    fn asked(&self) -> Asked {
+        Asked::Here
+    }
 }
 
 /// Stops a conversation the client has attached, as
@@ -733,6 +829,10 @@ pub struct ChatChildren {
 impl Operation for ChatChildren {
     const CAPABILITY: Capability = Capability::ChatChildren;
     type Reply = crate::agent_execution::children::Children;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Lists the automations related to a conversation: those it requested and
@@ -750,6 +850,10 @@ pub struct ChatAutomations {
 impl Operation for ChatAutomations {
     const CAPABILITY: Capability = Capability::ChatAutomations;
     type Reply = crate::automations::RelatedAutomations;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// A native chat's scheduling tool call, made by its agent session under
@@ -765,6 +869,13 @@ pub struct AgentSchedule {
 impl Operation for AgentSchedule {
     const CAPABILITY: Capability = Capability::AgentSchedule;
     type Reply = crate::agent_execution::schedule::Outcome;
+
+    fn asked(&self) -> Asked {
+        Asked::reading(matches!(
+            self.request,
+            crate::agent_execution::schedule::Request::List
+        ))
+    }
 }
 
 /// Changes the model, reasoning effort or fast mode of an agent `authority`
@@ -835,6 +946,10 @@ pub struct AgentLost {
 impl Operation for AgentsLost {
     const CAPABILITY: Capability = Capability::AgentsLost;
     type Reply = AgentsLostReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Reads what each hosted agent is doing, decided by the daemon from
@@ -861,6 +976,10 @@ pub struct AgentStanding {
 impl Operation for AgentStandings {
     const CAPABILITY: Capability = Capability::AgentStandings;
     type Reply = AgentStandingsReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Starts a new agent as `Submit` does, on the defaults the person set for
@@ -937,6 +1056,10 @@ impl Operation for SessionListing {
     const CAPABILITY: Capability = Capability::SessionListing;
     type Reply =
         Recorded<crate::agent_execution::directory::ListingWithAnswerers, BEFORE_BACKGROUND_WORK>;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// [`SessionListing`] with what each session left running or has scheduled.
@@ -949,6 +1072,10 @@ impl Operation for SessionListingV2 {
         crate::agent_execution::directory::ListingWithAnswerers,
         { super::BACKGROUND_WORK },
     >;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Carries a linked computer's sessions' mail: see
@@ -963,12 +1090,20 @@ impl Operation for crate::device_trust::Relay {
 impl Operation for crate::device_trust::RelayStatuses {
     const CAPABILITY: Capability = Capability::DeviceRelayStatus;
     type Reply = Vec<crate::device_trust::DeviceRelayStatus>;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Lists sessions on linked devices: see [`crate::device_trust::Sessions`].
 impl Operation for crate::device_trust::Sessions {
     const CAPABILITY: Capability = Capability::DeviceSessions;
     type Reply = crate::device_trust::SessionsReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -977,6 +1112,10 @@ pub struct CandidateRevision;
 impl Operation for CandidateRevision {
     const CAPABILITY: Capability = Capability::CandidateRevision;
     type Reply = crate::candidates::Revision;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -989,6 +1128,10 @@ pub struct CandidateList {
 impl Operation for CandidateList {
     const CAPABILITY: Capability = Capability::CandidateList;
     type Reply = crate::candidates::ListRowsPage;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Which session holds each card on the Work board of `scope`; see
@@ -1008,6 +1151,10 @@ pub struct WorkHoldersReply(
 impl Operation for WorkHolders {
     const CAPABILITY: Capability = Capability::WorkHolders;
     type Reply = WorkHoldersReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// What became of the problems of the pull requests on the Work board of
@@ -1029,6 +1176,10 @@ pub struct WorkSentBackReply(
 impl Operation for WorkSentBack {
     const CAPABILITY: Capability = Capability::WorkSentBack;
     type Reply = WorkSentBackReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Asks about merging a pull request, or merges it, for the person or an agent
@@ -1049,6 +1200,49 @@ impl Operation for MergePullRequest {
     type Reply = MergePullRequestReply;
 }
 
+/// Has the background service start an update, for the person or an agent with
+/// Full approvals; see [`crate::update::direct`]. What a chat or terminal runs
+/// can't start one itself. JSON, so either side can gain fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartUpdate(#[serde(with = "automation_reply_json")] pub StartUpdateRequest);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StartUpdateRequest {
+    /// The release to update to, or the newest.
+    pub version: Option<String>,
+    /// Go back to the version this computer came from, instead. `version` then
+    /// says which one the person was shown, if they were.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub back: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartUpdateReply(
+    #[serde(with = "automation_reply_json")] pub crate::update::direct::Answer,
+);
+
+impl Operation for StartUpdate {
+    const CAPABILITY: Capability = Capability::StartUpdate;
+    type Reply = StartUpdateReply;
+}
+
+/// Asks where updates stand, for the person or an agent with Full approvals,
+/// and waits for news; see [`crate::update::face`]. JSON, so either side can
+/// gain fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateStatus(#[serde(with = "automation_reply_json")] pub crate::update::face::Question);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateStatusReply(
+    #[serde(with = "automation_reply_json")] pub crate::update::face::Status,
+);
+
+impl Operation for UpdateStatus {
+    const CAPABILITY: Capability = Capability::UpdateStatus;
+    type Reply = UpdateStatusReply;
+}
+
 /// One pull request or card, and who worked on it; see
 /// [`crate::work::show`]. JSON-encoded as [`WorkHolders`] is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1065,6 +1259,10 @@ pub struct WorkShowReply(#[serde(with = "automation_reply_json")] pub crate::wor
 impl Operation for WorkShow {
     const CAPABILITY: Capability = Capability::WorkShow;
     type Reply = WorkShowReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Reads and keeps what the person did with items of the Work board: the
@@ -1086,6 +1284,10 @@ pub struct CandidateItemsReply(
 impl Operation for CandidateItems {
     const CAPABILITY: Capability = Capability::CandidateItems;
     type Reply = CandidateItemsReply;
+
+    fn asked(&self) -> Asked {
+        Asked::reading(self.request.only_reads())
+    }
 }
 
 /// Reads and changes the steward queue; see [`crate::candidates::steward`].
@@ -1105,6 +1307,13 @@ pub struct StewardQueueReply(
 impl Operation for StewardQueue {
     const CAPABILITY: Capability = Capability::StewardQueue;
     type Reply = StewardQueueReply;
+
+    fn asked(&self) -> Asked {
+        Asked::reading(matches!(
+            self.request,
+            crate::candidates::steward::Request::Read
+        ))
+    }
 }
 
 /// Reads what every conversation this computer has records of used over a
@@ -1123,6 +1332,10 @@ pub struct UsageReportReply(#[serde(with = "automation_reply_json")] pub crate::
 impl Operation for UsageReport {
     const CAPABILITY: Capability = Capability::UsageReport;
     type Reply = UsageReportReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Reads account usage as [`crate::agent_execution::Operation::AccountInfo`]
@@ -1145,6 +1358,10 @@ pub struct AccountReportReply(
 impl Operation for AccountReport {
     const CAPABILITY: Capability = Capability::AccountReport;
     type Reply = AccountReportReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// A root Antigravity hook reports whether the lead has a turn in progress.
@@ -1176,6 +1393,10 @@ pub struct ChatOpenHistoryReply {
 impl Operation for ChatOpenHistory {
     const CAPABILITY: Capability = Capability::ChatOpenHistory;
     type Reply = ChatOpenHistoryReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Here
+    }
 }
 
 /// Resolves an authenticated conversation across daemon proofs without
@@ -1188,6 +1409,10 @@ pub struct ResolveExistingChat {
 impl Operation for ResolveExistingChat {
     const CAPABILITY: Capability = Capability::ResolveExistingChat;
     type Reply = crate::chat::Session;
+
+    fn asked(&self) -> Asked {
+        Asked::Here
+    }
 }
 
 /// Finds one conversation the daemon hosts, for a client that shows it without
@@ -1206,6 +1431,10 @@ pub struct HostedChat {
 impl Operation for HostedChat {
     const CAPABILITY: Capability = Capability::HostedChat;
     type Reply = crate::chat::Session;
+
+    fn asked(&self) -> Asked {
+        Asked::Here
+    }
 }
 
 /// Reopen a project only through the close this window observed at selection.
@@ -1324,6 +1553,10 @@ pub struct TerminalRecoveryAttachment {
 impl Operation for RecoverTerminal {
     const CAPABILITY: Capability = Capability::RecoverTerminal;
     type Reply = Option<Box<TerminalRecoveryAttachment>>;
+
+    fn asked(&self) -> Asked {
+        Asked::Here
+    }
 }
 
 /// Confirm the individual worker under the host lock before subscribing to
@@ -1345,6 +1578,10 @@ pub struct AttachCheckedTerminalReply {
 impl Operation for AttachCheckedTerminal {
     const CAPABILITY: Capability = Capability::AttachCheckedTerminal;
     type Reply = AttachCheckedTerminalReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Here
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1464,6 +1701,10 @@ pub struct ChatPendingRequestsReply {
 impl Operation for ChatPendingRequests {
     const CAPABILITY: Capability = Capability::ChatPendingRequests;
     type Reply = ChatPendingRequestsReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// A phone's session listing with answer tokens from the same read.
@@ -1475,6 +1716,10 @@ impl Operation for MobileSessions {
     // When the combined listing exceeds the frame limit, use the separate
     // baseline listing and ChatPendingRequests reads.
     type Reply = Recorded<Option<Vec<MobileSession>>, BEFORE_BACKGROUND_WORK>;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// [`MobileSessions`] with what each session left running or has scheduled.
@@ -1484,6 +1729,10 @@ pub struct MobileSessionsV2;
 impl Operation for MobileSessionsV2 {
     const CAPABILITY: Capability = Capability::MobileSessionsV2;
     type Reply = Recorded<Option<Vec<MobileSession>>, { super::BACKGROUND_WORK }>;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1640,6 +1889,10 @@ pub struct PhoneWatchingReply;
 impl Operation for PhoneWatching {
     const CAPABILITY: Capability = Capability::PhoneWatching;
     type Reply = PhoneWatchingReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Here
+    }
 }
 
 /// Reads and changes which phones the person allowed, and answers a phone's
@@ -1855,6 +2108,33 @@ impl NamedEnvelope {
     }
 }
 
+/// The daemon's last word on a connection, before it closes it: what it has not
+/// answered by then, it has not taken, so a client can ask the next daemon the
+/// same without doing it twice. A connection that ends without this word leaves
+/// open what became of the rest.
+///
+/// Only a client that offered [`Capability::DaemonLeaving`] is told. The name
+/// says all of it: a reader leaves the payload alone, which can gain facts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Leaving;
+
+impl Leaving {
+    /// The frame that says it, which answers no request.
+    pub fn envelope(proof: HostSessionProof) -> Result<NamedEnvelope, FrameError> {
+        NamedEnvelope::new(
+            super::PROTOCOL_VERSION,
+            0,
+            proof,
+            Capability::DaemonLeaving,
+            Self,
+        )
+    }
+
+    pub fn is_said_by(frame: &NamedEnvelope) -> bool {
+        frame.request_id == 0 && frame.capability() == Some(Capability::DaemonLeaving)
+    }
+}
+
 pub enum Frame<T> {
     Baseline(T),
     Named(NamedEnvelope),
@@ -1903,6 +2183,10 @@ pub struct WatchFiles(pub String);
 impl Operation for WatchFiles {
     const CAPABILITY: Capability = Capability::WatchFiles;
     type Reply = String;
+
+    fn asked(&self) -> Asked {
+        Asked::Here
+    }
 }
 
 /// Searches a folder on the daemon's computer: a
@@ -1921,6 +2205,37 @@ mod tests {
     use super::*;
     use crate::digest::hex;
     use crate::terminal_ipc::{ClientEnvelope, write_frame};
+
+    #[test]
+    fn a_daemon_that_leaves_says_so_as_recorded() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/daemon-leaving.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        assert_eq!(fixture["feature"], Capability::DaemonLeaving.name());
+        let leaving = NamedEnvelope {
+            version: 331,
+            ..Leaving::envelope(proof.clone()).unwrap()
+        };
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &leaving.wire()).unwrap();
+        assert_eq!(hex(&bytes), fixture["event"].as_str().unwrap());
+
+        let said = |request_id, capability| {
+            // What a later daemon may add doesn't change what the name says.
+            let later = "and when the next one is there";
+            let frame = NamedEnvelope::new(331, request_id, proof.clone(), capability, later);
+            Leaving::is_said_by(&frame.unwrap())
+        };
+        assert!(said(0, Capability::DaemonLeaving));
+        assert!(!said(1, Capability::DaemonLeaving), "a reply to a request");
+        assert!(!said(0, Capability::WorkspaceSequenceNamed));
+    }
 
     #[test]
     fn routing_usage_frames_match_the_recording() {
@@ -2123,6 +2438,7 @@ mod tests {
             unchecked: Vec::new(),
             settled: Vec::new(),
             waiting: Vec::new(),
+            waiting_for_newer: Vec::new(),
         });
         let mut frames = serde_json::Map::new();
         frames.insert("feature".into(), ChatUnfinished::CAPABILITY.name().into());
@@ -3189,7 +3505,7 @@ mod tests {
                 };
                 if !negotiated {
                     write_frame(&mut daemon, &welcome).unwrap();
-                    assert_eq!(daemon.read(&mut [0]).unwrap(), 0);
+                    assert_eq!(daemon.read_to_end(&mut Vec::new()).unwrap(), 0);
                     return;
                 }
                 write_frame(
@@ -3512,6 +3828,48 @@ mod tests {
                 ],
             }))),
             &MergePullRequestReply(Reply::Failed("It conflicts with main.".into())),
+        );
+    }
+
+    #[test]
+    fn start_update_frames_match_the_recording() {
+        use crate::update::direct::Answer;
+        exchange_matches_its_recording(
+            331,
+            &StartUpdate(StartUpdateRequest {
+                version: Some("0.2.21".into()),
+                back: false,
+            }),
+            &StartUpdateReply(Answer::Newest),
+        );
+    }
+
+    #[test]
+    fn update_status_frames_match_the_recording() {
+        use crate::update::face::{Computer, Here, Offer, Question, Status};
+        exchange_matches_its_recording(
+            331,
+            &UpdateStatus(Question {
+                known: Some("5f0c-1".into()),
+                told: None,
+                hold_seconds: 120,
+            }),
+            &UpdateStatusReply(Status {
+                revision: "5f0c-2".into(),
+                here: Here {
+                    running: "0.2.20".into(),
+                    ..Here::default()
+                },
+                offer: Some(Offer {
+                    version: "0.2.21".into(),
+                    notes: None,
+                }),
+                computers: vec![Computer {
+                    name: "laptop".into(),
+                    state: Computer::ASLEEP.into(),
+                    says: None,
+                }],
+            }),
         );
     }
 

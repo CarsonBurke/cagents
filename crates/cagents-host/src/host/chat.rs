@@ -26,7 +26,7 @@ pub(in crate::host) use account_recovery::BEFORE_RETAINED_UPGRADE_CONFIRMATION;
 use account_recovery::*;
 pub(in crate::host) use account_recovery::{
     AutomaticSwitch, DirectResume, can_resume_parked_direct, can_resume_stopped_login,
-    recover_account, reopened_unnamed_login, resume_direct,
+    may_be_named, recover_account, reopened_unnamed_login, resume_direct,
 };
 #[cfg(test)]
 pub(in crate::host) use account_recovery::{REACHED, Reached};
@@ -1743,9 +1743,6 @@ pub(super) fn start_execution(
 /// no launch authority. Recovery authenticates the complete issued descriptor
 /// with the holder before attaching, and never falls back to recipe execution.
 pub(super) fn has_native_owner(session: &Session) -> Result<bool, ProtocolError> {
-    if !matches!(session.launch.provider, Provider::Codex | Provider::Claude) {
-        return Ok(false);
-    }
     use crate::daemon::holder_registry::{self as registry, Kind};
     let directory = registry::directory(Kind::Native).map_err(retryable_unavailable)?;
     let socket = registry::socket(&directory, session.id);
@@ -1894,7 +1891,7 @@ fn reserve_unhosted_allocation(
 }
 
 /// What a pane's Close asks of a conversation with no resident actor. An agent
-/// lost with an earlier boot ends as an agent. A plain retained Claude
+/// lost with an earlier boot ends as an agent. A plain retained
 /// conversation an earlier boot left, with no owner, agent or launch, has
 /// nothing to close. Everything else needs its exact close receipt.
 pub(super) fn close_retained_from_pane(host: &SharedHost, session: &Session) -> Result<(), String> {
@@ -1905,7 +1902,6 @@ pub(super) fn close_retained_from_pane(host: &SharedHost, session: &Session) -> 
         return Ok(());
     }
     let plain = session.native_continuity.is_retained_actor()
-        && session.launch.provider == Provider::Claude
         && from_earlier_boot(host, session)
         // An owner or resident has something to close, through its receipt.
         && !has_native_owner(session).map_err(|error| error.message)?
@@ -2679,12 +2675,7 @@ fn codex_terminal_view(
                     .shutdown()
                     .map_err(|error| unavailable(error.to_string()))?;
             }
-            let mut unpaired = session.clone();
-            unpaired.launch.session_id = handle
-                .confirmed_session_id()
-                .or_else(|| session.launch.session_id.clone());
-            chat::protocol::align_resume_identity(&mut unpaired.launch).map_err(unavailable)?;
-            unpaired.native_continuity = handle.native_continuity();
+            let mut unpaired = handle.confirmed_source(&session).map_err(unavailable)?;
             unpaired.terminal = None;
             handle
                 .update_native_source(unpaired.clone(), None, None)

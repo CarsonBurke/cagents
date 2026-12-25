@@ -117,8 +117,9 @@ const GLOBAL_OPTIONS_NOTE: &str =
 /// the visible originals, since it skips a subcommand that already has an
 /// argument of that ID. The copies are still global, so they reach every
 /// nested subcommand and are accepted wherever the originals were, and a
-/// value given to one still reaches [`GlobalOptions`]. Shell completions keep
-/// offering them: the generators include hidden options.
+/// value given to one still reaches [`GlobalOptions`]. Shell completions
+/// exclude hidden commands and options via `public_grammar()`, which strips
+/// these hidden copies so clap propagates the visible root globals there.
 fn quiet_global_options(command: clap::Command) -> clap::Command {
     use clap::Args;
     let options = GlobalOptions::augment_args(clap::Command::new("cagents"));
@@ -266,7 +267,8 @@ impl Cli {
     }
 
     /// The whole grammar, built, with every command and argument a parse can
-    /// reach, as shell completions describe it.
+    /// reach, including hidden ones. Shell completions derive the public tree
+    /// from this via `public_grammar()`, excluding hidden commands and options.
     pub fn grammar() -> clap::Command {
         use clap::CommandFactory;
         let mut command = Self::command();
@@ -467,6 +469,17 @@ pub enum TopCommand {
         #[command(subcommand)]
         command: ChatCommand,
     },
+    /// Update cagents to its newest release.
+    #[command(
+        after_help = "Your chats, agents and terminals carry on. Windows close and open again. If the new version doesn't start, the one you have comes back."
+    )]
+    Update {
+        /// Update to this release instead of the newest.
+        version: Option<String>,
+        /// Go back to the version you had before.
+        #[arg(long, conflicts_with = "version")]
+        back: bool,
+    },
     /// Manage the background service, which keeps chats and terminals running.
     Daemon {
         #[command(subcommand)]
@@ -562,6 +575,10 @@ pub enum TopCommand {
         #[arg(help = "Link target current must still hold.")]
         expect_current: PathBuf,
     },
+    /// Answer another computer's questions about updating cagents here, one
+    /// JSON object per line (used by SSH).
+    #[command(hide = true)]
+    Network,
     /// Save, close and reopen every window with this installation's executables.
     #[command(hide = true)]
     RestartWindows {

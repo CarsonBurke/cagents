@@ -403,7 +403,7 @@ fn with_update(state: &str, terminal: &str) -> String {
 
 fn update_command(upgrades: bool, terminal: &str) -> String {
     if upgrades {
-        format!("Run `cagents daemon upgrade` {terminal} to update it.")
+        format!("Run `cagents update` {terminal} to update it.")
     } else {
         // It starts the service that belongs to the command.
         format!(
@@ -2755,13 +2755,44 @@ fn editor_save_failure(error: crate::control::ControlError) -> FileSaveFailure {
     }
 }
 
+#[cfg(feature = "ui")]
+fn cancelled_connect() -> crate::control::ControlError {
+    crate::control::ControlError::Connect(std::io::Error::new(
+        std::io::ErrorKind::Interrupted,
+        "daemon socket connection cancelled",
+    ))
+}
+
 /// An authenticated connection to the selected daemon that closes when
-/// `cancel` is cancelled, for as long as the waker is held. A device is given
-/// up while it is still being reached; starting this computer's own daemon
-/// isn't cut short.
+/// `cancel` is cancelled, for as long as the waker is held. Nothing is dialled
+/// once `cancel` is cancelled; a device is given up while it is still being
+/// reached, whereas starting this computer's own daemon isn't cut short.
 #[cfg(feature = "ui")]
 fn connect_unless<'token, E: From<String>>(
     cancel: &'token crate::process::CancellationToken,
+    describe: impl FnMut(crate::control::ControlError) -> E,
+) -> Result<
+    (
+        crate::control::ControlClient,
+        crate::process::CancellationWaker<'token>,
+    ),
+    E,
+> {
+    connect_unless_at(
+        cancel,
+        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
+        ready_client,
+        describe,
+    )
+}
+
+/// [`connect_unless`] on `socket`, or through `ready_client` where this
+/// computer's own daemon may have to start.
+#[cfg(feature = "ui")]
+fn connect_unless_at<'token, E: From<String>>(
+    cancel: &'token crate::process::CancellationToken,
+    socket: impl FnOnce() -> Result<PathBuf, String>,
+    ready_client: impl FnOnce() -> Result<crate::control::ControlClient, ReadyError>,
     mut describe: impl FnMut(crate::control::ControlError) -> E,
 ) -> Result<
     (
@@ -2770,18 +2801,27 @@ fn connect_unless<'token, E: From<String>>(
     ),
     E,
 > {
+    if cancel.is_cancelled() {
+        return Err(describe(cancelled_connect()));
+    }
     let authority = crate::agent_execution::Authority::from_environment();
     let no_start = crate::control::daemon_autostart_disabled();
-    let socket = || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string());
-    if crate::device::is_remote() || authority.token().is_some() || no_start {
+    let (client, hang_up) = if crate::device::is_remote() || authority.token().is_some() || no_start
+    {
         let (mut client, hang_up) =
             crate::control::ControlClient::connect_unless(&socket()?, cancel)
                 .map_err(&mut describe)?;
-        client.authenticate(authority).map_err(describe)?;
-        return Ok((client, hang_up));
+        client.authenticate(authority).map_err(&mut describe)?;
+        (client, hang_up)
+    } else {
+        let mut client =
+            connect_described(authority, no_start, socket, ready_client, &mut describe)?;
+        let hang_up = client.hang_up_on(cancel).map_err(&mut describe)?;
+        (client, hang_up)
+    };
+    if cancel.is_cancelled() {
+        return Err(describe(cancelled_connect()));
     }
-    let mut client = connect_described(authority, no_start, socket, ready_client, &mut describe)?;
-    let hang_up = client.hang_up_on(cancel).map_err(describe)?;
     Ok((client, hang_up))
 }
 
@@ -3341,14 +3381,9 @@ pub(crate) fn request_named<R: crate::terminal_ipc::named::Operation>(
     cancel: &crate::process::CancellationToken,
     cannot: &str,
 ) -> Result<R::Reply, Unanswered> {
-    let mut client = connect_described(
-        crate::agent_execution::Authority::from_environment(),
-        crate::control::daemon_autostart_disabled(),
-        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
-        ready_client,
-        read_failure,
-    )
-    .map_err(|error| Unanswered::Unreached(error.to_string()))?;
+    // A device on a slow or silent line is given up while it is reached too.
+    let (mut client, _hang_up) = connect_unless(cancel, read_failure)
+        .map_err(|error| Unanswered::Unreached(error.to_string()))?;
     match client.request_named_unless(request, std::time::Instant::now() + within, cancel) {
         Ok(Some(reply)) => Ok(reply),
         Ok(None) => Err(Unanswered::Outdated(selected_outdated(cannot))),

@@ -8,7 +8,7 @@ pub mod recovery;
 #[doc(hidden)]
 pub mod client_session {
     pub use super::ipc::client_session::{
-        DeadlineReader, DeadlineWriter, HandshakeError, ReplyError, connect_until,
+        DeadlineReader, DeadlineWriter, Greeting, HandshakeError, ReplyError, connect_until,
         validate_handshake,
     };
 }
@@ -18,6 +18,7 @@ pub use search::SearchMatch;
 mod startup;
 mod theme;
 mod types;
+pub mod typing;
 pub use theme::{
     ENHANCED_TEXT_CONTRAST, FAINT_ALPHA, LegibleInk, MINIMUM_TEXT_CONTRAST, PaneColors,
     TerminalMinimumContrast, TerminalPalette, TerminalTheme, ThemeColor,

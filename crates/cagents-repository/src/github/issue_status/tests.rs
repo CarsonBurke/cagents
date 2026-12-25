@@ -299,6 +299,216 @@ fn null_linked_pull_requests_keep_the_issue_answer_and_mark_links_incomplete() {
 }
 
 #[test]
+fn null_linked_pull_request_errors_keep_the_issue_answer() {
+    let found = answers(
+        "issue-status-null-linked-errors",
+        &[
+            issue(
+                1,
+                json!([]),
+                json!([
+                    Value::Null,
+                    change("owner/repo", 21, "OPEN"),
+                    change("owner/repo", 20, "MERGED"),
+                    Value::Null,
+                ]),
+            ),
+            issue(
+                2,
+                closed_by(change("owner/repo", 30, "MERGED")),
+                json!([Value::Null]),
+            ),
+            issue(3, json!([]), json!([change("owner/repo", 22, "OPEN")])),
+        ],
+        json!([
+            {
+                "type": "FORBIDDEN",
+                "message": "Resource protected by organization SAML enforcement",
+                "path": ["repository", "p0", "closedByPullRequestsReferences", "nodes", 0]
+            },
+            {
+                "type": "NOT_FOUND",
+                "message": "Could not resolve to a PullRequest",
+                "path": [
+                    "repository",
+                    "p0",
+                    "closedByPullRequestsReferences",
+                    "nodes",
+                    3,
+                    "repository"
+                ]
+            },
+            {
+                "message": "Could not resolve linked pull request",
+                "path": ["repository", "p1", "closedByPullRequestsReferences", "nodes", 0]
+            },
+        ]),
+    )
+    .unwrap()
+    .into_iter()
+    .map(Result::unwrap)
+    .collect::<Vec<_>>();
+
+    assert_eq!(found[0].status, Status::Open);
+    assert_eq!(found[0].kind, Some(Kind::Issue));
+    assert_eq!(
+        found[0]
+            .open_pull_requests
+            .iter()
+            .map(|change| (change.repository.as_str(), change.number))
+            .collect::<Vec<_>>(),
+        [("owner/repo", 21)]
+    );
+    assert_eq!(
+        found[0]
+            .linked_merged_pull_requests
+            .iter()
+            .map(|change| (change.repository.as_str(), change.number))
+            .collect::<Vec<_>>(),
+        [("owner/repo", 20)]
+    );
+    assert!(!found[0].open_pull_requests_complete);
+
+    assert_eq!(found[1].status, finished_by("owner/repo", 30));
+    assert!(found[1].open_pull_requests.is_empty());
+    assert!(found[1].linked_merged_pull_requests.is_empty());
+    assert!(!found[1].open_pull_requests_complete);
+
+    assert_eq!(found[2].status, Status::Open);
+    assert_eq!(
+        found[2]
+            .open_pull_requests
+            .iter()
+            .map(|change| (change.repository.as_str(), change.number))
+            .collect::<Vec<_>>(),
+        [("owner/repo", 22)]
+    );
+    assert!(found[2].open_pull_requests_complete);
+}
+
+#[test]
+fn errors_outside_null_linked_pull_requests_still_fail_the_issue() {
+    let mut null_connection = issue(2, json!([]), json!([]));
+    null_connection["closedByPullRequestsReferences"] = Value::Null;
+
+    let found = answers(
+        "issue-status-linked-errors-rejected",
+        &[
+            issue(1, json!([]), json!([change("owner/repo", 21, "OPEN")])),
+            null_connection,
+            issue(3, json!([]), json!([Value::Null])),
+            issue(4, json!([]), json!([Value::Null])),
+            issue(5, json!([]), json!([Value::Null])),
+            issue(6, json!([]), json!([Value::Null])),
+            issue(7, json!([]), json!([Value::Null])),
+            issue(8, json!([]), json!([Value::Null])),
+            issue(9, json!([]), json!([Value::Null])),
+            issue(10, json!([]), json!([])),
+        ],
+        json!([
+            {
+                "type": "FORBIDDEN",
+                "message": "Non-null linked PR error",
+                "path": ["repository", "p0", "closedByPullRequestsReferences", "nodes", 0]
+            },
+            {
+                "type": "FORBIDDEN",
+                "message": "Null connection error",
+                "path": ["repository", "p1", "closedByPullRequestsReferences", "nodes", 0]
+            },
+            {
+                "type": "FORBIDDEN",
+                "message": "Connection field error",
+                "path": ["repository", "p2", "closedByPullRequestsReferences"]
+            },
+            {
+                "type": "FORBIDDEN",
+                "message": "Nodes field error",
+                "path": ["repository", "p3", "closedByPullRequestsReferences", "nodes"]
+            },
+            {
+                "type": "FORBIDDEN",
+                "message": "PageInfo error",
+                "path": [
+                    "repository",
+                    "p4",
+                    "closedByPullRequestsReferences",
+                    "pageInfo",
+                    "hasNextPage"
+                ]
+            },
+            {
+                "type": "FORBIDDEN",
+                "message": "Out-of-bounds linked PR error",
+                "path": ["repository", "p5", "closedByPullRequestsReferences", "nodes", 1]
+            },
+            {
+                "type": "FORBIDDEN",
+                "message": "Omitted linked PR",
+                "path": ["repository", "p6", "closedByPullRequestsReferences", "nodes", 0]
+            },
+            {
+                "type": "SERVICE_UNAVAILABLE",
+                "message": "Timeline unavailable",
+                "path": ["repository", "p6", "timelineItems"]
+            },
+            {
+                "type": "SERVICE_UNAVAILABLE",
+                "message": "Issue error",
+                "path": ["repository", "p7"]
+            },
+            {
+                "type": "UNAUTHORIZED",
+                "message": "Unauthorized",
+                "path": ["repository", "p8", "closedByPullRequestsReferences", "nodes", 0]
+            },
+        ]),
+    )
+    .unwrap();
+
+    assert_eq!(found[0], Err("Non-null linked PR error".to_owned()));
+    assert_eq!(found[1], Err("Null connection error".to_owned()));
+    assert_eq!(found[2], Err("Connection field error".to_owned()));
+    assert_eq!(found[3], Err("Nodes field error".to_owned()));
+    assert_eq!(found[4], Err("PageInfo error".to_owned()));
+    assert_eq!(found[5], Err("Out-of-bounds linked PR error".to_owned()));
+    assert_eq!(found[6], Err("Timeline unavailable".to_owned()));
+    assert_eq!(found[7], Err("Issue error".to_owned()));
+    assert_eq!(found[8], Err("Unauthorized".to_owned()));
+    assert_eq!(found[9].as_ref().unwrap().status, Status::Open);
+    assert!(found[9].as_ref().unwrap().open_pull_requests_complete);
+
+    let with_unplaced = answers(
+        "issue-status-linked-error-with-unplaced",
+        &[issue(1, json!([]), json!([Value::Null]))],
+        json!([
+            {
+                "type": "FORBIDDEN",
+                "message": "Omitted linked PR",
+                "path": ["repository", "p0", "closedByPullRequestsReferences", "nodes", 0]
+            },
+            {"message": "Batch failed"},
+        ]),
+    )
+    .unwrap();
+    assert_eq!(with_unplaced, [Err("Batch failed".to_owned())]);
+
+    let rate_limited = answers(
+        "issue-status-linked-error-rate-limited",
+        &[issue(1, json!([]), json!([Value::Null]))],
+        json!([
+            {
+                "type": "RATE_LIMITED",
+                "message": "API rate limit exceeded",
+                "path": ["repository", "p0", "closedByPullRequestsReferences", "nodes", 0]
+            }
+        ]),
+    )
+    .unwrap_err();
+    assert!(rate_limited.rate_limit().is_some(), "{rate_limited:?}");
+}
+
+#[test]
 fn a_merged_pull_request_says_which_branch_it_reached() {
     let mut release = change("owner/repo", 1, "MERGED");
     release["title"] = "Change".into();
