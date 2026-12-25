@@ -2231,7 +2231,9 @@ impl Cagents {
                 ])
             }
             Message::ActivateNotice { notice, token } => self.open_device_notice(notice, token),
-            Message::OpenBrowserFromPage(url) => self.add_browser(url),
+            Message::OpenBrowserFromPage(url) => {
+                self.open_page_link(url, LinkOpenDestination::IntegratedBrowser)
+            }
             #[cfg(target_os = "linux")]
             Message::OpenPageWindow {
                 opener,
@@ -2239,12 +2241,18 @@ impl Cagents {
                 background,
                 window,
             } => {
+                let Some(super::pane_startup::Carried { url, late, task }) =
+                    self.carry_device_port(url, crate::device::loopback::open_shown)
+                else {
+                    return Task::none();
+                };
                 let page = super::pane_startup::OpenedByPage {
                     opener,
                     background,
                     window,
+                    again: late,
                 };
-                self.add_browser_pane(url, Some(page))
+                Task::batch([task, self.add_browser_pane(url, Some(page))])
             }
             #[cfg(target_os = "linux")]
             Message::PageClosed(card) => self.page_closed(card),
@@ -2451,6 +2459,11 @@ impl Cagents {
                 };
                 match url {
                     Ok(url) => {
+                        let Some(super::pane_startup::Carried { url, task, .. }) =
+                            self.carry_device_port(url, crate::device::loopback::open_shown)
+                        else {
+                            return Task::none();
+                        };
                         let fresh = url.clone();
                         let navigate = self.person_load(
                             card,
@@ -2466,6 +2479,7 @@ impl Cagents {
                             browser.typing = None;
                         }
                         Task::batch([
+                            task,
                             navigate,
                             iced::runtime::task::effect(iced::runtime::Action::widget(
                                 iced::advanced::widget::operation::focusable::unfocus(),

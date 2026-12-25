@@ -254,17 +254,20 @@ banner says why instead of offering to.
 
 ## Links to a device's localhost
 
-In a device's window, a link to `http://localhost:5173` or another loopback
-address means the device, where the server that printed it runs. Opening one
-makes that port listen on this computer too, on its loopback addresses only,
-and each connection goes to the device through SSH. The same port is used where
-it is free here; otherwise the link opens on another, and a notice says which.
+In a device's window, `http://localhost:5173` or another loopback address means
+the device, whether it is a link in a chat, an address you type in a browser
+pane, or a link you open from a page into a new pane, a new window or the
+system browser. Opening one makes that port listen on this computer too, on its
+loopback addresses only, and each connection goes to the device through SSH. The
+same port is used where it is free here; otherwise the link opens on another,
+and a notice says which.
 
-Only opening such a link does this, for that port alone. The port stays open to
-programs on this computer until the window closes. An address typed in a
-browser pane, or a pane restored after a restart, still means this computer
-until the link is opened again. The device's SSH server must allow forwarding
-(`AllowTcpForwarding`), which it does by default.
+Only opening such an address does this, for that port alone. The port stays open
+to programs on this computer until the window closes. A link that a page opens
+in its own pane, what a page fetches by itself, and a pane restored after a
+restart still mean this computer unless the port is open already. To see a
+server on this computer, use a window of this computer. The device's SSH server
+must allow forwarding (`AllowTcpForwarding`), which it does by default.
 
 ## Starting a chat on another device
 
