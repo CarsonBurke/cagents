@@ -571,6 +571,10 @@ fn rows_a_version_can_not_read_are_recorded_by_name_alone() {
         &data.join(model::FILE_NAME),
         &format!("INSERT INTO navigation_orders SELECT repository, '\"{SECRET}\"' FROM projects"),
     );
+    change(
+        &data.join(unfinished::FILE_NAME),
+        &format!("INSERT INTO picked_modes VALUES ('{SECRET}', x'01', NULL)"),
+    );
     let window = data.join("sessions.sqlite3");
     change_window(&window).unwrap();
     change(
@@ -587,7 +591,7 @@ fn rows_a_version_can_not_read_are_recorded_by_name_alone() {
     let tables: BTreeSet<_> = left_out.iter().map(|row| row.table.as_str()).collect();
     assert_eq!(
         tables,
-        BTreeSet::from(["cards", "navigation_orders", "schedules"])
+        BTreeSet::from(["cards", "navigation_orders", "picked_modes", "schedules"])
     );
     assert!(left_out.contains(&schedule(&lineage)));
     // Neither version reads them, so nothing is lost by the update.
@@ -663,6 +667,34 @@ fn a_row_the_installed_version_can_no_longer_read_is_a_reason() {
         );
         assert!(!refused.passing);
     }
+}
+
+#[test]
+fn a_picked_mode_the_installed_version_can_no_longer_read_is_a_reason() {
+    let (_root, data, copies) = saved();
+    let original = data.join(unfinished::FILE_NAME);
+    change(
+        &original,
+        "INSERT INTO picked_modes VALUES ('one', 'plan', NULL), ('two', 'plan', NULL)",
+    );
+    try_out_in(&data, &copies).unwrap();
+    try_back_in(&data, &copies).unwrap();
+
+    let unreadable = "UPDATE picked_modes SET had = x'01' WHERE conversation = 'one'";
+    change(&copy_in(&copies, unfinished::FILE_NAME), unreadable);
+    let refused = try_back_in(&data, &copies).unwrap_err();
+    assert!(
+        refused
+            .reason
+            .ends_with("can't read any more: picked modes (1)"),
+        "{}",
+        refused.reason
+    );
+    assert!(!refused.passing);
+
+    // It couldn't before the update either.
+    change(&original, unreadable);
+    try_back_in(&data, &copies).unwrap();
 }
 
 #[test]

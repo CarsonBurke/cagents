@@ -229,18 +229,25 @@ impl Store {
             .map_err(failed)
     }
 
-    /// The permission modes somebody picked.
+    /// The permission modes somebody picked, without any this version cannot
+    /// read: nothing is permitted for lack of one, and the other chats keep
+    /// theirs.
     pub(super) fn load_picks(&mut self) -> Result<BTreeMap<String, Pick>, String> {
         let mut statement = self
             .0
             .prepare("SELECT conversation, had, asked FROM picked_modes")
             .map_err(failed)?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((row.get(0)?, Pick::saved(row.get(1)?, row.get(2)?)))
-            })
-            .map_err(failed)?;
-        rows.collect::<rusqlite::Result<_>>().map_err(failed)
+        let mut rows = statement.query([]).map_err(failed)?;
+        let mut picks = BTreeMap::new();
+        while let Some(row) = rows.next().map_err(failed)? {
+            let conversation: String = row.get(0).map_err(failed)?;
+            let pick = row.get(1).and_then(|had| Ok(Pick::saved(had, row.get(2)?)));
+            crate::host::try_out::saw("picked_modes", &conversation, pick.is_ok());
+            if let Ok(pick) = pick {
+                picks.insert(conversation, pick);
+            }
+        }
+        Ok(picks)
     }
 
     /// What each chat was last asked and last said.
