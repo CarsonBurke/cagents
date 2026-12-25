@@ -10361,6 +10361,50 @@ fn a_focused_terminal_keeps_shell_keys_as_the_setting_says() {
     }
 }
 
+/// A shell that ends takes its chords with it only once the typing pauses or
+/// something is pressed: Ctrl+W typed for it closes no pane, and Ctrl+P opens
+/// no saved commands for the Enter that follows to run.
+#[test]
+fn a_terminal_that_has_just_ended_keeps_the_keys_its_shell_had() {
+    use keyboard::{Modifiers, key::Named};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    app.set_residency(card, Residency::Hot);
+    app.cards.insert(
+        card,
+        CardRuntime::Terminal(unconnected_surface(directory.path(), TerminalId::new())),
+    );
+    let press = |app: &mut Cagents, key: KeyPress| drop(app.update(key.message(false)));
+    let control = |character| KeyPress::character(character).modifiers(Modifiers::CTRL);
+    press(&mut app, KeyPress::named(Named::Shift));
+    assert!(!app.shell_just_ended());
+
+    let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+        unreachable!("a terminal");
+    };
+    session.continuity = TerminalContinuity::Exited {
+        last_exit: TerminalExit {
+            code: Some(0),
+            signal: None,
+            occurred_at_unix_ms: 1,
+        },
+    };
+    press(&mut app, KeyPress::named(Named::Shift));
+    assert!(app.shell_just_ended());
+    for character in ["w", "p"] {
+        press(&mut app, control(character));
+        assert!(!app.pane_close_owned(card), "Ctrl+{character}");
+        assert!(!app.palette.is_open(), "Ctrl+{character}");
+    }
+
+    drop(app.update(Message::Landing(keyboard_focus::LandingEvent::Pressed)));
+    assert!(!app.shell_just_ended());
+    press(&mut app, control("p"));
+    assert!(app.palette.is_open(), "it is the window's again");
+}
+
 #[test]
 fn find_in_pane_opens_the_focused_work_boards_card_filter() {
     let mut app = context_inspector_test_app(true);

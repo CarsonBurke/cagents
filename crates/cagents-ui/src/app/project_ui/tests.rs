@@ -1574,7 +1574,7 @@ fn a_chord_typed_for_a_lost_terminal_does_nothing_to_the_window() {
     use super::super::tests::{KeyPress, Keyboard};
     use keyboard::{Modifiers, key::Named};
 
-    for chord in ["w", "p"] {
+    for chord in ["w", "p", "c"] {
         let (mut app, root, target) = removal_lsp_app();
         let (_, gone) = channel_of_chats(
             &mut app,

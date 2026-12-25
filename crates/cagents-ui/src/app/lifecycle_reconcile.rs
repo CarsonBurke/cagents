@@ -318,6 +318,10 @@ impl Cagents {
         {
             // Once scrolled to, it would take the keyboard from what has it.
             self.input_focus.arriving.get_or_insert((card, unasked));
+        } else if self.workspace.focused().is_none()
+            && let Some(lost) = self.shows_unasked().and_then(|unasked| unasked.front)
+        {
+            tasks.push(self.wait_for_a_pane(lost));
         }
         tasks.push(self.restore_repository_editor_focus());
         reconcile_now |= self.take_passing_sweep();

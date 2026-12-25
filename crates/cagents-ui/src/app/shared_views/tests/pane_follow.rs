@@ -355,6 +355,387 @@ fn a_pane_closed_elsewhere_has_the_keyboard_wait_on_the_next_tab() {
     }
 }
 
+/// A new running terminal as a pane shaped like `pane`.
+fn terminal_like(pane: &Pane) -> Pane {
+    Pane {
+        id: CardId::new(),
+        kind: moving_terminal_kind(),
+        ..pane.clone()
+    }
+}
+
+/// Gives each terminal in `panes` a screen that takes what is typed.
+fn attach_terminals(app: &mut Cagents, panes: &[&Pane], directory: &std::path::Path) {
+    // Or no terminal takes keys.
+    app.refresh_ui.focused = true;
+    for pane in panes {
+        if let CardKind::Terminal(session) = &pane.kind {
+            let surface = crate::app::tests::unconnected_surface(directory, session.id);
+            app.cards.insert(pane.id, CardRuntime::Terminal(surface));
+        }
+    }
+}
+
+/// "Drafts" showing one pane, a chat or else a running terminal, and "Release
+/// notes" with one of the other kind.
+fn alone(
+    chat: bool,
+    directory: &std::path::Path,
+) -> (Cagents, ChannelId, ChannelId, CardId, CardId) {
+    let (mut app, source, destination, _, talk) = beside(true, directory);
+    let conversation = app.workspace_model.views[0].panes[1].clone();
+    assert_eq!(conversation.id, talk);
+    let terminal = terminal_like(&conversation);
+    let (lone, next) = if chat {
+        (conversation, terminal)
+    } else {
+        let edge = transfer_edge(&app, talk, source, destination, uuid::Uuid::new_v4());
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(edge))));
+        assert!(holds(&app, destination, talk));
+        (terminal, conversation)
+    };
+    for (channel, pane) in [(source, &lone), (destination, &next)] {
+        let scope = Scope::Channel(channel);
+        let view = app
+            .workspace_model
+            .views
+            .iter_mut()
+            .find(|view| view.scope == scope)
+            .unwrap();
+        view.revision += 1;
+        view.panes = vec![pane.clone()];
+    }
+    drop(app.reconcile_shared_views());
+    attach_terminals(&mut app, &[&lone, &next], directory);
+    drop(app.focus_workspace_card(lone.id));
+    // The panes that made way for these were lost here too.
+    drop(app.update(Message::Landing(
+        crate::app::keyboard_focus::LandingEvent::Pressed,
+    )));
+    assert_eq!(app.durable.active_channel, Some(source));
+    assert_eq!(app.workspace.order().collect::<Vec<_>>(), [lone.id]);
+    assert_eq!(app.workspace.focused(), Some(lone.id));
+    assert!(holds(&app, destination, next.id));
+    assert!(!app.has_landing());
+    (app, source, destination, lone.id, next.id)
+}
+
+/// The edge another window's close of `card` in `channel` publishes.
+fn closed_edge(app: &Cagents, channel: ChannelId, card: CardId) -> ModelUpdate {
+    let scope = Scope::Channel(channel);
+    let sequence = app.workspace_model.sequence + 1;
+    let change = Change::Remove { id: card };
+    let mut view = app
+        .workspace_model
+        .views
+        .iter()
+        .find(|view| view.scope == scope)
+        .unwrap()
+        .clone();
+    let before = view.revision;
+    view.apply(&change).unwrap();
+    view.revision = before + 1;
+    ModelUpdate::Changed {
+        sequence,
+        edit: ModelEdit::ChangeView {
+            scope: scope.clone(),
+            expected_revision: before,
+            operation: uuid::Uuid::new_v4(),
+            change,
+        },
+        changes: EdgeChanges {
+            identity: Some(app.workspace_model.identity),
+            effects: EditEffects {
+                views: vec![ViewRevision {
+                    scope,
+                    before: Some(before),
+                    after: Some(before + 1),
+                }],
+                ..Default::default()
+            },
+            views: ViewChanges {
+                sequence,
+                views: vec![view],
+                ..Default::default()
+            },
+        },
+    }
+}
+
+/// The edge that takes away `channel`, which another window's close emptied.
+fn retired_edge(app: &Cagents, channel: ChannelId) -> ModelUpdate {
+    let scope = Scope::Channel(channel);
+    let sequence = app.workspace_model.sequence + 1;
+    let identity = app.workspace_model.identity;
+    let revision = app
+        .workspace_model
+        .views
+        .iter()
+        .find(|view| view.scope == scope)
+        .unwrap()
+        .revision;
+    ModelUpdate::Changed {
+        sequence,
+        edit: ModelEdit::RetireEmptyChannel {
+            home: crate::workspace_model::ChannelIncarnation {
+                registry: identity,
+                channel,
+                creation_ordinal: 1,
+            },
+            expected_view_revision: revision,
+        },
+        changes: EdgeChanges {
+            identity: Some(identity),
+            effects: EditEffects {
+                removed_channels: vec![channel],
+                views: vec![ViewRevision {
+                    scope: scope.clone(),
+                    before: Some(revision),
+                    after: None,
+                }],
+                ..Default::default()
+            },
+            views: ViewChanges {
+                sequence,
+                removed: vec![(scope, revision)],
+                ..Default::default()
+            },
+        },
+    }
+}
+
+/// How often the window said that the pane being typed in is gone.
+fn told_of_loss(app: &Cagents) -> usize {
+    app.notices
+        .recent()
+        .filter(|entry| {
+            entry
+                .notice
+                .message
+                .starts_with("The pane you were typing in is gone.")
+        })
+        .count()
+}
+
+/// Another window closes the only pane of the channel in front, and the
+/// channel goes a moment later. What is typed in between and after was for the
+/// lost pane, so it does nothing to the window nor to the pane of the channel
+/// shown next, which has the keyboard once the typing pauses.
+#[test]
+fn typing_for_the_last_pane_of_a_channel_waits_for_the_next_channels() {
+    use crate::app::tests::{KeyPress, Keyboard};
+    use cosmic::iced::keyboard::{Modifiers, key::Named};
+
+    let directory = tempfile::tempdir().unwrap();
+    for chat in [true, false] {
+        let (mut app, source, destination, lone, next) = alone(chat, directory.path());
+        let mut window = Keyboard::new(&mut app);
+        window.press(Named::Shift);
+        let tab = window.app.card_header_widget_id(lone);
+        window.focus(&tab);
+
+        let closed = closed_edge(window.app, source, lone);
+        let closed = window
+            .app
+            .update(Message::WorkspaceModelObserved(Box::new(closed)));
+        window.run_operations(closed);
+        assert_eq!(window.app.workspace.focused(), None, "chat: {chat}");
+        assert!(window.app.waits_for_a_pane(), "chat: {chat}");
+        assert_eq!(told_of_loss(window.app), 0, "nothing was typed yet");
+
+        // A chat has no use for Ctrl+P, so there it is the window's.
+        let chords: &[&str] = if chat { &["w"] } else { &["p", "w", "c"] };
+        for chord in chords {
+            window.press_key(KeyPress::character(chord).modifiers(Modifiers::CTRL));
+            assert!(!window.app.palette.is_open(), "Ctrl+{chord}, chat: {chat}");
+            assert!(window.app.waits_for_a_pane(), "Ctrl+{chord}, chat: {chat}");
+        }
+        // Tab would go to the window's first control, and Enter press it.
+        for key in [Named::Tab, Named::Enter] {
+            let (messages, heard) = window.deliver(key);
+            assert!(
+                matches!(heard, Message::KeyEvent { captured: true, .. }),
+                "{key:?}, chat: {chat}"
+            );
+            for message in messages.into_iter().chain([heard]) {
+                window.update(message);
+            }
+            assert_eq!(window.focused(), None, "{key:?}, chat: {chat}");
+        }
+        assert_eq!(told_of_loss(window.app), 1, "chat: {chat}");
+
+        let retired = retired_edge(window.app, source);
+        let retired = window
+            .app
+            .update(Message::WorkspaceModelObserved(Box::new(retired)));
+        window.run_operations(retired);
+        assert_eq!(window.app.durable.active_channel, Some(destination));
+        assert_eq!(window.app.workspace.focused(), Some(next));
+        assert!(window.app.landed_on(next), "chat: {chat}");
+        let tab = window.app.card_header_widget_id(next);
+        assert_eq!(window.focused(), Some(tab.clone()), "chat: {chat}");
+        let draft = window.app.chat_composer_text(next);
+        let (messages, heard) = window.deliver_letter("x");
+        for message in messages.into_iter().chain([heard]) {
+            window.update(message);
+        }
+        window.press(Named::Enter);
+        assert_eq!(window.focused(), Some(tab), "chat: {chat}");
+        assert_eq!(window.app.chat_composer_text(next), draft);
+        assert_eq!(told_of_loss(window.app), 1, "it is said once");
+
+        let paused = window.app.pause_typing();
+        let handed_on = window.app.update(paused);
+        window.run_operations(handed_on);
+        assert!(!window.app.has_landing());
+        assert_eq!(
+            window.focused(),
+            Some(window.app.card_keyboard_focus(next)),
+            "chat: {chat}"
+        );
+    }
+}
+
+/// A press while no pane is in front ends the wait, as it does over a pane, so
+/// the next channel's has the keyboard at once.
+#[test]
+fn a_press_ends_the_wait_for_a_pane_yet_to_come() {
+    use crate::app::{keyboard_focus::LandingEvent, tests::Keyboard};
+
+    let directory = tempfile::tempdir().unwrap();
+    for chat in [true, false] {
+        let (mut app, source, _, lone, next) = alone(chat, directory.path());
+        let mut window = Keyboard::new(&mut app);
+        window.press(cosmic::iced::keyboard::key::Named::Shift);
+        let closed = closed_edge(window.app, source, lone);
+        let closed = window
+            .app
+            .update(Message::WorkspaceModelObserved(Box::new(closed)));
+        window.run_operations(closed);
+        assert!(window.app.waits_for_a_pane(), "chat: {chat}");
+        drop(window.app.update(Message::Landing(LandingEvent::Pressed)));
+        assert!(!window.app.has_landing(), "chat: {chat}");
+        let retired = retired_edge(window.app, source);
+        let retired = window
+            .app
+            .update(Message::WorkspaceModelObserved(Box::new(retired)));
+        window.run_operations(retired);
+        assert_eq!(window.app.workspace.focused(), Some(next));
+        assert!(!window.app.landed_on(next), "chat: {chat}");
+        assert_eq!(
+            window.focused(),
+            Some(window.app.card_keyboard_focus(next)),
+            "chat: {chat}"
+        );
+    }
+}
+
+/// Typing in the sidebar goes on there when the only pane of the channel in
+/// front goes: none of it was for the pane.
+#[test]
+fn the_last_pane_lost_while_the_sidebar_has_the_keyboard_starts_no_wait() {
+    use crate::app::tests::Keyboard;
+
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, source, _, lone, _) = alone(false, directory.path());
+    let mut window = Keyboard::new(&mut app);
+    window.update(Message::FocusProjectSearch);
+    let closed = closed_edge(window.app, source, lone);
+    window.update(Message::WorkspaceModelObserved(Box::new(closed)));
+    assert!(!window.app.waits_for_a_pane());
+    assert_eq!(window.focused(), Some(crate::sidebar::search_focus_id()));
+    let (messages, heard) = window.deliver_letter("x");
+    for message in messages.into_iter().chain([heard]) {
+        window.update(message);
+    }
+    assert_eq!(window.app.sidebar_state.query(), "x");
+    assert_eq!(told_of_loss(window.app), 0);
+}
+
+/// Terminals closed here one after the other, each gone from the registry
+/// before the daemon has answered its close. Whoever closes them asked for the
+/// next one, so no close waits and nothing is said to be lost.
+#[test]
+fn terminals_closed_here_in_a_row_leave_no_wait() {
+    use crate::app::tests::KeyPress;
+    use cosmic::iced::keyboard::Modifiers;
+
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, source, _, [shown, _]) = two_panes(0);
+    let panes = [(); 3].map(|()| terminal_like(&shown));
+    let view = &mut app.workspace_model.views[0];
+    view.revision += 1;
+    view.panes = panes.to_vec();
+    drop(app.reconcile_shared_views());
+    attach_terminals(&mut app, &panes.each_ref(), directory.path());
+    drop(app.focus_workspace_card(panes[0].id));
+    drop(app.workspace.resize_viewport(1600.0));
+    drop(app.update(Message::Landing(
+        crate::app::keyboard_focus::LandingEvent::Pressed,
+    )));
+    assert_eq!(app.workspace.order().count(), 3);
+
+    for left in [2, 1, 0] {
+        let front = app.workspace.focused().expect("a terminal is in front");
+        drop(
+            app.update(
+                KeyPress::character("w")
+                    .modified("W")
+                    .modifiers(Modifiers::CTRL | Modifiers::SHIFT)
+                    .message(false),
+            ),
+        );
+        assert!(app.pane_close_owned(front), "its close began, {left} left");
+        assert!(app.workspace.order().any(|card| card == front));
+        let closed = closed_edge(&app, source, front);
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(closed))));
+        assert_eq!(app.workspace.order().count(), left);
+        assert!(!app.has_landing(), "{left} left");
+        assert_eq!(told_of_loss(&app), 0, "{left} left");
+    }
+}
+
+/// An automation's terminal takes its record with it when it goes. What is
+/// typed next was for its shell all the same.
+#[test]
+fn a_chord_typed_for_an_automations_lost_terminal_does_nothing_to_the_window() {
+    use crate::app::tests::KeyPress;
+    use cosmic::iced::keyboard::Modifiers;
+
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, _, _, front, next) = beside(true, directory.path());
+    let terminal = terminal_like(&app.workspace_model.views[0].panes[0]);
+    let gone = terminal.id;
+    let view = &mut app.workspace_model.views[0];
+    assert_eq!(view.panes[0].id, front);
+    view.revision += 1;
+    view.panes[0] = terminal.clone();
+    drop(app.reconcile_shared_views());
+    attach_terminals(&mut app, &[&terminal], directory.path());
+    drop(app.focus_workspace_card(gone));
+    drop(app.update(Message::Landing(
+        crate::app::keyboard_focus::LandingEvent::Pressed,
+    )));
+    assert_eq!(app.workspace.focused(), Some(gone));
+
+    let anchor = app.workspace.capture_viewport_anchor();
+    app.detach_automation_pane(gone);
+    assert!(app.card_state(gone).is_none());
+    drop(app.finish_shared_viewport_projection(Some(gone), anchor));
+    assert_eq!(app.workspace.focused(), Some(next));
+    assert!(app.landed_on(next));
+    drop(
+        app.update(
+            KeyPress::character("p")
+                .modifiers(Modifiers::CTRL)
+                .message(false),
+        ),
+    );
+    assert!(!app.palette.is_open());
+    assert!(app.landed_on(next));
+    assert_eq!(told_of_loss(&app), 1);
+}
+
 /// This window moved a pane that wasn't in front. That says nothing about a
 /// later loss of the pane that is.
 #[test]
