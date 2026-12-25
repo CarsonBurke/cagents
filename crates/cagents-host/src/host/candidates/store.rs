@@ -581,7 +581,7 @@ impl Store {
                 Err("That feedback ID already names different feedback".into())
             };
         }
-        touch(&mut candidate);
+        touch_seen(&mut candidate);
         let sequence = event(&tx, &candidate, &kind, None, Some(feedback_id))?
             .ok_or("The feedback event was not recorded")?;
         save(&tx, &candidate)?;
@@ -609,7 +609,15 @@ impl Store {
         };
         if *previous != delivery {
             *previous = delivery.clone();
-            touch(&mut candidate);
+            // Feedback that didn't arrive is news to whoever sent it.
+            if matches!(
+                delivery,
+                FeedbackDelivery::Failed(_) | FeedbackDelivery::FailedToStart { .. }
+            ) {
+                touch(&mut candidate);
+            } else {
+                touch_seen(&mut candidate);
+            }
             tx.execute(
                 "UPDATE events SET kind=?2 WHERE sequence=?1",
                 params![written.sequence, encode(&written.kind)?],
@@ -739,6 +747,18 @@ fn touch(candidate: &mut Candidate) {
     candidate.updated_ms = crate::chat::now_ms()
         .unwrap_or_default()
         .max(candidate.updated_ms.saturating_add(1));
+}
+
+/// As [`touch`], for the person's own feedback: it leaves the candidate seen,
+/// unless something they haven't looked at came before it.
+fn touch_seen(candidate: &mut Candidate) {
+    let seen = candidate
+        .last_viewed_ms
+        .is_some_and(|viewed| viewed >= candidate.updated_ms);
+    touch(candidate);
+    if seen {
+        candidate.last_viewed_ms = Some(candidate.updated_ms);
+    }
 }
 
 fn event(

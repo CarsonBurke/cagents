@@ -976,6 +976,14 @@ impl Commands {
             .any(|pending| pending.request.as_deref() == Some(request))
     }
 
+    /// The requests whose answer has left for the provider.
+    pub(super) fn sent_answers(&self) -> impl Iterator<Item = &str> {
+        self.in_flight
+            .iter()
+            .chain(&self.ahead)
+            .filter_map(|pending| pending.request.as_deref())
+    }
+
     /// Whether a command is carrying held follow-ups to the provider.
     pub(super) fn carrying_followups(&self) -> bool {
         self.iter().any(|pending| !pending.followups.is_empty())

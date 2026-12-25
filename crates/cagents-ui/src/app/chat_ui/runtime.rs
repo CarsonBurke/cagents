@@ -2227,6 +2227,7 @@ impl Runtime {
             unfolded: Revised::default(),
             answers: HashMap::new(),
             saved_answers: Vec::new(),
+            doubtful_answers: HashSet::new(),
             denial_notes: HashSet::new(),
             request_cards: request_card::Cards::default(),
             keyboard_card: None,

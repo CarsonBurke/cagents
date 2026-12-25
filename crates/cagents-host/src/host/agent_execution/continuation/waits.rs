@@ -1217,17 +1217,40 @@ fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<
         .is_ok())
 }
 
-/// Whether the usage `wait` is for has been back so long that starting the old
-/// work again would surprise the person. An automation starts work by itself
-/// as it is.
-fn overdue(wait: &LimitWait, now: u64) -> bool {
+/// After when the usage `wait` is for has been back so long that starting the
+/// old work again would surprise the person. An automation starts work by
+/// itself as it is.
+fn overdue_after(wait: &LimitWait) -> Option<u64> {
     if wait.automation.is_some() {
-        return false;
+        return None;
     }
     let back = wait.waits_for.as_ref().map_or(wait.stopped_ms, |waits| {
         waits.until_ms.unwrap_or(waits.seen_ms)
     });
-    now > after(back, OVERDUE)
+    Some(after(back, OVERDUE))
+}
+
+fn overdue(wait: &LimitWait, now: u64) -> bool {
+    overdue_after(wait).is_some_and(|at| now > at)
+}
+
+/// Whether a conversation goes on by itself once it has usage.
+fn goes_on_with_usage(wait: &LimitWait, now: u64) -> bool {
+    wait.phase == WaitPhase::Waiting && wait.waits_for_usage() && !overdue(wait, now)
+}
+
+/// Until when the conversation of `lineage` goes on by itself once it has
+/// usage, where it does. A process opened for it since the limit reports none.
+pub(in crate::host) fn waits_for_usage_until(
+    registry: &Registry,
+    lineage: Lineage,
+    now: u64,
+) -> Option<u64> {
+    let wait = registry.limit_wait(lineage).unwrap_or_else(|error| {
+        tracing::warn!(%lineage, %error, "cannot read whether a conversation waits for usage");
+        None
+    })?;
+    goes_on_with_usage(&wait, now).then(|| overdue_after(&wait).unwrap_or(u64::MAX))
 }
 
 /// The person interrupted `chat`, so it doesn't go on by itself. An agent's

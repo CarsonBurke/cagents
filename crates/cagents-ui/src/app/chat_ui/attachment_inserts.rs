@@ -240,6 +240,31 @@ struct Arrived {
     attachment: PathBuf,
 }
 
+impl Cagents {
+    /// Whether closing `card` would lose attachments its device didn't
+    /// receive. Only this window holds them, so nothing brings them back.
+    pub(in crate::app) fn close_loses_attachments(&self, card: CardId) -> bool {
+        let runtime = match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) => Some(runtime.as_ref()),
+            _ => self.chat_ui.parked.get(&card).map(Box::as_ref),
+        };
+        runtime.is_some_and(|runtime| runtime.attachment_inserts.owes_device())
+            || self.chat_ui.unsent_attachments.contains_key(&card)
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn leave_attachment_unsent(&mut self, card: CardId) {
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
+            panic!("the card holds a chat");
+        };
+        runtime.attachment_inserts.keep_unsent(
+            vec![Source::Files(vec![PathBuf::from("/fixture/first.txt")])],
+            "Stopped.".into(),
+            None,
+        );
+    }
+}
+
 /// What an attachment sent to a device was made from.
 #[derive(Clone, Debug)]
 pub(super) enum Source {
