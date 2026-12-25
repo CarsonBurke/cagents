@@ -678,24 +678,28 @@ fn a_session_that_does_not_stop_keeps_the_channel_and_is_named() {
     }
 }
 
+/// The daemon judges each; nothing here refuses the others first.
 #[test]
-fn an_agent_stops_its_own_agents_and_nobody_elses() {
+fn an_agent_stops_others_chats_as_the_person_does() {
     let agent = || Authority::session("fixture-agent".into());
-    let mut daemon = Daemon::new();
-    daemon.chat("Helper", ActivityState::Working, Relation::Child);
-    let theirs = daemon.chat("Theirs", ActivityState::Idle, Relation::Peer);
-    let (result, daemon) = close(daemon, agent(), true);
-    let error = refused(result);
-    assert_eq!(error.kind, "permission_denied");
-    assert_eq!(error.details.unwrap()["sessions"][0]["id"], json!(theirs));
-    assert!(daemon.stopped.is_empty(), "not even its own");
-    assert!(daemon.edits.is_empty());
+    let fill = || {
+        let mut daemon = Daemon::new();
+        let stops = [
+            daemon.chat("Helper", ActivityState::Working, Relation::Child),
+            daemon.chat("Theirs", ActivityState::Idle, Relation::Peer),
+            daemon.lost_agent("Reviewer", Origin::User),
+        ];
+        (daemon, stops)
+    };
+    let (daemon, _) = fill();
+    let (result, daemon) = close(daemon, agent(), false);
+    assert_eq!(refused(result).kind, "confirmation");
+    assert!(daemon.stopped.is_empty() && daemon.edits.is_empty());
 
-    let mut daemon = Daemon::new();
-    let helper = daemon.chat("Helper", ActivityState::Working, Relation::Child);
+    let (daemon, stops) = fill();
     let (result, daemon) = close(daemon, agent(), true);
     result.unwrap();
-    assert_eq!(daemon.stopped, [helper]);
+    assert_eq!(daemon.stopped, stops);
     assert_eq!(daemon.edits, deleted(&daemon));
 }
 

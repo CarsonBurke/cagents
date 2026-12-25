@@ -125,8 +125,6 @@ pub(super) struct Found {
     pub(super) left: Vec<Held>,
     /// The session running this command, which would end before the command.
     own: Vec<Held>,
-    /// Chats the calling agent has no command to stop.
-    foreign: Vec<Held>,
     /// Pages the calling agent controls. They close before any session stops:
     /// a page is the person's once the session that opened it has ended.
     pages: Vec<Page>,
@@ -159,16 +157,6 @@ impl Found {
                 details: Some(json!({ "sessions": self.own })),
             });
         }
-        if !self.foreign.is_empty() {
-            return Err(AppError {
-                kind: "permission_denied",
-                message: format!(
-                    "the {kept} holds chats that aren't yours to stop, so it was kept; ask the person to close it:\n{}",
-                    lines(&self.foreign)
-                ),
-                details: Some(json!({ "sessions": self.foreign })),
-            });
-        }
         if !self.foreign_pages.is_empty() {
             let titles = self
                 .foreign_pages
@@ -187,7 +175,7 @@ impl Found {
         Ok(())
     }
 
-    fn add(&mut self, held: Held, member: Option<&Member>, foreign: bool) {
+    fn add(&mut self, held: Held, member: Option<&Member>) {
         let automations = member.is_some_and(|member| {
             unfinished_run(member)
                 && member
@@ -200,8 +188,6 @@ impl Found {
             &mut self.left
         } else if member.is_some_and(|member| member.session.relation == Relation::Myself) {
             &mut self.own
-        } else if foreign {
-            &mut self.foreign
         } else {
             &mut self.stop
         };
@@ -232,7 +218,8 @@ impl Closing {
     }
 
     /// The sessions shown in the views `closes` picks and in no other, those
-    /// the daemon places there without a pane, and the pages shown there.
+    /// the daemon places there without a pane, and the pages shown there. The
+    /// daemon decides which of the sessions an agent may stop.
     pub(super) fn find(
         &self,
         client: &mut ControlClient,
@@ -331,8 +318,6 @@ impl Closing {
                 .filter(|source| !elsewhere.contains(source));
             sources.extend(source);
             let member = members.get(&chat.id).copied();
-            let foreign =
-                agent && member.is_none_or(|member| member.session.relation != Relation::Child);
             let with_terminal = source.is_some_and(|source| {
                 terminals
                     .iter()
@@ -352,7 +337,7 @@ impl Closing {
                 hosted: true,
                 chat: Some(chat),
             };
-            found.add(held, member, foreign);
+            found.add(held, member);
         }
         for terminal in terminals {
             let session = &terminal.session;
@@ -375,8 +360,7 @@ impl Closing {
                 hosted: true,
                 chat: None,
             };
-            // The daemon decides which terminals an agent may close.
-            found.add(held, member, false);
+            found.add(held, member);
         }
 
         // Chats an earlier daemon left behind. Each is taken once, however
@@ -385,9 +369,6 @@ impl Closing {
         if saved.is_empty() {
             return Ok(found);
         }
-        let mine = sessions.caller.as_ref().map(|caller| Origin::Child {
-            parent: caller.session.lineage,
-        });
         let agents = open_agents(client).map_err(protocol_error)?;
         for chat in saved {
             let owner = agents.iter().find(|agent| runs_as(agent, chat.id));
@@ -407,8 +388,6 @@ impl Closing {
             let kind =
                 if owner.is_some_and(|owner| matches!(owner.origin, Origin::Automation { .. })) {
                     &mut found.left
-                } else if agent && owner.is_none_or(|owner| Some(&owner.origin) != mine.as_ref()) {
-                    &mut found.foreign
                 } else {
                     &mut found.stop
                 };
