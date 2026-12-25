@@ -1733,6 +1733,7 @@ fn a_number_a_tool_call_used_in_another_checkout_is_not_the_chats_own() {
     let named = ("/w/widgets", "gh pr view 20 -R acme/stats");
     let merge = "gh pr merge 20 --squash";
     let went = ("/w/widgets", "cd ../stats && gh pr merge 20 --squash");
+    let looked = ("/w/widgets", "cd ../stats && gh pr view 20");
     let stats_20 = Some("stats".to_owned());
     // It ran there, wherever the call says so, and whether or not another
     // call named that repository.
@@ -1740,6 +1741,9 @@ fn a_number_a_tool_call_used_in_another_checkout_is_not_the_chats_own() {
         [named, went].as_slice(),
         &[named, ("/w/stats", merge)],
         &[went],
+        &[looked],
+        // Only looking at the chat's own says nothing.
+        &[looked, ("/w/widgets", "gh pr view 20")],
     ] {
         assert_eq!(meant(calls, &unlisted, false), stats_20, "{calls:?}");
     }

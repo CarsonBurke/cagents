@@ -317,9 +317,10 @@ pub struct Tooled {
     numbered: Arc<Numbered>,
     /// What of `numbered` the calls worked on rather than only mentioned.
     worked: Numbered,
-    /// Numbers the calls worked on without naming a repository, as `gh pr
-    /// merge 20` does, and the directory each did so in, where it is known.
-    worked_in: HashSet<(u64, Option<PathBuf>)>,
+    /// Numbers the calls used without naming a repository, as `gh pr merge
+    /// 20` does, the directory each did so in, where it is known, and whether
+    /// it worked on what it named rather than only mentioned it.
+    used_in: HashSet<(u64, Option<PathBuf>, bool)>,
     /// The projects those directories are in, as last [located](Self::locate).
     projects: HashMap<PathBuf, ProjectId>,
     /// Counts the changes to what the calls name.
@@ -341,7 +342,7 @@ impl Tooled {
         let fresh = self.conversation != Some(conversation);
         let mut changed = false;
         if fresh {
-            changed = !self.numbered.0.is_empty() || !self.worked_in.is_empty();
+            changed = !self.numbered.0.is_empty() || !self.used_in.is_empty();
             *self = Self {
                 conversation: Some(conversation),
                 revision: self.revision,
@@ -378,8 +379,8 @@ impl Tooled {
     }
 
     /// Reads one transcript's calls, naming what is new in `numbered`, taken
-    /// from `self.numbered` once something is. Reports whether work was newly
-    /// recorded.
+    /// from `self.numbered` once something is. Reports whether work, or a
+    /// number used without its repository, was newly recorded.
     fn read_items(
         &mut self,
         previous: &[Arc<crate::chat::Item>],
@@ -419,7 +420,7 @@ impl Tooled {
                         let directory = signal
                             .directory
                             .map(|directory| lexically_normal(Path::new(&directory)));
-                        changed |= worked && self.worked_in.insert((number, directory));
+                        changed |= self.used_in.insert((number, directory, worked));
                         continue;
                     }
                     Reference::Branch { .. }
@@ -461,35 +462,36 @@ impl Tooled {
     /// by `project_of`.
     pub fn locate(&mut self, project_of: impl Fn(&Path) -> Option<ProjectId>) {
         self.projects = self
-            .worked_in
+            .used_in
             .iter()
-            .filter_map(|(_, directory)| directory.as_ref())
+            .filter_map(|(_, directory, _)| directory.as_ref())
             .filter_map(|directory| Some((directory.clone(), project_of(directory)?)))
             .collect();
     }
 
-    /// The numbers the calls worked on without naming a repository, each in
-    /// the one it was used in: `own` where that is `project`'s, and none
-    /// where nothing says which it is.
+    /// The numbers the calls used without naming a repository, each in the
+    /// one it was used in: `own` where that is `project`'s, and none where
+    /// nothing says which it is. One of its `own` they only mentioned is left
+    /// out, as [`numbered`](Self::numbered) leaves out one named in full.
     fn used(
         &self,
         project: Option<ProjectId>,
         own: Option<&Repository>,
         repository_of: impl Fn(ProjectId) -> Option<Repository>,
     ) -> Vec<(u64, Repository)> {
-        self.worked_in
+        self.used_in
             .iter()
-            .filter_map(|(number, directory)| {
-                let used_in = match directory {
+            .filter_map(|(number, directory, worked)| {
+                let place = match directory {
                     None => project,
                     Some(directory) => Some(*self.projects.get(directory)?),
                 };
-                let repository = if used_in == project {
+                let repository = if place == project {
                     own.cloned()
                 } else {
-                    used_in.and_then(&repository_of)
-                };
-                Some((*number, repository?))
+                    place.and_then(&repository_of)
+                }?;
+                (*worked || Some(&repository) != own).then_some((*number, repository))
             })
             .collect()
     }
