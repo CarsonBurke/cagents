@@ -38,6 +38,7 @@ use super::{
     agent_execution,
     model::Cause,
     state::{HostLock, SharedHost},
+    torture_fault,
     wake::Wake,
 };
 use crate::{
@@ -743,6 +744,7 @@ impl Handle {
             };
             if matches!(fired, Fired::Ran) {
                 refresh_turn_state(&chat.handle);
+                torture_fault::hit(torture_fault::SCHEDULE_AFTER_FIRE_BEFORE_SAVE);
             }
             let mut work = self.work();
             match fired {
@@ -1260,7 +1262,7 @@ impl Handle {
         let Some(provider) = host.chat_presentation().provider(chat.id) else {
             return Fired::Waits;
         };
-        if agent_execution::usage_limited(provider, &chat.handle, now) {
+        if agent_execution::usage_limited(host, provider, &chat.handle, now) {
             return Fired::Waits;
         }
         // What the limit stopped comes first, once usage is back.

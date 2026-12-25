@@ -188,10 +188,25 @@ pub(super) fn capture_document_link(
 }
 
 pub(super) fn body<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
+    body_text(text).into()
+}
+
+/// The room a scroll area leaves around its content for the focus ring of a
+/// [`copied_body`], which it would cut off otherwise: the ring stands 3 pixels
+/// off the text.
+pub(super) const FOCUS_RING_ROOM: f32 = space::XS;
+
+/// [`body`] that nothing else copies, such as a path or a rule: Tab stops on
+/// it, for Ctrl+A and Ctrl+C. At the edge of a scroll area it needs
+/// [`FOCUS_RING_ROOM`].
+pub(super) fn copied_body<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
+    body_text(text).focus_stop(true).into()
+}
+
+fn body_text<'a>(text: impl Into<Cow<'a, str>> + 'a) -> widget::SelectableText<'a> {
     widget::selectable_text(text)
         .size(design::TEXT_BODY)
         .width(Length::Fill)
-        .into()
 }
 
 fn transcript_body(text: impl Into<String>, target: Target) -> Element<'static, Message> {
@@ -1736,6 +1751,12 @@ enum QueueTiming {
     AfterUpdate,
     /// Held here until the conversation is on an account with usage.
     WithUsage,
+    /// Another's, which the daemon holds until an agent slot is free.
+    ForSlot,
+    /// Another's, held until the agent's account or model takes work again.
+    ForAccess,
+    /// Another's, which lets what the reader has queued go first.
+    AfterReader,
     /// Held here until the conversation's provider, which stopped, runs
     /// again.
     OnceRunning,
@@ -1811,6 +1832,15 @@ impl QueueTiming {
                 Some(Icon::Pending),
                 "Sent once this chat's account has usage, or it moves to one that has",
             ),
+            Self::ForSlot => (Some(Icon::Pending), "Sent once an agent slot is free"),
+            Self::ForAccess => (
+                Some(Icon::Pending),
+                "The agent can't take work now. Sent once it can",
+            ),
+            Self::AfterReader => (
+                Some(Icon::Pending),
+                "Sent once the messages you queued have gone",
+            ),
             Self::OnceRunning => (
                 Some(Icon::Pending),
                 "Sent once this chat's agent is running again",
@@ -1847,6 +1877,9 @@ impl QueueTiming {
             Self::NextTurn => "Next turn",
             Self::AfterUpdate => "After the update",
             Self::WithUsage => "Waiting for usage",
+            Self::ForSlot => "Waiting for an agent slot",
+            Self::ForAccess => "Waiting",
+            Self::AfterReader => "After your messages",
             Self::OnceRunning => "Once the agent runs again",
             Self::Held | Self::Check => "Waiting for you",
             Self::AfterStop => "Goes after the stop",
@@ -1871,6 +1904,9 @@ impl QueueTiming {
             Self::NextTurn
             | Self::AfterUpdate
             | Self::WithUsage
+            | Self::ForSlot
+            | Self::ForAccess
+            | Self::AfterReader
             | Self::OnceRunning
             | Self::Held
             | Self::AfterStop
@@ -3458,6 +3494,47 @@ fn submit_answer(request: &chat::Request) -> Option<&chat::Choice> {
     primary_answer(request)
 }
 
+/// Whether `request` asks questions that its provider rejects with any blank
+/// answer (Claude's `AskUserQuestion` and Codex's `requestUserInput`). Other
+/// question forms, such as ACP elicitations, can have optional fields that are
+/// valid to leave blank.
+fn requires_all_answers(request: &chat::Request) -> bool {
+    request.kind == chat::RequestKind::Question
+        && !request.fields.is_empty()
+        && chat::QUESTION_WAITING.contains(&request.description.as_str())
+}
+
+/// Whether a question's current answers satisfy its provider's required fields
+/// so submitting will not immediately fail with an empty-answer error.
+fn question_submittable(request: &chat::Request, answers: &Answers) -> bool {
+    !requires_all_answers(request)
+        || request.fields.iter().all(|field| {
+            answers
+                .get(&(request.id.clone(), field.id.clone()))
+                .is_some_and(|value| {
+                    let sent = value.sent(field);
+                    !sent.is_empty() && sent.iter().all(|entry| !entry.trim().is_empty())
+                })
+        })
+}
+
+/// Why a question's submit button cannot be pressed before every required
+/// field has an answer.
+fn incomplete_answer_reason(request: &chat::Request) -> &'static str {
+    if request.fields.len() == 1 {
+        let field = &request.fields[0];
+        if field.choices.is_empty() {
+            "Type an answer first"
+        } else if !field_value::takes_typed(field) {
+            "Choose an answer first"
+        } else {
+            "Choose or type an answer first"
+        }
+    } else {
+        "Answer every question first"
+    }
+}
+
 /// The models `query` names, in the order the provider offered them.
 ///
 /// The match is a case-insensitive substring of the whole identifier,
@@ -3798,8 +3875,18 @@ impl Cagents {
                 runtime
                     .continuing
                     .set(self.chat_ui.continuing_on.contains_key(&card));
-                runtime.has_keyboard.set(self.card_holds_keyboard(card));
-                runtime.left_unfinished(self.left_unfinished(&runtime.session));
+                let in_use = self.card_holds_keyboard(card);
+                runtime.has_keyboard.set(in_use);
+                runtime.called.replace(
+                    self.card_state(card)
+                        .filter(|_| !in_use)
+                        .map(|state| self.card_display_title(state).to_owned()),
+                );
+                runtime.unalerted.set(self.unalerted_ends(card));
+                runtime.left_unfinished(
+                    self.left_unfinished(&runtime.session),
+                    self.waits_after_cut(&runtime.session),
+                );
                 let reset_controls = self.chat_reset_controls(
                     runtime.session.launch.provider,
                     &runtime.session.launch.recipe,
@@ -3833,6 +3920,7 @@ impl Cagents {
                     reset_controls,
                     self.chat_offers_fresh_conversation(card),
                     self.draft_provider_note(card),
+                    self.missing_cli_action(current),
                     self.antigravity_account_recovery_required(card),
                     self.workspace_holds_chat_start(card),
                     self.composer_send_refusal(runtime.target),
@@ -4550,6 +4638,7 @@ fn field_view<'a>(
                 .into(),
         );
     }
+    let mut offers: Vec<Element<'a, Message>> = Vec::with_capacity(field.choices.len());
     for (offered, choice) in field.choices.iter().enumerate() {
         let selected = answer.is_some_and(|answer| answer.chosen.contains(&choice.id));
         let mut label: Vec<Element<'a, Message>> = vec![
@@ -4600,10 +4689,34 @@ fn field_view<'a>(
         if with_keys {
             control = control.id(question_choice_id(target, request, index, offered));
         }
-        rows.push(if field.multiple {
+        offers.push(if field.multiple {
             crate::interaction::pressed(control, selected)
         } else {
             crate::interaction::radio(control, selected)
+        });
+    }
+    if !offers.is_empty() {
+        // The question isn't a stop for Tab, so its answers say it.
+        let question = if field.description.is_empty() {
+            field.label.as_str()
+        } else {
+            field.description.as_str()
+        };
+        let offers = widget::column::with_children(offers)
+            .spacing(step::GAP_S)
+            .width(Length::Fill);
+        rows.push(if question.is_empty() {
+            offers.into()
+        } else {
+            crate::ui_controls::named_group(
+                offers,
+                question,
+                if field.multiple {
+                    crate::ui_controls::Answers::Several
+                } else {
+                    crate::ui_controls::Answers::One
+                },
+            )
         });
     }
     if field_value::takes_typed(field) {
@@ -4613,7 +4726,7 @@ fn field_view<'a>(
         // Claude uses the whole question as the field ID and the label as a
         // short heading. Name its answer box after the question.
         let claude_prompt =
-            request.description == chat::CLAUDE_QUESTION_WAITING && field.description == field.id;
+            chat::is_claude_question_waiting(&request.description) && field.description == field.id;
         let name = if field.label.is_empty() || claude_prompt {
             field.description.as_str()
         } else {
@@ -4642,18 +4755,22 @@ fn field_view<'a>(
                     value,
                 ))
             }))
-            // Enter submits an available question form; permissions and
-            // consent require an explicit choice.
-            .on_submit_maybe(submit_answer(request).filter(|_| available).map(|choice| {
-                let answer = action(Action::Answer(Box::new(AnswerSubmission {
-                    target,
-                    host: context.host.clone(),
-                    session: context.session,
-                    request: Arc::new(request.clone()),
-                    action: choice.id.clone(),
-                })));
-                move |_: String| answer.clone()
-            }))
+            // Enter submits an available question form once required answers
+            // are filled; permissions and consent require an explicit choice.
+            .on_submit_maybe(
+                submit_answer(request)
+                    .filter(|_| available && question_submittable(request, answers))
+                    .map(|choice| {
+                        let answer = action(Action::Answer(Box::new(AnswerSubmission {
+                            target,
+                            host: context.host.clone(),
+                            session: context.session,
+                            request: Arc::new(request.clone()),
+                            action: choice.id.clone(),
+                        })));
+                        move |_: String| answer.clone()
+                    }),
+            )
             .into(),
         );
     }
@@ -4668,12 +4785,12 @@ fn fast_mode_tooltip(mode: &crate::chat::FastMode) -> String {
         return reason;
     }
     if mode.disabled_reason.is_some() {
-        "Enable faster responses for subsequent turns. This can use more allowance or cost more."
+        "Enable faster responses for subsequent turns. This can use more of your usage limit or cost more."
             .into()
     } else if mode.state == crate::chat::FastModeState::Cooldown {
         "Fast mode is temporarily cooling down. The agent will resume it when available; click to turn it off.".into()
     } else {
-        "Use the agent's faster mode for subsequent turns. It can use more allowance or cost more."
+        "Use the agent's faster mode for subsequent turns. It can use more of your usage limit or cost more."
             .into()
     }
 }

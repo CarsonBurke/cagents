@@ -928,6 +928,307 @@ fn hiding_all_returns_focus_from_the_focused_overlay_to_its_toggle() {
     assert_eq!(focused, Some(app.pane_inspector_toggle_id(card)));
 }
 
+/// Hiding every inspector while a docked inspector holds the keyboard
+/// returns focus to that pane immediately and keeps it after the closing
+/// slide unmounts the inspector; focus outside every closing inspector is
+/// left alone.
+#[test]
+fn hiding_all_returns_focus_from_a_focused_docked_inspector_to_its_pane() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, card) = worktree_app();
+    // A terminal has the keyboard only in a window that does.
+    app.refresh_ui.focused = true;
+    let surface = super::super::tests::unconnected_surface(dir.path(), TerminalId::new());
+    app.cards.insert(card, CardRuntime::Terminal(surface));
+    drop(app.workspace.resize_viewport(1600.0));
+    app.open_pane_inspector_now(card);
+    assert_eq!(
+        app.pane_inspector_layout(card),
+        Some(InspectorLayout::Docked)
+    );
+    let control = app.card_keyboard_focus(card);
+    let inspector_control = app.pane_inspector_toggle_id(card);
+    assert_ne!(inspector_control, control);
+
+    let mut window = super::super::tests::Keyboard::new(&mut app);
+    window.focus(&inspector_control);
+    window.update(Message::ToggleAllInspectors);
+    assert!(!window.app.pane_inspectors.keeps_open(card));
+    assert_eq!(window.focused(), Some(control.clone()));
+
+    let settled = window
+        .app
+        .advance_pane_inspector_transitions(Instant::now() + DIALOG_TRANSITION_DURATION);
+    window.run(settled);
+    assert_eq!(window.app.pane_inspector_layout(card), None);
+    assert_eq!(window.focused(), Some(control));
+
+    // Reopening and hiding while sidebar search holds the keyboard leaves
+    // focus in sidebar search.
+    window.app.open_pane_inspector_now(card);
+    window.update(Message::FocusProjectSearch);
+    let search = crate::sidebar::search_focus_id();
+    assert_eq!(window.focused(), Some(search.clone()));
+    window.update(Message::ToggleAllInspectors);
+    assert_eq!(window.focused(), Some(search.clone()));
+    let settled = window
+        .app
+        .advance_pane_inspector_transitions(Instant::now() + DIALOG_TRANSITION_DURATION);
+    window.run(settled);
+    assert_eq!(window.focused(), Some(search));
+}
+
+/// Hiding every inspector while a secondary (non-focused) pane's docked
+/// inspector holds the keyboard focuses that pane without scrolling and
+/// returns keyboard focus to it, rather than dropping focus when its
+/// inspector unmounts.
+#[test]
+fn hiding_all_returns_focus_from_a_secondary_docked_inspector_to_its_pane() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, secondary) = split_app();
+    // A terminal has the keyboard only in a window that does.
+    app.refresh_ui.focused = true;
+    drop(app.clone_focused_pane());
+    let primary = app.workspace.focused().unwrap();
+    assert_ne!(primary, secondary);
+    for card in [primary, secondary] {
+        let surface = super::super::tests::unconnected_surface(dir.path(), TerminalId::new());
+        app.cards.insert(card, CardRuntime::Terminal(surface));
+    }
+    app.open_pane_inspector_now(primary);
+    app.sync_pane_inspectors();
+    assert_eq!(app.workspace.focused(), Some(primary));
+    assert_eq!(
+        app.pane_inspector_layout(primary),
+        Some(InspectorLayout::Docked)
+    );
+    assert_eq!(
+        app.pane_inspector_layout(secondary),
+        Some(InspectorLayout::Docked)
+    );
+
+    let secondary_control = app.card_keyboard_focus(secondary);
+    let secondary_inspector = app.pane_inspector_toggle_id(secondary);
+    let mut window = super::super::tests::Keyboard::new(&mut app);
+    window.focus(&secondary_inspector);
+    window.update(Message::ToggleAllInspectors);
+    assert_eq!(window.app.workspace.focused(), Some(secondary));
+    assert_eq!(window.focused(), Some(secondary_control.clone()));
+
+    let settled = window
+        .app
+        .advance_pane_inspector_transitions(Instant::now() + DIALOG_TRANSITION_DURATION);
+    window.run(settled);
+    assert_eq!(window.app.pane_inspector_layout(primary), None);
+    assert_eq!(window.app.pane_inspector_layout(secondary), None);
+    assert_eq!(window.focused(), Some(secondary_control));
+}
+
+/// Even while the focused pane has an overlay inspector open, hiding all
+/// inspectors leaves focus on outside controls such as sidebar search and
+/// returns focus to a secondary pane when that pane's docked inspector held
+/// the keyboard.
+#[test]
+fn hiding_all_with_a_focused_overlay_keeps_outside_focus_and_returns_secondary_docked_focus() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, secondary) = worktree_app();
+    // A terminal has the keyboard only in a window that does.
+    app.refresh_ui.focused = true;
+    app.card_state_mut(secondary).unwrap().width_fraction = 0.65;
+    app.workspace
+        .set_card_width(secondary, crate::workspace::CardWidth::Fraction(0.65))
+        .unwrap();
+    drop(app.workspace.resize_viewport(1600.0));
+    drop(app.clone_focused_pane());
+    let primary = app.workspace.focused().unwrap();
+    assert_ne!(primary, secondary);
+    app.card_state_mut(primary).unwrap().width_fraction = 0.35;
+    app.workspace
+        .set_card_width(primary, crate::workspace::CardWidth::Fraction(0.35))
+        .unwrap();
+    for card in [primary, secondary] {
+        let surface = super::super::tests::unconnected_surface(dir.path(), TerminalId::new());
+        app.cards.insert(card, CardRuntime::Terminal(surface));
+    }
+    app.open_pane_inspector_now(secondary);
+    app.open_pane_inspector_now(primary);
+    app.sync_pane_inspectors();
+    assert_eq!(app.workspace.focused(), Some(primary));
+    assert_eq!(
+        app.pane_inspector_layout(primary),
+        Some(InspectorLayout::Overlay)
+    );
+    assert_eq!(
+        app.pane_inspector_layout(secondary),
+        Some(InspectorLayout::Docked)
+    );
+
+    let secondary_control = app.card_keyboard_focus(secondary);
+    let secondary_inspector = app.pane_inspector_toggle_id(secondary);
+    let mut window = super::super::tests::Keyboard::new(&mut app);
+
+    // Sidebar search keeps focus instead of losing it to the focused overlay's toggle.
+    window.update(Message::FocusProjectSearch);
+    let search = crate::sidebar::search_focus_id();
+    assert_eq!(window.focused(), Some(search.clone()));
+    window.update(Message::ToggleAllInspectors);
+    assert_eq!(window.focused(), Some(search.clone()));
+    let settled = window
+        .app
+        .advance_pane_inspector_transitions(Instant::now() + DIALOG_TRANSITION_DURATION);
+    window.run(settled);
+    assert_eq!(window.focused(), Some(search));
+
+    // Reopen both; when the secondary pane's docked inspector holds focus,
+    // hiding all focuses that secondary pane rather than the primary overlay's toggle.
+    window.app.open_pane_inspector_now(secondary);
+    window.app.open_pane_inspector_now(primary);
+    window.app.sync_pane_inspectors();
+    assert_eq!(window.app.workspace.focused(), Some(primary));
+    assert_eq!(
+        window.app.pane_inspector_layout(primary),
+        Some(InspectorLayout::Overlay)
+    );
+    assert_eq!(
+        window.app.pane_inspector_layout(secondary),
+        Some(InspectorLayout::Docked)
+    );
+    window.focus(&secondary_inspector);
+    window.update(Message::ToggleAllInspectors);
+    assert_eq!(window.app.workspace.focused(), Some(secondary));
+    assert_eq!(window.focused(), Some(secondary_control.clone()));
+    let settled = window
+        .app
+        .advance_pane_inspector_transitions(Instant::now() + DIALOG_TRANSITION_DURATION);
+    window.run(settled);
+    assert_eq!(window.app.pane_inspector_layout(primary), None);
+    assert_eq!(window.app.pane_inspector_layout(secondary), None);
+    assert_eq!(window.focused(), Some(secondary_control));
+}
+
+/// Closing a docked inspector on a chat whose input is still loading does
+/// not record `keyboard_owed` when focus is outside the inspector, and does
+/// record it when focus actually came from inside the closing inspector.
+#[test]
+fn hiding_all_records_owed_chat_keyboard_only_when_closing_inspector_held_focus() {
+    let (mut app, card) = worktree_app();
+    let recipe = crate::model::LaunchRecipe {
+        program: "/bin/sh".into(),
+        arguments: Vec::new(),
+        working_directory: PathBuf::from(FIX),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+    app.card_state_mut(card).unwrap().kind = CardKind::Chat(crate::chat::Session {
+        id: TerminalId::new(),
+        launch: crate::chat::Launch {
+            provider: crate::agent::Provider::Omp,
+            recipe,
+            session_id: None,
+            draft_model: None,
+        },
+        proof: None,
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: Default::default(),
+    });
+    app.cards.insert(card, CardRuntime::Loading);
+    drop(app.workspace.resize_viewport(1600.0));
+    app.sync_pane_inspectors();
+    assert!(app.owes_chat_input(card));
+    app.open_pane_inspector_now(card);
+    assert_eq!(
+        app.pane_inspector_layout(card),
+        Some(InspectorLayout::Docked)
+    );
+
+    let inspector_control = app.pane_inspector_toggle_id(card);
+    let chat_header = app.card_header_widget_id(card);
+    let mut window = super::super::tests::Keyboard::new(&mut app);
+
+    // When sidebar search holds focus, hiding inspectors leaves focus there
+    // and must not mark `keyboard_owed`.
+    window.app.input_focus.keyboard_owed = None;
+    window.update(Message::FocusProjectSearch);
+    let search = crate::sidebar::search_focus_id();
+    assert_eq!(window.focused(), Some(search.clone()));
+    window.update(Message::ToggleAllInspectors);
+    assert_eq!(window.app.input_focus.keyboard_owed, None);
+    assert_eq!(window.focused(), Some(search));
+
+    // When the closing docked inspector itself held focus, hiding routes
+    // through `LeavePaneInspector`, focusing the chat's placeholder header
+    // and recording `keyboard_owed`.
+    window.app.open_pane_inspector_now(card);
+    window.app.input_focus.keyboard_owed = None;
+    window.focus(&inspector_control);
+    window.update(Message::ToggleAllInspectors);
+    assert_eq!(window.app.input_focus.keyboard_owed, Some(card));
+    assert_eq!(window.focused(), Some(chat_header));
+}
+
+/// Closing a docked inspector via its own toggle or by dragging it shut
+/// returns keyboard focus to its pane when focus was inside the inspector,
+/// and leaves focus elsewhere alone.
+#[test]
+fn closing_a_docked_inspector_directly_returns_focus_to_its_pane() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, card) = worktree_app();
+    // A terminal has the keyboard only in a window that does.
+    app.refresh_ui.focused = true;
+    let surface = super::super::tests::unconnected_surface(dir.path(), TerminalId::new());
+    app.cards.insert(card, CardRuntime::Terminal(surface));
+    drop(app.workspace.resize_viewport(1600.0));
+    app.open_pane_inspector_now(card);
+    assert_eq!(
+        app.pane_inspector_layout(card),
+        Some(InspectorLayout::Docked)
+    );
+    let control = app.card_keyboard_focus(card);
+    let inspector_control = app.pane_inspector_toggle_id(card);
+
+    let mut window = super::super::tests::Keyboard::new(&mut app);
+    window.focus(&inspector_control);
+    window.update(Message::TogglePaneInspector(card));
+    assert!(!window.app.pane_inspectors.is_open(card));
+    assert_eq!(window.focused(), Some(control.clone()));
+    let settled = window
+        .app
+        .advance_pane_inspector_transitions(Instant::now() + DIALOG_TRANSITION_DURATION);
+    window.run(settled);
+    assert_eq!(window.app.pane_inspector_layout(card), None);
+    assert_eq!(window.focused(), Some(control.clone()));
+
+    // Dragging the docked inspector shut (InspectorAction::SetOpen { open: false })
+    // also returns focus from inside the inspector to the pane.
+    window.app.open_pane_inspector_now(card);
+    window.focus(&inspector_control);
+    window.update(Message::ContextInspector(InspectorAction::SetOpen {
+        card,
+        open: false,
+    }));
+    assert!(!window.app.pane_inspectors.is_open(card));
+    assert_eq!(window.focused(), Some(control.clone()));
+    let settled = window
+        .app
+        .advance_pane_inspector_transitions(Instant::now() + DIALOG_TRANSITION_DURATION);
+    window.run(settled);
+    assert_eq!(window.focused(), Some(control));
+
+    // Closing while sidebar search holds focus leaves sidebar search focused.
+    window.app.open_pane_inspector_now(card);
+    window.update(Message::FocusProjectSearch);
+    let search = crate::sidebar::search_focus_id();
+    assert_eq!(window.focused(), Some(search.clone()));
+    window.update(Message::TogglePaneInspector(card));
+    assert_eq!(window.focused(), Some(search.clone()));
+    let settled = window
+        .app
+        .advance_pane_inspector_transitions(Instant::now() + DIALOG_TRANSITION_DURATION);
+    window.run(settled);
+    assert_eq!(window.focused(), Some(search));
+}
+
 /// The strip-wide toggle acts on every pane that has an inspector,
 /// leaves an application page alone, says what it would do, and is
 /// absent where no pane has an inspector.

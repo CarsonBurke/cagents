@@ -26,6 +26,9 @@ pub struct Script {
     /// How often the agent became free for a message.
     pub prompts: u64,
     pub failure: Option<String>,
+    pub finished_at: Option<u64>,
+    pub prompt_cache: chat::prompt_cache::Activity,
+    pub latest: chat::latest::Latest,
     /// What goes on for the agent while it does nothing itself.
     pub background: Option<crate::agent::background::Background>,
     pub background_commands: Vec<String>,
@@ -180,6 +183,7 @@ fn held_reply<T>(pending: PendingReply<T>) -> Result<T, String> {
 fn answer(template: &Resident, script: &mut Script, request: Invocation) -> Result<Value, String> {
     match request.method.as_str() {
         "presentation_codec" => Ok(json!(true)),
+        "own_window_codec" => Err(super::UNKNOWN_METHOD.into()),
         "state" => {
             let mut resident = template.clone();
             resident.changed = script.changed;
@@ -198,6 +202,15 @@ fn answer(template: &Resident, script: &mut Script, request: Invocation) -> Resu
             resident.prompt_revision = script.prompts;
             if script.failure.is_some() {
                 resident.failure.clone_from(&script.failure);
+            }
+            if script.finished_at.is_some() {
+                resident.finished_at = script.finished_at;
+            }
+            if script.prompt_cache != chat::prompt_cache::Activity::default() {
+                resident.prompt_cache = script.prompt_cache.clone();
+            }
+            if !script.latest.is_empty() {
+                resident.latest = Arc::new(script.latest.clone());
             }
             resident.background = script.background.clone();
             resident.background_commands = script.background_commands.clone();

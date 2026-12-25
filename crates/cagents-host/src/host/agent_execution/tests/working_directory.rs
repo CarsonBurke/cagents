@@ -334,3 +334,91 @@ fn an_agent_accepted_without_a_recorded_directory_is_judged_when_it_starts() {
         ))
     );
 }
+
+#[test]
+fn a_spawn_targeting_a_channels_deleted_checkout_is_refused_clearly() {
+    let checkout = crate::workspace_model::CheckoutFixture::new();
+    let registry_path = checkout.directory.path().join("registry.sqlite3");
+    let mut reg = Registry::at(&registry_path).unwrap();
+    reg.apply(&ModelEdit::OpenProject {
+        repository: checkout.repository.clone(),
+        name: "atlas".into(),
+        kind: ProjectKind::Git,
+    })
+    .unwrap();
+    let channel = crate::model::ChannelId::new();
+    reg.apply(&ModelEdit::CreateChannel {
+        id: channel,
+        repository: checkout.repository.clone(),
+        title: "Auth middleware".into(),
+        title_source: Default::default(),
+        checkout: Some(checkout.linked.clone()),
+    })
+    .unwrap();
+    let mut state = HostState::new(HostSessionProof {
+        host_session_id: HostSessionId::new("channel-checkout-fixture"),
+        boot_id: crate::model::BootId::new("boot"),
+        host_incarnation: HostIncarnation::new("incarnation"),
+    });
+    state.install_model(reg);
+    let host = Arc::new(crate::host::state::HostLock::new(state));
+    let reg = registry(&host).unwrap();
+
+    let spec_for = |directory: std::path::PathBuf| Spec {
+        provider: Provider::Claude,
+        account: None,
+        target: Target {
+            repository: checkout.repository.clone(),
+            directory,
+            placement: Some(crate::agent_execution::Placement::Channel(channel)),
+        },
+        surface: Surface::Chat,
+        model: None,
+        permission_mode: None,
+        reasoning_effort: None,
+    };
+
+    // While the channel's worktree exists, spawning in it succeeds.
+    let linked_spec = spec_for(checkout.linked.clone());
+    let accepted = super::super::spawn_spec(
+        &host,
+        &reg,
+        &Authority::default(),
+        &Destination::New(linked_spec.clone()),
+        &Origin::User,
+        &linked_spec,
+    )
+    .unwrap();
+    assert_eq!(accepted.spec.target.directory, checkout.linked);
+
+    // Once the worktree is removed, targeting it fails with a clear message
+    // instead of a raw OS error or falling back to main.
+    std::fs::remove_dir_all(&checkout.linked).unwrap();
+    let error = super::super::spawn_spec(
+        &host,
+        &reg,
+        &Authority::default(),
+        &Destination::New(linked_spec.clone()),
+        &Origin::User,
+        &linked_spec,
+    )
+    .err()
+    .unwrap();
+    assert!(
+        error.contains("no longer available") && error.contains("--directory"),
+        "{error}"
+    );
+
+    // Passing another valid directory in the project still succeeds.
+    let main_spec = spec_for(checkout.main.clone());
+    let overridden = super::super::spawn_spec(
+        &host,
+        &reg,
+        &Authority::default(),
+        &Destination::New(main_spec.clone()),
+        &Origin::User,
+        &main_spec,
+    )
+    .unwrap();
+    assert_eq!(overridden.spec.target.directory, checkout.main);
+}

@@ -443,7 +443,7 @@ fn recipient_notice(delivery: &Delivery) -> Option<String> {
     let account = member.account.as_ref()?;
     (account.standing() == Some(cagents::account::UsageStatus::Limited)).then(|| {
         format!(
-            "{id}'s account is out of allowance as last read ({}); it may not be able to act on the message until it resets.",
+            "{id}'s account is at its usage limit as last read ({}); it may not be able to act on the message until it resets.",
             super::sessions::account_phrase(account, now)
         )
     })
@@ -701,7 +701,12 @@ mod tests {
 
     #[test]
     fn messages_name_their_recipient_and_wait_within_bounds() {
-        let TopCommand::Send(send) = parse(&["send", "parent", "-q is not a flag"]).unwrap() else {
+        assert!(parse(&["send", "parent", "-q is not a flag"]).is_err());
+        assert!(parse(&["send", "parent", "--wait"]).is_err());
+        assert!(parse(&["ask", "1a2b", "--timeout", "1", "--bogus-flag"]).is_err());
+        assert!(parse(&["reply", "7f3e", "--bogus-flag"]).is_err());
+        let TopCommand::Send(send) = parse(&["send", "parent", "--", "-q is not a flag"]).unwrap()
+        else {
             panic!("send")
         };
         assert_eq!(recipient(send.to), To::Parent);
@@ -1092,7 +1097,7 @@ mod tests {
         let notice = recipient_notice(&handed.delivery).unwrap();
         assert!(
             notice.starts_with(&format!(
-                "session {}'s account is out of allowance as last read",
+                "session {}'s account is at its usage limit as last read",
                 short(id)
             )),
             "{notice}"

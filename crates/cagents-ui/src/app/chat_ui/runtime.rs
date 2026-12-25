@@ -923,6 +923,7 @@ impl Runtime {
                 .chain(self.commands.unsent())
                 .all(|outgoing| outgoing.in_transcript())
             && self.followups.is_empty()
+            && self.waiting_work.rows().is_empty()
     }
 
     pub(in crate::app) fn queue_taken_back(&self, id: &str) -> bool {
@@ -2179,10 +2180,14 @@ impl Runtime {
             files_elsewhere: None,
             usage_limit: None,
             limit_wait: Default::default(),
+            waiting_work: Default::default(),
             limit_ways: Default::default(),
             continuing: Default::default(),
             has_keyboard: Default::default(),
             cut_off: Default::default(),
+            ending: Default::default(),
+            unalerted: Default::default(),
+            called: Default::default(),
             limit_refresh_pending: false,
             visible_limit_episode: None,
             sign_in_check: None,
@@ -2347,6 +2352,7 @@ impl Runtime {
             dictation: None,
             dictation_progress: None,
             capacity_refusal: None,
+            missing_cli_failure: None,
             identity_refusal: None,
             view_refused: None,
             close_refusal: None,
@@ -2378,13 +2384,14 @@ impl Runtime {
             sought: None,
             kept_place: None,
             own_message: None,
+            own_message_said: Default::default(),
             window_held: false,
             deferred_hold: false,
             awaits_answer: None,
             subagent_scroll: HashMap::new(),
             page_request: None,
             deferred_page: None,
-            earlier_page_failed: false,
+            earlier_page_failed: None,
             unseen_activity: false,
             earlier_asked: None,
             later_asked: None,
@@ -2424,7 +2431,7 @@ impl Runtime {
         self.subagent_scroll.clear();
         self.page_request = None;
         self.deferred_page = None;
-        self.earlier_page_failed = false;
+        self.earlier_page_failed = None;
         self.scroll = view::Scroll::default();
         self.history_estimate.take();
         self.sought = None;
@@ -2937,6 +2944,7 @@ impl Runtime {
             && !self.closed_elsewhere
             && self.start_blocked.is_none()
             && !self.capacity_refused()
+            && !self.missing_cli_failed()
             && self.auth_error().is_none()
             && !self.terminal_handoff_stopped
             && !self.has_connected_saved_history(&self.snapshot)
@@ -3429,6 +3437,24 @@ impl Runtime {
     /// shows; any later error replaces it.
     pub(in crate::app) fn capacity_refused(&self) -> bool {
         self.capacity_refusal.is_some() && self.capacity_refusal == self.error
+    }
+
+    /// The provider whose CLI wasn't found on the failed start this pane
+    /// still shows; any later error or switching the draft to another
+    /// provider replaces it.
+    pub(in crate::app) fn missing_cli_provider(&self) -> Option<Provider> {
+        if self.start_blocked.is_some() {
+            return None;
+        }
+        let (provider, message) = self.missing_cli_failure.as_ref()?;
+        (self.error.as_deref() == Some(message.as_str())
+            && *provider == self.session.launch.provider)
+            .then_some(*provider)
+    }
+
+    /// Whether this pane currently reports a missing-CLI start failure.
+    pub(in crate::app) fn missing_cli_failed(&self) -> bool {
+        self.missing_cli_provider().is_some()
     }
 
     /// Whether storage's refusal of this pane's identity is still what it

@@ -57,8 +57,12 @@ pub(super) fn notice(snapshot: &Snapshot) -> Option<String> {
     }
 }
 
-fn page_control_id(card: CardId, page: Page) -> widget::Id {
+pub(super) fn page_control_id(card: CardId, page: Page) -> widget::Id {
     card_control_id(card, &format!("chat-permission-page-{page:?}"))
+}
+
+pub(super) fn mode_control_id(card: CardId, mode: &str) -> widget::Id {
+    card_control_id(card, &format!("chat-permission-mode-{mode}"))
 }
 
 fn denial_control_id(card: CardId, tool: &str, retry: bool) -> widget::Id {
@@ -115,11 +119,54 @@ impl Runtime {
                         .capabilities
                         .permission_modes
                         .iter()
-                        .map(|mode| card_control_id(card, &format!("chat-permission-mode-{mode}"))),
+                        .map(|mode| mode_control_id(card, mode)),
                 );
             }
         }
         controls
+    }
+
+    /// Where the keyboard lands in `ring` when no permission mode in `ring`
+    /// is currently active: the first actionable control in the order the
+    /// popover shows them, so a pending approval, then a blocked-tool action,
+    /// then the first enabled permission mode.
+    /// Returns `None` when only popover chrome (such as Close or Make default)
+    /// is enabled, leaving the caller to fall back to the start of `ring`.
+    pub(super) fn first_permission_choice(&self, ring: &[widget::Id]) -> Option<usize> {
+        let card = self.target.card;
+        for request in self
+            .snapshot
+            .requests
+            .iter()
+            .filter(|request| request.kind == chat::RequestKind::Approval)
+        {
+            let request_card = self.request_cards.get(&request.id);
+            for choice in view::ordered_answers(request) {
+                let id = view::answer_control_id(self.target, request_card, choice);
+                if let Some(index) = ring.iter().position(|control| *control == id) {
+                    return Some(index);
+                }
+            }
+        }
+        for denial in self.snapshot.permission_denials.iter().rev() {
+            for retry in [true, false] {
+                if retry && denial.tool_input.is_none() {
+                    continue;
+                }
+                let id = denial_control_id(card, &denial.tool_use_id, retry);
+                if let Some(index) = ring.iter().position(|control| *control == id) {
+                    return Some(index);
+                }
+            }
+        }
+        self.snapshot
+            .capabilities
+            .permission_modes
+            .iter()
+            .find_map(|mode| {
+                let id = mode_control_id(card, mode);
+                ring.iter().position(|control| *control == id)
+            })
     }
     /// The conversation's permissions popover. `prompt_answering` says
     /// which automation answers its approvals, as the transcript's prompts
@@ -268,7 +315,7 @@ impl Runtime {
                     tool_title::Title::unread(&denial.tool_name).label
                 ))
                 .into(),
-                view::body(if denial.reason.is_empty() {
+                view::copied_body(if denial.reason.is_empty() {
                     format!(
                         "{} did not provide a denial reason.",
                         self.session.launch.provider.label()
@@ -286,10 +333,12 @@ impl Runtime {
                     // component fill of the surface it sits on.
                     widget::container(crate::interaction::overflow_fade_y(
                         widget::scrollable(
-                            widget::container(view::body(
+                            widget::container(view::copied_body(
                                 self.denial_input(&denial.tool_use_id, input).to_string(),
                             ))
-                            .padding(design::with_vertical_rail(iced::Padding::ZERO)),
+                            .padding(design::with_vertical_rail(
+                                iced::Padding::new(view::FOCUS_RING_ROOM),
+                            )),
                         )
                         .direction(iced::widget::scrollable::Direction::Vertical(
                             design::scrollbar(),
@@ -376,10 +425,7 @@ impl Runtime {
                     self.session.launch.provider,
                     mode,
                 ))
-                .id(card_control_id(
-                    target.card,
-                    &format!("chat-permission-mode-{mode}"),
-                ))
+                .id(mode_control_id(target.card, mode))
                 .selected(current)
                 .on_press_maybe(
                     (enabled && !waits_for_turn)
@@ -515,11 +561,12 @@ impl Runtime {
             for rule in &settings.rules {
                 let mut row = vec![
                     widget::column::with_children(vec![
-                        view::body(format!("{} · {}", rule.behavior.as_str(), rule.rule)),
+                        view::copied_body(format!("{} · {}", rule.behavior.as_str(), rule.rule)),
                         design::caption(source_label(&rule.source))
                             .class(cosmic::theme::Text::Custom(design::muted_text))
                             .into(),
                     ])
+                    .padding([0.0, view::FOCUS_RING_ROOM])
                     .width(Length::Fill)
                     .into(),
                 ];
@@ -583,11 +630,12 @@ impl Runtime {
             for entry in &settings.environment {
                 let mut row = vec![
                     widget::column::with_children(vec![
-                        view::body(entry.text.as_str()),
+                        view::copied_body(entry.text.as_str()),
                         design::caption(source_label(&entry.source))
                             .class(cosmic::theme::Text::Custom(design::muted_text))
                             .into(),
                     ])
+                    .padding([0.0, view::FOCUS_RING_ROOM])
                     .width(Length::Fill)
                     .into(),
                 ];
@@ -684,6 +732,41 @@ fn permissions_surface(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The scroll area around each text cuts off what is drawn outside its
+    /// content, and a focus ring stands off the text.
+    #[test]
+    fn the_focus_ring_around_what_is_copied_by_key_is_whole() {
+        use super::super::test_support::text_rings;
+
+        let (mut runtime, _handle) = view::tests::furnished_runtime();
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.permission_denials.push(denial());
+        snapshot.permissions = Some(chat::PermissionSettings {
+            rules: vec![chat::PermissionRule {
+                behavior: chat::PermissionBehavior::Allow,
+                rule: "Bash(npm test)".into(),
+                source: "userSettings".into(),
+            }],
+            environment: vec![chat::PermissionEnvironment {
+                text: "Source control: github.com/my-org".into(),
+                source: "userSettings".into(),
+            }],
+        });
+        // A block's reason and input, a rule and a fact about the setup.
+        for (page, texts) in [(Page::Blocked, 2), (Page::Rules, 1), (Page::Environment, 1)] {
+            runtime.permissions_form.page = page;
+            let mut element = runtime.permissions_view(true, 520.0, None, None);
+            let rings = text_rings(&mut element, iced::Size::new(520.0, 2000.0));
+            assert_eq!(rings.len(), texts, "{page:?}: {rings:?}");
+            for (ring, content) in rings {
+                assert!(
+                    ring.is_within(&content),
+                    "{page:?}: {ring:?} in {content:?}"
+                );
+            }
+        }
+    }
 
     fn denial() -> chat::PermissionDenial {
         chat::PermissionDenial {

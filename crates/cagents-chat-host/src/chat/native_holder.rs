@@ -384,8 +384,9 @@ fn issued_source_matches(issued: &super::Session, source: &super::Session) -> bo
 /// `crates/cagents-host/tests/codex_continuity_qualification.rs` is that verification, run against
 /// the real executable through a killed daemon. A version belongs here only
 /// after it passes; a server of any other version ends with its daemon.
-pub(crate) const VERIFIED_CODEX_VERSIONS: &[&str] =
-    &["0.157.1", "0.160.1", "0.161.0", "0.162.0", "0.172.0"];
+pub(crate) const VERIFIED_CODEX_VERSIONS: &[&str] = &[
+    "0.157.1", "0.160.1", "0.161.0", "0.162.0", "0.172.0", "0.177.1",
+];
 
 /// Codex's initialize response includes its own version in a user agent whose
 /// prefix is the client name supplied by this application. Use that response

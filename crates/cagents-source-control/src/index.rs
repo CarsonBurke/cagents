@@ -1266,7 +1266,7 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
                                 record,
                                 left.get(&slot).map(String::as_str),
                                 &path,
-                                &mut index_lock,
+                                &index_lock,
                                 cancellation,
                             )
                             .map_err(|reason| match record.file {

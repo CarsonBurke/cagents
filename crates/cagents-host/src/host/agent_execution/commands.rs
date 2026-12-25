@@ -78,7 +78,7 @@ pub(in crate::host) fn submit_command(
     let mut attempts = 0;
     let accepted = loop {
         if let Some(agent) = agent {
-            mailbox::hand_earlier(host, &registry, origin, agent, false)
+            mailbox::hand_earlier(host, &registry, origin, agent)
                 .map_err(|error| RunError::Unavailable(error.to_string()))?;
         }
         let result = registry

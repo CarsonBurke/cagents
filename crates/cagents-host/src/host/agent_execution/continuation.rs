@@ -585,8 +585,11 @@ impl Continuations {
         }
         let mut due = self.settle_held(host, &mut held, &waits, limits, now);
         for (chat, stop) in open {
-            if held.get(&chat).is_some_and(HeldRun::is_automation) {
-                // Followed by what stopped the run.
+            if held
+                .get(&chat)
+                .is_some_and(|held| held.is_automation() || held.waits_for_newer)
+            {
+                // Followed by what stopped the run, or by a later version.
                 self.settle(chat, stop.turn, Next::Settled);
                 continue;
             }
@@ -642,6 +645,9 @@ impl Continuations {
     ) -> Option<u64> {
         let mut due: Option<u64> = None;
         held.retain(|chat, held| {
+            if held.waits_for_newer {
+                return true;
+            }
             if held.may_go_on && waits.iter().any(|wait| wait.run == Some(held.run)) {
                 return true;
             }
@@ -1767,7 +1773,8 @@ impl<'a> Attempt<'a> {
         {
             // What its provider said, and every reading since, is known of
             // the process that was stopped.
-            return super::current_chat_limit(self.wait.session.launch.provider, handle).is_none();
+            return super::current_chat_limit(self.host, self.wait.session.launch.provider, handle)
+                .is_none();
         }
         let reset = self.wait.waits_for.as_ref().is_some_and(|waits| {
             (waits.own || waits.account == current.map(Account::id))
@@ -2551,7 +2558,7 @@ fn picked(
     let failure = handle.failure();
     let left = if signed_out(provider, &handle) {
         Cause::SignIn
-    } else if super::current_chat_limit(provider, &handle).is_some()
+    } else if super::current_chat_limit(host, provider, &handle).is_some()
         || refused_before_it_began(failure.as_deref())
         || with_registry(host, |registry| registry.limit_wait_of(chat))?.is_some()
     {
@@ -2805,7 +2812,7 @@ fn begin_picked(
         wait,
         live,
         original,
-        limit: super::current_chat_limit(session.launch.provider, handle),
+        limit: super::current_chat_limit(host, session.launch.provider, handle),
         pressed: true,
         reread: false,
         not_before: 0,
@@ -2848,7 +2855,7 @@ pub(super) fn give_up_undecided(host: &SharedHost) {
     }
     match held_runs(host) {
         Ok(held) => {
-            for held in held.values() {
+            for held in held.values().filter(|held| !held.waits_for_newer) {
                 give_up(host, held.run);
             }
         }
@@ -2939,9 +2946,21 @@ pub(in crate::host) fn interrupted(host: &SharedHost, chat: TerminalId) {
     interrupted_by(host, chat, Who::Person);
 }
 
+/// As [`interrupted`], right before the turn is [stopped](unfinished::stopping),
+/// which waits for the disk once for both.
+pub(in crate::host) fn interrupting(host: &SharedHost, chat: TerminalId) {
+    unfinished::interrupting(host, chat, Who::Person);
+    end_waits(host, chat);
+}
+
 /// [`interrupted`], by `who`.
 pub(super) fn interrupted_by(host: &SharedHost, chat: TerminalId, who: Who) {
     unfinished::interrupted(host, chat, who);
+    end_waits(host, chat);
+}
+
+/// Ends what would set an interrupted `chat` to work again.
+fn end_waits(host: &SharedHost, chat: TerminalId) {
     mailbox::interrupted(host, chat);
     if let Some(courier) = host.services().mailbox() {
         courier
@@ -3214,7 +3233,7 @@ fn close_there(host: &SharedHost, session: &chat::Session) -> Result<(), Protoco
         };
         super::super::chat::CloseTarget::for_execution(&state, record, session)
     }?;
-    super::super::chat::close_captured(host, target)?;
+    super::super::chat::close_for_good(host, target)?;
     closed_for_good(host, session.id);
     Ok(())
 }
@@ -3364,19 +3383,53 @@ pub(super) fn settings_on_the_way(host: &SharedHost, chat: TerminalId, command: 
 /// hours before there is a network to go on with. One that waits for something
 /// else and hasn't gone on a while after that was back holds nothing up.
 pub(in crate::host) fn goes_on_soon(host: &SharedHost, lineage: Lineage, now: u64) -> bool {
+    goes_on_until(host, lineage, now)
+        .unwrap_or_else(|error| {
+            tracing::warn!(%lineage, %error, "cannot read whether a conversation goes on by itself");
+            None
+        })
+        .is_some()
+}
+
+/// Until when at most [`goes_on_soon`] holds, where it does.
+fn goes_on_until(host: &SharedHost, lineage: Lineage, now: u64) -> Result<Option<u64>, String> {
     with_registry(host, |registry| {
-        if waits_for_usage_until(registry, lineage, now).is_some() {
-            return Ok(true);
+        if let Some(until) = waits_for_usage_until(registry, lineage, now) {
+            return Ok(Some(until));
         }
-        Ok(registry.limit_wait(lineage)?.is_some_and(|wait| {
-            wait.phase == WaitPhase::Waiting
-                && now <= after(wait.until_ms().unwrap_or(wait.stopped_ms), RECENT)
-        }))
+        Ok(registry
+            .limit_wait(lineage)?
+            .filter(|wait| wait.phase == WaitPhase::Waiting)
+            .map(|wait| after(wait.until_ms().unwrap_or(wait.stopped_ms), RECENT))
+            .filter(|until| now <= *until))
     })
-    .unwrap_or_else(|error| {
-        tracing::warn!(%lineage, %error, "cannot read whether a conversation goes on by itself");
-        false
-    })
+}
+
+/// Until when at most a new prompt for `chat` waits for the turn a limit
+/// stopped there to go on, also while it moves to another account for that.
+pub(super) fn goes_on_first(
+    host: &SharedHost,
+    chat: TerminalId,
+    now: u64,
+) -> Result<Option<u64>, String> {
+    let moving = host.services().mailbox().is_some_and(|courier| {
+        let state = courier.continuations().state();
+        state.moving.as_ref().is_some_and(|m| m.carries(chat))
+    });
+    if moving {
+        // Its end wakes the courier.
+        return Ok(Some(after(now, RETRY)));
+    }
+    goes_on_until(host, lineage_of(host, chat)?, now)
+}
+
+/// A new prompt is about to begin a turn in `chat`, so what ended the ones
+/// before says nothing of it: a provider can refuse it before its turn counts
+/// as another one.
+pub(super) fn begins_anew(host: &SharedHost, chat: TerminalId) {
+    if let Some(courier) = host.services().mailbox() {
+        courier.continuations().state().ended.remove(&chat);
+    }
 }
 
 /// The permission mode `chat` had before its process closed for another

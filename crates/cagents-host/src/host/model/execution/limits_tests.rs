@@ -116,7 +116,12 @@ fn a_held_run_is_sent_only_what_carries_it_on() {
     let waiting = registry.held_agent_runs().unwrap();
     assert_eq!(waiting.len(), 1);
     assert_eq!((waiting[0].run, waiting[0].stopped_ms), (run, 5));
-    assert!(waiting[0].may_go_on);
+    assert!(waiting[0].may_go_on && !waiting[0].waits_for_newer);
+    let mark = [run.to_string()];
+    let marks = |sql: &str| registry.db.execute(sql, mark.clone()).unwrap();
+    marks("INSERT INTO holds(subject, feature) VALUES (?1, 'a later one')");
+    assert!(registry.held_agent_runs().unwrap()[0].waits_for_newer);
+    marks("DELETE FROM holds WHERE subject = ?1");
     // The next daemon finds it as it is.
     registry.interrupt_unproven_agent_runs(6).unwrap();
     assert_eq!(registry.agent_run(run).unwrap(), held);
@@ -152,6 +157,36 @@ fn a_held_run_is_sent_only_what_carries_it_on() {
     assert_eq!(ended.started_ms, Some(2));
     assert!(stopped(&registry.db, run).unwrap().is_none());
     assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
+}
+
+/// What waits behind a run at its limit waits for what that run does, until it
+/// goes on. The run itself was given to its provider, so it isn't listed.
+#[test]
+fn a_run_behind_a_limited_one_waits_for_usage() {
+    use crate::chat::waiting_work::For;
+    let (mut registry, _directory, spawn) = fixture();
+    let (head, queued) = stopped_at_limit(&mut registry, &spawn, 5);
+    let waits = |registry: &Registry| -> Vec<_> {
+        registry
+            .waiting_agent_runs(head.agent.id)
+            .unwrap()
+            .into_iter()
+            .map(|run| (run.id, run.waits))
+            .collect()
+    };
+    assert_eq!(waits(&registry), [(queued, For::Usage)]);
+    // An automation's run is held for its sign-in or for capacity too.
+    registry
+        .db
+        .execute(
+            "UPDATE agent_run_limits
+             SET result = json_set(result, '$.diagnostic', 'authentication_error: invalid credentials')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(waits(&registry), [(queued, For::Access)]);
+    go_on(&mut registry, head.run.id, 6);
+    assert_eq!(waits(&registry), [(queued, For::Turn)]);
 }
 
 fn said(text: &str, input_tokens: u64, output_tokens: u64) -> ResultSummary {
@@ -1227,9 +1262,14 @@ fn a_cut_off_session_goes_on_until_its_run_ends_or_a_person_takes_over() {
             (run.agent, chat(&registry, run.id))
         };
         let going_on = |registry: &Registry| registry.cut_off_sessions_going_on().unwrap();
+        let waits = |registry: &Registry| {
+            let runs = registry.cut_off_runs_going_on().unwrap();
+            runs.iter().map(|cut| cut.waits).collect::<Vec<_>>()
+        };
         assert!(going_on(&registry).is_empty(), "{case}");
         registry.interrupt_unproven_agent_runs(6).unwrap();
         assert_eq!(going_on(&registry), BTreeSet::from([cut]), "{case}");
+        assert_eq!(waits(&registry), [true], "{case}");
         if case == "taken over" {
             registry.claim_agent_interaction(agent, None).unwrap();
             assert!(going_on(&registry).is_empty());
@@ -1249,6 +1289,7 @@ fn a_cut_off_session_goes_on_until_its_run_ends_or_a_person_takes_over() {
         if case == "ends" {
             start(&mut registry, run, 8);
             assert_eq!(going_on(&registry), BTreeSet::from([cut]));
+            assert_eq!(waits(&registry), [false], "it is under way");
         }
         let revision = registry.agent_run(run).unwrap().revision;
         let state = if case == "ends" {
