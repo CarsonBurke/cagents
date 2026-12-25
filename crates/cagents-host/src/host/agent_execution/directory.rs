@@ -870,22 +870,6 @@ pub(super) fn standings(host: &SharedHost) -> Vec<(TerminalId, Standing)> {
         .collect()
 }
 
-/// What the conversation of each session asked to save or schedule that nobody
-/// has decided. A listing stands without it.
-pub(super) fn undecided_requests(host: &SharedHost) -> HashMap<TerminalId, String> {
-    registry(host)
-        .and_then(|registry| {
-            registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .undecided_requests()
-        })
-        .unwrap_or_else(|error| {
-            tracing::debug!(%error, "cannot read what agents asked to save");
-            HashMap::new()
-        })
-}
-
 fn chat_evidence(
     entry: &Live,
     handle: &crate::chat::runtime::Handle,
@@ -917,6 +901,22 @@ fn chat_evidence(
         out_of_reach,
         ended,
     }
+}
+
+/// What the conversation of each session asked to save or schedule that nobody
+/// has decided. A listing stands without it.
+pub(super) fn undecided_requests(host: &SharedHost) -> HashMap<TerminalId, String> {
+    registry(host)
+        .and_then(|registry| {
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .undecided_requests()
+        })
+        .unwrap_or_else(|error| {
+            tracing::debug!(%error, "cannot read what agents asked to save");
+            HashMap::new()
+        })
 }
 
 /// The usage limit that stops a conversation now: the one its provider last

@@ -296,11 +296,6 @@ impl Shown {
     /// to speak for itself.
     pub fn correcting(reported: ActivityState, known: Standing) -> Option<Self> {
         let nothing_reported = matches!(reported, ActivityState::Idle | ActivityState::Unknown);
-        if known == Standing::Approval {
-            // It may ask for more than its provider knows of, such as to save
-            // a command, and go on or finish while nobody has decided.
-            return Some(Self::Reported(ActivityState::Approval));
-        }
         match known {
             Standing::Limited => Some(Self::Limited),
             Standing::Failed(failure) if nothing_reported => Some(Self::Failed(failure)),
@@ -309,6 +304,9 @@ impl Shown {
             Standing::NotConnected if nothing_reported => {
                 Some(Self::Reported(ActivityState::Unknown))
             }
+            // It may ask for more than its provider knows of, such as to save
+            // a command, and go on or finish while nobody has decided.
+            Standing::Approval => Some(Self::Reported(ActivityState::Approval)),
             _ => None,
         }
     }
