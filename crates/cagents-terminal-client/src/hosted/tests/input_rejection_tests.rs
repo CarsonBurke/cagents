@@ -13,6 +13,8 @@ pub(super) struct MockHost {
     pub(super) proof: HostSessionProof,
     pub(super) session: TerminalSession,
     pub(super) attachment: u64,
+    /// The turn that the next connection's reply names.
+    pub(super) turn: Option<DaemonTurn>,
     wakes: Arc<AtomicUsize>,
 }
 
@@ -85,6 +87,7 @@ impl MockHost {
             proof,
             session,
             attachment: attachment.request_id,
+            turn: None,
             wakes,
         };
         this.response(visibility.request_id, ServerResponse::Accepted);
@@ -194,13 +197,22 @@ impl MockHost {
     pub(super) fn resume_view(&mut self) -> Vec<ClientRequest> {
         let connect: ClientEnvelope = read_frame(&mut self.stream).unwrap().unwrap();
         assert!(matches!(connect.request, ClientRequest::Connect { .. }));
-        self.response(
-            connect.request_id,
-            ServerResponse::Connected {
-                proof: self.proof.clone(),
-                resumed: Vec::new(),
+        let reply = ServerEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: Some(connect.request_id),
+            proof: self.proof.clone(),
+            message: ServerMessage::Response {
+                response: ServerResponse::Connected {
+                    proof: self.proof.clone(),
+                    resumed: Vec::new(),
+                },
             },
-        );
+        };
+        let trailer = Trailer {
+            turn: self.turn,
+            ..Trailer::default()
+        };
+        write_frame(&mut self.stream, &trailer.with_frame(reply)).unwrap();
         let attachment = self.request();
         assert!(matches!(attachment.request, ClientRequest::Attach { .. }));
         self.attachment = attachment.request_id;
@@ -213,6 +225,16 @@ impl MockHost {
             }
             restored.push(request.request);
         }
+    }
+    /// Says which worker runs the terminal, as follows each attachment.
+    pub(super) fn worker(&mut self, instance: uuid::Uuid) {
+        self.send(
+            None,
+            ServerMessage::TerminalWorker {
+                terminal_id: self.session.id,
+                instance,
+            },
+        );
     }
     pub(super) fn event(&mut self, sequence: u64, event: WireTerminalEvent) {
         self.send(
@@ -241,7 +263,7 @@ impl MockHost {
 }
 
 /// Returns once the handle has acted on everything sent to it before.
-fn settle(mock: &mut MockHost, sequence: u64) {
+pub(super) fn settle(mock: &mut MockHost, sequence: u64) {
     mock.event(sequence, WireTerminalEvent::Bell);
     assert_eq!(
         mock.handle.events().recv_timeout(Duration::from_secs(2)),

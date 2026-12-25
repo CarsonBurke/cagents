@@ -1482,6 +1482,17 @@ impl OperationKind {
             Self::Revert => "revert",
         }
     }
+
+    /// The short status phrase naming this in-progress operation, such as
+    /// `"Merge in progress"`.
+    pub const fn in_progress(self) -> &'static str {
+        match self {
+            Self::Merge => "Merge in progress",
+            Self::Rebase => "Rebase in progress",
+            Self::CherryPick => "Cherry-pick in progress",
+            Self::Revert => "Revert in progress",
+        }
+    }
 }
 
 /// The operation a worktree is in the middle of, read from the state files

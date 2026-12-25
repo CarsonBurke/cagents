@@ -4,7 +4,10 @@ use cagents::terminal::{
     KeyModifiers, MouseAction, MouseButton, SearchMatch, TerminalKey, ipc::WireTerminalEvent,
 };
 
-use super::{input_rejection_tests::MockHost, *};
+use super::{
+    input_rejection_tests::{MockHost, settle},
+    *,
+};
 
 fn pressed(key: TerminalKey, modifiers: KeyModifiers) -> KeyInput {
     KeyInput {
@@ -314,6 +317,52 @@ fn input_that_a_stopping_daemon_turned_away_goes_to_the_next() {
         mock.resume();
         mock.attach();
         assert_eq!(taken(&mut mock, sent.len() - 1), sent[1..]);
+        nothing_else(&mut mock);
+        mock.stop();
+    }
+}
+
+/// The daemon that takes over says what runs in the terminal. What was typed for
+/// one program must not reach another.
+#[test]
+fn input_goes_only_to_the_program_it_was_typed_for() {
+    use std::io::Read;
+
+    for replaced in [false, true] {
+        let mut mock = MockHost::begin(false);
+        mock.attach();
+        let program = uuid::Uuid::new_v4();
+        mock.worker(program);
+        settle(&mut mock, 1);
+        ask(&mock, typed());
+        let sent = requests(&typed(), mock.session.id);
+        for expected in &sent {
+            assert_eq!(&mock.request().request, expected);
+        }
+        mock.leave();
+        mock.turn = Some(DaemonTurn::FIRST.next());
+        mock.resume();
+        mock.attach();
+        settle(&mut mock, 1);
+        mock.stream.set_nonblocking(true).unwrap();
+        let early = mock.stream.read(&mut [0]);
+        assert!(
+            matches!(&early, Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+            "{early:?}"
+        );
+        mock.stream.set_nonblocking(false).unwrap();
+
+        if replaced {
+            let next = uuid::Uuid::new_v4();
+            mock.worker(next);
+            settle(&mut mock, 2);
+            assert_eq!(mock.handle.execution_instance(), Some(next));
+            assert!(mock.handle.take_typing_lost());
+            assert!(mock.handle.attachment_expected());
+        } else {
+            mock.worker(program);
+            assert_eq!(taken(&mut mock, sent.len()), sent);
+        }
         nothing_else(&mut mock);
         mock.stop();
     }

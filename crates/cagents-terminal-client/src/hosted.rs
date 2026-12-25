@@ -5,7 +5,7 @@ use std::{
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
@@ -15,7 +15,7 @@ use std::{
 use arc_swap::{ArcSwap, ArcSwapOption};
 use crossbeam_channel::{Receiver, Sender, TrySendError};
 
-use cagents::model::{HostSessionProof, TerminalId, TerminalSession};
+use cagents::model::{DaemonTurn, HostSessionProof, TerminalId, TerminalSession};
 
 use cagents::terminal::{
     HostedTerminalStartError, KeyAction, KeyInput, MouseInput, PasteOrigin, RenderSnapshot,
@@ -30,7 +30,7 @@ use cagents::terminal::{
         RetryAdvice, SUPPRESS_GRID_REPLAY, ServerEnvelope, ServerMessage, ServerResponse,
         TerminalDescriptor, TerminalScroll, TerminalSnapshot, TerminalSpawnOptions,
         TerminalVisibility, WireTerminalSize,
-        capabilities::{Capabilities, Capability, Hello},
+        capabilities::{Capabilities, Capability, Hello, Trailer},
         named::{
             AttachCheckedTerminal, AttachCheckedTerminalReply, Frame, Leaving, NamedEnvelope,
             Operation,
@@ -71,7 +71,6 @@ type WakeCallback = dyn Fn(TerminalWake) + Send + Sync + 'static;
 
 struct WorkerStop {
     requested: AtomicBool,
-    worker: OnceLock<thread::Thread>,
     notification_tx: Sender<()>,
     notification_rx: Receiver<()>,
     connection: Mutex<Option<UnixStream>>,
@@ -82,7 +81,6 @@ impl Default for WorkerStop {
         let (notification_tx, notification_rx) = crossbeam_channel::bounded(1);
         Self {
             requested: AtomicBool::new(false),
-            worker: OnceLock::new(),
             notification_tx,
             notification_rx,
             connection: Mutex::new(None),
@@ -91,10 +89,6 @@ impl Default for WorkerStop {
 }
 
 impl WorkerStop {
-    fn register_current_thread(&self) {
-        let _ = self.worker.set(thread::current());
-    }
-
     fn request(&self) {
         self.requested.store(true, Ordering::Release);
         if let Ok(connection) = self.connection.lock()
@@ -103,9 +97,6 @@ impl WorkerStop {
             let _ = connection.shutdown(std::net::Shutdown::Both);
         }
         let _ = self.notification_tx.try_send(());
-        if let Some(worker) = self.worker.get() {
-            worker.unpark();
-        }
     }
 
     fn is_requested(&self) -> bool {
@@ -129,13 +120,6 @@ impl WorkerStop {
 
     fn notification(&self) -> &Receiver<()> {
         &self.notification_rx
-    }
-
-    fn wait_timeout(&self, timeout: Duration) -> bool {
-        if !self.is_requested() {
-            thread::park_timeout(timeout);
-        }
-        self.is_requested()
     }
 }
 
@@ -255,8 +239,22 @@ pub struct ScrollbackClearUpdates {
     pub refusal: Option<TerminalCommandRefusal>,
 }
 
+/// What a worker named by the daemon is to a view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeenWorker {
+    /// The one that has run the terminal all along, or the first.
+    Same,
+    /// The daemon that took over runs another program there.
+    Replaced,
+    /// One daemon named two, or none.
+    Invalid,
+}
+
 struct HostedPublishedState {
     execution_instance: Mutex<Option<uuid::Uuid>>,
+    /// Whether `execution_instance` is from an earlier turn of the daemon, and
+    /// the present one has yet to say what runs there now.
+    worker_unsaid: AtomicBool,
     snapshot: ArcSwap<RenderSnapshot>,
     /// The last grid a hibernated view showed.
     ///
@@ -307,6 +305,8 @@ struct HostedPublishedState {
     output_observation: Mutex<OutputObservation>,
     visibility: AtomicU8,
     proof: Mutex<Option<HostSessionProof>>,
+    /// The daemon's turn that `event_sequence` and `activity` were counted in.
+    turn: Mutex<Option<DaemonTurn>>,
     attachment: Mutex<AttachmentState>,
     attachment_changed: Condvar,
     /// Why the daemon turned the latest connection away, if it did and said
@@ -319,17 +319,23 @@ struct HostedPublishedState {
 }
 
 impl HostedPublishedState {
-    fn observe_worker(&self, instance: uuid::Uuid) -> bool {
+    fn observe_worker(&self, instance: uuid::Uuid) -> SeenWorker {
         let mut current = self
             .execution_instance
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if instance.is_nil() || current.is_some_and(|current| current != instance) {
-            return false;
+        let replaced = current.is_some_and(|current| current != instance);
+        if instance.is_nil() || replaced && !self.worker_unsaid.load(Ordering::Acquire) {
+            return SeenWorker::Invalid;
         }
         *current = Some(instance);
+        self.worker_unsaid.store(false, Ordering::Release);
         self.request_semantic_wake();
-        true
+        if replaced {
+            SeenWorker::Replaced
+        } else {
+            SeenWorker::Same
+        }
     }
 
     fn new(
@@ -340,6 +346,7 @@ impl HostedPublishedState {
         let (acknowledgement_tx, acknowledgement_rx) = crossbeam_channel::bounded(1);
         Self {
             execution_instance: Mutex::new(None),
+            worker_unsaid: AtomicBool::new(false),
             snapshot: ArcSwap::from_pointee(RenderSnapshot::empty()),
             retained: ArcSwapOption::empty(),
             generation: AtomicU64::new(0),
@@ -366,6 +373,7 @@ impl HostedPublishedState {
                 TerminalVisibility::Hidden
             })),
             proof: Mutex::new(expected_host),
+            turn: Mutex::new(None),
             attachment: Mutex::new(AttachmentState::default()),
             attachment_changed: Condvar::new(),
             refusal: Mutex::new(None),
@@ -969,6 +977,38 @@ impl HostedPublishedState {
             .clone()
     }
 
+    fn turn(&self) -> Option<DaemonTurn> {
+        *self
+            .turn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Follows the daemon into the turn it answered in. A daemon that took
+    /// over the terminal counts its events and activity anew, so nothing it
+    /// says would be news against an earlier one's counts.
+    fn follow_turn(&self, turn: Option<DaemonTurn>) {
+        let mut counted_in = self
+            .turn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *counted_in == turn {
+            return;
+        }
+        *counted_in = turn;
+        let known = self
+            .execution_instance
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some();
+        self.worker_unsaid.store(known, Ordering::Release);
+        self.event_sequence.store(0, Ordering::Release);
+        *self
+            .activity
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+    }
+
     fn pin_proof(&self, proof: &HostSessionProof) -> bool {
         if !proof.is_complete() {
             return false;
@@ -1349,7 +1389,6 @@ impl HostedTerminalHandle {
         let worker = thread::Builder::new()
             .name(format!("hosted-terminal-{terminal_id}"))
             .spawn(move || {
-                worker_stop.register_current_thread();
                 client_loop(
                     &socket,
                     terminal_id,
@@ -1766,7 +1805,10 @@ impl HostedTerminalHandle {
     pub(crate) fn set_worker_receipt_for_test(&self, owner: &HostSessionProof, worker: uuid::Uuid) {
         self.inner.stop.request();
         assert!(self.inner.published.pin_proof(owner));
-        assert!(self.inner.published.observe_worker(worker));
+        assert_eq!(
+            self.inner.published.observe_worker(worker),
+            SeenWorker::Same
+        );
         self.inner.published.confirm_attachment(owner);
     }
 
@@ -2433,7 +2475,7 @@ fn checked_attachment(
                 .map_err(|_| invalid("Invalid checked terminal attachment reply"))?;
             if reply.terminal.session.id != terminal_id
                 || reply.worker != worker
-                || !published.observe_worker(worker)
+                || published.observe_worker(worker) != SeenWorker::Same
             {
                 return Err(reject_handshake(
                     events,
@@ -2580,9 +2622,15 @@ fn serve_connection(
     if remote.is_some() {
         offer = offer.with(Capability::DeviceIdentity);
     }
+    // Sent whatever is offered: only an answer to it names the daemon's turn.
+    let offer = Trailer {
+        capabilities: offer,
+        device_id: expected_device,
+        turn: published.turn(),
+    };
     if write_frame(
         &mut DeadlineWriter::new(&mut stream, handshake_deadline),
-        &offer.with_device_id(connect, expected_device),
+        &offer.with_frame(connect),
     )
     .is_err()
     {
@@ -2604,6 +2652,7 @@ fn serve_connection(
             envelope,
             capabilities,
             device_id,
+            turn,
         } = match handshake_codec.read_decoding(
             &mut DeadlineReader::new(&mut stream, handshake_deadline)
                 .with_poll_interval(HANDSHAKE_POLL_INTERVAL),
@@ -2651,6 +2700,7 @@ fn serve_connection(
                         false,
                     ))
                 } else if published.pin_proof(proof) {
+                    published.follow_turn(turn);
                     if remote.is_some() && device_id.is_some() {
                         *verified_device_identity = true;
                     }
@@ -3092,8 +3142,10 @@ fn serve_connection(
         }
         // Nothing goes out before the daemon has attached the terminal: it may
         // refuse to for the moment, and what was typed then stays for the next
-        // attempt.
+        // attempt. Nor before a daemon that took over has said, right after,
+        // what runs there: what was typed is for that program and no other.
         while attached
+            && !published.worker_unsaid.load(Ordering::Acquire)
             && connection.finishing.is_none()
             && pending.len() < MAX_IN_FLIGHT_REQUESTS
             && provisional_frames.is_empty()
@@ -3251,17 +3303,33 @@ fn serve_connection(
                 terminal_id: id,
                 instance,
             } if envelope.request_id.is_none() && id == terminal_id => {
-                if !published.observe_worker(instance) {
-                    return reject_handshake(
-                        events,
-                        published,
-                        stop,
-                        ProtocolError::new(
-                            ProtocolErrorCode::ProofMismatch,
-                            "The attached terminal worker changed",
-                            false,
-                        ),
-                    );
+                match published.observe_worker(instance) {
+                    SeenWorker::Same => {}
+                    SeenWorker::Replaced => {
+                        if outbox.keep_arrived() == Err(Stopped) {
+                            published.clear_current_attachment();
+                            connection.close();
+                            return ConnectionEnd::Stop;
+                        }
+                        let typed = outbox.forget_input();
+                        if typed > 0 {
+                            published.typing_settled(typed);
+                            published.lose_typing();
+                            *typing_held = Some(Instant::now());
+                        }
+                    }
+                    SeenWorker::Invalid => {
+                        return reject_handshake(
+                            events,
+                            published,
+                            stop,
+                            ProtocolError::new(
+                                ProtocolErrorCode::ProofMismatch,
+                                "The attached terminal worker changed",
+                                false,
+                            ),
+                        );
+                    }
                 }
             }
             ServerMessage::Response { response } => {

@@ -15,10 +15,11 @@ use crate::{
 
 use super::{
     invalid,
-    items::{admit_person, now_ms, subject},
+    items::{act, admit_reviewer, now_ms, subject},
 };
 
-const NOT_THE_PERSON: &str = "Only the person can change the steward queue.";
+const NOT_A_REVIEWER: &str = "Only the person and agents with Full approvals can change the steward queue. \
+     Read it with `cagents work steward`, or ask the person.";
 
 /// Answers with the whole queue, as it is after the change asked for.
 pub(in crate::host) fn process(
@@ -38,27 +39,31 @@ pub(in crate::host) fn process(
             }
             // The board is asked before the admission below, as it can wait
             // for a project's first scan.
-            drop(admit_person(host, authority, NOT_THE_PERSON)?);
+            drop(admit_reviewer(host, authority, NOT_A_REVIEWER)?);
             let items = on_board(host, items).map_err(invalid)?;
-            let _admitted = admit_person(host, authority, NOT_THE_PERSON)?;
+            let (_admitted, by) = admit_reviewer(host, authority, NOT_A_REVIEWER)?;
             registry()
-                .mark_for_steward(&items, mode, now_ms())
+                .mark_for_steward(&items, mode, by.map(|agent| agent.session), now_ms())
                 .map_err(invalid)?;
         }
         Request::Move { id, before } => {
-            let _admitted = admit_person(host, authority, NOT_THE_PERSON)?;
-            registry()
+            let (_admitted, by) = admit_reviewer(host, authority, NOT_A_REVIEWER)?;
+            let act = act(by, "move_in_steward_queue", [id]);
+            let result = registry()
                 .move_in_steward_queue(id, before)
-                .map_err(invalid)?;
+                .map_err(invalid);
+            act.end_with(&result);
+            result?;
         }
         Request::Remove { ids } => {
             if ids.len() > MAX_ITEMS {
                 return Err(invalid(format!("Take at most {MAX_ITEMS} off at once")));
             }
-            let _admitted = admit_person(host, authority, NOT_THE_PERSON)?;
-            registry()
-                .remove_from_steward_queue(&ids)
-                .map_err(invalid)?;
+            let (_admitted, by) = admit_reviewer(host, authority, NOT_A_REVIEWER)?;
+            let act = act(by, "remove_from_steward_queue", ids.iter().copied());
+            let result = registry().remove_from_steward_queue(&ids).map_err(invalid);
+            act.end_with(&result);
+            result?;
         }
     }
     registry().steward_queue().map_err(invalid)

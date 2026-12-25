@@ -10,7 +10,7 @@
 //! which fills up and refuses the next one where it is made, so nothing goes
 //! missing between two that arrive.
 
-use std::{collections::VecDeque, time::Instant};
+use std::collections::VecDeque;
 
 use crossbeam_channel::{Receiver, TryRecvError};
 
@@ -129,6 +129,16 @@ impl Outbox {
 
     fn forget(&mut self, replaced: impl Fn(&ClientCommand) -> bool) {
         self.waiting.retain(|waiting| !replaced(waiting));
+    }
+
+    /// Drops what waits for the program that the terminal ran, and returns how
+    /// many things typed were among it.
+    pub(super) fn forget_input(&mut self) -> usize {
+        let typed = self.waiting.iter().filter(|waiting| waiting.is_typed());
+        let typed = typed.count();
+        self.forget(ClientCommand::is_input);
+        self.bytes = self.waiting.iter().map(ClientCommand::weight).sum();
+        typed
     }
 
     /// Has `command` go out after everything that waits. Of movements that
