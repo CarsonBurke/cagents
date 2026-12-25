@@ -7391,8 +7391,17 @@ fn frame<'a>(
     cache: cosmic::iced::runtime::user_interface::Cache,
     renderer: &mut cosmic::Renderer,
 ) -> Ui<'a> {
+    drawn(state.view(), cache, renderer)
+}
+
+/// Draws `view`, keeping what `cache` remembers of a press under way.
+fn drawn<'a>(
+    view: Element<'a, Action>,
+    cache: cosmic::iced::runtime::user_interface::Cache,
+    renderer: &mut cosmic::Renderer,
+) -> Ui<'a> {
     use cosmic::iced::{Size, mouse, runtime::UserInterface};
-    let mut ui = UserInterface::build(state.view(), Size::new(900.0, 700.0), cache, renderer);
+    let mut ui = UserInterface::build(view, Size::new(900.0, 700.0), cache, renderer);
     ui.draw(
         renderer,
         &cosmic::theme::active(),
@@ -7404,13 +7413,28 @@ fn frame<'a>(
 
 /// Where the control labelled `label` is drawn.
 fn bounds(ui: &Ui<'_>, label: &str) -> cosmic::iced::Rectangle {
+    bounds_among(ui, label, |_| true)
+}
+
+/// Where the button labelled `label` is drawn, whatever text reads the same.
+fn button_bounds(ui: &Ui<'_>, label: &str) -> cosmic::iced::Rectangle {
+    bounds_among(ui, label, |role| {
+        role == iced_accessibility::accesskit::Role::Button
+    })
+}
+
+fn bounds_among(
+    ui: &Ui<'_>,
+    label: &str,
+    wanted: impl Fn(iced_accessibility::accesskit::Role) -> bool,
+) -> cosmic::iced::Rectangle {
     use cosmic::iced::{Point, Rectangle, Size, mouse};
     let nodes = ui.a11y_nodes(mouse::Cursor::Unavailable);
     let rect = nodes
         .root()
         .iter()
         .chain(nodes.children())
-        .find(|node| node.node().label() == Some(label))
+        .find(|node| node.node().label() == Some(label) && wanted(node.node().role()))
         .unwrap_or_else(|| panic!("mounted control {label}"))
         .node()
         .bounds()
@@ -7502,6 +7526,92 @@ fn a_late_pause_does_not_reach_the_automation_that_replaced_its_own() {
         panic!("the automation shown can be paused")
     };
     assert_eq!((id, enabled), (second.id, false));
+}
+
+/// The question closes on the first of two presses, and the list comes back
+/// with another automation's row under the pointer.
+#[test]
+fn a_double_click_on_run_now_runs_once_and_selects_no_other_automation() {
+    use cosmic::iced::runtime::user_interface::Cache;
+    use cosmic::iced::{Event, Point, mouse};
+
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut cache = Cache::new();
+    let mut click = |state: &State, at: Point| {
+        let view = crate::interaction::window_input(state.view(), true);
+        let mut ui = drawn(view, std::mem::take(&mut cache), &mut renderer);
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[
+                Event::Mouse(mouse::Event::CursorMoved { position: at }),
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ],
+            mouse::Cursor::Available(at),
+            &mut renderer,
+            &mut cosmic::iced::advanced::clipboard::Null,
+            &mut messages,
+        );
+        cache = ui.into_cache();
+        messages
+    };
+    let mut measure = crate::ui_controls::accessibility_probe::headless_renderer();
+
+    let owner = automation();
+    let mut rows = list_refresh_rows(20);
+    rows.insert(0, owner.summary(None));
+    let mut state = State {
+        selected: Some(owner.clone()),
+        rows: rows.into(),
+        history_status: HistoryStatus::Loaded,
+        ..State::default()
+    };
+    state.update(Action::RunNow);
+    let at = button_bounds(&frame(&state, Cache::new(), &mut measure), "Run now").center();
+
+    let mut messages = click(&state, at);
+    assert!(
+        matches!(messages.as_slice(), [Action::Confirm(_)]),
+        "{messages:?}"
+    );
+    let Some(Effect::Request {
+        request: Request::RunNow { id, .. },
+        ..
+    }) = state.update(messages.remove(0))
+    else {
+        panic!("the first press runs it")
+    };
+    assert_eq!(id, owner.id);
+    // The daemon has answered before the second press, so rows take presses.
+    state.pending = None;
+    let under = {
+        let ui = frame(&state, Cache::new(), &mut measure);
+        state
+            .rows
+            .iter()
+            .filter(|row| row.id != owner.id)
+            .find(|row| bounds(&ui, &format!("Select automation {}", row.name)).contains(at))
+            .expect("another automation's row where the button was")
+            .id
+    };
+
+    let messages = click(&state, at);
+    assert!(
+        messages.is_empty(),
+        "the second press reached the list: {messages:?}"
+    );
+    assert_eq!(
+        state.selected.as_ref().map(|shown| shown.id),
+        Some(owner.id)
+    );
+
+    // A click of its own, there, chooses the row.
+    crate::interaction::outwait_double_click();
+    let messages = click(&state, at);
+    assert!(
+        matches!(messages.as_slice(), [Action::Select(id)] if *id == under),
+        "{messages:?}"
+    );
 }
 
 #[test]

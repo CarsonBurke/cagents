@@ -65,6 +65,10 @@ mod focus_report;
 pub use focus_report::{FocusedControl, focus_reported};
 mod reveal_start;
 pub use reveal_start::reveal_start;
+mod second_press;
+pub use second_press::closes_whole;
+#[cfg(test)]
+pub(crate) use second_press::outwait_double_click;
 mod keycap;
 pub use keycap::{CHORD_GAP, KeyChord, chords_caps, key_caps, key_hints, key_hints_height};
 mod rich_tip;
@@ -4019,6 +4023,31 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 return;
             }
         }
+        // Held until the press has been passed on.
+        let _press_under_way = if matches!(
+            self.kind,
+            Kind::NotesInput { .. } | Kind::WindowInput { .. }
+        ) && !shell.is_event_captured()
+        {
+            let verdict = second_press::judge(event, cursor, layout.bounds(), |question| {
+                second_press::asks(
+                    &mut self.content,
+                    &mut tree.children[0],
+                    layout,
+                    renderer,
+                    question,
+                )
+            });
+            match verdict {
+                second_press::Verdict::Stray => {
+                    shell.capture_event();
+                    return;
+                }
+                second_press::Verdict::Pass(under_way) => under_way,
+            }
+        } else {
+            None
+        };
         if matches!(self.kind, Kind::A11yTarget)
             && let Event::A11y(id, request) = event
         {

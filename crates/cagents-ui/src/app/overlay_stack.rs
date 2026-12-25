@@ -579,14 +579,50 @@ impl Cagents {
             if !self.is_modal_layer_open(layer) {
                 continue;
             }
-            if layer == ModalLayer::DirtyRepositoryClose {
-                return self.render_modal_layer(layer);
-            }
-            if let Some(view) = self.render_modal_layer(layer) {
-                return Some(view);
+            let view = self
+                .render_modal_layer(layer)
+                .map(|view| crate::interaction::closes_whole(self.modal_asks(layer), view));
+            if view.is_some() || layer == ModalLayer::DirtyRepositoryClose {
+                return view;
             }
         }
         None
+    }
+
+    /// Which question the open `layer` asks, for a double click that answers
+    /// it to answer no other: requests and closes ask in turn, each in the
+    /// last one's place.
+    fn modal_asks(&self, layer: ModalLayer) -> widget::Id {
+        widget::Id::new(match layer {
+            ModalLayer::AutomationApproval => format!(
+                "dialog.layer.{layer:?}.{:?}",
+                self.automation_approval_asking()
+            ),
+            ModalLayer::TransientWorkClose => format!(
+                "dialog.layer.{layer:?}.{}",
+                self.dialogs.automation_close_generation
+            ),
+            ModalLayer::ChatClose => format!(
+                "dialog.layer.{layer:?}.{:?}.{:?}",
+                self.chat_close_asking(),
+                self.chat_close_question()
+            ),
+            ModalLayer::TerminalClose => format!(
+                "dialog.layer.{layer:?}.{:?}",
+                self.terminal_close_state
+                    .intent
+                    .as_ref()
+                    .map(|intent| intent.card)
+            ),
+            ModalLayer::DirtyRepositoryClose => format!(
+                "dialog.layer.{layer:?}.{:?}",
+                self.dialogs
+                    .dirty_repository_close
+                    .as_ref()
+                    .map(|close| close.card)
+            ),
+            _ => format!("dialog.layer.{layer:?}"),
+        })
     }
 
     fn render_modal_layer(&self, layer: ModalLayer) -> Option<Element<'_, Message>> {
@@ -1140,6 +1176,90 @@ mod tests {
         app.settings_ui.reset_confirm = false;
         assert_eq!(app.top_modal(), Some(ModalLayer::Resume));
         assert!(app.form_dialog_on_top());
+    }
+
+    /// What a click at `at` in the window publishes while it shows `view`.
+    fn click(view: Element<'_, Message>, at: iced::Point) -> Vec<Message> {
+        use cosmic::iced::advanced::clipboard;
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use cosmic::iced::{Event, mouse};
+        let mut renderer = crate::app::tests::headless_renderer();
+        let mut ui = UserInterface::build(
+            view,
+            iced::Size::new(900.0, 700.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        let mut published = Vec::new();
+        let _ = ui.update(
+            &[
+                Event::Mouse(mouse::Event::CursorMoved { position: at }),
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ],
+            mouse::Cursor::Available(at),
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut published,
+        );
+        published
+    }
+
+    #[test]
+    fn a_double_click_that_closes_a_dialog_presses_nothing_under_it() {
+        let window = || {
+            crate::interaction::window_input(
+                widget::button::text("Under it")
+                    .width(Length::Fill)
+                    .on_press(Message::CancelDialog),
+                true,
+            )
+        };
+        let at = iced::Point::new(20.0, 16.0);
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        app.settings_ui.reset_confirm = true;
+        let mut published = click(app.modal_view().expect("the dialog"), at);
+        assert!(
+            matches!(published.as_slice(), [Message::CancelResetSettings]),
+            "{published:?}"
+        );
+        drop(app.update(published.remove(0)));
+        assert!(app.modal_view().is_none());
+
+        let published = click(window(), at);
+        assert!(published.is_empty(), "{published:?}");
+        // A press of its own works however soon it comes.
+        let published = click(window(), iced::Point::new(80.0, 16.0));
+        assert!(
+            matches!(published.as_slice(), [Message::CancelDialog]),
+            "{published:?}"
+        );
+    }
+
+    /// Editors with unsaved changes ask in turn, each in the last one's place.
+    #[test]
+    fn a_question_that_follows_another_is_told_from_it() {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let mut asks = |card| {
+            app.dialogs.dirty_repository_close = Some(DirtyRepositoryClose {
+                card,
+                remaining: VecDeque::new(),
+                intent: DirtyCloseIntent::SelectedChannels,
+                focused: DirtyCloseControl::Cancel,
+                restore_card: None,
+            });
+            app.modal_asks(ModalLayer::DirtyRepositoryClose)
+        };
+        let (first, next) = (CardId::new(), CardId::new());
+        let asked = asks(first);
+        assert_eq!(asked, asks(first));
+        assert_ne!(asked, asks(next));
+
+        // So does closing a window, about each kind of unsaved work in it.
+        let asked = app.modal_asks(ModalLayer::TransientWorkClose);
+        assert_eq!(asked, app.modal_asks(ModalLayer::TransientWorkClose));
+        app.dialogs.automation_close_generation += 1;
+        assert_ne!(asked, app.modal_asks(ModalLayer::TransientWorkClose));
     }
 
     #[test]
