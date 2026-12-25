@@ -957,7 +957,7 @@ fn stamped_shared_column_skips_rescans_when_unchanged_and_updates_incrementally(
     };
     let build_col = |descs: &Rc<Vec<Descriptor>>, stamp: DescriptorStamp| {
         let shared = Rc::clone(descs);
-        shared_column::<Message>(
+        observed_shared_column::<Message>(
             Rc::clone(descs),
             stamp,
             window.clone(),
@@ -965,6 +965,9 @@ fn stamped_shared_column_skips_rescans_when_unchanged_and_updates_incrementally(
                 let height = shared[index].estimate;
                 retained::kept(rev, move || widget::Space::new().height(height).into())
             },
+            || {},
+            None,
+            |_| {},
         )
     };
 
@@ -1096,7 +1099,7 @@ fn shared_column_evicts_trees_on_scroll_and_remounts_cleanly() {
     };
     let make = || {
         let built = built.clone();
-        shared_column::<Message>(
+        observed_shared_column::<Message>(
             Rc::clone(&descriptors),
             stamp,
             window.clone(),
@@ -1104,6 +1107,9 @@ fn shared_column_evicts_trees_on_scroll_and_remounts_cleanly() {
                 built.set(built.get() + 1);
                 widget::Space::new().height(20.0).width(Length::Fill).into()
             },
+            || {},
+            None,
+            |_| {},
         )
     };
     let limits = layout::Limits::new(Size::ZERO, Size::new(600.0, f32::INFINITY));
