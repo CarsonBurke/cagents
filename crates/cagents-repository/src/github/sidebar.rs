@@ -569,7 +569,17 @@ impl<E: ProcessExecutor> GitHubService<E> {
         let at = Instant::now();
         let at_unix_ms = unix_ms();
         let (mut pull_requests, history) = self.sidebar_pages(repository, limit, cancellation)?;
+        // By GitHub's summary alone: a check still running over a replaced one
+        // is remembered for a while, so listing again sooner shows no more.
         let settling = checks_settling(&pull_requests);
+        // An open row GitHub calls failing has its checks listed, in a short
+        // read of their own, since that can be over one a later run replaced.
+        self.list_failing_checks(
+            repository,
+            &mut pull_requests,
+            REFRESH_CHECKS_WAIT,
+            cancellation,
+        );
         append_recent_history(&mut pull_requests, history);
         // Read as another account than it would be kept for.
         let switched = crate::github_status::credential_fingerprint().ok() != validator.key.0;
@@ -637,11 +647,9 @@ impl<E: ProcessExecutor> GitHubService<E> {
     /// connection of at most a hundred nodes, so at the sidebar's limit the
     /// pair costs the single point either did alone. One request also fails
     /// as one, so an error in either page shows neither.
-    /// Only an open row GitHub calls failing has its checks listed here, in a
-    /// short second request, since that can be over one a later run replaced.
-    /// The rest are loaded by the inspector when the person opens the pull
-    /// request, and history rows, which also hold open ones, must not replace
-    /// the open page's.
+    /// Check details are loaded by the inspector when the person opens the
+    /// pull request, and history rows, which also hold open ones, must not
+    /// replace the open page's.
     pub fn sidebar_pages(
         &self,
         repository: &GitHubRepoKey,
@@ -672,9 +680,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 .map(|node| decode_browser_pull_request(node, repository))
                 .collect::<Result<Vec<_>, _>>()
         };
-        let (mut open, history) = (page("open")?, page("history")?);
-        self.list_failing_checks(repository, &mut open, REFRESH_CHECKS_WAIT, cancellation);
-        Ok((open, history))
+        Ok((page("open")?, page("history")?))
     }
 }
 
@@ -789,6 +795,45 @@ mod tests {
                         .into(),
                 );
             }
+            if arguments
+                .iter()
+                .any(|argument| argument.starts_with("query=query CagentsNumbered("))
+            {
+                self.calls.lock().unwrap().push("checks");
+                // A cancelled check whose replacement is still running.
+                let run = |status: &str, conclusion: Option<&str>, minute: u8| {
+                    serde_json::json!({
+                        "__typename": "CheckRun", "name": "test", "status": status,
+                        "conclusion": conclusion, "detailsUrl": null,
+                        "startedAt": format!("2026-01-01T00:0{minute}:00Z"),
+                        "completedAt": null,
+                        "checkSuite": {"workflowRun": {
+                            "event": "push", "workflow": {"name": "CI"},
+                        }},
+                    })
+                };
+                let body = serde_json::json!({"data": {"repository": {"p0": {
+                    "__typename": "PullRequest",
+                    "number": 1, "title": "t", "state": "OPEN", "isDraft": false,
+                    "headRefName": "b", "headRefOid": "a", "baseRefName": "main",
+                    "updatedAt": "2026-01-01T00:00:00Z",
+                    "url": format!("https://github.com/{}/repo/pull/1", self.owner),
+                    "headRepository": {"name": "repo", "owner": {"login": self.owner}},
+                    "mergeStateStatus": "UNSTABLE",
+                    "commits": {"nodes": [{"commit": {"statusCheckRollup": {
+                        "state": "FAILURE",
+                        "contexts": {
+                            "totalCount": 2,
+                            "nodes": [
+                                run("COMPLETED", Some("CANCELLED"), 1),
+                                run("IN_PROGRESS", None, 2),
+                            ],
+                            "pageInfo": {"hasNextPage": false, "endCursor": null},
+                        },
+                    }}}]},
+                }}}});
+                return output(true, body.to_string());
+            }
             if arguments.iter().any(|argument| argument == "graphql") {
                 self.calls.lock().unwrap().push("listing");
                 let open = serde_json::json!([{
@@ -899,6 +944,33 @@ mod tests {
             .sidebar_listing(&repository, validator, 50, &cancellation)
             .unwrap();
         assert!(!lock(&LISTINGS).read.contains_key(&other));
+    }
+
+    /// GitHub's summary of a replaced check stays failing while its
+    /// replacement runs, so listing again on every poll would say no more.
+    #[test]
+    fn a_running_replacement_of_a_cancelled_check_does_not_list_the_sidebar_again() {
+        let forge = Forge::owned_by("sidebar-replaced");
+        *forge.checks.lock().unwrap() = "FAILURE";
+        let service = GitHubService::new("gh", forge.clone());
+        let repository =
+            GitHubRepoKey::new("github.com", None, "sidebar-replaced", "repo").unwrap();
+        let cancellation = CancellationToken::new();
+        let read = |reuse| {
+            let listed = match service.sidebar_probe(&repository, reuse, &cancellation) {
+                SidebarProbe::Unchanged(listed) => listed,
+                SidebarProbe::Read(validator) => service
+                    .sidebar_listing(&repository, validator, 50, &cancellation)
+                    .unwrap(),
+            };
+            assert_eq!(
+                listed.pull_requests[0].check_outcome(),
+                Some(crate::work::CheckOutcome::Pending)
+            );
+            std::mem::take(&mut *forge.calls.lock().unwrap())
+        };
+        assert_eq!(read(false), ["probe", "listing", "checks"]);
+        assert_eq!(read(true), ["probe"]);
     }
 
     /// The probe answered within a signed-in account's limit proves gh

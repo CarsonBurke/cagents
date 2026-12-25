@@ -780,27 +780,42 @@ fn a_cancelled_check_counts_until_a_later_run_replaces_it() {
         ]),
         ["SUCCESS", "CANCELLED"]
     );
-    // Nor does one that finished before it was cancelled replace it, or one
-    // for another event; one cancelled while queued may have the later start.
-    let run = |state: &str, event: &str, started: &str, completed: &str| {
+    // Their links number the runs, whatever their times say: one cancelled
+    // while queued may have the later start, and an older run can outlast it.
+    let run = |id: &str, state: &str, event: &str, started: &str| {
+        let running = state.is_empty();
         serde_json::from_value::<PullRequestCheckRollup>(serde_json::json!({
-            "__typename": "CheckRun", "name": "test", "status": "COMPLETED",
-            "conclusion": state, "startedAt": started, "completedAt": completed,
+            "__typename": "CheckRun", "name": "test",
+            "status": if running { "IN_PROGRESS" } else { "COMPLETED" },
+            "conclusion": state, "startedAt": started,
+            "completedAt": (!running).then_some("2026-12-01T10:09:00Z"),
+            "detailsUrl": format!("https://github.com/actions/runs/{id}"),
             "workflowName": "CI", "event": event,
         }))
         .unwrap()
     };
     let mut listed = fixture_pull_request(7);
-    for (passed, left) in [
-        (run("SUCCESS", "push", early, "2026-12-01T10:09:00Z"), 1),
-        (run("SUCCESS", "push", early, "2026-12-01T10:04:00Z"), 2),
+    for (other, left) in [
+        (run("actions/runs/10/job/4", "SUCCESS", "push", early), 1),
+        (run("actions/runs/9/job/6", "SUCCESS", "push", early), 1),
+        (run("actions/runs/8/job/3", "SUCCESS", "push", late), 2),
+        (run("actions/runs/8/job/3", "", "push", late), 2),
         (
-            run("SUCCESS", "pull_request", early, "2026-12-01T10:09:00Z"),
+            run("actions/runs/10/job/6", "SUCCESS", "pull_request", late),
             2,
         ),
+        // Without both numbers they go by when they started.
+        (run("elsewhere", "SUCCESS", "push", late), 1),
+        (run("elsewhere", "SUCCESS", "push", early), 2),
     ] {
-        listed.status_check_rollup = Some(vec![run("CANCELLED", "push", late, late), passed]);
-        assert_eq!(listed.check_summaries().len(), left);
+        let cancelled = run(
+            "actions/runs/9/job/5",
+            "CANCELLED",
+            "push",
+            "2026-12-01T10:02:00Z",
+        );
+        listed.status_check_rollup = Some(vec![cancelled, other.clone()]);
+        assert_eq!(listed.check_summaries().len(), left, "{other:?}");
     }
     // One that failed counts, whatever ran after it.
     assert_eq!(

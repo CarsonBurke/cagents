@@ -205,7 +205,8 @@ fn the_fixture_forge_answers_with_a_seeded_pull_request() {
         {"__typename":"StatusContext","context":"ci","state":"FAILURE"}
     ]);
     std::fs::write(&forge.seed, seeded_checks.to_string()).unwrap();
-    let (failing, history) = service.sidebar_pages(&key, 50, &cancellation).unwrap();
+    let (mut failing, history) = service.sidebar_pages(&key, 50, &cancellation).unwrap();
+    service.list_failing_checks(&key, &mut failing, REFRESH_CHECKS_WAIT, &cancellation);
     assert_eq!(failing[0].check_summaries()[0].state.0, "FAILURE");
     assert!(history[0].check_summaries().is_empty());
     // A failing row lists its checks, less one a later run of it replaced.
@@ -219,7 +220,8 @@ fn the_fixture_forge_answers_with_a_seeded_pull_request() {
     };
     replaced[0]["statusCheckRollup"] = serde_json::json!([run("CANCELLED", 1), run("SUCCESS", 5)]);
     std::fs::write(&forge.seed, replaced.to_string()).unwrap();
-    let (passing, _) = service.sidebar_pages(&key, 50, &cancellation).unwrap();
+    let (mut passing, _) = service.sidebar_pages(&key, 50, &cancellation).unwrap();
+    service.list_failing_checks(&key, &mut passing, REFRESH_CHECKS_WAIT, &cancellation);
     assert_eq!(
         passing[0].check_outcome(),
         Some(crate::work::CheckOutcome::Passing)

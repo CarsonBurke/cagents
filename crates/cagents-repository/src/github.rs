@@ -562,13 +562,13 @@ impl PullRequestCheck {
     /// nothing in its place. Nor does a run for another event, such as a push,
     /// stand for a pull request's: each can check different things.
     fn replaces(&self, cancelled: &Self) -> bool {
-        // GitHub writes every time in UTC, so their text orders them. A run
-        // still to finish is the later one, and may have no start yet. The
-        // rest go by when they finished: a job cancelled while it was queued
-        // can be given a start after its replacement's.
-        let later = match (&self.completed_at, &cancelled.completed_at) {
-            (Some(finished), Some(cancelled)) => finished > cancelled,
-            _ => self.started_at > cancelled.started_at,
+        // When they finished doesn't order them: an older run can outlast a
+        // newer one that was cancelled.
+        let later = match (self.run_and_job(), cancelled.run_and_job()) {
+            (Some(run), Some(cancelled)) => run > cancelled,
+            // GitHub writes every time in UTC, so their text orders them. One
+            // still to finish may have no start yet.
+            _ => self.bucket.0 == "pending" || self.started_at > cancelled.started_at,
         };
         cancelled.state.0 == "CANCELLED"
             && !matches!(self.state.0.as_str(), "CANCELLED" | "SKIPPED")
@@ -576,7 +576,18 @@ impl PullRequestCheck {
             && self.workflow == cancelled.workflow
             && self.event == cancelled.event
             && self.name == cancelled.name
-            && (self.bucket.0 == "pending" || later)
+            && later
+    }
+
+    /// The Actions run and job its link names. GitHub numbers both as it makes
+    /// them, so a later run has the higher pair, as has a job run again.
+    fn run_and_job(&self) -> Option<(u64, u64)> {
+        // After the owner and the repository, which can have any name.
+        let path = self.link.path_segments()?.skip(2).collect::<Vec<_>>();
+        let ["actions", "runs", run, "job", job] = path[..] else {
+            return None;
+        };
+        Some((run.parse().ok()?, job.parse().ok()?))
     }
 
     /// The check's actual state. gh's coarse buckets treat cancellation as
@@ -2659,6 +2670,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             {
                 polling::failed(&repository.authority(), &GitHubError::RateLimited { limit });
             }
+            polling::observed(&repository.authority(), headers);
             Ok(output)
         } else if output.exit_code == Some(4) {
             Err(GitHubError::AuthenticationRequired {

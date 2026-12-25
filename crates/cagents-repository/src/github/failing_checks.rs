@@ -4,7 +4,9 @@
 //! answer stays `FAILURE` over a cancelled check that a later run replaced.
 //! Only the checks themselves tell that from a failure, so the open rows
 //! GitHub calls failing have theirs listed in a short read of their own.
+use super::repo_cache::{CachedNumbered, CachedNumberedValue};
 use super::*;
+use std::thread;
 
 /// How long a page or search someone is waiting to see waits for these
 /// checks, however many requests they take and however long those wait for
@@ -15,11 +17,24 @@ pub const REFRESH_CHECKS_WAIT: Duration = Duration::from_secs(3);
 /// Rows read for one listing, two requests' worth. The rest stay failing.
 const ROWS: usize = 2 * PULL_REQUEST_CHECKS_BATCH;
 
+/// How long a pull request's listed checks are shown before they are asked for
+/// again, in seconds. A failing one can only be replaced; any other answer
+/// can still become a failure, which GitHub's summary wouldn't show.
+const FAILING_FRESH_SECS: u64 = 5 * 60;
+const OTHER_FRESH_SECS: u64 = 2 * 60;
+/// How soon a read that failed is tried again.
+const RETRY_SECS: u64 = 60;
+/// How long the last answer is shown while no newer one can be had.
+const KEPT_SECS: u64 = 15 * 60;
+
 impl<E: ProcessExecutor> GitHubService<E> {
     /// Lists the checks of each open pull request here that GitHub only calls
-    /// failing. One whose checks can't be read within `wait`, or don't account
-    /// for what GitHub says, stays as it was, so this never fails what it is
-    /// for.
+    /// failing. The answers are shared between processes for a few minutes,
+    /// by head commit, and only those not remembered are asked for, unless
+    /// little of the quota is left. One whose checks can't be read within
+    /// `wait` keeps its last answer for that commit. Without one, or when they
+    /// don't account for what GitHub says, it stays as it was, so this never
+    /// fails what it is for.
     pub fn list_failing_checks<'a>(
         &self,
         repository: &GitHubRepoKey,
@@ -35,17 +50,67 @@ impl<E: ProcessExecutor> GitHubService<E> {
         if rows.is_empty() {
             return;
         }
-        let numbers = rows.iter().map(|row| row.number).collect::<Vec<_>>();
-        let (answers, failure) = within(wait, cancellation, |bounded| {
-            // A request that timed out would count against the host and hold
-            // back other reads, so each is given longer than all of them have.
-            self.view_numbered_with_checks(repository, &numbers, wait * 2, bounded)
-        });
-        if let Some(error) = failure {
-            tracing::debug!(target: "cagents::github::failing_checks", %error, "failing checks could not be listed");
+        let shared =
+            polling::shared_root().zip(crate::github_status::credential_fingerprint().ok());
+        let now = polling::now();
+        let mut remembered = match &shared {
+            Some((root, credential)) => {
+                let keys = rows
+                    .iter()
+                    .map(|row| fingerprint(credential, repository, row))
+                    .collect::<Vec<_>>();
+                repo_cache::lookup_numbered_batch(root, &keys, now)
+            }
+            None => vec![None; rows.len()],
+        };
+        let asked = (0..rows.len())
+            .filter(|&index| {
+                !remembered[index]
+                    .as_ref()
+                    .is_some_and(|entry| is_fresh(entry, now))
+            })
+            .collect::<Vec<_>>();
+        if !asked.is_empty() && !polling::runs_low(&repository.authority()) {
+            let numbers = asked
+                .iter()
+                .map(|&index| rows[index].number)
+                .collect::<Vec<_>>();
+            let (answers, failure) = within(wait, cancellation, |bounded| {
+                // A request that timed out would count against the host and hold
+                // back other reads, so each is given longer than all of them have.
+                self.view_numbered_with_checks(repository, &numbers, wait * 2, bounded)
+            });
+            if let Some(error) = failure {
+                tracing::debug!(target: "cagents::github::failing_checks", %error, "failing checks could not be listed");
+            }
+            let now = polling::now();
+            let mut updates = Vec::new();
+            for (&index, answer) in asked.iter().zip(answers) {
+                let entry = match answer {
+                    Numbered::PullRequest(listed) => CachedNumbered {
+                        recorded_at: now,
+                        expires_at: now.saturating_add(KEPT_SECS),
+                        value: CachedNumberedValue::PullRequest(listed),
+                    },
+                    _ => missed(remembered[index].take(), rows[index], now),
+                };
+                if let (Some((_, credential)), Some(listed)) = (&shared, listed(&entry)) {
+                    updates.push((fingerprint(credential, repository, listed), entry.clone()));
+                }
+                remembered[index] = Some(entry);
+            }
+            // A read its caller ended says nothing of GitHub.
+            if let Some((root, _)) = &shared
+                && !cancellation.is_cancelled()
+            {
+                let _ = repo_cache::record_numbered_batch(root, updates, now);
+            }
         }
-        for (row, answer) in rows.into_iter().zip(answers) {
-            if let Numbered::PullRequest(listed) = answer
+        for (row, entry) in rows.into_iter().zip(remembered) {
+            if let Some(CachedNumbered {
+                value: CachedNumberedValue::PullRequest(listed),
+                ..
+            }) = entry
                 && listed.head_ref_oid == row.head_ref_oid
                 && accounts_for_its_state(&listed)
             {
@@ -57,6 +122,49 @@ impl<E: ProcessExecutor> GitHubService<E> {
             }
         }
     }
+}
+
+/// Where a pull request's listed checks are remembered.
+fn fingerprint(credential: &str, repository: &GitHubRepoKey, listed: &PullRequest) -> String {
+    repo_cache::listed_checks_fingerprint(
+        credential,
+        repository,
+        listed.number,
+        &listed.head_ref_oid,
+    )
+}
+
+fn listed(entry: &CachedNumbered) -> Option<&PullRequest> {
+    match &entry.value {
+        CachedNumberedValue::PullRequest(listed) => Some(listed.as_ref()),
+        CachedNumberedValue::Issue(_) | CachedNumberedValue::Missing => None,
+    }
+}
+
+fn fresh_secs(listed: &PullRequest) -> u64 {
+    if listed.check_outcome() == Some(crate::work::CheckOutcome::Failing) {
+        FAILING_FRESH_SECS
+    } else {
+        OTHER_FRESH_SECS
+    }
+}
+
+fn is_fresh(entry: &CachedNumbered, now: u64) -> bool {
+    listed(entry).is_some_and(|listed| now.saturating_sub(entry.recorded_at) < fresh_secs(listed))
+}
+
+/// What is remembered of a `row` whose read failed: its last answer, for no
+/// longer than that was to be kept, or that it has none. Either is dated so
+/// that it is asked for again after [`RETRY_SECS`].
+fn missed(last: Option<CachedNumbered>, row: &PullRequest, now: u64) -> CachedNumbered {
+    let retry_at = now.saturating_add(RETRY_SECS);
+    let mut kept = last.unwrap_or_else(|| CachedNumbered {
+        recorded_at: now,
+        expires_at: retry_at,
+        value: CachedNumberedValue::PullRequest(Box::new(row.clone())),
+    });
+    kept.recorded_at = retry_at.saturating_sub(listed(&kept).map_or(0, fresh_secs));
+    kept
 }
 
 /// Whether all a row says of its checks is that GitHub calls them failing.
@@ -115,6 +223,8 @@ mod tests {
     /// Answers each number asked with its checks, by `answer`.
     struct Forge<F> {
         asked: Mutex<Vec<Vec<u64>>>,
+        /// The headers before each answer.
+        head: String,
         answer: F,
     }
 
@@ -147,9 +257,8 @@ mod tests {
                 exit_code: Some(i32::from(nodes.is_none())),
                 signal: None,
                 stdout: nodes.map_or_else(Vec::new, |nodes| {
-                    serde_json::json!({"data": {"repository": nodes}})
-                        .to_string()
-                        .into_bytes()
+                    let body = serde_json::json!({"data": {"repository": nodes}});
+                    format!("{}{body}", self.head).into_bytes()
                 }),
                 stderr: Vec::new(),
             })
@@ -212,7 +321,20 @@ mod tests {
     /// `rows` once their failing checks were asked for, and what was asked.
     fn read<F>(
         repository: &GitHubRepoKey,
+        rows: Vec<PullRequest>,
+        answer: F,
+    ) -> (Vec<PullRequest>, Vec<Vec<u64>>)
+    where
+        F: Fn(u64) -> Option<serde_json::Value> + Send + Sync,
+    {
+        read_with_head(repository, rows, "", answer)
+    }
+
+    /// As [`read`], where each answer comes after the headers in `head`.
+    fn read_with_head<F>(
+        repository: &GitHubRepoKey,
         mut rows: Vec<PullRequest>,
+        head: &str,
         answer: F,
     ) -> (Vec<PullRequest>, Vec<Vec<u64>>)
     where
@@ -220,6 +342,7 @@ mod tests {
     {
         let forge = Arc::new(Forge {
             asked: Mutex::default(),
+            head: head.to_owned(),
             answer,
         });
         GitHubService::new("gh", forge.clone()).list_failing_checks(
@@ -333,6 +456,135 @@ mod tests {
             .filter(|row| row.check_outcome() == Some(CheckOutcome::Passing))
             .count();
         assert_eq!(passing, 20);
+    }
+
+    /// A cache shared by the reads of one test, each as another window's.
+    struct SharedCache {
+        directory: tempfile::TempDir,
+        previous: Option<PathBuf>,
+    }
+
+    impl SharedCache {
+        fn new() -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let previous = polling::set_test_shared_root(Some(directory.path().join("gh-cache")));
+            Self {
+                directory,
+                previous,
+            }
+        }
+
+        /// Makes everything remembered `seconds` older.
+        fn age(&self, seconds: u64) {
+            let path = self.directory.path().join("gh-cache/numbered-items.json");
+            let mut cache: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            for entry in cache["entries"].as_object_mut().unwrap().values_mut() {
+                for field in ["recorded_at", "expires_at"] {
+                    entry[field] = (entry[field].as_u64().unwrap() - seconds).into();
+                }
+            }
+            std::fs::write(&path, cache.to_string()).unwrap();
+        }
+    }
+
+    impl Drop for SharedCache {
+        fn drop(&mut self) {
+            polling::set_test_shared_root(self.previous.take());
+        }
+    }
+
+    #[test]
+    fn listed_checks_are_remembered_between_windows_by_head() {
+        let cache = SharedCache::new();
+        let repository = repository("remembered-checks");
+        let head = "a".repeat(40);
+        let answer = |number| {
+            // The first was replaced, the second failed.
+            let last = if number == 1 { "SUCCESS" } else { "FAILURE" };
+            Some(listed(
+                &repository,
+                number,
+                &head,
+                &[("CANCELLED", 1), (last, 5)],
+            ))
+        };
+        let rows = vec![
+            row(&repository, 1, "FAILURE"),
+            row(&repository, 2, "FAILURE"),
+        ];
+        let outcomes = |rows: &[PullRequest]| {
+            rows.iter()
+                .map(|row| row.check_outcome().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let expected = [CheckOutcome::Passing, CheckOutcome::Failing];
+        let (first, asked) = read(&repository, rows.clone(), answer);
+        assert_eq!(
+            (outcomes(&first), asked),
+            (expected.to_vec(), vec![vec![1, 2]])
+        );
+        let (again, asked) = read(&repository, rows.clone(), answer);
+        assert_eq!(again, first);
+        assert!(asked.is_empty());
+        // One that no longer fails can fail unseen, so it is asked for sooner.
+        cache.age(OTHER_FRESH_SECS);
+        let (_, asked) = read(&repository, rows.clone(), answer);
+        assert_eq!(asked, [[1]]);
+        cache.age(FAILING_FRESH_SECS - OTHER_FRESH_SECS);
+        let (_, asked) = read(&repository, rows.clone(), answer);
+        assert_eq!(asked, [[1, 2]]);
+        // Another commit's checks are its own.
+        let mut pushed = rows;
+        pushed[1].head_ref_oid = "b".repeat(40);
+        let (_, asked) = read(&repository, pushed, answer);
+        assert_eq!(asked, [[2]]);
+    }
+
+    #[test]
+    fn a_missed_read_keeps_the_last_answer_for_a_while() {
+        let cache = SharedCache::new();
+        let repository = repository("missed-checks");
+        let head = "a".repeat(40);
+        let failing = row(&repository, 7, "FAILURE");
+        let (passing, _) = read(&repository, vec![failing.clone()], |number| {
+            Some(listed(
+                &repository,
+                number,
+                &head,
+                &[("CANCELLED", 1), ("SUCCESS", 5)],
+            ))
+        });
+        assert_eq!(passing[0].check_outcome(), Some(CheckOutcome::Passing));
+        let miss = || read(&repository, vec![failing.clone()], |_| None);
+        cache.age(OTHER_FRESH_SECS);
+        assert_eq!(miss(), (passing.clone(), vec![vec![7]]));
+        // It isn't asked for on every listing until GitHub answers.
+        assert_eq!(miss(), (passing.clone(), vec![]));
+        cache.age(RETRY_SECS);
+        assert_eq!(miss(), (passing, vec![vec![7]]));
+        // Too old to trust, it is as GitHub calls it.
+        cache.age(KEPT_SECS);
+        assert_eq!(miss(), (vec![failing.clone()], vec![vec![7]]));
+        assert_eq!(miss(), (vec![failing.clone()], vec![]));
+    }
+
+    #[test]
+    fn little_quota_left_asks_for_no_checks() {
+        let repository = repository("low-quota");
+        let head = "a".repeat(40);
+        let reset = polling::now() + 600;
+        for (remaining, asks) in [(1000, true), (999, true), (998, false)] {
+            let (_, asked) = read_with_head(
+                &repository,
+                vec![row(&repository, 7, "FAILURE")],
+                &format!(
+                    "HTTP/2.0 200 OK\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: {remaining}\r\nX-RateLimit-Reset: {reset}\r\n\r\n"
+                ),
+                |number| Some(listed(&repository, number, &head, &[("CANCELLED", 1)])),
+            );
+            assert_eq!(!asked.is_empty(), asks, "{remaining}");
+        }
     }
 
     /// Answers nothing until it is cancelled.
