@@ -1,12 +1,22 @@
 //! What a person can do about a refusal that Git words for a terminal, where
 //! it could ask or be tried again by hand.
 
+use std::{
+    fs,
+    path::Path,
+    time::{Duration, SystemTime},
+};
+
 use crate::process::{ProcessFailure, ProcessFailureKind};
 #[cfg(any(feature = "ui", feature = "host"))]
 use crate::{
     process::shell_quote,
     repository::{Oid, PushTarget, ValidatedBranchName, ValidationError},
 };
+
+/// A lock file at least this old is reported with its age so a person can tell
+/// it is likely left behind rather than held by a command in flight.
+const OLD_LOCK_AGE: Duration = Duration::from_secs(2 * 60 * 60);
 
 const NOT_ALLOWED: &str = "The account Git signs in with can’t write to this project. If the project is yours, sign Git in again with an account or token that can write to it. If not, ask its owner for access, or push to a fork.";
 
@@ -40,14 +50,61 @@ fn is_verdict(line: &str) -> bool {
 
 /// A lock file that was there already: another command's, or left behind.
 fn locked(lines: &[String]) -> Option<String> {
+    locked_at(lines, SystemTime::now())
+}
+
+fn locked_at(lines: &[String], now: SystemTime) -> Option<String> {
     let lock = lines
         .iter()
         .rev()
         .take_while(|line| is_verdict(line) || follows_lock(line))
         .find_map(|line| lock_file(line))?;
-    Some(format!(
-        "Another Git command is at work in this repository. Try again in a moment. If nothing is running, one that crashed left its lock behind: delete {lock}, then try again."
-    ))
+    Some(match old_lock_age(&lock, now) {
+        Some(age) => format!(
+            "Git lock {lock} is {age}. Check whether another Git command or commit editor is \
+             still running in this repository; if nothing is, delete {lock}, then try again."
+        ),
+        None => format!(
+            "Another Git command is at work in this repository. Try again in a moment. If nothing \
+             is running, one that crashed left its lock behind: delete {lock}, then try again."
+        ),
+    })
+}
+
+/// How old `lock` is when it is an existing regular file at an absolute path
+/// that is at least [`OLD_LOCK_AGE`] old.
+fn old_lock_age(lock: &str, now: SystemTime) -> Option<String> {
+    if crate::device::is_remote() {
+        return None;
+    }
+    let path = Path::new(lock);
+    if !path.is_absolute() {
+        return None;
+    }
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let modified = metadata.modified().ok()?;
+    let elapsed = now.duration_since(modified).ok()?;
+    format_old_lock_age(elapsed)
+}
+
+fn format_old_lock_age(elapsed: Duration) -> Option<String> {
+    if elapsed < OLD_LOCK_AGE {
+        return None;
+    }
+    let hours = elapsed.as_secs() / 3_600;
+    if hours < 24 {
+        Some(format!("about {hours} hours old"))
+    } else {
+        let days = hours / 24;
+        if days == 1 {
+            Some("about 1 day old".to_owned())
+        } else {
+            Some(format!("about {days} days old"))
+        }
+    }
 }
 
 /// Whether Git prints `line` after saying what is locked: its advice, which
@@ -529,6 +586,100 @@ mod tests {
                 "Host key verification failed.\nfatal: Could not read from remote repository."
             )),
             None
+        );
+    }
+
+    #[test]
+    fn hours_old_lock_names_file_age_and_what_to_check() {
+        let directory = tempfile::tempdir().unwrap();
+        let old = directory.path().join("index.lock");
+        let file = fs::File::create(&old).unwrap();
+        let now = SystemTime::now();
+        file.set_modified(now - Duration::from_secs(6 * 3_600 + 60))
+            .unwrap();
+        let said = format!(
+            "fatal: Unable to create '{}': File exists.\n\n\
+             Another git process seems to be running in this repository",
+            old.display()
+        );
+        let text = remedy(&said).expect("hours-old lock remedy");
+        assert!(text.contains(&old.display().to_string()), "{text}");
+        assert!(text.contains("about 6 hours old"), "{text}");
+        assert!(text.contains("Check whether another Git command"), "{text}");
+        assert!(
+            text.contains(&format!("delete {}, ", old.display())),
+            "{text}"
+        );
+
+        // A fresh lock must not falsely claim to be hours old.
+        let fresh = directory.path().join("config.lock");
+        fs::File::create(&fresh).unwrap();
+        let fresh_text = remedy(&format!(
+            "fatal: Unable to create '{}': File exists.",
+            fresh.display()
+        ))
+        .expect("fresh lock remedy");
+        assert!(
+            fresh_text.starts_with("Another Git command is at work in this repository."),
+            "{fresh_text}"
+        );
+        assert!(!fresh_text.contains("hours old"), "{fresh_text}");
+
+        // A future modification time fails closed to the ordinary message.
+        let future = directory.path().join("packed-refs.lock");
+        fs::File::create(&future)
+            .unwrap()
+            .set_modified(now + Duration::from_secs(3_600))
+            .unwrap();
+        let future_text = remedy(&format!(
+            "fatal: Unable to create '{}': File exists.",
+            future.display()
+        ))
+        .expect("future lock remedy");
+        assert!(
+            future_text.starts_with("Another Git command is at work in this repository."),
+            "{future_text}"
+        );
+
+        // A symlink is not followed when checking lock age.
+        let link = directory.path().join("HEAD.lock");
+        std::os::unix::fs::symlink(&old, &link).unwrap();
+        let link_text = remedy(&format!(
+            "fatal: Unable to create '{}': File exists.",
+            link.display()
+        ))
+        .expect("symlink lock remedy");
+        assert!(
+            link_text.starts_with("Another Git command is at work in this repository."),
+            "{link_text}"
+        );
+    }
+
+    #[test]
+    fn old_lock_age_formats_hours_and_days_at_boundaries() {
+        assert_eq!(
+            format_old_lock_age(Duration::from_secs(2 * 3_600 - 1)),
+            None
+        );
+        assert_eq!(
+            format_old_lock_age(Duration::from_secs(2 * 3_600)),
+            Some("about 2 hours old".to_owned())
+        );
+        assert_eq!(
+            format_old_lock_age(Duration::from_secs(23 * 3_600 + 3_599)),
+            Some("about 23 hours old".to_owned())
+        );
+        assert_eq!(
+            format_old_lock_age(Duration::from_secs(24 * 3_600)),
+            Some("about 1 day old".to_owned())
+        );
+        assert_eq!(
+            format_old_lock_age(Duration::from_secs(47 * 3_600)),
+            Some("about 1 day old".to_owned())
+        );
+        assert_eq!(
+            format_old_lock_age(Duration::from_secs(48 * 3_600)),
+            Some("about 2 days old".to_owned())
         );
     }
 }
