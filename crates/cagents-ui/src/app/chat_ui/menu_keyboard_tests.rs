@@ -741,8 +741,9 @@ fn opening_permissions_with_shortcut_focuses_the_first_option_and_reaches_close(
     for (provider, first_mode) in [
         (Provider::Codex, "readOnly"),
         (Provider::Claude, "manual"),
+        // A draft that already reports its mode opens on that mode.
         (Provider::Antigravity, "default"),
-        (Provider::Muse, "manual"),
+        (Provider::Muse, "auto"),
     ] {
         let mut app = context_inspector_test_app(false);
         let card = draft_chat_for_provider(&mut app, provider);
@@ -766,7 +767,7 @@ fn opening_permissions_with_shortcut_focuses_the_first_option_and_reaches_close(
             .iter()
             .position(|id| *id == first)
             .expect("the first mode is in the ring");
-        assert!(ring.contains(&close), "Close stays in the traversal ring");
+        assert_eq!(ring.first(), Some(&close), "Close heads the traversal ring");
 
         let mut visited_tab = Vec::with_capacity(ring.len());
         for _ in 0..ring.len() {
@@ -794,10 +795,12 @@ fn opening_permissions_with_shortcut_focuses_the_first_option_and_reaches_close(
             .collect();
         assert_eq!(visited_back, expected_backward, "Shift+Tab ({provider:?})");
 
-        window.press(Named::ArrowUp);
+        for _ in 0..start {
+            window.press(Named::ArrowUp);
+        }
         assert_eq!(window.focused(), Some(close.clone()), "{provider:?}");
         window.press(Named::ArrowDown);
-        assert_eq!(window.focused(), Some(first.clone()), "{provider:?}");
+        assert_eq!(window.focused(), Some(ring[1].clone()), "{provider:?}");
 
         window.press(Named::Escape);
         assert!(!chat_runtime(window.app, card).permission_picker);
@@ -954,6 +957,57 @@ fn opening_permissions_skips_close_across_tabs_approvals_unlisted_modes_and_clic
         assert_eq!(window.focused(), Some(workspace_write));
         window.press(Named::Home);
         assert_eq!(window.focused(), Some(read_only));
+        window.press(Named::Escape);
+        assert!(!chat_runtime(window.app, card).permission_picker);
+        assert_eq!(window.focused(), Some(composer));
+    }
+
+    // 5. Between turns, with modes choosable and an approval pending above
+    // them, Home goes to the top of the list (the approval), not down to the
+    // first mode.
+    {
+        let mut app = context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Codex, Some("session"));
+        drop(app.workspace.resize_viewport(1600.0));
+        let target = chat_runtime(&app, card).target;
+        let allow = chat::Choice {
+            id: "allow".into(),
+            label: "Allow".into(),
+            description: String::new(),
+        };
+        let deny = chat::Choice {
+            id: "deny".into(),
+            label: "Deny".into(),
+            description: String::new(),
+        };
+        {
+            let snapshot =
+                Arc::make_mut(&mut super::tests::chat_runtime_mut(&mut app, card).snapshot);
+            snapshot.ready = true;
+            snapshot.busy = false;
+            snapshot.capabilities.permission_modes =
+                vec!["readOnly".into(), "workspaceWrite".into()];
+            snapshot.permission_mode = Some("workspaceWrite".into());
+            snapshot.requests = vec![chat::Request {
+                kind: chat::RequestKind::Approval,
+                id: "approval".into(),
+                title: "Allow Bash?".into(),
+                description: String::new(),
+                fields: vec![],
+                actions: vec![allow.clone(), deny],
+                subject: None,
+            }];
+        }
+
+        let composer = card_control_id(card, "chat-composer");
+        let workspace_write = permissions::mode_control_id(card, "workspaceWrite");
+        let first_answer = view::answer_control_id(target, None, &allow);
+        let mut window = Keyboard::new(&mut app);
+        window.focus(&composer);
+        window.update(Message::RunCommand(GlobalShortcut::ChatPermissions));
+        assert_eq!(window.focused(), Some(workspace_write));
+        window.press(Named::Home);
+        assert_eq!(window.focused(), Some(first_answer));
         window.press(Named::Escape);
         assert!(!chat_runtime(window.app, card).permission_picker);
         assert_eq!(window.focused(), Some(composer));

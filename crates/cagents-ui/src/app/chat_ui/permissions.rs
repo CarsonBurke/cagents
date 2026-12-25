@@ -127,24 +127,13 @@ impl Runtime {
     }
 
     /// Where the keyboard lands in `ring` when no permission mode in `ring`
-    /// is currently active: the first enabled permission mode, or the first
-    /// pending approval or blocked-tool action if modes can't be chosen now.
+    /// is currently active: the first actionable control in the order the
+    /// popover shows them, so a pending approval, then a blocked-tool action,
+    /// then the first enabled permission mode.
     /// Returns `None` when only popover chrome (such as Close or Make default)
     /// is enabled, leaving the caller to fall back to the start of `ring`.
     pub(super) fn first_permission_choice(&self, ring: &[widget::Id]) -> Option<usize> {
         let card = self.target.card;
-        if let Some(index) = self
-            .snapshot
-            .capabilities
-            .permission_modes
-            .iter()
-            .find_map(|mode| {
-                let id = mode_control_id(card, mode);
-                ring.iter().position(|control| *control == id)
-            })
-        {
-            return Some(index);
-        }
         for request in self
             .snapshot
             .requests
@@ -170,7 +159,14 @@ impl Runtime {
                 }
             }
         }
-        None
+        self.snapshot
+            .capabilities
+            .permission_modes
+            .iter()
+            .find_map(|mode| {
+                let id = mode_control_id(card, mode);
+                ring.iter().position(|control| *control == id)
+            })
     }
     /// The conversation's permissions popover. `prompt_answering` says
     /// which automation answers its approvals, as the transcript's prompts
