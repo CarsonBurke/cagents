@@ -2517,6 +2517,25 @@ fn a_published_comment_is_edited_in_the_same_box() {
     assert!(!presses(&state, "Save comment").unwrap().is_empty());
 }
 
+/// A box opened and left as it was gives way to the next one.
+#[test]
+fn an_unchanged_edit_gives_way_to_another_comment() {
+    let (mut state, _) = editing("");
+    drop(state.update_discussion(Action::Begin(anchor())));
+    assert_eq!(
+        draft(&state),
+        Some((Destination::Line(anchor()), String::new()))
+    );
+    drop(state.update_discussion(Action::Edit("comment".into())));
+    write_draft(&mut state, " too");
+    drop(state.update_discussion(Action::Begin(anchor())));
+    assert!(matches!(draft(&state), Some((Destination::Edit(_), _))));
+    assert_eq!(
+        state.notice.as_deref(),
+        Some("Save or cancel the open comment first.")
+    );
+}
+
 /// Runs a save of the open comment, and has what GitHub answered.
 async fn save_comment(state: &mut State) {
     let task = state.update_discussion(Action::Save);
