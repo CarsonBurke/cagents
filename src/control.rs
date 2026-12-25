@@ -3872,7 +3872,8 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + DEVICE_OPERATION_DEADLINE)
     }
 
-    #[cfg(feature = "ui")]
+    /// Where the computer that runs `terminal` keeps its output, or `None` from
+    /// a service too old to say.
     pub fn prepare_terminal_transcript(
         &mut self,
         terminal: TerminalId,
