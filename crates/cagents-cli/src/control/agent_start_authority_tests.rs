@@ -239,6 +239,7 @@ fn exercise(role: &str) {
         // by a LostSend. Readiness would start the daemon, which the held
         // launch fence refuses.
         let _fence = matches!(business, Business::LostSend).then(startup_route::hold_launch_fence);
+        let _time = cagents::control::takeover_time::quick();
         let peer = Peer::new(business, authority.clone());
         let staged = Cell::new(0);
         let result = run_from_with_staged_lookup(arguments(business, no_start), |_, recover| {

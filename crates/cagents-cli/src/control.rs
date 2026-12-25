@@ -464,6 +464,7 @@ fn remote_daemon_not_serving(daemon_present: bool) -> CommandOutput {
             "device": device,
             "running": false,
             "daemon_present": daemon_present,
+            "restarting": false,
             "socket": null,
             "daemon_version": null,
             "shutdown": null,
@@ -3283,7 +3284,10 @@ fn local_daemon_for_hosted_caller() -> Option<ControlClient> {
     if !cagents::daemon::HostLease::is_held(&paths).unwrap_or(false) {
         return None;
     }
-    ControlClient::connect_through_takeover(&paths.socket, None).ok()
+    // One that is there but hangs answers nobody, and holds up no command for
+    // longer than one that is replaced.
+    let deadline = Instant::now() + takeover_time();
+    ControlClient::connect_through_takeover(&paths.socket, Some(deadline)).ok()
 }
 
 /// Asks the daemon whether the caller `client` connected as may change more
