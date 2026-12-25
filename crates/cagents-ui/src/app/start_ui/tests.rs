@@ -264,7 +264,10 @@ fn an_install_nobody_looked_for_is_not_called_missing() {
     );
     assert!(!app.account_ui.installing(Provider::Claude));
 
-    let _ = app.update(Message::Start(Action::CheckAgain(None)));
+    let _ = app.update(Message::Start(Action::CheckAgain {
+        provider: None,
+        account: None,
+    }));
     assert_eq!(end(&app), looking);
     app.account_ui.found_for_test(Provider::Claude, true);
     let _ = app.sync_installs();
@@ -642,4 +645,41 @@ fn an_agent_never_set_up_is_not_offered_a_new_chat() {
         app.account_ui.standing(Provider::Claude),
         Standing::Unavailable(_)
     ));
+}
+
+/// Asking about an agent again leaves the keyboard on its button through the
+/// check and what it finds, and says that. Once the agent is ready it has no
+/// button, and the page's first one has the keyboard.
+#[test]
+fn checking_an_agent_again_says_what_came_of_it_and_keeps_the_keyboard() {
+    let said = |app: &Cagents| -> Vec<String> {
+        let mut view = app.start_page_view(app.start_page().expect("the start page"));
+        accessible_nodes(
+            &mut view,
+            &headless_renderer(),
+            iced::Size::new(900.0, 1_600.0),
+        )
+        .iter()
+        .filter(|node| node.node().role() == Role::Status)
+        .filter_map(|node| node.node().label().map(str::to_owned))
+        .collect()
+    };
+    let mut app = app_with(&[]);
+    app.account_ui.set_cli_for_test(Provider::Codex, true);
+    let name = install::name(Provider::Codex);
+    assert_eq!(said(&app), Vec::<String>::new(), "nobody asked");
+
+    app.start_ui.checked_again = Some(Provider::Codex);
+    assert_eq!(said(&app), [format!("{name}: Checking…")]);
+    let button = widget::Id::from(format!("start.agent.{}", Provider::Codex.executable()));
+    let mut window = crate::app::tests::Keyboard::new(&mut app);
+    window.focus(&button);
+
+    answer_with(window.app, Provider::Codex, UsageStatus::NeedsLogin);
+    assert_eq!(window.focused(), Some(button));
+    assert_eq!(said(window.app), [format!("{name}: Not signed in")]);
+
+    answer_with(window.app, Provider::Codex, UsageStatus::Ok);
+    assert_eq!(window.focused(), Some(widget::Id::new(OPEN_FOLDER_ID)));
+    assert_eq!(said(window.app), [format!("{name}: Ready")]);
 }
