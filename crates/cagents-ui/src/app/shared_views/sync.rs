@@ -2157,7 +2157,7 @@ impl Cagents {
         }
     }
 
-    pub(super) fn pane_move_lifecycle_pending(&self, card: CardId) -> bool {
+    pub(in crate::app) fn pane_move_lifecycle_pending(&self, card: CardId) -> bool {
         self.pane_close_owned(card)
             || self.terminal_start_in_flight(card)
             || self.chat_start_pending(card)
