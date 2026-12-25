@@ -264,7 +264,8 @@ pub(super) struct State {
     /// Derived once per broker snapshot, never searched during row rendering.
     pub previews: HashMap<TerminalId, Preview>,
     pub(super) unfinished: Unfinished,
-    /// The chats off screen that could not start, and why.
+    /// The chats off screen that could not start or send their message, and
+    /// why.
     refused_starts: BTreeMap<CardId, crate::chat::unfinished::Fact>,
     preview_generation: u64,
     presence: Arc<Mutex<Presence>>,

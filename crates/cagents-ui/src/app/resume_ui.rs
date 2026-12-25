@@ -3042,12 +3042,17 @@ impl Cagents {
 
     fn reveal_resume_card(&mut self, card: CardId, session: &chat::Session) -> Task<Message> {
         let (revealed, task) = self.reveal_conversation_card(card, session);
-        if revealed {
-            self.close_resume();
-        } else {
+        if !revealed {
             self.report_conversation_scope_refusal();
+            return task;
         }
-        task
+        self.close_resume();
+        // While the workspace reopens, its saved copy may yet replace this
+        // one and bring the kept text back: it stays kept until then.
+        if self.workspace_write_held() {
+            return task;
+        }
+        Task::batch([task, self.return_kept_text(card)])
     }
 
     /// Selects where the open `card` is and focuses it.
