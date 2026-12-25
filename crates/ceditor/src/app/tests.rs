@@ -1427,6 +1427,7 @@ fn git_actions_discard_serializes_sibling_tabs_and_refreshes_their_buffers() {
 #[test]
 fn marks_refused_after_their_tab_closed_are_said() {
     let mut app = editor();
+    app.notice = Some("a.txt couldn't be saved.".into());
     let refused = pull_request_review::ViewedOutcome::NotApplied("GitHub refused.".into());
     drop(app.update(Message::PullRequestReview(
         CardId::new(),
@@ -1442,7 +1443,11 @@ fn marks_refused_after_their_tab_closed_are_said() {
     )));
     assert_eq!(
         app.notice.as_deref(),
-        Some("Pull request #7: Could not mark a.rs as viewed. GitHub refused.")
+        Some(
+            "a.txt couldn't be saved.\n\
+             Pull request #7: Could not mark a.rs as viewed. GitHub refused."
+        ),
+        "a notice nobody has read stays beside it"
     );
 }
 
