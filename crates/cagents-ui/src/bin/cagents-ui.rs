@@ -1034,16 +1034,19 @@ impl cosmic::Application for StartupError {
         core: Core,
         (message, trouble): (String, StartupTrouble),
     ) -> (Self, cosmic::app::Task<StartupErrorMessage>) {
-        let refused = if trouble == StartupTrouble::UpdateFromAnotherBoot {
-            // Without one the button only starts cagents again, which then says
-            // what is in its way.
-            cagents::upgrade::RefusedUpdate::observe().unwrap_or_else(|error| {
-                tracing::error!(%error, "could not read the interrupted update");
-                None
-            })
-        } else {
+        let refused = match trouble {
+            StartupTrouble::UpdateInterrupted => cagents::upgrade::RefusedUpdate::interrupted(),
+            StartupTrouble::UpdateFromAnotherBoot => {
+                cagents::upgrade::RefusedUpdate::from_another_boot()
+            }
+            _ => Ok(None),
+        }
+        // Without one the button only starts cagents again, which then says
+        // what is in its way.
+        .unwrap_or_else(|error| {
+            tracing::error!(%error, "could not read the interrupted update");
             None
-        };
+        });
         (
             Self {
                 core,
@@ -1072,23 +1075,19 @@ impl cosmic::Application for StartupError {
         match message {
             StartupErrorMessage::Close => iced::exit().map(cosmic::Action::App),
             StartupErrorMessage::Retry => {
-                let set_aside = match self.trouble {
-                    StartupTrouble::UpdateInterrupted => {
-                        Some(cagents::upgrade::abandon_interrupted())
-                    }
-                    StartupTrouble::UpdateFromAnotherBoot => Some(
-                        self.refused
-                            .as_ref()
-                            .map_or(Ok(()), cagents::upgrade::RefusedUpdate::abandon),
-                    ),
-                    _ => None,
-                };
-                let started = match set_aside {
-                    Some(set_aside) => set_aside.and_then(|()| {
-                        relaunch().map_err(|error| format!("cagents could not be opened: {error}"))
-                    }),
-                    None => relaunch().map_err(|error| format!("Retry failed: {error}")),
-                };
+                let set_aside = self
+                    .refused
+                    .as_ref()
+                    .map_or(Ok(()), cagents::upgrade::RefusedUpdate::abandon);
+                let started = set_aside.and_then(|()| {
+                    relaunch().map_err(|error| match self.trouble {
+                        StartupTrouble::UpdateInterrupted
+                        | StartupTrouble::UpdateFromAnotherBoot => {
+                            format!("cagents could not be opened: {error}")
+                        }
+                        _ => format!("Retry failed: {error}"),
+                    })
+                });
                 match started {
                     Ok(()) => iced::exit().map(cosmic::Action::App),
                     Err(error) => {

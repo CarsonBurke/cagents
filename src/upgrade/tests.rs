@@ -2994,6 +2994,7 @@ fn after_a_reboot(name: &str) -> bool {
         crate::secure_file::prepare_private_directory(&directory).unwrap();
         command.env(variable, directory);
     }
+    crate::test_fixture::isolate_update(&mut command, root.path()).unwrap();
     let output = command.env(CHILD, "1").output().unwrap();
     assert!(
         output.status.success(),
@@ -3032,13 +3033,26 @@ fn the_command_sets_an_update_aside_before_any_start_after_a_reboot() {
     );
 }
 
+/// A chat's agent program, at work in this test's process list until its
+/// directory there is removed.
+#[cfg(target_os = "linux")]
+fn start_agent() -> (u32, std::path::PathBuf) {
+    use left_running::tests::{chat_environment, start};
+    let processes = std::env::var_os(crate::test_fixture::PROCESS_LIST).unwrap();
+    let pid = u32::MAX - 4;
+    start(
+        Path::new(&processes),
+        pid,
+        "/opt/claude",
+        "claude\0",
+        &chat_environment(),
+    );
+    (pid, Path::new(&processes).join(pid.to_string()))
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn the_command_leaves_an_update_whose_agent_still_runs() {
-    use left_running::{
-        Asked, refuse_among,
-        tests::{chat_environment, start},
-    };
     use std::os::unix::fs::PermissionsExt;
     if !after_a_reboot("the_command_leaves_an_update_whose_agent_still_runs") {
         return;
@@ -3046,25 +3060,16 @@ fn the_command_leaves_an_update_whose_agent_still_runs() {
     let store = Store::discover().unwrap();
     let here = crate::daemon::read_boot_id().unwrap();
     let (_, evidence) = save_update(&store, &here, Phase::Prepared);
-    let processes = crate::test_fixture::tempdir().unwrap();
-    let pid = u32::MAX - 4;
-    let program = "/opt/claude";
-    start(
-        processes.path(),
-        pid,
-        program,
-        "claude\0",
-        &chat_environment(),
-    );
-    let look = || refuse_among(processes.path(), Asked::Command);
+    let (pid, agent) = start_agent();
 
-    let refused = abandon_after(look).unwrap_err();
+    let refused = abandon(RunningAgents::Refuse).unwrap_err();
     assert!(
         refused.contains(&format!("claude (PID {pid})")) && refused.contains(IGNORE_RUNNING_AGENTS),
         "{refused}"
     );
     assert_eq!(fs::read(&store.path).unwrap(), evidence);
     assert_eq!(store.abandoned_checkpoints().unwrap().count(), 0);
+    assert!(store.set_aside().sources.is_empty());
 
     // The person said to go on: the agent isn't looked for.
     let abandoned = abandon(RunningAgents::Ignore).unwrap();
@@ -3072,20 +3077,168 @@ fn the_command_leaves_an_update_whose_agent_still_runs() {
     assert!(!store.path.exists());
 
     // Once it has ended, --yes is enough, also for a checkpoint nobody can read.
-    fs::remove_dir_all(processes.path().join(pid.to_string())).unwrap();
+    fs::remove_dir_all(agent).unwrap();
     let (_, evidence) = save_update(&store, &here, Phase::Prepared);
-    let abandoned = abandon_after(look).unwrap();
+    let abandoned = abandon(RunningAgents::Refuse).unwrap();
     assert_eq!(fs::read(abandoned.archive).unwrap(), evidence);
     fs::write(&store.path, b"not a checkpoint").unwrap();
     fs::set_permissions(&store.path, fs::Permissions::from_mode(0o600)).unwrap();
-    let abandoned = abandon_after(look).unwrap();
+    let abandoned = abandon(RunningAgents::Refuse).unwrap();
     assert!(abandoned.checkpoint_only.is_none());
     assert!(!store.path.exists());
 }
 
+#[cfg(all(target_os = "linux", any(feature = "host", feature = "ui")))]
+#[test]
+fn a_press_leaves_an_update_whose_agent_still_runs() {
+    if !after_a_reboot("a_press_leaves_an_update_whose_agent_still_runs") {
+        return;
+    }
+    let store = Store::discover().unwrap();
+    let here = crate::daemon::read_boot_id().unwrap();
+    let another = BootId::new("earlier");
+    for (boot, observe) in [
+        (&here, RefusedUpdate::interrupted as fn() -> _),
+        (&another, RefusedUpdate::from_another_boot),
+    ] {
+        let (_, evidence) = save_update(&store, boot, Phase::Prepared);
+        let refused: RefusedUpdate = observe().unwrap().unwrap();
+        let (pid, agent) = start_agent();
+        let error = refused.abandon().unwrap_err();
+        assert!(
+            error.contains(&format!("claude (PID {pid})"))
+                && error.contains("press Open cagents again"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&store.path).unwrap(), evidence);
+
+        fs::remove_dir_all(agent).unwrap();
+        refused.abandon().unwrap();
+        assert!(!store.path.exists());
+    }
+}
+
+/// Whoever uses the data can still finish the update or start a chat from it.
+/// A crash or a reboot leaves the same claim with nobody behind it.
+#[test]
+fn an_update_is_set_aside_only_while_nobody_uses_the_data() {
+    use crate::instance::state_claim::{Claimant, claim_daemon_state_in, claims_directory};
+    use std::os::unix::fs::PermissionsExt;
+    if !after_a_reboot("an_update_is_set_aside_only_while_nobody_uses_the_data") {
+        return;
+    }
+    let store = Store::discover().unwrap();
+    let saved = || save_update(&store, &BootId::new("earlier"), Phase::Prepared).1;
+    let mut evidence = saved();
+    let left_alone = |evidence: &[u8]| {
+        let command = abandon_after(|| panic!("somebody uses the data")).unwrap_err();
+        #[cfg(any(feature = "host", feature = "ui"))]
+        {
+            let refused = RefusedUpdate::from_another_boot().unwrap().unwrap();
+            let window = refused.abandon_unless(nobody_looks).unwrap_err();
+            assert_eq!(window, command, "the window says what the command says");
+        }
+        assert_eq!(fs::read(&store.path).unwrap(), evidence);
+        assert!(store.set_aside().sources.is_empty());
+        command
+    };
+
+    // An updater holds this while its background services change.
+    let update = crate::instance::UiUpdateGuard::acquire().unwrap();
+    let refusal = left_alone(&evidence);
+    assert!(refusal.contains("starting or updating"), "{refusal}");
+    drop(update);
+
+    // Another login session serves the same data.
+    let directory = store.path.with_file_name("other-runtime");
+    let other = crate::daemon::RuntimePaths {
+        socket: directory.join("daemon.sock"),
+        lock: directory.join("cagentsd.lock"),
+        directory,
+    };
+    let claims = claims_directory().unwrap();
+    let lease = crate::daemon::HostLease::acquire_for_maintenance(&other).unwrap();
+    let claim =
+        claim_daemon_state_in(&claims, &other.lock, Some("other"), Claimant::Daemon).unwrap();
+    let refusal = left_alone(&evidence);
+    assert!(refusal.contains("is using this cagents data"), "{refusal}");
+    // Its updater keeps the lease once the background service has exited.
+    drop(claim);
+    left_alone(&evidence);
+
+    // Nobody is behind the same record now.
+    drop(lease);
+    let record = claims.join("daemon.lock");
+    let recorded = fs::read(&record).unwrap();
+    abandon(RunningAgents::Ignore).unwrap();
+    assert!(!store.path.exists());
+    assert_eq!(
+        fs::read(&record).unwrap(),
+        recorded,
+        "it still tells whose update a later checkpoint is"
+    );
+
+    // Whether anybody is can't be told.
+    evidence = saved();
+    store.forget_set_aside(&store.set_aside().sources).unwrap();
+    let unreadable: [(&[u8], u32); 2] = [(b"{", 0o600), (&recorded, 0o644)];
+    for (bytes, mode) in unreadable {
+        fs::write(&record, bytes).unwrap();
+        fs::set_permissions(&record, fs::Permissions::from_mode(mode)).unwrap();
+        let refusal = left_alone(&evidence);
+        assert!(
+            refusal.contains(&format!("is unreadable: {}.", record.display())),
+            "{refusal}"
+        );
+        assert_eq!(fs::read(&record).unwrap(), bytes);
+    }
+    // The person did what it says.
+    fs::rename(&record, claims.join("moved-aside")).unwrap();
+    abandon(RunningAgents::Ignore).unwrap();
+    assert!(!store.path.exists());
+}
+
+/// The note only helps the next start name what it couldn't save.
+#[test]
+fn an_unusable_note_never_keeps_an_update_from_being_set_aside() {
+    use std::os::unix::fs::PermissionsExt;
+    if !after_a_reboot("an_unusable_note_never_keeps_an_update_from_being_set_aside") {
+        return;
+    }
+    let store = Store::discover().unwrap();
+    let note = store.path.with_file_name("daemon-upgrade.set-aside.json");
+    let unusable: [(&[u8], u32); 4] = [
+        (b"", 0o600),
+        (b"{", 0o600),
+        (br#"{"version":2,"sources":[]}"#, 0o600),
+        (br#"{"version":1,"sources":[]}"#, 0o644),
+    ];
+    for (bytes, mode) in unusable {
+        fs::write(&note, bytes).unwrap();
+        fs::set_permissions(&note, fs::Permissions::from_mode(mode)).unwrap();
+        let (ended, evidence) = save_update(&store, &BootId::new("earlier"), Phase::Prepared);
+        let abandoned = abandon(RunningAgents::Ignore).unwrap();
+        assert_eq!(fs::read(abandoned.archive).unwrap(), evidence);
+        assert_eq!(store.set_aside().abandoned, [ended]);
+    }
+    let mut kept: Vec<_> = fs::read_dir(note.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with("daemon-upgrade.set-aside.") && name.ends_with(".unreadable.json")
+        })
+        .map(|path| fs::read(path).unwrap())
+        .collect();
+    let mut unusable = unusable.map(|(bytes, _)| bytes.to_vec());
+    kept.sort();
+    unusable.sort();
+    assert_eq!(kept, unusable, "each is kept as it was");
+}
+
 #[cfg(any(feature = "host", feature = "ui"))]
 fn nobody_looks() -> Result<(), String> {
-    panic!("there is nothing to set aside, so nothing to look for")
+    panic!("nothing is set aside, so there is nothing to look for")
 }
 
 #[cfg(any(feature = "host", feature = "ui"))]
@@ -3094,12 +3247,13 @@ fn a_press_sets_aside_the_refused_update_of_another_boot_in_any_phase() {
     if !after_a_reboot("a_press_sets_aside_the_refused_update_of_another_boot_in_any_phase") {
         return;
     }
-    assert_eq!(RefusedUpdate::observe(), Ok(None));
+    assert_eq!(RefusedUpdate::from_another_boot(), Ok(None));
     let store = Store::discover().unwrap();
     let mut noted = Vec::new();
     for phase in [Phase::Ready, Phase::Prepared, Phase::Restoring] {
         let (ended, evidence) = save_update(&store, &BootId::new("earlier"), phase);
-        let refused = RefusedUpdate::observe().unwrap().unwrap();
+        assert_eq!(RefusedUpdate::interrupted(), Ok(None), "{phase:?}");
+        let refused = RefusedUpdate::from_another_boot().unwrap().unwrap();
 
         let running = Err("An agent from before is still running".to_owned());
         assert_eq!(refused.abandon_unless(|| running.clone()), running);
@@ -3123,7 +3277,6 @@ fn a_press_sets_aside_the_refused_update_of_another_boot_in_any_phase() {
 #[cfg(any(feature = "host", feature = "ui"))]
 #[test]
 fn a_press_leaves_an_update_that_moved_on_alone() {
-    use crate::instance::state_claim::{Claimant, claim_daemon_state_in, claims_directory};
     if !after_a_reboot("a_press_leaves_an_update_that_moved_on_alone") {
         return;
     }
@@ -3136,7 +3289,7 @@ fn a_press_leaves_an_update_that_moved_on_alone() {
     };
 
     let (_, evidence) = save_update(&store, &elsewhere, Phase::Prepared);
-    let refused = RefusedUpdate::observe().unwrap().unwrap();
+    let refused = RefusedUpdate::from_another_boot().unwrap().unwrap();
     store
         .transition_restore_phase(&crate::digest::sha256_hex(&evidence), Phase::Ready)
         .unwrap();
@@ -3145,7 +3298,7 @@ fn a_press_leaves_an_update_that_moved_on_alone() {
     left_alone(&ready);
 
     // It moves on while this computer looks for programs.
-    let refused = RefusedUpdate::observe().unwrap().unwrap();
+    let refused = RefusedUpdate::from_another_boot().unwrap().unwrap();
     let mut next = Vec::new();
     refused
         .abandon_unless(|| {
@@ -3155,28 +3308,8 @@ fn a_press_leaves_an_update_that_moved_on_alone() {
         .unwrap();
     left_alone(&next);
 
-    // Its new background service has the data and hasn't read the checkpoint.
-    let directory = store.path.with_file_name("other-runtime");
-    let other = crate::daemon::RuntimePaths {
-        socket: directory.join("daemon.sock"),
-        lock: directory.join("cagentsd.lock"),
-        directory,
-    };
-    let lease = crate::daemon::HostLease::acquire_for_maintenance(&other).unwrap();
-    let claim = claim_daemon_state_in(
-        &claims_directory().unwrap(),
-        &other.lock,
-        Some("other"),
-        Claimant::Daemon,
-    )
-    .unwrap();
-    let refused = RefusedUpdate::observe().unwrap().unwrap();
-    refused.abandon_unless(nobody_looks).unwrap();
-    left_alone(&next);
-    drop(claim);
-    drop(lease);
-
     // It finished.
+    let refused = RefusedUpdate::from_another_boot().unwrap().unwrap();
     fs::remove_file(&store.path).unwrap();
     refused.abandon_unless(nobody_looks).unwrap();
     assert!(store.set_aside().sources.is_empty());
@@ -3184,8 +3317,8 @@ fn a_press_leaves_an_update_that_moved_on_alone() {
 
 #[cfg(any(feature = "host", feature = "ui"))]
 #[test]
-fn an_update_interrupted_in_this_boot_is_set_aside_as_before() {
-    if !after_a_reboot("an_update_interrupted_in_this_boot_is_set_aside_as_before") {
+fn a_press_sets_aside_the_update_interrupted_in_this_boot_that_it_showed() {
+    if !after_a_reboot("a_press_sets_aside_the_update_interrupted_in_this_boot_that_it_showed") {
         return;
     }
     let here = crate::daemon::read_boot_id().unwrap();
@@ -3193,24 +3326,51 @@ fn an_update_interrupted_in_this_boot_is_set_aside_as_before() {
     let mut noted = Vec::new();
     for phase in [Phase::Prepared, Phase::Restoring] {
         let (interrupted, evidence) = save_update(&store, &here, phase);
-        assert_eq!(RefusedUpdate::observe(), Ok(None), "{phase:?}");
+        assert_eq!(RefusedUpdate::from_another_boot(), Ok(None), "{phase:?}");
+        let refused = RefusedUpdate::interrupted().unwrap().unwrap();
         let running = Err("An agent from before is still running".to_owned());
-        assert_eq!(abandon_interrupted_unless(|| running.clone()), running);
+        assert_eq!(refused.abandon_unless(|| running.clone()), running);
         assert_eq!(fs::read(&store.path).unwrap(), evidence);
-        abandon_interrupted_unless(|| Ok(())).unwrap();
+        refused.abandon_unless(|| Ok(())).unwrap();
         assert!(!store.path.exists(), "{phase:?}");
         noted.push(interrupted);
         assert_eq!(store.abandoned_checkpoints().unwrap().count(), noted.len());
         assert_eq!(store.set_aside().abandoned, noted);
+
+        // Another update stopped since this window told the person about one.
+        let (_, newer) = save_update(&store, &here, phase);
+        refused.abandon_unless(nobody_looks).unwrap();
+        assert_eq!(fs::read(&store.path).unwrap(), newer);
     }
-    // The daemon replays a Ready one of its own boot, and another boot's is not
-    // what this window told the person about.
-    for (boot, phase) in [
-        (&here, Phase::Ready),
-        (&BootId::new("earlier"), Phase::Prepared),
-    ] {
-        let (_, evidence) = save_update(&store, boot, phase);
-        abandon_interrupted_unless(nobody_looks).unwrap();
-        assert_eq!(fs::read(&store.path).unwrap(), evidence);
+    // The daemon replays a Ready one of its own boot.
+    save_update(&store, &here, Phase::Ready);
+    assert_eq!(RefusedUpdate::interrupted(), Ok(None));
+}
+
+/// The version that was updated from can still be the one a terminal finds.
+#[test]
+fn a_command_to_type_is_this_versions_own() {
+    let root = tempfile::tempdir().unwrap();
+    let [old, new, linked] = ["old", "it's new", "linked"].map(|name| {
+        let directory = root.path().join(name);
+        std::fs::create_dir(&directory).unwrap();
+        directory
+    });
+    for directory in [&old, &new] {
+        std::fs::write(directory.join("cagents"), "").unwrap();
     }
+    let cli = new.join("cagents");
+    std::os::unix::fs::symlink(&cli, linked.join("cagents")).unwrap();
+    let named = |search: &[&std::path::PathBuf]| {
+        super::command_for(&cli, Some(&std::env::join_paths(search).unwrap()))
+    };
+    let path = format!("'{}/it'\\''s new/cagents'", root.path().display());
+    assert_eq!(named(&[&linked, &old]), "cagents");
+    assert_eq!(named(&[&old, &linked]), path);
+    assert_eq!(super::command_for(&cli, None), path);
+    // Such as a development build of the window alone.
+    assert_eq!(
+        super::command_for(&root.path().join("cagents"), None),
+        "cagents"
+    );
 }

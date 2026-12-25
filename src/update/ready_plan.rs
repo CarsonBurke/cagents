@@ -1067,7 +1067,9 @@ impl Abandonment {
     pub(crate) fn archive(&self, store: &Store) -> Result<PathBuf, String> {
         let path = store
             .archive_claimed_update(&self.reservation.job, self.reservation.plan.ready.source())?;
-        store.retire_installed_activation()?;
+        store.retire_installed_activation().map_err(|error| {
+            format!("The interrupted update was set aside, but cagents can't start until its reservation is removed, too, which failed. Run `{} daemon abandon-upgrade --yes` to try that again. ({error})", crate::upgrade::this_command())
+        })?;
         Ok(path)
     }
 }

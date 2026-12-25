@@ -2119,6 +2119,13 @@ mod tests {
             };
             let (shown, moved_on) = (chat(), chat());
             let (shown_launch, moved_on_launch) = (named(&shown), named(&moved_on));
+            let mut codex = chat();
+            codex.launch.provider = Provider::Codex;
+            codex.launch.recipe.program = "codex".into();
+            codex.launch.recipe.arguments = vec!["--remote".into(), "unix://".into()];
+            codex.native_continuity = NativeContinuity::ReconnectOnly;
+            assert!(codex.claim_owned_codex_listener(&root, &old));
+            let codex_launch = named(&codex);
             let mut other = moved_on.clone();
             other.proof = None;
             let terminal = shell_terminal(&root, &old);
@@ -2132,14 +2139,18 @@ mod tests {
                     relaunches: Vec::new(),
                     options: Default::default(),
                 }],
-                [(&shown, &shown_launch), (&moved_on, &moved_on_launch)]
-                    .into_iter()
-                    .map(|(source, launch)| Chat {
-                        source: source.clone(),
-                        previous_sources: Vec::new(),
-                        launch: launch.clone(),
-                    })
-                    .collect(),
+                [
+                    (&shown, &shown_launch),
+                    (&moved_on, &moved_on_launch),
+                    (&codex, &codex_launch),
+                ]
+                .into_iter()
+                .map(|(source, launch)| Chat {
+                    source: source.clone(),
+                    previous_sources: Vec::new(),
+                    launch: launch.clone(),
+                })
+                .collect(),
             );
             checkpoint.phase = phase;
             checkpoint.preserve_carried = true;
@@ -2155,6 +2166,7 @@ mod tests {
                     CardKind::Terminal(terminal),
                     CardKind::Chat(shown.clone()),
                     CardKind::Chat(other.clone()),
+                    CardKind::Chat(codex.clone()),
                 ],
             );
             let mut state = state::HostState::new(proof("this-boot", "successor"));
@@ -2189,7 +2201,13 @@ mod tests {
             assert!(host.lock().unwrap().chats.is_empty());
             assert!(host.lock().unwrap().terminals.is_empty());
             if by_hand {
-                crate::upgrade::abandon(crate::upgrade::RunningAgents::Ignore).unwrap();
+                if phase == Phase::Ready {
+                    // As the window's button does.
+                    let refused = crate::upgrade::RefusedUpdate::from_another_boot().unwrap();
+                    refused.unwrap().abandon().unwrap();
+                } else {
+                    crate::upgrade::abandon(crate::upgrade::RunningAgents::Refuse).unwrap();
+                }
                 assert_eq!(store.set_aside().abandoned, [old]);
             }
             let claim = claim_after_reboot(runtime.path(), None);
@@ -2212,14 +2230,22 @@ mod tests {
             );
             let mut learned = shown.clone();
             learned.launch = shown_launch;
+            let mut learned_codex = codex.clone();
+            learned_codex.launch = codex_launch;
             let expected = vec![
                 CardKind::Terminal(hinted),
                 CardKind::Chat(learned),
                 CardKind::Chat(other),
+                CardKind::Chat(learned_codex),
             ];
             assert_eq!(cards(&host), expected, "{phase:?}");
             let told = store.unattached().unwrap();
-            assert!(!told.iter().any(|told| told.id == shown.id), "{phase:?}");
+            assert!(
+                !told
+                    .iter()
+                    .any(|told| [shown.id, codex.id].contains(&told.id)),
+                "{phase:?}"
+            );
             let told: Vec<_> = told.iter().filter(|told| told.id == moved_on.id).collect();
             assert_eq!(told.len(), 1, "{phase:?}");
             assert_eq!(told[0].conversation, moved_on_launch.session_id);

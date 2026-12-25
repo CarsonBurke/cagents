@@ -380,7 +380,7 @@ fn ensure_daemon_ready_at(
 fn update_in_the_way(
     store: &crate::upgrade::handoff::Store,
 ) -> Result<Option<HostedTerminalStartError>, String> {
-    if store.holds_interrupted_update()? {
+    if store.interrupted_update()?.is_some() {
         return Ok(Some(HostedTerminalStartError::UpdateInterrupted));
     }
     Ok(store
