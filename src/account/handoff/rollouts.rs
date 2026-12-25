@@ -233,10 +233,16 @@ mod tests {
                         program: "codex".into(),
                         arguments: Vec::new(),
                         working_directory: self.directory.path().into(),
-                        environment: [(
-                            "CODEX_HOME".to_owned(),
-                            self.home(home).to_str().unwrap().to_owned(),
-                        )]
+                        environment: [
+                            (
+                                "HOME".to_owned(),
+                                self.directory.path().to_str().unwrap().to_owned(),
+                            ),
+                            (
+                                "CODEX_HOME".to_owned(),
+                                self.home(home).to_str().unwrap().to_owned(),
+                            ),
+                        ]
                         .into(),
                         unset_environment: Default::default(),
                     },
