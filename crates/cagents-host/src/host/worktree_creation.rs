@@ -65,10 +65,49 @@ enum Creation {
     },
     Finished {
         report: Box<WorktreeOperationReport>,
-        /// No window has begun its setup. An earlier daemon's creation may
-        /// have been set up, and its commands are never run twice.
-        setup_waits: bool,
+        setup: Setup,
     },
+}
+
+/// Whose turn it is to set up what a creation made. Its commands are never
+/// run twice.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Setup {
+    /// It needs none, a window was told what to run, or an earlier daemon
+    /// made it, whose windows may have set it up.
+    Settled,
+    /// No window has begun it.
+    Waits,
+    /// A window asked, and hasn't been answered yet.
+    Preparing,
+}
+
+/// The setup of one creation, which only the holder prepares. Dropping it
+/// settles the setup: the window has heard which commands to run.
+pub(in crate::host) struct TakenSetup<'a> {
+    creations: &'a Creations,
+    operation: OperationId,
+    then: Setup,
+}
+
+impl TakenSetup<'_> {
+    /// Lists the setup as waiting again, since the window that took it left
+    /// before it could hear which commands to run. Preparing it once more
+    /// copies only what is missing.
+    pub(in crate::host) fn give_back(mut self) {
+        self.then = Setup::Waits;
+    }
+}
+
+impl Drop for TakenSetup<'_> {
+    fn drop(&mut self) {
+        if let Some(Creation::Finished { setup, .. }) =
+            lock(&self.creations.creations).get_mut(&self.operation)
+        {
+            *setup = self.then;
+        }
+        self.creations.tell_followers();
+    }
 }
 
 impl Creation {
@@ -76,7 +115,7 @@ impl Creation {
     fn finished(report: WorktreeOperationReport) -> Self {
         Self::Finished {
             report: Box::new(report),
-            setup_waits: false,
+            setup: Setup::Settled,
         }
     }
 
@@ -84,7 +123,7 @@ impl Creation {
     fn needs_someone(&self) -> bool {
         match self {
             Self::Running { .. } => true,
-            Self::Finished { setup_waits, .. } => *setup_waits || self.unsettled(),
+            Self::Finished { setup, .. } => *setup == Setup::Waits || self.unsettled(),
         }
     }
 
@@ -271,7 +310,7 @@ impl Creations {
             detail: "The creation stopped unexpectedly.".into(),
             created_at_unix_ms: 0,
         });
-        let setup_waits = report.state == WorktreeOperationState::Created
+        let waits = report.state == WorktreeOperationState::Created
             && request
                 .setup_intent
                 .as_ref()
@@ -280,7 +319,7 @@ impl Creations {
             request.operation_id,
             Creation::Finished {
                 report: Box::new(report),
-                setup_waits,
+                setup: if waits { Setup::Waits } else { Setup::Settled },
             },
         );
         self.tell_followers();
@@ -293,23 +332,39 @@ impl Creations {
         }
     }
 
-    /// Whether the caller is the first to set up what `operation` created.
-    pub(in crate::host) fn take_setup(&self, operation: OperationId) -> bool {
-        match lock(&self.creations).get_mut(&operation) {
-            Some(Creation::Finished { setup_waits, .. }) => std::mem::take(setup_waits),
-            _ => false,
-        }
-    }
-
-    /// Lists the setup of what `operation` created as waiting again, since the
-    /// window that took it left before it could hear which commands to run.
-    /// Preparing it once more copies only what is missing.
-    pub(in crate::host) fn return_setup(&self, operation: OperationId) {
-        if let Some(Creation::Finished { setup_waits, .. }) =
-            lock(&self.creations).get_mut(&operation)
-        {
-            *setup_waits = true;
-        }
+    /// The setup of what `operation` created, if the caller is the first to
+    /// ask for it. While another request prepares it, this waits to learn
+    /// whether that one's window heard the answer, or until `cancel` says
+    /// that nobody waits any more.
+    pub(in crate::host) fn take_setup(
+        &self,
+        operation: OperationId,
+        cancel: &CancellationToken,
+    ) -> Option<TakenSetup<'_>> {
+        let (wake, woken) = mpsc::sync_channel(1);
+        let _cancelled = cancel.register_signal(wake.clone());
+        let id = uuid::Uuid::new_v4();
+        lock(&self.followers).insert(id, wake);
+        let taken = loop {
+            match lock(&self.creations).get_mut(&operation) {
+                Some(Creation::Finished { setup, .. }) => match setup {
+                    Setup::Waits => {
+                        *setup = Setup::Preparing;
+                        break true;
+                    }
+                    Setup::Preparing if !cancel.is_cancelled() => {}
+                    Setup::Preparing | Setup::Settled => break false,
+                },
+                _ => break false,
+            }
+            let _ = woken.recv();
+        };
+        lock(&self.followers).remove(&id);
+        taken.then(|| TakenSetup {
+            creations: self,
+            operation,
+            then: Setup::Settled,
+        })
     }
 
     /// How `operation` is going. A window that asks about one that isn't here
@@ -399,12 +454,9 @@ impl Creations {
                     generation: GENERATION,
                     stage: *stage,
                 },
-                Creation::Finished {
-                    report,
-                    setup_waits,
-                } => Operation::Finished {
+                Creation::Finished { report, setup } => Operation::Finished {
                     report: report.clone(),
-                    setup_waits: *setup_waits,
+                    setup_waits: *setup == Setup::Waits,
                 },
             })
             .take_while(|operation| {
@@ -603,16 +655,34 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert!(waits(&creations).is_empty());
-        creations.return_setup(operation);
+        if let Some(Creation::Finished { setup, .. }) =
+            lock(&creations.creations).get_mut(&operation)
+        {
+            *setup = Setup::Waits;
+        }
         assert_eq!(waits(&creations), [(operation, true)]);
-        assert!(creations.take_setup(operation));
-        assert!(!creations.take_setup(operation));
+        let connected = CancellationToken::new();
+        let first = creations.take_setup(operation, &connected).unwrap();
         assert!(waits(&creations).is_empty());
-        // That window left before it heard what to run.
-        creations.return_setup(operation);
-        assert_eq!(waits(&creations), [(operation, true)]);
-        assert!(creations.take_setup(operation));
+        // One that hung up doesn't wait for the first.
+        let gone = CancellationToken::new();
+        gone.cancel();
+        assert!(creations.take_setup(operation, &gone).is_none());
+        // The first left before it heard what to run, which one that asked
+        // meanwhile waits to learn.
+        std::thread::scope(|scope| {
+            let second = scope.spawn(|| creations.take_setup(operation, &connected).is_some());
+            while lock(&creations.followers).is_empty() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!second.is_finished());
+            first.give_back();
+            assert!(second.join().unwrap());
+        });
+        // The second heard it.
+        assert!(creations.take_setup(operation, &connected).is_none());
         assert!(waits(&creations).is_empty());
+        assert!(lock(&creations.followers).is_empty());
         assert_eq!(creations.operations(true).unwrap().len(), 2);
     }
 
@@ -636,7 +706,7 @@ mod tests {
                 created,
                 Creation::Finished {
                     report: Box::new(report(created, WorktreeOperationState::Created)),
-                    setup_waits: true,
+                    setup: Setup::Waits,
                 },
             ),
             (
@@ -648,7 +718,11 @@ mod tests {
             report(created, WorktreeOperationState::Created),
             report(unknown, WorktreeOperationState::NotCreated),
         ]);
-        assert!(creations.take_setup(created));
+        assert!(
+            creations
+                .take_setup(created, &CancellationToken::new())
+                .is_some()
+        );
         assert!(!lock(&creations.creations)[&unknown].unsettled());
     }
 

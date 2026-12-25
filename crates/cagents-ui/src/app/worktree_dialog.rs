@@ -730,6 +730,7 @@ impl Cagents {
         worktree: PathBuf,
         intent: &crate::repository::WorktreeSetupIntent,
         delay: Duration,
+        retried: bool,
     ) -> Task<Message> {
         if intent.skip {
             return Task::none();
@@ -737,6 +738,7 @@ impl Cagents {
         let (Some(primary), Some(plan)) = (intent.primary.clone(), intent.plan.clone()) else {
             return Task::none();
         };
+        let intent = Box::new(intent.clone());
         cosmic::task::future(async move {
             tokio::time::sleep(delay).await;
             let target = worktree.clone();
@@ -744,11 +746,20 @@ impl Cagents {
                 worktree_creation::prepare_created_setup(operation, primary, target, plan)
             })
             .await
-            .map_err(|error| error.to_string())
-            .and_then(|result| result);
-            Message::WorktreeSetupPrepared {
-                worktree,
-                result: result.map(Box::new),
+            .unwrap_or_else(|error| Err(Unanswered::Refused(error.to_string())));
+            match result {
+                Err(Unanswered::Unreached(reason)) => Message::DeviceSetupLost {
+                    operation,
+                    worktree,
+                    intent,
+                    reason,
+                },
+                result => Message::WorktreeSetupPrepared {
+                    operation,
+                    retried,
+                    worktree,
+                    result: result.map(Box::new).map_err(String::from),
+                },
             }
         })
     }
@@ -3127,6 +3138,8 @@ mod tests {
         };
         let terminals = app.cards.len();
         drop(app.update(Message::WorktreeSetupPrepared {
+            operation: OperationId::new(),
+            retried: false,
             worktree: "/tmp/worktree".into(),
             result: Ok(Box::new(prepared)),
         }));
@@ -3137,6 +3150,86 @@ mod tests {
             "Worktree setup copied 1 file. Its setup commands didn't run because you haven't trusted them. To run them, open a terminal in the worktree. Read them with `cagents work setup show`, trust them with `cagents work setup trust`, then enter `cagents work setup run .`"
         );
         assert_eq!(notice.severity, NoticeSeverity::Warning);
+    }
+
+    /// The device's answer about a setup was lost with the connection: it is
+    /// asked again once the device answers. Told that the setup was handed
+    /// out, the window can't know whether its commands ran, so it never runs
+    /// them itself and says how to.
+    #[test]
+    fn a_setup_whose_answer_was_lost_is_asked_for_again_and_never_run_blindly() {
+        let mut app = fixture().app;
+        let operation = OperationId::new();
+        let intent = |commands: &[&str]| crate::repository::WorktreeSetupIntent {
+            primary: Some("/repo".into()),
+            plan: Some(crate::worktree_setup::SetupPlan {
+                copy: vec![".env".into()],
+                commands: commands.iter().map(|&command| command.to_owned()).collect(),
+                fingerprint: "reviewed".into(),
+            }),
+            ..Default::default()
+        };
+        let lose = |app: &mut Cagents, commands: &[&str]| {
+            drop(app.update(Message::DeviceSetupLost {
+                operation,
+                worktree: "/repo/.worktrees/topic".into(),
+                intent: Box::new(intent(commands)),
+                reason: "broken pipe".into(),
+            }));
+        };
+        let answer = |app: &mut Cagents, retried, prepared| {
+            drop(app.update(Message::WorktreeSetupPrepared {
+                operation,
+                retried,
+                worktree: "/repo/.worktrees/topic".into(),
+                result: Ok(Box::new(prepared)),
+            }));
+        };
+        let skipped = || crate::worktree_setup::SetupPreparation {
+            skipped: true,
+            ..Default::default()
+        };
+        let said = |app: &Cagents| {
+            app.notices
+                .recent()
+                .find(|entry| entry.notice.key == Some(NoticeKey::DeviceSetup(operation)))
+                .map(|entry| entry.notice.message.clone())
+        };
+        let terminals = app.cards.len();
+
+        lose(&mut app, &["pnpm install"]);
+        let lost = said(&app).expect("a notice");
+        assert!(lost.contains("setting up topic"), "{lost}");
+        // Asked once for each loss, however many projects the device lists.
+        assert!(app.catch_up_device_creations(true).units() > 0);
+        assert!(app.device_ui.creations.asks_again_for_setup(operation));
+        // Another request's answer says nothing about the lost one.
+        answer(&mut app, false, skipped());
+        assert_eq!(said(&app), Some(lost));
+        answer(&mut app, true, skipped());
+        let held = said(&app).expect("a notice");
+        assert!(held.contains("`cagents work setup run .`"), "{held}");
+        assert_eq!(app.cards.len(), terminals, "nothing is run blindly");
+        assert!(!app.device_ui.creations.asks_again_for_setup(operation));
+
+        // Handed over after all, it goes on as if nothing had been lost.
+        lose(&mut app, &["pnpm install"]);
+        drop(app.catch_up_device_creations(true));
+        answer(
+            &mut app,
+            true,
+            crate::worktree_setup::SetupPreparation {
+                copied: vec![".env".into()],
+                ..Default::default()
+            },
+        );
+        assert_eq!(said(&app), None);
+
+        // Without commands there is nothing left to run.
+        lose(&mut app, &[]);
+        drop(app.catch_up_device_creations(true));
+        answer(&mut app, true, skipped());
+        assert_eq!(said(&app), None);
     }
 
     /// Creating on a device is the same dialog and the same row: Create waits
