@@ -292,9 +292,9 @@ if ! version_after 0.2.20 "$VERSION"; then FILE_LISTS=true; fi
 if "$FILE_LISTS"; then command -v zstd >/dev/null 2>&1 || fail 'required command not found: zstd'; fi
 
 # Before a release is offered to everybody, one computer of each platform has
-# updated to it, by naming its version, and on from it to a made-up next one.
-# Whoever ran that writes down what happened: an update that ends where nobody
-# can update any more can't be taken back.
+# updated to it, by naming its version. Whoever ran that writes down what
+# happened, and whether the way on from it to a made-up next release failed: an
+# update that ends where nobody can update any more can't be taken back.
 check_canaries() {
     jq -es --arg version "$VERSION" --arg digest "$REHEARSED" \
         --arg linux "$TARGET" --arg macos aarch64-apple-darwin '
@@ -303,9 +303,9 @@ check_canaries() {
                 and .version == $version and .metadata_sha256 == $digest
                 and ([.canaries[].platform] | sort) == ([$linux, $macos] | sort)
                 and all(.canaries[]; keys == ["from_this", "platform", "to_this"]
-                    and .to_this == "passed" and .from_this == "passed"))
+                    and .to_this == "passed" and (.from_this | IN("passed", "not run"))))
     ' "$CANARIES" >/dev/null 2>&1 \
-        || fail "$CANARIES does not say that $TARGET and aarch64-apple-darwin both updated to $VERSION with metadata $REHEARSED and on from it, so it is not offered to everybody; see docs/releasing.md#canaries"
+        || fail "$CANARIES does not say that $TARGET and aarch64-apple-darwin both updated to $VERSION with metadata $REHEARSED, or says that the way on from it failed, so it is not offered to everybody; see docs/releasing.md#canaries"
 }
 if [[ $ON_GITHUB == offer ]]; then
     "$FILE_LISTS" || fail "$TAG has no file lists, which installed builds update from; the first release with them is v0.2.20"

@@ -486,6 +486,42 @@ contract remain Linux-specific until a qualified target has its own contract.
 
 ## Publishing
 
+A release promotes something main has already made:
+
+```bash
+mise run release -- ship
+```
+
+It takes the newest commit of main whose tests passed and whose files for Linux,
+Apple Silicon and updates GitHub Actions has built and checked. It says how many
+commits that is behind main and which it leaves out, shows what people will
+read, and asks for the version once. Then it tags the commit, waits while the
+[Release workflow](#signing-in-github-actions) signs those files and leaves a
+draft, publishes the draft as a prerelease, which nobody is offered, and starts
+the [canaries](#canaries): a fresh Linux and a fresh Mac machine that update to it
+from GitHub. When both did, it offers the release to everybody and starts the
+next version on main. Each step says how long it took.
+
+- `--dry-run` shows what it would release and changes nothing. `--commit SHA`
+  names the commit, and `--yes` asks nothing.
+- Interrupted or refused, run the same command again: it reads on GitHub where
+  the release stands and goes on from there, on any computer. A failed job of
+  the workflow is run again once by itself.
+- If a canary could not update, it gives the version up, as
+  [below](#canaries), and says where the logs are. Canaries that never got a
+  machine or broke off say nothing about the release, so the next `ship` starts
+  them again.
+- From a checkout whose release tooling isn't main's, it goes on in a worktree of
+  main that it keeps in `.worktrees/ship`.
+
+Main never waits for a release: a commit is named by its SHA, and landing goes
+on. The rehearsal of the draft (`rehearse --from-draft`) is no part of it, since
+the canaries take the same update from GitHub; run it by hand to look into
+something.
+
+The other commands do the same steps one by one, sign with a key of your own, or
+release from a maintenance branch.
+
 For the local signing path, fw16 prebuilds and smoke-tests main's newest
 compiled commit in the background
 ([Prebuilding release bundles](development.md#prebuilding-release-bundles)).
@@ -555,7 +591,7 @@ left out and links to the commits on GitHub.
 Run every release command from an up-to-date checkout of main, such as a
 worktree made with
 `git fetch origin main && git worktree add --detach .worktrees/release origin/main`.
-Before `cut`, `build`, `prepare-macos`, `rehearse`, `publish` or `offer` does
+Before `cut`, `build`, `prepare-macos`, `rehearse`, `publish`, `offer` or `abandon` does
 anything, it compares this checkout's `scripts/` and
 `packaging/smoke-release-artifact`, uncommitted and untracked files included,
 with main on origin, and refuses if they differ: older tooling lacks main's
@@ -564,8 +600,8 @@ between steps, so refresh the worktree before each one
 (`git fetch origin main && git -C .worktrees/release checkout --detach origin/main`);
 the refusal prints these, then the worktree's `scripts/release` with your
 arguments. Maintenance releases run from main's checkout too, since tags
-belong to the repository. Only `bump` and `feed` run with any tooling, and
-pushing a tag any other way skips these checks.
+belong to the repository. Only `bump` and `feed` run with any tooling, `ship`
+fetches main's by itself, and pushing a tag any other way skips these checks.
 
 1. `mise run release -- cut --key KEY` picks the newest bundle of main whose
    tests passed in main's sentinel. It shows how many commits that bundle is
@@ -678,23 +714,16 @@ pushing a tag any other way skips these checks.
    once FILE says that the [canaries](#canaries) passed. It asks you to type the
    version (`--yes` skips that), then runs `scripts/publish-release --offer`,
    which downloads every asset again and repeats the checks of publication on
-   them, except the smoke install. It refuses if the metadata hasn't the digest
-   that was rehearsed, or for a local release the signed bundle's; if a file
-   list or pieces are missing for either platform; if FILE is not about this
-   version and digest; if any asset changes while it reads them; or if the
+   them, except the smoke install. It refuses if FILE is not about this version
+   and the digest GitHub gives for its metadata; if a file list or pieces are
+   missing for either platform; if any asset changes while it reads them; or if the
    release was offered before and [taken back](#taking-a-release-back). It then
    ends the prerelease, makes the release GitHub's latest and notes in its
    description that it was offered, in one request, and every installed cagents
    offers it within six hours.
 
-   The digest comes from the rehearsal's record on the build host, which another
-   rehearsal of the version removes, or from the signed bundle here. If both
-   are gone, take the one that `publish` printed for the canaries' file:
-
-   ```bash
-   scripts/publish-release --version VERSION --offer METADATA_SHA256 --canaries FILE
-   mise run release -- offer VERSION   # the version bump
-   ```
+   The digest is the one GitHub gives for the metadata it serves, and FILE must
+   name the same one: the canaries ran exactly what is offered.
 
    Finally, once GitHub names it the latest, it opens the pull request that sets
    main to the next patch version (`scripts/release bump`) and lands it with
@@ -724,46 +753,54 @@ installed on the host.
 
 ### Canaries
 
-A rehearsal reads its update from a file feed. The canaries, fw16 and a Mac, are
-the first to take it from GitHub, and they show that a computer can leave the
-release again: a release whose own updater is broken can't be repaired from
-afar. After `publish`, on each of them:
+The canaries, a Linux computer and a Mac, are the first to take a release from
+GitHub. `ship` has the workflow `release-canary.yml` do it on two fresh machines,
+once main has that workflow, and reads its result, the artifact `canaries` with
+`canaries.json`. By hand, after `publish`, on each of the two:
 
 1. Update an installed copy of an earlier release to it by naming it:
    `cagents daemon upgrade --version VERSION`. Nothing offers a prerelease by
    itself.
-2. Update it from there to a made-up next release.
+2. Update it from there to a made-up next release, which shows that a computer
+   can leave the release again: one whose own updater is broken can't be repaired
+   from afar. This way on can be shown for the same commit before it is released
+   instead; the step is `not run` then.
 
-Then fill in the file that `publish` printed, and give it to `offer`:
+Then fill in the file that `publish` printed, and give it to `ship` or `offer`
+with `--canaries FILE`:
 
 ```json
 {
   "version": "0.2.20",
   "metadata_sha256": "THE DIGEST PUBLISH PRINTED",
   "canaries": [
-    {"platform": "x86_64-unknown-linux-gnu", "to_this": "passed", "from_this": "passed"},
-    {"platform": "aarch64-apple-darwin", "to_this": "passed", "from_this": "passed"}
+    {"platform": "x86_64-unknown-linux-gnu", "to_this": "passed", "from_this": "not run"},
+    {"platform": "aarch64-apple-darwin", "to_this": "passed", "from_this": "not run"}
   ]
 }
 ```
 
 `to_this` is the first step and `from_this` the second. Both platforms must be
-there once, with `passed` for both steps, and nothing else may be in the file.
-Nobody checks it against the computers: like the rehearsal's record, it stops a
-release from being offered by mistake.
+there once, each with `to_this` passed and `from_this` passed or not run, and
+nothing else may be in the file. `failed` is for an update that went wrong on a
+computer that worked; one that broke off for another reason is `not run`.
 
 A release whose canaries failed stays a prerelease, and its number is used up.
 Don't delete it: the computers that took it still update from it, so every later
 release must be signed with a key it trusts and take over from the protocol it
-speaks, as for any published release. Go on with the next version:
+speaks, as for any published release. `ship` gives such a version up by itself.
+By hand, or for a tag whose workflow can't succeed:
 
-1. Run `scripts/release bump NEXT` on a branch, since only `offer` does it for
-   you.
-2. Add the failed tag to `ABANDONED_TAGS` there, so that the next release's
-   notes start at the last release everybody was offered.
-3. Give its summary in `website/releases.json` the next version, or the website
-   lists a release nobody was offered.
-4. Land that, then cut the next version from a commit with the fix.
+```bash
+mise run release -- abandon VERSION --reason TEXT
+```
+
+This opens and lands the pull request that starts the next patch version, lists
+the tag in `ABANDONED_TAGS` with the reason, which is public, so that the next
+release's notes start at the last one everybody was offered, and gives its
+summary in `website/releases.json` the next version, or the website would list a
+release nobody was offered. Once main has the repair, `ship` releases that
+version.
 
 If the failed release began a trust generation, the next one cannot go back to
 the generation before, and is signed locally with a key that generation trusts:
@@ -812,15 +849,14 @@ built with `CAGENTS_UPDATE_REHEARSAL_KEYS`, and `CAGENTS_UPDATE_FEED` is
 ### Abandoned tags
 
 The `Release tags` ruleset forbids deleting or moving a `v*` tag, so a pushed
-tag whose release must not be published stays where it is. Release the fix
-under the next patch version and add the tag to `ABANDONED_TAGS` in
+tag whose release must not be published stays where it is.
+`mise run release -- abandon VERSION --reason TEXT` lets main go on with the next
+patch version and adds the tag, with the reason, to `ABANDONED_TAGS` in
 `scripts/release-metadata`, so the next release's notes start at the last
 published release. Publication already reads earlier releases from GitHub, so
 an abandoned tag is no one's build and no bridge. The list also takes the tag of
 a prerelease that [failed its canaries](#canaries), which remains published and
-an update source, but is no bridge. `v0.2.5` is abandoned: its
-Linux build crashed with SIGILL on CPUs that lacked its build host's
-instructions, so 0.2.6 is the first release after 0.2.4. `v0.2.7` is abandoned: its Apple Silicon disk image could not be built because `hdiutil` sized the image too small for its payload, so 0.2.8 is the first release after 0.2.6. `v0.2.10` is abandoned: Apple's linker on the macOS runner image of December 7 could not link the daemon, which referenced the address of an initializer entry that linker gives none, so 0.2.11 was to be the first release after 0.2.9. `v0.2.11` is abandoned: its source retired protocol 283, which 0.2.9 serves, so 0.2.9 could not have updated to it live; 0.2.12 is the first release after 0.2.9. `v0.2.13` is abandoned: its source retired protocol 304, which 0.2.12 serves, so 0.2.12 could not have updated to it live; 0.2.14 was to be the first release after 0.2.12. `v0.2.14` is abandoned: updating a 0.2.12 install with the Permission reviewer on failed its recovery check, because the update closed the legacy reviewer's chat that the pre-update census still expected; 0.2.15 is the first release after 0.2.12. `v0.2.16` is abandoned: `scripts/release-actions` declared a top-level Bash 4 associative array (`declare -A`), which failed under macOS's Bash 3.2 in `Qualify the Apple Silicon bundle`; 0.2.17 was to be the first release after 0.2.15. `v0.2.17` is abandoned: `packaging/macos/smoke` checked contender refusal for the old lock-contention message instead of the updated user-facing message (`another update or window launch is in progress`) in `Qualify the Apple Silicon bundle`; 0.2.18 is the first release after 0.2.15.
+an update source, but is no bridge.
 
 ## Signing
 
@@ -1002,7 +1038,7 @@ because the workflow only admits commits in main's history.
    says to rehearse it.
 5. `mise run release -- offer VERSION --canaries FILE` offers it to everybody
    and lands the next version's bump, as [Publishing](#publishing) describes. It
-   takes the digest from the same rehearsal record.
+   takes the digest from GitHub.
 
 The workflow's jobs:
 
@@ -1125,10 +1161,11 @@ temporary token; revoke it once the run is done. Merge that line before
 cutting 0.2.4, which the security key signs. From 0.2.5 on, Actions signs.
 
 The rehearsal record lives on the build host, which agents running as the
-same user can write, and promotion uses your own `gh` login. It stops a
-release from being published before its update was rehearsed, or published or
-offered with other bytes than were rehearsed, by mistake; like the checks above, it does not stop
-someone who can already publish on GitHub.
+same user can write, and promotion uses your own `gh` login. It stops
+`publish` from publishing a release before its update was rehearsed, or with
+other bytes than were rehearsed, by mistake. What the canaries showed does the
+same for the offer, of the bytes they downloaded. Like the checks above,
+neither stops someone who can already publish on GitHub.
 
 What this does not protect against: GitHub, and whoever can administer the
 repository, are trusted. A holder of an admin or write token can push a tag
