@@ -11216,6 +11216,9 @@ fn a_message_reaches_an_agent_at_work_in_its_running_turn() {
     let courier = mailbox::Courier::start(&host).unwrap();
     let first = agent_taking_messages(&host, request, root);
     let agent = first.agent.id;
+    // The turn's start wakes the courier too, which could take the message
+    // before its sender does.
+    courier.wake_and_wait_for_scan();
 
     let handed = deliver(&host, agent.to_string(), "Look at the other file");
     assert_eq!(handed.agent, None, "no run of its own: {handed:?}");
