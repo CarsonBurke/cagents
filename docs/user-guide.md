@@ -1344,7 +1344,7 @@ the files it changes; press one for its diff. The box beneath has the keyboard.
 Write what should change and press `Enter`: it goes to the agent that made the
 pull request, whose chat is reopened if it had stopped, and the next one opens.
 If cagents doesn't know which agent made it, a new chat in its worktree starts
-with what you wrote.
+with what you wrote, and gets what you write there next.
 `Enter` in an empty box only goes on, and `↓` and `↑` there open the next and
 the previous one. `Page Down` and `Page Up` scroll the description, `Alt+S`
 marks the pull request for stewarding, and `Escape` goes back to the list, or

@@ -132,7 +132,7 @@ impl State {
                 ("wasn’t sent. Its text is on the pull request’s page.", why)
             }
             CommentOutcome::Unsure(why) => (
-                "may not have arrived. Ask its agent before you send it again.",
+                "may not have arrived. Look in its chat before you send it again.",
                 why,
             ),
         };

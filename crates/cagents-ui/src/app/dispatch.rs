@@ -2802,7 +2802,7 @@ impl Cagents {
                 generation,
                 result,
             } => {
-                let saved = self.pull_request_answered(&dialog, &result);
+                let saved = self.pull_request_answered(&mut dialog, &result);
                 let answered = match result {
                 Ok(PullRequestCreationOutcome::Created { url, .. }) => {
                     self.status = Some(TransientNotice::success(Raised::Asked, format!(
