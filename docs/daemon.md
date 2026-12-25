@@ -350,12 +350,12 @@ protocol. Locally installed builds use the same flow with a verified matched
 set of executables.
 
 Before replacing a daemon, the confirmation names each affected session and
-whether it continues, resumes, waits for idle, or is blocked. Supported held
-Codex servers keep their process, active turn, and approvals. By default the
-update interrupts other native providers' active turns and resumes their saved
-conversations on the new daemon. The update first records the exact agent run
-it stops, then interrupts it without withdrawing anything queued behind it.
-Whichever daemon serves next carries that run on as the same run once the
+whether it continues, resumes, waits for idle, or is blocked. Chats under a
+[helper](#helpers-of-other-versions) and held Codex servers keep their process,
+active turn, and approvals. By default the update interrupts the turns of the
+others and resumes their saved conversations on the new daemon. The update first
+records the exact agent run it stops, then interrupts it without withdrawing
+anything queued behind it. Whichever daemon serves next carries that run on as the same run once the
 update ends: it asks the conversation to check what it had done and continue
 from where the update stopped it, and the run's result is the continuation's.
 This needs no acknowledgment, even when the old daemon exits before the
@@ -873,10 +873,12 @@ conversation, once.
 
 Releases up to 0.2.19 ran Antigravity, Muse and Oh My Pi in the daemon itself,
 and their turns ended with it. A chat that such a daemon left behind resumes
-from disk. A prompt to its agent first makes sure that nothing of the provider
-is left: its process leads its own group and carries the authority that this
-chat was given. A command it left running doesn't count, and is told apart by
-the session it runs in.
+from disk. A prompt to its agent first makes sure that the provider's own
+process has ended: the one that leads its own group and carries the authority
+that this chat was given. A command it left running doesn't count. It is told
+apart by the session it runs in, and Antigravity's also by a variable that
+Antigravity sets for them. One of Muse or Oh My Pi whose session leader has
+ended can't be told apart, and holds the chat back until it ends too.
 
 Codex **0.157.1**, **0.160.1**, **0.161.0**, **0.162.0**, **0.172.0**, and
 **0.177.1** have passed the qualification below. Run it against the native

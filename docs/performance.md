@@ -1105,10 +1105,10 @@ cost incremental.
 ## Idle retained actors
 
 Each Claude, Antigravity, Muse or Oh My Pi chat keeps a `cagents-native
---cagents-native-actor` process alive between turns. An idle actor should not wake: its serve loop
-reaps adopted tool orphans when a child exits, read from a signalfd, and its
-`cagents-commands` cgroup sweeper backs off from 1 s to 8 s once a provider
-that reports its own activity has been quiet.
+--cagents-native-actor` process alive between turns. An idle actor should not
+wake: its serve loop reaps adopted tool orphans when a child exits, read from a
+signalfd, and its `cagents-commands` cgroup sweeper backs off from 1 s to 8 s
+once a provider that reports its own activity has been quiet.
 
 `scripts/measure-idle-wakeups` counts context switches and on-CPU time per
 thread name from `/proc` alone, without signalling anything, so it is safe to

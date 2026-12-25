@@ -200,8 +200,8 @@ conversation before sending more work. A new prompt to a stopped agent reopens
 its conversation first when this daemon saw its provider exit, when an earlier
 kernel boot ran it, or when its helper, or a Codex server's holder, proves it
 ended. An Antigravity, Muse or Oh My Pi agent that a release up to 0.2.19 ran
-has no helper; its conversation reopens once none of its provider's processes is
-left. Otherwise the prompt fails without being sent and names the command that
+has no helper; its conversation reopens once its provider's own process has
+ended. Otherwise the prompt fails without being sent and names the command that
 resumes it: `cagents resume SESSION`, which reopens the conversation as its
 pane's Resume does in the app. A session ID names that session; a lineage
 ID, which is also its first session's ID, names the lineage's latest stopped
