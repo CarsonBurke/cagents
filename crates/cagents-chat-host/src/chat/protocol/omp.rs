@@ -296,6 +296,9 @@ struct Omp {
     child_finished: VecDeque<String>,
     /// What goes to the message box once OMP names the conversation it moved to.
     returned_draft: Option<String>,
+    /// How many texts have been offered for the message box.
+    drafts: u64,
+    draft_offer: Option<DraftOffer>,
     branch_request: Option<String>,
     compact_request: Option<String>,
     /// The to-do list as last published.
@@ -338,6 +341,19 @@ struct DirectPrompt {
 struct InteractivePrompt {
     id: String,
     acknowledged: bool,
+    /// [`Omp::drafts`] when it was sent. A command can offer a text before
+    /// its own answer comes, and that text is still to be used.
+    drafts: u64,
+}
+
+/// The text on offer for the message box.
+#[derive(PartialEq)]
+enum DraftOffer {
+    /// An extension can start a conversation and offer its first message
+    /// before OMP has named that conversation.
+    Unplaced,
+    /// Made in the conversation OMP last named.
+    Here,
 }
 
 /// A message sent for the turn under way, which OMP holds until it reads it.
@@ -965,7 +981,14 @@ impl Omp {
         self.interactive_prompts.push_back(InteractivePrompt {
             id: text(request, "id").into(),
             acknowledged: false,
+            drafts: self.drafts,
         });
+    }
+
+    fn offer_draft(&mut self, text: String, step: &mut Step) {
+        self.drafts += 1;
+        self.draft_offer = Some(DraftOffer::Unplaced);
+        step.events.push(Event::Composer { text });
     }
 
     fn take_interactive_prompt(&mut self, request: &str) -> Option<InteractivePrompt> {
@@ -983,6 +1006,9 @@ impl Omp {
             .find(|prompt| prompt.id == request && !prompt.acknowledged)
         {
             prompt.acknowledged = true;
+            if prompt.drafts == self.drafts && self.draft_offer.take().is_some() {
+                step.events.push(Event::ComposerCleared);
+            }
             step.prompt_acknowledgement = Some(PromptAcknowledgement::Settled {
                 request: request.into(),
                 result: Ok(()),
@@ -2716,9 +2742,7 @@ impl Omp {
                 }));
             }
             "setTitle" => {}
-            "set_editor_text" => step.events.push(Event::Composer {
-                text: text(frame, "text").into(),
-            }),
+            "set_editor_text" => self.offer_draft(text(frame, "text").into(), &mut step),
             "open_url" => step.events.push(Event::OpenUrl {
                 url: frame["launchUrl"]
                     .as_str()

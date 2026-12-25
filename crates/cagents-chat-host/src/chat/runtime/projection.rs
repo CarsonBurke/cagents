@@ -786,6 +786,7 @@ pub(super) fn apply_projected_event(
         }
         Event::PromptSuggestionCleared => state.prompt_suggestion = None,
         Event::Composer { text } => state.composer = Some(text),
+        Event::ComposerCleared => state.composer = None,
         Event::OpenUrl { url, instructions } => state.open_url = Some((url, instructions)),
         Event::Error { message, fatal } => {
             state.error = Some(message);

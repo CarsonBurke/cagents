@@ -787,12 +787,21 @@ impl Adapter for Omp {
                                 reason: "OMP changed the current conversation.".into(),
                             });
                             step.events.push(Event::Ready(false));
+                            if self
+                                .draft_offer
+                                .take_if(|offer| *offer == DraftOffer::Here)
+                                .is_some()
+                            {
+                                step.events.push(Event::ComposerCleared);
+                            }
                             // After the reset, which clears what is shown.
                             self.leave_handed(
                                 state_sequence.unwrap_or(self.sequence),
                                 data,
                                 &mut step,
                             );
+                        } else if let Some(offer) = &mut self.draft_offer {
+                            *offer = DraftOffer::Here;
                         }
                         self.session_id = Some(id.into());
                         // Every release that counts these has the Stop that
@@ -905,7 +914,7 @@ impl Adapter for Omp {
                             self.load_history_when_idle(&mut step);
                         }
                         if let Some(text) = self.returned_draft.take() {
-                            step.events.push(Event::Composer { text });
+                            self.offer_draft(text, &mut step);
                         }
                         if let Some(mode) = data["interruptMode"].as_str() {
                             step.events.push(Event::InterruptMode(mode.into()));
