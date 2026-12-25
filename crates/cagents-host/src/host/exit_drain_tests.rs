@@ -64,6 +64,58 @@ pub(super) fn take_fixture_client(address: &SocketAddr) -> bool {
         .is_some_and(|name| PENDING_CLIENTS.lock().unwrap().remove(name))
 }
 
+/// Holds the start at one of its phases until the test has seen what it wants.
+struct StartPause {
+    phase: &'static str,
+    arrived: mpsc::Sender<()>,
+    resume: mpsc::Receiver<()>,
+}
+
+static START_PAUSES: Mutex<Vec<StartPause>> = Mutex::new(Vec::new());
+
+struct PausedStart {
+    arrived: mpsc::Receiver<()>,
+    resume: mpsc::Sender<()>,
+}
+
+fn pause_start(phase: &'static str) -> PausedStart {
+    let (arrived, observed) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel();
+    START_PAUSES.lock().unwrap().push(StartPause {
+        phase,
+        arrived,
+        resume: resumed,
+    });
+    PausedStart {
+        arrived: observed,
+        resume,
+    }
+}
+
+impl PausedStart {
+    #[track_caller]
+    fn wait(&self) {
+        self.arrived.recv_timeout(EVENTUALLY).unwrap();
+    }
+
+    fn resume(self) {
+        self.resume.send(()).unwrap();
+    }
+}
+
+fn pause_at(phase: &'static str) {
+    let pause = {
+        let mut pauses = START_PAUSES.lock().unwrap();
+        let Some(index) = pauses.iter().position(|pause| pause.phase == phase) else {
+            return;
+        };
+        pauses.remove(index)
+    };
+    pause.arrived.send(()).unwrap();
+    // A test that failed meanwhile lets the start go on.
+    let _ = pause.resume.recv_timeout(EVENTUALLY);
+}
+
 struct StartupObservation {
     began: Instant,
     phase: &'static str,
@@ -82,6 +134,8 @@ pub(super) fn observe_startup(phase: &'static str, error: Option<&str>) {
     if let Some(error) = error {
         observation.error = Some(error.chars().take(4096).collect());
     }
+    drop(observation);
+    pause_at(phase);
 }
 
 fn startup_diagnostic() -> String {
@@ -467,8 +521,12 @@ fn run_host() -> (
     mpsc::Receiver<Result<(), String>>,
     JoinHandle<()>,
 ) {
+    run_host_with_admission(fixture_admission())
+}
+
+fn fixture_admission() -> DaemonAdmission {
     // No daemon guard is fabricated and no inherited authority is modified.
-    run_host_with_admission(DaemonAdmission {
+    DaemonAdmission {
         lease: None,
         _guard: crate::instance::DaemonAdmissionGuard::acquire().unwrap(),
         retirement_owned_by_updater: false,
@@ -476,7 +534,7 @@ fn run_host() -> (
         standby: None,
         fixture_user: None,
         fixture_provider_scheduler: false,
-    })
+    }
 }
 
 fn run_host_with_admission(
@@ -486,6 +544,17 @@ fn run_host_with_admission(
     mpsc::Receiver<Result<(), String>>,
     JoinHandle<()>,
 ) {
+    start_host(admission).ready()
+}
+
+/// A daemon that may not have finished its start.
+struct StartingHost {
+    observed: mpsc::Receiver<Result<SharedHost, String>>,
+    completion: mpsc::Receiver<Result<(), String>>,
+    thread: JoinHandle<()>,
+}
+
+fn start_host(admission: DaemonAdmission) -> StartingHost {
     let (ready, observed) = mpsc::channel();
     READY.set(ready.clone()).unwrap();
     let now = Instant::now();
@@ -514,23 +583,45 @@ fn run_host_with_admission(
         let _ = ready.send(Err(diagnostic));
         let _ = complete.send(result);
     });
-    let host = observed.recv_timeout(EVENTUALLY).unwrap_or_else(|error| {
-        let diagnostic = startup_diagnostic();
-        if let Some(root) = std::env::var_os(ROOT) {
-            let _ = fs::write(PathBuf::from(root).join("startup-timeout.txt"), &diagnostic);
-        }
-        panic!("actual host::run ready: {error}; {diagnostic}");
-    });
-    let host = match host {
-        Ok(host) => host,
-        Err(error) => {
-            // Receiving this diagnostic proves run already returned; the
-            // remaining unbounded-channel send does not wait for a reader.
-            thread.join().unwrap();
-            panic!("{error}");
-        }
-    };
-    (host, completion, thread)
+    StartingHost {
+        observed,
+        completion,
+        thread,
+    }
+}
+
+impl StartingHost {
+    #[track_caller]
+    fn ready(
+        self,
+    ) -> (
+        SharedHost,
+        mpsc::Receiver<Result<(), String>>,
+        JoinHandle<()>,
+    ) {
+        let Self {
+            observed,
+            completion,
+            thread,
+        } = self;
+        let host = observed.recv_timeout(EVENTUALLY).unwrap_or_else(|error| {
+            let diagnostic = startup_diagnostic();
+            if let Some(root) = std::env::var_os(ROOT) {
+                let _ = fs::write(PathBuf::from(root).join("startup-timeout.txt"), &diagnostic);
+            }
+            panic!("actual host::run ready: {error}; {diagnostic}");
+        });
+        let host = match host {
+            Ok(host) => host,
+            Err(error) => {
+                // Receiving this diagnostic proves run already returned; the
+                // remaining unbounded-channel send does not wait for a reader.
+                thread.join().unwrap();
+                panic!("{error}");
+            }
+        };
+        (host, completion, thread)
+    }
 }
 
 #[test]

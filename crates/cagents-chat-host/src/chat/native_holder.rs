@@ -20,7 +20,9 @@ pub(super) use exit::ProviderExit;
 pub use exit::{exit_report, exit_status_report};
 pub(super) use parked_codex::CodexParkedLaunch;
 pub use parked_codex::CodexParkedProof;
-pub use transport::{Holder, adopt, adopt_for_close, inspect, inspect_sources, spawn};
+pub use transport::{
+    Holder, adopt, adopt_for_close, inspect, inspect_sources, inspect_sources_until, spawn,
+};
 
 use crate::{
     agent::Provider,

@@ -1,6 +1,7 @@
 //! Named requests are decoded and authorized one operation at a time.
 
 use super::*;
+use crate::daemon::holder_registry::Kind;
 use crate::terminal_ipc::named::{
     AccountCheck, AccountCheckReply, AccountChecked, AccountModels, AccountReport,
     AccountReportReply, AccountsHistory, AgentSchedule, AgentSettings, AgentStanding,
@@ -100,6 +101,13 @@ pub(super) fn serve(
             ),
         )
         .is_ok();
+    }
+    if let Err(error) = host
+        .lifecycle()
+        .taking_up()
+        .wait_for(needs(&frame, capability))
+    {
+        return push_error(delivery, host, frame.request_id, error).is_ok();
     }
     let replay =
         (capability == Some(AttachCheckedTerminal::CAPABILITY)).then(|| delivery.replay_hold());
@@ -584,6 +592,18 @@ fn reopen_observed_project(
     )?;
     crate::daemon::wake();
     Ok(receipt)
+}
+
+/// What has to be there before `frame` can be answered, as for a baseline
+/// request.
+fn needs(frame: &NamedEnvelope, capability: Option<Capability>) -> Needs {
+    match capability {
+        Some(AttachCheckedTerminal::CAPABILITY) => payload::<AttachCheckedTerminal>(frame)
+            .map_or(Needs::Nothing, |attach| {
+                Needs::Session(Kind::Terminal, attach.terminal_id)
+            }),
+        _ => Needs::Everything,
+    }
 }
 
 fn payload<R: Operation>(frame: &NamedEnvelope) -> Result<R, ProtocolError> {

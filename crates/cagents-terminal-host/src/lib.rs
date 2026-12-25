@@ -34,6 +34,7 @@ pub mod terminal {
     pub use worker::holder::protects_replay as holder_protects_replay;
     pub use worker::holder::{
         inspect as inspect_holder, inspect_current as inspect_current_holder,
+        inspect_until as inspect_holder_until,
     };
     pub use worker::{ADOPT_TERMINAL_BEFORE_COMMIT, set_torture_fault_hook};
     pub use worker::{InputHandoffRefusal, InputSettling};
