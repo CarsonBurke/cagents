@@ -97,7 +97,7 @@ pub enum AgentCommand {
         sends nothing; settings that took stay changed even if the prompt is then refused."
     )]
     Send {
-        /// Agent handle, ID, or unique ID prefix.
+        #[arg(help = ANY_HANDLE)]
         agent: String,
         #[command(flatten)]
         prompt: PromptArgs,
@@ -146,7 +146,7 @@ pub enum AgentCommand {
     Wait {
         #[arg(value_name = "AGENT_OR_RUN")]
         #[arg(
-            help = "Without any, waits for every agent of yours that hasn't finished. Agent handles or IDs wait for the agent's last waiting run, or its standing one, and any active turn. Run IDs wait for that run. Unique prefixes work, except of a run with others waiting behind it, which takes its whole ID."
+            help = "Without any, waits for every agent of yours that hasn't finished. Agent handles, IDs or their session IDs wait for the agent's last waiting run, or its standing one, and any active turn. Run IDs wait for that run. Unique prefixes work, except of a run with others waiting behind it, which takes its whole ID."
         )]
         handles: Vec<String>,
         /// Return as soon as any of them is ready, rather than all.
@@ -210,7 +210,7 @@ pub enum AgentCommand {
             .args(["model", "effort", "fast", "no_fast"]))
     )]
     Set {
-        #[arg(help = "Agent handle, ID, or unique ID prefix")]
+        #[arg(help = ANY_HANDLE)]
         agent: String,
         #[command(flatten)]
         settings: SettingsArgs,

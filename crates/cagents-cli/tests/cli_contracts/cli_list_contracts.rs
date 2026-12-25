@@ -1492,11 +1492,13 @@ fn agent_list_names_its_project_and_the_next_step() {
     assert!(!human.contains("PROJECT"), "{human}");
     // Its run says nothing of what the agent left going.
     assert!(
+        human.contains("A background command is still running: npm run dev"),
+        "{human}"
+    );
+    assert!(
         human.trim_end().ends_with(
             "hint: `cagents --device local agent status abcdef00` shows its latest result; \
-             `cagents --device local agent requests abcdef00` lists what it asks\n\n\
-             Still going:\n  \
-             abcdef00  A background command is still running: npm run dev"
+             `cagents --device local agent requests abcdef00` lists what it asks"
         ),
         "{human}"
     );
