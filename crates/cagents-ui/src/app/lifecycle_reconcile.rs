@@ -292,6 +292,7 @@ impl Cagents {
             }
         }
         self.trim_warm_chats();
+        self.advance_start_line();
         tasks.push(self.leave_automation_panes());
         if update.offset_changed {
             if synchronize_scroll {
