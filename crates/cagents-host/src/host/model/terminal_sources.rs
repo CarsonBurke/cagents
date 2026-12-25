@@ -89,6 +89,39 @@ impl SourceAdmission<'_> {
         Ok(())
     }
 
+    pub(in crate::host) fn saved_terminal_resume_hint(
+        &self,
+        session: &TerminalSession,
+    ) -> Result<Option<String>, String> {
+        let Some(pane_id): Option<String> = self
+            .tx
+            .query_row(
+                "SELECT id FROM panes WHERE kind='terminal' AND resource=?1",
+                [session.id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        let pane_id = pane_id.parse::<CardId>().map_err(|e| e.to_string())?;
+        let Some(scope) = views::owner(&self.tx, pane_id)? else {
+            return Ok(None);
+        };
+        let view = views::read(&self.tx, &scope)?;
+        let Some(pane) = view.panes.iter().find(|pane| pane.id == pane_id) else {
+            return Ok(None);
+        };
+        let CardKind::Terminal(saved) = &pane.kind else {
+            return Ok(None);
+        };
+        Ok(saved
+            .same_terminal(session)
+            .then(|| saved.resume_hint.clone())
+            .flatten())
+    }
+
     pub(in crate::host) fn publish(
         self,
         session: &TerminalSession,
@@ -273,9 +306,11 @@ impl SourceAdmission<'_> {
         {
             return Ok(None);
         }
+        let record_ended = !views::ended_terminal(saved) && views::ended_terminal(session);
         if !saved.same_terminal(session)
             || (saved.resume_hint == session.resume_hint
-                && saved.transcript_path == session.transcript_path)
+                && saved.transcript_path == session.transcript_path
+                && !record_ended)
         {
             return Ok(None);
         }
@@ -284,6 +319,9 @@ impl SourceAdmission<'_> {
         let mut updated = saved.clone();
         updated.resume_hint = session.resume_hint.clone();
         updated.transcript_path = session.transcript_path.clone();
+        if record_ended {
+            updated.continuity = session.continuity.clone();
+        }
         view.panes[index].kind = CardKind::Terminal(updated);
         views::update_terminal_source(
             &tx,

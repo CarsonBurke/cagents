@@ -77,6 +77,21 @@ pub(super) struct PendingInput {
     // No child-consumption acknowledgement exists. Never infer that a sent
     // paired frame is safe to flush from an empty userspace or kernel queue.
     kernel_protected: bool,
+    /// Crash-adopted terminals may inherit keys or buttons pressed before the
+    /// crash. Allow at most one unmatched release per identity before any
+    /// local press or release for that identity.
+    allow_unmatched_adopted_release: bool,
+    adopted_release_identities: Vec<Identity>,
+}
+
+fn utf8_safe_cut(bytes: &[u8], limit: usize) -> usize {
+    let mut cut = limit.min(bytes.len());
+    if cut < bytes.len() {
+        while cut > 0 && bytes[cut] & 0xc0 == 0x80 {
+            cut -= 1;
+        }
+    }
+    cut
 }
 
 impl PendingInput {
@@ -105,10 +120,75 @@ impl PendingInput {
     pub(super) fn can_flush_kernel(&self) -> bool {
         !self.kernel_protected && !self.owners.iter().any(|owner| owner.escaped)
     }
+    pub(super) fn allow_adopted_releases(&mut self) {
+        self.allow_unmatched_adopted_release = true;
+    }
+    #[cfg(test)]
     pub(super) fn front(&self) -> &[u8] {
         self.frames
             .front()
             .map_or(&[], |frame| &frame.bytes[frame.offset..])
+    }
+    /// Next slice to write to the PTY within `budget`. When `made_progress` is
+    /// true, avoids slicing protocol frames, bracketed paste delimiters, or
+    /// UTF-8 scalar code points at the loop budget boundary; when false, falls
+    /// back to `budget` so a frame larger than the budget still makes progress.
+    pub(super) fn front_chunk(&self, budget: usize, made_progress: bool) -> &[u8] {
+        let Some(frame) = self.frames.front() else {
+            return &[];
+        };
+        let remaining = &frame.bytes[frame.offset..];
+        if budget == 0 || remaining.is_empty() {
+            return &[];
+        }
+        if remaining.len() <= budget {
+            return remaining;
+        }
+        match frame.kind {
+            Kind::Packet | Kind::Press(_) | Kind::Repeat(_) | Kind::Release(_) | Kind::Finish => {
+                if made_progress {
+                    &[]
+                } else {
+                    &remaining[..budget]
+                }
+            }
+            Kind::Text => {
+                let cut = utf8_safe_cut(remaining, budget);
+                if cut > 0 {
+                    &remaining[..cut]
+                } else if made_progress {
+                    &[]
+                } else {
+                    &remaining[..budget]
+                }
+            }
+            Kind::Paste => {
+                let closing = frame.bytes.len().saturating_sub(6);
+                let mut end = (frame.offset + budget).min(frame.bytes.len());
+                // Do not slice inside `\x1b[201~`.
+                if closing < end && end < frame.bytes.len() {
+                    end = closing;
+                }
+                // Do not slice a UTF-8 scalar in the paste body.
+                if 6 < end && end < closing {
+                    while end > 6 && frame.bytes[end] & 0xc0 == 0x80 {
+                        end -= 1;
+                    }
+                }
+                // Do not slice inside `\x1b[200~`.
+                if 0 < end && end < 6 {
+                    end = 0;
+                }
+                if end > frame.offset {
+                    &frame.bytes[frame.offset..end]
+                } else if made_progress {
+                    &[]
+                } else {
+                    &remaining[..budget]
+                }
+            }
+            Kind::User | Kind::Reply => &remaining[..budget],
+        }
     }
     fn reservations(&self) -> usize {
         self.owners.iter().filter(|owner| !owner.releasing).count()
@@ -296,6 +376,20 @@ impl PendingInput {
         });
         if action == KeyAction::Release {
             let Some(index) = found else {
+                if self.allow_unmatched_adopted_release
+                    && claim.is_none()
+                    && !bytes.is_empty()
+                    && !self.adopted_release_identities.contains(&identity)
+                {
+                    if bytes.len() > RELEASE_BYTES
+                        || self.adopted_release_identities.len() >= HELD_LIMIT
+                        || !self.fits(bytes.len(), 1, self.reservations())
+                    {
+                        return false;
+                    }
+                    self.adopted_release_identities.push(identity);
+                    self.append(bytes, Kind::Packet, true, permit);
+                }
                 return true;
             };
             if self.owners[index].releasing {
@@ -384,6 +478,12 @@ impl PendingInput {
         let token = self.next;
         if let Some(claim) = &claim {
             claim.encoded();
+        }
+        if self.allow_unmatched_adopted_release
+            && !self.adopted_release_identities.contains(&identity)
+            && self.adopted_release_identities.len() < HELD_LIMIT
+        {
+            self.adopted_release_identities.push(identity);
         }
         self.owners.push(Owner {
             token,
@@ -1057,5 +1157,87 @@ mod tests {
         assert_eq!(owed.phase(), 3);
         assert!(queue.has_held_input(), "the queued press is still held");
         assert_eq!(queued.phase(), 1);
+    }
+
+    #[test]
+    fn front_chunk_never_slices_protocol_frames_paste_delimiters_or_utf8_at_budget() {
+        // Short CSI protocol frame: withheld when made_progress is true,
+        // falls back to budget when made_progress is false so we never stall.
+        let mut queue = PendingInput::default();
+        assert!(queue.admit_packet(b"\x1b[97;1:1u", None));
+        assert_eq!(queue.front_chunk(4, true), b"");
+        assert_eq!(queue.front_chunk(4, false), b"\x1b[97");
+        assert_eq!(queue.front_chunk(9, true), b"\x1b[97;1:1u");
+
+        // UTF-8 scalar boundary in Kind::Text.
+        let mut text = PendingInput::default();
+        assert!(text.admit_bytes("a€b".as_bytes(), true, None));
+        // "a" is 1 byte, "€" is 3 bytes (0xe2 0x82 0xac). Budget 2 or 3 must
+        // stop after "a" rather than tearing "€".
+        assert_eq!(text.front_chunk(2, true), b"a");
+        assert_eq!(text.front_chunk(3, true), b"a");
+        text.consume(1);
+        assert_eq!(text.front_chunk(2, true), b"");
+        assert_eq!(text.front_chunk(2, false), &[0xe2, 0x82]);
+        assert_eq!(text.front_chunk(3, true), "€".as_bytes());
+
+        // Bracketed paste opener `\x1b[200~`, UTF-8 body, and closer `\x1b[201~`.
+        let mut paste = PendingInput::default();
+        let encoded = b"\x1b[200~a\xe2\x82\xac\x1b[201~";
+        assert!(paste.admit_paste(encoded, true, None));
+        // Budget 4 would slice `\x1b[200~`.
+        assert_eq!(paste.front_chunk(4, true), b"");
+        assert_eq!(paste.front_chunk(4, false), b"\x1b[200");
+        // Budget 8 lands mid-`€`: stops cleanly after `a`.
+        assert_eq!(paste.front_chunk(8, true), b"\x1b[200~a");
+        paste.consume(7);
+        // Remaining: `€\x1b[201~` (9 bytes). Budget 5 lands mid-closer: stops after `€`.
+        assert_eq!(paste.front_chunk(5, true), "€".as_bytes());
+        paste.consume(3);
+        // Remaining: `\x1b[201~` (6 bytes). Budget 3 must not tear closer.
+        assert_eq!(paste.front_chunk(3, true), b"");
+        assert_eq!(paste.front_chunk(6, true), b"\x1b[201~");
+    }
+
+    #[test]
+    fn crash_adopted_queue_forwards_one_unmatched_release_per_identity() {
+        let mut queue = PendingInput::default();
+        queue.allow_adopted_releases();
+        // First unmatched key release forwards once.
+        assert!(queue.admit_key(&key(KeyAction::Release), b"\x1b[97;1:3u", true, None, None));
+        assert_eq!(drain(&mut queue), b"\x1b[97;1:3u");
+        assert!(!queue.can_flush_kernel());
+        // Duplicate unmatched release for the same key is dropped.
+        assert!(queue.admit_key(&key(KeyAction::Release), b"\x1b[97;1:3u", true, None, None));
+        assert!(queue.is_empty());
+
+        // Unmatched mouse release also forwards once per button.
+        let mouse_up = MouseInput {
+            action: MouseAction::Release,
+            button: Some(MouseButton::Left),
+            column: 1,
+            row: 1,
+            x_px: 0,
+            y_px: 0,
+            modifiers: KeyModifiers::default(),
+            any_button_pressed: false,
+        };
+        assert!(queue.admit_mouse(&mouse_up, b"\x1b[<0;1;1m", None, None));
+        assert_eq!(drain(&mut queue), b"\x1b[<0;1;1m");
+        assert!(queue.admit_mouse(&mouse_up, b"\x1b[<0;1;1m", None, None));
+        assert!(queue.is_empty());
+
+        // After a local press/release cycle for another key, a later unmatched
+        // release for that key is dropped.
+        let key_b = |action| KeyInput {
+            key: TerminalKey::Character('b'),
+            unshifted_codepoint: Some('b'),
+            ..key(action)
+        };
+        assert!(queue.admit_key(&key_b(KeyAction::Press), b"B_DOWN", true, None, None));
+        assert!(queue.admit_key(&key_b(KeyAction::Release), b"B_UP", true, None, None));
+        assert_eq!(drain(&mut queue), b"B_DOWNB_UP");
+        assert!(queue.admit_key(&key_b(KeyAction::Release), b"EXTRA", true, None, None));
+        assert!(queue.is_empty());
     }
 }
