@@ -13,8 +13,8 @@ use crate::candidates::{
     items::{ItemRef, ItemRequest, Look, MAX_ITEMS},
 };
 use crate::candidates_ui::{
-    Action, Dismissals, Effect, Halt, LIST_ID, Listed, Looks, MAX_LISTED, Read, Session,
-    TIMELINE_PAGE, git,
+    Action, BranchKey, BranchPage, Dismissals, Effect, Halt, LIST_ID, Listed, Looks, MAX_LISTED,
+    Read, Session, TIMELINE_PAGE, git,
     page::{Action as PageAction, Effect as PageEffect, Shown},
 };
 use crate::work_ui::{CardRef, Destination};
@@ -60,6 +60,11 @@ impl Cagents {
             Task::none()
         };
         self.candidates_ui.reset();
+        for runtime in self.cards.values_mut() {
+            if let CardRuntime::PullRequests(pane) = runtime {
+                pane.branch = None;
+            }
+        }
         self.sync_worktree_candidates();
         let layout = if self.work_ui.shows_candidates() {
             self.update_work_ui(crate::work_ui::Action::Layout(
@@ -255,13 +260,20 @@ impl Cagents {
         )
     }
 
-    /// Hands the view the Work board as it is now, while the pane shows it.
+    /// Hands the view the Work board as it is now, while the pane shows it or
+    /// a branch opened from it is still open.
     pub(super) fn show_candidates_board(&mut self) {
-        let read = |runtime: &CardRuntime| matches!(runtime, CardRuntime::PullRequests(pane) if pane.from_candidates.is_some());
+        let read = |runtime: &CardRuntime| match runtime {
+            CardRuntime::PullRequests(pane) => {
+                pane.from_candidates.is_some() || pane.branch.is_some()
+            }
+            _ => false,
+        };
         if !self.cards.values().any(read) {
             self.candidates_ui.done_reading();
         }
-        if self.candidates_enabled() && self.work_ui.shows_candidates() {
+        let shown = self.work_ui.shows_candidates() || self.open_branches().next().is_some();
+        if self.candidates_enabled() && shown {
             self.candidates_ui.show_board(self.work_ui.board());
         }
     }
@@ -346,22 +358,59 @@ impl Cagents {
 
     /// Reads what is due, as the view comes back in front of the reader
     /// (the window can be seen again or the pane comes into view), or its
-    /// schedule falls due: the list, and the open page when it is shown.
+    /// schedule falls due: the list, the open page when it is shown, and the
+    /// branches opened from the list, which may outlast it on screen.
     pub(super) fn candidates_caught_up(&mut self) -> Task<Message> {
+        let branches = self.freshen_branches();
         if !self.candidates_watched() {
-            return Task::none();
+            return branches;
         }
         self.refresh_candidates_pane();
         let mut effects: Vec<Effect> = self.candidates_ui.freshen().into_iter().collect();
         if self.work_ui.shows_candidates() {
             effects.extend(self.candidates_ui.freshen_page());
         }
-        Task::batch(
+        let mut tasks = vec![branches];
+        tasks.extend(
             effects
                 .into_iter()
-                .map(|effect| self.candidates_effect(effect))
-                .collect::<Vec<_>>(),
-        )
+                .map(|effect| self.candidates_effect(effect)),
+        );
+        Task::batch(tasks)
+    }
+
+    /// Whether a branch open on `card` is read on its schedule.
+    fn branch_watched(&self, card: CardId) -> bool {
+        self.refresh_ui.watching()
+            && !self.modal_is_open()
+            && self.workspace.visibility(card) == Some(VisibilityClass::Visible)
+    }
+
+    /// Reads the branches on screen that are due.
+    fn freshen_branches(&mut self) -> Task<Message> {
+        let watched: Vec<CardId> = (self.cards.keys().copied())
+            .filter(|card| self.branch_page(*card).is_some() && self.branch_watched(*card))
+            .collect();
+        let mut reads = Vec::with_capacity(watched.len());
+        for card in watched {
+            if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card)
+                && let Some(branch) = &mut pane.branch
+            {
+                let effects = self.candidates_ui.freshen_branch(branch);
+                reads.push(read_branch(branch.visit(), effects));
+            }
+        }
+        Task::batch(reads)
+    }
+
+    /// When the next read of a branch on screen falls due.
+    fn branches_due_at(&self) -> Option<Instant> {
+        (self.cards.keys().copied())
+            .filter_map(|card| {
+                let due = self.branch_page(card)?.due_at()?;
+                self.branch_watched(card).then_some(due)
+            })
+            .min()
     }
 
     /// Whether candidates are read for a Work pane on screen: listed, or
@@ -388,20 +437,34 @@ impl Cagents {
         })
     }
 
+    /// The panes that show what a branch changes.
+    fn open_branches(&self) -> impl Iterator<Item = CardId> {
+        self.cards.iter().filter_map(|(card, runtime)| {
+            let CardRuntime::PullRequests(pane) = runtime else {
+                return None;
+            };
+            pane.branch.is_some().then_some(*card)
+        })
+    }
+
+    /// Whether what a branch changes is on screen.
+    pub(super) fn branch_on_screen(&self) -> bool {
+        self.open_branches()
+            .any(|card| self.workspace.visibility(card) == Some(VisibilityClass::Visible))
+    }
+
     /// Reads the list or the open page again when the sooner falls due,
-    /// while the view is on screen in a window someone can see.
+    /// while the view is on screen in a window someone can see, and so a
+    /// branch opened from it.
     pub(super) fn candidates_subscription(&self) -> Subscription<Message> {
         // The Worktrees view links each checkout to its candidate, so it
         // keeps the list fresh too.
-        if !self.candidates_watched() {
-            return Subscription::none();
-        }
-        let page = self
-            .work_ui
-            .shows_candidates()
+        let watched = self.candidates_watched();
+        let list = (watched.then(|| self.candidates_ui.list_due_at())).flatten();
+        let page = (watched && self.work_ui.shows_candidates())
             .then(|| self.candidates_ui.page_due_at())
             .flatten();
-        let due = [self.candidates_ui.list_due_at(), page]
+        let due = [list, page, self.branches_due_at()]
             .into_iter()
             .flatten()
             .min();
@@ -425,6 +488,9 @@ impl Cagents {
             }
             Effect::Show(card) => self.open_candidate(card),
             Effect::Work(action) => self.update_work_ui(*action),
+            Effect::Board(crate::work_ui::Effect::OpenWorktree { project, path }) => {
+                self.open_listed_worktree(project, path)
+            }
             Effect::Board(effect) => self.work_effect(effect),
             Effect::SavePullRequestFilter(filter) => self.save_candidates_filter(filter),
             Effect::List(ticket, known) => {
@@ -442,9 +508,9 @@ impl Cagents {
             }
             Effect::Settle(chats) => self.mark_chats_done(&chats),
             Effect::Opened(read) => remember_read(read, Action::LookKept),
-            Effect::MarkRead(read) => remember_read(read, Action::MarkedRead),
-            Effect::Steward(command) => {
-                self.steward_command(command, steward_ui::Place::Candidates)
+            Effect::MarkRead(rows) => mark_read(rows),
+            Effect::Steward(command, rows) => {
+                self.steward_command(command, steward_ui::Place::Candidates(rows))
             }
             Effect::ConfirmDismiss(targets) => self.ask_candidates_dismissal(targets),
             Effect::ConfirmDelete(worktrees) => self.ask_candidates_deletion(worktrees),
@@ -478,7 +544,8 @@ impl Cagents {
     }
 
     /// Opens a row's work where the window reads it today: its open pull
-    /// request, the page of what was filed from it, or else its worktree.
+    /// request, the page of what was filed from it, what its branch changes,
+    /// or else its worktree.
     fn open_candidate(&mut self, card: CardRef) -> Task<Message> {
         let item = self
             .work_ui
@@ -491,6 +558,10 @@ impl Cagents {
                 number: pull_request.number,
                 url: pull_request.url.clone(),
             });
+        let worktree = item
+            .and_then(|item| item.worktree.as_ref())
+            .map(|worktree| worktree.path.clone());
+        let title = item.map(|item| item.title().into_owned());
         let filed = self.candidates_ui.filed_from(&card).map(|filed| filed.id);
         if pull_request.is_none()
             && let Some(filed) = filed
@@ -503,21 +574,193 @@ impl Cagents {
                     .collect::<Vec<_>>(),
             );
         }
-        let destination = pull_request.or_else(|| {
-            let worktree = item?.worktree.as_ref()?;
-            Some(Destination::Worktree(worktree.path.clone()))
-        });
+        if pull_request.is_none()
+            && let Some(opened) = self.open_candidate_branch(&card)
+        {
+            return opened;
+        }
+        let destination = pull_request.or(worktree.map(Destination::Worktree));
         if let Some(Destination::PullRequest { number, .. }) = destination
             && let Some(project) = self.reviewed_here(&card.project, number)
         {
             return self.review_candidate(project, card, number);
         }
         match destination {
+            Some(Destination::Worktree(path)) => self.open_listed_worktree(card.project, path),
             Some(destination) => {
                 self.update_work_ui(crate::work_ui::Action::OpenDestination(card, destination))
             }
-            None => Task::none(),
+            None => {
+                self.status = Some(match title {
+                    Some(title) => TransientNotice::warning(
+                        Raised::Asked,
+                        nothing_to_open(&title, !self.git_is_here(&card.project)),
+                    ),
+                    None => TransientNotice::success(
+                        Raised::Asked,
+                        "That work isn’t in Candidates any more.",
+                    ),
+                });
+                Task::none()
+            }
         }
+    }
+
+    /// Whether the project at `repository` is one this computer's Git reads.
+    fn git_is_here(&self, repository: &Path) -> bool {
+        self.sidebar_model.device.is_none()
+            && !(self.sidebar_model.projects.iter())
+                .find(|project| project.repository == repository)
+                .is_some_and(|project| self.project_elsewhere(project.id))
+    }
+
+    /// Opens a worktree from the list, and says so when that changes nothing
+    /// on screen.
+    fn open_listed_worktree(&mut self, project: PathBuf, path: PathBuf) -> Task<Message> {
+        let in_front = |app: &Self| {
+            (
+                app.active_workspace.clone(),
+                app.durable.active_channel,
+                app.workspace.focused(),
+                app.slots_target(),
+            )
+        };
+        let before = in_front(self);
+        // What opening it says is told from what was said before.
+        let said = self.status.take();
+        let opened = self.work_effect(crate::work_ui::Effect::OpenWorktree {
+            project,
+            path: path.clone(),
+        });
+        if self.status.is_none() {
+            self.status = if in_front(self) == before {
+                // A refused one leaves the window where it was, elsewhere.
+                Some(worktree_stayed(&path, self.has_worktree_in_front(&path)))
+            } else {
+                said
+            };
+        }
+        opened
+    }
+
+    /// Whether the window is on the worktree at `path`, which it may have
+    /// come to by another path, as through a symbolic link.
+    fn has_worktree_in_front(&self, path: &Path) -> bool {
+        (self.active_workspace.as_deref())
+            .is_some_and(|front| self.known_worktree_roots.is_same_directory(front, path))
+    }
+
+    /// Opens what the branch of `card` changes in the pane its project's pull
+    /// requests open in. None where Git here can't tell, or there is no
+    /// branch.
+    fn open_candidate_branch(&mut self, card: &CardRef) -> Option<Task<Message>> {
+        let project = (self.sidebar_model.projects.iter())
+            .find(|project| project.repository == card.project)?
+            .id;
+        if self.project_elsewhere(project) {
+            return None;
+        }
+        let pane = self.pull_requests_card(&card.project);
+        // One already shown stays as it was scrolled.
+        let shown = pane.filter(|pane| {
+            self.branch_page(*pane)
+                .is_some_and(|branch| branch.card() == card)
+        });
+        let (pane, opened) = if let Some(pane) = shown {
+            (pane, Task::none())
+        } else {
+            let (branch, effects) = self.candidates_ui.open_branch(card)?;
+            let read = read_branch(branch.visit(), effects);
+            let (pane, created) = match pane {
+                Some(pane) => (pane, Task::none()),
+                None => self.add_pull_requests_card(card.project.clone()),
+            };
+            if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&pane) {
+                pane.leave_candidates();
+                pane.pending_number = None;
+                pane.branch = Some(Box::new(branch));
+            }
+            (pane, Task::batch([created, read]))
+        };
+        self.candidates_ui.go_on_from(card.clone());
+        let focus = cosmic::task::message(Message::FocusCard(pane));
+        Some(Task::batch([opened, focus]))
+    }
+
+    fn branch_page(&self, card: CardId) -> Option<&BranchPage> {
+        match self.cards.get(&card)? {
+            CardRuntime::PullRequests(pane) => pane.branch.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Carries out what was done on the branch page `visit`, or takes the
+    /// answer to one of its reads. One no longer shown has nothing to say.
+    pub(super) fn update_branch_page(&mut self, visit: u64, action: PageAction) -> Task<Message> {
+        let shown = self.cards.values_mut().find_map(|runtime| match runtime {
+            CardRuntime::PullRequests(pane) => {
+                (pane.branch.as_deref_mut()).filter(|branch| branch.visit() == visit)
+            }
+            _ => None,
+        });
+        let Some(branch) = shown else {
+            return Task::none();
+        };
+        if matches!(action, PageAction::Back) {
+            return self.open_candidates(None);
+        }
+        // Its row opens the pull request by now.
+        if matches!(action, PageAction::OpenPullRequest) {
+            let card = branch.card().clone();
+            return self.open_candidate(card);
+        }
+        let project = branch.card().project.clone();
+        let effects = branch.update(action);
+        Task::batch(
+            effects
+                .into_iter()
+                .map(|effect| match effect {
+                    PageEffect::OpenWorktree(path) => {
+                        self.open_listed_worktree(project.clone(), path)
+                    }
+                    effect => read_git(effect, move |action| Message::BranchPage(visit, action)),
+                })
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// Does what a key does on the branch that `card` shows.
+    pub(super) fn branch_key(&mut self, card: CardId, key: BranchKey) -> Task<Message> {
+        match key {
+            BranchKey::Back => self.open_candidates(None),
+            BranchKey::Step { forward } => self.step_branch(card, forward),
+        }
+    }
+
+    /// Opens the branch after the one `card` shows in the list, or the one
+    /// before, or says that it is the last.
+    fn step_branch(&mut self, card: CardId, forward: bool) -> Task<Message> {
+        let Some(shown) = self.branch_page(card).map(|branch| branch.card().clone()) else {
+            return Task::none();
+        };
+        let said = if !(self.candidates_enabled() && self.candidates_ui.ready()) {
+            "Open Candidates to go through its branches."
+        } else if let Some(next) = self.candidates_ui.branch_beside(&shown, forward) {
+            let read = self.candidates_ui.opened(&next);
+            let opened = self.open_candidate_branch(&next);
+            return Task::batch([
+                read.map_or_else(Task::none, |read| remember_read(read, Action::LookKept)),
+                opened.unwrap_or_else(Task::none),
+            ]);
+        } else if forward && self.candidates_ui.folds_branches() {
+            "That’s the last branch in Candidates, but for the older ones folded away."
+        } else if forward {
+            "That’s the last branch in Candidates."
+        } else {
+            "That’s the first branch in Candidates."
+        };
+        self.status = Some(TransientNotice::success(Raised::Asked, said));
+        Task::none()
     }
 
     /// The open project at `repository`, where its pull request `number`
@@ -609,7 +852,7 @@ impl Cagents {
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
             return Task::none();
         };
-        if !pane.attended {
+        if !pane.attended || pane.branch.is_some() {
             return Task::none();
         }
         let Some((pull_request, commit, read_at)) = pane.review.shown_commit() else {
@@ -689,41 +932,13 @@ impl Cagents {
                 },
                 move |result| page(PageAction::EarlierRead(result)),
             ),
-            PageEffect::Tips(candidate) => blocking(
-                move || git::tips(&candidate),
-                move |result| page(PageAction::Tips(result)),
-                page(PageAction::Tips(Err(GIT_FAILED.to_owned()))),
-            ),
-            PageEffect::Commits(candidate) => blocking(
-                move || git::commits(&candidate),
-                move |result| page(PageAction::Commits(result)),
-                page(PageAction::Commits(Err(GIT_FAILED.to_owned()))),
-            ),
-            PageEffect::Describe { project, oids } => blocking(
-                move || git::describe(&project, &oids),
-                move |described| page(PageAction::Described(described)),
-                page(PageAction::Described(Default::default())),
-            ),
-            PageEffect::Compare(candidate) => blocking(
-                move || git::compare(&candidate).map(Arc::new),
-                move |result| page(PageAction::Compared(result)),
-                page(PageAction::Compared(Err(GIT_FAILED.to_owned()))),
-            ),
-            PageEffect::Render {
-                comparison,
-                files,
-                theme,
-                ticket,
-            } => {
-                // Files that failed to render say so, rather than reading
-                // forever or being rendered again to fail the same way.
-                let failed = Arc::new(crate::diff_view::RenderedDiff::Error(GIT_FAILED.to_owned()));
-                let failed = files.iter().map(|file| (*file, failed.clone())).collect();
-                blocking(
-                    move || git::render(&comparison, &files, theme),
-                    move |rendered| page(PageAction::Rendered(ticket, rendered)),
-                    page(PageAction::Rendered(ticket, failed)),
-                )
+            effect @ (PageEffect::Tips(_)
+            | PageEffect::Commits(_)
+            | PageEffect::Describe { .. }
+            | PageEffect::Compare(_)
+            | PageEffect::CompareBranch(_)
+            | PageEffect::Render { .. }) => {
+                read_git(effect, move |action| Message::CandidatesUi(page(action)))
             }
             PageEffect::MarkViewed { id, through_ms } => candidates_read(
                 super::request_failure::Activity::ViewCandidates,
@@ -798,6 +1013,8 @@ impl Cagents {
                 },
                 move |result| page(PageAction::ChannelReady(result)),
             ),
+            // Only a branch nothing was filed from offers it.
+            PageEffect::OpenWorktree(_) => Task::none(),
             PageEffect::OpenChannel(channel_id) => {
                 self.dispatch(Message::Sidebar(SidebarAction::OpenChannel { channel_id }))
             }
@@ -866,6 +1083,39 @@ impl Cagents {
             // The list and page read the promotion back, or the failure
             // leaves the candidate open to promote again.
             |_| Action::Refresh,
+        )
+    }
+}
+
+/// What to say when pressing the row of the work called `title` opens nothing,
+/// as it has no worktree and Git here can't tell what its branch changes. The
+/// reason is known only where that is because Git is on another computer.
+fn nothing_to_open(title: &str, elsewhere: bool) -> String {
+    if elsewhere {
+        format!(
+            "“{title}” has no worktree to open, and what it changes can be read only on its own \
+             computer."
+        )
+    } else {
+        format!("“{title}” couldn’t be opened. It has no worktree.")
+    }
+}
+
+/// What to say when opening the worktree at `path` changed nothing on screen:
+/// it was `shown` already, or it could not be opened, for a reason nothing
+/// told.
+fn worktree_stayed(path: &Path, shown: bool) -> TransientNotice {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    let name = name.to_string_lossy();
+    if shown {
+        TransientNotice::success(
+            Raised::Asked,
+            format!("The worktree “{name}” is already open here."),
+        )
+    } else {
+        TransientNotice::warning(
+            Raised::Asked,
+            format!("The worktree “{name}” couldn’t be opened."),
         )
     }
 }
@@ -957,27 +1207,84 @@ fn looks(
 }
 
 /// Has the daemon remember that the person has seen this work.
-fn remember_read(read: Read, answer: fn(Result<(), String>) -> Action) -> Task<Message> {
+fn remember_read(
+    read: Read,
+    answer: impl FnOnce(Result<(), String>) -> Action + Send + 'static,
+) -> Task<Message> {
     candidates_request(
         false,
         transport::Purpose::Mutation,
         super::request_failure::Activity::ChangeCandidates,
-        move |client, authority| {
-            for (item, look) in read.items {
-                let seen = ItemRequest::Seen {
-                    item,
-                    head: look.head,
-                    at_unix_ms: Some(look.at_unix_ms),
-                };
-                client.candidate_items(authority.clone(), seen)?;
-            }
-            for (id, through_ms) in read.filed {
-                client.candidates(authority.clone(), Request::MarkViewed { id, through_ms })?;
-            }
-            Ok(())
-        },
+        move |client, authority| send_read(client, &authority, read),
         answer,
     )
+}
+
+fn send_read(
+    client: &mut crate::control::ControlClient,
+    authority: &crate::agent_execution::Authority,
+    read: Read,
+) -> Result<(), crate::control::ControlError> {
+    for (item, look) in read.items {
+        let seen = ItemRequest::Seen {
+            item,
+            head: look.head,
+            at_unix_ms: Some(look.at_unix_ms),
+        };
+        client.candidate_items(authority.clone(), seen)?;
+    }
+    for (id, through_ms) in read.filed {
+        client.candidates(authority.clone(), Request::MarkViewed { id, through_ms })?;
+    }
+    Ok(())
+}
+
+/// Has the daemon mark the work of these rows as read, one row at a time.
+fn mark_read(rows: Vec<(CardRef, Read)>) -> Task<Message> {
+    let activity = super::request_failure::Activity::ChangeCandidates;
+    let scoped = transport::Context::capture().is_scoped();
+    let cards = rows.iter().map(|(card, _)| card.clone()).collect();
+    candidates_request(
+        false,
+        transport::Purpose::Mutation,
+        activity,
+        move |client, authority| {
+            Ok(refusals(
+                rows,
+                |read| send_read(client, &authority, read),
+                |error| super::request_failure::message(error, activity, scoped),
+            ))
+        },
+        move |result| Action::MarkedRead(cards, result),
+    )
+}
+
+/// Sends each row's request, and answers those that failed with the reason.
+/// What the daemon refuses holds up no other row. Once it doesn't answer, the
+/// rest fail with it rather than each wait as long.
+fn refusals<T>(
+    rows: Vec<(CardRef, T)>,
+    mut send: impl FnMut(T) -> Result<(), crate::control::ControlError>,
+    reason: impl Fn(crate::control::ControlError) -> String,
+) -> Vec<(CardRef, String)> {
+    let mut refused = Vec::new();
+    let mut unanswered: Option<String> = None;
+    for (card, request) in rows {
+        if let Some(reason) = &unanswered {
+            refused.push((card, reason.clone()));
+            continue;
+        }
+        let Err(error) = send(request) else {
+            continue;
+        };
+        let answered = matches!(error, crate::control::ControlError::Remote { .. });
+        let reason = reason(error);
+        if !answered {
+            unanswered = Some(reason.clone());
+        }
+        refused.push((card, reason));
+    }
+    refused
 }
 
 /// One candidate, its newest events and who is working; `None` when
@@ -1184,19 +1491,79 @@ fn candidates_request<T: Send + 'static>(
     })
 }
 
-/// Runs blocking Git work off the update thread.
+/// Carries out what the branch page `visit` reads.
+pub(super) fn read_branch(visit: u64, effects: Vec<PageEffect>) -> Task<Message> {
+    Task::batch(
+        effects
+            .into_iter()
+            .map(|effect| read_git(effect, move |action| Message::BranchPage(visit, action)))
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// Carries out what a page reads from Git, and none of its other effects.
+fn read_git(
+    effect: PageEffect,
+    answer: impl Fn(PageAction) -> Message + Copy + Send + 'static,
+) -> Task<Message> {
+    match effect {
+        PageEffect::Tips(candidate) => blocking(
+            move || git::tips(&candidate),
+            move |result| answer(PageAction::Tips(result)),
+            answer(PageAction::Tips(Err(GIT_FAILED.to_owned()))),
+        ),
+        PageEffect::Commits(candidate) => blocking(
+            move || git::commits(&candidate),
+            move |result| answer(PageAction::Commits(result)),
+            answer(PageAction::Commits(Err(GIT_FAILED.to_owned()))),
+        ),
+        PageEffect::Describe { project, oids } => blocking(
+            move || git::describe(&project, &oids),
+            move |described| answer(PageAction::Described(described)),
+            answer(PageAction::Described(Default::default())),
+        ),
+        PageEffect::Compare(candidate) => blocking(
+            move || git::compare(&candidate).map(Arc::new),
+            move |result| answer(PageAction::Compared(result)),
+            answer(PageAction::Compared(Err(GIT_FAILED.to_owned()))),
+        ),
+        PageEffect::CompareBranch(candidate) => blocking(
+            move || git::compare_branch(&candidate).map(Arc::new),
+            move |result| answer(PageAction::Compared(result)),
+            answer(PageAction::Compared(Err(GIT_FAILED.to_owned()))),
+        ),
+        PageEffect::Render {
+            comparison,
+            files,
+            theme,
+            ticket,
+        } => {
+            // Files that failed to render say so, rather than reading
+            // forever or being rendered again to fail the same way.
+            let failed = Arc::new(crate::diff_view::RenderedDiff::Error(GIT_FAILED.to_owned()));
+            let failed = files.iter().map(|file| (*file, failed.clone())).collect();
+            blocking(
+                move || git::render(&comparison, &files, theme),
+                move |rendered| answer(PageAction::Rendered(ticket, rendered)),
+                answer(PageAction::Rendered(ticket, failed)),
+            )
+        }
+        _ => Task::none(),
+    }
+}
+
 /// Runs a Git read on a blocking worker, answering `failed` if it panics so
 /// the view does not wait on it forever.
 fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
-    answer: impl FnOnce(T) -> Action + Send + 'static,
-    failed: Action,
+    answer: impl FnOnce(T) -> Message + Send + 'static,
+    failed: Message,
 ) -> Task<Message> {
     cosmic::task::future(async move {
-        Message::CandidatesUi(match tokio::task::spawn_blocking(work).await {
+        match tokio::task::spawn_blocking(work).await {
             Ok(value) => answer(value),
             Err(_) => failed,
-        })
+        }
     })
 }
 
@@ -1219,6 +1586,62 @@ mod tests {
 
         app.account_ui.set_provisional_for_test();
         assert!(!app.unusable_providers().contains(&Provider::Codex));
+    }
+
+    /// One row the daemon refuses holds up no other, and each keeps its own
+    /// reason. A daemon that stopped answering isn't asked for the rest.
+    #[test]
+    fn marking_as_read_tries_every_row_the_daemon_answers_for() {
+        use crate::control::ControlError;
+        let card = |id: u32| CardRef {
+            project: "/src/acme/.git".into(),
+            key: crate::work::ItemKey::Branch(format!("topic-{id}")),
+        };
+        let rows = || -> Vec<(CardRef, u32)> { (1..=4).map(|id| (card(id), id)).collect() };
+        let refusal = |id: u32| ControlError::Remote {
+            code: crate::terminal_ipc::ProtocolErrorCode::Internal,
+            message: format!("no {id}"),
+            retryable: false,
+        };
+        let said = |error: ControlError| match error {
+            ControlError::Remote { message, .. } => message,
+            error => error.to_string(),
+        };
+        let mut asked = Vec::new();
+        let refused = refusals(
+            rows(),
+            |id| {
+                asked.push(id);
+                if id % 2 == 0 {
+                    Err(refusal(id))
+                } else {
+                    Ok(())
+                }
+            },
+            said,
+        );
+        assert_eq!(asked, [1, 2, 3, 4]);
+        assert_eq!(
+            refused,
+            [(card(2), "no 2".to_owned()), (card(4), "no 4".to_owned())]
+        );
+
+        let mut asked = Vec::new();
+        let refused = refusals(
+            rows(),
+            |id| {
+                asked.push(id);
+                if id == 1 {
+                    Ok(())
+                } else {
+                    Err(ControlError::ConnectionClosed)
+                }
+            },
+            said,
+        );
+        assert_eq!(asked, [1, 2]);
+        let closed = ControlError::ConnectionClosed.to_string();
+        assert_eq!(refused, [2, 3, 4].map(|id| (card(id), closed.clone())));
     }
 
     /// Work filed for review has a page to read, which its row opens and
@@ -1368,6 +1791,187 @@ mod tests {
         assert_eq!(app.dialogs.transient_work_close, None);
         assert_eq!(app.window_close_transient_blocker(), None);
         assert!(app.persistent_workspace().unsent_text.feedback.is_empty());
+    }
+
+    /// A row without a pull request opens what its branch changes in the pane
+    /// its pull request would open in. From there the arrows go on to the
+    /// next, Escape goes back to the list, and a pull request takes its
+    /// place.
+    #[test]
+    fn a_row_opens_what_its_branch_changes_where_its_pull_request_would_open() {
+        use crate::candidates_ui::test_support as list;
+        use cosmic::iced::keyboard::{Key, Location, Modifiers, key, key::Named};
+        let (mut app, _) = crate::app::tests::pull_request_test_app(&[7]);
+        app.settings.candidates_enabled = true;
+        drop(app.open_candidates(None));
+        let mut listed = list::board(
+            &["atlas"],
+            vec![
+                list::branch("atlas", "fix/zoom", "Keep the zoom", 1),
+                list::branch("atlas", "fix/seam", "Close the seam", 2),
+            ],
+        );
+        // The project the window has open.
+        listed.projects[0].repository = "/repo".into();
+        for item in &mut listed.items {
+            item.project = "/repo".into();
+        }
+        let [zoom, seam] = [0, 1].map(|item| CardRef::of(&listed.items[item]));
+        app.candidates_ui = list::viewing(listed, Vec::new());
+        app.candidates_ui.set_local(true);
+        let shown = |app: &Cagents| {
+            let pane = app.pull_requests_card(Path::new("/repo"))?;
+            app.branch_page(pane).map(|branch| branch.card().clone())
+        };
+        let press = |app: &mut Cagents, key| {
+            let key = Key::Named(key);
+            let event = keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+                location: Location::Standard,
+                modifiers: Modifiers::empty(),
+                text: None,
+                repeat: false,
+            };
+            let card = app.pull_requests_card(Path::new("/repo")).unwrap();
+            let message = app.candidate_tab_key(card, &event).expect("a key it takes");
+            app.status = None;
+            drop(app.update(message));
+            app.status.as_ref().map(|notice| notice.message.clone())
+        };
+
+        drop(app.update_candidates_ui(Action::Click(zoom.clone())));
+        assert_eq!(shown(&app), Some(zoom.clone()));
+        let pane = app.pull_requests_card(Path::new("/repo")).unwrap();
+        let first = app.branch_page(pane).unwrap().visit();
+        assert_eq!(press(&mut app, Named::ArrowDown), None);
+        assert_eq!(shown(&app), Some(seam.clone()));
+        // What the one before was still reading isn't about this one.
+        let late = PageAction::Compared(Err("late".into()));
+        drop(app.update(Message::BranchPage(first, late)));
+        assert_eq!(shown(&app), Some(seam.clone()));
+        let last = "That’s the last branch in Candidates.";
+        assert_eq!(press(&mut app, Named::ArrowDown), Some(last.into()));
+        assert_eq!(press(&mut app, Named::ArrowUp), None);
+        assert_eq!(shown(&app), Some(zoom.clone()));
+
+        drop(app.update(Message::FocusCard(pane)));
+        press(&mut app, Named::Escape);
+        let front = app.workspace.focused().unwrap();
+        assert!(matches!(app.cards.get(&front), Some(CardRuntime::Work)));
+
+        // A pull request asked for since is what the pane shows.
+        let action = crate::pull_request_review::Action::OpenNumber(7);
+        drop(app.update(Message::PullRequestReview { card: pane, action }));
+        assert_eq!(shown(&app), None);
+    }
+
+    /// The page of a branch leads to the pull request opened from it since,
+    /// which takes its place.
+    #[test]
+    fn a_branch_page_opens_the_pull_request_the_branch_got() {
+        use crate::candidates_ui::test_support as list;
+        let (mut app, _) = crate::app::tests::pull_request_test_app(&[7]);
+        app.settings.candidates_enabled = true;
+        drop(app.open_candidates(None));
+        app.candidates_ui.set_local(true);
+        let mut item = list::branch("atlas", "fix/zoom", "Keep the zoom", 1);
+        item.project = "/repo".into();
+        let card = CardRef::of(&item);
+        let show = |app: &mut Cagents, revision, item: &crate::work::Item| {
+            let mut board = list::board(&["atlas"], vec![item.clone()]);
+            board.projects[0].repository = "/repo".into();
+            let watch = crate::work_ui::Watch::Board {
+                version: crate::work_ui::BoardVersion {
+                    daemon: Arc::new(crate::model::HostSessionProof {
+                        host_session_id: crate::model::HostSessionId::new("host"),
+                        boot_id: crate::model::BootId::new("boot"),
+                        host_incarnation: crate::model::HostIncarnation::new("one"),
+                    }),
+                    revision,
+                },
+                board: Arc::new(board),
+                first: revision == 1,
+            };
+            let generation = app.work_ui.watch_generation();
+            drop(app.update_work_ui(crate::work_ui::Action::Watched(generation, watch)));
+        };
+        show(&mut app, 1, &item);
+        drop(app.open_candidate(card.clone()));
+        let pane = app.pull_requests_card(Path::new("/repo")).unwrap();
+        let visit = app.branch_page(pane).expect("its branch is shown").visit();
+
+        // The board keeps coming while the Work pane shows something else.
+        drop(app.update_work_ui(crate::work_ui::Action::Layout(
+            crate::work_ui::Layout::Worktrees,
+        )));
+        app.workspace.resize_viewport(2_400.0);
+        app.workspace.native_scroll(0.0, 2_400.0);
+        app.refresh_ui.focused = true;
+        assert!(app.work_board_watched());
+        item.pull_request = Some(list::pull_request(7, "Keep the zoom"));
+        show(&mut app, 2, &item);
+        assert!(app.candidates_ui.open_branch(&card).is_none(), "it has one");
+        assert!(app.branch_page(pane).is_some());
+        drop(app.update(Message::BranchPage(visit, PageAction::OpenPullRequest)));
+        assert!(app.branch_page(pane).is_none());
+        let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&pane) else {
+            panic!("its pane is open");
+        };
+        assert!(pane.review.is_on(7));
+    }
+
+    /// A row that leads nowhere says why, and so does one whose worktree is
+    /// open already.
+    #[test]
+    fn a_row_that_changes_nothing_on_screen_says_so() {
+        let (mut app, project) = crate::app::tests::pull_request_test_app(&[]);
+        let said = |app: &mut Cagents| app.status.take().map(|notice| notice.message);
+        // One the sidebar doesn't list opens by its path alone.
+        let open = Effect::Board(crate::work_ui::Effect::OpenWorktree {
+            project: "/unlisted".into(),
+            path: "/repo".into(),
+        });
+        drop(app.candidates_effect(open.clone()));
+        assert_eq!(said(&mut app), None);
+        drop(app.candidates_effect(open));
+        assert_eq!(
+            said(&mut app).as_deref(),
+            Some("The worktree “repo” is already open here.")
+        );
+        assert_eq!(
+            worktree_stayed(Path::new("/repo/zoom"), false).message,
+            "The worktree “zoom” couldn’t be opened."
+        );
+        // The window can have come to it through a link.
+        let link = Path::new("/links/repo");
+        assert!(app.has_worktree_in_front(Path::new("/repo")));
+        assert!(!app.has_worktree_in_front(link));
+        let forms = HashMap::from([(link.to_owned(), Some("/repo".into()))]);
+        app.known_worktree_roots.seed_canonical_paths(&forms);
+        assert!(app.has_worktree_in_front(link));
+
+        let card = CardRef {
+            project: "/repo".into(),
+            key: crate::work::ItemKey::Branch("fix/zoom".into()),
+        };
+        drop(app.open_candidate(card));
+        assert_eq!(
+            said(&mut app).as_deref(),
+            Some("That work isn’t in Candidates any more.")
+        );
+        assert!(app.sidebar_model.project(project).is_some());
+        assert!(app.git_is_here(Path::new("/repo")));
+        assert_eq!(
+            nothing_to_open("Keep the zoom", false),
+            "“Keep the zoom” couldn’t be opened. It has no worktree."
+        );
+        assert_eq!(
+            nothing_to_open("Keep the zoom", true),
+            "“Keep the zoom” has no worktree to open, and what it changes can be read only on \
+             its own computer."
+        );
     }
 
     /// Whether feedback on its way arrives is not known yet, so the window

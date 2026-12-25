@@ -1155,10 +1155,19 @@ merged as well, or to open its worktree, its pull request on GitHub or its
 Linear issue, or to copy the name of its branch.
 
 A **bold title** is work you haven't opened since it last changed. To make it
-regular without opening it, select it and press **Mark as read**.
+regular without opening it, select it and press **Mark as read**. Rows that
+couldn't be marked stay selected, to try again.
 
 `↑` and `↓` move through the list, `Page Up` and `Page Down` by a screenful, and
-`Enter` opens a row: its pull request, or its worktree when it has none.
+`Enter` opens a row: its pull request, or for a branch without one, what the
+branch changes. That page lists its commits and the diff of each file against
+the branch it started from, followed by the files that aren't committed yet,
+marked "Uncommitted". `↓` and `↑` there open the next and the previous branch,
+and `Escape` goes back to the list. **Open worktree** is on the page and in the
+row's menu. If there is nothing to open, or the worktree is open already, a
+notice says so. The page also says when the branch can't be read any more, which
+changes it couldn't list, and when the branch has got a pull request, with a
+button that opens it.
 
 A pull request opened from here shows its description with the pictures, then
 the files it changes; press one for its diff. The box beneath has the keyboard.
@@ -1180,10 +1189,11 @@ that the agent isn't told twice.
 In the list, `Space` selects the row, holding `Shift` selects as you move, and
 `Ctrl+A` selects every row listed. With the mouse, press the mark at a row's
 left edge, or hold `Ctrl` or `Shift` and click. What can be done with the
-selected rows is in a bar under the list. Rows you select stay selected when a
-filter hides them, but are left alone until they are listed again. Rows keep
-their places while you go through them, and are put in order when you come back
-to the view.
+selected rows is in a bar under the list. Once it is done, those rows are no
+longer selected. One it couldn't be done to stays selected, so you can try
+again. Rows you select stay selected when a filter hides them, but are left
+alone until they are listed again. Rows keep their places while you go through
+them, and are put in order when you come back to the view.
 
 The filter finds rows that have every word you type in their title, description,
 project, branch, pull request number, Linear ticket or the agents working

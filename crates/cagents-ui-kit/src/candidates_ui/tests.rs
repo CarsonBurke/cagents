@@ -9,7 +9,7 @@ use cosmic::iced::{
 use iced_accessibility::accesskit::Role;
 
 use super::{
-    rows::tests::{NOW, board, branch, pull_request},
+    test_support::{NOW, board, branch, pull_request, read, viewing},
     *,
 };
 use crate::{
@@ -83,24 +83,6 @@ fn two_projects() -> Board {
             branch("comet", "c", "Third", 3),
         ],
     )
-}
-
-/// Reads what was filed again, which the daemon answers with this.
-fn read(state: &mut State, answer: Result<Vec<Candidate>, String>) {
-    let effects = state.update(Action::Refresh);
-    let [Effect::List(ticket, _), ..] = effects[..] else {
-        panic!("{effects:?}");
-    };
-    let answer = answer.map(|candidates| Some(Listed::new(candidates, Vec::new(), None)));
-    state.update(Action::Listed(ticket, answer));
-}
-
-/// The list of a board's work and of what was filed, once both are read.
-fn viewing(board: Board, candidates: Vec<Candidate>) -> State {
-    let mut state = State::default();
-    state.show_board(Some(&Arc::new(board)));
-    read(&mut state, Ok(candidates));
-    state
 }
 
 /// The list of candidates whose projects aren't open.
@@ -688,10 +670,14 @@ fn rows_hold_their_places_until_the_person_comes_back() {
 
 /// What a screen reader finds in the list as `state` draws it.
 fn accessible_nodes(state: &State) -> Vec<iced_accessibility::A11yNode> {
-    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
     let work = work_ui::State::default();
+    let health = crate::daemon_health::State::Responsive;
+    nodes_of(state.view(&work, false, &health))
+}
+
+fn nodes_of<Message>(mut element: Element<'_, Message>) -> Vec<iced_accessibility::A11yNode> {
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
     let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-    let mut element = state.view(&work, false, &crate::daemon_health::State::Responsive);
     let mut tree = Tree::new(element.as_widget());
     let node = element.as_widget_mut().layout(
         &mut tree,
@@ -779,7 +765,7 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     };
     let mut item = branch("atlas", "feat/labels", "wip", 2);
     let local = name(&item);
-    assert!(local.starts_with("Open wip, local, "), "{local}");
+    assert!(local.starts_with("wip, local, "), "{local}");
 
     item.summary = Some("Labels stay upright while the map turns.".to_owned());
     item.pull_request = Some(work::PullRequest {
@@ -802,7 +788,7 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     let passing = name(&item);
     assert!(
         passing.starts_with(
-            "Open Keep labels upright, open pull request #48, Checks: 3 passed, \
+            "Keep labels upright, open pull request #48, Checks: 3 passed, \
              Labels stay upright while the map turns, \
              3 files, 40 lines added, 2 lines removed, "
         ),
@@ -929,7 +915,7 @@ fn a_row_says_that_its_agent_stopped_or_has_no_usage_left() {
 
     let author = state(&item, &[(session(1), cut_off(None))]);
     let name = row_name(&author);
-    assert!(name.starts_with("Open Filed, local, Cut off, "), "{name}");
+    assert!(name.starts_with("Filed, local, Cut off, "), "{name}");
     let stranger = state(&item, &[(session(2), cut_off(None))]);
     assert!(!row_name(&stranger).contains("Cut off"));
 
@@ -958,9 +944,11 @@ fn a_row_says_that_its_agent_stopped_or_has_no_usage_left() {
         &[(session(1), cut_off(None)), (session(2), cut_off(None))],
     );
     two.update(Action::SelectAll);
-    let Some(Effect::Settle(mut settled)) = two.update(Action::SettleSelected).pop() else {
+    let effects = two.update(Action::SettleSelected);
+    let [Effect::Settle(settled), ..] = &effects[..] else {
         panic!("both stopped");
     };
+    let mut settled = settled.clone();
     settled.sort();
     assert_eq!(settled, [session(1), session(2)]);
     item.sessions = vec![agent(2, ActivityState::Approval)];
@@ -1206,9 +1194,14 @@ fn the_selected_work_whose_agents_stopped_is_marked_as_done() {
     state.update(Action::SelectAll);
     let effects = state.update(Action::SettleSelected);
     assert!(
-        matches!(&effects[..], [Effect::Settle(chats)] if *chats == [session(1)]),
+        matches!(
+            &effects[..],
+            [Effect::Settle(chats), Effect::LeaveKeyboardOn(_)] if *chats == [session(1)]
+        ),
         "{effects:?}"
     );
+    // It is shown as done from here on, so only the other is still selected.
+    assert_eq!(state.selected(), [filed(2)]);
 }
 
 /// A page on `candidate`, read once.
@@ -1642,7 +1635,10 @@ fn a_look_outlives_answers_that_miss_it_but_not_a_refusal() {
     state.update(Action::Listed(ticket, Ok(Some(listed))));
     assert!(unread(&state).is_empty());
 
-    let effects = state.update(Action::MarkedRead(Err("gone".into())));
+    let effects = state.update(Action::MarkedRead(
+        vec![CardRef::of(&items[0])],
+        Err("gone".into()),
+    ));
     // The refused look moved no revision, so the read may not name one.
     let [Effect::List(ticket, None), ..] = effects[..] else {
         panic!("{effects:?}");
@@ -1668,6 +1664,265 @@ fn a_branch_with_nothing_to_open_stays_unread() {
         "{effects:?}"
     );
     assert_eq!(unread(&state), ["First"]);
+
+    // Where Git is at hand it opens on what it changes.
+    state.set_local(true);
+    let effects = state.update(Action::Click(CardRef::of(&items[0])));
+    assert!(
+        matches!(&effects[..], [.., Effect::Show(_), Effect::Opened(_)]),
+        "{effects:?}"
+    );
+    assert!(unread(&state).is_empty());
+}
+
+/// What a screen reader finds on the page of a branch.
+fn branch_nodes(state: &State, page: &BranchPage) -> Vec<String> {
+    let health = crate::daemon_health::State::Responsive;
+    crate::ui_controls::accessibility_probe::control_bounds(
+        state.view_branch(page, false, &health),
+        900.0,
+    )
+    .into_iter()
+    .map(|(name, _)| name)
+    .collect()
+}
+
+/// Whether the page of a branch draws these words, among others.
+fn branch_says(state: &State, page: &BranchPage, words: &str) -> bool {
+    let health = crate::daemon_health::State::Responsive;
+    nodes_of(state.view_branch(page, false, &health))
+        .iter()
+        .any(|node| node.node().label().is_some_and(|said| said.contains(words)))
+}
+
+/// The page says what it couldn't list, over the files it could and without
+/// any, where it doesn't claim that nothing changed.
+#[test]
+fn a_branch_says_which_changes_it_does_not_show() {
+    let item = branch("atlas", "fix/zoom", "Keep the zoom", 1);
+    let mut state = viewing(board(&["atlas"], vec![item.clone()]), Vec::new());
+    state.set_local(true);
+    let (mut page, _) = state.open_branch(&CardRef::of(&item)).unwrap();
+    for gap in [
+        git::Gap::NoSharedHistory,
+        git::Gap::Uncommitted,
+        git::Gap::Untracked,
+    ] {
+        let some = git::Comparison {
+            gaps: vec![gap],
+            ..one_changed_file()
+        };
+        let none = git::Comparison {
+            files: Vec::new(),
+            ..some.clone()
+        };
+        page.update(page::Action::Compared(Ok(Arc::new(some))));
+        assert!(branch_says(&state, &page, gap.words()));
+        assert!(branch_says(&state, &page, "src/lib.rs"));
+        page.update(page::Action::Compared(Ok(Arc::new(none))));
+        assert!(branch_says(&state, &page, gap.words()));
+        assert!(!branch_says(&state, &page, "No changes against"));
+    }
+    let nothing = git::Comparison {
+        files: Vec::new(),
+        ..one_changed_file()
+    };
+    page.update(page::Action::Compared(Ok(Arc::new(nothing))));
+    assert!(branch_says(&state, &page, "No changes against main"));
+}
+
+/// A branch without a pull request opens on its commits and files, with what
+/// isn't committed named, and nothing there is for an agent that filed it.
+#[test]
+fn a_branch_opens_on_what_it_changes() {
+    use crate::repository::{ChangeKind, DiffEntry, RepoPath};
+    let item = branch("atlas", "fix/zoom", "Keep the zoom", 1);
+    let mut state = viewing(board(&["atlas"], vec![item.clone()]), Vec::new());
+    let card = CardRef::of(&item);
+    assert!(state.open_branch(&card).is_none(), "Git is elsewhere");
+    state.set_local(true);
+    let (mut page, effects) = state.open_branch(&card).unwrap();
+    let [page::Effect::CompareBranch(asked)] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(asked.branch, "fix/zoom");
+    assert_eq!(asked.base_branch, "origin/main");
+    assert_eq!(asked.worktree, Path::new("/trees/atlas-fix-zoom"));
+
+    let committed = one_changed_file();
+    let nothing = git::Comparison {
+        files: Vec::new(),
+        ..committed.clone()
+    };
+    page.update(page::Action::Compared(Ok(Arc::new(nothing))));
+    let shown = branch_nodes(&state, &page);
+    assert!(
+        shown.iter().any(|name| name == "Open worktree"),
+        "{shown:?}"
+    );
+    for absent in ["Conversation", "Dismiss", "pull request"] {
+        assert!(!shown.iter().any(|name| name.contains(absent)), "{shown:?}");
+    }
+
+    let mut written = committed.files.clone();
+    written.push(DiffEntry {
+        path: RepoPath::parse("src/new.rs").unwrap(),
+        old_path: None,
+        kind: ChangeKind::Untracked,
+        added_lines: None,
+        removed_lines: None,
+    });
+    let both = git::Comparison {
+        files: written,
+        uncommitted: vec![git::Uncommitted::for_test(
+            crate::repository::ChangeArea::Untracked,
+        )],
+        ..committed
+    };
+    page.update(page::Action::Compared(Ok(Arc::new(both))));
+    let shown = branch_nodes(&state, &page);
+    for name in ["Collapse src/lib.rs", "Collapse src/new.rs, uncommitted"] {
+        assert!(shown.iter().any(|shown| shown == name), "{name}: {shown:?}");
+    }
+}
+
+/// A pull request opened from the branch meanwhile is said and led to, for as
+/// long as it is open.
+#[test]
+fn an_open_branch_says_when_it_gets_a_pull_request() {
+    let item = branch("atlas", "fix/zoom", "Keep the zoom", 1);
+    let mut state = viewing(board(&["atlas"], vec![item.clone()]), Vec::new());
+    state.set_local(true);
+    let (page, _) = state.open_branch(&CardRef::of(&item)).unwrap();
+    let said = "This branch now has pull request #48";
+    assert!(!branch_says(&state, &page, said));
+
+    let mut reviewed = item;
+    reviewed.pull_request = Some(pull_request(48, "Keep the zoom"));
+    let with = Arc::new(board(&["atlas"], vec![reviewed.clone()]));
+    state.show_board(Some(&with));
+    assert!(branch_says(&state, &page, said));
+    let shown = branch_nodes(&state, &page);
+    assert!(
+        shown.iter().any(|name| name == "Open pull request"),
+        "{shown:?}"
+    );
+
+    if let Some(pull_request) = &mut reviewed.pull_request {
+        pull_request.state = work::PullRequestState::Merged;
+    }
+    let merged = Arc::new(board(&["atlas"], vec![reviewed]));
+    state.show_board(Some(&merged));
+    assert!(!branch_says(&state, &page, said));
+}
+
+/// Up and Down go through the branches as they are listed, past what has a
+/// page of its own, and Escape goes back to them.
+#[test]
+fn the_arrows_go_from_a_branch_to_the_one_beside_it() {
+    let mut reviewed = branch("atlas", "b", "Second", 2);
+    reviewed.pull_request = Some(pull_request(48, "Second"));
+    let items = [
+        branch("atlas", "a", "First", 1),
+        reviewed,
+        branch("atlas", "c", "Third", 3),
+    ];
+    let mut state = viewing(board(&["atlas"], items.to_vec()), Vec::new());
+    state.set_local(true);
+    let [first, _, third] = items.each_ref().map(CardRef::of);
+    assert_eq!(state.branch_beside(&first, true), Some(third.clone()));
+    assert_eq!(state.branch_beside(&third, false), Some(first.clone()));
+    assert_eq!(state.branch_beside(&third, true), None);
+    assert_eq!(state.branch_beside(&first, false), None);
+
+    let key = |key, modifiers| BranchPage::key(&pressing(key, modifiers));
+    let none = Modifiers::empty();
+    assert_eq!(key("Down", none), Some(BranchKey::Step { forward: true }));
+    assert_eq!(key("Up", none), Some(BranchKey::Step { forward: false }));
+    assert_eq!(key("Escape", none), Some(BranchKey::Back));
+    assert_eq!(key("Down", Modifiers::SHIFT), None);
+}
+
+/// Nothing tells the page that a file was written, so it asks Git again, and
+/// keeps what it shows until another answer comes.
+#[test]
+fn an_open_branch_is_read_again_on_its_schedule() {
+    let item = branch("atlas", "fix/zoom", "Keep the zoom", 1);
+    let mut state = viewing(board(&["atlas"], vec![item.clone()]), Vec::new());
+    state.set_local(true);
+    let (mut page, _) = state.open_branch(&CardRef::of(&item)).unwrap();
+    page.update(page::Action::Compared(Ok(Arc::new(one_changed_file()))));
+    assert!(state.freshen_branch(&mut page).is_empty());
+    page.page_mut().age(Duration::from_secs(60));
+    let effects = state.freshen_branch(&mut page);
+    assert!(
+        matches!(&effects[..], [page::Effect::CompareBranch(_)]),
+        "{effects:?}"
+    );
+    // A read that fails leaves the changes and their diffs as they are.
+    page.update(page::Action::Compared(Err("busy".into())));
+    page.page_mut().age(Duration::from_secs(60));
+    let effects = state.freshen_branch(&mut page);
+    assert!(
+        matches!(&effects[..], [page::Effect::CompareBranch(_)]),
+        "{effects:?}"
+    );
+    let effects = page.update(page::Action::Compared(Ok(Arc::new(one_changed_file()))));
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, page::Effect::Render { .. })),
+        "{effects:?}"
+    );
+}
+
+/// One failed read is made up for by the next. From the second in a row the
+/// page says that what it shows is out of date, until Git answers again.
+#[test]
+fn a_branch_that_keeps_failing_says_it_is_out_of_date() {
+    let item = branch("atlas", "fix/zoom", "Keep the zoom", 1);
+    let mut state = viewing(board(&["atlas"], vec![item.clone()]), Vec::new());
+    state.set_local(true);
+    let (mut page, _) = state.open_branch(&CardRef::of(&item)).unwrap();
+    let gone = "The branch fix/zoom no longer exists";
+    let compared = |answer: Result<git::Comparison, &str>| {
+        page::Action::Compared(answer.map(Arc::new).map_err(str::to_owned))
+    };
+    page.update(compared(Ok(one_changed_file())));
+    page.update(compared(Err(gone)));
+    assert!(!branch_says(&state, &page, gone));
+    page.page_mut().age(Duration::from_secs(60));
+    state.freshen_branch(&mut page);
+    page.update(compared(Err(gone)));
+    assert!(branch_says(&state, &page, gone));
+    assert!(branch_says(&state, &page, "src/lib.rs"), "it stays shown");
+
+    // Trying again reads it at once, and the reason stays until it answers.
+    let effects = page.update(page::Action::RetryRead);
+    assert!(
+        matches!(&effects[..], [page::Effect::CompareBranch(_)]),
+        "{effects:?}"
+    );
+    assert!(branch_says(&state, &page, "Trying again…"));
+    assert!(branch_says(&state, &page, gone));
+    page.update(compared(Ok(one_changed_file())));
+    assert!(!branch_says(&state, &page, gone));
+    page.update(compared(Err(gone)));
+    assert!(!branch_says(&state, &page, gone), "counted from the start");
+
+    // Its commits are held to the same.
+    page.update(page::Action::Tab(PageTab::Commits));
+    page.update(page::Action::Commits(Ok(git::Log {
+        tips: git::Tips {
+            head: "a".repeat(40),
+            merge_base: None,
+        },
+        commits: Vec::new(),
+    })));
+    page.update(page::Action::Tips(Err(gone.into())));
+    assert!(!branch_says(&state, &page, gone));
+    page.update(page::Action::Tips(Err(gone.into())));
+    assert!(branch_says(&state, &page, gone));
 }
 
 #[test]
@@ -1686,25 +1941,65 @@ fn a_selection_is_marked_as_read() {
     read_looks(&mut state, vec![fresh.clone()], looks);
     state.update(Action::SelectAll);
     let effects = state.update(Action::ReadSelected);
-    let [Effect::MarkRead(read), ..] = &effects[..] else {
+    let [Effect::MarkRead(marked), Effect::LeaveKeyboardOn(_)] = &effects[..] else {
         panic!("{effects:?}");
     };
     let look = Look {
         at_unix_ms: SCANNED,
         head: Some("a".repeat(40)),
     };
-    assert_eq!(read.items, [(named(&items[1]), look)]);
-    assert_eq!(read.filed, [(fresh.id, fresh.updated_ms)]);
+    // Each row by itself, so that one refused doesn't hold up the others.
+    let second = CardRef::of(&items[1]);
+    let of = |card: &CardRef| {
+        let mut marked = marked.iter();
+        &marked.find(|(row, _)| row == card).expect("it is marked").1
+    };
+    assert_eq!(marked.len(), 2);
+    assert_eq!(of(&second).items, [(named(&items[1]), look)]);
+    assert_eq!(of(&filed(1)).filed, [(fresh.id, fresh.updated_ms)]);
     assert!(unread(&state).is_empty());
     assert!(state.update(Action::ReadSelected).is_empty());
 
-    let effects = state.update(Action::MarkedRead(Err("gone".into())));
+    let rows: Vec<_> = marked.iter().map(|(row, _)| row.clone()).collect();
+    let refused = Action::MarkedRead(rows.clone(), Err("gone".into()));
+    let effects = state.update(refused);
     assert!(
         matches!(
             effects[..],
             [Effect::List(..), Effect::Notice { warning: true, .. }]
         ),
         "{effects:?}"
+    );
+    assert_eq!(
+        picked(&state).len(),
+        3,
+        "a refusal leaves them all selected"
+    );
+    let refused = vec![(second.clone(), "It is gone".to_owned())];
+    let effects = state.update(Action::MarkedRead(rows, Ok(refused)));
+    let [
+        ..,
+        Effect::Notice {
+            text,
+            details: Some(details),
+            warning: true,
+        },
+    ] = &effects[..]
+    else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(text, "“Second” couldn’t be marked as read.");
+    assert_eq!(details, "It is gone");
+    assert_eq!(picked(&state).len(), 2, "only the refused one stays");
+    assert!(
+        state
+            .update(Action::MarkedRead(vec![second], Ok(Vec::new())))
+            .is_empty()
+    );
+    assert_eq!(
+        picked(&state),
+        ["First"],
+        "what it was done to is let go of"
     );
 }
 
@@ -1759,10 +2054,10 @@ fn work_marked_as_read_is_so_later_than_it_was_last_opened() {
     assert_eq!(unread(&state), ["First"]);
     state.update(Action::SelectAll);
     let effects = state.update(Action::ReadSelected);
-    let [Effect::MarkRead(read), ..] = &effects[..] else {
+    let [Effect::MarkRead(marked), ..] = &effects[..] else {
         panic!("{effects:?}");
     };
-    assert!(read.items[0].1.at_unix_ms > opened.at_unix_ms);
+    assert!(marked[0].1.items[0].1.at_unix_ms > opened.at_unix_ms);
     // An answer that missed it doesn't undo it.
     read_looks(&mut state, Vec::new(), known());
     assert!(unread(&state).is_empty());
@@ -1914,9 +2209,11 @@ fn a_failure_report_goes_beneath_the_notice_not_into_its_line() {
 fn one_changed_file() -> git::Comparison {
     git::Comparison {
         head: "a".repeat(40),
-        merge_base: "b".repeat(40),
+        merge_base: Some("b".repeat(40)),
         base_ref: "main".into(),
-        directory: "/src/acme-1".into(),
+        directory: "/src/acme/.git".into(),
+        worktree: "/src/acme-1".into(),
+        uncommitted: Vec::new(),
         files: vec![crate::repository::DiffEntry {
             path: crate::repository::RepoPath::parse("src/lib.rs").unwrap(),
             old_path: None,
@@ -1925,6 +2222,7 @@ fn one_changed_file() -> git::Comparison {
             removed_lines: Some(0),
         }],
         omitted: 0,
+        gaps: Vec::new(),
     }
 }
 
@@ -3529,9 +3827,11 @@ fn a_menu_opened_on_one_of_several_selected_rows_marks_them_all() {
 }
 
 /// The selected rows are marked together, in the list's order, and stay
-/// selected.
+/// selected until the queue has them. The keyboard goes to the row it was on,
+/// as the bar goes with the selection.
 #[test]
 fn the_selected_work_is_marked_for_the_steward_queue() {
+    use crate::steward_ui::test_support::entry;
     let items = [
         branch("atlas", "a", "First", 1),
         branch("atlas", "b", "Second", 2),
@@ -3542,7 +3842,11 @@ fn the_selected_work_is_marked_for_the_steward_queue() {
     assert!(state.update(mark.clone()).is_empty(), "there is no queue");
     state.set_steward(Some(Arc::default()));
     let effects = state.update(mark);
-    let [Effect::Steward(steward_ui::Command::Ask(asked))] = &effects[..] else {
+    let [
+        Effect::Steward(steward_ui::Command::Ask(asked), rows),
+        Effect::LeaveKeyboardOn(_),
+    ] = &effects[..]
+    else {
         panic!("{effects:?}");
     };
     assert_eq!(
@@ -3553,6 +3857,20 @@ fn the_selected_work_is_marked_for_the_steward_queue() {
         }
     );
     assert_eq!(picked(&state), ["First", "Second"]);
+
+    // The second is still worked on without its merge, so it stays.
+    let marked = |item, mode, stage| steward::Entry {
+        mode,
+        ..entry(ItemRef::of(item), stage)
+    };
+    let queue = steward::Queue {
+        entries: vec![
+            marked(&items[1], steward::Mode::Soft, steward::State::Running),
+            marked(&items[0], steward::Mode::Merge, steward::State::Queued),
+        ],
+    };
+    state.steward_answered(rows, asked, &queue);
+    assert_eq!(picked(&state), ["Second"]);
 }
 
 /// One key puts the row it is on in the steward queue and takes it off again,
@@ -3571,7 +3889,7 @@ fn s_marks_for_stewarding_and_takes_the_mark_back() {
     assert!(state.key(&key).is_none(), "there is no queue");
     let asked = |state: &mut State| match &press(state, "s", Modifiers::empty())[..] {
         [] => None,
-        [Effect::Steward(steward_ui::Command::Ask(asked))] => Some(asked.clone()),
+        [Effect::Steward(steward_ui::Command::Ask(asked), _)] => Some(asked.clone()),
         effects => panic!("{effects:?}"),
     };
     let marks = |items: &[Item]| {
@@ -3589,9 +3907,35 @@ fn s_marks_for_stewarding_and_takes_the_mark_back() {
         entries: vec![waiting],
     })));
     assert_eq!(asked(&mut state), Some(Request::Remove { ids }));
-    // Of two selected, the one not marked yet is.
+    // Of two selected, the one not marked yet is. Both are let go of then, or
+    // the key would take the first off again.
     state.update(Action::SelectAll);
-    assert_eq!(asked(&mut state), marks(&items[1..]));
+    let effects = press(&mut state, "s", Modifiers::empty());
+    let [Effect::Steward(steward_ui::Command::Ask(request), rows)] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(Some(request.clone()), marks(&items[1..]));
+    let queue = Queue {
+        entries: items
+            .iter()
+            .map(|item| entry(ItemRef::of(item), Stage::Queued))
+            .collect(),
+    };
+    state.steward_answered(rows, request, &queue);
+    assert!(state.selected().is_empty());
+
+    // One that an agent took meanwhile is still on the queue, so it stays.
+    state.update(Action::SelectAll);
+    let taken = entry(ItemRef::of(&items[0]), Stage::Running);
+    let request = Request::Remove {
+        ids: vec![taken.id],
+    };
+    let rows: Vec<_> = items.iter().map(CardRef::of).collect();
+    let queue = Queue {
+        entries: vec![taken],
+    };
+    state.steward_answered(&rows, &request, &queue);
+    assert_eq!(picked(&state), ["First"]);
 
     // An agent has it, so there is nothing to take back.
     state.update(Action::ClearSelection);
@@ -3671,6 +4015,52 @@ fn a_branchs_row_says_how_far_it_is_from_its_base() {
     assert!(!name(&item).contains("ahead of"));
 }
 
+/// A row tells what Git and GitHub know of its work, never that the work is
+/// finished because its agent is: one that is done has no mark and no words.
+/// A merged or closed pull request is named, and that it may lack commits.
+#[test]
+fn a_row_tells_what_became_of_its_work_and_not_that_its_agent_is_done() {
+    let mut item = branch("atlas", "a", "wip", 1);
+    let name = |item: &Item| row_name(&viewing(board(&["atlas"], vec![item.clone()]), Vec::new()));
+    let alone = name(&item);
+    item.sessions = vec![work::Session {
+        id: TerminalId::new(),
+        provider: Some(Provider::Claude),
+        title: None,
+        state: ActivityState::Idle,
+        background: None,
+        standing: None,
+    }];
+    assert_eq!(
+        name(&item),
+        alone,
+        "nothing is said of an agent that is done"
+    );
+    assert!(
+        !alone.contains("inished") && !alone.contains("erged"),
+        "{alone}"
+    );
+
+    let mut past = |state| {
+        item.pull_request = Some(work::PullRequest {
+            state,
+            contains_local_head: false,
+            ..pull_request(48, "Keep labels upright")
+        });
+        name(&item)
+    };
+    let merged = past(work::PullRequestState::Merged);
+    assert!(
+        merged.contains(", #48 was merged, maybe without every commit here, "),
+        "{merged}"
+    );
+    let closed = past(work::PullRequestState::Closed);
+    assert!(
+        closed.contains(", #48 was closed without merging, "),
+        "{closed}"
+    );
+}
+
 /// A pull request that lacks commits made in its worktree is not all there is
 /// to review. A branch without one has nothing to be behind.
 #[test]
@@ -3706,7 +4096,7 @@ fn a_row_is_as_tall_as_its_words() {
             width,
         )
         .into_iter()
-        .find(|(name, _)| name.starts_with("Open First, "))
+        .find(|(name, _)| name.starts_with("First, "))
         .map(|(_, bounds)| bounds.height)
         .expect("the row")
     };

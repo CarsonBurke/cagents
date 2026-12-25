@@ -1326,6 +1326,7 @@ impl Cagents {
             focus_answer: false,
             goes_on: None,
             asking_about: Vec::new(),
+            branch: None,
         }
     }
 
