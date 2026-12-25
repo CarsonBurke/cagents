@@ -1337,7 +1337,8 @@ impl Cagents {
             runtime.dictation,
             Some(Pane::Session(_) | Pane::Consent(_) | Pane::Downloading(_))
         );
-        if !under_way && (self.chat_start_pending(card) || runtime.composer_read_only(false)) {
+        let starting = self.chat_start_pending(card) && !self.chat_opens_to_page(card);
+        if !under_way && (starting || self.chat_composer_read_only(card)) {
             self.say_in_chat(
                 card,
                 "This message box takes no typing now, so dictation can't start.",

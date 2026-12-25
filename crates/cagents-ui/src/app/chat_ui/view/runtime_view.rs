@@ -1211,6 +1211,9 @@ impl Runtime {
             None
         };
         match self.snapshot.send_now {
+            _ if self.holds_until_connected() => {
+                ("Queued", Some(format!("goes once {provider} connects")))
+            }
             _ if after_stop == Some(QueueTiming::HeldByStop) => {
                 queued("waits for you after the stop")
             }
@@ -2442,7 +2445,8 @@ impl Runtime {
         surface_scale: f32,
     ) -> Element<'a, Message> {
         let transition = transition.into();
-        let transitioning = !matches!(transition, ViewTransition::Idle);
+        let transitioning = transition.holds_pane();
+        let connecting_to_page = matches!(transition, ViewTransition::ConnectingToPage { .. });
         if self.awaiting_admission() {
             return self.pending_admission_view(
                 transcript_clearance,
@@ -3083,7 +3087,7 @@ impl Runtime {
         let transcript_layer = crate::ui_trace::region("transcript", transcript_layer);
         let transcript_layer = crate::interaction::layer(
             transcript_layer,
-            self.history_retry_view(transitioning)
+            self.history_retry_view(transitioning && !connecting_to_page)
                 .unwrap_or_else(|| widget::Space::new().into()),
         );
         // The jump to new activity floats over the transcript's foot rather
@@ -3132,7 +3136,11 @@ impl Runtime {
         // itself.
         // An explicit resume says so on its own stopped control, whereas a
         // silently parked conversation wakes with a subtle inline status.
-        if transitioning
+        if (transitioning || connecting_to_page)
+            && !matches!(
+                transition,
+                ViewTransition::ConnectingToPage { quiet: true, .. }
+            )
             && self.queued.is_none()
             && (!matches!(transition, ViewTransition::Resuming) || self.silently_parked())
             && !(matches!(transition, ViewTransition::Connecting)
@@ -3186,6 +3194,8 @@ impl Runtime {
                     .into(),
             );
         } else if !waiting_for_account_home
+            // Its line above says that it is on its way.
+            && !connecting_to_page
             && (self.start_blocked.is_some()
                 || ((self.disconnected || (self.provider_stopped() && !self.silently_parked()))
                     && self.auth_error().is_none()))
@@ -3620,6 +3630,7 @@ impl Runtime {
                 ViewTransition::CheckingAccountUsage
                     | ViewTransition::ChoosingAccount
                     | ViewTransition::PreparingAutomaticDraft
+                    | ViewTransition::ConnectingToPage { sends: true, .. }
                     | ViewTransition::MovingAccount {
                         send: Some(PendingSend::Waiting),
                         ..

@@ -1929,7 +1929,27 @@ fn follow_ups_and_controls_take_handles_positionally() {
     assert_eq!(handles, ["1a2b", "9f8e"]);
     assert!(any && show.full);
     assert_eq!(timeout, 5.0);
-    assert!(Cli::try_parse_from(["cagents", "agent", "wait"]).is_err());
+    assert_eq!(show.tail, 400);
+    assert!(matches!(parse(&["wait"]), AgentCommand::Wait { handles, .. } if handles.is_empty()));
+    assert!(
+        matches!(parse(&["close", "1a2b", "9f8e"]), AgentCommand::Close { agents, interrupted: false } if agents == ["1a2b", "9f8e"])
+    );
+    assert!(Cli::try_parse_from(["cagents", "agent", "close"]).is_err());
+    assert!(matches!(
+        parse(&["requests"]),
+        AgentCommand::Requests {
+            agent: None,
+            all: false
+        }
+    ));
+    assert!(matches!(
+        parse(&["requests", "--all"]),
+        AgentCommand::Requests {
+            agent: None,
+            all: true
+        }
+    ));
+    assert!(Cli::try_parse_from(["cagents", "agent", "requests", "1a2b", "--all"]).is_err());
     assert!(
         Cli::try_parse_from([
             "cagents", "agent", "status", "1a2b", "--full", "--tail", "3"
@@ -2141,15 +2161,65 @@ fn summary(agent: &str, run: &str) -> Summary {
 }
 
 #[test]
+fn a_wait_without_handles_is_for_agents_whose_run_is_unfinished() {
+    use cagents::agent_execution::State;
+    let listed = |number: u8, state| {
+        let id = format!("{number:08}-0000-4000-8000-000000000001");
+        Summary {
+            state,
+            ..summary(&id, &id)
+        }
+    };
+    let targets = unfinished(&[
+        listed(1, State::Running),
+        listed(2, State::Succeeded),
+        listed(3, State::Waiting),
+        listed(4, State::Accepted),
+        listed(5, State::Failed),
+    ]);
+    let named: Vec<_> = targets
+        .iter()
+        .map(|target| match target {
+            WaitTarget::Agent { agent, .. } => agent.to_string()[..8].to_owned(),
+            WaitTarget::Run(run) => panic!("{run} instead of its agent"),
+        })
+        .collect();
+    assert_eq!(named, ["00000001", "00000003", "00000004"]);
+}
+
+#[test]
+fn a_partial_close_names_what_closed_and_what_did_not() {
+    let one = summary(
+        "11111111-0000-4000-8000-000000000001",
+        "21111111-0000-4000-8000-000000000001",
+    );
+    let two = summary(
+        "33333333-0000-4000-8000-000000000001",
+        "43333333-0000-4000-8000-000000000001",
+    );
+    let (closed, kept) = (one.agent.id, two.agent.id);
+    let error = not_closed(
+        Handles::among(&[one, two], &[]),
+        &[closed],
+        vec![(kept, AppError::new("agent.close", "It is still working."))],
+    );
+    assert_eq!(
+        error.message,
+        "Could not close 33333333: It is still working. Closed: 11111111"
+    );
+    assert_eq!(error.details, Some(json!({"failed": [kept]})));
+}
+
+#[test]
 fn readable_agent_list_labels_waiting_and_unknown_results_with_an_empty_state() {
-    assert_eq!(list_human(&[], &[], &[], "cagents"), "No open agents");
+    assert_eq!(list_human(&[], &[], &[], &[], "cagents"), "No open agents");
     let mut entry = summary(
         "abcdef00-0000-4000-8000-000000000001",
         "12345678-0000-4000-8000-000000000001",
     );
     entry.agent.name = Some("reviewer\nnext".into());
     entry.state = cagents::agent_execution::State::Waiting;
-    let human = list_human(std::slice::from_ref(&entry), &[], &[], "cagents");
+    let human = list_human(std::slice::from_ref(&entry), &[], &[], &[], "cagents");
     assert_eq!(
         human,
         "AGENT     NAME           PROVIDER  STATE              RUN\n\
@@ -2159,7 +2229,7 @@ fn readable_agent_list_labels_waiting_and_unknown_results_with_an_empty_state() 
              `cagents agent requests abcdef00` lists what it asks"
     );
     entry.state = cagents::agent_execution::State::Interrupted;
-    assert!(list_human(&[entry], &[], &[], "cagents").contains("Outcome unknown"));
+    assert!(list_human(&[entry], &[], &[], &[], "cagents").contains("Outcome unknown"));
 }
 
 /// What an agent lost when the computer stopped shows beside a run that
@@ -2178,7 +2248,7 @@ fn an_agent_cut_off_after_its_run_says_so() {
     };
     let stopped = [lost(entry.agent.id, None)];
     entry.state = cagents::agent_execution::State::Succeeded;
-    let human = list_human(std::slice::from_ref(&entry), &[], &stopped, "cagents");
+    let human = list_human(std::slice::from_ref(&entry), &[], &stopped, &[], "cagents");
     assert_eq!(
         human,
         "AGENT     PROVIDER  STATE      RUN       STOPPED\n\
@@ -2187,36 +2257,34 @@ fn an_agent_cut_off_after_its_run_says_so() {
              hint: `cagents agent status abcdef00` shows its latest result; \
              `cagents agent send abcdef00 PROMPT` goes on with one that stopped"
     );
-    let row = summary_row(&entry, &[], &stopped, false, Detail::Sparse);
+    let row = summary_row(&entry, &[], &stopped, &[], false, Detail::Sparse);
     assert_eq!(row["stopped"], why);
     entry.state = cagents::agent_execution::State::Interrupted;
-    assert!(!list_human(std::slice::from_ref(&entry), &[], &stopped, "cagents").contains("send"));
+    assert!(
+        list_human(std::slice::from_ref(&entry), &[], &[], &[], "cagents")
+            .contains("`cagents agent send abcdef00 PROMPT` goes on with one that stopped")
+    );
     entry.state = cagents::agent_execution::State::Running;
-    assert!(!list_human(&[entry], &[], &stopped, "cagents").contains("STOPPED"));
+    assert!(!list_human(&[entry], &[], &stopped, &[], "cagents").contains("STOPPED"));
     assert_eq!(
         with_second_line("Agent a: Succeeded\nDone", "Stopped"),
         "Agent a: Succeeded\nStopped\nDone"
     );
 
-    // An uncertain run goes on only once its owner names it.
-    let (_, Reply::Status { agent, mut run }) = running() else {
+    let (_, Reply::Status { agent, .. }) = running() else {
         unreachable!()
     };
-    run.state = cagents::agent_execution::State::Interrupted;
     assert_eq!(
-        go_on(&agent, &run, true, false, "cagents").unwrap(),
-        format!(
-            "cagents agent send {} --acknowledge-interrupted {} PROMPT",
-            agent.id, run.id
-        )
+        go_on(&agent, true, false, "cagents").unwrap(),
+        format!("cagents agent send {} PROMPT", agent.id)
     );
     // Nobody else's agent, with no conversation to reopen.
-    assert_eq!(go_on(&agent, &run, false, false, "cagents"), None);
+    assert_eq!(go_on(&agent, false, false, "cagents"), None);
 
     // One the caller didn't start has no row of its own to say it in.
     let other = "00000000-0000-4000-8000-000000000009".parse().unwrap();
     assert_eq!(
-        list_human(&[], &[], &[lost(other, Some("fixer"))], "cagents"),
+        list_human(&[], &[], &[lost(other, Some("fixer"))], &[], "cagents"),
         format!(
             "No open agents started from here\n\nOther agents that stopped:\n\
              AGENT                                 NAME   STOPPED\n\
@@ -2238,12 +2306,12 @@ fn an_owner_is_told_whose_interrupted_work_a_person_may_have_gone_on_with() {
         "abcdef00-0000-4000-8000-000000000001",
         "12345678-0000-4000-8000-000000000001",
     );
-    let row = |taken_over| summary_row(&entry, &[], &[], taken_over, Detail::Sparse);
+    let row = |taken_over| summary_row(&entry, &[], &[], &[], taken_over, Detail::Sparse);
     assert_eq!(row(true)["taken_over"], true);
     assert_eq!(row(false).get("taken_over"), None);
 
     // `--fields` offers every field a row can carry.
-    let complete = summary_row(&entry, &[], &[], true, Detail::Complete);
+    let complete = summary_row(&entry, &[], &[], &[], true, Detail::Complete);
     let mut carried: Vec<_> = complete.as_object().unwrap().keys().collect();
     let mut offered = LIST_FIELDS.to_vec();
     carried.sort();
@@ -2274,7 +2342,13 @@ fn agent_rows_are_placed_by_project() {
         kind: Default::default(),
         ordinal: 0,
     }];
-    let human = list_human(&[first.clone(), second.clone()], &projects, &[], "cagents");
+    let human = list_human(
+        &[first.clone(), second.clone()],
+        &projects,
+        &[],
+        &[],
+        "cagents",
+    );
     assert_eq!(
         human,
         "AGENT       PROVIDER  STATE      RUN         DIRECTORY\n\
@@ -2288,7 +2362,7 @@ fn agent_rows_are_placed_by_project() {
     let mut elsewhere = second;
     elsewhere.agent.spec.target.repository = "/other".into();
     elsewhere.agent.spec.target.directory = "/other/sub".into();
-    let human = list_human(&[first, elsewhere], &projects, &[], "cagents");
+    let human = list_human(&[first, elsewhere], &projects, &[], &[], "cagents");
     assert!(
         human.starts_with("AGENT       PROVIDER  STATE      RUN         PROJECT  DIRECTORY\n"),
         "{human}"
@@ -2408,6 +2482,24 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
         None
     );
     assert!(named_elsewhere(vec![other.clone(), other.clone()], &chat).is_err());
+
+    // A wait takes a session's ID, but an agent's run names only itself.
+    let run = RunId::new();
+    let mut working = member.clone();
+    working.session.delegation.as_mut().unwrap().run = Some(run);
+    let members = [working.clone(), other.clone()];
+    assert_eq!(
+        of_session(&members, &id.to_string()).unwrap(),
+        Some(&working)
+    );
+    assert_eq!(of_session(&members, &chat).unwrap(), Some(&other));
+    assert_eq!(of_session(&members, &run.to_string()).unwrap(), None);
+    assert_eq!(of_session(&members, &agent.to_string()).unwrap(), None);
+    assert!(
+        not_an_agent(&chat, &other)
+            .message
+            .contains(&format!("send {chat} MESSAGE"))
+    );
     other.session.relation = Relation::Myself;
     assert_eq!(named_elsewhere(vec![other], &chat).unwrap(), None);
 
@@ -3214,6 +3306,11 @@ fn handles_resolve_by_unique_prefix_and_name_their_rivals() {
     for missing in ["zzzz", "", "9", "9f8"] {
         assert!(resolve(&summaries, missing).is_err(), "{missing:?}");
     }
+
+    // One that starts several of the caller's own is not looked up among
+    // other sessions, where it could name exactly one.
+    assert!(begins_one(&summaries, " 1A2B"));
+    assert!(!begins_one(&summaries, "zzzz"));
 }
 
 #[test]

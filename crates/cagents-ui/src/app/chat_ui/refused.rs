@@ -380,6 +380,8 @@ impl Cagents {
     /// Ends what waits for the start `attempted` to bring its chat's provider
     /// up, now that it won't, and says what that came to.
     pub(super) fn end_idle_resume(&mut self, attempted: Target) {
+        // Another start may be under way already, which the queue waits for.
+        let connecting = self.chat_opens_to_page(attempted.card);
         let runtime = match self.cards.get_mut(&attempted.card) {
             Some(CardRuntime::Chat(runtime)) => Some(runtime),
             _ => self.chat_ui.parked.get_mut(&attempted.card),
@@ -388,7 +390,14 @@ impl Cagents {
             return;
         };
         let target = runtime.target;
-        if let Some(pending) = runtime.take_idle_resume(attempted) {
+        let returned = !connecting && runtime.return_unconnected_followups();
+        let pending = runtime.take_idle_resume(attempted).or_else(|| {
+            returned.then_some(IdleResumeAction::Submit {
+                revision: runtime.revision,
+                mode: PromptMode::Send,
+            })
+        });
+        if let Some(pending) = pending {
             self.say_wake_refused(target, &pending);
         }
     }

@@ -25212,6 +25212,9 @@ fn reopen_with(
     session.proof = Some(daemon_proof(daemon));
     drop(app.insert_chat_card(session.clone(), None, None));
     let card = app.workspace.focused().unwrap();
+    // What was saved with the workspace is there before its panes open.
+    app.chat_forget(card);
+    app.cards.remove(&card);
     app.chat_ui.drafts.insert(card, "typed after".into());
     app.chat_ui.waiting.insert(
         card,
@@ -25223,6 +25226,7 @@ fn reopen_with(
             restored: None,
         },
     );
+    drop(app.open_placed_chat(card, session.clone()));
     let target = chat_runtime_attempt(&app, card);
     // The fixture daemon is "fixture"; the saved session names `daemon`.
     session.proof = Some(daemon_proof("fixture"));

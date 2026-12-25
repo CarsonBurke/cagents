@@ -382,7 +382,9 @@ impl Cagents {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
             return false;
         };
-        if self.chat_awaiting_admission(card) || self.chat_start_pending(card) {
+        if self.chat_awaiting_admission(card)
+            || (self.chat_start_pending(card) && !self.chat_opens_to_page(card))
+        {
             return false;
         }
         !matches!(

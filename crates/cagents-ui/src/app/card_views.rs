@@ -1057,14 +1057,14 @@ impl Cagents {
                     widget::column::with_children(vec![
                         crate::ui_controls::activity_spinner(24.0, design::accent_color),
                         design::title(labels.starting).into(),
-                        design::caption(if self.waits_for_disk_space(id) {
-                            format!("{} This opens once there is space.", Self::full_disk())
-                        } else {
-                            "Preparing this pane…".to_owned()
-                        })
-                            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-                            .into(),
                     ])
+                    .push_maybe(self.waits_for_disk_space(id).then(|| {
+                        design::caption(format!(
+                            "{} This opens once there is space.",
+                            Self::full_disk()
+                        ))
+                        .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                    }))
                     .align_x(Alignment::Center)
                     .spacing(space::M),
                 )
