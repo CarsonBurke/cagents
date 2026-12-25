@@ -1835,22 +1835,7 @@ fn check_removable_worktree(
     // Git refuses a dirty worktree itself, but not one whose detached HEAD is
     // the only thing holding its commits.
     service.refuse_losing_detached_commits(root, record, &cancellation)?;
-    // Git refuses a worktree with a checked-out submodule, one whose
-    // directory holds a `.git`; a submodule never checked out there is
-    // removed like any directory. Only a gitlink can hold one: every other
-    // index entry is a file.
-    let index = service
-        .index_paths(destination, &cancellation)
-        .map_err(|error| error.to_string())?;
-    if index.gitlinks
-        && index.paths.iter().any(|path| {
-            // A tracked symlink is a file entry, even when it points at
-            // a directory holding a `.git`.
-            let entry = destination.join(path.as_os_str());
-            std::fs::symlink_metadata(&entry).is_ok_and(|metadata| metadata.is_dir())
-                && entry.join(".git").exists()
-        })
-    {
+    if crate::worktree_cleanup::has_checked_out_submodule(&service, destination)? {
         return Err(
             "it has checked-out submodules, which Git removes only with --force. Use \
              git worktree remove --force in a terminal on the device."
@@ -2136,6 +2121,9 @@ impl PreparedWorktreeRemoval {
                 .list_worktrees(&self.root, &cancellation)
                 .map_err(|error| error.to_string())?;
             crate::repository::refuse_nested_worktrees(path, &records)?;
+            // Its files go after this has answered, so what can't be deleted
+            // is said now. Nothing that ran in there writes any more.
+            crate::worktree_cleanup::survey(path)?;
             // Recheck after reading Git's registrations, which can still point
             // to the same admin dir after a checkout swap.
             self.ensure_directories_current()?;

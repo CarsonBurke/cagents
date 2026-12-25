@@ -2035,6 +2035,75 @@ fn final_device_worktree_removal_preserves_a_new_untracked_file() {
     assert!(!root.join(".worktrees/feature").exists());
 }
 
+/// The files go once the person has their answer, and Git no longer looks into
+/// the folder by then.
+#[test]
+fn a_device_removal_refuses_what_it_cannot_delete_or_would_lose() {
+    use std::{
+        fs::{self, Permissions},
+        os::unix::fs::PermissionsExt as _,
+        time::{Duration, Instant},
+    };
+
+    let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+        module_path!(),
+        "::a_device_removal_refuses_what_it_cannot_delete_or_would_lose"
+    )) else {
+        return;
+    };
+    let directory = crate::repository::retained_managed_fixture_directory();
+    let root = directory.path();
+    git_output(root, &["init", "-q", "-b", "main"]);
+    git_output(root, &["config", "user.name", "Test"]);
+    git_output(root, &["config", "user.email", "test@example.invalid"]);
+    git_output(root, &["commit", "--allow-empty", "-m", "initial"]);
+    git_output(
+        root,
+        &["worktree", "add", "-b", "feature", ".worktrees/feature"],
+    );
+    let checkout = root.join(".worktrees/feature");
+    let remove = |meanwhile: &dyn Fn()| {
+        PreparedWorktreeRemoval::prepare(root.to_owned(), "feature")
+            .unwrap()
+            .remove(Instant::now() + Duration::from_secs(60), || {
+                meanwhile();
+                Ok(())
+            })
+    };
+
+    fs::create_dir_all(root.join(".git/info")).unwrap();
+    fs::write(root.join(".git/info/exclude"), "/target/\n").unwrap();
+    let target = checkout.join("target");
+    fs::create_dir(&target).unwrap();
+    fs::set_permissions(&target, Permissions::from_mode(0o000)).unwrap();
+    let refused = remove(&|| {});
+    assert!(checkout.is_dir());
+    fs::set_permissions(&target, Permissions::from_mode(0o700)).unwrap();
+    let error = refused.unwrap_err();
+    assert!(error.contains("target can't be read"), "{error}");
+
+    let head = String::from_utf8(git_output(root, &["rev-parse", "HEAD"])).unwrap();
+    let gitlink = format!("160000,{},vendored", head.trim());
+    git_output(
+        &checkout,
+        &["update-index", "--add", "--cacheinfo", &gitlink],
+    );
+    git_output(&checkout, &["commit", "-q", "-m", "gitlink"]);
+    let vendored = checkout.join("vendored");
+    fs::create_dir_all(&vendored).unwrap();
+    let error = remove(&|| {
+        // At the recorded commit, so that Git's status shows nothing.
+        git_output(&vendored, &["clone", "-q", root.to_str().unwrap(), "."]);
+    })
+    .unwrap_err();
+    assert!(error.contains("submodules"), "{error}");
+    assert!(vendored.join(".git").is_dir());
+
+    fs::remove_dir_all(vendored.join(".git")).unwrap();
+    remove(&|| {}).unwrap();
+    assert!(!checkout.exists());
+}
+
 /// Killed at the worst moment, a removal has taken the folder away while Git
 /// still knows the worktree.
 #[test]

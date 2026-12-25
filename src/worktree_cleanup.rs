@@ -368,8 +368,30 @@ pub fn running_windows() -> Result<Vec<crate::instance::VerifiedWindow>, String>
 pub const WRITTEN_MEANWHILE: &str =
     "Something wrote in the worktree while it was being deleted. Nothing was deleted.";
 
+/// Whether a submodule is checked out in the worktree whose files are in
+/// `folder`: one whose directory holds a `.git`. One never checked out there is
+/// removed like any directory. Only a gitlink can hold one: every other index
+/// entry is a file.
+#[cfg(feature = "host")]
+pub(crate) fn has_checked_out_submodule(
+    service: &crate::repository::RepositoryService<impl crate::process::ProcessExecutor>,
+    folder: &Path,
+) -> Result<bool, String> {
+    let index = service
+        .index_paths(folder, &crate::process::CancellationToken::new())
+        .map_err(|error| error.to_string())?;
+    Ok(index.gitlinks
+        && index.paths.iter().any(|path| {
+            // A tracked symlink is a file entry, even when it points at
+            // a directory holding a `.git`.
+            let entry = folder.join(path.as_os_str());
+            std::fs::symlink_metadata(&entry).is_ok_and(|metadata| metadata.is_dir())
+                && entry.join(".git").exists()
+        }))
+}
+
 /// Refuses a worktree, whose files are in `folder`, that `git worktree remove`
-/// would refuse.
+/// would refuse. Git itself can't once the folder is set aside.
 #[cfg(feature = "host")]
 fn refuse_changed(
     service: &crate::repository::RepositoryService<impl crate::process::ProcessExecutor>,
@@ -388,6 +410,7 @@ fn refuse_changed(
     }
     if std::fs::read_dir(admin.path().join("modules"))
         .is_ok_and(|mut modules| modules.next().is_some())
+        || has_checked_out_submodule(service, folder)?
     {
         return Err("The worktree has submodules of its own. Nothing was deleted.".into());
     }
