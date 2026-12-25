@@ -36,6 +36,9 @@ HANG_GUARD = 60
 def workspace_manifests(root):
     workspace = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]
     for member in workspace["members"]:
+        # A vendored member keeps its upstream's formatting.
+        if member.startswith("vendor/"):
+            continue
         manifest = root / member / "Cargo.toml"
         yield manifest, tomllib.loads(manifest.read_text())
 

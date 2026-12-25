@@ -354,6 +354,8 @@ mod tests {
         rows.remove("project_close_sequences").unwrap();
         rows.remove("scope_retired_panes").unwrap();
         rows.remove("detached_view_operations").unwrap();
+        // The build that opened the store last.
+        rows.remove("last_opened").unwrap();
         for table in [
             "local_pane_chat_drafts",
             "local_pane_chat_replacements",
@@ -369,7 +371,6 @@ mod tests {
             "agent_run_update_forgone",
             "agent_run_limits",
             "chat_limit_waits",
-            "chat_owed_modes",
             "chat_accounts_left",
             "automation_sign_in_waits",
             "automation_sign_in_notices",
@@ -384,12 +385,17 @@ mod tests {
             "automation_merge_arms",
             "automation_merge_starts",
             "automation_steward_queue",
+            "holds",
         ]
         .into_iter()
         .chain(super::super::command_schema::TABLE_NAMES)
         .chain(super::super::COMMAND_RUNTIME_TABLES.iter().copied())
         {
             assert_eq!(rows.remove(table), Some(Vec::new()), "{table}");
+        }
+        // Schema 68 notes whose permission mode an older store never kept.
+        for row in rows.remove("chat_owed_modes").unwrap() {
+            assert_eq!(row[1], Value::Text(String::new()));
         }
         rows
     }

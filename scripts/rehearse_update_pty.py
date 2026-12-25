@@ -19,7 +19,7 @@ import stat
 PROMPTS = re.compile(
     rb'(?P<confirm>(?:[^\r\n]*(?:\[y/N\]|\[Y/n\])[ \t]*'
     rb'|[^\r\n]*Enter: review what stops[ \t]+n: cancel[ \t]*\r?\n))'
-    rb'|(?P<working>[^\r\n]*i: interrupt them now[^\r\n]*n: cancel[ \t]*\r?\n)'
+    rb'|(?P<working>[^\r\n]*i: (?:interrupt them|review stops) now[^\r\n]*n: cancel[ \t]*\r?\n)'
     rb'|(?P<stop>[^\r\n]*Anything else cancels\.[ \t]*\r?\n)')
 
 
@@ -79,6 +79,8 @@ def main():
                         help='decline and fail if the first review is not the working-agents choice')
     parser.add_argument('--require-idle', action='store_true',
                         help='require the captured ordinary review to resume exactly the naturally completed seeded chat')
+    parser.add_argument('--settle', type=float, default=0,
+                        help='answer a prompt after the first only once nothing was printed for this many seconds, and only the last one shown')
     parser.add_argument('--timeout', type=float, default=240)
     parser.add_argument('--review-root', type=Path)
     parser.add_argument('--review-output', type=Path)
@@ -129,6 +131,10 @@ def main():
             # These are the updater's confirmation markers, including prompts
             # arriving across separate PTY reads. Do not queue answers early.
             while match := PROMPTS.search(pending):
+                if args.settle and prompt_count:
+                    if select.select([fd], [], [], args.settle)[0]:
+                        break
+                    *_, match = PROMPTS.finditer(pending)
                 prompt_count += 1
                 review=None
                 if args.review_root:

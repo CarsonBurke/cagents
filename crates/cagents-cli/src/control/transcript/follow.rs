@@ -1,6 +1,6 @@
 //! `cagents transcript --follow`: a conversation's entries as they are saved.
 use super::*;
-use cagents::{agent::ActivityState, agent_execution::transcript::NO_SESSION};
+use cagents::agent_execution::transcript::NO_SESSION;
 use std::{collections::HashSet, io::Write};
 
 /// Between reads of the newest page.
@@ -201,12 +201,10 @@ fn latest(
     Ok(page)
 }
 
-/// Whether the session is known to be in a turn.
+/// Whether the session is known to be in a turn. One that finished may have
+/// left something running or scheduled, which adds nothing to that turn.
 fn in_turn(page: &Page) -> bool {
-    !matches!(
-        page.session.session.state,
-        ActivityState::Idle | ActivityState::Unknown
-    )
+    page.session.session.state.is_unfinished()
 }
 
 /// How many of a page's entries won't change: a turn may still add calls to
@@ -232,6 +230,7 @@ fn settled(page: &Page) -> usize {
 mod tests {
     use super::super::tests::{entry, query, session, text};
     use super::*;
+    use cagents::agent::ActivityState;
     use cagents::agent_execution::transcript::{ToolCount, ToolRun};
 
     fn said(id: &str) -> Entry {
@@ -306,6 +305,24 @@ mod tests {
         assert_eq!(ended, Ended::Closed);
         // `parent` could name another session later.
         assert_eq!(asked[1].session, session().session.id.to_string());
+    }
+
+    /// A server it brought up or a turn it scheduled can last for hours.
+    #[test]
+    fn a_finished_turns_tools_do_not_wait_for_what_it_left_behind() {
+        use ActivityState::{Background, LeftRunning, Scheduled};
+        for (state, late) in [(LeftRunning, false), (Scheduled, false), (Background, true)] {
+            let mut pages: Vec<_> = (0..QUIET_READS)
+                .map(|_| page(state, vec![said("a"), ran("t", 1)], None))
+                .collect();
+            pages.push(page(state, vec![said("a"), ran("t", 1), said("b")], None));
+            let expected = if late {
+                vec![vec!["a"], vec!["t", "b"]]
+            } else {
+                vec![vec!["a"], vec!["t"], vec!["b"]]
+            };
+            assert_eq!(followed(pages).0, expected, "{state:?}");
+        }
     }
 
     /// The state of a terminal session can still say it rests when its turn

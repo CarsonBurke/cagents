@@ -3,6 +3,7 @@
 pub use cagents::chat::notification::Preview;
 
 use super::{Event, Request, RequestKind, Snapshot};
+use crate::chat::failure::says_mode_set;
 use crate::digest::hex;
 use crate::notifications::{Content, Kind, RequestType, presentation};
 use std::collections::HashSet;
@@ -24,6 +25,15 @@ pub(super) fn observe(preview: &mut Preview, event: &Event, pending: &HashSet<St
     }
 }
 
+/// The error of `state`, unless it only tells of a permission mode, which no
+/// turn failed by.
+fn failure(state: &Snapshot) -> Option<&str> {
+    state
+        .error
+        .as_deref()
+        .filter(|message| !says_mode_set(message))
+}
+
 /// Bounded source metadata captured under the model lock; projection and
 /// formatting run after releasing it, independently of transcript storage.
 pub(crate) struct FrameContext {
@@ -37,7 +47,7 @@ impl FrameContext {
         Self {
             session_id: state.session_id.clone(),
             conversation: presentation::title(state.title.as_deref().unwrap_or_default()),
-            error: bounded(state.error.as_deref().unwrap_or_default(), RETAINED_BYTES),
+            error: bounded(failure(state).unwrap_or_default(), RETAINED_BYTES),
             preview: state.notification_preview.as_ref().clone(),
         }
     }
@@ -94,7 +104,9 @@ impl FrameContext {
                 Event::ProviderTitleCleared { id } if self.session_id.as_ref() == Some(id) => {
                     self.conversation.clear();
                 }
-                Event::Error { message, .. } => self.error = bounded(message, RETAINED_BYTES),
+                Event::Error { message, .. } if !says_mode_set(message) => {
+                    self.error = bounded(message, RETAINED_BYTES);
+                }
                 Event::TurnFinished { outcome, .. } if contexts < CONTEXTS => {
                     pending.push(*outcome);
                     contexts += 1;
@@ -157,13 +169,18 @@ fn public_question_preview(request: &Request) -> Option<String> {
 ///
 /// It covers the leading request, the one the notice describes
 /// ([`crate::chat::leading_request`]): the notice is new exactly when what
-/// it says is.
-pub(crate) fn waiting_fingerprint(requests: &[Request]) -> Option<String> {
+/// it says is. `asked_as` gives the provider's own id for the one a request is
+/// shown under, which changes with anything in the request, also with what a
+/// notice doesn't say.
+pub(crate) fn waiting_fingerprint<'a>(
+    requests: &'a [Request],
+    asked_as: impl Fn(&str) -> Option<&'a str>,
+) -> Option<String> {
     use sha2::{Digest, Sha256};
     let request = crate::chat::leading_request(requests)?;
     let mut digest = Sha256::new();
     for text in [
-        request.id.as_str(),
+        asked_as(&request.id).unwrap_or(&request.id),
         request.title.as_str(),
         request.description.as_str(),
     ] {
@@ -255,9 +272,7 @@ pub(crate) fn notification_content(state: &Snapshot, kind: Kind) -> Content {
         content.preview = preview;
     }
     if content.preview.is_empty() {
-        content.preview = state
-            .notification_preview
-            .response(state.error.as_deref(), kind);
+        content.preview = state.notification_preview.response(failure(state), kind);
     }
     content.preview = presentation::plain_preview(&content.preview);
     content
@@ -324,6 +339,36 @@ mod tests {
             &HashSet::new(),
         );
         assert_eq!(contexts[0].preview, words);
+    }
+
+    #[test]
+    fn a_failure_is_not_told_as_the_permission_mode_that_was_set() {
+        let error = |message: String| Event::Error {
+            message,
+            fatal: false,
+        };
+        let set = format!("{} part of it isn't.", crate::chat::failure::MODE_SET);
+        let state = Snapshot {
+            error: Some(set.clone()),
+            ..Snapshot::default()
+        };
+        let contexts = FrameContext::capture(&state).project(
+            &[
+                error("Actual provider failure".into()),
+                error(set.clone()),
+                Event::TurnFinished {
+                    key: Some("turn".into()),
+                    outcome: Kind::Failed,
+                },
+            ],
+            &HashSet::new(),
+        );
+        assert_eq!(contexts[0].preview, "Actual provider failure");
+        assert!(
+            !notification_content(&state, Kind::Failed)
+                .preview
+                .contains(&set)
+        );
     }
 
     #[test]
@@ -443,12 +488,12 @@ mod tests {
         let content = notification_content(&snapshot, Kind::Waiting);
         assert!(content.preview.contains("Which config_file.rs strategy?"));
         assert!(!content.preview.contains("PRIVATE"));
-        let original = waiting_fingerprint(&snapshot.requests);
+        let original = waiting_fingerprint(&snapshot.requests, |_| None);
         snapshot.requests[0].fields[0].initial = "EDITED_ANSWER".into();
         snapshot.requests[0].fields[1].initial = "EDITED_SECRET".into();
-        assert_eq!(waiting_fingerprint(&snapshot.requests), original);
+        assert_eq!(waiting_fingerprint(&snapshot.requests, |_| None), original);
         snapshot.requests[0].fields[1].label = "EDITED_SECRET_LABEL".into();
-        let changed_secret_prompt = waiting_fingerprint(&snapshot.requests);
+        let changed_secret_prompt = waiting_fingerprint(&snapshot.requests, |_| None);
         assert_ne!(changed_secret_prompt, original);
         assert!(
             !notification_content(&snapshot, Kind::Waiting)
@@ -457,7 +502,7 @@ mod tests {
         );
         snapshot.requests[0].fields[0].choices[0].label = "Keep revised option".into();
         assert_ne!(
-            waiting_fingerprint(&snapshot.requests),
+            waiting_fingerprint(&snapshot.requests, |_| None),
             changed_secret_prompt
         );
         snapshot.requests[0].fields[0].label = "λ".repeat(RETAINED_BYTES * 2);
@@ -485,11 +530,14 @@ mod tests {
             request(RequestKind::Approval, "deploy"),
         ];
         // A question arriving ahead of the approval changes nothing the notice says.
-        assert_eq!(waiting_fingerprint(&both), waiting_fingerprint(&approval));
+        assert_eq!(
+            waiting_fingerprint(&both, |_| None),
+            waiting_fingerprint(&approval, |_| None)
+        );
         // Another approval in its place is news, though the question still leads the list.
-        let before = waiting_fingerprint(&both);
+        let before = waiting_fingerprint(&both, |_| None);
         both[1] = request(RequestKind::Approval, "publish");
-        assert_ne!(waiting_fingerprint(&both), before);
+        assert_ne!(waiting_fingerprint(&both, |_| None), before);
         let content = notification_content(
             &Snapshot {
                 requests: both,

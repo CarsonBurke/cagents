@@ -1494,13 +1494,17 @@ where
                     task_mark(viewer, settings, *done)
                 }
             },
-            view_with(
-                bullet.items(),
-                Settings {
-                    spacing: settings.spacing * 0.6,
-                    ..settings
-                },
-                viewer,
+            viewer.list_item(
+                None,
+                bullet,
+                view_with(
+                    bullet.items(),
+                    Settings {
+                        spacing: settings.spacing * 0.6,
+                        ..settings
+                    },
+                    viewer,
+                ),
             )
         ]
         .spacing(settings.spacing)
@@ -1557,13 +1561,17 @@ where
                 Some(task_mark(viewer, settings, *done))
             }
         })
-        .push(view_with(
-            bullet.items(),
-            Settings {
-                spacing: settings.spacing * 0.6,
-                ..settings
-            },
-            viewer,
+        .push(viewer.list_item(
+            Some(i as u64 + start),
+            bullet,
+            view_with(
+                bullet.items(),
+                Settings {
+                    spacing: settings.spacing * 0.6,
+                    ..settings
+                },
+                viewer,
+            ),
         ))
         .spacing(settings.spacing)
         .into()
@@ -1660,13 +1668,15 @@ where
     let table = table(
         columns.iter().enumerate().map(move |(i, column)| {
             table::column(
-                items(viewer, settings, &column.header),
+                viewer.table_cell(i, items(viewer, settings, &column.header)),
                 move |row: &Row| {
-                    if let Some(cells) = row.cells.get(i) {
+                    let contents = if let Some(cells) = row.cells.get(i) {
                         items(viewer, settings, cells)
                     } else {
                         text("").into()
-                    }
+                    };
+
+                    viewer.table_cell(i, contents)
                 },
             )
             .align_x(match column.alignment {
@@ -1799,6 +1809,36 @@ where
         done: bool,
     ) -> Element<'a, Message, Theme, Renderer> {
         checkbox(done).size(settings.text_size).into()
+    }
+
+    /// Displays the contents of a list's item, beside its mark: its `number`
+    /// in an ordered list, or else a bullet.
+    ///
+    /// By default, it shows them as they are.
+    fn list_item(
+        &self,
+        number: Option<u64>,
+        bullet: &'a Bullet,
+        contents: Element<'a, Message, Theme, Renderer>,
+    ) -> Element<'a, Message, Theme, Renderer> {
+        let _number = number;
+        let _bullet = bullet;
+
+        contents
+    }
+
+    /// Displays the contents of a cell of a table that [`table`] draws, in
+    /// the given `column`.
+    ///
+    /// By default, it shows them as they are.
+    fn table_cell(
+        &self,
+        column: usize,
+        contents: Element<'a, Message, Theme, Renderer>,
+    ) -> Element<'a, Message, Theme, Renderer> {
+        let _column = column;
+
+        contents
     }
 
     /// Displays an unordered list.
