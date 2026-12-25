@@ -192,7 +192,7 @@ impl SidebarState {
     pub fn hover_list(&mut self, model: &SidebarModel, compact: bool, over: bool) {
         if !over {
             self.release_list_hold();
-        } else if !self.list_hovered && !model.projects.is_empty() {
+        } else if !self.list_hovered && !(model.projects.is_empty() && model.elsewhere.is_empty()) {
             // A list still loading holds nothing worth keeping; the pointer's
             // next move over the loaded list takes the hold.
             self.list_hovered = true;
@@ -222,15 +222,21 @@ impl SidebarState {
         } else {
             Vec::new()
         };
+        let elsewhere: Vec<_> =
+            elsewhere::listed_channels(&model.elsewhere, &self.nav, compact).collect();
         if let Some(hold) = self.nav.list_hold.get()
             && rows.iter().all(|row| hold.in_progress.contains(row))
             && rail.iter().all(|row| hold.rail.contains(row))
+            && elsewhere
+                .iter()
+                .all(|channel| hold.elsewhere.contains(channel))
         {
             return;
         }
         if let Some(hold) = self.nav.list_hold.get_mut() {
             hold.in_progress.extend(rows);
             hold.rail.extend(rail);
+            hold.elsewhere.extend(elsewhere);
         }
     }
 

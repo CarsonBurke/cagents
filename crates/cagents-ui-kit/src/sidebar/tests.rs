@@ -64,7 +64,7 @@ fn worktree_group_row(
 }
 
 fn empty(state: &SidebarState, compact: bool, modal_open: bool) -> Element<'static, SidebarAction> {
-    super::empty(&state.nav, compact, modal_open, false)
+    super::empty(&state.nav, compact, modal_open, false, &[])
 }
 
 #[test]
@@ -17158,7 +17158,7 @@ fn every_pane_state_offers_its_action_under_an_accessible_name() {
 
     // The start page has the button, so the list beside it has only words.
     for compact in [false, true] {
-        let beside = super::empty(&SidebarState::default().nav, compact, false, true);
+        let beside = super::empty(&SidebarState::default().nav, compact, false, true, &[]);
         assert_eq!(button_labels(beside), Vec::<String>::new());
     }
 }
@@ -22367,6 +22367,7 @@ fn attention_decisions_bar_shows_count_refresh_and_holds_height_under_hover() {
 /// dialog. Without any, the list is as it was.
 #[test]
 fn another_computers_rows_name_their_computer() {
+    use crate::agent::ActivityState;
     let renderer = headless_renderer();
     let state = SidebarState::default();
     let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);

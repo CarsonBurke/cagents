@@ -106,10 +106,10 @@ pub use project_list::{
     selected_project, status_glyph, view, view_in_window, workspace_mark, worktree_indicators,
 };
 use project_list::{
-    FileMenus, Listing, ProjectMenus, WorktreeRowState, file_context_controls, folder_root, footer,
-    lists_kept_attention_rows, member_is_grouped, ordered_members, pinned_header_fill,
-    primary_worktree_id, pull_how_focus_id, scheduled_line, sidebar_scroll_direction,
-    worktree_group_focus_id,
+    FileMenus, Listing, ProjectMenus, WorktreeRowState, elsewhere, file_context_controls,
+    folder_root, footer, lists_kept_attention_rows, member_is_grouped, ordered_members,
+    pinned_header_fill, primary_worktree_id, pull_how_focus_id, scheduled_line,
+    sidebar_scroll_direction, worktree_group_focus_id,
 };
 pub use worktree_panel::{
     InspectorPanel, WorktreePanel, bound_source_control, delete_focus_candidates,

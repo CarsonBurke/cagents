@@ -531,7 +531,7 @@ pub enum Message {
     },
     /// Another window sent the person here for one of this one's channels.
     ActivateChannel {
-        channel: ChannelId,
+        channel: crate::model::ChannelId,
         token: Option<String>,
     },
     ChannelActivationExpired(u64),

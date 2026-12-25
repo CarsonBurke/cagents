@@ -3883,6 +3883,7 @@ impl Cagents {
         // Turning the experiment off takes the rows with it, however it was
         // turned off.
         if !self.sidebar_model.elsewhere.is_empty() && !self.watches_devices() {
+            self.device_mirrors.forget_activity();
             self.sync_elsewhere();
         }
         let activation = Task::batch([

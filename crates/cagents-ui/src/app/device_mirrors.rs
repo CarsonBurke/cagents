@@ -54,6 +54,12 @@ impl State {
         }
     }
 
+    /// Forgets what the agents on other devices did. A window that stopped
+    /// showing them hears nothing until it shows them again.
+    pub(super) fn forget_activity(&mut self) {
+        self.activity.clear();
+    }
+
     /// The main window opened; observing may begin.
     pub(super) fn window_opened(&mut self) {
         self.opened = true;

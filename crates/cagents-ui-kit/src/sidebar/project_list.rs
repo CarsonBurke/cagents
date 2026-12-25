@@ -10,7 +10,7 @@ pub(super) use super::context_menus::{
 };
 use super::context_menus::{RowOffers, RunAction, context_controls_with_display};
 
-mod elsewhere;
+pub(super) mod elsewhere;
 pub use elsewhere::{
     ElsewhereChannel, ElsewhereKey, ElsewhereProject, elsewhere_channel_focus_id,
     first_elsewhere_result,
@@ -1217,9 +1217,15 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
         return project_scroll(
             widget::column::with_capacity(3)
                 .spacing(if compact { space::XS } else { space::S })
-                .push_maybe(
-                    first_folder.then(|| empty(nav, compact, modal_open, props.beside_start_page)),
-                )
+                .push_maybe(first_folder.then(|| {
+                    empty(
+                        nav,
+                        compact,
+                        modal_open,
+                        props.beside_start_page,
+                        &props.elsewhere,
+                    )
+                }))
                 .push(elsewhere)
                 .push_maybe(in_progress)
                 .padding(RowGrid::list_padding(compact))
@@ -1246,13 +1252,25 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
                     } else {
                         // Nothing needs the user, though agents are still at work.
                         widget::column::with_children(vec![
-                            empty(nav, compact, modal_open, props.beside_start_page),
+                            empty(
+                                nav,
+                                compact,
+                                modal_open,
+                                props.beside_start_page,
+                                &props.elsewhere,
+                            ),
                             in_progress,
                         ])
                         .into()
                     }
                 }
-                None => empty(nav, compact, modal_open, props.beside_start_page),
+                None => empty(
+                    nav,
+                    compact,
+                    modal_open,
+                    props.beside_start_page,
+                    &props.elsewhere,
+                ),
             },
             nav.filter,
             sticky_viewport,
@@ -1497,7 +1515,9 @@ pub(super) fn empty(
     compact: bool,
     modal_open: bool,
     beside_start_page: bool,
+    elsewhere: &[std::sync::Arc<ElsewhereProject>],
 ) -> Element<'static, SidebarAction> {
+    let unasked = elsewhere::unasked(elsewhere);
     let searching = (!compact || nav.controls_expanded) && !nav.query.trim().is_empty();
     let (icon_name, title, detail, action_label, action) = if searching {
         (
@@ -1518,7 +1538,7 @@ pub(super) fn empty(
             ),
             SidebarFilter::Attention => (
                 Icon::Check,
-                "Nothing needs your attention",
+                unasked.as_deref().unwrap_or("Nothing needs your attention"),
                 "Unread chats aren't listed here.",
                 "Show all",
                 SidebarAction::SetFilter(SidebarFilter::All),
@@ -1562,7 +1582,7 @@ pub(super) fn empty(
             .id(stable_id("empty.action"));
     widget::container(
         widget::row::with_children(vec![
-            design::caption(title).width(Length::Fill).into(),
+            design::caption(title.to_owned()).width(Length::Fill).into(),
             action_button.into(),
         ])
         .spacing(space::S)

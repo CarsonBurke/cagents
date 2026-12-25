@@ -37,6 +37,7 @@ fn member(id: TerminalId, channel: Option<ChannelId>, state: ActivityState) -> M
         context: None,
         request: None,
         background: None,
+        standing: None,
     }
 }
 

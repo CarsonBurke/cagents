@@ -98,8 +98,9 @@ fn the_same_folder_on_two_computers_is_two_projects() {
     assert_eq!(first_elsewhere_result(&model, &state, false), None);
 }
 
-/// Attention lists only the channels that need the user, and none of a
-/// computer that can't be asked whether they still do.
+/// Attention lists only the channels that need the user. Those of a computer
+/// that can't be asked whether they still do stay, and a list left empty says
+/// that it couldn't be.
 #[test]
 fn attention_lists_what_needs_the_user_there() {
     let mut model = model(vec![project(
@@ -114,13 +115,75 @@ fn attention_lists_what_needs_the_user_there() {
     );
 
     Arc::make_mut(&mut model.elsewhere[0]).away = Some("studio isn’t answering.".into());
-    assert!(shown(&model, &state).is_empty());
+    assert_eq!(shown(&model, &state)[0].2, ["asks"]);
+    assert!(unasked(&model.elsewhere).unwrap().contains("studio"));
     state.apply(&SidebarAction::SetFilter(SidebarFilter::All));
     assert_eq!(
         shown(&model, &state)[0].2.len(),
         2,
         "its rows stay in the whole list"
     );
+}
+
+/// The rail draws the channels worth a glance, and its header still counts
+/// the rest.
+#[test]
+fn the_rail_draws_only_news() {
+    let mut channels = vec![channel("asks", waiting()), channel("works", working())];
+    channels.extend((0..300).map(|_| channel("idle", AttentionSummary::default())));
+    let model = model(vec![project("studio", channels)]);
+    let mut state = SidebarState::default();
+    let row = |state: &SidebarState| {
+        let row = listed(&model.elsewhere, &state.nav, true).remove(0);
+        (row.channels.len(), row.matching)
+    };
+    assert_eq!(row(&state), (2, 302));
+    assert_eq!(shown(&model, &state)[0].2.len(), 302, "the open list");
+    search(&mut state, "idle");
+    assert_eq!(row(&state), (300, 300), "a search shows its matches");
+}
+
+/// Rows hold still under the pointer as this window's own do: one that no
+/// longer needs the user stays, and only a request joins.
+#[test]
+fn rows_hold_still_under_the_pointer() {
+    for compact in [false, true] {
+        let mut model = model(vec![project(
+            "studio",
+            vec![
+                channel("first", waiting()),
+                channel("second", AttentionSummary::default()),
+                channel("third", waiting()),
+            ],
+        )]);
+        let mut state = SidebarState::default();
+        if !compact {
+            state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+        }
+        let titles = |model: &SidebarModel, state: &SidebarState| -> Vec<String> {
+            listed(&model.elsewhere, &state.nav, compact)
+                .into_iter()
+                .flat_map(|row| row.channels)
+                .map(|channel| channel.title.clone())
+                .collect()
+        };
+        let say = |model: &mut SidebarModel, index: usize, attention| {
+            Arc::make_mut(&mut model.elsewhere[0]).channels[index].attention = attention;
+        };
+        state.hover_list(&model, compact, true);
+        say(&mut model, 0, AttentionSummary::default());
+        assert_eq!(titles(&model, &state), ["first", "third"]);
+        // Not a request, so it waits for the pointer to leave.
+        let failed = AttentionSummary::card(None, true, Some(UpdateConcern::Failed));
+        say(&mut model, 1, failed);
+        assert_eq!(titles(&model, &state), ["first", "third"]);
+        say(&mut model, 1, waiting());
+        state.follow_list(&model, compact);
+        say(&mut model, 1, AttentionSummary::default());
+        assert_eq!(titles(&model, &state), ["first", "second", "third"]);
+        state.hover_list(&model, compact, false);
+        assert_eq!(titles(&model, &state), ["third"]);
+    }
 }
 
 /// Folds are kept with the window's view, and a view saved before there

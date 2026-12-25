@@ -67,9 +67,63 @@ impl ElsewhereProject {
     }
 }
 
+/// Whether the Attention list or the rail draws `channel`, which matches the
+/// search. The rail has room only for news. A computer that can't be asked
+/// keeps what needed the user when it was last heard, dimmed: it may still.
+///
+/// While the pointer holds the list, what it showed stays and only a request
+/// joins, as this window's own rows do; see [`ListHold`].
+fn glanced_at(
+    nav: &NavigationListState,
+    project: &ElsewhereProject,
+    channel: &ElsewhereChannel,
+) -> bool {
+    let attention = channel.attention;
+    let news = attention.needs_attention()
+        || (nav.filter == SidebarFilter::All
+            && project.away.is_none()
+            && (attention.unread != 0 || attention.activity().is_some()));
+    match nav.list_hold.get() {
+        Some(hold) => hold.elsewhere.contains(&channel.id) || (news && attention.waits_on_user()),
+        None => news,
+    }
+}
+
+/// What the Attention list says when it is empty while a computer can't be
+/// asked whether anything there needs the user.
+pub(in crate::sidebar) fn unasked(projects: &[Arc<ElsewhereProject>]) -> Option<String> {
+    let away: BTreeSet<&str> = projects
+        .iter()
+        .filter(|project| project.away.is_some())
+        .map(|project| project.device.as_str())
+        .collect();
+    let who = match away.len() {
+        0 => return None,
+        1 => (*away.first()?).to_owned(),
+        count => format!("{count} computers"),
+    };
+    Some(format!(
+        "Nothing here needs your attention, but {who} can’t be asked"
+    ))
+}
+
+/// The channels [`listed`] keeps, folded or not.
+pub(in crate::sidebar) fn listed_channels<'a>(
+    projects: &'a [Arc<ElsewhereProject>],
+    nav: &NavigationListState,
+    compact: bool,
+) -> impl Iterator<Item = ChannelId> + 'a {
+    listed(projects, nav, compact)
+        .into_iter()
+        .flat_map(|row| row.channels)
+        .map(|channel| channel.id)
+}
+
 /// A project as the list draws it now: the channels that match.
 pub(in crate::sidebar) struct Listed<'a> {
     project: &'a ElsewhereProject,
+    /// How many of its channels match, which the rail doesn't all draw.
+    matching: usize,
     channels: Vec<&'a ElsewhereChannel>,
     folded: bool,
 }
@@ -91,15 +145,20 @@ pub(in crate::sidebar) fn listed<'a>(
                 || matches(&project.device)
                 || matches(&project.repository.to_string_lossy());
             let attention = nav.filter == SidebarFilter::Attention;
-            let channels: Vec<_> = project
+            let mut channels: Vec<_> = project
                 .channels
                 .iter()
                 .filter(|channel| whole || matches(&channel.title))
-                .filter(|channel| !attention || project.attention(channel).needs_attention())
+                .filter(|channel| !attention || glanced_at(nav, project, channel))
                 .collect();
+            let matching = channels.len();
+            if compact && !attention && query.is_empty() {
+                channels.retain(|channel| glanced_at(nav, project, channel));
+            }
             let listed = !channels.is_empty() || (whole && !attention);
             listed.then(|| Listed {
                 project,
+                matching,
                 folded: query.is_empty() && nav.folded_elsewhere.contains(&project.key()),
                 channels,
             })
@@ -226,7 +285,7 @@ fn header(
             CHILD_ROW_ICON_SIZE,
         ))
     };
-    let contents = folded_contents(row.channels.len(), 0, "");
+    let contents = folded_contents(row.matching, 0, "");
     let mut name = format!(
         "{} project {} on {}, {contents}",
         if row.folded { "Expand" } else { "Collapse" },
