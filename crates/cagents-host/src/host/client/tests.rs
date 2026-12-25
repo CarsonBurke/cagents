@@ -6084,7 +6084,7 @@ fn a_resuming_hello_is_answered_what_a_view_goes_on_with() {
     let identity = Capabilities::only(Capability::DeviceIdentity);
     for (offer, expected) in [
         (None, None),
-        (Some(Capabilities::default()), None),
+        (Some(Capabilities::default()), Some(Capabilities::default())),
         (Some(leaving), Some(leaving)),
         (Some(identity), Some(identity)),
         (
