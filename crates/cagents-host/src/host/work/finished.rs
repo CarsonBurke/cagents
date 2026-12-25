@@ -190,31 +190,26 @@ impl Inner {
     }
 
     fn look(&self, host: &SharedHost, stayed: &mut Stayed) -> Result<(), String> {
-        let Some(managed) = allowed_in(host)? else {
+        let managed = allowed_in(host)?;
+        if managed.is_none() {
             stayed.clear();
+        }
+        if !is_open(host) {
             return Ok(());
-        };
+        }
         let Some(cancellation) = self.begin(host) else {
             return Ok(());
         };
         let Some(work) = host.services().work() else {
             return Ok(());
         };
+        // Also with the setting off, as it may have been turned off since. It
+        // deletes nothing.
+        work.settle_finished(host, &cancellation)?;
+        let Some(managed) = managed else {
+            return Ok(());
+        };
         let board = work.glance(host, &Scope::All)?;
-        // One that couldn't be scanned can't be read here either.
-        for project in board
-            .projects
-            .iter()
-            .filter(|project| project.scan_error.is_none())
-        {
-            if let Err(error) = removal::record::settle(&project.repository, &cancellation) {
-                tracing::warn!(
-                    project = %project.repository.display(),
-                    %error,
-                    "could not go through the records of finished worktrees"
-                );
-            }
-        }
         stayed.retain(|path, _| path.exists());
         // The longest untouched first.
         for item in board.items.iter().rev() {
@@ -266,11 +261,15 @@ impl Inner {
     }
 }
 
+/// Whether the daemon isn't about to stop or to be replaced.
+fn is_open(host: &SharedHost) -> bool {
+    crate::host::client::ensure_control_open(host).is_ok()
+        && !agent_execution::mailbox::refuses_for_update(host)
+}
+
 /// The directory setting for worktrees, if finished ones may be deleted now.
 fn allowed_in(host: &SharedHost) -> Result<Option<String>, String> {
-    if crate::host::client::ensure_control_open(host).is_err()
-        || agent_execution::mailbox::refuses_for_update(host)
-    {
+    if !is_open(host) {
         return Ok(None);
     }
     crate::instance::settings_path().map_or(Ok(None), |path| {

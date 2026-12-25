@@ -2355,7 +2355,7 @@ pub fn request_worktree_restore(
 /// The finished worktrees the computer this window shows deleted lately. `None`
 /// from a daemon that can't say.
 #[cfg(feature = "ui")]
-pub fn request_finished_deletions() -> Result<Option<Vec<crate::work::FinishedDeletion>>, String> {
+pub fn request_finished_deletions() -> Result<Option<crate::work::FinishedListing>, String> {
     editor_client()?
         .finished_deletions(
             crate::work::FinishedDeletions {

@@ -12,7 +12,7 @@ use crate::{
     process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
     project_location::{git_directories, worktree_identity},
     repository::RepositoryService,
-    work::{FinishedDeletion, FinishedDeletions, Scope},
+    work::{FinishedDeletion, FinishedDeletions, FinishedListing, Scope},
     worktree_content::{FINISHED_REFS, SNAPSHOT_REFS},
 };
 
@@ -83,24 +83,39 @@ fn parse(line: &str) -> Option<Record> {
 
 /// Makes ordinary snapshots of the records of deletions that were cut short,
 /// so that none is told of once a person deletes the worktree. What they hold
-/// is kept.
-pub(in crate::host::work) fn settle(
-    repository: &Path,
-    cancellation: &CancellationToken,
-) -> Result<(), String> {
+/// is kept. One that can't be made one stays as it is, and stops no other.
+fn settle(repository: &Path, cancellation: &CancellationToken) -> Result<(), String> {
+    let update = |changes: String| {
+        let command = branch::git_command(repository)
+            .args(["update-ref", "--stdin"])
+            .stdin(changes);
+        run(&command, cancellation)
+    };
     for record in records(repository, cancellation)? {
+        if cancellation.is_cancelled() {
+            break;
+        }
         // In this order. Another daemon that is still at it holds the lock
         // from before it wrote the record until the worktree is gone or back.
         if !is_unlocked(&record.origin.path) || !record.was_cut_short() {
             continue;
         }
         let Record { name, oid, .. } = &record;
-        let command = branch::git_command(repository)
-            .args(["update-ref", "--stdin"])
-            .stdin(format!(
-                "create {SNAPSHOT_REFS}{name} {oid}\ndelete {FINISHED_REFS}{name} {oid}\n"
-            ));
-        run(&command, cancellation)?;
+        let delete = format!("delete {FINISHED_REFS}{name} {oid}\n");
+        let settled = update(format!("create {SNAPSHOT_REFS}{name} {oid}\n{delete}"))
+            // Git writes one ref after the other, so an earlier try that was
+            // cut short may have left both.
+            .or_else(|error| {
+                update(format!("verify {SNAPSHOT_REFS}{name} {oid}\n{delete}")).map_err(|_| error)
+            });
+        if let Err(error) = settled {
+            tracing::warn!(
+                repository = %repository.display(),
+                record = %name,
+                %error,
+                "could not make a snapshot of the record of a deletion that was cut short"
+            );
+        }
     }
     Ok(())
 }
@@ -140,28 +155,54 @@ pub(in crate::host::work) fn ensure_deletable(
 }
 
 impl Handle {
+    /// [`settle`]s the records of every open project.
+    pub(in crate::host::work) fn settle_finished(
+        &self,
+        host: &SharedHost,
+        cancellation: &CancellationToken,
+    ) -> Result<(), String> {
+        for project in self.resolve(host, &Scope::All)? {
+            // One on a disk that isn't there says nothing each time.
+            if !project.repository.exists() {
+                continue;
+            }
+            if let Err(error) = settle(&project.repository, cancellation) {
+                tracing::warn!(
+                    project = %project.repository.display(),
+                    %error,
+                    "could not go through the records of finished worktrees"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// The worktrees deleted lately because they were finished, newest first,
     /// but for those that are back. A project that can't be read hides no
-    /// other.
+    /// other, and is named.
     pub(in crate::host) fn finished_deletions(
         &self,
         host: &SharedHost,
         scope: &Scope,
-    ) -> Result<Vec<FinishedDeletion>, String> {
+    ) -> Result<FinishedListing, String> {
         let mut deletions = Vec::new();
+        let mut unread = Vec::new();
         for project in self.resolve(host, scope)? {
             match news(&project.repository, SystemTime::now(), &self.0.cancellation) {
                 Ok(found) => deletions.extend(found),
-                Err(error) => tracing::warn!(
-                    project = %project.repository.display(),
-                    %error,
-                    "could not read which finished worktrees were deleted"
-                ),
+                Err(error) => {
+                    tracing::warn!(
+                        project = %project.repository.display(),
+                        %error,
+                        "could not read which finished worktrees were deleted"
+                    );
+                    unread.push(project.repository);
+                }
             }
         }
         deletions.sort_by_key(|deletion| std::cmp::Reverse(deletion.at_unix_ms));
         deletions.truncate(MOST);
-        Ok(deletions)
+        Ok(FinishedListing { deletions, unread })
     }
 }
 

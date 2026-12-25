@@ -39,7 +39,7 @@ pub enum Action {
     },
     /// The finished worktrees the daemon deleted lately; `None` from one that
     /// can't say.
-    Listed(Option<Vec<crate::work::FinishedDeletion>>),
+    Listed(Option<crate::work::FinishedListing>),
 }
 
 /// Makes each worktree again, in turn. Blocks.

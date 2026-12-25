@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     device_service::request_finished_deletions,
-    work::{DAY_MS, FinishedDeletion, FinishedDeletions},
+    work::{DAY_MS, FinishedDeletion, FinishedDeletions, FinishedListing},
 };
 
 /// The most that one notice names, and brings back in one go.
@@ -15,6 +15,13 @@ const REMEMBERED_MS: u64 = FinishedDeletions::NEWS_MS + 2 * DAY_MS;
 
 /// When each was deleted, by the snapshot that records it.
 pub(in crate::app) type Deletions = BTreeMap<String, u64>;
+
+fn named(listed: &[FinishedDeletion]) -> Deletions {
+    listed
+        .iter()
+        .map(|one| (one.snapshot.clone(), one.at_unix_ms))
+        .collect()
+}
 
 /// What this window has told of them.
 #[derive(Debug, Default)]
@@ -31,7 +38,7 @@ pub(in crate::app) struct Finished {
 #[derive(Debug)]
 struct Told {
     offer: uuid::Uuid,
-    deletions: Deletions,
+    deletions: Vec<FinishedDeletion>,
     seen: bool,
 }
 
@@ -63,7 +70,7 @@ impl Finished {
         told.seen = true;
         self.known
             .get_or_insert_default()
-            .extend(told.deletions.clone());
+            .extend(named(&told.deletions));
         true
     }
 
@@ -77,28 +84,44 @@ impl Finished {
         self.told.retain(|told| told.offer != offer);
     }
 
-    /// The offers of the notices that `listed` has nothing of any more, which
-    /// are to go.
-    fn withdrawn(&mut self, listed: &Deletions) -> Vec<uuid::Uuid> {
-        let (left, over): (Vec<_>, Vec<_>) = std::mem::take(&mut self.told)
-            .into_iter()
-            .partition(|told| told.deletions.keys().any(|name| listed.contains_key(name)));
+    /// The offers of the notices that `listing` has nothing of any more, which
+    /// are to go. What it couldn't read may still be gone.
+    fn withdrawn(&mut self, listing: &FinishedListing) -> Vec<uuid::Uuid> {
+        let listed = named(&listing.deletions);
+        let (left, over): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.told)
+                .into_iter()
+                .partition(|told| {
+                    told.deletions.iter().any(|one| {
+                        listed.contains_key(&one.snapshot) || listing.unread.contains(&one.project)
+                    })
+                });
         self.told = left;
         over.into_iter().map(|told| told.offer).collect()
     }
 
-    /// Those of `listed` that the person hasn't seen. Forgets what is too old
-    /// to be listed again.
-    fn news(&mut self, listed: &Deletions, now_ms: u64) -> Deletions {
+    /// Those in `listing` that the person hasn't seen, with what the notice
+    /// they join tells of projects that couldn't be read. Forgets what is too
+    /// old to be listed again.
+    fn news(&mut self, listing: FinishedListing, now_ms: u64) -> Vec<FinishedDeletion> {
+        let FinishedListing {
+            deletions: mut news,
+            unread,
+        } = listing;
+        let listed = named(&news);
         let known = self.known.get_or_insert_with(|| listed.clone());
         known.retain(|name, at| {
             listed.contains_key(name) || at.saturating_add(REMEMBERED_MS) >= now_ms
         });
-        listed
-            .iter()
-            .filter(|(name, _)| !known.contains_key(*name))
-            .map(|(name, at)| (name.clone(), *at))
-            .collect()
+        news.retain(|one| !known.contains_key(&one.snapshot));
+        if let Some(unseen) = self.told.last().filter(|told| !told.seen) {
+            let hidden = unseen
+                .deletions
+                .iter()
+                .filter(|one| unread.contains(&one.project));
+            news.extend(hidden.cloned());
+        }
+        news
     }
 }
 
@@ -155,26 +178,22 @@ fn report(deleted: &[Deleted]) -> TransientNotice {
 }
 
 impl Cagents {
-    /// Tells of those in `listed` the person hasn't seen, in one notice, which
+    /// Tells of those in `listing` the person hasn't seen, in one notice, which
     /// a later deletion joins until it is seen. A notice goes once all it
     /// tells of are back, such as from another window.
-    pub(super) fn tell_finished_deletions(&mut self, listed: Vec<FinishedDeletion>) {
-        let gone: Deletions = listed
-            .iter()
-            .map(|one| (one.snapshot.clone(), one.at_unix_ms))
-            .collect();
+    pub(super) fn tell_finished_deletions(&mut self, listing: FinishedListing) {
         let finished = &mut self.project_ui.finished;
-        for offer in finished.withdrawn(&gone) {
+        for offer in finished.withdrawn(&listing) {
             self.project_ui.restorable.remove(&offer);
             self.notices.resolve(NoticeKey::WorktreeRestore(offer));
         }
-        let news = finished.news(&gone, unix_ms());
+        let news = finished.news(listing, unix_ms());
         if news.is_empty() {
             return;
         }
-        let deleted: Vec<_> = listed
-            .into_iter()
-            .filter(|one| news.contains_key(&one.snapshot))
+        let deleted: Vec<_> = news
+            .iter()
+            .cloned()
             .map(|one| Deleted {
                 // One this window doesn't show has no row to read again.
                 project: self
@@ -194,7 +213,7 @@ impl Cagents {
         let offer = unseen
             .as_ref()
             .map_or_else(uuid::Uuid::new_v4, |told| told.offer);
-        let is_told = unseen.is_some_and(|told| told.deletions == news)
+        let is_told = unseen.is_some_and(|told| named(&told.deletions) == named(&news))
             && self.notices.has(NoticeKey::WorktreeRestore(offer));
         finished.told.push(Told {
             offer,

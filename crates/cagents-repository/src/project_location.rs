@@ -50,13 +50,16 @@ pub fn git_directories(checkout: &Path) -> Option<GitDirectories> {
 /// Tells the worktree at `checkout` from a later one at the same path, by the
 /// inode and birth time of its private Git directory: a folder that is taken
 /// away and put back keeps that, one made again doesn't. `None` where that
-/// can't be read or the file system keeps no birth times.
+/// can't be read or the file system keeps no birth times, for which some say zero.
 pub fn worktree_identity(checkout: &Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
 
     let metadata = fs::metadata(git_directories(checkout)?.private).ok()?;
     let made = metadata.created().ok()?;
-    let made = made.duration_since(std::time::UNIX_EPOCH).ok()?;
+    let made = made
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .filter(|made| !made.is_zero())?;
     Some(format!(
         "{}-{}-{}",
         metadata.ino(),

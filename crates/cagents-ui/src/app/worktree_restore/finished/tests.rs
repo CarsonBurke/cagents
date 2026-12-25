@@ -10,16 +10,10 @@ fn gone(name: &str, at_unix_ms: u64) -> FinishedDeletion {
     }
 }
 
-fn deletions(gone: &[FinishedDeletion]) -> Deletions {
-    gone.iter()
-        .map(|one| (one.snapshot.clone(), one.at_unix_ms))
-        .collect()
-}
-
 /// A window in which the person has seen `seen` to be gone.
 fn window(seen: &[FinishedDeletion]) -> Cagents {
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    app.project_ui.finished.known = Some(deletions(seen));
+    app.project_ui.finished.known = Some(named(seen));
     app
 }
 
@@ -28,9 +22,16 @@ fn see_all(app: &mut Cagents) {
 }
 
 fn list(app: &mut Cagents, listed: &[FinishedDeletion]) {
-    drop(app.update(Message::WorktreeRestore(Action::Listed(Some(
-        listed.to_vec(),
-    )))));
+    list_without(app, listed, &[]);
+}
+
+/// The daemon's answer when it couldn't read the projects in `unread`.
+fn list_without(app: &mut Cagents, listed: &[FinishedDeletion], unread: &[&str]) {
+    let listing = FinishedListing {
+        deletions: listed.to_vec(),
+        unread: unread.iter().map(PathBuf::from).collect(),
+    };
+    drop(app.update(Message::WorktreeRestore(Action::Listed(Some(listing)))));
 }
 
 fn messages(app: &Cagents) -> Vec<String> {
@@ -72,7 +73,7 @@ fn finished_worktrees_are_told_of_once() {
 
     let entry = entry.id;
     drop(app.acknowledge_notices(Some(entry)));
-    assert_eq!(app.project_ui.finished.known, Some(deletions(&listed)));
+    assert_eq!(app.project_ui.finished.known, Some(named(&listed)));
     list(&mut app, &listed);
     assert_eq!(messages(&app).len(), 1);
 
@@ -125,7 +126,7 @@ fn restoring_a_finished_worktree_reads_its_notice() {
     );
 
     drop(app.update(Message::WorktreeRestore(Action::Restore(offer))));
-    let seen = Some(deletions(&[gone("feature", 6)]));
+    let seen = Some(named(&[gone("feature", 6)]));
     assert_eq!(app.project_ui.finished.known, seen);
     let restored = Restored {
         path: "/worktrees/feature".into(),
@@ -180,12 +181,16 @@ fn only_what_may_be_listed_again_is_remembered() {
         gone("recent", now - 30 * DAY_MS),
     ];
     let mut finished = Finished {
-        known: Some(deletions(&seen)),
+        known: Some(named(&seen)),
         told: Vec::new(),
     };
-    let news = finished.news(&deletions(&seen[1..2]), now);
+    let listing = FinishedListing {
+        deletions: seen[1..2].to_vec(),
+        unread: Vec::new(),
+    };
+    let news = finished.news(listing, now);
     assert!(news.is_empty());
-    assert_eq!(finished.known, Some(deletions(&seen[1..])));
+    assert_eq!(finished.known, Some(named(&seen[1..])));
 }
 
 /// As from another window, which leaves nothing here to restore.
@@ -206,6 +211,38 @@ fn a_notice_goes_once_all_it_tells_of_are_back() {
         assert!(app.project_ui.restorable.is_empty());
         assert!(!app.project_ui.finished.is_told());
     }
+}
+
+#[test]
+fn a_project_that_cannot_be_read_keeps_its_notice() {
+    let hidden = gone("hidden", 6);
+    let mut other = gone("other", 7);
+    other.project = "/other/.git".into();
+
+    // One that was seen isn't told of again for that.
+    let mut app = window(&[]);
+    list(&mut app, std::slice::from_ref(&hidden));
+    see_all(&mut app);
+    let told = messages(&app);
+    list_without(&mut app, &[], &["/repo/.git"]);
+    assert_eq!(messages(&app), told);
+    list(&mut app, &[]);
+    assert!(messages(&app).is_empty());
+
+    // Another one joins it, and it can still be restored.
+    let mut app = window(&[]);
+    list(&mut app, std::slice::from_ref(&hidden));
+    list_without(&mut app, std::slice::from_ref(&other), &["/repo/.git"]);
+    let both = ["Deleted 2 finished worktrees. Their branches are kept."];
+    assert_eq!(messages(&app), both);
+    let offers = app.project_ui.restorable.values().collect::<Vec<_>>();
+    let [offer] = offers[..] else {
+        panic!("{offers:?}");
+    };
+    assert_eq!(offer.len(), 2);
+    list(&mut app, &[other, hidden]);
+    assert_eq!(messages(&app), both);
+    assert_eq!(app.notices.recent().next().unwrap().repeats, 1);
 }
 
 #[test]

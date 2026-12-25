@@ -125,7 +125,7 @@ impl ControlClient {
         &mut self,
         request: crate::work::FinishedDeletions,
         timeout: Duration,
-    ) -> Result<Option<Vec<crate::work::FinishedDeletion>>, ControlError> {
+    ) -> Result<Option<crate::work::FinishedListing>, ControlError> {
         self.request_named_until(request, Instant::now() + timeout)
     }
 

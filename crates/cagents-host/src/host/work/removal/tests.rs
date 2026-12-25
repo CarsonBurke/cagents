@@ -398,7 +398,7 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
         .lock()
         .unwrap()
         .apply(&ModelEdit::OpenProject {
-            repository: unreadable,
+            repository: unreadable.clone(),
             name: "other".into(),
             kind: ProjectKind::Git,
         })
@@ -409,9 +409,10 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
             .unwrap()
     };
     let snapshot = removed.snapshot.unwrap().refname;
-    let deletions = told();
-    let [deletion] = &deletions[..] else {
-        panic!("unexpected {deletions:?}");
+    let listing = told();
+    assert_eq!(listing.unread, [unreadable]);
+    let [deletion] = &listing.deletions[..] else {
+        panic!("unexpected {listing:?}");
     };
     assert_eq!(deletion.project, fixture.repository);
     assert_eq!(deletion.path, landed);
@@ -439,7 +440,12 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
     assert_eq!(restored.path, landed);
     assert_eq!(restored.branch.as_deref(), Some("landed"));
     assert_eq!(git(&landed, &["status", "--porcelain"]), "");
-    assert_eq!(told(), []);
+    // Nor does the unreadable project keep the records from being settled.
+    handle
+        .settle_finished(&fixture.host, &CancellationToken::new())
+        .unwrap();
+    assert!(saved().contains(FINISHED_REFS), "it was brought back");
+    assert_eq!(told().deletions, []);
     fixture.refresh();
     stays(3, "deleted before and is back");
 }

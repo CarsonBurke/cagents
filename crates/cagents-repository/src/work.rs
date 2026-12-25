@@ -419,7 +419,17 @@ impl FinishedDeletions {
     pub const NEWS_MS: u64 = 30 * DAY_MS;
 }
 
-/// One worktree of the answer to [`FinishedDeletions`]. Its branch was kept.
+/// The answer to [`FinishedDeletions`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinishedListing {
+    /// Newest first.
+    pub deletions: Vec<FinishedDeletion>,
+    /// The projects, named alike, that couldn't be read, so that nothing is
+    /// known of their deletions.
+    pub unread: Vec<PathBuf>,
+}
+
+/// One worktree of a [`FinishedListing`]. Its branch was kept.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FinishedDeletion {
     /// The project's key in the shared workspace model (its Git common dir).

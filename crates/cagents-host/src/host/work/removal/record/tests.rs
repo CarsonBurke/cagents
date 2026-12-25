@@ -224,6 +224,33 @@ fn a_deletion_that_was_cut_short_neither_strands_its_worktree_nor_is_told_of() {
     fixture.restore(&kept);
 }
 
+#[test]
+fn a_record_that_cannot_be_settled_stops_no_other() {
+    let fixture = Fixture::new();
+    let snapshot = |record: &str| record.replace(FINISHED_REFS, SNAPSHOT_REFS);
+    let whole = fixture.save(true);
+    let twice = fixture.save(true);
+    let taken = fixture.save(true);
+    // As left by a try that was cut short after its first half.
+    let created = snapshot(&twice);
+    git(&fixture.repository, &["update-ref", &created, &twice]);
+    // The name of this one stands for something else.
+    let other = snapshot(&taken);
+    git(
+        &fixture.repository,
+        &["update-ref", &other, &format!("{taken}^")],
+    );
+    let held = fixture.read(&["rev-parse", &other]);
+
+    fixture.settle();
+    assert_eq!(fixture.refs(FINISHED_REFS), [taken]);
+    assert_eq!(
+        fixture.refs(SNAPSHOT_REFS),
+        [snapshot(&whole), created, other.clone()]
+    );
+    assert_eq!(fixture.read(&["rev-parse", &other]), held);
+}
+
 /// Where the file system says nothing of when a worktree was made, one that
 /// is there may be back.
 #[test]

@@ -739,7 +739,10 @@ fn deleted_finished_worktrees_are_said_again_after_a_restart_unless_seen() {
             snapshot: "refs/cagents/finished/feature".into(),
             at_unix_ms: 6,
         };
-        let listed = worktree_restore::Action::Listed(Some(vec![gone]));
+        let listed = worktree_restore::Action::Listed(Some(crate::work::FinishedListing {
+            deletions: vec![gone],
+            unread: Vec::new(),
+        }));
         drop(app.update(Message::WorktreeRestore(listed)));
         app.notices
             .recent()

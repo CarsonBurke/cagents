@@ -334,7 +334,7 @@ impl Operation for crate::work::Restore {
 /// Lists the finished worktrees the daemon deleted lately, newest first.
 impl Operation for crate::work::FinishedDeletions {
     const CAPABILITY: Capability = Capability::FinishedDeletions;
-    type Reply = Vec<crate::work::FinishedDeletion>;
+    type Reply = crate::work::FinishedListing;
 }
 
 /// Recheck one reviewed conversation immediately before an update stops work.
@@ -5799,13 +5799,16 @@ mod tests {
         let request = crate::work::FinishedDeletions {
             scope: crate::work::Scope::Project("/project".into()),
         };
-        let reply = vec![crate::work::FinishedDeletion {
-            project: "/project/.git".into(),
-            path: "/project/.worktrees/feature".into(),
-            branch: Some("feature".into()),
-            snapshot: "refs/cagents/snapshots/1-0123456789ab".into(),
-            at_unix_ms: 1,
-        }];
+        let reply = crate::work::FinishedListing {
+            deletions: vec![crate::work::FinishedDeletion {
+                project: "/project/.git".into(),
+                path: "/project/.worktrees/feature".into(),
+                branch: Some("feature".into()),
+                snapshot: "refs/cagents/finished/1-0123456789ab".into(),
+                at_unix_ms: 1,
+            }],
+            unread: vec!["/other/.git".into()],
+        };
         exchange_matches_its_recording(329, &request, &reply);
     }
 
