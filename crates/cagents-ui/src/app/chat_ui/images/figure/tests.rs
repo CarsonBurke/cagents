@@ -1742,6 +1742,63 @@ fn a_waiting_picture_gets_the_memory_of_one_scrolled_away_in_another_pane() {
     assert!(redrawn_with(&app, elsewhere, &[]).is_empty());
 }
 
+/// Two panes within a budget of 100 bytes, all their pictures in sight: the
+/// first shows two of 40 bytes, and in the second one `width` pixels wide
+/// waits.
+fn waits_on_another_pane(width: u32) -> (Cagents, Target, Target, Budget, Wait) {
+    use crate::app::chat_ui::{
+        test_support::{mounted_chat, said},
+        tests::{chat_runtime_mut, live_chat},
+    };
+    let (mut app, target, _handle) = mounted_chat(&[said(
+        "shots",
+        chat::Role::Assistant,
+        "![A](/a.png)\n\n![B](/b.png)",
+    )]);
+    let other = live_chat(&mut app, Some("other"));
+    let waiting = chat_runtime_mut(&mut app, other).target;
+    for pane in [target, waiting] {
+        let runtime = app.chat_runtime_mut(pane).unwrap();
+        runtime.visible.store(true, Ordering::Relaxed);
+    }
+    let budget = Budget::new(4096, 100);
+    let pictures = ["/a.png", "/b.png"];
+    redrawn_with(&app, target, &pictures);
+    for url in pictures {
+        answered(&mut app, target, url, read_within(&budget, url, 10));
+    }
+    redrawn_with(&app, waiting, &["/next.png"]);
+    let mut wait = waits(&mut app, waiting, "/next.png", width, &budget);
+    assert!(heard(&mut wait).is_none());
+    assert_eq!(held(&app, target, &pictures), pictures);
+    (app, target, waiting, budget, wait)
+}
+
+/// A viewer that opens in one pane covers its other pictures, and one that
+/// waits in another pane gets their memory.
+#[test]
+fn a_waiting_picture_gets_the_memory_of_those_a_viewer_covers_in_another_pane() {
+    let (mut app, target, waiting, budget, mut wait) = waits_on_another_pane(10);
+    open_from(&mut app, target, "shots", "/a.png");
+    assert_eq!(held(&app, target, &["/a.png", "/b.png"]), ["/a.png"]);
+    assert!(matches!(heard(&mut wait), Some(Action::LoadFigure(..))));
+    let read = read_within(&budget, "/next.png", 10);
+    answered(&mut app, waiting, "/next.png", read);
+    assert_eq!(held(&app, waiting, &["/next.png"]), ["/next.png"]);
+}
+
+/// The picture a viewer moves off gives its memory up too.
+#[test]
+fn a_waiting_picture_gets_the_memory_of_one_stepped_off_in_another_pane() {
+    let (mut app, target, _, budget, mut wait) = waits_on_another_pane(20);
+    open_from(&mut app, target, "shots", "/a.png");
+    assert_eq!(held(&app, target, &["/a.png", "/b.png"]), ["/a.png"]);
+    drop(app.handle_chat_action(Action::ImageNext(ViewerHost::Pane(target), true)));
+    assert!(held(&app, target, &["/a.png", "/b.png"]).is_empty());
+    assert_eq!(budget.available_pixels(), 100);
+    assert!(matches!(heard(&mut wait), Some(Action::LoadFigure(..))));
+}
+
 /// Pictures that join an answer while one of them is open can be stepped to,
 /// and the one shown stays as it is.
 #[test]

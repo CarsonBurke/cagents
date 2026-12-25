@@ -1754,8 +1754,8 @@ impl Cagents {
                 let opened = ready.and_then(|(handle, _)| gallery(runtime, answer, &url, handle));
                 match opened {
                     Some(opened) => {
-                        runtime.show_image(opened, crate::interaction::key_pressed_control());
-                        self.focus_image_viewer(target)
+                        let opener = crate::interaction::key_pressed_control();
+                        self.open_image_viewer(target, opened, opener)
                     }
                     None => self.figure_command(target, id, Command::OpenSource),
                 }

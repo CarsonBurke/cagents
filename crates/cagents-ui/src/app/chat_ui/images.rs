@@ -2702,10 +2702,11 @@ impl Cagents {
                     return Some(Task::none());
                 };
                 let read = gallery.read(ViewerHost::Pane(target));
-                runtime.show_image(gallery, crate::interaction::key_pressed_control());
-                // The keyboard moves to the viewer, as a press on the image
-                // would leave it, unless the pane doesn't hold it.
-                Some(Task::batch([read, self.focus_image_viewer(target)]))
+                let opener = crate::interaction::key_pressed_control();
+                Some(Task::batch([
+                    read,
+                    self.open_image_viewer(target, gallery, opener),
+                ]))
             }
             Action::ResumeImageViewer(target, serial) => {
                 let runtime = self.chat_card_runtime_mut(target)?;
@@ -2772,6 +2773,9 @@ impl Cagents {
                 {
                     sync_viewer(runtime);
                 }
+                // One the transcript still holds is out of sight now, so its
+                // memory can go to a picture that waits.
+                self.make_image_room();
                 Some(read)
             }
             Action::ViewerLoaded(
@@ -2829,6 +2833,23 @@ impl Cagents {
             }
             _ => None,
         }
+    }
+    /// Opens `gallery` over the transcript of the conversation `target`, as
+    /// [`Runtime::show_image`] does. The pictures it covers leave sight, and
+    /// their memory goes to any picture that waits for it.
+    pub(super) fn open_image_viewer(
+        &mut self,
+        target: Target,
+        gallery: Gallery,
+        opener: Option<iced::widget::Id>,
+    ) -> Task<Message> {
+        if let Some(runtime) = self.chat_runtime_mut(target) {
+            runtime.show_image(gallery, opener);
+        }
+        self.make_image_room();
+        // The keyboard moves to the viewer, as a press on the image would
+        // leave it, unless the pane doesn't hold it.
+        self.focus_image_viewer(target)
     }
     pub(super) fn focus_image_viewer(&self, target: Target) -> Task<Message> {
         if !self.card_holds_keyboard(target.card) {
