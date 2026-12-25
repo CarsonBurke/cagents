@@ -1136,8 +1136,9 @@ fn unreported_words<'a>(
             ),
         ),
     };
+    // A long name gives way to what follows it, the remedy above all.
+    let name = crate::ui_controls::fade_text(name);
     if layout.stacked {
-        let name = crate::ui_controls::fade_text(name);
         let name = match used {
             Some(used) => crate::ui_controls::trailing(name, used, space::S),
             None => name.into(),
@@ -1146,15 +1147,12 @@ fn unreported_words<'a>(
             .spacing(1)
             .into()
     } else {
-        let name = design::body(name).wrapping(cosmic::iced::widget::text::Wrapping::None);
-        widget::row::with_children(
-            std::iter::once(name.into())
-                .chain(used)
-                .chain(std::iter::once(state_words)),
-        )
-        .spacing(space::S)
-        .align_y(Alignment::Center)
-        .into()
+        let state_words = widget::container(state_words).width(Length::Shrink);
+        let trail =
+            widget::row::with_children(used.into_iter().chain(std::iter::once(state_words.into())))
+                .spacing(space::S)
+                .align_y(Alignment::Center);
+        crate::ui_controls::trailing(name, trail, space::S)
     }
 }
 

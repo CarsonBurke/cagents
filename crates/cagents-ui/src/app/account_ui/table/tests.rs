@@ -226,6 +226,48 @@ fn a_provider_that_reports_no_usage_shows_its_rename_project_and_failed_check() 
     }
 }
 
+/// A long name shortens in a wide row as in a narrow one: the way to check
+/// again after a failure keeps its room.
+#[test]
+fn a_long_name_leaves_a_provider_without_figures_its_remedy() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let muse = Account::system(Provider::Muse);
+    let state = app
+        .account_ui
+        .account_mut(&muse.id())
+        .expect("Muse's own login is tracked");
+    state.usage_for_test().present = true;
+    state.usage_for_test().snapshot = None;
+    state.usage_for_test().failure = Some("Muse did not answer within 30 seconds".into());
+    app.choose_accounts_for_test(|registry| {
+        registry.set_project_default(Path::new("/fixture"), &muse);
+    });
+    let project = (
+        crate::model::ProjectId::new(),
+        "Fixture",
+        Path::new("/fixture"),
+    );
+    let width = 640.0;
+    let layout = layout(width);
+    assert!(!layout.stacked);
+    let mut retry_width = |name: &str| {
+        app.choose_accounts_for_test(|registry| registry.set_label(&muse, Some(name.into())));
+        let list = unreported_list(&app, &[Provider::Muse], &layout, Some(project))
+            .expect("Muse has a row");
+        accessible(list, iced::Size::new(width, 200.0))
+            .into_iter()
+            .filter(|(label, ..)| label == "Try again")
+            .map(|(_, bounds, _)| bounds.width)
+            .fold(0.0, f32::max)
+    };
+    let short = retry_width("Me");
+    assert!(short > 0.0);
+    assert_eq!(
+        retry_width("a-very-long-login-name-for-one-person@a-long-domain.example.test"),
+        short
+    );
+}
+
 /// The form an existing home is typed into holds one at a time, so the menu
 /// offers no other while that one is being added, and says why.
 #[test]
