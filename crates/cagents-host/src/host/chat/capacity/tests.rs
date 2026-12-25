@@ -789,6 +789,57 @@ fn a_held_agent_keeps_one_place_until_it_is_closed_or_its_helper_dies() {
     assert!(status_from_state(&state).residents.is_empty());
 }
 
+/// An agent whose console couldn't reconnect isn't in the list of chats, but
+/// it may still work: whoever asks whether its chat runs hears that it does.
+#[test]
+fn a_held_agent_still_runs_until_its_helper_dies() {
+    use crate::{
+        control::{ControlClient, StillRuns},
+        host::unfinished,
+    };
+
+    let host = host();
+    let directory = tempfile::tempdir().unwrap();
+    let (chats, _writer) = unfinished::Handle::at(&directory.path().join("chats.sqlite3")).unwrap();
+    host.services().set_unfinished(Some(chats));
+    let mut source = session();
+    source.launch.session_id = Some("held-conversation".into());
+    hold_agent(
+        &mut host.lock().unwrap(),
+        &source,
+        std::process::id() as i32,
+    );
+    let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let server_host = host.clone();
+    let server = thread::spawn(move || {
+        super::super::super::client::serve_fixture_user(peer, 81, server_host);
+    });
+    let mut control = ControlClient::from_stream(stream).unwrap();
+    assert!(control.list_chats().unwrap().is_empty());
+    let mut renamed = source.clone();
+    renamed.id = TerminalId::new();
+    for asked in [&source, &renamed] {
+        assert!(matches!(
+            control.still_runs(std::slice::from_ref(asked)).unwrap(),
+            StillRuns::WithoutConsole
+        ));
+    }
+    let mut other = renamed;
+    other.launch.session_id = Some("another-conversation".into());
+    assert!(matches!(
+        control.still_runs(&[other]).unwrap(),
+        StillRuns::No
+    ));
+
+    hold_agent(&mut host.lock().unwrap(), &source, i32::MAX - 1);
+    assert!(matches!(
+        control.still_runs(&[source]).unwrap(),
+        StillRuns::No
+    ));
+    drop(control);
+    server.join().unwrap();
+}
+
 #[test]
 fn a_full_daemon_still_reconnects_a_held_agent_and_adopts_other_retained_ones() {
     let host = host();

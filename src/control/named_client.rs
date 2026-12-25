@@ -28,6 +28,17 @@ const RESUME_CHAT_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long a conversation may take to go on under another account.
 const CONTINUE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 
+/// What the service still runs of a conversation; see
+/// [`ControlClient::still_runs`].
+#[derive(Debug, Clone)]
+pub enum StillRuns {
+    /// This chat of it, though its provider may have been let go while idle.
+    As(Box<crate::chat::Session>),
+    /// Its agent, without the console that would show it.
+    WithoutConsole,
+    No,
+}
+
 struct RequestBudget {
     max_write_time: Option<Duration>,
     reply: Instant,
@@ -339,6 +350,69 @@ impl ControlClient {
             crate::terminal_ipc::named::HostedChat { chat, resume },
             Instant::now() + timeout,
         )
+    }
+
+    /// Whether the conversation the chats `sources` held still runs, or can go
+    /// on at the next message, as one of them or as another chat. It starts
+    /// nothing. The list of chats leaves out one whose provider was let go
+    /// while it was idle and one whose console couldn't reconnect, so those
+    /// are asked for too, where the service can say. An idle one under an ID
+    /// that none of `sources` has isn't found.
+    pub fn still_runs(
+        &mut self,
+        sources: &[crate::chat::Session],
+    ) -> Result<StillRuns, ControlError> {
+        for (index, source) in sources.iter().enumerate() {
+            if sources[..index]
+                .iter()
+                .any(|earlier| earlier.id == source.id)
+            {
+                continue;
+            }
+            match self.hosted_chat(source.id, false) {
+                Ok(Some(chat)) => return Ok(StillRuns::As(Box::new(chat))),
+                // It can't be asked for by its ID there.
+                Ok(None) => break,
+                Err(ControlError::Remote {
+                    code: ProtocolErrorCode::TerminalNotFound,
+                    ..
+                }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let held = |id: crate::model::TerminalId,
+                    provider: crate::agent::Provider,
+                    conversation: Option<&str>| {
+            sources.iter().any(|source| {
+                source.id == id
+                    || (source.launch.provider == provider
+                        && conversation.is_some()
+                        && source.launch.session_id.as_deref() == conversation)
+            })
+        };
+        let without_console = self
+            .chat_unfinished(crate::chat::unfinished::Request::Read)?
+            .is_some_and(|left| {
+                left.chats.iter().any(|chat| {
+                    chat.fact.kind == crate::chat::unfinished::CONSOLE_DISCONNECTED
+                        && held(chat.session, chat.provider, chat.conversation.as_deref())
+                })
+            });
+        if without_console {
+            return Ok(StillRuns::WithoutConsole);
+        }
+        // Last: a console that reconnects meanwhile puts its chat here.
+        Ok(self
+            .list_chats()?
+            .into_iter()
+            .find(|chat| {
+                held(
+                    chat.id,
+                    chat.launch.provider,
+                    chat.launch.session_id.as_deref(),
+                )
+            })
+            .map_or(StillRuns::No, |chat| StillRuns::As(Box::new(chat))))
     }
 
     /// Changes the model, reasoning effort or fast mode of an agent the

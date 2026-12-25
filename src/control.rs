@@ -45,6 +45,7 @@ mod handshake;
 pub(crate) mod invocation;
 mod launch;
 mod named_client;
+pub use named_client::StillRuns;
 pub mod transcript_output;
 
 #[cfg(test)]
