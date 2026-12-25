@@ -226,15 +226,15 @@ impl Reconnect {
         !self.busy() && matches!(self.phase, Phase::Failed(_) | Phase::Needs { .. })
     }
 
-    /// Opening the window or updating the device, which leaving now would
-    /// cut short.
+    /// Opening the window or updating the device, which nothing else here may
+    /// start beside.
     fn committed(&self) -> bool {
         self.opening_here || matches!(self.phase, Phase::Connecting) || self.updating()
     }
 
     /// Updating the device. Until its daemon is handed over, closing cancels
-    /// that. From then on the device goes on by itself, and this screen stays
-    /// to say how it ended and to reopen the window.
+    /// that. From then on the device goes on by itself, and this screen is
+    /// only there to say how it ended and to reopen the window.
     fn updating(&self) -> bool {
         matches!(
             self.phase,
@@ -290,16 +290,32 @@ impl Reconnect {
         self.committed() || matches!(self.phase, Phase::Checking)
     }
 
-    /// Closing cancels an update first, so it waits for one that can't be
-    /// cancelled. One that is only watched goes on without this screen, as
+    /// An update never holds the screen: closing cancels one first while that
+    /// is possible, and one the device has taken over goes on without it. So
     /// does a cancellation, which can take a while, when closed again.
     fn can_close(&self) -> bool {
         !self.opening_here
-            && (!self.updating()
-                || matches!(
-                    self.cancel.stage(),
-                    CancelStage::Watching | CancelStage::Offered | CancelStage::Asked
-                ))
+    }
+
+    /// Whether closing has an update to cancel, and to wait for, first.
+    fn cancels_first(&self) -> bool {
+        self.updating()
+            && !self.closing
+            && matches!(
+                self.cancel.stage(),
+                CancelStage::Offered | CancelStage::Asked
+            )
+    }
+
+    /// Whether the device goes on with the update by itself, so that closing
+    /// this screen changes nothing: once it has taken one over, and for one
+    /// that is only followed after a lost link.
+    fn handed_over(&self) -> bool {
+        self.updating()
+            && matches!(
+                self.cancel.stage(),
+                CancelStage::Watching | CancelStage::Withdrawn | CancelStage::TooLate
+            )
     }
 }
 
@@ -540,11 +556,7 @@ impl cosmic::Application for Reconnect {
             ReconnectMessage::CopyCommand(command) => {
                 iced::clipboard::write(command).map(cosmic::Action::App)
             }
-            ReconnectMessage::Close
-                if self.updating()
-                    && !self.closing
-                    && self.cancel.stage() != CancelStage::Watching =>
-            {
+            ReconnectMessage::Close if self.cancels_first() => {
                 self.cancel.ask();
                 self.closing = true;
                 Task::none()
@@ -668,15 +680,19 @@ impl cosmic::Application for Reconnect {
                 ));
             }
         }
+        let mut goes_on = Vec::new();
         if hosts_work {
             // Linux ends them soon after the last sign-out, unless told to let
             // the account's programs run on.
-            rows.push(
-                design::caption(format!(
-                    "Terminals and chats running on {device} keep going, unless that computer stops your programs once you're disconnected."
-                ))
-                .into(),
-            );
+            goes_on.push(format!(
+                "Terminals and chats running on {device} keep going, unless that computer stops your programs once you're disconnected."
+            ));
+        }
+        if self.handed_over() {
+            goes_on.push("This goes on if you close this window.".to_owned());
+        }
+        if !goes_on.is_empty() {
+            rows.push(design::caption(goes_on.join(" ")).into());
         }
         if matches!(self.phase, Phase::Failed(_) | Phase::Needs { .. })
             && let Some(tried) = self.tried_again()
@@ -1156,7 +1172,7 @@ mod tests {
         assert!(screen.can_close());
     }
 
-    /// Close works for as long as Cancel does, and cancels first.
+    /// Close cancels first for as long as Cancel works, and just closes after.
     #[test]
     fn closing_cancels_the_update_until_the_device_takes_over() {
         let mut screen = updating(Cancel::of(None));
@@ -1168,13 +1184,16 @@ mod tests {
         assert!(screen.can_close());
         let _ = screen.update(ReconnectMessage::Close);
         assert_eq!(screen.cancel.stage(), CancelStage::Asked);
-        // The device took over first: the screen stays to say how that ends.
+        // The device took over first: the screen stays to say that it was too
+        // late, and closes when that is pressed again.
         let _ = screen.update(ReconnectMessage::UpdateCommitted);
         assert_eq!(screen.cancel.stage(), CancelStage::TooLate);
         assert!(!screen.closing);
-        assert!(!screen.can_close());
-        let _ = screen.update(ReconnectMessage::Close);
         assert!(screen.updating());
+        assert!(screen.handed_over());
+        assert!(screen.can_close());
+        assert!(!screen.cancels_first());
+        // Left open, it still reopens the window.
         let _ = screen.update(ReconnectMessage::UpdateFinished(Ok(Success {
             unchanged: false,
             note: None,
@@ -1182,7 +1201,30 @@ mod tests {
         assert!(matches!(screen.phase, Phase::Connecting));
 
         // One this screen only watches goes on without it.
-        assert!(updating(Cancel::default()).can_close());
+        let watching = updating(Cancel::default());
+        assert!(watching.can_close());
+        assert!(watching.handed_over());
+        assert!(!watching.cancels_first());
+    }
+
+    /// Following a lost link can take most of an hour, and closing during it
+    /// neither waits for the update nor asks for it to be cancelled.
+    #[test]
+    fn a_handed_over_update_does_not_hold_the_screen() {
+        let mut screen = updating(Cancel::of(None));
+        assert!(!screen.handed_over());
+        let _ = screen.update(ReconnectMessage::UpdateCommitted);
+        assert_eq!(screen.cancel.stage(), CancelStage::Withdrawn);
+        assert!(screen.handed_over());
+        assert!(screen.can_close());
+        assert!(!screen.cancels_first());
+        let _ = screen.update(ReconnectMessage::Close);
+        assert!(!screen.closing);
+        assert_eq!(screen.cancel.stage(), CancelStage::Withdrawn);
+        // The rest of the screen still waits for it.
+        assert!(screen.busy());
+        let _ = screen.update(ReconnectMessage::OpenHere);
+        assert!(!screen.opening_here);
     }
 
     /// The device goes on by itself once the link is lost, so nothing here is

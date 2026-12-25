@@ -3990,9 +3990,17 @@ fn print_line(text: &str) {
     if let Err(error) = writeln!(stdout, "{text}").and_then(|()| stdout.flush())
         && error.kind() != io::ErrorKind::BrokenPipe
     {
-        eprintln!("cagents: The result couldn't be written: {error}");
+        print_error(format_args!(
+            "cagents: The result couldn't be written: {error}"
+        ));
         std::process::exit(1);
     }
+}
+
+/// Prints why a command failed. The exit status says that it did, also when
+/// nobody is left to read this; `eprintln!` would panic and replace it.
+fn print_error(text: impl std::fmt::Display) {
+    let _ = writeln!(io::stderr().lock(), "{text}");
 }
 
 fn emit_error(json_output: bool, error: &AppError) {
@@ -4001,19 +4009,16 @@ fn emit_error(json_output: bool, error: &AppError) {
         if let Some(details) = &mut details {
             withhold_launch_environments(details);
         }
-        eprintln!(
-            "{}",
-            json!({
-                "ok": false,
-                "error": {
-                    "kind": error.kind,
-                    "message": error.message,
-                    "details": details,
-                }
-            })
-        );
+        print_error(json!({
+            "ok": false,
+            "error": {
+                "kind": error.kind,
+                "message": error.message,
+                "details": details,
+            }
+        }));
     } else {
-        eprintln!("cagents: {}", error.message);
+        print_error(format_args!("cagents: {}", error.message));
     }
 }
 
