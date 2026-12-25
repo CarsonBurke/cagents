@@ -405,12 +405,14 @@ pub fn remove_fenced(
     let policy = windows;
     let windows =
         crate::instance::verified_admitted_windows().map_err(|error| error.to_string())?;
-    if (policy == WindowPolicy::RequireOne && windows.is_empty())
-        || windows
-            .iter()
-            .any(|window| !window.protects_worktrees().unwrap_or(false))
+    if policy == WindowPolicy::RequireOne && windows.is_empty() {
+        return Err("No cagents window is open".into());
+    }
+    if let Some(window) = windows
+        .iter()
+        .find(|window| !window.protects_worktrees().unwrap_or(false))
     {
-        return Err("Window directory protection is not ready".into());
+        return Err(unready_window(window.device().as_deref()));
     }
     // Busy applications skip before the independent-editor process census.
     // Admission remains fenced while directory leases are then acquired.
@@ -433,6 +435,22 @@ pub fn remove_fenced(
         force,
         &crate::repository::RepositoryService::system("git"),
     )
+}
+
+/// Why nothing may be removed while a window hasn't said that what it uses is
+/// protected, and what to do. `device` is the other computer it shows, if any.
+#[cfg(any(feature = "host", test))]
+fn unready_window(device: Option<&str>) -> String {
+    match device {
+        Some(device) => format!(
+            "Nothing was deleted. The cagents window that shows {device} may still be using \
+             files on this computer. Send or discard attachments that haven't reached {device}, \
+             or close that window, then try again."
+        ),
+        None => "Nothing was deleted. A cagents window hasn't finished protecting the folders it \
+                 shows. Try again in half a minute. If that doesn't help, close your cagents windows."
+            .into(),
+    }
 }
 
 /// Removes a worktree as [`remove_fenced`] does, for a person who confirmed
@@ -725,6 +743,9 @@ fn unprotected(directory: &Path, error: &io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{}: {error}", directory.display()))
 }
 
+/// How long until what couldn't be protected is tried again.
+const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Selected scopes and restored editor descriptors remain protected even
 /// when their actual widgets are parked or have not mounted yet.
 #[derive(Default)]
@@ -736,6 +757,8 @@ pub struct WindowProtections {
     retry_after: Option<std::time::Instant>,
     last_failure: Option<String>,
     missing: BTreeSet<PathBuf>,
+    /// Whether `ready` answers for a window that shows another computer.
+    shows_device: bool,
     #[cfg(any(test, feature = "test-support"))]
     fixture_runtime: Option<PathBuf>,
 }
@@ -849,6 +872,9 @@ impl WindowProtections {
                 .insert(directory.to_owned(), protection.directory().to_owned());
             self.directories
                 .insert(protection.directory().to_owned(), protection);
+            if self.shows_device {
+                self.ready = None;
+            }
         }
         Ok(())
     }
@@ -919,9 +945,9 @@ impl WindowProtections {
             return Ok(());
         }
         if crate::device::selected().is_some() {
-            // Retain earlier local guards across a device switch, but stop
-            // certifying readiness until all local scopes are resynchronized.
-            self.suspend_readiness();
+            // The paths are the device's. `sync_device` answers for what the
+            // window holds here.
+            self.show_device();
             return Ok(());
         }
         self.sync_with(
@@ -931,6 +957,85 @@ impl WindowProtections {
             |path| protect(path)?.ok_or_else(|| io::Error::other("window protection unavailable")),
             crate::instance::window_protection_ready,
         )
+    }
+
+    /// Lets worktrees of this computer be removed while the window shows
+    /// another one. That takes proof that the window holds nothing here: no
+    /// lease or folder of its own, no file `holds_local_files` tells of, and a
+    /// device that isn't this computer under another name.
+    #[cfg(feature = "ui")]
+    pub fn sync_device(&mut self, holds_local_files: bool) -> io::Result<()> {
+        if !crate::instance::window_is_initialized() || !crate::device::is_remote() {
+            return Ok(());
+        }
+        self.sync_device_with(
+            holds_local_files,
+            crate::device::registry().primary().device_id(),
+            std::time::Instant::now(),
+            || {
+                let dirs = crate::instance::project_dirs()
+                    .ok_or_else(|| io::Error::other("no data directory"))?;
+                crate::device::read_saved_id(dirs.data_dir())
+            },
+            crate::instance::window_protection_ready,
+        )
+    }
+
+    #[cfg(any(feature = "ui", test))]
+    fn sync_device_with(
+        &mut self,
+        holds_local_files: bool,
+        device: Option<crate::device::DeviceId>,
+        now: std::time::Instant,
+        this_computer: impl FnOnce() -> io::Result<crate::device::DeviceId>,
+        ready: impl FnOnce() -> io::Result<crate::instance::OwnedLock>,
+    ) -> io::Result<()> {
+        self.show_device();
+        let holds_nothing =
+            !holds_local_files && self.directories.is_empty() && self.requested.is_empty();
+        let Some(device) = device.filter(|_| holds_nothing) else {
+            self.ready = None;
+            return Ok(());
+        };
+        if self.ready.is_some() || self.retry_after.is_some_and(|deadline| now < deadline) {
+            return Ok(());
+        }
+        let ready = this_computer().and_then(|this_computer| {
+            if this_computer == device {
+                return Err(io::Error::other("the device is this computer"));
+            }
+            ready()
+        });
+        match ready {
+            Ok(guard) => {
+                self.ready = Some(guard);
+                self.retry_after = None;
+                self.last_failure = None;
+                Ok(())
+            }
+            Err(error) => self.retry_later(now, error.to_string()),
+        }
+    }
+
+    /// Withdraws what was said of local scopes. What the window asked for or
+    /// holds here stays, and keeps it from being ready.
+    fn show_device(&mut self) {
+        if !std::mem::replace(&mut self.shows_device, true) {
+            self.ready = None;
+            self.retry_after = None;
+            self.last_failure = None;
+        }
+    }
+
+    /// Leaves the window unready, reporting `failure` unless it was the last.
+    fn retry_later(&mut self, now: std::time::Instant, failure: String) -> io::Result<()> {
+        self.ready = None;
+        self.retry_after = Some(now + RETRY_DELAY);
+        if self.last_failure.as_ref() == Some(&failure) {
+            return Ok(());
+        }
+        self.last_failure = Some(failure.clone());
+        Err(io::Error::other(failure))
     }
 
     /// Missing paths and failed leases are revisited on a slow timer. The
@@ -943,7 +1048,10 @@ impl WindowProtections {
         mut protect: impl FnMut(&Path) -> io::Result<Protection>,
         ready: impl FnOnce() -> io::Result<crate::instance::OwnedLock>,
     ) -> io::Result<()> {
-        const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
+        if std::mem::take(&mut self.shows_device) {
+            // What made a device's window ready says nothing of local scopes.
+            self.suspend_readiness();
+        }
         let requested = directories
             .into_iter()
             .collect::<std::collections::BTreeSet<_>>();
@@ -1026,14 +1134,7 @@ impl WindowProtections {
                 return Ok(());
             }
         }
-        self.ready = None;
-        self.retry_after = Some(now + RETRY_DELAY);
-        let failure = errors.join("; ");
-        if self.last_failure.as_ref() == Some(&failure) {
-            return Ok(());
-        }
-        self.last_failure = Some(failure.clone());
-        Err(io::Error::other(failure))
+        self.retry_later(now, errors.join("; "))
     }
 }
 
@@ -2141,6 +2242,136 @@ mod tests {
         assert!(window.ready.is_some());
         assert!(window.last_failure.is_none());
         assert!(window.retry_after.is_none());
+    }
+
+    /// Asks a device's window whether it is ready, with this computer's
+    /// daemon at [`THIS_COMPUTER`] and the marker in `runtime`.
+    fn sync_device(
+        window: &mut WindowProtections,
+        runtime: &Path,
+        holds_local_files: bool,
+        device: Option<&str>,
+        now: std::time::Instant,
+    ) -> io::Result<()> {
+        window.sync_device_with(
+            holds_local_files,
+            device.map(|id| id.parse().unwrap()),
+            now,
+            || Ok(THIS_COMPUTER.parse().unwrap()),
+            || crate::instance::owned_lock(&runtime.join("ready"), libc::LOCK_EX | libc::LOCK_NB),
+        )
+    }
+
+    const THIS_COMPUTER: &str = "00000000-0000-4000-8000-000000000001";
+    const ANOTHER: &str = "00000000-0000-4000-8000-000000000002";
+
+    #[test]
+    fn a_device_window_is_ready_only_while_it_holds_nothing_here() {
+        let runtime = fixture_directory();
+        let directory = fixture_directory();
+        let now = std::time::Instant::now();
+        let mut window = WindowProtections::default();
+
+        sync_device(&mut window, runtime.path(), false, Some(ANOTHER), now).unwrap();
+        assert!(window.ready.is_some());
+
+        // A file of this computer waits in a draft, then is sent.
+        sync_device(&mut window, runtime.path(), true, Some(ANOTHER), now).unwrap();
+        assert!(window.ready.is_none());
+        sync_device(&mut window, runtime.path(), false, Some(ANOTHER), now).unwrap();
+        assert!(window.ready.is_some());
+
+        // A folder it takes a lease on counts from that moment.
+        window.fixture_runtime = Some(runtime.path().to_owned());
+        window.protect_next(directory.path()).unwrap();
+        assert!(window.ready.is_none());
+        sync_device(&mut window, runtime.path(), false, Some(ANOTHER), now).unwrap();
+        assert!(window.ready.is_none());
+    }
+
+    #[test]
+    fn a_device_window_isnt_ready_for_a_device_that_may_be_this_computer() {
+        let runtime = fixture_directory();
+        let now = std::time::Instant::now();
+        let mut window = WindowProtections::default();
+        // Until the device has told its ID, it could be any computer.
+        sync_device(&mut window, runtime.path(), false, None, now).unwrap();
+        assert!(window.ready.is_none());
+
+        sync_device(&mut window, runtime.path(), false, Some(THIS_COMPUTER), now).unwrap_err();
+        assert!(window.ready.is_none());
+
+        let mut window = WindowProtections::default();
+        window
+            .sync_device_with(
+                false,
+                Some(ANOTHER.parse().unwrap()),
+                now,
+                || Err(io::ErrorKind::NotFound.into()),
+                || panic!("this computer's own ID is unknown"),
+            )
+            .unwrap_err();
+        assert!(window.ready.is_none());
+        // It is looked for again, but not at every update.
+        sync_device(&mut window, runtime.path(), false, Some(ANOTHER), now).unwrap();
+        assert!(window.ready.is_none());
+        let later = now + RETRY_DELAY;
+        sync_device(&mut window, runtime.path(), false, Some(ANOTHER), later).unwrap();
+        assert!(window.ready.is_some());
+    }
+
+    #[test]
+    fn a_window_is_never_ready_between_this_computer_and_a_device() {
+        let runtime = fixture_directory();
+        let directory = fixture_directory();
+        let now = std::time::Instant::now();
+        let marker = runtime.path().join("ready");
+        let ready = || crate::instance::owned_lock(&marker, libc::LOCK_EX | libc::LOCK_NB);
+        let mut window = WindowProtections::default();
+        let local = |window: &mut WindowProtections, protect: bool| {
+            window.sync_with(
+                [directory.path().to_owned()],
+                now,
+                |path| path.canonicalize(),
+                |path| {
+                    // The window can't be ready while its lease is still sought.
+                    drop(ready().expect("the window is still ready"));
+                    if protect {
+                        acquire(runtime.path(), path, false)
+                    } else {
+                        Err(io::Error::other("busy"))
+                    }
+                },
+                ready,
+            )
+        };
+
+        // A folder it never managed to protect still counts.
+        local(&mut window, false).unwrap_err();
+        sync_device(&mut window, runtime.path(), false, Some(ANOTHER), now).unwrap();
+        assert!(window.ready.is_none());
+
+        let mut window = WindowProtections::default();
+        sync_device(&mut window, runtime.path(), false, Some(ANOTHER), now).unwrap();
+        assert!(window.ready.is_some());
+        local(&mut window, true).unwrap();
+        assert!(window.ready.is_some());
+        window.show_device();
+        assert!(window.ready.is_none());
+        sync_device(&mut window, runtime.path(), false, Some(ANOTHER), now).unwrap();
+        assert!(window.ready.is_none(), "it still holds the folder");
+    }
+
+    #[test]
+    fn a_refused_removal_names_the_window_and_what_to_do() {
+        let device = unready_window(Some("build-host"));
+        assert!(device.contains("window that shows build-host"), "{device}");
+        assert!(device.contains("close that window"), "{device}");
+        let local = unready_window(None);
+        assert!(local.contains("Try again in half a minute"), "{local}");
+        for refusal in [device, local] {
+            assert!(refusal.starts_with("Nothing was deleted. "), "{refusal}");
+        }
     }
 
     #[test]
