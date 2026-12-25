@@ -649,6 +649,23 @@ impl Handle {
             Owner::Remote(remote) => remote.deliver_mailbox(run, text, evidence),
         }
     }
+    /// As [`Self::deliver_mailbox`], deduplicating under `name` on a surviving
+    /// `takes_once` retained helper when `name` is provided.
+    pub fn deliver_mailbox_once(
+        &self,
+        run: crate::model::RunId,
+        text: String,
+        evidence: crate::agent_execution::mailbox::FrameEvidence,
+        name: Option<String>,
+    ) -> Result<(), Rejection> {
+        match (&self.0, name) {
+            (Owner::Remote(remote), Some(name)) => {
+                remote.deliver_mailbox_once(name, run, text, evidence)
+            }
+            (Owner::Remote(remote), None) => remote.deliver_mailbox(run, text, evidence),
+            (Owner::Local(local), _) => local.command_for_run(run, mailbox_command(text)),
+        }
+    }
 
     /// Compaction support once the provider has initialized. An older
     /// retained helper cannot accept the idle-checked command.
@@ -746,6 +763,20 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) => local.command_for_run(run, command),
             Owner::Remote(remote) => remote.submit(Some(run), command),
+        }
+    }
+    /// As [`Self::command_for_run`], deduplicating under `name` on a surviving
+    /// `takes_once` retained helper when `name` is provided.
+    pub fn command_for_run_once(
+        &self,
+        run: crate::model::RunId,
+        command: Command,
+        name: Option<String>,
+    ) -> Result<(), Rejection> {
+        match (&self.0, name) {
+            (Owner::Remote(remote), Some(name)) => remote.submit_once(name, Some(run), command),
+            (Owner::Remote(remote), None) => remote.submit(Some(run), command),
+            (Owner::Local(local), _) => local.command_for_run(run, command),
         }
     }
     pub fn close_if_idle_for_resume(
@@ -1802,19 +1833,6 @@ impl Handle {
                 .copied(),
         }
     }
-    /// Whether the provider read `action` as declining pending request
-    /// `request_id` when it asked it, or `None` for a retained helper that
-    /// predates recording declining actions.
-    pub fn answer_declines(&self, request_id: &str, action: &str) -> Option<bool> {
-        match &self.0 {
-            Owner::Local(local) => local.answer_declines(request_id, action),
-            Owner::Remote(remote) => remote
-                .state()
-                .request_declines
-                .get(request_id)
-                .map(|declines| declines.iter().any(|id| id == action)),
-        }
-    }
     pub fn requests(&self) -> Vec<chat::Request> {
         match &self.0 {
             Owner::Local(local) => local.requests(),
@@ -2070,6 +2088,14 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) => local.preserve_for_restart(),
             Owner::Remote(remote) => remote.preserve(),
+        }
+    }
+    /// Ends waits to admit new inputs on a retained helper attachment, as when
+    /// this daemon hands over to a successor, so callers already waiting hear
+    /// that nothing was sent before the connection closes.
+    pub fn stop_waiting_for_input(&self) {
+        if let Owner::Remote(remote) = &self.0 {
+            remote.stop_waiting_for_input();
         }
     }
     /// Decides, before any close, whether it leaves running the work the

@@ -22,7 +22,7 @@ pub(in crate::host) use outcomes_broker::{OutcomesBroker, wake};
 pub(in crate::host) use reconciliation::{
     EndedActorCollection, collect_ended_actors, compact_retired_receipts,
     reconcile_previous_boot_history, reconcile_retired_actors, reconcile_startup_loss_for,
-    reconcile_startup_losses, retained_runs,
+    reconcile_startup_losses, retained_runs, run_claim_name,
 };
 #[cfg(all(test, target_os = "linux"))]
 pub(in crate::host) use startup::startup_install_fixture;
@@ -3280,15 +3280,10 @@ fn restore_actor_inner(
         };
         BTreeMap::from([(client, observation)])
     };
-    let launched_sandbox = crate::agent_execution::permission::Ceiling::conversation_launch_sandbox(
-        session.launch.provider,
-        &session.launch.recipe,
-    );
-    let stream = super::presentation::ChatStream::shared_with_sandbox(
+    let stream = super::presentation::ChatStream::shared(
         handle.clone(),
         identity.instance,
         &session,
-        launched_sandbox,
         subscribers,
         observations,
     );

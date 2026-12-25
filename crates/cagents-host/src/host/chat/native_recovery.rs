@@ -728,7 +728,13 @@ fn restore_authenticated(
     let directory = read_retained_workspace(execution_registry, |registry| {
         registry.retained_agent_directory(&retained)
     })?;
-    let (mut spec, mut adapter) = chat::protocol::codex::create_restored_for_start(recovery)?;
+    let project = trust::taken_up(host, &recovery.source, &recovery.project_limits, || {
+        read_retained_workspace(execution_registry, |registry| {
+            Ok(trust::registered(registry, &recovery.source))
+        })
+    })?;
+    let (mut spec, mut adapter) =
+        chat::protocol::codex::create_restored_for_start(recovery, project)?;
     spec.environment = recovery.execution_environment.0.clone();
     spec.execution =
         directory.map(|identity| Arc::new(chat::protocol::ExecutionContext::restored(identity)));
@@ -876,10 +882,6 @@ fn restore_authenticated(
             return Err(SetupError::Unavailable(error));
         }
     };
-    let launched_sandbox = crate::agent_execution::permission::Ceiling::conversation_launch_sandbox(
-        session.launch.provider,
-        &session.launch.recipe,
-    );
     if let Some(previous) = host.chat_presentation().handle(id) {
         handle.continue_from(previous.seen_generation());
     }
@@ -911,11 +913,10 @@ fn restore_authenticated(
         };
         BTreeMap::from([(client, observation)])
     };
-    let stream = super::presentation::ChatStream::shared_with_sandbox(
+    let stream = super::presentation::ChatStream::shared(
         handle.clone(),
         execution_instance,
         &session,
-        launched_sandbox,
         subscribers,
         observations,
     );

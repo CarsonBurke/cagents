@@ -261,7 +261,7 @@ pub fn await_history_release(directory: &std::path::Path) {
 
 /// The refusal of a decline-only answer whose action the provider doesn't
 /// read as turning the request down, or whose request is no longer pending.
-pub const NOT_A_DECLINE: &str = crate::chat::SETTLED_RUN_DECLINE_ONLY;
+pub const NOT_A_DECLINE: &str = "A settled run may only decline a current pending request";
 
 #[derive(Clone, Copy)]
 enum IdleClose {
@@ -1077,10 +1077,11 @@ pub(super) struct ProviderPolicy {
 }
 
 impl ProviderPolicy {
-    fn of(adapter: &dyn Adapter) -> Self {
+    /// Of the process `spec` is about to start.
+    fn of(adapter: &dyn Adapter, spec: &ProcessSpec) -> Self {
         let metadata = adapter.provider_metadata();
         Self {
-            delegation_restrictions: adapter.delegation_restrictions(),
+            delegation_restrictions: adapter.delegation_restrictions(spec),
             antigravity_startup: metadata.antigravity_startup_policy(),
             codex_idle: metadata.codex_idle_policy(),
         }

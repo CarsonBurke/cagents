@@ -809,6 +809,76 @@ pub(super) fn claim_transcript_row(
     }
 }
 
+/// Recently modified transcripts are left alone by production pruning as
+/// defense-in-depth alongside the before-and-after daemon census.
+pub const TRANSCRIPT_PRUNE_GRACE: Duration = Duration::from_secs(10);
+
+/// Collects transcript claims from every saved window database returned by
+/// `window_databases`, optionally skipping `skip_database` when the caller
+/// reads its own open store separately.
+///
+/// A missing database path is skipped once checked for a kept damaged copy,
+/// because [`crate::instance::window_database_paths`] always names the
+/// primary database even on a computer that has never opened a window. Any
+/// kept damaged copy, enumeration failure, or unreadable database clears
+/// [`TranscriptOwners::every_window_read`] so unclaimed transcripts are kept.
+pub fn collect_window_transcript_owners<E: std::fmt::Display>(
+    window_databases: impl FnOnce() -> std::result::Result<Vec<PathBuf>, E>,
+    skip_database: Option<&Path>,
+) -> TranscriptOwners {
+    let mut owners = TranscriptOwners {
+        every_window_read: true,
+        ..TranscriptOwners::default()
+    };
+    match window_databases() {
+        Ok(paths) => {
+            for path in paths {
+                // Its damaged copy can name terminals nothing else does.
+                if crate::damaged_database::is_kept(&path) {
+                    owners.every_window_read = false;
+                }
+                if skip_database == Some(path.as_path()) {
+                    continue;
+                }
+                match std::fs::symlink_metadata(&path) {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        tracing::warn!(
+                            database = %path.display(),
+                            %error,
+                            "could not inspect window database; \
+                             keeping every unclaimed transcript"
+                        );
+                        owners.every_window_read = false;
+                        continue;
+                    }
+                }
+                match read_claimed_transcript_names_for_pruning(&path) {
+                    Ok(claims) => owners.add_window(claims),
+                    Err(error) => {
+                        tracing::warn!(
+                            database = %path.display(),
+                            %error,
+                            "could not read another window's terminals; \
+                             keeping every unclaimed transcript"
+                        );
+                        owners.every_window_read = false;
+                    }
+                }
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "could not enumerate window databases; keeping every unclaimed transcript"
+            );
+            owners.every_window_read = false;
+        }
+    }
+    owners
+}
+
 /// What pruning may keep on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TranscriptRetention {
@@ -968,7 +1038,7 @@ impl TranscriptListing {
         self.prune_with_grace(owners, retention, Duration::ZERO)
     }
 
-    pub(crate) fn prune_with_grace(
+    pub fn prune_with_grace(
         self,
         owners: &TranscriptOwners,
         retention: TranscriptRetention,

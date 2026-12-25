@@ -948,5 +948,14 @@ class CodexTests(Conversations, Approvals, MailSideEffects, PrivateRoot):
         self.await_event("session_mail_sent", "SM-LOCK")
 
 
+class StubShebangTests(PrivateRoot):
+    providers = ("codex",)
+
+    def test_generated_stub_uses_running_python_interpreter(self):
+        stub = self.root / "libexec/codex/rehearsal-codex.py"
+        first_line = stub.read_text(encoding="utf-8").splitlines()[0]
+        self.assertEqual(first_line, f"#!{os.path.realpath(sys.executable)}")
+
+
 if __name__ == "__main__":
     unittest.main()

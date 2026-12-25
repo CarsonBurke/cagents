@@ -70,6 +70,7 @@ fn daemon(directory: &Path) -> ! {
                 execution_environment: None,
                 execution_recipe: None,
                 archived_history: None,
+                launched_ceiling: None,
             },
             None,
         )

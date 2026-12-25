@@ -656,14 +656,18 @@ impl Runtime {
     }
 
     /// Adds or takes off quoted lines, as `change` does, as one undoable
-    /// step. Answers whether it did.
+    /// step. Answers whether it did, or they already were as it would have them.
     pub(super) fn change_quotes(
         &mut self,
         change: impl FnOnce(&mut quotes::Composer) -> bool,
     ) -> bool {
+        let held = self.composer.quotes().len();
         let before = self.composer.quotes().into();
         if !change(&mut self.composer) {
             return false;
+        }
+        if self.composer.quotes().len() == held {
+            return true;
         }
         self.composer_undo.record_effect(
             draft_images::Beside::Quotes {
@@ -1286,6 +1290,26 @@ impl Runtime {
             .into_iter()
             .chain(self.error.as_deref())
             .find_map(|error| Self::access_failure_kind(provider, error))
+    }
+
+    /// Whether this conversation's provider can recover `kind` on its own
+    /// (live sign-in recovery or usage / account-switch resume), so the queue
+    /// can promise automatic resumption rather than waiting for the reader.
+    pub(in crate::app::chat_ui) fn access_wait_recovers_automatically(
+        &self,
+        kind: chat::failure::FailureKind,
+    ) -> bool {
+        match kind {
+            chat::failure::FailureKind::Authentication => matches!(
+                self.session.launch.provider,
+                Provider::Claude | Provider::Codex | Provider::Antigravity
+            ),
+            chat::failure::FailureKind::NoAllowance => matches!(
+                self.session.launch.provider,
+                Provider::Claude | Provider::Codex
+            ),
+            _ => false,
+        }
     }
 
     /// Holds `text` for the turn after the running one, as a message written
@@ -2348,6 +2372,7 @@ impl Runtime {
             mode_before_plan: None,
             mode_to_remember: None,
             branch_picker: false,
+            sending_now: None,
             schedule_stops: Vec::new(),
             stopped_turn: None,
             schedule_shown: None,
