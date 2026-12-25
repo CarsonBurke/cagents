@@ -409,3 +409,32 @@ own. Moving and deleting by word are unchanged.
 
 `a_double_click_in_a_field_takes_only_the_word_under_it` in
 `crates/cagents-ui-kit/src/ui_controls/editable.rs` covers it.
+
+# Window shortcuts act only without other modifiers
+
+`keyboard_nav` moved the focus on Tab with Alt or Super held, and toggled the
+window's maximized state on F11 with any modifier, so Alt+Tab switched
+workspace and moved the focus too, and a shortcut bound to Shift+F11 or
+Ctrl+F11 also maximized the window. `keyboard_nav::action` now decides each
+press: Tab, Shift+Tab, Escape and F11 act only on their own, and Ctrl+F only
+with Ctrl alone. Ctrl+Tab is left to the application, as before. Caps Lock is
+ignored.
+
+`tab_moves_the_focus_alone_or_with_shift_and_ctrl_tab_only_switches_tabs` and
+`libcosmic_shortcuts_ignore_chords_with_other_modifiers` in
+`crates/cagents-ui-kit/src/tab_history.rs` cover every combination.
+
+# Disabled text inputs are not focus stops
+
+`TextInput::diff` clears focus when both `on_input` is `None` and
+`manage_value` is false, yet `TextInput::operate` still exposed the input as a
+focus stop. Tab and Shift+Tab therefore landed on the disabled input, lost
+focus on the next diff, and wrapped back to the first control in the window,
+leaving controls after it unreachable by forward Tab. `TextInput::operate` now
+reports a disabled input through a `PassedOver` wrapper whose
+`Focusable::is_focus_stop` is false (matching `Button::operate`), so keyboard
+traversal passes over it while other operations still locate it.
+
+`ui_controls::editable::tests::disabled_text_input_is_passed_over_by_tab_traversal`
+in `crates/cagents-ui-kit` covers forward and reverse traversal across a
+disabled text input with rebuild diffs between steps.

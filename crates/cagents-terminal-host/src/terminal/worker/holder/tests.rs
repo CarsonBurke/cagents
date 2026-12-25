@@ -2152,3 +2152,72 @@ fn cached_inspection_is_one_shot_and_invalidates_on_mismatch_or_terminal() {
     cache_inspection(&socket, &stale, &proof, recovery, true);
     assert!(take_cached_inspection(&socket, &stale, &proof).is_none());
 }
+
+/// An earlier version adopts only holders with a number it knows, and holders
+/// outlive the version that started them.
+#[test]
+fn the_protocol_numbers_are_the_ones_every_version_adopts() {
+    assert_eq!((PROTOCOL, HISTORY_VERSION), (5, 2));
+}
+
+/// A service of another version repeats what it knows of a terminal, which can
+/// be less than its holder does. Another launch or owner is still another one.
+#[test]
+fn a_lineage_told_with_less_is_still_the_same() {
+    let owned = |host: &str| crate::model::TerminalContinuity::DetachedSameBoot {
+        host_session_id: crate::model::HostSessionId::new(host),
+        boot_id: crate::model::BootId::new("boot"),
+        host_incarnation: crate::model::HostIncarnation::new(host),
+    };
+    let known = crate::model::TerminalSession {
+        id: crate::model::TerminalId::new(),
+        owned_codex_listener: None,
+        recovery_origin: None,
+        predecessor: None,
+        launch: crate::model::LaunchRecipe {
+            program: "sh".into(),
+            arguments: Vec::new(),
+            working_directory: "/".into(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        },
+        transcript_path: Some("/transcript".into()),
+        resume_hint: Some("hint".into()),
+        continuity: owned("first"),
+    };
+    let recovery = |source: crate::model::TerminalSession, previous_sources| Recovery {
+        source,
+        previous_sources,
+        relaunches: Vec::new(),
+        options: Default::default(),
+        execution_environment: None,
+        execution_recipe: None,
+        archived_history: None,
+    };
+    let second = crate::model::TerminalSession {
+        continuity: owned("second"),
+        ..known.clone()
+    };
+    let current = recovery(second.clone(), vec![known.clone()]);
+    let next = |previous| {
+        let third = crate::model::TerminalSession {
+            continuity: owned("third"),
+            ..known.clone()
+        };
+        recovery(third, vec![previous, second.clone()])
+    };
+    let less = crate::model::TerminalSession {
+        transcript_path: None,
+        resume_hint: None,
+        ..known.clone()
+    };
+    assert!(next(less.clone()).preserves_history(&current).unwrap());
+    let mut launched = less.clone();
+    launched.launch.arguments.push("different".into());
+    assert!(!next(launched).preserves_history(&current).unwrap());
+    let another = crate::model::TerminalSession {
+        continuity: owned("another"),
+        ..less
+    };
+    assert!(!next(another).preserves_history(&current).unwrap());
+}

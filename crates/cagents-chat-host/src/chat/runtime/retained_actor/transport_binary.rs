@@ -64,6 +64,10 @@ fn presented(response: &mut ServerResponse) -> Option<&mut Snapshot> {
     }
 }
 
+/// A helper told what changed though it was asked for the conversation itself.
+const ONLY_CHANGES: &str =
+    "Another version of cagents runs this chat and didn\u{2019}t give all of it";
+
 impl RemoteActor {
     /// The conversation as the reader should show it. A read changes nothing
     /// in the helper, so a connection the live helper breaks off is tried
@@ -341,6 +345,17 @@ impl RemoteActor {
             .clone()?;
         Some(newest.shown_in(&last))
     }
+    /// See [`Handle::show_end`](crate::chat::runtime::Handle::show_end).
+    pub(in crate::chat::runtime) fn show_end(&self) {
+        let _publication = self.0.publication.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(newest) = self.final_newest() {
+            *self
+                .0
+                .final_snapshot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(newest));
+        }
+    }
     /// Make a read-only request until it is answered or `deadline` passes.
     /// `attempt` keeps the helper's refusal, which is returned at once, apart
     /// from a failed exchange. An exchange the live helper did not finish is
@@ -390,21 +405,10 @@ impl RemoteActor {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         if let Some(last) = last {
-            if ask.chat != self.0.source.id {
-                return Ok(Err("Retained presentation names another chat".into()));
-            }
-            if let Some(loss) = &self.state().continuity_loss {
-                return Ok(Err(loss.reason.clone()));
-            }
             let snapshot = self.final_newest().unwrap_or_else(|| last.as_ref().clone());
-            return Ok(Ok((
-                Scope::Ended,
-                ServerResponse::ChatSnapshot {
-                    chat_id: ask.chat,
-                    snapshot: Some(snapshot),
-                }
-                .into(),
-            )));
+            return Ok(self
+                .final_presentation(&snapshot, ask.chat, None)
+                .map(|response| (Scope::Ended, response)));
         }
         let codec = if let Some(codec) = self.0.own_window_codec.get() {
             *codec
@@ -425,9 +429,29 @@ impl RemoteActor {
             None => Ok(self
                 .presentation_until(ask.chat, ask.after, deadline)?
                 .map(|response| (Scope::SharedOnly, response))),
-            Some(false) => Ok(self
-                .answer_until::<(Scope, ServerResponse)>("own_window", json!([ask]), deadline)?
-                .map(|(scope, response)| (scope, response.into()))),
+            Some(false) => {
+                let present = |ask: &Ask| {
+                    self.answer_until::<(Scope, reading::Presented)>(
+                        "own_window",
+                        json!([ask]),
+                        deadline,
+                    )
+                };
+                let mut answer = present(ask)?;
+                if matches!(answer, Ok((_, reading::Presented::UnknownChange))) {
+                    answer = present(&Ask {
+                        after: None,
+                        ..ask.clone()
+                    })?;
+                }
+                Ok(match answer {
+                    Ok((scope, reading::Presented::Known(response))) => {
+                        Ok((scope, response.into()))
+                    }
+                    Ok((_, reading::Presented::UnknownChange)) => Err(ONLY_CHANGES.into()),
+                    Err(refusal) => Err(refusal),
+                })
+            }
             Some(true) => {
                 let bytes = match self.encoded_until(
                     "own_window_binary",
@@ -450,6 +474,25 @@ impl RemoteActor {
             }
         }
     }
+    /// A read of `snapshot`, which the helper left as it ended.
+    fn final_presentation(
+        &self,
+        snapshot: &Snapshot,
+        id: crate::model::TerminalId,
+        after: Option<u64>,
+    ) -> Result<PreparedResponse, String> {
+        if id != self.0.source.id {
+            return Err("Retained presentation names another chat".into());
+        }
+        if let Some(loss) = &self.state().continuity_loss {
+            return Err(loss.reason.clone());
+        }
+        Ok(ServerResponse::ChatSnapshot {
+            chat_id: id,
+            snapshot: (after != Some(snapshot.generation)).then(|| snapshot.clone()),
+        }
+        .into())
+    }
     /// One read within `deadline`. The outer error means the exchange
     /// failed; the inner one is the helper's refusal.
     fn presentation_until(
@@ -467,17 +510,7 @@ impl RemoteActor {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         if let Some(snapshot) = final_snapshot {
-            if id != self.0.source.id {
-                return Ok(Err("Retained presentation names another chat".into()));
-            }
-            if let Some(loss) = &self.state().continuity_loss {
-                return Ok(Err(loss.reason.clone()));
-            }
-            return Ok(Ok(ServerResponse::ChatSnapshot {
-                chat_id: id,
-                snapshot: (after != Some(snapshot.generation)).then(|| snapshot.as_ref().clone()),
-            }
-            .into()));
+            return Ok(self.final_presentation(&snapshot, id, after));
         }
         let binary = if let Some(binary) = self.0.binary_codec.get() {
             *binary
@@ -495,20 +528,29 @@ impl RemoteActor {
             binary
         };
         if !binary {
-            return match self.answer_until::<Option<ServerResponse>>(
-                "presentation",
-                json!([id, after]),
-                deadline,
-            )? {
-                Ok(response) => {
-                    let response = response.unwrap_or(ServerResponse::ChatSnapshot {
-                        chat_id: id,
-                        snapshot: None,
-                    });
-                    self.bind_presented(response.into()).map(Ok)
-                }
-                Err(refusal) => Ok(Err(refusal)),
+            let present = |after: Option<u64>| {
+                self.answer_until::<Option<reading::Presented>>(
+                    "presentation",
+                    json!([id, after]),
+                    deadline,
+                )
             };
+            let mut answer = present(after)?;
+            if matches!(answer, Ok(Some(reading::Presented::UnknownChange))) {
+                answer = present(None)?;
+            }
+            let response = match answer {
+                Ok(Some(reading::Presented::Known(response))) => response,
+                Ok(None) => ServerResponse::ChatSnapshot {
+                    chat_id: id,
+                    snapshot: None,
+                },
+                Ok(Some(reading::Presented::UnknownChange)) => {
+                    return Ok(Err(ONLY_CHANGES.into()));
+                }
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            return self.bind_presented(response.into()).map(Ok);
         }
         match self.encoded_until(
             "presentation_binary",

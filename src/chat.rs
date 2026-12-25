@@ -598,7 +598,6 @@ impl From<crate::device::DeviceUnavailable> for StartFailure {
 /// A cagents-owned immutable image identity. The UUID receipt is authority;
 /// the device-wide number is only its stable, human-readable label.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ImageReference {
     pub id: uuid::Uuid,
     pub number: u64,
@@ -802,6 +801,10 @@ pub enum NativeContinuity {
 
 impl NativeContinuity {
     /// Current retained-actor helper protocol version.
+    ///
+    /// Stays as it is: a helper runs on across updates and the way back, and
+    /// every version takes only a helper with its own number. What a later
+    /// helper can do besides is a method that an earlier one doesn't know.
     pub const RETAINED_ACTOR_PROTOCOL: u32 = 2;
 
     /// Returns the retained-actor protocol version if this continuity is
@@ -819,6 +822,17 @@ impl NativeContinuity {
         self.retained_actor_protocol().is_some()
     }
 
+    /// Whether `version` can be that of a provider in a chat that is
+    /// [`Self::Durable`]: a release's digits and dots. Every version of
+    /// cagents takes a saved chat with any other for damaged.
+    pub fn names_a_release(version: &str) -> bool {
+        !version.is_empty()
+            && version.len() <= 64
+            && version
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    }
+
     /// Whether this continuity uses the currently supported retained-actor
     /// helper protocol version.
     pub fn is_supported_retained_actor(&self) -> bool {
@@ -831,6 +845,30 @@ impl NativeContinuity {
 }
 
 impl Session {
+    /// Whether both name one conversation of one provider process, on one
+    /// account.
+    ///
+    /// A helper and a daemon of another version may each know something of a
+    /// chat that the other doesn't, and leaves out when it repeats a
+    /// descriptor or saves it. So a field added to one of these types later is
+    /// not compared here, unless the chat would be another without it; then an
+    /// absent one must match.
+    pub fn names_same_chat(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.proof == other.proof
+            && self.launch.provider == other.launch.provider
+            && self.launch.session_id == other.launch.session_id
+            && self.launch.recipe.starts_the_same(&other.launch.recipe)
+            && self.owned_codex_listener == other.owned_codex_listener
+            && self.native_continuity == other.native_continuity
+    }
+
+    /// Whether this names the chat that one of `known` names; see
+    /// [`Self::names_same_chat`].
+    pub fn names_one_of<'a>(&self, known: impl IntoIterator<Item = &'a Self>) -> bool {
+        known.into_iter().any(|known| known.names_same_chat(self))
+    }
+
     /// A holder or listener outside the daemon's actors can answer a close of
     /// this session. Anything else has only a lost actor, which proves nothing.
     pub fn closes_without_hosted_actor(&self) -> bool {
@@ -1006,11 +1044,7 @@ impl Session {
                         .session_id
                         .as_ref()
                         .is_some_and(|id| !id.is_empty() && id.len() <= 1024)
-                    && !provider_version.is_empty()
-                    && provider_version.len() <= 64
-                    && provider_version
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || byte == b'.')
+                    && NativeContinuity::names_a_release(provider_version)
             }
         }
     }
@@ -3878,6 +3912,13 @@ pub struct Item {
 }
 
 impl Item {
+    /// Whether this stands for a message that this version can't read, which
+    /// may be anyone's; see [`subject::UNREAD_ITEM`].
+    pub fn is_unread(&self) -> bool {
+        self.role == Role::System
+            && matches!(&self.content, ItemContent::Text { text, .. } if text == subject::UNREAD_ITEM)
+    }
+
     /// Whether this is a reader's message that reached work the reader had
     /// begun ([`Phase::Steer`]), rather than one that began an exchange.
     /// Unknown for a message from a daemon before protocol
@@ -4206,6 +4247,10 @@ impl Request {
     }
 }
 
+/// What waits for a person's answer. A version that doesn't know a field a
+/// later one adds, here or in any part of it, takes the request for one it
+/// can't read whole, unless the field is empty, `false` or zero: let that mean
+/// the same as leaving the field out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self")]
 pub struct Request {
@@ -4239,6 +4284,49 @@ impl Request {
                         subject: None,
                         ..self.clone()
                     }
+    }
+
+    /// Each field paired with the key to display or suggest for it and
+    /// whether that key came from `field.label` rather than `field.id`.
+    ///
+    /// Prefers a shorter, unambiguous `label` when `id` needs shell quoting
+    /// (such as Claude's full-sentence question keys) or contains `=` (which
+    /// `--field KEY=VALUE` cannot pass by ID), so callers can write
+    /// `--field Style=…` instead of quoting the whole question.
+    pub fn displayed_field_keys(&self) -> impl Iterator<Item = (&Field, &str, bool)> {
+        self.fields.iter().enumerate().map(move |(index, field)| {
+            let (key, used_label) = self.displayed_field_key(index, field);
+            (field, key, used_label)
+        })
+    }
+
+    fn displayed_field_key<'a>(&self, index: usize, field: &'a Field) -> (&'a str, bool) {
+        let label = field.label.trim();
+        let prefer_label = field.id.contains('=')
+            || (crate::process::shell_quote(&field.id) != field.id && label.len() < field.id.len());
+        if prefer_label
+            && !label.is_empty()
+            && !label.contains('=')
+            && !label.chars().any(char::is_control)
+            && self.label_is_unique_field_alias(index, label)
+        {
+            (label, true)
+        } else {
+            (&field.id, false)
+        }
+    }
+
+    fn label_is_unique_field_alias(&self, index: usize, label: &str) -> bool {
+        let mut matches = 0usize;
+        for (other_index, other) in self.fields.iter().enumerate() {
+            if other_index != index && other.id.eq_ignore_ascii_case(label) {
+                return false;
+            }
+            if other.label.trim().eq_ignore_ascii_case(label) {
+                matches += 1;
+            }
+        }
+        matches == 1
     }
 }
 

@@ -4,7 +4,10 @@ use super::transport::RemoteActor;
 use super::transport::{ActorIdentity, PROTOCOL, RetirementReceipt, payload_digest};
 use super::{MAX_FRAME, execution_exit};
 use crate::{
-    chat::{self, Snapshot},
+    chat::{
+        self, Snapshot,
+        failure::{HISTORY_NOT_KEPT, HISTORY_NOT_KEPT_PAUSED, NO_EARLIER_TRANSCRIPT},
+    },
     daemon::holder_registry::{self as registry, Kind, Record},
     model::HostSessionProof,
 };
@@ -117,6 +120,73 @@ impl Newest {
     }
 }
 
+/// The window that a reader's `command` moves an ended conversation to from
+/// `shown`. What its helper left is two windows, which may not meet: the one
+/// its readers shared as it ended, `left`, and its `newest` messages. Each
+/// says how far into the conversation it is, so whatever lies between them
+/// stays a gap of its size rather than being passed over.
+///
+/// Neither window has a next page. A reader who goes on past one looks at the
+/// space beside it, and seeks from there. `paused` is whether a message
+/// resumes the conversation, and with it what lies between them.
+pub(super) fn page(
+    command: &chat::Command,
+    shown: &Snapshot,
+    left: Option<&Snapshot>,
+    newest: Option<&Newest>,
+    paused: bool,
+) -> Result<Snapshot, String> {
+    let not_kept = if paused {
+        HISTORY_NOT_KEPT_PAUSED
+    } else {
+        HISTORY_NOT_KEPT
+    };
+    let last = match newest {
+        Some(newest) => Some(newest.shown_in(shown)),
+        None => (!shown.has_later).then(|| shown.clone()),
+    };
+    match command {
+        chat::Command::Refresh => last.ok_or_else(|| not_kept.into()),
+        chat::Command::Seek { index } => {
+            let left = left.map(|left| Snapshot {
+                items: left.items.clone(),
+                text_copy_sources: left.text_copy_sources.clone(),
+                has_earlier: left.has_earlier,
+                has_later: left.has_later,
+                history: left.history,
+                ..shown.clone()
+            });
+            [last, left, Some(shown.clone())]
+                .into_iter()
+                .flatten()
+                .find(|window| holds(window, *index))
+                .ok_or_else(|| not_kept.into())
+        }
+        // The pane takes these two as nothing to load there, and says nothing.
+        chat::Command::LoadLater => Err("No newer cached transcript is available".into()),
+        chat::Command::LoadEarlier if !shown.has_earlier || shown.history.before > 0 => {
+            Err(NO_EARLIER_TRANSCRIPT.into())
+        }
+        _ => Err(not_kept.into()),
+    }
+}
+
+/// Whether the conversation's item at `index` is in `window`, or would be
+/// after its newest.
+fn holds(window: &Snapshot, index: u64) -> bool {
+    fn whole(id: &str) -> &str {
+        chat::TranscriptPart::parse(id).map_or(id, |part| part.item)
+    }
+    // A long message is one item, however many rows it has.
+    let items = window
+        .items
+        .chunk_by(|row, next| whole(&row.id) == whole(&next.id))
+        .count() as u64;
+    index
+        .checked_sub(window.history.before)
+        .is_some_and(|offset| !window.has_later || offset < items)
+}
+
 /// The most a final publication takes with [`Newest`] in it. One reply carries
 /// both along with the actor's metadata, so this stays well below a frame.
 const MAX_WITH_NEWEST: usize = MAX_FRAME / 2;
@@ -135,10 +205,15 @@ struct Receipt {
     paired_holder: Option<crate::terminal::holder::Record>,
     launch_account_scope: Result<crate::account::scope::LaunchAccountScope, String>,
     confirmed_session: Option<String>,
+    #[serde(deserialize_with = "super::reading::told")]
     snapshot: Snapshot,
     /// Absent where the snapshot holds the newest messages itself, where both
     /// would not fit, and from an older helper.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::reading::newest"
+    )]
     newest: Option<Newest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     claude_settings: Option<crate::chat::protocol::claude::ResumeSettings>,

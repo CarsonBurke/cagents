@@ -226,6 +226,7 @@ fn begin_recorded(
     handle: &chat::runtime::Handle,
     entry: chat::runtime::CourierEntry,
     prompt: FramedPrompt,
+    names: Vec<String>,
     wait: Duration,
 ) -> Result<(chat::runtime::CourierAnswer, Option<[u8; 32]>), Rejection> {
     let evidence = prompt.evidence(seal, session);
@@ -233,7 +234,7 @@ fn begin_recorded(
     let inserted = frames
         .record(session, &evidence)
         .map_err(|error| Rejection::Refused(format!("Cannot record mailbox delivery: {error}")))?;
-    let result = handle.begin_courier_prompt(prompt.text, entry, Some(evidence), wait);
+    let result = handle.begin_courier_prompt(prompt.text, entry, Some(evidence), names, wait);
     let recorded = inserted.then_some(digest);
     match result {
         Ok(answer) => Ok((answer, recorded)),
@@ -799,7 +800,7 @@ fn to_agent(
     {
         return Ok(AgentDelivery::Managed(None));
     }
-    let (request, ahead) = {
+    let (request, ahead, waits_for_inbox) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         // The same judgement that orders a follow-up behind this message.
         if !store.takes_messages_as_runs(&agent)? {
@@ -823,7 +824,17 @@ fn to_agent(
             .unfinished_agent_runs(agent.id)?
             .first()
             .map(|run| run.id);
-        (request, ahead)
+        let waits_for_inbox = !ahead_of_prompt
+            && ahead.is_some()
+            && (message.wait_until_ms.is_some()
+                || message
+                    .from
+                    .lineage
+                    .map(|sender| store.agent_of_lineage(sender))
+                    .transpose()?
+                    .flatten()
+                    .is_some_and(|child| child.origin == Origin::Child { parent: lineage }));
+        (request, ahead, waits_for_inbox)
     };
     let Some(crate::agent_execution::HostedSession::Chat(session)) = &agent.session else {
         return Ok(AgentDelivery::Conversation(None));
@@ -850,6 +861,17 @@ fn to_agent(
         return Ok(AgentDelivery::Conversation(Some(Handoff::Held {
             agent: agent.id,
             reason: "A usage limit stops its conversation; it receives the message once the limit resets".into(),
+        })));
+    }
+    // Leave an awaited question, or any message from a child, pending while
+    // the recipient has an active run so it can wake `cagents agent wait` or
+    // `cagents inbox` and answer in-turn. If the turn finishes without
+    // reading it, the courier hands it over as the agent's next run once its
+    // current work ends.
+    if waits_for_inbox {
+        return Ok(AgentDelivery::Managed(Some(Handoff::Waiting {
+            agent: agent.id,
+            behind: ahead,
         })));
     }
     // A busy agent takes it too, as a run that waits behind its current work:
@@ -1389,7 +1411,7 @@ fn leave_as(
 
 /// The session of `to` whose Stop a message `from` a caller of `origin` can
 /// lift, and as whom: the person, or the agent that started the one it is for.
-fn writes(
+pub(super) fn writes(
     registry: &crate::host::model::Registry,
     origin: &Origin,
     from: &Party,
@@ -1445,6 +1467,7 @@ fn stopped(
     let super::resume::Resolved::Stopped(id, _) = super::resume::resolve(
         listing.members(),
         agents,
+        origin,
         handle,
         |lineage| registry.lineage_succession(lineage),
         mine,
@@ -2209,7 +2232,7 @@ impl Handle {
                     handle,
                     || {
                         let account = accounts
-                            .get_or_insert_with(|| super::account_info::Accounts::load(now))
+                            .get_or_insert_with(|| super::account_info::Accounts::load(host, now))
                             .as_ref()
                             .and_then(|accounts| accounts.of(*provider, handle));
                         on = account.as_ref().map(|account| account.id.clone());
@@ -3173,12 +3196,13 @@ impl Handle {
         let given = messages
             .iter()
             .filter(|message| claimed.ids.contains(&message.id));
+        let names = claimed.ids.iter().map(name).collect();
         let wait = waits.of(entry);
         let began = Instant::now();
         torture_fault::hit(torture_fault::MAILBOX_AFTER_CLAIM_BEFORE_PROVIDER);
         let begun = match &self.0.frames {
             _ if raw_user_message => handle
-                .begin_courier_prompt(messages[0].body.clone(), entry, None, wait)
+                .begin_courier_prompt(messages[0].body.clone(), entry, None, names, wait)
                 .map(|answer| (answer, None)),
             Some(frames) if handle.accepts_mailbox_evidence() => begin_recorded(
                 frames,
@@ -3187,12 +3211,13 @@ impl Handle {
                 handle,
                 entry,
                 FramedPrompt::batch(given, now),
+                names,
                 wait,
             ),
             _ => {
                 let text = self.0.seal.seal_all(given, now);
                 handle
-                    .begin_courier_prompt(text, entry, None, wait)
+                    .begin_courier_prompt(text, entry, None, names, wait)
                     .map(|answer| (answer, None))
             }
         };
@@ -3205,6 +3230,7 @@ impl Handle {
                     &self.0.registry,
                     Some(self),
                     claimed,
+                    |claimed| already_has(handle, claimed),
                     || refusal_waits(handle, entry),
                 );
                 return Ok((handed, subject));
@@ -3222,9 +3248,14 @@ impl Handle {
         {
             forget_refused(frames, session, recorded);
         }
-        let handed = answered(outcome, &self.0.registry, Some(self), claimed, || {
-            refusal_waits(handle, entry)
-        });
+        let handed = answered(
+            outcome,
+            &self.0.registry,
+            Some(self),
+            claimed,
+            |claimed| already_has(handle, claimed),
+            || refusal_waits(handle, entry),
+        );
         Ok((handed, subject))
     }
 
@@ -3261,13 +3292,22 @@ impl Handle {
                     forget_refused(frames, session, recorded);
                 }
                 let courier = courier.upgrade().map(Handle);
-                let settled = answered(outcome, &registry, courier.as_ref(), claimed, || {
-                    // A conversation gone meanwhile takes nothing more;
-                    // the courier finds the lineage's next.
+                let handle = || {
                     host.upgrade()
                         .and_then(|host| host.chat_presentation().handle(session))
-                        .is_none_or(|handle| refusal_waits(&handle, entry))
-                });
+                };
+                let settled = answered(
+                    outcome,
+                    &registry,
+                    courier.as_ref(),
+                    claimed,
+                    |claimed| {
+                        handle().map_or_else(Vec::new, |handle| already_has(&handle, claimed))
+                    },
+                    // A conversation gone meanwhile takes nothing more;
+                    // the courier finds the lineage's next.
+                    || handle().is_none_or(|handle| refusal_waits(&handle, entry)),
+                );
                 let Some(courier) = courier else { return };
                 match settled {
                     HandOver::Waits => courier.wake(),
@@ -3343,17 +3383,74 @@ impl Handle {
     }
 }
 
+/// What a conversation remembers a message by, which another daemon gives it
+/// again under the same name.
+fn name(message: &MessageId) -> String {
+    format!("message:{message}")
+}
+
+/// The messages of `claimed` that the conversation took from a daemon that
+/// stopped before it noted so.
+fn already_has(handle: &chat::runtime::Handle, claimed: &ConversationClaim) -> Vec<MessageId> {
+    let names: Vec<String> = claimed.ids.iter().map(name).collect();
+    match handle.already_taken(&names) {
+        Ok(taken) => claimed
+            .ids
+            .iter()
+            .copied()
+            .filter(|id| taken.contains(&name(id)))
+            .collect(),
+        Err(error) => {
+            // They go back, and the next hand-over asks again.
+            tracing::warn!(%error, session = %claimed.session, "cannot ask a conversation which messages it has");
+            Vec::new()
+        }
+    }
+}
+
 /// Settles a hand-over by the conversation's answer to it. Only an explicit
-/// refusal allows immediate redelivery. `waits` says whether an edge will
+/// refusal allows immediate redelivery. `has` says which messages it had
+/// already, when it refuses them for that. `waits` says whether an edge will
 /// report when the conversation may take the messages.
 fn answered(
     outcome: Result<(), Rejection>,
     registry: &SharedRegistry,
     courier: Option<&Handle>,
     claimed: ConversationClaim,
+    has: impl FnOnce(&ConversationClaim) -> Vec<MessageId>,
     waits: impl FnOnce() -> bool,
 ) -> HandOver {
     let session = claimed.session;
+    let settle = |settlement: ClaimSettlement| {
+        if let Some(courier) = courier {
+            return courier.settle_claim(settlement);
+        }
+        let result = settlement.write(&mut registry.lock().unwrap_or_else(|p| p.into_inner()));
+        if let Err(error) = &result {
+            tracing::warn!(%error, %session, "cannot settle a courier claim during shutdown");
+        }
+        result.is_ok()
+    };
+    let mut only_had_some = false;
+    let claimed = if matches!(&outcome, Err(Rejection::Refused(error)) if error == chat::runtime::ALREADY_TAKEN)
+    {
+        let had = has(&claimed);
+        let (had, others) = claimed.partition(&had);
+        if !had.ids.is_empty() {
+            tracing::info!(messages = had.ids.len(), %session, "conversation already had messages");
+            settle(ClaimSettlement {
+                claim: had,
+                outcome: ClaimOutcome::KeepDelivered,
+            });
+            if others.ids.is_empty() {
+                return HandOver::Given;
+            }
+            only_had_some = true;
+        }
+        others
+    } else {
+        claimed
+    };
     let disposition = match &outcome {
         Err(Rejection::Refused(error)) => {
             // The conversation took a turn of its own since it was seen
@@ -3372,20 +3469,19 @@ fn answered(
         claim: claimed,
         outcome: disposition,
     };
-    let written = if let Some(courier) = courier {
-        courier.settle_claim(settlement)
-    } else {
-        let result = settlement.write(&mut registry.lock().unwrap_or_else(|p| p.into_inner()));
-        if let Err(error) = &result {
-            tracing::warn!(%error, %session, "cannot settle a courier claim during shutdown");
-        }
-        result.is_ok()
-    };
+    let written = settle(settlement);
     match outcome {
         Ok(()) => HandOver::Given,
         Err(Rejection::Unacknowledged(_)) => HandOver::Unconfirmed,
         Err(Rejection::Refused(_)) => {
-            if !written || waits() {
+            if written
+                && only_had_some
+                && let Some(courier) = courier
+            {
+                // It has nothing against the others, so they go at once.
+                courier.wake();
+                HandOver::Waits
+            } else if !written || waits() {
                 HandOver::Waits
             } else {
                 HandOver::Retry

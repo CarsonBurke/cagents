@@ -2295,7 +2295,7 @@ impl Cagents {
                 if !runtime.can_retry_history_seek() {
                     return Task::none();
                 }
-                runtime.earlier_page_failed = false;
+                runtime.earlier_page_failed = None;
                 return self.follow_into_history(target, sought);
             }
             Action::Command(target, command) => {
@@ -3202,6 +3202,14 @@ impl Cagents {
                             );
                         }
                         runtime.answer_accepted(&pending.asked);
+                        if pending.page.is_some() || pending.seeks() {
+                            for refusal in [
+                                chat::failure::HISTORY_NOT_KEPT,
+                                chat::failure::HISTORY_NOT_KEPT_PAUSED,
+                            ] {
+                                runtime.withdraw_attempt(refusal);
+                            }
+                        }
                         runtime.refresh();
                         resave |= std::mem::take(&mut runtime.draft_echo_settled);
                         let snapshot = runtime.snapshot.clone();
@@ -3368,13 +3376,17 @@ impl Cagents {
                         let failed_provider_seek = pending.seeks()
                             && runtime.deferred_page == Some(HistoryNavigation::ContinueSeek);
                         if failed_earlier_page || failed_provider_seek {
-                            runtime.earlier_page_failed = true;
+                            runtime.earlier_page_failed = Some(error.clone());
                         }
                         if pending.page == Some(view::Page::Latest) {
                             runtime.scroll_memory.release(scroll::Edge::Latest);
                             runtime.scroll_memory.cancel_preserve(pending.id);
                         }
                         let reading = pending.page.is_some() || pending.seeks();
+                        // Whether they asked for one place, such as either
+                        // end, rather than scrolled there.
+                        let mut asked = pending.page == Some(view::Page::Latest)
+                            || runtime.scroll_memory.edge(None) == Some(scroll::Edge::Start);
                         // Nobody asked to be brought back to their place, so
                         // the chat hasn't failed: all there is to say is that
                         // they aren't there. A connection lost meanwhile
@@ -3388,7 +3400,7 @@ impl Cagents {
                             runtime.earlier_asked = None;
                             runtime.later_asked = None;
                             runtime.sought = None;
-                            runtime.own_message_seek_failed();
+                            asked |= runtime.own_message_seek_failed();
                             runtime.scroll_memory.no_window_comes();
                             // Stop the failed request's own continuation.
                             // A newer gesture still gets to choose the next window.
@@ -3448,6 +3460,15 @@ impl Cagents {
                         if let Some(choice) = refused_choice {
                             let note = runtime.choice_refused(choice, &error);
                             runtime.note_attempt(note);
+                        // The chat ended without these messages, which is no
+                        // failure of it. The space left for them says so where
+                        // it can; scrolling on over it says nothing more.
+                        } else if reading && chat::failure::history_not_kept(&error) {
+                            let said_in_place = runtime.history_kept_back().is_some()
+                                && runtime.failed_history_seek().is_some();
+                            if asked && !unasked && !said_in_place {
+                                runtime.note_attempt(error);
+                            }
                         // A page that didn't come leaves a chat as
                         // unconnected as it was, for the reason it was.
                         } else if !(unasked || reading && runtime.disconnected) {
@@ -3733,7 +3754,7 @@ impl Cagents {
                     }
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
-                        "This agent is closed or not open on this device.",
+                        "This agent is closed or not open on this computer.",
                     ));
                     return Task::none();
                 };

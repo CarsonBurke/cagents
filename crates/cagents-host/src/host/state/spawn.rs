@@ -483,9 +483,14 @@ pub(super) fn start_terminal_view_owned_reserved(
             super::super::recovery_admission::admit_original(&state, session.id)?;
         }
         // A terminal admitted as independent of recovery's originals starts
-        // beside them, as a fresh conversation does.
-        state
-            .startup_recovery()
+        // beside them, as a fresh conversation does. An original is adopted
+        // beside the others too, but not once recovery failed as a whole.
+        let recovery = if adoption.is_some() {
+            state.failed_recovery()
+        } else {
+            state.startup_recovery()
+        };
+        recovery
             .filter(|_| !state.recovery_independence.contains(session.id))
             .map(str::to_owned)
     };

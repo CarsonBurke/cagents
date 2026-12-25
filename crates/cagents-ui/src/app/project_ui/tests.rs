@@ -201,6 +201,7 @@ fn a_device_projects_owner_picture_follows_the_devices_github_read() {
             Ok(crate::repository::GitHubRead {
                 availability: avatar_availability("octocat", "first"),
                 head_repositories: vec![],
+                remotes: None,
             })
         };
         read(&mut app, Err("The device stopped answering".into()));
