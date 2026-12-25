@@ -116,7 +116,12 @@ fn a_held_run_is_sent_only_what_carries_it_on() {
     let waiting = registry.held_agent_runs().unwrap();
     assert_eq!(waiting.len(), 1);
     assert_eq!((waiting[0].run, waiting[0].stopped_ms), (run, 5));
-    assert!(waiting[0].may_go_on);
+    assert!(waiting[0].may_go_on && !waiting[0].waits_for_newer);
+    let mark = [run.to_string()];
+    let marks = |sql: &str| registry.db.execute(sql, mark.clone()).unwrap();
+    marks("INSERT INTO holds(subject, feature) VALUES (?1, 'a later one')");
+    assert!(registry.held_agent_runs().unwrap()[0].waits_for_newer);
+    marks("DELETE FROM holds WHERE subject = ?1");
     // The next daemon finds it as it is.
     registry.interrupt_unproven_agent_runs(6).unwrap();
     assert_eq!(registry.agent_run(run).unwrap(), held);
@@ -1455,6 +1460,33 @@ fn a_run_from_before_stops_were_kept_can_be_asked_to_stop() {
         registry.ask_agent_to_stop(chat, asked).unwrap();
         assert_eq!(stop_kept(&registry, run), u8::from(asked));
     }
+}
+
+/// Before it killed a daemon that keeps neither, an update noted that the run
+/// was at work, which nobody had asked it to stop, and in which mode.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_run_a_killed_daemon_had_at_work_goes_on_in_its_permission_mode() {
+    let (mut registry, directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    let chat = chat(&registry, run);
+    drop(registry);
+    let path = directory.path().join("model.sqlite3");
+    crate::host::model::schema::downgrade(&path, 65).unwrap();
+    let mut registry = Registry::at(&path).unwrap();
+    for ended in [TerminalId::new(), chat] {
+        registry
+            .continue_ended_agent(ended, Some("plan"), 5)
+            .unwrap();
+    }
+    registry.interrupt_unproven_agent_runs(6).unwrap();
+    let went_on = registry.agent_run(run).unwrap();
+    assert_eq!(went_on.state, State::Accepted);
+    assert!(registry.agent_run_resumes_after_update(run).unwrap());
+    assert_eq!(
+        registry.agent_chosen_mode(went_on.agent).unwrap(),
+        Some("plan".into())
+    );
 }
 
 /// An older daemon would send a cut off run on as one a limit stopped.

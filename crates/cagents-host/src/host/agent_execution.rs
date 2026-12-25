@@ -36,7 +36,11 @@ mod consoles;
 pub(super) mod continuation;
 pub(super) use commands::{command_recipient_mode, submit_command};
 mod directory;
-pub(super) use directory::{Live, live_session, live_sessions, named, standings_of, tally};
+#[cfg(test)]
+pub(super) use directory::fixture_chat;
+pub(super) use directory::{
+    Live, everything_live, live_session, live_sessions, named, standings_of, tally,
+};
 pub(super) mod mailbox;
 pub(super) mod observations;
 pub(super) mod owed_modes;
@@ -730,6 +734,17 @@ fn previous_spawn(
         .previous_agent_acceptance(origin, request)?)
 }
 
+/// Whether `request` already has its agent, which a repeated request finds
+/// whatever has become of this computer since.
+pub(super) fn already_spawned(
+    host: &SharedHost,
+    authority: &Authority,
+    request: &Submit,
+) -> Result<bool, AcceptanceError> {
+    let owner = origin(host, authority)?;
+    Ok(previous_spawn(&registry(host)?, &owner, request)?.is_some())
+}
+
 /// A new agent, and what it started with in place of the person's choices or
 /// may not run on although the request names it, as sentences to say. Nothing
 /// is said again for a repeated request.
@@ -1350,6 +1365,7 @@ fn start_with_interrupt(
         goes_on_in,
         resumes,
         cut_off,
+        waits_for_newer,
     ) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let behind = store.run_ahead_of(id)?;
@@ -1368,6 +1384,7 @@ fn start_with_interrupt(
             store.held_run_goes_on_in(id)?,
             store.agent_run_resumes_after_update(id)?,
             store.agent_run_was_cut_off(id)?,
+            store.agent_run_waits_for_newer(id)?,
         )
     };
     let fail = |error: String| {
@@ -1435,6 +1452,10 @@ fn start_with_interrupt(
             },
             None,
         ));
+    }
+    // The version that marked it sends it, once that one is back.
+    if waits_for_newer {
+        return Ok((Start::Queued { behind: None }, None));
     }
     // Work ahead of it ended without proof of what it did, as at a restart
     // during that run, so nothing more goes until someone has looked.
@@ -1970,10 +1991,11 @@ fn usage_limit(
     else {
         return Ok(None);
     };
-    Ok(current_chat_limit(provider, &handle))
+    Ok(current_chat_limit(host, provider, &handle))
 }
 
 pub(super) fn current_chat_limit(
+    host: &SharedHost,
     provider: crate::agent::Provider,
     handle: &chat::runtime::Handle,
 ) -> Option<crate::agent_execution::directory::UsageLimit> {
@@ -1981,7 +2003,10 @@ pub(super) fn current_chat_limit(
     directory::chat_limit(
         provider,
         handle,
-        || account_info::Accounts::load(now).and_then(|accounts| accounts.of(provider, handle)),
+        || {
+            account_info::Accounts::load(host, now)
+                .and_then(|accounts| accounts.of(provider, handle))
+        },
         now,
     )
 }
@@ -5161,7 +5186,7 @@ fn resolve_answer_field<'a>(
 fn ambiguous_field_error(request: &chat::Request, name: &str, matches: &[&chat::Field]) -> String {
     let keys: Vec<String> = matches
         .iter()
-        .map(|field| format!("{:?}", field.id))
+        .map(|field| crate::process::shell_quote(&field.id))
         .collect();
     format!(
         "Request {} has multiple fields labeled {name}; use the full field key: {}",
@@ -5178,10 +5203,8 @@ fn unknown_field_error(request: &chat::Request, name: &str) -> String {
         );
     }
     let accepted: Vec<String> = request
-        .fields
-        .iter()
-        .enumerate()
-        .map(|(index, field)| accepted_field_name(&request.fields, index, field))
+        .displayed_field_keys()
+        .map(|(_, key, _)| crate::process::shell_quote(key))
         .collect();
     let noun = if accepted.len() == 1 {
         "field"
@@ -5193,43 +5216,6 @@ fn unknown_field_error(request: &chat::Request, name: &str) -> String {
         request.id,
         accepted.join(", ")
     )
-}
-
-fn accepted_field_name(fields: &[chat::Field], index: usize, field: &chat::Field) -> String {
-    let is_simple = |text: &str| {
-        !text.is_empty()
-            && text
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-_./~:@%+=,".contains(c))
-    };
-    let label = field.label.trim();
-    let prefer_label =
-        field.id.contains('=') || (!is_simple(&field.id) && label.len() < field.id.len());
-    let unique_label =
-        !label.is_empty() && !label.contains('=') && !label.chars().any(char::is_control) && {
-            let mut matches = 0usize;
-            let mut collides = false;
-            for (other_index, other) in fields.iter().enumerate() {
-                if other_index != index && other.id.eq_ignore_ascii_case(label) {
-                    collides = true;
-                    break;
-                }
-                if other.label.trim().eq_ignore_ascii_case(label) {
-                    matches += 1;
-                }
-            }
-            !collides && matches == 1
-        };
-    let chosen = if prefer_label && unique_label {
-        label
-    } else {
-        field.id.as_str()
-    };
-    if is_simple(chosen) {
-        chosen.to_owned()
-    } else {
-        format!("{chosen:?}")
-    }
 }
 
 /// Whether answering `request` with `choice` lasts past that request, which
@@ -5666,9 +5652,9 @@ fn control(
                 .find(|request| request.id == request_id)
                 .ok_or(chat::PROMPT_GONE)?;
             let choice = offered(request, &action)?;
-            let answers = resolve_answer_fields(request, answers)?;
             let provider = target.provider();
             let caller = caller_ceiling(host, authority)?;
+            let answers = resolve_answer_fields(request, answers)?;
             // An agent that runs with nothing asking gives any answer the
             // request offers: it may do what each of them allows by itself.
             // What the child's provider marks for a person, no agent allows.
@@ -6639,6 +6625,7 @@ fn console_line(item: &chat::Item, now: u64) -> Option<String> {
 /// Whether a usage limit stops `handle`'s conversation now, as the courier
 /// judges it for a message: a scheduled run waits for the limit to reset.
 pub(super) fn usage_limited(
+    host: &SharedHost,
     provider: crate::agent::Provider,
     handle: &chat::runtime::Handle,
     now: u64,
@@ -6646,7 +6633,10 @@ pub(super) fn usage_limited(
     directory::chat_limit(
         provider,
         handle,
-        || account_info::Accounts::load(now).and_then(|accounts| accounts.of(provider, handle)),
+        || {
+            account_info::Accounts::load(host, now)
+                .and_then(|accounts| accounts.of(provider, handle))
+        },
         now,
     )
     .is_some()

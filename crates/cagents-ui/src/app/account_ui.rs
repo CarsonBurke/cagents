@@ -4305,14 +4305,17 @@ fn sign_in_terminal(state: Option<&CardState>) -> Option<TerminalId> {
 /// Which of the sign-ins `watched`, each named with its terminal and the
 /// daemon session that terminal was hosted in, have ended by the daemon's
 /// account. A terminal the daemon hosts says so itself. One it does not
-/// has ended only if the daemon is still that session: a daemon started
-/// since may not have restored it yet.
+/// has ended only if the daemon still serves that session and has restored
+/// all of it.
 fn ended_on_host(
     watched: &[(uuid::Uuid, TerminalId, HostSessionProof)],
 ) -> Result<Vec<(uuid::Uuid, TerminalId)>, String> {
     let path = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
     let mut client =
         crate::control::ControlClient::connect(&path).map_err(|error| error.to_string())?;
+    // Asked first: what it restores meanwhile is then in the list.
+    let restored = client.startup_state().map_err(|error| error.to_string())?
+        == crate::terminal_ipc::StartupState::Ready;
     let hosted = client.list().map_err(|error| error.to_string())?;
     let session = client.proof().clone();
     Ok(watched
@@ -4323,7 +4326,7 @@ fn ended_on_host(
                 .find(|descriptor| descriptor.session.id == *terminal)
             {
                 Some(descriptor) => terminal_ended(&descriptor.session),
-                None => session == *proof,
+                None => restored && session == *proof,
             }
         })
         .map(|(key, terminal, _)| (*key, *terminal))

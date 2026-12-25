@@ -236,44 +236,11 @@ fn response_output(
     }
 }
 
-fn schedule_pattern_human(pattern: &cagents::automations::SchedulePattern) -> String {
-    use cagents::automations::SchedulePattern;
-    const WEEKDAYS: [&str; 7] = [
-        "Monday",
-        "Tuesday",
-        "Wednesday",
-        "Thursday",
-        "Friday",
-        "Saturday",
-        "Sunday",
-    ];
-    match pattern {
-        SchedulePattern::Hourly { minute } => format!("Every hour at :{minute:02}"),
-        SchedulePattern::Daily { hour, minute } => {
-            format!("Every day at {hour:02}:{minute:02}")
-        }
-        SchedulePattern::Weekdays { hour, minute } => {
-            format!("Weekdays at {hour:02}:{minute:02}")
-        }
-        SchedulePattern::Weekly {
-            weekday,
-            hour,
-            minute,
-        } => match WEEKDAYS.get(usize::from(*weekday).wrapping_sub(1)) {
-            Some(day) => format!("Every {day} at {hour:02}:{minute:02}"),
-            None => "Invalid schedule".into(),
-        },
-        SchedulePattern::Cron { expression } => {
-            format!("Cron {}", super::format::plain(expression))
-        }
-    }
-}
-
 fn when_human(when: &cagents::automations::When) -> String {
     match when {
         cagents::automations::When::Schedule(schedule) => format!(
             "{} ({})",
-            schedule_pattern_human(&schedule.pattern),
+            schedule.pattern.phrase(),
             super::format::plain(&schedule.timezone)
         ),
         cagents::automations::When::PermissionPrompt { .. }
@@ -668,18 +635,6 @@ fn trigger_human(firing: &cagents::automations::Firing, now_ms: u64) -> String {
     }
 }
 
-/// How long something took, to the unit a reader would give it in.
-fn took(milliseconds: u64) -> String {
-    let seconds = milliseconds / 1000;
-    match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
-        (0, 0, 0) => "less than a second".into(),
-        (0, 0, seconds) => format!("{seconds} s"),
-        (0, minutes, _) => format!("{minutes} min"),
-        (hours, 0, _) => format!("{hours} h"),
-        (hours, minutes, _) => format!("{hours} h {minutes} min"),
-    }
-}
-
 /// Non-zero token usage and cost for a run, if any was recorded.
 fn usage_human(usage: &cagents::chat::Usage) -> Option<String> {
     let mut parts = Vec::new();
@@ -745,14 +700,17 @@ fn detail_human(detail: &cagents::automations::RunDetail, now_ms: u64) -> String
                 FiringState::Succeeded | FiringState::Failed => format!(
                     "Finished {} · Took {}",
                     super::format::relative_time(finished, now_ms),
-                    took(finished.saturating_sub(started))
+                    cagents::automations::took(finished.saturating_sub(started))
                 ),
                 _ => format!("Ended {}", super::format::relative_time(finished, now_ms)),
             });
         }
     } else if firing.awaits_start() {
         facts.push(if now_ms >= firing.created_ms {
-            format!("Waiting {}", took(now_ms - firing.created_ms))
+            format!(
+                "Waiting {}",
+                cagents::automations::took(now_ms - firing.created_ms)
+            )
         } else {
             format!(
                 "Requested {}",
@@ -884,8 +842,8 @@ fn detail_human(detail: &cagents::automations::RunDetail, now_ms: u64) -> String
     lines.join("\n")
 }
 
-/// A firing just requested or changed: its state, what holds or stopped it,
-/// and how to inspect it when it has ended or waits for input.
+/// A firing returned by `automation run-now`: its state, what holds or stopped
+/// it, and how to inspect it when it has ended or waits for input.
 fn firing_human(firing: &cagents::automations::Firing, now_ms: u64) -> String {
     use cagents::automations::FiringState;
     let mut lines = vec![format!("{}\t{}", firing.id, firing.state_label())];
@@ -2512,36 +2470,6 @@ mod tests {
         automation.enabled = false;
         assert!(!automation_human(&automation, false, false, 120_000).contains("Next run:"));
         assert_eq!(
-            schedule_pattern_human(&SchedulePattern::Hourly { minute: 5 }),
-            "Every hour at :05"
-        );
-        assert_eq!(
-            schedule_pattern_human(&SchedulePattern::Weekdays { hour: 8, minute: 0 }),
-            "Weekdays at 08:00"
-        );
-        assert_eq!(
-            schedule_pattern_human(&SchedulePattern::Weekly {
-                weekday: 1,
-                hour: 10,
-                minute: 15,
-            }),
-            "Every Monday at 10:15"
-        );
-        assert_eq!(
-            schedule_pattern_human(&SchedulePattern::Weekly {
-                weekday: 7,
-                hour: 20,
-                minute: 0,
-            }),
-            "Every Sunday at 20:00"
-        );
-        assert_eq!(
-            schedule_pattern_human(&SchedulePattern::Cron {
-                expression: "0 9 * * 1-5".into(),
-            }),
-            "Cron 0 9 * * 1-5"
-        );
-        assert_eq!(
             when_human(&When::PullRequestMerged {
                 scope: PromptScope::Project,
             }),
@@ -2923,16 +2851,6 @@ mod tests {
             "{omp}"
         );
         assert!(!omp.contains("transcript"), "{omp}");
-
-        for (milliseconds, said) in [
-            (400, "less than a second"),
-            (41_900, "41 s"),
-            (14 * 60_000 + 59_000, "14 min"),
-            (3_600_000, "1 h"),
-            (2 * 3_600_000 + 5 * 60_000, "2 h 5 min"),
-        ] {
-            assert_eq!(took(milliseconds), said);
-        }
     }
 
     #[test]
@@ -2982,7 +2900,8 @@ mod tests {
         assert_eq!(shown_lines.len(), 6, "{shown}");
         assert_eq!(shown_lines[0].split('\t').count(), 4, "{shown}");
         assert_eq!(shown_lines[1], "Bad   [31mname");
-        assert_eq!(shown_lines[2], "Starts: Cron 0 9 * * * 1 (UTC [0m)");
+        // A cron with control characters is none the daemon keeps.
+        assert_eq!(shown_lines[2], "Starts: Invalid schedule (UTC [0m)");
         assert_eq!(shown_lines[3], "Agent: claude · claude -opus [1m · high  ");
         assert_eq!(shown_lines[4], "Directory: /repo/ line  [32mdir");
         assert_eq!(shown_lines[5], "Next run: 2026-09-29 09:30 [0m (in 1 hr)");

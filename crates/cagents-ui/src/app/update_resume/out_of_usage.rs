@@ -169,6 +169,15 @@ impl Cagents {
         })
     }
 
+    /// Whether the daemon holds `chat` to continue by itself once usage returns.
+    pub(in crate::app) fn daemon_continues_after_limit(&self, chat: TerminalId) -> bool {
+        self.update_resume
+            .waits
+            .waiting
+            .iter()
+            .any(|wait| wait.chat == chat)
+    }
+
     /// Marks the panes of the chats that wait for usage as stopped by their
     /// limit. A chat reopened since says only that its last turn failed.
     pub(in crate::app) fn mark_usage_waits(&mut self) {

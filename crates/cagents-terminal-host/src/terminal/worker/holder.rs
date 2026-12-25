@@ -862,7 +862,9 @@ fn attach_with_replay_protection(
     };
     let failed =
         |error: io::Error| format!("adopt terminal holder at {}: {error}", socket.display());
-    let control = crate::daemon::holder_registry::connect(socket).map_err(failed)?;
+    let deadline = Instant::now() + HANDOVER_TIMEOUT;
+    let control =
+        crate::daemon::holder_registry::connect_until(socket, deadline).map_err(failed)?;
     let peer = peer_credentials(&control).map_err(failed)?;
     if evidence.as_ref().is_some_and(|record| {
         i64::from(peer.pid) != i64::from(record.holder.pid)
@@ -890,7 +892,6 @@ fn attach_with_replay_protection(
     // A refused or malformed handshake grants no authority to release it.
     holder.detached = true;
     holder.pin = Some(HolderPin::Adopted(pin));
-    let deadline = Instant::now() + HANDOVER_TIMEOUT;
     let request = Request::Attach {
         protocol: PROTOCOL,
         recovery,
@@ -3494,7 +3495,8 @@ fn inspect_replay(
     omit_history: bool,
 ) -> Result<(Recovery, bool, bool, bool), String> {
     let control =
-        crate::daemon::holder_registry::connect(socket).map_err(|error| error.to_string())?;
+        crate::daemon::holder_registry::connect_until(socket, Instant::now() + HANDOVER_TIMEOUT)
+            .map_err(|error| error.to_string())?;
     let peer = peer_credentials(&control).map_err(|error| error.to_string())?;
     if peer.uid != crate::daemon::current_uid()
         || i64::from(peer.pid) != i64::from(expected.holder.pid)

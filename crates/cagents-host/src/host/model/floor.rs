@@ -392,9 +392,7 @@ mod tests {
     fn fixture() -> (Registry, Record, Agent) {
         let mut db = Connection::open_in_memory().unwrap();
         let tx = db.transaction().unwrap();
-        super::super::migrate_through(&tx, 0, SCHEMA_VERSION).unwrap();
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
-            .unwrap();
+        super::super::schema::create(&tx).unwrap();
         tx.commit().unwrap();
         db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
         super::super::execution_deltas::install(&db).unwrap();

@@ -94,11 +94,13 @@ fn board(items: Vec<Item>) -> Arc<Board> {
 
 fn version(revision: u64) -> BoardVersion {
     BoardVersion {
-        daemon: Arc::new(HostSessionProof {
-            host_session_id: crate::model::HostSessionId::from("board-test"),
-            boot_id: crate::model::BootId::from("board-test"),
-            host_incarnation: crate::model::HostIncarnation::from("board-test"),
-        }),
+        daemon: Arc::new(crate::model::DaemonRun::from(
+            crate::model::HostSessionProof {
+                host_session_id: crate::model::HostSessionId::from("board-test"),
+                boot_id: crate::model::BootId::from("board-test"),
+                host_incarnation: crate::model::HostIncarnation::from("board-test"),
+            },
+        )),
         revision,
     }
 }
@@ -460,7 +462,7 @@ fn an_older_board_never_replaces_a_newer_one() {
         ["new"]
     );
     let mut restarted = version(1);
-    Arc::make_mut(&mut restarted.daemon).host_incarnation = "new daemon".into();
+    Arc::make_mut(&mut restarted.daemon).turn = Some(crate::model::DaemonTurn::FIRST);
     state.update(Action::Watched(
         state.watch_generation(),
         Watch::Board {
