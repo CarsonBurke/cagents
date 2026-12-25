@@ -6550,3 +6550,468 @@ fn chat_metadata_and_working_directory_queries_do_not_block_on_host_mutex() {
     assert!(!host.chat_presentation().is_retiring(chat_id));
     let _ = handle.close();
 }
+
+#[test]
+fn has_native_owner_ignores_prior_boot_and_abandoned_claude_records() {
+    if isolated_chat_case("CAGENTS_TEST_CLAUDE_HAS_NATIVE_OWNER") {
+        return;
+    }
+    use crate::daemon::holder_registry::{self as holders, Kind};
+
+    let native = holders::directory(Kind::Native).unwrap();
+    crate::secure_file::prepare_private_directory(&native).unwrap();
+    let project = crate::fixture_tempdir().unwrap();
+    let mut build = holders::BuildIdentity::current(Kind::Native);
+    build
+        .capabilities
+        .push(holders::RETAINED_CLAUDE_CAPABILITY.into());
+    let live = holders::Process::read(std::process::id() as i32).unwrap();
+    let boot = crate::daemon::read_boot_id().unwrap();
+
+    for provider in [Provider::Claude, Provider::Antigravity] {
+        let session = Session {
+            id: TerminalId::new(),
+            launch: chat::Launch {
+                provider,
+                session_id: None,
+                recipe: LaunchRecipe {
+                    program: "provider".into(),
+                    arguments: Vec::new(),
+                    working_directory: project.path().to_path_buf(),
+                    environment: Default::default(),
+                    unset_environment: Default::default(),
+                },
+                draft_model: None,
+            },
+            proof: None,
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: chat::runtime::retained_continuity(provider),
+        };
+        assert!(!has_native_owner(&session).unwrap());
+
+        // A record left by an earlier kernel boot proves its processes are gone.
+        let prior = holders::Record {
+            version: 4,
+            build: Some(build.clone()),
+            kind: Kind::Native,
+            application: crate::instance::APPLICATION_ID.into(),
+            boot: BootId::new("prior-boot"),
+            terminal: session.id,
+            holder: live.clone(),
+            root: live.clone(),
+        };
+        prior.create(&native).unwrap();
+        assert!(!has_native_owner(&session).unwrap());
+        prior.remove_record(&native).unwrap();
+
+        // A malformed or whitespace-padded boot string still fails closed.
+        let padded = holders::Record {
+            boot: BootId::new(" prior-boot "),
+            ..prior.clone()
+        };
+        padded.create(&native).unwrap();
+        assert!(has_native_owner(&session).is_err());
+        padded.remove_record(&native).unwrap();
+
+        // A live same-boot holder still owns the allocation.
+        let running = holders::Record {
+            boot: boot.clone(),
+            ..prior
+        };
+        running.create(&native).unwrap();
+        assert!(has_native_owner(&session).unwrap());
+        running.remove_record(&native).unwrap();
+
+        // A dead same-boot holder is ignored on Linux and keeps Darwin's refusal.
+        let dead = holders::Record {
+            version: 4,
+            build: Some(build.clone()),
+            kind: Kind::Native,
+            application: crate::instance::APPLICATION_ID.into(),
+            boot: boot.clone(),
+            terminal: session.id,
+            holder: holders::Process {
+                pid: i32::MAX - 1,
+                start: 1,
+            },
+            root: holders::Process {
+                pid: i32::MAX - 2,
+                start: 1,
+            },
+        };
+        dead.create(&native).unwrap();
+        #[cfg(target_os = "linux")]
+        assert!(!has_native_owner(&session).unwrap());
+        #[cfg(target_os = "macos")]
+        assert!(
+            has_native_owner(&session)
+                .unwrap_err()
+                .message
+                .contains("Cannot confirm detached provider cleanup")
+        );
+        dead.remove_record(&native).unwrap();
+
+        // An unsupported same-boot record version still fails closed.
+        let unsupported = holders::Record {
+            version: 99,
+            ..dead
+        };
+        unsupported.create(&native).unwrap();
+        assert!(has_native_owner(&session).is_err());
+        unsupported.remove_record(&native).unwrap();
+    }
+}
+
+#[test]
+fn reconcile_retired_actors_forgets_abandoned_pending_and_isolates_corrupt_receipts() {
+    if isolated_chat_case("CAGENTS_TEST_RECONCILE_ABANDONED_PENDING") {
+        return;
+    }
+    use crate::chat::runtime::retained_receipt_fixture::{self as fixture, Stage};
+    use crate::daemon::holder_registry::{self as holders, Kind};
+    use crate::host::model::ActorMutationError;
+    use std::os::unix::fs::PermissionsExt;
+
+    let proof = HostSessionProof {
+        host_session_id: HostSessionId::new("reconcile-pending-fixture"),
+        boot_id: crate::daemon::read_boot_id().unwrap(),
+        host_incarnation: HostIncarnation::new("reconcile-pending"),
+    };
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let native = holders::directory(Kind::Native).unwrap();
+    crate::secure_file::prepare_private_directory(&native).unwrap();
+    let root = crate::fixture_tempdir().unwrap();
+    let db_path = root.path().join("registry.sqlite3");
+    let mut state = HostState::new(proof.clone());
+    state.install_model(super::super::model::Registry::at(&db_path).unwrap());
+    let host = Arc::new(HostLock::new(state));
+    let registry = super::super::agent_execution::registry(&host).unwrap();
+
+    let mut child = std::process::Command::new("/bin/cat")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let ended = holders::Process::read(child.id() as i32).unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let scope = "fixture has no account scope";
+    // Ordered UUIDs ensure corrupt and mismatched receipts are inspected before
+    // both the pending rows and the healthy verified retirement in one page.
+    let corrupt_id = uuid::Uuid::from_u128(1);
+    let mismatch_id = uuid::Uuid::from_u128(2);
+    let pending_id = uuid::Uuid::from_u128(3);
+    let bound_pending_id = uuid::Uuid::from_u128(4);
+    let installed_unproved_id = uuid::Uuid::from_u128(5);
+    let healthy_id = uuid::Uuid::from_u128(6);
+
+    let corrupt = fixture::publish(corrupt_id, &proof, &ended, Stage::Verified);
+    std::fs::write(&corrupt.retirement_receipt, b"{").unwrap();
+    std::fs::set_permissions(
+        &corrupt.retirement_receipt,
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    assert!(Handle::inspect_retained_retirement(&corrupt.record, &proof).is_err());
+
+    let mismatch = fixture::publish(mismatch_id, &proof, &ended, Stage::Verified);
+
+    let mut remote_build = holders::BuildIdentity::current(Kind::Native);
+    remote_build
+        .capabilities
+        .push(holders::RETAINED_CLAUDE_CAPABILITY.into());
+    let claude_source = |terminal| Session {
+        id: terminal,
+        launch: chat::Launch {
+            provider: Provider::Claude,
+            session_id: None,
+            recipe: LaunchRecipe {
+                program: "claude".into(),
+                arguments: Vec::new(),
+                working_directory: root.path().to_path_buf(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            },
+            draft_model: None,
+        },
+        proof: Some(proof.clone()),
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: chat::NativeContinuity::RetainedClaudeActor {
+            protocol: chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+        },
+    };
+    let ended_record = |terminal, build| holders::Record {
+        version: 4,
+        build: Some(build),
+        kind: Kind::Native,
+        application: crate::instance::APPLICATION_ID.into(),
+        boot: proof.boot_id.clone(),
+        terminal,
+        holder: ended.clone(),
+        root: ended.clone(),
+    };
+
+    let pending_terminal = TerminalId::new();
+    let pending_record = ended_record(pending_terminal, remote_build.clone());
+    let pending_source = claude_source(pending_terminal);
+    pending_record.create(&native).unwrap();
+    assert!(matches!(
+        Handle::inspect_retained_retirement(&pending_record, &proof).unwrap(),
+        chat::runtime::RetirementInspection::ExitedUnproved
+    ));
+
+    let bound_pending_terminal = TerminalId::new();
+    let bound_pending_record = ended_record(bound_pending_terminal, remote_build.clone());
+    let bound_pending_source = claude_source(bound_pending_terminal);
+    bound_pending_record.create(&native).unwrap();
+
+    let installed_unproved_terminal = TerminalId::new();
+    let installed_unproved_record = ended_record(installed_unproved_terminal, remote_build);
+    let installed_unproved_source = claude_source(installed_unproved_terminal);
+    assert!(matches!(
+        Handle::inspect_retained_retirement(&installed_unproved_record, &proof).unwrap(),
+        chat::runtime::RetirementInspection::ExitedUnproved
+    ));
+
+    let healthy = fixture::publish(healthy_id, &proof, &ended, Stage::Verified);
+
+    {
+        use crate::agent_execution::{Destination, Origin, Spec, Submit, Surface, Target};
+        let mut registry = registry.lock().unwrap();
+        registry
+            .apply(&crate::workspace_model::ModelEdit::OpenProject {
+                repository: root.path().to_path_buf(),
+                name: "Reconcile fixture".into(),
+                kind: crate::model::ProjectKind::Folder,
+            })
+            .unwrap();
+        let accepted = registry
+            .submit_agent(
+                &Origin::User,
+                &Submit {
+                    name: None,
+                    destination: Destination::New(Spec {
+                        provider: Provider::Claude,
+                        account: None,
+                        target: Target {
+                            repository: root.path().to_path_buf(),
+                            directory: root.path().to_path_buf(),
+                            placement: None,
+                        },
+                        surface: Surface::Chat,
+                        model: None,
+                        permission_mode: None,
+                        reasoning_effort: None,
+                    }),
+                    prompt: "bound pending".into(),
+                    idempotency_key: "bound-pending".into(),
+                },
+                1,
+            )
+            .unwrap();
+        registry
+            .bind_agent(
+                accepted.agent.id,
+                None,
+                crate::agent_execution::HostedSession::Chat(bound_pending_source.clone()),
+            )
+            .unwrap();
+        registry
+            .register_native_actor_ownership(
+                corrupt_id,
+                &corrupt.record,
+                &corrupt.source,
+                Err(scope),
+            )
+            .unwrap();
+        registry
+            .register_native_actor_ownership(
+                mismatch_id,
+                &mismatch.record,
+                &mismatch.source,
+                Err("different fixture account scope"),
+            )
+            .unwrap();
+        registry
+            .register_pending_native_actor_ownership(
+                pending_id,
+                &pending_record,
+                &pending_source,
+                Err(scope),
+            )
+            .unwrap();
+        registry
+            .register_pending_native_actor_ownership(
+                bound_pending_id,
+                &bound_pending_record,
+                &bound_pending_source,
+                Err(scope),
+            )
+            .unwrap();
+        registry
+            .register_native_actor_ownership(
+                installed_unproved_id,
+                &installed_unproved_record,
+                &installed_unproved_source,
+                Err(scope),
+            )
+            .unwrap();
+        registry
+            .register_native_actor_ownership(
+                healthy_id,
+                &healthy.record,
+                &healthy.source,
+                Err(scope),
+            )
+            .unwrap();
+
+        // Actor-local guard/validation refusals stay distinct from storage errors.
+        assert!(matches!(
+            registry.forget_uninstalled_native_actor_checked(
+                &chat::runtime::ActorIdentity {
+                    instance: installed_unproved_id,
+                    record: installed_unproved_record,
+                },
+                &installed_unproved_source,
+            ),
+            Err(ActorMutationError::ActorLocal(_))
+        ));
+        assert!(matches!(
+            registry.commit_native_actor_retirement_checked(
+                uuid::Uuid::new_v4(),
+                &healthy.record,
+                &healthy.source,
+                Err(scope),
+                healthy.source.launch.session_id.as_deref(),
+            ),
+            Err(ActorMutationError::ActorLocal(_))
+        ));
+    }
+
+    let fault = rusqlite::Connection::open(&db_path).unwrap();
+    // Write-only SQLite failures must propagate without deadlocking or being swallowed.
+    #[cfg(target_os = "linux")]
+    {
+        fault
+            .execute_batch(
+                "CREATE TRIGGER reject_pending_forget BEFORE DELETE ON native_actor_ownerships
+                 BEGIN SELECT RAISE(ABORT, 'fixture forget storage failure'); END;",
+            )
+            .unwrap();
+        let error = retained_actor::reconcile_retired_actors(&host).unwrap_err();
+        assert!(error.contains("fixture forget storage failure"), "{error}");
+        fault
+            .execute_batch("DROP TRIGGER reject_pending_forget;")
+            .unwrap();
+    }
+
+    fault
+        .execute_batch(
+            "CREATE TRIGGER reject_retirement_commit BEFORE INSERT ON native_actor_retirements
+             BEGIN SELECT RAISE(ABORT, 'fixture commit storage failure'); END;",
+        )
+        .unwrap();
+    let error = retained_actor::reconcile_retired_actors(&host).unwrap_err();
+    assert!(error.contains("fixture commit storage failure"), "{error}");
+    fault
+        .execute_batch("DROP TRIGGER reject_retirement_commit;")
+        .unwrap();
+    drop(fault);
+
+    retained_actor::reconcile_retired_actors(&host).unwrap();
+
+    {
+        let registry = registry.lock().unwrap();
+        assert!(
+            registry
+                .native_actor_ownership(corrupt_id)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            registry
+                .native_actor_retirement(corrupt_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            registry
+                .native_actor_ownership(mismatch_id)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            registry
+                .native_actor_retirement(mismatch_id)
+                .unwrap()
+                .is_none()
+        );
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                registry
+                    .native_actor_ownership(pending_id)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                !holders::socket(&native, pending_terminal)
+                    .with_extension("json")
+                    .exists()
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                registry
+                    .native_actor_ownership(pending_id)
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                holders::socket(&native, pending_terminal)
+                    .with_extension("json")
+                    .exists()
+            );
+        }
+        // A dead pending row still bound to an agent stays recorded so close
+        // and resume keep exact owner evidence instead of seeing Unproved.
+        assert!(
+            registry
+                .native_actor_ownership(bound_pending_id)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            holders::socket(&native, bound_pending_terminal)
+                .with_extension("json")
+                .exists()
+        );
+        assert!(
+            registry
+                .native_actor_ownership(installed_unproved_id)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            registry
+                .native_actor_retirement(installed_unproved_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            registry
+                .native_actor_retirement(healthy_id)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    // Losing the daemon lease still stops reconciliation with an error.
+    drop(lease);
+    assert!(retained_actor::reconcile_retired_actors(&host).is_err());
+}
