@@ -3466,6 +3466,64 @@ pub(super) mod tests {
         );
     }
 
+    /// A channel whose deletion fails leaves its chats as they were. Once the
+    /// file a device didn't receive is discarded, or sent by a retry, nothing
+    /// of it keeps the window from closing.
+    #[test]
+    fn a_failed_channel_deletion_leaves_one_copy_of_what_was_not_sent() {
+        let _admission = attachment_draft::test_admission();
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("notes.txt");
+        std::fs::write(&file, "notes").unwrap();
+        for retry in [false, true] {
+            let (mut app, doomed, _survivor, card) =
+                crate::app::channel_ui::tests::channel_with_a_conversation();
+            let Some(CardKind::Chat(session)) = app.card_state(card).map(|state| &state.kind)
+            else {
+                panic!("the channel holds a chat");
+            };
+            let session = session.clone();
+            let target = app.chat_ui.next_target(card);
+            app.open_unconnected_chat(target, session);
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            assert!(runtime.handle().is_none());
+            Arc::make_mut(&mut runtime.snapshot)
+                .capabilities
+                .attachments = true;
+            runtime.attachment_inserts.keep_unsent(
+                vec![Source::Files(vec![file.clone()])],
+                "Stopped.".into(),
+                None,
+            );
+
+            drop(app.delete_channel(doomed));
+            let operation = app.channel_ui.close_operation(doomed);
+            drop(app.update(Message::ChannelUi(
+                crate::app::channel_ui::Action::SessionsClosed(
+                    doomed,
+                    operation,
+                    Err("The daemon did not answer".into()),
+                ),
+            )));
+            assert!(app.window_close_transient_blocker().is_some());
+
+            if retry {
+                let sent = app.update(Message::ChatUi(Action::RetryUnsentAttachments(target)));
+                let answer = executor.block_on(file_answer(sent));
+                drop(app.update(answer));
+                assert_eq!(chat_runtime(&app, card).attachments.len(), 1);
+            } else {
+                drop(app.update(Message::ChatUi(Action::DiscardUnsentAttachments(target))));
+            }
+            assert!(!chat_runtime(&app, card).attachment_inserts.owes_device());
+            assert_eq!(app.window_close_transient_blocker(), None, "retry {retry}");
+        }
+    }
+
     /// A pane replaced while a device was being sent a file leaves the file for
     /// the next one to offer, as it leaves the text.
     #[test]
