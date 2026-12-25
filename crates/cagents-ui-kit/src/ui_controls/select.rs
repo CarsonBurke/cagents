@@ -923,6 +923,16 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
                     shell.request_redraw();
                     return;
                 }
+                // A key that chooses nothing stops here rather than typing
+                // into what the menu is open over.
+                if crate::interaction::types(event) {
+                    shell.capture_event();
+                }
+                if crate::interaction::types(event)
+                    || (modifiers.is_empty() && *key == keyboard::Key::Named(Named::Escape))
+                {
+                    crate::interaction::note_menu_key(event);
+                }
                 if !modifiers.is_empty() {
                     return;
                 }
@@ -975,6 +985,7 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
                     _ => {}
                 }
             }
+            Event::InputMethod(_) if crate::interaction::types(event) => shell.capture_event(),
             _ => {}
         }
     }
@@ -1492,6 +1503,26 @@ mod tests {
                 Vector::ZERO,
             )
             .expect("open");
+        // A letter chooses nothing, and stops at the menu.
+        let letter = keyboard::Key::Character("a".into());
+        let mut shell = Shell::new(&mut messages);
+        overlay.as_overlay_mut().update(
+            &Event::Keyboard(keyboard::Event::KeyPressed {
+                key: letter.clone(),
+                modified_key: letter,
+                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyA),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: Some("a".into()),
+                repeat: false,
+            }),
+            Layout::new(&menu_node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut cosmic::iced::advanced::clipboard::Null,
+            &mut shell,
+        );
+        assert!(shell.is_event_captured());
         for named in [
             keyboard::key::Named::Home,
             keyboard::key::Named::ArrowDown,
@@ -1509,6 +1540,14 @@ mod tests {
         drop(overlay);
         assert!(messages.is_empty());
         assert!(!tree.state.downcast_ref::<State>().is_open);
+        let mut held = key_press(keyboard::key::Named::Escape);
+        if let Event::Keyboard(keyboard::Event::KeyPressed { repeat, .. }) = &mut held {
+            *repeat = true;
+        }
+        assert!(
+            crate::interaction::follows_menu_key(&held),
+            "held on, Escape is still the menu's"
+        );
     }
 
     #[test]

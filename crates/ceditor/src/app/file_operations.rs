@@ -576,8 +576,9 @@ impl Editor {
         Task::batch(tasks)
     }
 
-    /// Reopens `tab` on `path` (relative to its worktree), carrying any
-    /// unsaved edits over to the reopened file once it loads.
+    /// Reopens `tab` on `path` (relative to its worktree), reading in the
+    /// language the reader chose for it, and carrying any unsaved edits over
+    /// to the reopened file once it loads.
     fn reopen_tab_at(
         tab: &mut Tab,
         path: PathBuf,
@@ -589,6 +590,9 @@ impl Editor {
             .runtime
             .navigation()
             .and_then(|navigation| navigation.editor);
+        if let Some(language) = Self::tab_language(tab) {
+            tab.runtime.restore_language_choice(&path, language);
+        }
         tab.carried_text = tab
             .runtime
             .take_unsaved_text()
