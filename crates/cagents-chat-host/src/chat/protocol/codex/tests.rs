@@ -2837,6 +2837,18 @@ fn codex_answers_each_steered_and_queued_message_by_its_own_request() {
         ));
         request
     };
+    // One that starts a turn waits for its answer too.
+    let mut idle = self::adapter();
+    let started = send(&mut idle, "first", PromptMode::Send);
+    let step = idle
+        .receive(
+            json!({"id":started,"result":{"turn":{"id":"first","status":"inProgress","items":[]}}}),
+        )
+        .unwrap();
+    assert!(matches!(
+        step.prompt_acknowledgement,
+        Some(PromptAcknowledgement::Settled { request, result: Ok(()) }) if request == started
+    ));
     for mode in [PromptMode::Steer, PromptMode::Queue] {
         let refused = send(&mut adapter, "refused", mode);
         let taken = send(&mut adapter, "taken", mode);
@@ -10704,7 +10716,7 @@ fn a_steer_that_starts_a_turn_is_answered_by_that_start() {
 }
 
 #[test]
-fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwise() {
+fn a_courier_steer_is_delivered_once_codex_records_it_and_refused_quietly_otherwise() {
     let steer = |adapter: &mut Codex| {
         adapter
             .courier_steer(Command::Prompt {
@@ -10730,7 +10742,7 @@ fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwis
         json!({"threadId":"thread-exact","expectedTurnId":"active","clientUserMessageId":client,
             "input":[{"type":"text","text":"from a peer"}]})
     );
-    // Undecided until Codex answers, and one at a time.
+    // Undecided until Codex records it, and one at a time.
     assert!(adapter.courier_steer_pending());
     assert!(!adapter.courier_steers());
     assert_eq!(adapter.take_courier_steer(), None);
@@ -10743,6 +10755,16 @@ fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwis
             .iter()
             .any(|event| matches!(event, Event::Error { .. }))
     );
+    assert!(adapter.courier_steer_pending());
+    assert_eq!(adapter.take_courier_steer(), None);
+    adapter
+        .receive(
+            json!({"method":"item/completed","params":{"threadId":"thread-exact","turnId":"active",
+            "item":{"type":"userMessage","id":"u","clientId":client,
+                "content":[{"type":"text","text":"from a peer"}]}}}),
+        )
+        .unwrap();
+    assert!(!adapter.courier_steer_pending());
     assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
     assert_eq!(adapter.take_courier_steer(), None);
     assert!(adapter.courier_steers());

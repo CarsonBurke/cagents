@@ -5,14 +5,15 @@
 //! account is known to be out or signed out, and [held](HeldRun) in the
 //! registry where that stopped it. A held run goes on the way any other
 //! conversation does that a limit stopped. What it adds is here: that it waits
-//! for a sign-in and for capacity too, for as long as that takes and only
-//! while an agent slot is free for it, and that its firing says so.
+//! for a sign-in, for capacity and for the network too, for as long as that
+//! takes and only while an agent slot is free for it, and that its firing says
+//! so.
 
 use super::super::{publish_automation_pane, registry};
 use super::{
     After, Attempt, Continuations, HeldRun, Kept, LimitWait, Outcome, RETRY, SharedHost, Turn,
     account_selection::{self, AccountSelection, ReservationGuard, Work},
-    after, change, give_up, lineage_of, now,
+    after, change, give_up, lineage_of, network, now,
     waits::Followed,
     with_registry,
 };
@@ -24,8 +25,8 @@ use crate::{
     agent::Provider,
     agent_execution::{Accepted, HostedSession},
     automations::{
-        AWAITING_AGENT_SLOT, AWAITING_CAPACITY, AWAITING_SIGN_IN, AWAITING_USAGE, AccountReason,
-        Definition, LeftAccount, LeftBecause, RunAccount, When,
+        AWAITING_AGENT_SLOT, AWAITING_CAPACITY, AWAITING_CONNECTION, AWAITING_SIGN_IN,
+        AWAITING_USAGE, AccountReason, Definition, LeftAccount, LeftBecause, RunAccount, When,
     },
     chat,
     commands::RoutingReason,
@@ -36,13 +37,18 @@ use crate::{
 };
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
-impl From<Cause> for LeftBecause {
-    fn from(cause: Cause) -> Self {
-        match cause {
-            Cause::Usage => Self::Usage,
-            Cause::SignIn => Self::SignIn,
-            Cause::Capacity => Self::Capacity,
-        }
+/// How long a run that lost its connection waits for this computer to have a
+/// network before its provider is asked without one.
+const OFFLINE_RETRY: Duration = Duration::from_secs(3 * 60 * 60);
+
+/// Why a run left an account over `cause`. None does over a lost connection,
+/// which it would not have under another either.
+fn left_because(cause: Cause) -> Option<LeftBecause> {
+    match cause {
+        Cause::Usage => Some(LeftBecause::Usage),
+        Cause::SignIn => Some(LeftBecause::SignIn),
+        Cause::Capacity => Some(LeftBecause::Capacity),
+        Cause::Connection => None,
     }
 }
 
@@ -102,6 +108,7 @@ impl Stop<'_> {
                 format!("{} is signed out. Sign in to it under Accounts", account())
             }
             Cause::Capacity => format!("{provider} has no capacity for it now."),
+            Cause::Connection => format!("{provider} lost its connection."),
         }
     }
 
@@ -120,6 +127,11 @@ impl Stop<'_> {
             }
             Cause::Capacity => {
                 format!("{AWAITING_CAPACITY}: {says} The run {verb} by itself once it has.")
+            }
+            Cause::Connection => {
+                format!(
+                    "{AWAITING_CONNECTION}: {says} The run {verb} by itself once the connection is back."
+                )
             }
         }
     }
@@ -236,7 +248,7 @@ pub(in crate::host) fn route(host: &SharedHost, definition: &Definition) -> Resu
             .preferred(spec)
             .filter(|preferred| preferred.id() != account.id())
             .map(|preferred| LeftAccount {
-                because: stopped(&preferred).map(Into::into),
+                because: stopped(&preferred).and_then(left_because),
                 account: preferred.id(),
             });
         return Ok(on(first, left));
@@ -259,7 +271,7 @@ pub(in crate::host) fn route(host: &SharedHost, definition: &Definition) -> Resu
             selected,
             Some(LeftAccount {
                 account: account.id(),
-                because: Some(cause.into()),
+                because: left_because(cause),
             }),
         )),
         None => {
@@ -338,6 +350,7 @@ impl AutomationWait {
             Cause::Usage => chat::CONTINUE_PAST_LIMIT,
             Cause::SignIn => chat::CONTINUE_SIGNED_IN,
             Cause::Capacity => chat::CONTINUE_WITH_CAPACITY,
+            Cause::Connection => chat::CONTINUE_CONNECTED,
         }
     }
 
@@ -346,7 +359,7 @@ impl AutomationWait {
     pub(super) fn due(self, waits: &WaitsFor, due: u64) -> u64 {
         match self.cause {
             Cause::SignIn => due.min(waits.seen_ms + account_selection::LOGIN_RECHECK),
-            Cause::Usage | Cause::Capacity => due,
+            Cause::Usage | Cause::Capacity | Cause::Connection => due,
         }
     }
 }
@@ -363,17 +376,28 @@ impl LimitWait {
     ) -> Option<bool> {
         let automation = self.automation?;
         let stopped = own.is_some_and(|own| accounts.stops(own, model, effort).is_some());
+        let asked_again = || {
+            automation
+                .again_ms
+                .is_none_or(|again| again <= accounts.now())
+        };
         match automation.cause {
             // It may have been signed in and out of again since, or have run
             // out before that.
             Cause::SignIn => Some(
                 !stopped && own.is_some_and(|own| accounts.signed_in_since(own, self.stopped_ms)),
             ),
-            Cause::Capacity => Some(
+            Cause::Capacity => Some(!stopped && asked_again()),
+            // Without a network it would only be stopped again, once more in
+            // its conversation each time. A provider on this computer or its
+            // own network may answer all the same, so it is asked now and then.
+            Cause::Connection => Some(
                 !stopped
-                    && automation
-                        .again_ms
-                        .is_none_or(|again| again <= accounts.now()),
+                    && asked_again()
+                    && (network::may_connect()
+                        || automation
+                            .again_ms
+                            .is_none_or(|again| after(again, OFFLINE_RETRY) <= accounts.now())),
             ),
             Cause::Usage => stopped.then_some(false),
         }
@@ -550,7 +574,7 @@ impl Attempt<'_> {
             }),
             instead_of: Some(LeftAccount {
                 account: left,
-                because: Some(automation.cause.into()),
+                because: left_because(automation.cause),
             }),
         };
         if let Err(error) = with_registry(self.host, |registry| {
@@ -683,6 +707,10 @@ mod tests {
         assert_eq!(
             say(Cause::Capacity, Run::Stopped, Some("Work"), false, back),
             "Waiting for the model: Claude Code has no capacity for it now. The run goes on by itself once it has."
+        );
+        assert_eq!(
+            say(Cause::Connection, Run::Stopped, Some("Work"), false, back),
+            "Waiting for the network: Claude Code lost its connection. The run goes on by itself once the connection is back."
         );
     }
 }
