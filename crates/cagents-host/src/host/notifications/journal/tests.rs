@@ -891,6 +891,26 @@ fn event(session: TerminalId, key: &str) -> Event {
     }
 }
 
+/// A turn told of again, as after a restart, may no longer say why it ended.
+#[test]
+fn one_turn_a_usage_limit_ended_is_told_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(&directory.path().join("attention.sqlite3")).unwrap();
+    let mut failed = event(TerminalId::new(), "turn");
+    failed.evidence.kind = Kind::Failed;
+    let limited = failed
+        .clone()
+        .with_content(Some(crate::notifications::Content {
+            preview: "You've hit your usage limit.".into(),
+            ..Default::default()
+        }));
+    assert!(limited.evidence.out_of_usage());
+    let notice = journal.record(limited, false).unwrap().unwrap();
+    assert!(notice.event.evidence.out_of_usage());
+    assert!(journal.record(failed, false).unwrap().is_none());
+    assert!(journal.list().unwrap()[0].event.evidence.out_of_usage());
+}
+
 #[test]
 fn an_unread_failure_stays_when_overlapping_work_ends_well() {
     let directory = tempfile::tempdir().unwrap();
