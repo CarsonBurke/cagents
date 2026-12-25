@@ -1112,8 +1112,9 @@ pub struct MutationReport {
     pub cause: String,
     /// Everything Git and its hooks printed, when `cause` leaves some out.
     pub output: Option<String>,
-    /// Git ended by itself, so cancelling afterwards didn't cause this.
-    git_exited: bool,
+    /// Cancelling didn't cause this, so its reason is still what the user
+    /// needs: Git ended by itself, or the device stopped answering.
+    reason_stands: bool,
     /// Git turned the request down, perhaps because of only one of the paths
     /// it named.
     pub refused: bool,
@@ -1121,14 +1122,20 @@ pub struct MutationReport {
     behind: bool,
     /// True specifically when staging was refused because conflict markers remain.
     pub conflict_markers: bool,
+    /// See [`Self::left_staged`].
+    left_staged: bool,
 }
+
+/// What [`MutationReport::left_staged`] adds: the next commit would take only
+/// those files.
+const LEFT_STAGED: &str = "The files staged for it may still be staged.";
 
 /// Why a mutation failed, as [`MutationReport`] gives it.
 struct Cause {
     summary: String,
     output: Option<String>,
-    /// See [`MutationReport::git_exited`].
-    git_exited: bool,
+    /// See [`MutationReport::reason_stands`].
+    reason_stands: bool,
     /// See [`MutationReport::behind`].
     behind: bool,
 }
@@ -1142,7 +1149,7 @@ impl Cause {
         Self {
             summary: reason,
             output: None,
-            git_exited: false,
+            reason_stands: false,
             behind: false,
         }
     }
@@ -1152,6 +1159,15 @@ impl Cause {
             crate::repository::MutationFailure::Process(failure) => Self::of_process(failure),
             other => Self::said(other.to_string()),
         }
+    }
+
+    /// Why nobody knows what became of a mutation. A reason in words, rather
+    /// than how Git ended, is a device's that stopped answering.
+    fn of_unknown(failure: &crate::repository::MutationFailure) -> Self {
+        let mut cause = Self::of(failure);
+        cause.reason_stands |=
+            matches!(failure, crate::repository::MutationFailure::Rejected { .. });
+        cause
     }
 
     fn of_all(failures: &[crate::repository::MutationFailure]) -> Self {
@@ -1174,7 +1190,7 @@ impl Cause {
                     .collect::<Vec<_>>()
                     .join("\n"),
             ),
-            git_exited: false,
+            reason_stands: false,
             behind: false,
         }
     }
@@ -1184,7 +1200,7 @@ impl Cause {
     fn of_process(failure: &crate::process::ProcessFailure) -> Self {
         use crate::process::ProcessFailureKind;
         let lines = failure.output_lines();
-        let git_exited = failure.kind == ProcessFailureKind::Exit;
+        let reason_stands = failure.kind == ProcessFailureKind::Exit;
         let mut summary: Vec<&str> = Vec::new();
         match failure.kind {
             ProcessFailureKind::Exit => {}
@@ -1200,7 +1216,7 @@ impl Cause {
         {
             return Self {
                 output: Some(lines.join("\n")),
-                git_exited,
+                reason_stands,
                 ..Self::said(remedy)
             };
         }
@@ -1228,7 +1244,7 @@ impl Cause {
         }
         if summary.is_empty() {
             return Self {
-                git_exited,
+                reason_stands,
                 ..Self::said(match failure.exit_code {
                     Some(code) => format!("Git exited with status {code} without saying why."),
                     None => failure.to_string(),
@@ -1239,7 +1255,7 @@ impl Cause {
         Self {
             summary: summary.join("\n"),
             output: (lines.len() > shown || telling.len() != lines.len()).then(|| lines.join("\n")),
-            git_exited,
+            reason_stands,
             behind,
         }
     }
@@ -1282,18 +1298,31 @@ impl MutationReport {
             paths: Vec::new(),
             cause: cause.summary,
             output: cause.output,
-            git_exited: cause.git_exited,
+            reason_stands: cause.reason_stands,
             refused: false,
             behind: cause.behind,
             conflict_markers: false,
+            left_staged: false,
         }
     }
 
+    /// The report of a commit that wasn't made, whose files couldn't be
+    /// unstaged again either.
+    #[must_use]
+    pub fn left_staged(mut self) -> Self {
+        self.left_staged = true;
+        if !self.cause.is_empty() {
+            self.cause.push('\n');
+        }
+        self.cause.push_str(LEFT_STAGED);
+        self
+    }
+
     /// The report of a mutation the user asked to cancel. One that failed
-    /// failed because of that, unless Git had already ended by itself and its
-    /// reason still stands; one that got further says so itself.
+    /// failed because of that, unless its reason still stands; one that got
+    /// further says so itself.
     pub fn cancelled(mut self) -> Self {
-        if self.git_exited {
+        if self.reason_stands {
             return self;
         }
         let outcome = match self.outcome {
@@ -1303,6 +1332,9 @@ impl MutationReport {
         };
         self.outcome = outcome;
         self.cause.clear();
+        if self.left_staged {
+            self.cause.push_str(LEFT_STAGED);
+        }
         self.output = None;
         self
     }
@@ -1673,12 +1705,14 @@ pub fn mutation_report(
             })
         }
         Ok(MutationOutcome::OutcomeUnknown { failure }) => Some(MutationReport {
-            // As `git add` does for a sparse checkout.
-            refused: refused_by_git(&failure),
+            // As `git add` does for a sparse checkout. A reason in words is
+            // why nobody knows, and not Git's.
+            refused: refused_by_git(&failure)
+                && !matches!(failure, MutationFailure::Rejected { .. }),
             ..MutationReport::new(
                 operation,
                 MutationReportOutcome::Uncertain,
-                Cause::of(&failure),
+                Cause::of_unknown(&failure),
             )
         }),
         Err(error) => Some(MutationReport::new(
@@ -1737,7 +1771,7 @@ pub fn commit_report(
             Some(MutationReport::new(
                 MutationOperation::Commit,
                 MutationReportOutcome::Uncertain,
-                Cause::of(&failure),
+                Cause::of_unknown(&failure),
             )),
             false,
         ),
@@ -1781,7 +1815,7 @@ pub fn push_report(
         Ok(PushOutcome::OutcomeUnknown { failure }) => Some(MutationReport::new(
             MutationOperation::Push,
             MutationReportOutcome::Uncertain,
-            Cause::of(&failure),
+            Cause::of_unknown(&failure),
         )),
         Err(error) => Some(MutationReport::new(
             MutationOperation::Push,
@@ -1969,6 +2003,28 @@ mod report_tests {
         assert!(!hook.problem().behind);
     }
 
+    /// The panel takes back the clicks that Git refused, which a stage whose
+    /// answer was lost isn't.
+    #[test]
+    fn a_stage_that_was_never_answered_was_not_refused() {
+        let unknown = |failure| {
+            mutation_report(
+                MutationOperation::Stage,
+                Ok(MutationOutcome::OutcomeUnknown { failure }),
+            )
+            .unwrap()
+        };
+        let lost = unknown(MutationFailure::Rejected {
+            reason: "workshop stopped answering".into(),
+        });
+        assert!(!lost.refused);
+        assert_eq!(
+            lost.headline_for(None),
+            "Staging may or may not have finished. Checking what Git holds now."
+        );
+        assert!(unknown(exited("", "fatal: sparse checkout\n")).refused);
+    }
+
     #[test]
     fn a_cancelled_mutation_is_not_reported_as_a_failure() {
         let stopped = || {
@@ -1994,6 +2050,31 @@ mod report_tests {
             push.headline_for(None),
             "Push cancelled, but it may already have reached the remote."
         );
+
+        // The device was lost before it said what it stopped.
+        let lost = commit_report(Ok(CommitOutcome::OutcomeUnknown {
+            failure: MutationFailure::Rejected {
+                reason: "workshop stopped answering".into(),
+            },
+        }))
+        .0
+        .unwrap()
+        .cancelled();
+        assert_eq!(
+            lost.headline_for(None),
+            "Commit may or may not have been created. Checking what Git holds now."
+        );
+        assert_eq!(lost.cause, "workshop stopped answering");
+
+        // It was stopped, but its files couldn't be unstaged again.
+        let staged = commit_report(Ok(CommitOutcome::NotCreated { failure: stopped() }))
+            .0
+            .unwrap()
+            .left_staged();
+        assert!(staged.cause.ends_with(LEFT_STAGED), "{}", staged.cause);
+        let staged = staged.cancelled();
+        assert_eq!(staged.headline_for(None), "Commit cancelled.");
+        assert_eq!(staged.cause, LEFT_STAGED);
 
         // Cancelled while the remote was asked what became of a push that
         // had already failed: why it failed is still what they need.

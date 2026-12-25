@@ -50,6 +50,7 @@ pub mod file_download;
 pub mod file_replace;
 pub mod file_upload;
 pub mod image_upload;
+pub mod repository_change;
 pub mod stored_image;
 pub mod worktree_removal;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -3167,21 +3168,66 @@ fn connect_described<E: From<String>>(
     ready_client: impl FnOnce() -> Result<crate::control::ControlClient, ReadyError>,
     mut describe: impl FnMut(crate::control::ControlError) -> E,
 ) -> Result<crate::control::ControlClient, E> {
+    let mut client = connect_unauthenticated(
+        &authority,
+        no_start,
+        selected_socket,
+        ready_client,
+        &mut describe,
+    )?;
+    client.authenticate(authority).map_err(describe)?;
+    Ok(client)
+}
+
+/// As [`connect_described`], to cancel a change the daemon is making.
+///
+/// A daemon that is about to close or update first lets its changes end, and
+/// has everyone who authenticates wait for that: the cancel would wait for
+/// what it is to stop. A person's window has nothing to prove by
+/// authenticating, as the daemon checks who is at the other end of the
+/// connection for each request. A session's capability is always presented,
+/// or the connection would pass for the person's.
+#[cfg(feature = "ui")]
+fn connect_to_cancel<E: From<String>>(
+    authority: crate::agent_execution::Authority,
+    no_start: bool,
+    selected_socket: impl FnOnce() -> Result<PathBuf, String>,
+    ready_client: impl FnOnce() -> Result<crate::control::ControlClient, ReadyError>,
+    mut describe: impl FnMut(crate::control::ControlError) -> E,
+) -> Result<crate::control::ControlClient, E> {
+    let mut client = connect_unauthenticated(
+        &authority,
+        no_start,
+        selected_socket,
+        ready_client,
+        &mut describe,
+    )?;
+    if authority.token().is_some() {
+        client.authenticate(authority).map_err(describe)?;
+    }
+    Ok(client)
+}
+
+fn connect_unauthenticated<E: From<String>>(
+    authority: &crate::agent_execution::Authority,
+    no_start: bool,
+    selected_socket: impl FnOnce() -> Result<PathBuf, String>,
+    ready_client: impl FnOnce() -> Result<crate::control::ControlClient, ReadyError>,
+    mut describe: impl FnMut(crate::control::ControlError) -> E,
+) -> Result<crate::control::ControlClient, E> {
     // A session's capability proves its lineage to the device as the
     // connection authenticates (`ControlClient::for_device`); the device then
     // admits only the path lookups a session needs, and refuses the rest.
     // Presence, including an empty/invalid capability, must never become User
     // startup or scope. Use the same captured authority after resolving a socket.
-    let mut client = if authority.token().is_some() || no_start {
-        crate::control::ControlClient::connect(&selected_socket()?).map_err(&mut describe)?
+    if authority.token().is_some() || no_start {
+        crate::control::ControlClient::connect(&selected_socket()?).map_err(describe)
     } else {
         ready_client().map_err(|error| match error {
             ReadyError::Control(error) => describe(error),
             ReadyError::Other(message) => E::from(message),
-        })?
-    };
-    client.authenticate(authority).map_err(describe)?;
-    Ok(client)
+        })
+    }
 }
 
 /// Why a device operation failed: refused to the caller, or not carried out.

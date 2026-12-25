@@ -184,9 +184,28 @@ pub enum CloseHandoff {
     Accepted,
     Refused(String),
     Uncertain,
-    /// Its device couldn't be reached, or this computer's daemon didn't
-    /// answer in time, so it was never asked: the stop is still to be sent.
+    /// The stop is still to be sent, since no daemon has taken it. Its device
+    /// couldn't be reached, or this computer's daemon didn't answer in time,
+    /// so none was asked; or one was asked and turned it away before taking
+    /// anything, being busy with a stop or update or about to stop itself.
     Unreachable(String),
+}
+
+impl CloseHandoff {
+    /// How a daemon `answered` the request that begins the stop.
+    fn of(answered: Result<(), ControlError>) -> Self {
+        use crate::terminal::ipc::ProtocolErrorCode::{DaemonBusy, DaemonShutdownCommitted};
+        let Err(error) = answered else {
+            return Self::Accepted;
+        };
+        match error.failure_class().map(|class| class.reason) {
+            // Both come before the daemon keeps the stop's receipt, so
+            // sending it again can't stop the conversation twice.
+            Some(DaemonBusy | DaemonShutdownCommitted) => Self::Unreachable(error.reason()),
+            Some(_) => Self::Refused(error.reason()),
+            None => Self::Uncertain,
+        }
+    }
 }
 
 pub(super) enum SharedChatClose {
@@ -518,13 +537,7 @@ impl Cagents {
                     }
                     Err(ChatCloseConnectError::Refused(reason)) => return Err(reason),
                 };
-                Ok(match client.begin_chat_close(receipt, session) {
-                    Ok(()) => CloseHandoff::Accepted,
-                    Err(error @ ControlError::Remote { .. }) => {
-                        CloseHandoff::Refused(error.reason())
-                    }
-                    Err(_) => CloseHandoff::Uncertain,
-                })
+                Ok(CloseHandoff::of(client.begin_chat_close(receipt, session)))
             })
             .await
             .unwrap_or_else(CloseHandoff::Refused);
@@ -4350,6 +4363,60 @@ mod tests {
         let (severity, message) = said(&mut app).expect("the person hears it stopped");
         assert_eq!(severity, NoticeSeverity::Success);
         assert!(message.starts_with("Stopped "), "{message}");
+    }
+
+    /// A daemon that is busy with a stop or update, or about to stop, takes
+    /// nothing: the stop is sent again rather than kept as refused. Any
+    /// other refusal is the daemon's answer to this stop.
+    #[test]
+    fn a_stop_turned_away_before_it_was_taken_is_sent_again() {
+        use crate::terminal::ipc::{ProtocolError, ProtocolErrorCode};
+        let answer = |error: ProtocolError| {
+            CloseHandoff::of(Err(ControlError::Remote {
+                code: error.code,
+                message: error.message,
+                retryable: error.retryable,
+            }))
+        };
+        for turned_away in [
+            ProtocolError::daemon_busy(),
+            ProtocolError::daemon_shutdown_committed(),
+        ] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let directory = tempfile::tempdir().unwrap();
+            let (_, target, source) = closing_chat(&mut app, directory.path());
+            let first = saved_receipt(&app, &source).expect("saved as it was sent");
+
+            drop(app.background_close_accepted(target, answer(turned_away)));
+            let closing = &app.chat_ui.background_closes[&target];
+            assert!(closing.parked);
+            assert_eq!(app.durable.stopping_chats[0].refused, None);
+            assert_eq!(saved_receipt(&app, &source), None);
+            assert!(!app.has_close_failure_notices());
+
+            let due = closing.retry.generation;
+            drop(app.update(Message::ChatUi(Action::RetryParkedStop(target, due))));
+            assert!(app.chat_ui.background_closes[&target].awaiting_acceptance);
+            assert!(saved_receipt(&app, &source).is_some_and(|sent| sent != first));
+        }
+
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        let (_, target, _) = closing_chat(&mut app, directory.path());
+        let refusal = answer(ProtocolError::new(
+            ProtocolErrorCode::TerminalUnavailable,
+            "A chat close is already in progress",
+            true,
+        ));
+        drop(app.background_close_accepted(target, refusal));
+        assert!(app.durable.stopping_chats[0].refused.is_some());
+        assert!(app.has_close_failure_notices());
+
+        assert!(matches!(CloseHandoff::of(Ok(())), CloseHandoff::Accepted));
+        assert!(matches!(
+            CloseHandoff::of(Err(ControlError::ConnectionClosed)),
+            CloseHandoff::Uncertain
+        ));
     }
 
     /// Stop it sends a new stop for a conversation whose first was refused,

@@ -125,3 +125,106 @@ fn reconnection_does_not_reuse_the_previous_daemons_capabilities() {
         daemon.join().unwrap();
     }
 }
+
+/// A daemon that says hello at once and answers each later request `held`
+/// after reading it, as one with a stop or update waiting does.
+fn peer_holding_requests(mut stream: UnixStream, held: Duration) -> thread::JoinHandle<()> {
+    stream.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+    thread::spawn(move || {
+        let connect: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
+        let expected = proof("session", "boot", "incarnation");
+        write_frame(
+            &mut stream,
+            &connected_envelope(connect.request_id, expected.clone(), expected.clone()),
+        )
+        .unwrap();
+        while let Ok(Some(request)) = read_frame::<ClientEnvelope>(&mut stream) {
+            thread::sleep(held);
+            let answer = ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(request.request_id),
+                proof: expected.clone(),
+                message: ServerMessage::Response {
+                    response: ServerResponse::Accepted,
+                },
+            };
+            // The client may have given up on it.
+            if write_frame(&mut stream, &answer).is_err() {
+                break;
+            }
+        }
+    })
+}
+
+#[test]
+fn the_first_request_shares_the_handshakes_deadline_and_no_other_does() {
+    let _budget = ordinary_budget::quick();
+    let budget = ordinary_budget::QUICK;
+    let (stream, peer_stream) = UnixStream::pair().unwrap();
+    let peer = peer_holding_requests(peer_stream, budget * 3 / 2);
+    let mut client =
+        ControlClient::from_stream_with_deadline(stream, Instant::now() + budget * 10).unwrap();
+    let authority = Authority::session("held".into());
+
+    client.authenticate(authority.clone()).unwrap();
+    assert_eq!(client.stream.read_timeout().unwrap(), Some(budget));
+    assert_eq!(client.stream.write_timeout().unwrap(), Some(budget));
+
+    assert!(matches!(
+        client.authenticate(authority),
+        Err(ControlError::ReplyTimeout { .. })
+    ));
+    drop(client);
+    peer.join().unwrap();
+}
+
+#[test]
+fn a_first_request_never_gets_less_than_an_ordinary_one() {
+    let _budget = ordinary_budget::quick();
+    let (stream, peer_stream) = UnixStream::pair().unwrap();
+    let peer = peer_holding_requests(peer_stream, ordinary_budget::QUICK / 2);
+    let mut client = ControlClient::from_stream_with_deadline(
+        stream,
+        Instant::now() + ordinary_budget::QUICK / 4,
+    )
+    .unwrap();
+    client
+        .authenticate(Authority::session("held".into()))
+        .unwrap();
+    drop(client);
+    peer.join().unwrap();
+}
+
+#[test]
+fn a_busy_daemon_is_asked_again_only_until_the_deadline() {
+    let busy = || {
+        let error = crate::terminal_ipc::ProtocolError::daemon_busy();
+        ControlError::Remote {
+            code: error.code,
+            message: error.message,
+            retryable: error.retryable,
+        }
+    };
+    let mut asked = 0;
+    let answer = while_busy(Instant::now() + IO_TIMEOUT, || {
+        asked += 1;
+        if asked < 3 { Err(busy()) } else { Ok(asked) }
+    });
+    assert_eq!(answer.unwrap(), 3);
+
+    let mut asked = 0;
+    let answer = while_busy(Instant::now(), || {
+        asked += 1;
+        Err::<(), _>(busy())
+    });
+    assert!(answer.unwrap_err().is_daemon_busy());
+    assert_eq!(asked, 1);
+
+    let mut asked = 0;
+    let answer = while_busy(Instant::now() + IO_TIMEOUT, || {
+        asked += 1;
+        Err::<(), _>(ControlError::ConnectionClosed)
+    });
+    assert!(matches!(answer, Err(ControlError::ConnectionClosed)));
+    assert_eq!(asked, 1);
+}

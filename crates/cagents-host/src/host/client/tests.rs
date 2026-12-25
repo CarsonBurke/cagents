@@ -4227,6 +4227,45 @@ fn panic_test_host(name: &str) -> (HostSessionProof, SharedHost) {
     (proof, host)
 }
 
+/// A client that comes to cancel what a stop or an update waits for connects
+/// before either gives up, and one that comes as a shutdown commits is told so.
+#[test]
+fn a_plain_handshake_passes_a_waiting_shutdown_but_sees_a_committed_one() {
+    let patience = Duration::from_secs(30);
+    let (proof, host) = panic_test_host("plain-handshake");
+    let handshake = || {
+        let (host, proof) = (Arc::clone(&host), proof.clone());
+        let (sender, answered) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let resumed = prepare_resume(&host, 2, Vec::new(), &proof, 1, PROTOCOL_VERSION, None);
+            let _ = sender.send(resumed.map(|_| ()));
+        });
+        answered
+    };
+    let gate = control_gate(&host);
+    let running = gate.shared();
+    let shutdown = {
+        let gate = Arc::clone(&gate);
+        thread::spawn(move || drop(gate.exclusive_until(Instant::now() + patience).unwrap()))
+    };
+    assert!(gate.wait_for_queued_exclusive(patience));
+    handshake()
+        .recv_timeout(patience / 2)
+        .expect("the handshake waited for a shutdown that was only waiting itself")
+        .unwrap();
+    drop(running);
+    shutdown.join().unwrap();
+
+    let committing = gate.exclusive();
+    let answered = handshake();
+    assert!(answered.recv_timeout(Duration::from_millis(50)).is_err());
+    host.lock().unwrap().set_shutting_down(true);
+    drop(committing);
+    let refused = answered.recv_timeout(patience).unwrap().unwrap_err();
+    assert_eq!(refused.code, ProtocolErrorCode::DaemonShutdownCommitted);
+    assert!(refused.retryable);
+}
+
 // Linux only: the private-runtime harness lives in the exit-drain fixtures,
 // which watch processes through pidfds and `/proc`.
 #[cfg(target_os = "linux")]

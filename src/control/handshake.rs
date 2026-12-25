@@ -256,6 +256,15 @@ impl ControlClient {
             HandshakePolicy::Correlated(PROTOCOL_VERSION),
             Some(startup_deadline),
         )
+        // The hello alone may take this long, without its deadline being read.
+        .map(|client| client.opening_until(now + crate::upgrade::handoff::STARTUP_BASE))
+    }
+
+    /// Give the first request until `deadline`, though no longer than a
+    /// device's handshake: see `opening`.
+    fn opening_until(mut self, deadline: Instant) -> Self {
+        self.opening = Some(deadline.min(Instant::now() + REMOTE_HANDSHAKE_TIMEOUT));
+        self
     }
 
     pub fn from_stream_with_deadline(
@@ -338,6 +347,7 @@ impl ControlClient {
             protocol: policy.protocol(),
             capabilities,
             next_request_id: client.next_request_id,
+            opening: None,
             requests_written: 0,
             observed: VecDeque::new(),
             observed_model: VecDeque::new(),
@@ -357,7 +367,8 @@ impl ControlClient {
             attachment: None,
             #[cfg(feature = "ui")]
             given_up: None,
-        })
+        }
+        .opening_until(deadline))
     }
 }
 

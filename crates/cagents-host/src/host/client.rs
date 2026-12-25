@@ -47,6 +47,7 @@ mod project_sessions;
 pub(in crate::host) use project_sessions::{close_worktree_sessions, worktree_sessions};
 #[cfg(any(test, feature = "development"))]
 mod reply_fixture;
+mod repository_changes;
 #[cfg(feature = "development")]
 pub(super) use reply_fixture::refuse_chat_cache_read;
 mod terminal_recovery;
@@ -2468,15 +2469,17 @@ pub(super) fn prepare_resume(
     ProtocolError,
 > {
     let gate = control_gate(host);
-    // A plain handshake publishes only the already authenticated host proof.
+    // A plain handshake publishes only the already authenticated host proof, so
+    // it needs no admission, and must not wait for a queued stop or update: the
+    // client may be connecting to cancel the request that one is waiting for.
     // Resume still waits for admitted mutations so it can attach safely.
-    let _control = if cursors.is_empty() {
-        gate.shared_or_exit()
-    } else {
-        Some(gate.shared())
-    };
+    let _control = (!cursors.is_empty()).then(|| gate.shared());
     {
-        let lifecycle = host.lifecycle().snapshot();
+        let lifecycle = if cursors.is_empty() {
+            gate.settled(|| host.lifecycle().snapshot())
+        } else {
+            host.lifecycle().snapshot()
+        };
         let allowed_during_exit = lifecycle.ordinary_exit_cleanup_pending()
             || (cursors.is_empty() && lifecycle.ordinary_exit_admitted());
         if lifecycle.shutting_down() && !allowed_during_exit {

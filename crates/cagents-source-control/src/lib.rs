@@ -485,7 +485,8 @@ pub fn answer_within_limit(
 
 /// Answers a source-control request where the window's worktrees are: on
 /// this computer with its own Git, or in a device window by the device's.
-/// `cancellation` stops a local answer; a device's runs to its end.
+/// `cancellation` stops a local answer, and one a device is asked for that is
+/// [`RepositoryRequest::stoppable`]; anything else there runs to its end.
 #[cfg(feature = "ui")]
 pub fn answer_repository(
     request: RepositoryRequest,
@@ -493,6 +494,9 @@ pub fn answer_repository(
 ) -> Result<RepositoryReply, String> {
     if !cagents::device::is_remote() {
         return answer_here(request, cancellation);
+    }
+    if request.stoppable() {
+        return change_device(&request, cancellation);
     }
     ask_device(request, cagents::device_service::request_for_reader)
 }
@@ -523,6 +527,57 @@ fn answer_here(
         cancellation,
     )
     .map_err(|error| error.to_string())
+}
+
+/// Has the device make a change that `cancellation` stops there. An error
+/// says that it wasn't made: one whose answer never came, or can't be read,
+/// is an outcome nobody knows.
+#[cfg(feature = "ui")]
+fn change_device(
+    request: &RepositoryRequest,
+    cancellation: &CancellationToken,
+) -> Result<RepositoryReply, String> {
+    use cagents::device_service::repository_change::change;
+
+    let encoded = serde_json::to_string(request).map_err(|error| error.to_string())?;
+    device_changed(request, change(encoded, cancellation))
+}
+
+/// What the device's `answer` to `request` says became of it.
+#[cfg(feature = "ui")]
+fn device_changed(
+    request: &RepositoryRequest,
+    answer: Result<String, cagents::device_service::repository_change::Failure>,
+) -> Result<RepositoryReply, String> {
+    use cagents::device_service::repository_change::Failure;
+
+    match answer {
+        Ok(reply) => Ok(serde_json::from_str(&reply).unwrap_or_else(|error| {
+            outcome_unknown(
+                request,
+                format!("The device's answer could not be read: {error}"),
+            )
+        })),
+        Err(Failure::Unknown(reason)) => Ok(outcome_unknown(request, reason)),
+        Err(Failure::Failed(message)) => Err(message),
+    }
+}
+
+/// The reply to a stoppable `request` whose own was lost for `reason`.
+#[cfg(feature = "ui")]
+fn outcome_unknown(request: &RepositoryRequest, reason: String) -> RepositoryReply {
+    use cagents::repository::{CommitOutcome, MutationFailure, MutationOutcome, PushOutcome};
+
+    let failure = MutationFailure::Rejected { reason };
+    match request {
+        RepositoryRequest::Commit { .. } => {
+            RepositoryReply::Commit(CommitOutcome::OutcomeUnknown { failure })
+        }
+        RepositoryRequest::Push(_) | RepositoryRequest::PushCommit { .. } => {
+            RepositoryReply::Push(PushOutcome::OutcomeUnknown { failure })
+        }
+        _ => RepositoryReply::Mutation(MutationOutcome::OutcomeUnknown { failure }),
+    }
 }
 
 #[cfg(feature = "ui")]

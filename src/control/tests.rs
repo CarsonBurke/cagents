@@ -379,6 +379,8 @@ fn warm_startup_handshake_skips_deadline_estimation() {
     })
     .unwrap();
     assert_eq!(client.proof(), &pinned);
+    // Its first request may still wait behind an update, as the hello could.
+    assert!(client.opening > Some(Instant::now() + 2 * IO_TIMEOUT));
     let request: ClientEnvelope = read_frame(&mut server).unwrap().unwrap();
     assert!(matches!(request.request, ClientRequest::Connect { .. }));
 }

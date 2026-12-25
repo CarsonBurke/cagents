@@ -31,6 +31,7 @@ fn a_missing_device_checkout_names_its_path() {
         },
         MAX_DEVICE_IMAGE_BYTES,
         None,
+        None,
     )
     .unwrap_err();
     assert!(error.contains("The device checkout could not be found"));
@@ -90,12 +91,12 @@ fn device_mentions_report_missing_checkouts_and_oversized_encoded_listings() {
     git_output(&checkout, &["init", "-q", "--template="]);
     let filename = format!("{}.txt", "\n".repeat(64));
     std::fs::write(checkout.join(&filename), "").unwrap();
-    let encoded = repository(request.clone(), MAX_DEVICE_IMAGE_BYTES, None).unwrap();
+    let encoded = repository(request.clone(), MAX_DEVICE_IMAGE_BYTES, None, None).unwrap();
     let MentionFilesRead::Listed { paths, digest } = decode(&encoded) else {
         panic!("expected an initial listing");
     };
     assert_eq!(paths, [filename]);
-    let oversized = repository(request, encoded.len() - 1, None).unwrap();
+    let oversized = repository(request, encoded.len() - 1, None, None).unwrap();
     assert_eq!(
         decode(&oversized),
         MentionFilesRead::Unavailable(MentionFilesUnavailable::TooLarge)
@@ -115,7 +116,7 @@ fn device_mentions_report_missing_checkouts_and_oversized_encoded_listings() {
         worktree: checkout,
         previous: Some(digest),
     };
-    let unchanged = repository(unchanged, 128, None).unwrap();
+    let unchanged = repository(unchanged, 128, None, None).unwrap();
     assert_eq!(decode(&unchanged), MentionFilesRead::Unchanged);
 }
 
@@ -176,7 +177,7 @@ fn a_device_undoes_a_discard_in_the_checkout_it_was_asked_about() {
     fs::write(checkout.join("notes"), b"work\n").unwrap();
     let path = RepoPath::parse("notes").unwrap();
     let ask = |request| {
-        let reply = repository(request, usize::MAX, None).unwrap();
+        let reply = repository(request, usize::MAX, None, None).unwrap();
         serde_json::from_str::<RepositoryReply>(&reply).unwrap()
     };
     let list = || {
@@ -494,10 +495,29 @@ fn a_device_change_starts_only_with_most_of_its_time_left() {
         worktree: "/srv/demo".into(),
         remote: "origin".into(),
     };
-    let mut limits = DeadlineExecutor::for_request(&fetch).unwrap();
+    let mut limits = DeadlineExecutor::for_request(&fetch, Instant::now()).unwrap();
     assert!(!limits.waited_too_long());
     limits.latest_start = std::time::Instant::now() - std::time::Duration::from_millis(1);
     assert!(limits.waited_too_long());
+}
+
+/// The window's wait began when it asked, not once a daemon that was closing
+/// let the change in.
+#[test]
+fn a_device_changes_time_runs_from_its_arrival() {
+    let directory = tempfile::tempdir().unwrap();
+    git_output(directory.path(), &["init", "-q", "--template="]);
+    let fetch = RepositoryRequest::Fetch {
+        worktree: directory.path().canonicalize().unwrap(),
+        remote: "origin".into(),
+    };
+    let arrived = Instant::now() - std::time::Duration::from_secs(60);
+    let limits = DeadlineExecutor::for_request(&fetch, arrived).unwrap();
+    assert!(limits.deadline <= arrived + cagents::control::DEVICE_OPERATION_DEADLINE);
+
+    let request = serde_json::to_string(&fetch).unwrap();
+    let refused = change(&request, arrived, &CancellationToken::new()).unwrap_err();
+    assert!(refused.contains("wasn't started"), "{refused}");
 }
 
 #[test]
@@ -612,7 +632,7 @@ fn a_device_github_request_runs_under_a_deadline() {
         revalidate: true,
         branches: Vec::new(),
     };
-    let executor = DeadlineExecutor::for_request(&github).unwrap();
+    let executor = DeadlineExecutor::for_request(&github, Instant::now()).unwrap();
     let budget = executor
         .deadline
         .saturating_duration_since(std::time::Instant::now());
@@ -631,7 +651,7 @@ fn a_device_github_request_runs_under_a_deadline() {
             reviewers: Vec::new(),
         },
     };
-    assert!(DeadlineExecutor::for_request(&create).is_some());
+    assert!(DeadlineExecutor::for_request(&create, Instant::now()).is_some());
     // A commit's hooks end soon enough for the window to hear what they said.
     let commit = RepositoryRequest::Commit {
         request: cagents::repository::CommitRequest {
@@ -642,7 +662,7 @@ fn a_device_github_request_runs_under_a_deadline() {
         amends: None,
         shown: None,
     };
-    let commit = DeadlineExecutor::for_request(&commit).unwrap();
+    let commit = DeadlineExecutor::for_request(&commit, Instant::now()).unwrap();
     let budget = commit
         .deadline
         .saturating_duration_since(std::time::Instant::now());
@@ -1091,7 +1111,11 @@ fn a_reviews_commands_are_confined() {
         worktree: "/srv".into(),
         operation: cagents::repository::ReviewOperation::Remotes,
     };
-    assert!(DeadlineExecutor::for_request(&review).unwrap().review);
+    assert!(
+        DeadlineExecutor::for_request(&review, Instant::now())
+            .unwrap()
+            .review
+    );
 }
 
 #[test]
@@ -1334,4 +1358,187 @@ fn a_device_reads_what_each_checkout_holds_and_leaves_out_one_it_cannot() {
         .collect::<Vec<_>>();
     assert_eq!(held, [(&changed, 1, true), (&clean, 0, true)]);
     assert!(statuses.iter().all(|(_, status)| status.entries.is_empty()));
+}
+
+/// A repository with a commit, a staged change, a bare remote with nothing in
+/// it, and `hook`, which writes down its process and its child's, then waits.
+#[cfg(target_os = "linux")]
+fn checkout_behind_hook(hook: &str) -> (tempfile::TempDir, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    let root = directory.path().canonicalize().unwrap().join("checkout");
+    std::fs::create_dir(&root).unwrap();
+    git_output(&root, &["init", "-q", "--template=", "-b", "main"]);
+    git_output(&root, &["init", "-q", "--bare", "../remote.git"]);
+    for (name, value) in [
+        ("user.name", "Test"),
+        ("user.email", "test@example.invalid"),
+        ("commit.gpgsign", "false"),
+        ("remote.origin.url", "../remote.git"),
+        ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"),
+    ] {
+        git_output(&root, &["config", name, value]);
+    }
+    std::fs::write(root.join("file"), "one\n").unwrap();
+    git_output(&root, &["add", "file"]);
+    git_output(&root, &["commit", "-q", "-m", "first"]);
+    std::fs::write(root.join("file"), "two\n").unwrap();
+    git_output(&root, &["add", "file"]);
+    std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+    let path = root.join(".git/hooks").join(hook);
+    std::fs::write(
+        &path,
+        "#!/bin/sh\nsleep 600 &\necho \"$$ $!\" > .git/pids.new\nmv .git/pids.new .git/pids\nwait\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (directory, root)
+}
+
+#[cfg(target_os = "linux")]
+fn commit_in(root: &std::path::Path) -> RepositoryRequest {
+    RepositoryRequest::Commit {
+        request: cagents::repository::CommitRequest {
+            worktree: root.to_owned(),
+            message: "second".into(),
+        },
+        amend: false,
+        amends: None,
+        shown: None,
+    }
+}
+
+/// Whether `condition` holds within the time a loaded machine may need.
+#[cfg(target_os = "linux")]
+fn eventually(condition: impl Fn() -> bool) -> bool {
+    let started = std::time::Instant::now();
+    while !condition() {
+        if started.elapsed() > std::time::Duration::from_secs(60) {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    true
+}
+
+/// Cancels `request` once its hook runs, and returns the reply after the hook
+/// and the hook's own child have ended.
+#[cfg(target_os = "linux")]
+fn cancelled_in_its_hook(root: &std::path::Path, request: &RepositoryRequest) -> RepositoryReply {
+    let request = serde_json::to_string(request).unwrap();
+    let cancellation = CancellationToken::new();
+    let reply = std::thread::scope(|scope| {
+        let changing = scope.spawn(|| change(&request, Instant::now(), &cancellation));
+        let running = eventually(|| root.join(".git/pids").exists() || changing.is_finished());
+        cancellation.cancel();
+        let reply = changing.join().unwrap().unwrap();
+        assert!(running, "the hook never ran");
+        reply
+    });
+    let pids = std::fs::read_to_string(root.join(".git/pids"))
+        .unwrap_or_else(|_| panic!("the hook never ran: {reply}"));
+    for pid in pids.split_whitespace() {
+        // Whoever adopted it may not have reaped it yet.
+        assert!(
+            eventually(|| {
+                std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .map_or(true, |stat| stat.contains(") Z "))
+            }),
+            "a process of the hook outlived the change"
+        );
+    }
+    serde_json::from_str(&reply).unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cancelling_a_commit_ends_its_hook_and_leaves_the_checkout_as_it_was() {
+    use cagents::repository::CommitOutcome;
+
+    let (_directory, root) = checkout_behind_hook("pre-commit");
+    let before = git_output(&root, &["rev-parse", "HEAD"]);
+    let reply = cancelled_in_its_hook(&root, &commit_in(&root));
+    assert!(
+        matches!(
+            reply,
+            RepositoryReply::Commit(CommitOutcome::NotCreated { .. })
+        ),
+        "{reply:?}"
+    );
+    assert_eq!(git_output(&root, &["rev-parse", "HEAD"]), before);
+    assert_eq!(
+        git_output(&root, &["diff", "--cached", "--name-only"]),
+        b"file\n"
+    );
+    assert!(!root.join(".git/index.lock").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cancelling_a_push_ends_its_hook_and_publishes_nothing() {
+    use cagents::repository::{PushOutcome, PushRequest, PushTarget, ValidatedBranchName};
+
+    let (_directory, root) = checkout_behind_hook("pre-push");
+    let branch = ValidatedBranchName::parse("main").unwrap();
+    let reply = cancelled_in_its_hook(
+        &root,
+        &RepositoryRequest::Push(PushRequest {
+            worktree: root.clone(),
+            branch: branch.clone(),
+            target: PushTarget::SetUpstream {
+                remote: "origin".into(),
+                remote_branch: branch,
+            },
+        }),
+    );
+    // As here: a push that is cut off may have reached the remote.
+    assert!(
+        matches!(
+            reply,
+            RepositoryReply::Push(
+                PushOutcome::NotPushed { .. } | PushOutcome::OutcomeUnknown { .. }
+            )
+        ),
+        "{reply:?}"
+    );
+    assert!(git_output(&root, &["ls-remote", "origin"]).is_empty());
+}
+
+/// A commit behind another's hooks is cancelled where it waits, and Git never
+/// starts.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_change_cancelled_while_it_waits_for_another_never_starts() {
+    let (_directory, root) = checkout_behind_hook("pre-commit");
+    let lock = mutation_lock(root.clone());
+    let other = lock.lock().unwrap();
+    let request = serde_json::to_string(&commit_in(&root)).unwrap();
+    let cancellation = CancellationToken::new();
+    std::thread::scope(|scope| {
+        let changing = scope.spawn(|| change(&request, Instant::now(), &cancellation));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!changing.is_finished(), "it waits for the other change");
+        cancellation.cancel();
+        let ended = eventually(|| changing.is_finished());
+        // Lets one that did wait finish, so the test fails rather than hangs.
+        drop(other);
+        assert!(changing.join().unwrap().is_err());
+        assert!(ended);
+    });
+    assert!(!root.join(".git/pids").exists());
+}
+
+/// Stopping a discard half way could lose what it has yet to save.
+#[test]
+fn only_a_change_that_can_be_stopped_is_made_this_way() {
+    let request = serde_json::to_string(&RepositoryRequest::Unstage(
+        cagents::repository::UnstageRequest {
+            worktree: "/srv".into(),
+            selection: Vec::new(),
+        },
+    ))
+    .unwrap();
+    let refused = change(&request, Instant::now(), &CancellationToken::new()).unwrap_err();
+    assert!(crate::predates_request(&refused), "{refused}");
 }

@@ -1142,6 +1142,10 @@ impl Cagents {
                             (mutation_report(MutationOperation::Stage, staged), false)
                         }
                         CommitAll::Ran(outcome) => commit_report(outcome),
+                        CommitAll::LeftStaged(outcome) => {
+                            let (report, committed) = commit_report(outcome);
+                            (report.map(MutationReport::left_staged), committed)
+                        }
                     }
                 })
             }
