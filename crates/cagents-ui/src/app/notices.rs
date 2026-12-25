@@ -77,6 +77,9 @@ pub(super) enum NoticeKey {
     ChatAttach(CardId),
     /// Saving the account that one sign-in produced.
     SignIn(uuid::Uuid),
+    /// This account is listed, but needs signing in again before it can be
+    /// used. Opening its sign-in withdraws this.
+    AccountSignIn(crate::account::AccountId),
     /// Adding an existing account home from the accounts table.
     AccountLink,
     /// Removing or forgetting this account.
@@ -87,6 +90,9 @@ pub(super) enum NoticeKey {
     GitCommit(ActiveWorktreeKey),
     /// Pushing from this exact worktree identity.
     GitPush(ActiveWorktreeKey),
+    /// Creating a worktree, which ended without one. Dismissing its row, and
+    /// creating it again from what was typed, withdraw this.
+    WorktreeCreate(crate::model::OperationId),
     /// Deleting this worktree, which is still there. Deleting it again, and
     /// keeping it, withdraw this.
     WorktreeDelete(crate::model::WorktreeId),
@@ -134,6 +140,9 @@ pub(super) enum NoticeKey {
     /// Browser profile storing cookies without a system keyring, said once.
     #[cfg(target_os = "linux")]
     BrowserKeyring,
+    /// Taking this page over from its agent. The page becoming the person's,
+    /// or its agent going, withdraws it.
+    BrowserTakeOver(crate::model::BrowserId),
     /// Saving the reservation for this already running terminal.
     TerminalSave(CardId, TerminalId),
     /// Starting or restoring the terminal in this card.
@@ -143,6 +152,9 @@ pub(super) enum NoticeKey {
     /// Sending a pasted image or dropped files to a terminal's device: one
     /// key per transfer, so the first to finish withdraws only its own.
     TerminalTransfer(uuid::Uuid),
+    /// Creating a pull request: one key per submission, so the first to be
+    /// answered withdraws only its own.
+    PullRequestCreation(uuid::Uuid),
     /// An incoming shared change held behind this editor's unsaved work.
     SharedEditorChange(CardId),
     /// A locally closed worktree pane whose shared close can be retried.
@@ -159,6 +171,9 @@ pub(super) enum NoticeKey {
     /// Saved panes that still need attention after the window opens.
     StartupPaneRecovery,
     ClipboardRead,
+    /// Copying something that took a moment to prepare. The next such copy
+    /// replaces this, or withdraws it.
+    ClipboardWrite,
     /// A slot the workspace has no room for, past Panes side by side.
     SlotLimit,
     WindowCloseSave,
@@ -179,10 +194,23 @@ pub(super) enum NoticeKey {
     /// Opening the image the app stores itself with this digest, read
     /// from the device, in another app.
     StoredImageOpen(String),
-    /// Worktrees whose deletion saved unsaved work, and bringing them back.
+    /// Recreating the worktree at this path, which the device didn't answer.
+    /// Reading its project again says how it went.
+    DeviceRecreate(PathBuf),
+    /// Worktrees deleted with nothing left to bring back. The report of the
+    /// next one names them all, so it takes this one's place.
+    WorktreesDeleted,
+    /// Worktrees whose deletion saved what they held, and bringing them back.
     WorktreeRestore(uuid::Uuid),
     /// Reviewing a merged checkout before removing it.
     MergedWorktree(crate::model::WorktreeId),
+    /// The window in this slot, which a switch to this one left open. It
+    /// closing, or its person keeping both, withdraws this.
+    WindowStillOpen(String),
+    /// Switching this window to another device, or opening a device's window,
+    /// which couldn't be done. What stood in the way being over withdraws
+    /// this, and so does trying again.
+    DeviceSwitch,
     /// The device's home disk is almost full, said once until it has room.
     DiskNearlyFull,
     /// Preparing to check out the pull request reviewed in this card.
@@ -191,11 +219,25 @@ pub(super) enum NoticeKey {
     AskedLines(CardId),
     /// Pinning a card of the Work board. Pinning again withdraws it.
     WorkPin,
+    /// Reading this device project, which lost the connection. An outage the
+    /// window's banner names withdraws it.
+    ProjectLost(ProjectId),
+    /// Following this project's Git state as it changes. Its folder being
+    /// gone withdraws it.
+    GitWatch(ProjectId),
+    /// Reading this project's Git status. Its folder being gone withdraws it.
+    GitStatus(ProjectId),
     /// Queuing the work of the worktree at this path for stewarding.
     StewardWorktree(PathBuf),
+    /// Finding the session that a link names by this ID or start of one.
+    /// Opening the link again replaces what became of it.
+    SessionLink(String),
     /// The pane that last left the channel this window shows, and the way to
     /// it or back.
     PaneMoved,
+    /// Closing this chat with something unsent, which was kept. The chat
+    /// taking that back withdraws it.
+    KeptDraft(CardId),
 }
 
 impl NoticeKey {
@@ -761,6 +803,18 @@ pub(super) fn damaged_window_notice(kept: &std::path::Path) -> TransientNotice {
     ))
 }
 
+/// This window opened without the panes it showed last, because it stopped
+/// each time it opened with them.
+pub(super) fn keeps_stopping_notice() -> TransientNotice {
+    TransientNotice::warning(
+        Raised::Background,
+        "cagents kept stopping as it opened, so it didn't show your last panes this time.",
+    )
+    .with_details(
+        "Nothing is lost: open them again from the sidebar. If cagents stops again right after you open one, that pane may be the cause.",
+    )
+}
+
 /// The background service replaced its damaged registry, as `report` has it.
 pub(super) fn damaged_registry_notice(report: &crate::damaged_database::Report) -> TransientNotice {
     use crate::damaged_database::Loss;
@@ -806,9 +860,9 @@ pub(super) fn device_layouts_restore_notice(unread: usize) -> Option<TransientNo
 }
 
 pub(super) fn chat_return_unsaved_notice(card: CardId) -> TransientNotice {
-    TransientNotice::error(Raised::Background, "Return to terminal is not saved")
+    TransientNotice::error(Raised::Background, "A chat's move to a terminal is not saved")
         .with_details(
-            "The terminal keeps running in this pane, but the change is not saved. If saving does not recover, close the pane: that ends the terminal and clears this notice.",
+            "The terminal is still running. Leave this pane open until cagents can save again; Notices says what is stopping it.",
         )
         .with_key(NoticeKey::ChatReturn(card))
 }
@@ -866,7 +920,7 @@ impl TransientNotice {
     /// work still under way.
     fn lifetime(&self) -> Option<Duration> {
         (self.severity == NoticeSeverity::Success && !self.kept).then_some(match self.key {
-            Some(NoticeKey::PaneMoved) => NOTICE_OFFER_LIFETIME,
+            Some(NoticeKey::PaneMoved | NoticeKey::KeptDraft(_)) => NOTICE_OFFER_LIFETIME,
             _ => NOTICE_SUCCESS_LIFETIME,
         })
     }
@@ -1382,7 +1436,13 @@ pub(super) fn save_lane_view(
                 "Database: {path}\nFirst failure: {} · Attempts: {attempts}\nLast saved: {last_success}",
                 unix_time_label(*first_failed_at_unix_ms),
             ),
-            "Automatic retries are still running; cagents remains usable.".into(),
+            match category {
+                crate::session::SaveFailureCategory::DiskFull => {
+                    "Free up some space. cagents keeps trying to save."
+                }
+                _ => "cagents keeps trying to save. Leave this window open until it has.",
+            }
+            .into(),
             None,
         ),
         SessionSaveHealth::RetryExhausted {
@@ -1446,7 +1506,7 @@ pub(super) fn save_lane_view(
             NoticeSeverity::Error,
             "Changes in this window can't be saved".to_owned(),
             format!("Database: {path}\nLast saved: {last_success}"),
-            "Keep cagents open if you need the running terminals, then restart it to save again."
+            "Copy anything you haven't sent or saved, then restart cagents. Your chats and terminals keep running."
                 .into(),
             None,
         ),

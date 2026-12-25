@@ -394,12 +394,17 @@ fun WorkItemScreen(
                         },
                         title = {
                             Column {
-                                Text(
-                                    listOfNotNull(project, item?.pullRequest?.let { "#${it.number}" }).joinToString(" "),
-                                    style = MaterialTheme.typography.titleMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                // A long project's name gives way, never the number that tells which one this is.
+                                Row(Modifier.semantics(mergeDescendants = true) {}) {
+                                    Text(
+                                        project.orEmpty(),
+                                        style = MaterialTheme.typography.titleMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    item?.pullRequest?.let { Text(" #${it.number}", style = MaterialTheme.typography.titleMedium, maxLines = 1) }
+                                }
                                 listOfNotNull(position, among).joinToString(" · ").ifEmpty { null }?.let {
                                     Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }

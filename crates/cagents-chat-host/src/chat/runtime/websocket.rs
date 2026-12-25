@@ -407,14 +407,14 @@ impl Actor {
     }
 
     fn serve_websocket(&mut self, initial: Step, socket: UnixStream) -> Result<(), String> {
+        let pid = crate::pinned_process::peer_credentials(&socket)
+            .ok()
+            .and_then(|credentials| i32::try_from(credentials.pid).ok());
         if self.native_holder.is_some() {
             // The peer is only a candidate: an adopted server must match the
             // identity its holder recorded, and the holder proves a new one
             // descends from it before confirming it.
-            let pid = crate::pinned_process::peer_credentials(&socket)
-                .ok()
-                .and_then(|credentials| i32::try_from(credentials.pid).ok())
-                .ok_or("Cannot verify owned app-server peer")?;
+            let pid = pid.ok_or("Cannot verify owned app-server peer")?;
             let peer = crate::daemon::holder_registry::Process::read(pid)
                 .map_err(|error| error.to_string())?;
             if self
@@ -430,7 +430,12 @@ impl Actor {
             if let Some(holder) = self.native_holder.as_mut() {
                 holder.observe_server(peer.clone());
             }
+            self.request_ids.follow(&peer);
             self.native_peer = Some(peer);
+        } else if let Some(peer) =
+            pid.and_then(|pid| crate::daemon::holder_registry::Process::read(pid).ok())
+        {
+            self.request_ids.follow(&peer);
         }
         let config = WebSocketConfig::default()
             .read_buffer_size(8192)

@@ -406,6 +406,7 @@ impl Runtime {
         let attached = attachments
             .iter()
             .map(Attachment::label)
+            .chain(self.attachment_inserts.left_unsent_labels())
             .collect::<Vec<_>>();
         let mut children = Vec::new();
         // What was just tried here, answered where the composer will be read
@@ -1182,6 +1183,32 @@ impl Cagents {
         matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime)) if runtime.awaiting_admission())
     }
 
+    /// Whether `card` waits to be admitted to a view that lists it with the
+    /// conversation it holds, as while projects load or the service has just
+    /// been replaced. That conversation may be at work, and closing the pane
+    /// takes it out of every window, unlike saved text no view lists.
+    pub(in crate::app) fn chat_awaits_its_view(&self, card: CardId) -> bool {
+        self.chat_awaiting_admission(card)
+            && !self.is_retained_chat_copy(card)
+            && !self.shared_views.quarantined.contains(&card)
+            && self.card_state(card).is_some_and(|state| {
+                let CardKind::Chat(held) = &state.kind else {
+                    return false;
+                };
+                !held.is_unstarted()
+                    && self
+                        .workspace_model
+                        .views
+                        .iter()
+                        .flat_map(|view| &view.panes)
+                        .any(|pane| {
+                            pane.id == card
+                                && matches!(&pane.kind, CardKind::Chat(listed)
+                                    if listed.id == held.id)
+                        })
+            })
+    }
+
     /// A local-only pane holding its exact saved source is an inert draft.
     /// Its custody survives the pane that originally held the conversation.
     pub(in crate::app) fn is_retained_chat_copy(&self, card: CardId) -> bool {
@@ -1593,8 +1620,12 @@ impl Cagents {
                 || self.workspace_model.chat_pane_keeps_draft(pane.id, &runtime.session, session));
         // What waited for the old conversation's turn must not go to another.
         // What is already on its way is kept as unconfirmed instead.
-        if !same_source && !same_conversation && !runtime.followups_sending() {
-            runtime.return_followups();
+        if !same_source && !same_conversation {
+            if !runtime.followups_sending() {
+                runtime.return_followups();
+            }
+            // The other conversation doesn't ask this one's questions.
+            runtime.return_answers();
         }
         // The copy can only be read and copied, so only text and attachments
         // earn one, and messages the old conversation may have. A model choice alone stays bound to its own draft and is

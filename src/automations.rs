@@ -367,13 +367,13 @@ impl LifecycleCause {
             }
             Self::StartPaused => stopped_by.unwrap_or(StartProblem::Other).why_paused(),
             Self::PrecheckInterrupted => {
-                "cagents can't tell whether its first command has ended. Restart this computer, then enable the automation again."
+                "cagents can't tell whether its first command has ended. Restart the computer it runs on, then enable the automation again."
             }
             Self::PrecheckPaused => {
-                "This computer restarted before the result of its first command was saved. Check what the command did, then enable the automation again."
+                "The computer it runs on restarted before the result of its first command was saved. Check what the command did, then enable the automation again."
             }
             Self::RunInterrupted => {
-                "Its last run was cut off, and its agent may still be at work. End its agent, then enable the automation again."
+                "Its last run was cut off. Check what its chat got done, end that chat, then enable the automation again."
             }
             Self::ReleaseBlocked => {
                 "Its last run is over, but its chat is still open. End that chat, then enable the automation again."
@@ -784,6 +784,21 @@ pub struct UnsentAutomation {
     /// The automation it changes and the revision that was read; none for a
     /// new one.
     pub base: Option<(Uuid, u64)>,
+    /// The saved definition the edit began from, which tells an edit made
+    /// elsewhere since from a revision that only turned it on or off. None
+    /// for a new one, where its path can't be saved, in a record from before
+    /// this was kept, and where another version wrote one this can't read:
+    /// what the person wrote is still theirs.
+    #[serde(
+        default,
+        deserialize_with = "readable_definition",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub saved: Option<Box<Definition>>,
+    /// Whether the person was told that saving it replaces an edit made
+    /// elsewhere.
+    #[serde(default)]
+    pub replaces: bool,
     /// The built-in it began as.
     pub builtin: Option<builtin::Reference>,
     pub name: String,
@@ -812,6 +827,13 @@ pub struct UnsentAutomation {
     pub precheck: bool,
     pub shell: String,
     pub timeout: String,
+}
+
+fn readable_definition<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Box<Definition>>, D::Error> {
+    let saved = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(saved).unwrap_or_default())
 }
 
 /// Whether the automation's agent should appear automatically at its destination.
@@ -1317,7 +1339,7 @@ impl FiringState {
             Self::Failed => "Failed",
             Self::Skipped => "Skipped",
             Self::Cancelled => "Cancelled",
-            Self::Interrupted => "Outcome uncertain",
+            Self::Interrupted => "Outcome unknown",
         }
     }
 }

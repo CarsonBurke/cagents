@@ -335,7 +335,7 @@ fn a_device_window_inspects_its_devices_daemon_without_starting_it() {
     assert!(
         notice
             .message
-            .contains("run `cagents daemon stop` on build-host and reopen cagents here."),
+            .contains("run `cagents daemon stop` on build-host and reopen cagents here, which also closes the new ones."),
         "{}",
         notice.message
     );

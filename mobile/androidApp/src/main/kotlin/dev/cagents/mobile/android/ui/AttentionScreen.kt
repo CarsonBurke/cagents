@@ -146,9 +146,10 @@ fun AttentionScreen(
     // As the merged list has them, so no card is in it twice while the two are a moment apart.
     val away = merged.away.mapNotNull { one -> listed[one.id]?.let { AskingComputer(OnComputer(it.vm, one), it.channels) } }
     val scroll = rememberLazyListState()
+    ScrollToTopWhenAsked(Destination.Attention, scroll)
     val listedWork = listedWork(all)
     val finished = remember(merged.finished, listedWork) { FinishedWork.of(merged.finished, listedWork) }
-    DestinationScaffold("Attention", all, snackbar, onComputer) { padding ->
+    DestinationScaffold(Destination.Attention, all, snackbar, onComputer) { padding ->
         AttentionList(scroll, merged, finished, away, all, listed, selected, now, acts, onRead, onComputer, padding)
     }
 }

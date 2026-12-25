@@ -162,6 +162,10 @@ fn saved_request_key(id: Uuid) -> String {
     format!("{SAVED_REQUEST_PREFIX}{id}")
 }
 
+fn is_saved_request(event: &Event) -> bool {
+    event.evidence.key.starts_with(SAVED_REQUEST_PREFIX)
+}
+
 /// Whether the unread notice of `unread` stays when `later` arrives for the same
 /// conversation: a failure does as [`Kind::outlasts`] says, and so does a saved
 /// request, which its agent finishing leaves undecided. The person was told of
@@ -234,8 +238,11 @@ struct Pending {
 
 impl Pending {
     fn supersede(&mut self, sessions: &BTreeSet<TerminalId>) {
-        self.events
-            .retain(|target, _| !matches!(target, Target::Session(id) if sessions.contains(id)));
+        // Another turn decides no saved request.
+        self.events.retain(|target, event| {
+            !matches!(target, Target::Session(id) if sessions.contains(id))
+                || is_saved_request(event)
+        });
         for (event, receipt) in &mut self.committed_events {
             if matches!(event.target, Target::Session(id) if sessions.contains(&id)) {
                 receipt.admission.superseded = true;
@@ -1361,7 +1368,7 @@ pub(super) fn committed_snapshot(mut published: Snapshot) -> Snapshot {
     let Some(dirs) = crate::instance::project_dirs() else {
         return published;
     };
-    match Journal::committed_notices(&dirs.data_dir().join("agent-attention.sqlite3")) {
+    match Journal::committed_notices(&dirs.data_dir().join(FILE_NAME)) {
         Ok(notices) => combine_committed_notices(&mut published, notices),
         Err(error) => {
             tracing::debug!(%error, "could not read the committed attention journal");
@@ -2028,7 +2035,7 @@ fn session_settlement_admitted(shared: &Weak<Shared>, event: &Event) -> bool {
     };
     shared.upgrade().is_some_and(|shared| {
         let pending = shared.pending.lock().unwrap_or_else(|p| p.into_inner());
-        pending.started_turns.contains(&session)
+        pending.started_turns.contains(&session) && !is_saved_request(event)
             || pending
                 .cleared_waiting
                 .iter()
@@ -2471,8 +2478,10 @@ impl JournalTestBridge {
     }
 }
 
+pub(super) const FILE_NAME: &str = "agent-attention.sqlite3";
+
 fn journal_path() -> Option<PathBuf> {
-    crate::instance::project_dirs().map(|dirs| dirs.data_dir().join("agent-attention.sqlite3"))
+    crate::instance::project_dirs().map(|dirs| dirs.data_dir().join(FILE_NAME))
 }
 
 async fn run(
