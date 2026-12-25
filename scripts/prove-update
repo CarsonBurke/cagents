@@ -789,6 +789,7 @@ class OtherChats:
 
 
 class Proof(torture.TortureRun):
+    include_extra_providers = False  # OtherChats manages non-Claude providers separately here.
     patience = 30.0  # for a switch, in seconds
     asks_itself = True  # for the switch, rather than through a command
 
