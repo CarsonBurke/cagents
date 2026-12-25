@@ -133,6 +133,16 @@ impl Startup {
     pub fn placed(&self, settings: iced::window::Settings) -> iced::window::Settings {
         WindowFrame::of(self.window_view.as_ref()).placed(settings)
     }
+
+    /// Holds database writes until the taking-over window presents its first
+    /// frame, so a withdrawn or failed hand-over leaves the lent store
+    /// untouched.
+    pub fn hold_session_writes(&self) -> Option<cagents_window_store::session::WriteHold> {
+        self.bootstrap
+            .session
+            .as_ref()
+            .map(SessionRuntime::hold_writes)
+    }
 }
 
 impl Startup {

@@ -1126,6 +1126,11 @@ fn open(
     // Outlives the application, which writes to the window's stores as it ends.
     let hold = std::sync::Arc::new(hold);
     let host = words.as_ref().map(|words| words.speaker.clone());
+    let release_writes = std::cell::RefCell::new(if takes_over && host.is_some() {
+        restored.hold_session_writes()
+    } else {
+        None
+    });
     if cagents_ui::app::window_of(&facts).is_some_and(|window| !window.focused) {
         iced::window::open_in_background();
     }
@@ -1203,10 +1208,16 @@ fn open(
                 iced::window::Mode::Windowed
             };
             let (window, open) = iced::window::open(window_settings);
+            let release_writes = release_writes.borrow_mut().take();
             if let Some(host) = host.clone() {
                 iced::runtime::frame::after_next(window, move || {
                     let _ = host.say(Word::Show);
+                    if let Some(release) = release_writes {
+                        release.release();
+                    }
                 });
+            } else if let Some(release) = release_writes {
+                release.release();
             }
             let open = if takes_over {
                 open.then(move |window| {
