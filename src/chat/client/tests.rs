@@ -2186,6 +2186,7 @@ fn a_lost_codex_resume_reply_attaches_its_allocated_listener() {
             saved.clone(),
             &mut None,
             &mut None,
+            &mut false,
             Intent::RetryStart,
             Capabilities::default(),
             None,
@@ -2413,6 +2414,7 @@ fn resume_stranded_exchange(
         source,
         &mut None,
         &mut resumed,
+        &mut false,
         Intent::Restore,
         Capabilities::default(),
         None,
@@ -3451,6 +3453,7 @@ fn explicit_retry_classifies_exact_history_reader_and_live_successor() {
             source,
             &mut None,
             &mut None,
+            &mut false,
             Intent::RetryStart,
             Capabilities::default(),
             origin.as_ref(),
@@ -3567,6 +3570,7 @@ fn negotiate_with_restore_intent(
         session,
         &mut recovery,
         &mut None,
+        &mut false,
         intent,
         Capabilities::only(ipc::named::ResolveExistingChat::CAPABILITY),
         None,
@@ -4056,6 +4060,7 @@ fn recovery_restore_keeps_exact_live_and_issued_history_attachments() {
         same_owner.clone(),
         &mut None,
         &mut None,
+        &mut false,
         Intent::RestoreExisting,
         Capabilities::only(ipc::named::ResolveExistingChat::CAPABILITY),
         None,
@@ -4134,6 +4139,7 @@ fn ordinary_restore_stops_if_sending_the_upgrade_lookup_fails() {
         saved,
         &mut None,
         &mut None,
+        &mut false,
         Intent::Restore,
         Capabilities::default(),
         None,
@@ -4383,6 +4389,7 @@ fn parked_codex_retry_prepares_the_exact_saved_pane_or_managed_chat() {
         assert!(recovery.validate());
         assert_eq!(recovery.source(), &source);
         assert_eq!(recovery.replacement(), &reopened);
+        assert!(handle.provider_ended());
         worker.join().unwrap();
     }
 }
@@ -4606,6 +4613,7 @@ fn a_restarted_daemon_still_resumes_the_conversation_a_card_was_showing() {
         omp_card(Some(CONVERSATION), Some(live.clone())),
         &mut None,
         &mut None,
+        &mut false,
         Intent::Restore,
         Capabilities::default(),
         None,
@@ -9060,6 +9068,7 @@ fn retained_claude_pre_id_restore_records_authenticated_writer_lineage() {
         })
         .unwrap();
         assert_eq!(handle.upgrade_recovery(), Some(&(source, resolved)));
+        assert!(!handle.provider_ended(), "it runs on in its helper");
     }
 }
 #[test]

@@ -22478,6 +22478,26 @@ fn a_resumed_successor_replaces_its_card_only_after_the_store_commits_it() {
             competing.proof = successor.proof.clone();
             store.rebind_chat_resume(card, &source, &competing).unwrap();
         }
+        // An earlier window had sent this, and closed before its chat showed it.
+        let sent = chat::DeliveryKey::new_v4();
+        if outcome == "committed" {
+            app.cards.insert(card, CardRuntime::Loading);
+            app.chat_ui.unconfirmed.insert(
+                card,
+                vec![crate::model::UnconfirmedMessage {
+                    text: "Leave the docs alone".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Send,
+                    sending: crate::model::MessageSending {
+                        key: sent,
+                        service: None,
+                        lost: false,
+                    },
+                    distinct: false,
+                    earlier: Vec::new(),
+                }],
+            );
+        }
         let target = chat_runtime_attempt(&app, card);
         let task = app.update(Message::ChatUi(Action::Ready(
             target,
@@ -22507,6 +22527,14 @@ fn a_resumed_successor_replaces_its_card_only_after_the_store_commits_it() {
                 );
                 assert_eq!(stored(&app).kind, CardKind::Chat(successor.clone()));
                 assert!(app.chat_ui.retiring.iter().all(|t| t.card != card));
+                // What took the message is gone, whatever the daemon noted.
+                let target = chat_runtime(&app, card).target;
+                drop(app.update(Message::ChatUi(Action::UnconfirmedBecame(
+                    target,
+                    vec![(sent, chat::sent::Became::Taken)],
+                ))));
+                let unconfirmed = chat_runtime(&app, card).commands.find_unconfirmed(sent);
+                assert!(unconfirmed.expect("it stays not confirmed").outgoing.lost);
             }
             "refused" => {
                 assert_eq!(

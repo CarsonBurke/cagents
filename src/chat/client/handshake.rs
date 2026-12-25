@@ -672,6 +672,7 @@ pub(super) fn restore(
     mut session: Session,
     upgrade_recovery: &mut Option<(Session, Session)>,
     resumed_from: &mut Option<Session>,
+    provider_ended: &mut bool,
     intent: Intent,
     capabilities: Capabilities,
     resume_origin: Option<&ipc::PaneResumeOrigin>,
@@ -710,6 +711,7 @@ pub(super) fn restore(
             // An older daemon's generic preparation can allocate a different
             // successor. Ask to reopen only when this daemon proved the stop.
             Err(failure) if failure.recovery == crate::chat::Recovery::DaemonLost => {
+                *provider_ended = true;
                 match startup_request(
                     stream,
                     codec,
@@ -925,7 +927,10 @@ pub(super) fn restore(
             // A daemon an installer stopped and restarted never wrote an
             // upgrade checkpoint, which is the ordinary case after an
             // application update rather than a reason to give up.
-            Err(message) => refusal = Some(message),
+            Err(failure) => {
+                *provider_ended = failure.recovery == crate::chat::Recovery::DaemonLost;
+                refusal = Some(failure);
+            }
         }
     }
     if crate::upgrade::floor::load().is_ok_and(|ledger| ledger.resume_source(&session).is_some()) {

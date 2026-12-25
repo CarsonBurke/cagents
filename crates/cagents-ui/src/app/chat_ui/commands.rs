@@ -1606,8 +1606,9 @@ impl Commands {
     /// it where it never arrived, and never can: it is the reader's again.
     /// A copy of one that may have arrived gives way to that one instead.
     /// One whose provider ended, or that was sent before the computer
-    /// restarted, which now runs as `boot`, went down with what took it, unless the conversation shows it: the daemon
-    /// knows no more, even where its own record was cut short.
+    /// restarted, which now runs as `boot`, went down with what took it,
+    /// unless the conversation shows it: the daemon knows no more, even where
+    /// its own record was cut short.
     pub(super) fn became(
         &mut self,
         key: chat::DeliveryKey,
