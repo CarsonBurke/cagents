@@ -41,6 +41,18 @@ pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectRes
     if handle.native_exit_pending() {
         return None;
     }
+    // It would start in the mode it last confirmed, which can allow more than
+    // one the person chose since, or one an account move still owes it.
+    if !handle.stopped_mode_settled()
+        || source
+            .launch
+            .session_id
+            .as_deref()
+            .and_then(|conversation| state.services.owed_modes().get(conversation))
+            .is_some_and(|owed| handle.permission_mode() != Some(owed))
+    {
+        return None;
+    }
     let permission_mode = match provider {
         // Restarted into another mode, it can stop before it confirms that
         // mode, and only the last confirmed one is the person's to go on with.
@@ -93,10 +105,12 @@ pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectRes
 pub(in crate::host) enum CrashResume {
     Ready,
     /// It was already started again after it stopped, and hasn't finished a
-    /// turn since. Only a person asking for it starts it once more.
+    /// turn since. Only the person starts it once more, not a message and not
+    /// an agent that resumes one of its own.
     Repeated,
-    /// Messages were still queued with it. A window that shows the chat takes
-    /// them back for the person before it asks; nothing else does.
+    /// Messages were still queued with it. A window that shows the chat has
+    /// them, and gives them back to the person once it runs again. Nothing
+    /// else could, so nothing else starts it.
     Queued,
 }
 

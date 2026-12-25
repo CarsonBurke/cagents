@@ -980,6 +980,18 @@ fn a_crashed_acp_chat_resumes_in_place_without_repeating_its_message() {
                 execution_environment: Default::default(),
             })
         };
+        // A mode an account move still owes it isn't the one it would get.
+        let conversation = source.launch.session_id.as_deref().unwrap();
+        let owe = |owed| super::super::owed_modes::owe(&host, conversation, owed).unwrap();
+        owe(Some("default"));
+        assert_eq!(crate::host::chat::crash_resume(&host, &source), None);
+        assert!(resume().is_err());
+        assert_eq!(loads(&state), loaded);
+        owe(None);
+        assert_eq!(
+            crate::host::chat::crash_resume(&host, &source),
+            Some(crate::host::chat::CrashResume::Ready)
+        );
         assert!(
             request(ClientRequest::ChatStart {
                 session: source.clone(),
@@ -1008,6 +1020,126 @@ fn a_crashed_acp_chat_resumes_in_place_without_repeating_its_message() {
         );
         assert_eq!(loads(&state), loaded + 1);
         assert_eq!(prompts_with(&state, "hold this thought"), 1);
+        request(ClientRequest::ChatClose { chat_id: id }).unwrap();
+    }
+}
+
+/// A provider that dies before it takes up the mode the person chose last
+/// isn't started again in the wider one it had.
+#[test]
+fn a_crash_before_a_chosen_mode_is_confirmed_does_not_resume() {
+    if isolated("host::agent_execution::tests::acp_mode::a_crash_before_a_chosen_mode_is_confirmed_does_not_resume").is_some() {
+        return;
+    }
+    let (host, _, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    std::fs::create_dir_all(root.join("home/.gemini/antigravity-cli")).unwrap();
+    for (provider, program, had, chosen, sent) in [
+        // Antigravity leaves this mode only in a new process, once its turn ends.
+        (
+            Provider::Antigravity,
+            "agy",
+            chat::ANTIGRAVITY_BYPASS,
+            "plan",
+            None,
+        ),
+        (Provider::Antigravity, "agy", "auto", "plan", Some("plan")),
+        (
+            Provider::Muse,
+            "muse",
+            "auto",
+            "manual",
+            Some("promptUnmatched"),
+        ),
+    ] {
+        let state = install_fixture_provider(root, program, program);
+        let held = state.join("hold-mode");
+        let _ = std::fs::remove_file(&held);
+        let session = chat::fresh_session(
+            provider,
+            TerminalId::new(),
+            root.join("project"),
+            &crate::account::Account::system(provider),
+        )
+        .unwrap();
+        let id = session.id;
+        let request = |request| crate::host::chat::process(&host, 17, request);
+        let command = |command| {
+            request(ClientRequest::ChatCommand {
+                chat_id: id,
+                command,
+            })
+            .unwrap();
+        };
+        let say = |text: &str| {
+            command(Command::Prompt {
+                text: text.into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Send,
+            });
+        };
+        let choose = |mode: &str| command(Command::SetPermissionMode { mode: mode.into() });
+        request(ClientRequest::ChatStart {
+            session,
+            source: None,
+            terminate_source: false,
+            execution_environment: Default::default(),
+        })
+        .unwrap();
+        let handle = host.lock().unwrap().chats[&id].handle();
+        eventually(|| handle.is_ready(), "the provider did not open");
+        say("Record an opening turn");
+        eventually(
+            || handle.is_idle() && handle.finished_at().is_some(),
+            "the opening turn did not finish",
+        );
+        choose(had);
+        eventually(
+            || handle.is_ready() && handle.permission_mode().as_deref() == Some(had),
+            "the provider did not take the wider mode",
+        );
+        let thought = format!("hold this {had} thought");
+        if sent.is_none() {
+            say(&thought);
+            eventually(
+                || prompts_with(&state, &thought) == 1,
+                "the provider did not take the message",
+            );
+        }
+        std::fs::write(&held, "").unwrap();
+        let asked = || {
+            frames(&state)
+                .iter()
+                .filter(|frame| {
+                    sent.is_some()
+                        && (frame["params"]["value"].as_str() == sent
+                            || frame["params"]["modeId"].as_str() == sent)
+                })
+                .count()
+        };
+        let before = asked();
+        choose(chosen);
+        if sent.is_some() {
+            eventually(|| asked() > before, "the provider was not asked");
+        }
+        assert_eq!(handle.permission_mode().as_deref(), Some(had));
+        crash(&handle);
+        std::fs::remove_file(&held).unwrap();
+
+        let loaded = loads(&state);
+        let source = host.lock().unwrap().chats[&id].current_session();
+        assert!(source.launch.session_id.is_some());
+        assert_eq!(crate::host::chat::crash_resume(&host, &source), None);
+        assert!(
+            request(ClientRequest::ChatResumeDirect {
+                source,
+                execution_environment: Default::default(),
+            })
+            .is_err(),
+            "{program} was started again in {had}"
+        );
+        assert_eq!(loads(&state), loaded);
         request(ClientRequest::ChatClose { chat_id: id }).unwrap();
     }
 }
@@ -1093,6 +1225,24 @@ fn a_message_reopens_a_crashed_agent_once_until_it_finishes_a_turn() {
     );
     assert_eq!(loads(&provider), loaded + 1);
     assert_eq!(prompts_with(&provider, "Carry on by yourself"), 0);
+
+    // Nor does the session that owns the agent start it once more.
+    let stopped = host.lock().unwrap().chats[&source.id].current_session();
+    let owner = Origin::Child {
+        parent: Lineage(TerminalId::new()),
+    };
+    let refused = crate::host::agent_execution::resume::reopen(
+        &host,
+        &stopped,
+        crate::host::agent_execution::resume::Basis::Explicit(&owner),
+    )
+    .err()
+    .unwrap();
+    assert!(
+        refused.contains("stopped again before it finished a turn"),
+        "{refused}"
+    );
+    assert_eq!(loads(&provider), loaded + 1);
 
     // An attempt that fails to open doesn't make up for the crash.
     let resume =

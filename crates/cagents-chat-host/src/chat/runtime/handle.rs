@@ -1380,6 +1380,15 @@ impl Handle {
         }
     }
 
+    /// Whether a stopped provider had answered every permission mode the
+    /// person chose, so the mode it last reported is the one to go on in.
+    pub fn stopped_mode_settled(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => local.stopped_mode_settled(),
+            Owner::Remote(_) => false,
+        }
+    }
+
     /// What a stopped provider had queued, as it last said.
     pub fn stopped_queue(&self) -> Vec<super::super::QueuedMessage> {
         match &self.0 {
