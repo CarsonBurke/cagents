@@ -87,7 +87,8 @@ class GitHub:
         return json.loads(answer.stdout)
 
     def newest(self, lane, branch):
-        """The newest artifact for LANE that a push to BRANCH left. A fork can name a
+        """The newest artifact for LANE that a run of BRANCH left which nobody asked for:
+        a push started it, or another workflow's run that a push did. A fork can name a
         branch and an artifact like ours, so the run itself has to say what it was."""
         listed = self.read(f"actions/artifacts?per_page=20&name={artifact_name(lane, self.workflow)}")["artifacts"]
         for artifact in sorted(listed, key=lambda one: one["created_at"], reverse=True):
@@ -95,7 +96,7 @@ class GitHub:
             if artifact["expired"] or of.get("head_branch") != branch or of.get("head_repository_id") != of.get("repository_id"):
                 continue
             run = self.read(f"actions/runs/{of['id']}")
-            if run["event"] == "push" and run["path"].partition("@")[0] == self.workflow:
+            if run["event"] in ("push", "workflow_run") and run["path"].partition("@")[0] == self.workflow:
                 return artifact
         raise Cold(f"no run of {branch} left any output for this lane")
 

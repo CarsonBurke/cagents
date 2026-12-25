@@ -52,18 +52,23 @@ WORKFLOWS = {
     ".github/workflows/script-contracts-more.yml": "Script contracts, more",
     ".github/workflows/mobile.yml": "Mobile app",
     ".github/workflows/pages.yml": "Deploy website to GitHub Pages",
+    ".github/workflows/macos.yml": "macOS behavior",
 }
 TITLES = {path: f"Main GitHub sentinel: {name} failed" for path, name in WORKFLOWS.items()}
 QUIET_TITLE = "Main GitHub sentinel: no word on main"
 RUST, COMPILES = ".github/workflows/rust.yml", ".github/workflows/rust-compile.yml"
 # What a job of theirs is called before its lane.
 LANE_JOBS = {RUST: "Rust ", COMPILES: "Compile "}
-# Whose runs on main count when started by hand or by a release as well as by a
-# push: each builds and deploys main as it then is.
-DISPATCHED = {".github/workflows/pages.yml"}
+# What starts the runs on main that count, where that isn't a push alone. The
+# website's and the Mac's are of main as it then is: the website's also by hand
+# or for a release, and the Mac's each night or by hand. `Rust compile` starts
+# Rust's at the commit it compiled; a push did before that.
+EVENTS = {RUST: ("push", "workflow_run"),
+          ".github/workflows/pages.yml": ("push", "workflow_dispatch"),
+          ".github/workflows/macos.yml": ("schedule", "workflow_dispatch")}
 # The steps of its jobs that fail for the code, when no log says why.
 CODE_STEPS = {"Build and lint", "Test", "Check and lint every target", "Check the executable as it ships"}
-# The files a push may change without a Rust run, as its workflow has them.
+# The files a push may change without a Rust run, as `Rust compile` has them.
 RUST_IGNORES = ("docs/**.md", "website/**", "mobile/**")
 # How many of its runs are remembered.
 RUST_KEPT = 200
@@ -267,7 +272,7 @@ def step_lines(lines):
             # A suite whose tests passed says on the next line why it failed.
             if index + 1 < len(lines) and lines[index + 1].startswith(f"{suite[1]} reads "):
                 found.append(f"  {lines[index + 1]}")
-    return (found or tests or node_lines(lines) or [line for line in lines if ERROR.match(line)]
+    return (found or tests or node_lines(lines) or [line for line in lines if ERROR.match(line) or FAILED_RUST_TEST.match(line)]
             or [line for line in lines if line.strip()][-LINES_SHOWN:])
 
 
@@ -482,10 +487,17 @@ def judge(checkout, repository, run, before, logs):
     return entry | failure(checkout, repository, run, fetch(jobs_of(repository, run))["jobs"], before, logs)
 
 
+def tested(run):
+    """RUN with the commit it tests. GitHub lists a Rust run that `Rust compile`
+    started at main's newest commit, and its title has the one that compiled."""
+    if run["path"] == RUST and run["event"] == "workflow_run" and (at := re.fullmatch(r"Rust at ([0-9a-f]{40})", run["display_title"])):
+        return run | {"head_sha": at[1]}
+    return run
+
+
 def on_main(repository, runs, path):
     """The RUNS of main's own workflow at PATH: a branch can hold any version of one."""
-    events = ("push", "workflow_dispatch") if path in DISPATCHED else ("push",)
-    return [run for run in runs if run["path"] == path and run["event"] in events and run["head_branch"] == "main"
+    return [run for run in runs if run["path"] == path and run["event"] in EVENTS.get(path, ("push",)) and run["head_branch"] == "main"
             and (run.get("head_repository") or {}).get("full_name") == repository]
 
 
@@ -496,9 +508,11 @@ def note_rust(repository, runs, noted):
         # says nothing.
         result = ("running" if run["status"] == "in_progress" else
                   {"success": "success", **dict.fromkeys(FAILED, "failure")}.get(run["conclusion"]))
-        if result:
+        # A commit has another run once `Rust compile` ran again there.
+        number = noted.get(run["head_sha"], {}).get("number", 0)
+        if result and run["run_number"] >= number:
             noted[run["head_sha"]] = {"number": run["run_number"], "result": result}
-        elif run["status"] == "completed":
+        elif run["status"] == "completed" and run["run_number"] == number:
             noted.pop(run["head_sha"], None)
     return dict(sorted(noted.items(), key=lambda item: item[1]["number"])[-RUST_KEPT:])
 
@@ -523,7 +537,7 @@ def ended_since(repository, runs, going):
         if status == 404:
             going.remove(number)
         elif status == 200 and (run := json.loads(body))["status"] == "completed":
-            found.append(run)
+            found.append(tested(run))
     return found
 
 
@@ -710,7 +724,7 @@ def read(checkout, directory, repository, not_before=0):
         status, headers, body = ask(f"repos/{repository}/actions/runs?branch=main&per_page=100",
                                     *unless_still(state.get("etag")))
         if status == 200:
-            listed, going = json.loads(body)["workflow_runs"], state.setdefault("going", [])
+            listed, going = [tested(run) for run in json.loads(body)["workflow_runs"]], state.setdefault("going", [])
             runs = listed + ended_since(repository, listed, going)
             going += [run["id"] for workflow in WORKFLOWS for run in on_main(repository, runs, workflow)
                       if run["status"] != "completed" and run["id"] not in going]
