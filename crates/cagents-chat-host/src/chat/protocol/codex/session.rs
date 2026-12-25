@@ -1185,6 +1185,7 @@ impl Codex {
         self.queue_inputs.clear();
         self.queue_cursors.clear();
         self.queue_stale = false;
+        self.queue_empty = false;
         self.call(
             step,
             "thread/queue/list",
@@ -1415,6 +1416,7 @@ impl Codex {
         } else if self.queue_stale {
             self.read_queue(step)?;
         } else {
+            self.queue_empty = self.queue_listing.is_empty();
             self.submissions
                 .listed(std::mem::take(&mut self.queue_inputs));
             step.events

@@ -991,6 +991,18 @@ pub trait Adapter: Send {
         StoppedContinuity::None
     }
 
+    /// The permission mode the person last chose, where the provider hasn't
+    /// shown it. It may have taken it all the same.
+    fn unanswered_permission_mode(&self) -> Option<String> {
+        None
+    }
+
+    /// Whether the provider may begin work by itself as soon as the
+    /// conversation is opened again, or could for all that is known.
+    fn may_begin_by_itself(&self) -> bool {
+        false
+    }
+
     /// Maintain the saved receipt for a turn whose outcome the provider
     /// could not confirm. An idle unknown outcome supplies its finish time.
     fn maintain_turn_outcome(&mut self, _unknown: Option<super::UnknownTurnOutcome>) {}
