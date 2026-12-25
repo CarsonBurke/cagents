@@ -357,7 +357,13 @@ impl Cagents {
                 None => Task::none(),
             },
             ImageCommand::OpenExternally => match resolved.external {
-                Some(external) => self.open_image_externally(external),
+                Some(external) => {
+                    let asker = match image {
+                        ImageRef::Viewer(host, _) => host.card(),
+                        ImageRef::Transcript(target, _) => Some(target.card),
+                    };
+                    self.open_image_externally(external, asker)
+                }
                 None => Task::none(),
             },
         }

@@ -12405,6 +12405,12 @@ fn retained_channel_close_accepts_its_projected_retirement_before_the_receipt() 
                 drop(app.reconcile_shared_views());
             }
             assert!(
+                app.channel_ui.is_deleting(source),
+                "the registry has yet to answer"
+            );
+            let deleted = test_server::channel_deleted(&app.workspace_model, source);
+            drop(app.apply_workspace_model_update(deleted));
+            assert!(
                 !app.durable
                     .channels
                     .iter()
@@ -12434,6 +12440,96 @@ fn retained_channel_close_accepts_its_projected_retirement_before_the_receipt() 
             drop(close); // No provider request is polled by this ordering fixture.
         }
     }
+}
+
+/// The registry refuses to delete a channel while it holds a session it could
+/// not restore. The channel and its panes stay as they were, the window says
+/// why, and trying again deletes them once the registry agrees.
+#[test]
+fn a_channel_the_registry_refuses_to_delete_stays_with_its_panes() {
+    let (mut app, source, _, pane) = channel_move_fixture();
+    let (tx, rx) = test_model_channel();
+    app.workspace_model_tx = tx;
+    let here = |app: &Cagents| {
+        app.durable
+            .channels
+            .iter()
+            .any(|channel| channel.id == source && channel.cards.contains(&pane.id))
+    };
+    let asked = || {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|edit| matches!(edit, ModelEdit::DeleteChannel { id } if *id == source))
+            .collect::<Vec<_>>()
+    };
+
+    drop(app.delete_channel(source));
+    assert!(app.channel_ui.is_deleting(source) && here(&app));
+    let mut deletions = asked();
+    assert_eq!(deletions.len(), 1);
+    app.card_state_mut(pane.id).unwrap().width_fraction = 0.68;
+    app.persist();
+    assert!(
+        rx.try_recv().is_err(),
+        "a channel being deleted is withheld"
+    );
+    let reason = "Fixture holds a session it could not restore";
+    let refusal = test_server::refused(deletions.remove(0), reason);
+    assert_eq!(refusal.len(), 1, "the refusal is the one answer");
+    for update in refusal {
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(update))));
+    }
+    assert!(!app.channel_ui.is_deleting(source) && !app.channel_ui.was_deleted(source));
+    assert!(here(&app));
+    assert!(app.card_state(pane.id).unwrap().existence.is_open());
+    assert!(
+        app.status
+            .iter()
+            .chain(app.notices.recent().map(|entry| &entry.notice))
+            .any(|notice| notice.message.starts_with("Could not delete"))
+    );
+    assert!(
+        std::iter::from_fn(|| rx.try_recv().ok()).any(|edit| matches!(edit,
+            ModelEdit::ChangeView { scope, change, .. }
+                if scope == Scope::Channel(source) && change.pane_id() == pane.id)),
+        "what changed meanwhile is published"
+    );
+
+    drop(app.handle_channel_ui(super::super::channel_ui::Action::RetryFailed(source)));
+    assert_eq!(asked().len(), 1);
+    let deleted = test_server::channel_deleted(&app.workspace_model, source);
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(deleted))));
+    assert!(!here(&app) && app.channel_ui.was_deleted(source));
+    assert!(!app.card_state(pane.id).unwrap().existence.is_open());
+    assert_eq!(asked(), [], "the registry is not asked again");
+}
+
+/// Someone moves a pane out of a channel while the registry is still to
+/// answer this window's deletion of it. The pane is no longer the channel's.
+#[test]
+fn a_pane_moved_out_of_a_channel_being_deleted_stays_open() {
+    let (mut app, source, destination, pane) = channel_move_fixture();
+    let (tx, _rx) = test_model_channel();
+    app.workspace_model_tx = tx;
+    drop(app.delete_channel(source));
+    assert!(app.channel_ui.is_deleting(source));
+    views::transfer(
+        &mut app.workspace_model.views,
+        &Scope::Channel(source),
+        pane.id,
+        &Scope::Channel(destination),
+        None,
+    )
+    .unwrap();
+    let deleted = test_server::channel_deleted(&app.workspace_model, source);
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(deleted))));
+    assert!(app.channel_ui.was_deleted(source));
+    assert!(app.card_state(pane.id).unwrap().existence.is_open());
+    assert!(
+        app.durable
+            .channels
+            .iter()
+            .any(|channel| channel.id == destination && channel.cards.contains(&pane.id))
+    );
 }
 
 #[test]

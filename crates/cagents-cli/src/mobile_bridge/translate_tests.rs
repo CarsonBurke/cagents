@@ -210,6 +210,58 @@ fn an_expired_claude_login_says_where_to_sign_in_without_terminal_commands() {
 }
 
 #[test]
+fn a_claude_failure_reads_the_same_in_its_item_and_the_error() {
+    use cagents::agent::Provider;
+    let shown = |code: &str, words: &str| {
+        let mut said = text("failed", words);
+        assert!(chat::failure::mark_provider_error(
+            Provider::Claude,
+            &mut said
+        ));
+        let mut mirror = Mirror::new(Provider::Claude, place(), true);
+        // The item comes first; the publication with the error shares it.
+        let before = snapshot(vec![said]);
+        mirror.update("s", &before, true).unwrap();
+        let mut failed = before.clone();
+        failed.generation += 1;
+        failed.error = Some(chat::failure::claude_error_report(code, words));
+        let update = mirror.update("s", &failed, false).unwrap();
+        // A phone that starts following now is told the same.
+        let whole = mirror.update("s", &failed, true).unwrap();
+        let api::ItemBody::Delivery { body, .. } = &whole.items[0].body else {
+            panic!("a report")
+        };
+        assert_eq!(update.state.error, whole.state.error);
+        (body.clone(), whole.state.error.unwrap(), update.items.len())
+    };
+    let limit = "You've hit your limit";
+    assert_eq!(
+        shown("rate_limit", limit),
+        (limit.into(), limit.into(), 0),
+        "the code isn't for reading"
+    );
+    // Only the code says that this key came from the environment, or that
+    // these words refuse a login at all.
+    for (code, words, summary) in [
+        (
+            "authentication_failed",
+            "Something new about this login",
+            "Claude sign-in is no longer valid.",
+        ),
+        (
+            "external_authentication_failed",
+            "Failed to authenticate. API Error: 401 Invalid authentication credentials",
+            "Claude refused the key or token it was given.",
+        ),
+    ] {
+        let (body, error, sent) = shown(code, words);
+        assert_eq!(body, summary);
+        assert!(error.starts_with(summary), "{error}");
+        assert_eq!(sent, 1, "the item is worded again");
+    }
+}
+
+#[test]
 fn a_codex_failure_is_told_without_the_code_above_its_words() {
     use cagents::agent::Provider;
     let words = "Your workspace is out of credits. Add credits to continue.";

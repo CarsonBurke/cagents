@@ -111,7 +111,7 @@ impl StartupTrouble {
                 "cagents needs some disk space to open",
                 cagents::terminal_ipc::DISK_FULL.to_owned(),
                 vec![
-                    "Your projects, chats and drafts are kept, and open again once there is space.",
+                    "Everything saved so far is kept, and opens again once there is space.",
                 ],
             ),
             Self::UpdateInterrupted => (
@@ -806,6 +806,7 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         #[cfg(target_os = "linux")]
         if !first_frame_probe {
             *gpu_wake.borrow_mut() = cagents_ui::gpu_wake::start();
+            cagents_ui::window_scope::start();
         }
         // The installed fonts can be read during the daemon check and the
         // workspace read. The application waits for this before it shapes any
@@ -856,7 +857,11 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         if let Err(error) = cagents_ui_kit::window_system::lose_graphics_on_signal() {
             tracing::warn!(%error, "SIGUSR2 won't take the graphics device away");
         }
-        let restored = cagents_ui::app::Cagents::load_startup(first_frame_probe)?;
+        // Where only a window that is saved already may open, as while an
+        // update is undone, its files stay as they are.
+        let repair = !first_frame_probe
+            && restore_policy != cagents::instance::WindowRestorePolicy::ExistingOnly;
+        let restored = cagents_ui::app::Cagents::load_startup(first_frame_probe, repair)?;
         cagents_ui_kit::ui_trace::startup("workspace read");
         Ok((lease, (listener, activation_rx), restored, termination))
     })();

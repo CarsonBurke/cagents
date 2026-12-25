@@ -143,6 +143,9 @@ class LandTests(unittest.TestCase):
         sleeper = patch.object(land, "sleep", self.sleeps.append)
         sleeper.start()
         self.addCleanup(sleeper.stop)
+        reader = patch.object(land, "SENTINEL_READER", self.repo / "scripts/gh-test-sentinel")
+        reader.start()
+        self.addCleanup(reader.stop)
 
         self.git(self.root, "init", "-q", "--bare", "-b", "main", str(self.origin))
         self.git(self.root, "clone", "-q", str(self.origin), str(self.repo))
@@ -1012,6 +1015,27 @@ unittest.main()
                          "someone else's push")
         self.assertIsNone(self.merged())
 
+    def test_what_main_adds_while_it_is_merged_in_is_not_taken_back(self):
+        self.advance_main("unrelated.txt", "x\n")
+        merged_in = self.git(self.origin, "rev-parse", "refs/heads/main")
+        original = land.merged_tree
+
+        def moved_meanwhile(*args):
+            # Another worktree fetches a newer main once the merge's tree is made.
+            tree = original(*args)
+            if not (self.root / "other/added.txt").exists():
+                self.advance_main("added.txt", "added\n")
+                self.git(self.repo, "fetch", "-q", "origin")
+            return tree
+
+        with patch.object(land, "merged_tree", moved_meanwhile):
+            self.assertEqual(self.run_land("--update"), 0, self.output)
+        head = self.merged()["sha"]
+        landed = self.git(self.origin, "merge-tree", "--write-tree", "refs/heads/main", head)
+        self.assertEqual(self.git(self.origin, "ls-tree", "--name-only", landed, "added.txt", "unrelated.txt"),
+                         "added.txt\nunrelated.txt")
+        self.assertEqual(self.git(self.origin, "rev-parse", f"{head}^2"), merged_in)
+
     def states(self, *answers):
         (self.root / "states.json").write_text(json.dumps(answers))
 
@@ -1362,6 +1386,60 @@ unittest.main()
         self.assertIn("main does not compile on GitHub in the host lane at dddddddddddd (#9098)", self.output)
         self.assertIsNone(self.merged())
         self.pr(body="Repairs #9098")
+        self.assertEqual(self.run_land(), 0, self.output)
+
+    def adds_a_method(self, main_adds, pr_adds, types="struct Chat;\n"):
+        """Main and the PR each add a file to a crate that defines TYPES."""
+        def add(name, text):
+            (self.repo / "crates/ui/src").mkdir(parents=True, exist_ok=True)
+            (self.repo / "crates/ui/src" / name).write_text(text)
+        self.git(self.repo, "switch", "-q", "main")
+        add("lib.rs", types)
+        self.commit("feat: add a crate")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "switch", "-q", "feature")
+        self.git(self.repo, "reset", "-q", "--hard", "main")
+        add("ask.rs", pr_adds)
+        self.commit("feat: ask")
+        self.git(self.repo, "push", "-q", "--force", "origin", "feature")
+        self.git(self.repo, "switch", "-q", "main")
+        add("open.rs", main_adds)
+        self.commit("feat: open")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "switch", "-q", "feature")
+
+    def test_a_method_that_main_gained_meanwhile_refuses_the_landing(self):
+        method = "impl Chat {\n    fn open_chat(&self) {}\n}\n"
+        self.adds_a_method(method, "// Asks.\n" + method)
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("`Chat::open_chat` at crates/ui/src/ask.rs:3 and crates/ui/src/open.rs:2", self.output)
+        self.assertIsNone(self.merged())
+        self.assertEqual(self.run_land("--allow-same-name"), 0, self.output)
+
+    def test_a_method_of_another_type_of_that_name_lands(self):
+        chat = "struct Chat;\n\nimpl Chat {\n    fn open_chat(&self) {}\n}\n"
+        self.adds_a_method(chat, chat, types="mod ask;\nmod open;\n")
+        self.assertEqual(self.run_land(), 0, self.output)
+
+    def test_a_method_for_another_system_lands(self):
+        method = "impl Chat {\n    fn open_chat(&self) {}\n}\n"
+        self.adds_a_method(method, method, types="#[cfg(unix)]\nmod ask;\n#[cfg(windows)]\nmod open;\nstruct Chat;\n")
+        self.assertEqual(self.run_land(), 0, self.output)
+
+    def test_a_file_git_takes_for_binary_is_read_too(self):
+        method = "impl Chat {\n    fn open_chat(&self) {}\n}\n"
+        self.adds_a_method(method + 'const END: &str = "\0";\n', method)
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("defines the same name twice", self.output)
+
+    def test_a_method_moved_to_another_file_lands(self):
+        method = "impl Chat {\n    fn open_chat(&self) {}\n}\n"
+        self.adds_a_method("fn unrelated() {}\n", method, types="struct Chat;\n\n" + method)
+        library = self.repo / "crates/ui/src/lib.rs"
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        library.write_text("struct Chat;\n")
+        self.commit("refactor: move it")
+        self.git(self.repo, "push", "-q", "origin", "feature")
         self.assertEqual(self.run_land(), 0, self.output)
 
     def test_an_unread_run_of_github_stops_no_landing(self):
@@ -1893,7 +1971,7 @@ unittest.main()
         orphan = self.git(self.repo, "commit-tree", tree, "-m", "unrelated history")
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            land.check_test_sentinel(self.repo, "o/r", 7, "", orphan)
+            land.check_test_sentinel(self.repo, "o/r", 7, "", orphan, self.git(self.repo, "rev-parse", "origin/main"))
         self.assertIn("no merge base", out.getvalue())
         self.assertEqual(self.sentinel_reads(), [])
 
@@ -1923,6 +2001,94 @@ unittest.main()
         self.cargo_feature("crates/host/src/lib.rs")
         self.assertEqual(self.run_land(), 0, self.output)
         self.assertNotIn("sentinel", self.output)
+
+    # ---- Main's version of the script ----------------------------------------
+
+    # Says how it was run, in place of landing anything.
+    SAYS = ("def main(argv=None, root=ROOT):\n"
+            "    print(json.dumps([sys.argv[1:], str(root), str(ROOT), os.environ.get(CHECKOUT)]), flush=True)\n"
+            "    {then}\n\n\n")
+
+    def mains_version(self, then="return 5"):
+        """Main gets this script changed to say how it was run, and the checkout keeps it as it is."""
+        for path in ("scripts", *land.BESIDE):
+            source, target = ROOT / path, self.repo / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if source.is_dir():
+                shutil.copytree(source, target, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
+            else:
+                shutil.copy2(source, target)
+        own = self.commit("feat: the script as it is here")
+        self.git(self.repo, "switch", "-q", "--detach")
+        script = self.repo / "scripts/land-pr"
+        head, entry = script.read_text().split("def terminated(")
+        script.write_text(f"{head}{self.SAYS.format(then=then)}def terminated({entry}")
+        self.commit("fix: change how it lands")
+        self.git(self.repo, "push", "-q", "origin", "HEAD:main")
+        self.git(self.repo, "switch", "-q", "--detach", own)
+
+    def run_script(self, *args, **environment):
+        result = subprocess.run([str(self.repo / "scripts/land-pr"), *args], capture_output=True, text=True,
+                                env={**os.environ, **environment})
+        self.output = result.stdout + result.stderr
+        said = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("[")]
+        return result.returncode, said
+
+    def test_an_older_copy_runs_mains_version_once_with_its_arguments_and_status(self):
+        self.mains_version()
+        arguments = ["7", "--during-hold", "a b", "--an-option-only-main-has"]
+        # A variable left from another run changes nothing.
+        for environment in ({}, {land.CHECKOUT: "/nowhere"}):
+            with self.subTest(environment=environment):
+                status, [[given, root, copy, marker]] = self.run_script(*arguments, **environment)
+                self.assertEqual((status, given, root, marker), (5, arguments, str(self.repo), None), self.output)
+                self.assertEqual(self.output.count("using main's version of this script"), 1)
+                self.assertEqual(Path(copy).parent, Path(land.TREE_DIRECTORY))
+                self.assertFalse(Path(copy).exists())
+
+    def test_mains_version_ends_by_a_signal_as_this_one_does_and_leaves_nothing(self):
+        self.mains_version("os.kill(os.getpid(), signal.SIGTERM); time.sleep(60)")
+        status, [[_, _, copy, _]] = self.run_script("7")
+        self.assertEqual(status, 128 + signal.SIGTERM, self.output)
+        self.assertFalse(Path(copy).exists())
+
+    def test_the_checkouts_version_runs_when_asked_for_the_same_or_main_is_out_of_reach(self):
+        self.mains_version()
+        held = land.REFUSED  # Where the version here stops, before it reads anything.
+        self.git(self.repo, "config", land.HOLD, "ui-build: broken")
+        self.assertEqual(self.run_script("7", "-R", "o/r", "--own-version"), (held, []), self.output)
+        self.assertNotIn("version", self.output)
+        self.git(self.repo, "remote", "set-url", "origin", str(self.root / "gone.git"))
+        self.assertEqual(self.run_script("7", "-R", "o/r"), (held, []), self.output)
+        self.assertIn("could not use main's version of this script, so using this checkout's: ", self.output)
+        self.git(self.repo, "remote", "set-url", "origin", str(self.origin))
+        # A main from before this one could be handed over to.
+        script = self.repo / "scripts/land-pr"
+        text = script.read_text()
+        script.write_text(text.replace("BESIDE", "NEEDED"))
+        self.commit("revert: run main's version")
+        self.git(self.repo, "push", "-q", "-f", "origin", "HEAD:main")
+        script.write_text(text)
+        self.assertEqual(self.run_script("7", "-R", "o/r"), (held, []), self.output)
+        self.assertIn("so using this checkout's: it can't run outside a checkout", self.output)
+        self.commit("feat: run it again")
+        self.git(self.repo, "push", "-q", "origin", "HEAD:main")
+        self.assertEqual(self.run_script("7", "-R", "o/r"), (held, []), self.output)
+        self.assertNotIn("version", self.output)
+
+    def test_mains_version_lands_a_pr_from_an_older_checkout(self):
+        self.mains_version()
+        script = self.repo / "scripts/land-pr"
+        script.write_text(script.read_text() + "# Newer.\n")
+        self.commit("fix: a newer version")
+        self.git(self.repo, "push", "-q", "-f", "origin", "HEAD:main")
+        self.git(self.repo, "switch", "-q", "-C", "feature", "HEAD~")
+        (self.repo / "more.txt").write_text("more\n")
+        self.commit("feat: add more")
+        self.git(self.repo, "push", "-q", "-f", "origin", "feature")
+        self.assertEqual(self.run_script("7", "-R", "o/r", "--dry-run"), (0, []), self.output)
+        self.assertIn("using main's version", self.output)
+        self.assertIn("dry run: would merge", self.output)
 
 
 if __name__ == "__main__":
