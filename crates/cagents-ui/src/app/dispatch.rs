@@ -1518,6 +1518,14 @@ impl Cagents {
                         let _ = request.response.send(format!("error: {reason}"));
                         return Task::none();
                     }
+                    // Asked before anything stops: from here on the background
+                    // service goes too, which holds up a change made just now.
+                    if let Some(lost) = self.unsent_changes_lost_by(LeavingBy::Update) {
+                        let _ = request.response.send(format!(
+                            "error: {lost} To update without that, close the window it was done in."
+                        ));
+                        return Task::none();
+                    }
                     // The update restarts every window from what is on disk.
                     self.update_ui.confirmation = None;
                     let drafts = self.flush_settings_drafts();
@@ -1708,6 +1716,7 @@ impl Cagents {
             }
             Message::CancelTransientWorkClose => {
                 self.dialogs.transient_work_close = None;
+                self.dialogs.update_losing_changes = None;
                 if self.dialogs.close_save_error.take().is_some() {
                     return self.focus_after_dialog();
                 }
@@ -1812,8 +1821,17 @@ impl Cagents {
                 let Some(window) = self.dialogs.transient_work_close.take() else {
                     return Task::none();
                 };
-                self.give_up_unsent_changes();
-                cosmic::task::message(Message::WindowCloseRequested(window))
+                let Some(update) = self.dialogs.update_losing_changes.take() else {
+                    self.give_up_unsent_changes(LeavingBy::Close);
+                    return cosmic::task::message(Message::WindowCloseRequested(window));
+                };
+                // Something may have begun since the question was asked.
+                if let Some(reason) = self.window_update_blocker() {
+                    self.status = Some(TransientNotice::warning(Raised::Asked, reason));
+                    return Task::none();
+                }
+                self.give_up_unsent_changes(LeavingBy::Update);
+                self.update_update_ui(update)
             }
             Message::ReturnToDeviceBeforeClose => {
                 if self.dialogs.transient_work_close.is_none() || !self.device_ui.dirty() {
