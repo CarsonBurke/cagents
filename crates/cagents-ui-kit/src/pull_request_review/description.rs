@@ -75,7 +75,7 @@ impl State {
     pub fn answer_id(&self) -> Option<&widget::Id> {
         let description = self.description.as_ref()?;
         let covered = self.is_submitting_review()
-            || (self.steward_menu == Some(self.generation) && self.offers_stewarding())
+            || self.more_menu_open()
             || self.existing_checkout_question().is_some();
         (self.shows_description() && self.can_write_comment() && !covered)
             .then_some(&description.answer)
@@ -267,21 +267,24 @@ impl State {
 
     /// Opens or folds every section, where the description shown has any.
     pub fn description_control(&self, modal_open: bool) -> Option<Element<'_, Action>> {
-        let description = self
-            .description
-            .as_ref()
-            .filter(|_| self.shows_description())?;
-        description.article.has_folds().then(|| {
-            let open = description.article.is_open();
-            let (icon, label) = if open {
-                (Icon::CollapseAll, "Collapse all sections")
-            } else {
-                (Icon::ExpandAll, "Expand all sections")
-            };
+        let open = self.sections_open()?;
+        let (icon, label) = sections_label(open);
+        Some(
             icon_button(icon, label)
                 .on_press_maybe((!modal_open).then_some(Action::SetDescriptionsOpen(!open)))
-                .into()
-        })
+                .into(),
+        )
+    }
+
+    /// Whether every section of the description shown is open, where it has
+    /// any that fold.
+    pub(super) fn sections_open(&self) -> Option<bool> {
+        let article = &self
+            .description
+            .as_ref()
+            .filter(|_| self.shows_description())?
+            .article;
+        article.has_folds().then(|| article.is_open())
     }
 
     /// The row above a review's files that leads to its description.
@@ -314,6 +317,16 @@ impl State {
                 .padding(design::with_vertical_rail(Padding::from([0.0, space::S])))
                 .into(),
         )
+    }
+}
+
+/// What pressing the control that turns every section does, by whether they
+/// are `open`.
+pub(super) fn sections_label(open: bool) -> (Icon, &'static str) {
+    if open {
+        (Icon::CollapseAll, "Collapse all sections")
+    } else {
+        (Icon::ExpandAll, "Expand all sections")
     }
 }
 
