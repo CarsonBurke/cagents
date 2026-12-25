@@ -1,7 +1,7 @@
 //! Conservative, value-only presentation of provider failures. The original
 //! diagnostic remains borrowed and unchanged; this never changes stored history,
 //! provider state, retry policy, or account authority.
-use std::borrow::Cow;
+use std::{borrow::Cow, time::Duration};
 
 use crate::agent::Provider;
 
@@ -759,6 +759,15 @@ fn bounded_prefix(text: &str) -> String {
 }
 
 impl<'a> Failure<'a> {
+    /// The summary without when the limit resets.
+    pub fn without_reset(&self) -> &str {
+        self.reset
+            .as_deref()
+            .and_then(|reset| self.summary.strip_suffix(reset))
+            .and_then(|summary| summary.strip_suffix(" · resets "))
+            .unwrap_or(&self.summary)
+    }
+
     /// Call only for provider error/system/tool-failure surfaces, never arbitrary
     /// user or assistant prose. Unknown failures retain the caller's fallback.
     pub fn parse(provider: Provider, message: &'a str) -> Option<Self> {
@@ -809,6 +818,10 @@ impl<'a> Failure<'a> {
         // never starts with them.
         let runtime_report = signal.trim_start();
         let reached = reached_limit(&signal);
+        let quota = (provider == Provider::Antigravity)
+            .then(|| antigravity_quota(&signal))
+            .flatten();
+        let limit = quota.unwrap_or_else(|| limit_name(reached));
         let timed_out = actor_transport::timed_out(runtime_report);
         let kind = if claude_login.is_some() {
             // Before the text's own error type, which can't say whose
@@ -830,6 +843,7 @@ impl<'a> Failure<'a> {
             // Before limits: the provider's reason may mention its quota.
             FailureKind::NoAllowance
         } else if reached.is_some()
+            || quota.is_some()
             || contains(&[
                 "usage limit is reached",
                 "usage limit reached",
@@ -926,8 +940,8 @@ impl<'a> Failure<'a> {
                 (login.summary().to_owned(), login.action())
             }
             (FailureKind::AccountLimit, _) => (
-                format!("{name} {} limit reached", limit_name(reached)),
-                limit_action(limit_name(reached)),
+                format!("{name} {limit} limit reached"),
+                limit_action(provider, limit),
             ),
             // Antigravity's sign-in is in the desktop keyring only where it
             // is too old to keep it where its agents can read it.
@@ -1009,7 +1023,7 @@ impl<'a> Failure<'a> {
             // Distinct limits that happen to reset together stay distinct.
             Some(reset) => Cow::Owned(format!(
                 "{provider:?}:account-limit:{}:{}",
-                limit_name(reached).to_ascii_lowercase(),
+                limit.to_ascii_lowercase(),
                 reset.to_ascii_lowercase()
             )),
             // Claude words one refused sign-in differently from one request
@@ -1362,6 +1376,46 @@ pub fn summary(provider: Provider, message: &str) -> Cow<'_, str> {
     }
 }
 
+/// [`summary`] for what is read long after `message` was written: without a
+/// reset that only counted down from then.
+pub fn standing_summary(provider: Provider, message: &str) -> Cow<'_, str> {
+    match Failure::parse(provider, message) {
+        Some(failure) if failure.reset.as_deref().is_some_and(counts_down) => {
+            Cow::Owned(failure.without_reset().to_owned())
+        }
+        Some(failure) => Cow::Owned(failure.summary),
+        None => headline(message),
+    }
+}
+
+/// Whether a reported `reset` says how long is left, such as "in 3h 59m",
+/// which is true only as it is written.
+pub fn counts_down(reset: &str) -> bool {
+    reset.starts_with("in ")
+}
+
+/// How long a reported `reset` that [counts down](counts_down) leaves, such as
+/// "in 3d 3h 59m" or "in 3h27m12s", the largest unit first.
+pub fn countdown(reset: &str) -> Option<Duration> {
+    let mut rest = reset.strip_prefix("in ")?.trim();
+    let mut seconds = 0_u64;
+    let mut last: Option<u64> = None;
+    while !rest.is_empty() {
+        let digits = rest.find(|character: char| !character.is_ascii_digit())?;
+        let (number, tail) = rest.split_at(digits);
+        let (unit, tail) = [("d", 86_400), ("h", 3_600), ("m", 60), ("s", 1)]
+            .into_iter()
+            .find_map(|(name, unit)| Some((unit, tail.strip_prefix(name)?)))?;
+        if last.is_some_and(|last| unit >= last) {
+            return None;
+        }
+        last = Some(unit);
+        seconds = seconds.checked_add(number.parse::<u64>().ok()?.checked_mul(unit)?)?;
+        rest = tail.trim_start();
+    }
+    last.map(|_| Duration::from_secs(seconds))
+}
+
 /// Inspect only the provider error fields, never a quoted request, prompt, or
 /// model payload. Known error types take precedence over incidental wording in
 /// their message. Plain diagnostics keep the existing phrase-based behavior.
@@ -1436,15 +1490,58 @@ fn structured_kind(kind: &str) -> Option<FailureKind> {
 /// "monthly spend" for a named one. Any other "you've hit your" is not one.
 fn reached_limit(signal: &str) -> Option<&str> {
     let lower = signal.to_ascii_lowercase();
-    let start = ["you've hit your ", "you’ve hit your ", "you have hit your "]
-        .into_iter()
-        .find_map(|marker| lower.find(marker).map(|at| at + marker.len()))?;
+    let start = after_you_have(&lower, "hit your ")?;
     let line = lower[start..].lines().next()?;
     if line.starts_with("limit") {
         return Some("");
     }
     let end = line.find(" limit")?;
     Some(&signal[start..start + end])
+}
+
+/// Where what follows "you've `did`" starts in lower-case `text`.
+fn after_you_have(text: &str, did: &str) -> Option<usize> {
+    ["you've ", "you’ve ", "you have "]
+        .into_iter()
+        .find_map(|you| {
+            let marker = format!("{you}{did}");
+            text.find(&marker).map(|at| at + marker.len())
+        })
+}
+
+/// The name of the limit reached where Antigravity says that a quota ran out.
+/// It counts Gemini and third-party models apart, and says "this model"
+/// without naming it: neither says that the account's other models are out.
+fn antigravity_quota(signal: &str) -> Option<&str> {
+    /// More words than these are a sentence, not a quota's name.
+    const MOST_WORDS: usize = 6;
+    let lower = signal.to_ascii_lowercase();
+    if lower.contains("third-party quota reached")
+        || lower.contains("third-party usage limit reached")
+    {
+        return Some("third-party model");
+    }
+    if lower.contains("exhausted your quota on this model") {
+        return Some("model");
+    }
+    if lower.contains("exhausted your quota") || lower.contains("individual quota reached") {
+        return Some("usage");
+    }
+    // "You've reached your quota limit.", which may name the quota.
+    let start = after_you_have(&lower, "reached your ")?;
+    let end = start + lower[start..].lines().next()?.find("quota limit")?;
+    let named = signal[start..end].trim_end();
+    if named.split_whitespace().count() > MOST_WORDS {
+        return None;
+    }
+    if lower[start..end].starts_with("third-party") {
+        return Some("third-party model");
+    }
+    Some(match limit_name(Some(named)) {
+        // A model's name that is no plain one, such as "Gemini 3 Pro (High)".
+        "usage" if model_limit(named) => "model",
+        name => name,
+    })
 }
 
 /// The name a summary gives a reached limit: a plain name of at most three
@@ -1473,17 +1570,24 @@ fn is_version(word: &str) -> bool {
 /// account's in lower case - "weekly limit", "5-hour limit". A model's limit
 /// leaves the account's other models usable. Account-aware reset controls
 /// are added by the interface when an available reset covers this limit.
-fn limit_action(limit: &str) -> &'static str {
-    if model_limit(limit) {
+fn limit_action(provider: Provider, limit: &str) -> &'static str {
+    if model_limit(limit) || counts_models_apart(provider) {
         "Choose another model or account, or wait for the reported reset."
     } else {
         "Wait for the reported reset or choose another account."
     }
 }
 
-/// Whether a reached limit's `name` is a model's rather than an account's.
+/// Whether `provider` counts some of its models' usage apart from the others',
+/// so that a limit named as the account's may still leave another model.
+pub fn counts_models_apart(provider: Provider) -> bool {
+    provider == Provider::Antigravity
+}
+
+/// Whether a reached limit's `name` is a model's rather than an account's: the
+/// model's own, or "model" where the provider didn't say which.
 pub fn model_limit(name: &str) -> bool {
-    name.starts_with(|character: char| character.is_ascii_uppercase())
+    name.starts_with(|character: char| character.is_ascii_uppercase()) || name.ends_with("model")
 }
 
 /// Whether the daemon's classified usage-limit summary describes ordinary
@@ -1721,13 +1825,13 @@ delivery_outcomes! {
     unknown conversation STOPPED_INPUT: "Claude's conversation process stopped before confirming this, so it may or may not have gone through.",
         "Check the conversation before trying again.";
     /// A new input while the proxy reattaches to its helper.
-    refused send RECONNECTING_INPUT: "Claude is still reconnecting to this conversation, so this was not sent.",
+    refused send RECONNECTING_INPUT: "The agent is still reconnecting to this conversation, so this was not sent.",
         "Try again in a moment.";
     /// A new input beyond the requests already waiting.
     refused send CROWDED_INPUT: "Too many requests are waiting for Claude, so this was not sent.",
         "Try again in a moment.";
     /// A new input while completed ones are still being retired.
-    refused send RETIRING_INPUT: "Claude is still finishing earlier requests, so this was not sent.",
+    refused send RETIRING_INPUT: "The agent is still finishing earlier requests, so this was not sent.",
         "Try again in a moment.";
     /// An input too large for one protocol frame.
     refused send OVERSIZED_INPUT: "This is too large, so it was not sent.",
@@ -2423,6 +2527,104 @@ mod tests {
         );
         let opus = Failure::parse(Provider::Claude, "You've hit your Opus limit · resets 3pm");
         assert_ne!(weekly.unwrap().key, opus.unwrap().key);
+    }
+
+    /// The wordings are those in agy 1.6.1.
+    #[test]
+    fn antigravitys_spent_quotas_are_limits_and_one_models_is_not_the_accounts() {
+        for (raw, limit, reset, account_wide) in [
+            (
+                "You have exhausted your quota on this model.",
+                "model",
+                None,
+                false,
+            ),
+            (
+                "Internal error: third-party quota reached",
+                "third-party model",
+                None,
+                false,
+            ),
+            (
+                "5-hour third-party usage limit reached",
+                "third-party model",
+                None,
+                false,
+            ),
+            (
+                "You've reached your Gemini 3 Pro (High) quota limit. Resets in 3h 59m.",
+                "model",
+                Some("in 3h 59m"),
+                false,
+            ),
+            ("Individual quota reached", "usage", None, true),
+            ("5-hour usage limit reached", "usage", None, true),
+            ("You've reached your quota limit.", "usage", None, true),
+            (
+                "You've reached your weekly quota limit. Resets in 3d 3h 59m.",
+                "weekly",
+                Some("in 3d 3h 59m"),
+                true,
+            ),
+        ] {
+            let failure = Failure::parse(Provider::Antigravity, raw).unwrap();
+            assert_eq!(failure.kind, FailureKind::AccountLimit, "{raw}");
+            assert_eq!(failure.reset.as_deref(), reset, "{raw}");
+            let name = format!("Antigravity {limit} limit reached");
+            assert_eq!(
+                failure.summary,
+                reset.map_or_else(|| name.clone(), |reset| format!("{name} · resets {reset}")),
+                "{raw}"
+            );
+            assert_eq!(account_wide_limit(&name), account_wide, "{raw}");
+            // Another model may have quota even where the message names none.
+            assert!(failure.action.contains("another model"), "{raw}");
+            assert_eq!(failure.without_reset(), name, "{raw}");
+            assert_eq!(standing_summary(Provider::Antigravity, raw), name, "{raw}");
+        }
+        for raw in [
+            "You've reached your destination",
+            "You haven't reached your weekly quota limit.",
+            "You've reached your destination, so nothing more counts toward the quota limit.",
+            "Your organization's prepaid balance is insufficient. Contact your administrator to add funds.",
+        ] {
+            assert!(
+                Failure::parse(Provider::Antigravity, raw).is_none(),
+                "{raw}"
+            );
+        }
+        // The words are Antigravity's alone.
+        assert!(
+            Failure::parse(
+                Provider::Claude,
+                "You have exhausted your quota on this model."
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_countdown_is_read_only_where_all_of_it_is_plain() {
+        for (reset, left) in [
+            ("in 3d 3h 59m", Some(273_540)),
+            ("in 1h27m12s", Some(5_232)),
+            ("in 3 hours", None),
+            ("in 3min", None),
+            ("in 3m 2h", None),
+            ("in ", None),
+        ] {
+            assert!(counts_down(reset), "{reset}");
+            assert_eq!(countdown(reset), left.map(Duration::from_secs), "{reset}");
+        }
+        assert!(!counts_down("Nov 8, 8am (America/Vancouver)"));
+        // A moment stays true, so it stays in what a listing says.
+        assert_eq!(
+            standing_summary(
+                Provider::Claude,
+                "You've hit your weekly limit · resets 8am (UTC)"
+            ),
+            "Claude weekly limit reached · resets 8am (UTC)"
+        );
     }
 
     /// Generic guidance names the remaining choices. Available reset actions

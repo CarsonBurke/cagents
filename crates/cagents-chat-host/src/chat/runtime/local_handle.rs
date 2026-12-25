@@ -281,7 +281,11 @@ impl LocalHandle {
             Some(NativeOwnership::New(source, _, _))
                 if matches!(spec.transport, TransportSpec::OwnedUnixWebSocket { .. }) =>
             {
-                Some(super::super::native_holder::spawn(spec.clone(), *source)?)
+                Some(super::super::native_holder::spawn(
+                    spec.clone(),
+                    *source,
+                    adapter.project_limits(),
+                )?)
             }
             Some(NativeOwnership::Adopted(holder, _)) => Some(*holder),
             _ => None,
@@ -322,7 +326,7 @@ impl LocalHandle {
         let server_gone = Arc::new(AtomicBool::new(false));
         let draining = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
-        let provider_policy = Arc::new(Mutex::new(ProviderPolicy::of(adapter.as_ref())));
+        let provider_policy = Arc::new(Mutex::new(ProviderPolicy::of(adapter.as_ref(), &spec)));
         let cache_reader = store.reader();
         let mut receipt_retries = ReceiptRetries::default();
         receipt_retries.defer(std::mem::take(&mut store.startup_receipt_retries));
@@ -1909,7 +1913,35 @@ impl LocalHandle {
     ) -> Option<crate::chat::RequestSummary> {
         let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         let request = crate::chat::leading_request(state.open_requests())?;
-        request.summary(directory, state.request_readings.get(&request.id))
+        let mut summary = request.summary(directory, state.request_readings.get(&request.id))?;
+        summary.asked_at_ms = state.request_asked_at.get(&request.id).copied();
+        Some(summary)
+    }
+    /// Unix milliseconds when the pending request `request_id` was first
+    /// observed, when known.
+    pub(crate) fn request_asked_at(&self, request_id: &str) -> Option<u64> {
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .open_requests()
+            .iter()
+            .any(|request| request.id == request_id)
+            .then(|| state.request_asked_at.get(request_id).copied())
+            .flatten()
+    }
+    /// Unix milliseconds when each currently open request was first observed.
+    pub(crate) fn request_asked_at_map(&self) -> BTreeMap<String, u64> {
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .open_requests()
+            .iter()
+            .filter_map(|request| {
+                state
+                    .request_asked_at
+                    .get(&request.id)
+                    .copied()
+                    .map(|at| (request.id.clone(), at))
+            })
+            .collect()
     }
     /// How the provider read `action` of the pending request `request_id`
     /// when it asked it.
@@ -1925,15 +1957,6 @@ impl LocalHandle {
             .answers
             .get(action)
             .copied()
-    }
-    /// Whether the provider read `action` as declining pending request
-    /// `request_id` when it asked it, or `None` when no reading was recorded.
-    pub(crate) fn answer_declines(&self, request_id: &str, action: &str) -> Option<bool> {
-        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
-        state
-            .request_declines
-            .get(request_id)
-            .map(|declines| declines.iter().any(|id| id == action))
     }
 
     pub fn snapshot(&self, after: Option<u64>) -> Option<Snapshot> {

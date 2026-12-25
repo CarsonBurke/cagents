@@ -435,7 +435,7 @@ fn start_publishing_inner(
         codex_reconnect::require_current_binding(host, client, &session)?;
     }
     let mut source_process = None;
-    let mut resolved_restart_recipe = None;
+    let mut source_recipe = None;
     let mut source_fresh = None;
     let mut source_environment = BTreeMap::new();
     let mut source_transient = None;
@@ -495,7 +495,6 @@ fn start_publishing_inner(
                 ));
             }
         }
-        source_process = Some(process);
         if let Some(restart) = restart_launch {
             if fresh.is_some()
                 || restart.provider != session.launch.provider
@@ -509,11 +508,23 @@ fn start_publishing_inner(
                     "Restored source differs from its exact confirmed restart recipe",
                 ));
             }
-            resolved_restart_recipe = Some(recipe);
         } else {
-            session.launch.recipe = recipe;
+            session.launch.recipe = recipe.clone();
             session.launch.session_id = fresh.is_none().then_some(id);
+            // What somebody chose in the terminal since it started counts here
+            // too.
+            if let Some(mode) = super::super::agent_execution::continuation::narrowed_in_terminal(
+                &process,
+                &session.launch,
+            ) && !chat::apply_claude_permission_mode(&mut session.launch.recipe, &mode)
+            {
+                return Err(unavailable(
+                    "The terminal's permission mode can't be kept in chat.",
+                ));
+            }
         }
+        source_process = Some(process);
+        source_recipe = Some(recipe);
         source_fresh = fresh;
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         validate_proof(Some(proof), state.proof())?;
@@ -595,6 +606,13 @@ fn start_publishing_inner(
         } else {
             None
         };
+    // What a window may still ask for it by. After a restart of the computer,
+    // chats come back as that finds them.
+    let held_since_boot = held_from_lost_daemon.as_ref().filter(|held| {
+        held.proof
+            .as_ref()
+            .is_some_and(|proof| proof.boot_id == allocator.boot_id)
+    });
     let owned = source.is_none() && listeners.claim(&mut session, &allocator);
     let owned_socket = owned.then(|| {
         session
@@ -734,18 +752,26 @@ fn start_publishing_inner(
         None
     };
     #[cfg(target_os = "macos")]
-    if source.is_none()
+    let ambient_path = if source.is_none()
         && restart_launch.is_none()
         && !saved_history_only
         && session.launch.session_id.is_none()
         && let Some(login_path) = crate::account::probe::current_search_path()
         && let Some(path) = combined_login_search_path(&process_launch.recipe, &login_path)
     {
-        process_launch
-            .recipe
-            .environment
-            .insert("PATH".into(), path);
-    }
+        if process_launch.recipe.environment.get("PATH") == Some(&path) {
+            None
+        } else {
+            Some(
+                process_launch
+                    .recipe
+                    .environment
+                    .insert("PATH".into(), path),
+            )
+        }
+    } else {
+        None
+    };
     // A begun thread's bare remote joins the account's shared daemon, which
     // owns the thread while it runs. With nothing serving that daemon, the
     // thread is reopened from its history on a listener of its own instead of
@@ -822,6 +848,20 @@ fn start_publishing_inner(
         &process_launch.recipe.unset_environment,
         false,
     )?;
+    if process_launch.provider == Provider::Codex && !saved_history_only {
+        super::super::agent_execution::continuation::opens_fork(host, &requested_source);
+    }
+    if source.is_none() && !saved_history_only {
+        // What the last process changed to before it ended counts too, also where
+        // only the conversation's own record tells.
+        super::super::agent_execution::continuation::last_look(host, requested_source.id);
+        super::super::agent_execution::continuation::narrowed_elsewhere(
+            host,
+            &requested_source,
+            &process_launch,
+            kept_mode_within_limits(host, &requested_source, &process_launch),
+        );
+    }
     let kept = if !saved_history_only && source.is_none() && restart_launch.is_none() {
         retained_resume::settings_for_successor(
             host,
@@ -1001,18 +1041,7 @@ fn start_publishing_inner(
         adapter.as_mut(),
     )
     .map_err(error)?;
-    if process_launch.provider == Provider::Codex && !saved_history_only {
-        super::super::agent_execution::continuation::opens_fork(host, &requested_source);
-    }
     if process_launch.provider == Provider::Codex && source.is_none() && !saved_history_only {
-        // What the last process changed to before it ended counts too.
-        super::super::agent_execution::continuation::last_look(host, requested_source.id);
-        super::super::agent_execution::continuation::narrowed_elsewhere(
-            host,
-            &requested_source,
-            &process_launch,
-            chosen_mode_within_limits(host, &requested_source, &process_launch),
-        );
         if let Some(mode) = chosen_mode_within_limits(host, &requested_source, &process_launch) {
             adapter.await_permission_mode(&mode);
             if super::super::agent_execution::continuation::is_recorded(host, &requested_source) {
@@ -1321,10 +1350,7 @@ fn start_publishing_inner(
                     source_transient.as_ref().map(|environment| &environment.0),
                 )?;
             if source_process.as_ref() != Some(&current_process)
-                || &current_recipe
-                    != resolved_restart_recipe
-                        .as_ref()
-                        .unwrap_or(&session.launch.recipe)
+                || source_recipe.as_ref() != Some(&current_recipe)
                 || current_fresh != source_fresh
                 || current_execution != source_execution
             {
@@ -1421,10 +1447,8 @@ fn start_publishing_inner(
                 .map_err(setup_error)?;
         }
         spec.withhold_environment();
-        let recovery_environment = spec.environment.clone();
-        #[cfg(target_os = "linux")]
         let recovery_environment = {
-            let mut environment = recovery_environment;
+            let mut environment = spec.environment.clone();
             // A successor resolves its own ambient shell PATH. Continue to
             // compare exact recorded/client selections and account settings.
             if let Some(before_resolution) = ambient_path {
@@ -1624,14 +1648,6 @@ fn start_publishing_inner(
                 &requested_source,
             );
         }
-        // Capture Claude Code's sandbox.enabled state before spawning the
-        // provider process and off `HostMutex<HostState>`, closing both the
-        // launch-time TOCTOU window and any HostMutex I/O stall (#7865).
-        let launched_sandbox =
-            crate::agent_execution::permission::Ceiling::conversation_launch_sandbox(
-                session.launch.provider,
-                &session.launch.recipe,
-            );
         if let Some(fence) = launch_fence {
             let registry =
                 super::super::agent_execution::registry(host).map_err(retryable_unavailable)?;
@@ -1751,6 +1767,20 @@ fn start_publishing_inner(
             let _ = handle.close();
             closed_remote_before_install = true;
             return Err(retryable_unavailable(failure));
+        }
+        // The agent and its pane keep what they held from the lost daemon until
+        // the conversation is open in its helper. If it can't be opened, they
+        // still show a chat that can be reopened, and its helper ends: it would
+        // pass for the conversation's owner, and keep the next start out.
+        if remote
+            && held_since_boot.is_some()
+            && let Err(failure) = confirm_reopened_conversation(host, &handle, &session)
+        {
+            let _ = handle.close();
+            if let Some(context) = &execution {
+                retained_actor::end_uninstalled_startup(host, &startup_source, context);
+            }
+            return Err(failure);
         }
         if let Some((source, mut frozen)) = pending_fresh {
             let committed = confirm_fresh_session(
@@ -1883,12 +1913,11 @@ fn start_publishing_inner(
                     .unwrap_or_else(|p| p.into_inner())
                     .stop_agent_process(&ended, super::super::agent_execution::now())
                     .map_err(retryable_unavailable)?;
-                aliases.push(ended);
-                // As its pane saved it, with the conversation's name.
-                aliases.push(crate::agent_execution::HostedSession::Chat(Session {
-                    proof: held.proof.clone(),
-                    ..requested_source.clone()
-                }));
+                aliases.extend(
+                    native_recovery::lost_daemon_sources(held, &requested_source)
+                        .into_iter()
+                        .map(crate::agent_execution::HostedSession::Chat),
+                );
             }
             session = retained_actor::publish_authenticated_source_for_start(
                 host,
@@ -1944,11 +1973,10 @@ fn start_publishing_inner(
             .as_ref()
             .and_then(|source| state.terminals.get(&source.id))
             .map(|record| record.handle.clone());
-        let stream = super::presentation::ChatStream::shared_with_sandbox(
+        let stream = super::presentation::ChatStream::shared(
             handle.clone(),
             execution_instance,
             &session,
-            launched_sandbox,
             BTreeMap::from([(client, false)]),
             BTreeMap::from([(client, observation)]),
         );
@@ -2274,11 +2302,18 @@ fn start_publishing_inner(
             record.carry_subscribers(previous, installed_handle.observe_next_update());
         }
         let retired = state.chats.insert(id, record);
-        // The agent holds it already, before the provider has opened the
-        // conversation. If that fails, the agent stays, to be resumed.
+        // The agent holds it already. If the start still fails, the agent stays,
+        // to be resumed.
         if remote && held_from_lost_daemon.is_some() {
             let work = state.chat_work(id, execution_instance);
             state.idle_adoptions.insert(id, work);
+        }
+        if remote && let Some(held) = held_since_boot {
+            let sources = native_recovery::retained_upgrade_sources(
+                native_recovery::lost_daemon_sources(held, &requested_source),
+                &session,
+            );
+            state.upgrade_chats.insert(id, sources);
         }
         if let Some(previous) = &retired {
             host.exited_queue_archive()
@@ -2504,6 +2539,20 @@ fn chosen_mode_within_limits(
         .map(|mode| trust::mode_within_limits(host, session, launch, mode))
 }
 
+/// The permission mode kept for the saved conversation of `session`, also one
+/// of its agent that allows no less than the launch, or what a project that is
+/// off leaves of it in a process that `launch` starts. The caller doesn't hold
+/// the registry.
+fn kept_mode_within_limits(
+    host: &SharedHost,
+    session: &Session,
+    launch: &chat::Launch,
+) -> Option<String> {
+    chosen_mode_for_resume(host, session)
+        .or_else(|| agent_mode_for_resume(host, session))
+        .map(|mode| trust::mode_within_limits(host, session, launch, mode))
+}
+
 /// `settings`, which the last process of `session` had, for the one that
 /// `launch` starts. The caller holds neither the host nor the registry.
 fn settings_to_open_with(
@@ -2542,7 +2591,8 @@ fn agent_mode_for_resume(host: &SharedHost, session: &Session) -> Option<String>
     store.agent_chosen_mode(agent.id).ok().flatten()
 }
 
-fn recorded_agent_for_resume(
+/// The open agent of `provider` whose chat is `session_id`, or goes on in it.
+pub(in crate::host) fn recorded_agent_for_resume(
     store: &super::super::model::Registry,
     session_id: TerminalId,
     provider: Provider,

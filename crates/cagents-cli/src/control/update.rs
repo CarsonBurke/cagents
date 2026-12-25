@@ -122,14 +122,63 @@ fn service() -> Result<ControlClient, AppError> {
 /// not reach an installer. The background service starts the update for it,
 /// and refuses an agent whose approvals are limited.
 fn start_in_service(request: StartUpdateRequest) -> Result<Asked, AppError> {
-    let mut client = service()?;
-    let answer = client
-        .start_update(request)
-        .map_err(protocol_error)?
-        .ok_or_else(|| {
-            older_than_this("Update cagents from its window, or from a terminal outside cagents")
-        })?;
-    Ok(Asked::of(answer, &mut client))
+    let socket = daemon_socket_path().map_err(|error| AppError::new("socket_path", error))?;
+    start_in_service_at(&socket, &effective_authority(), &request)
+}
+
+fn start_in_service_at(
+    socket: &Path,
+    authority: &Authority,
+    request: &StartUpdateRequest,
+) -> Result<Asked, AppError> {
+    let older =
+        || older_than_this("Update cagents from its window, or from a terminal outside cagents");
+    let mut away = None;
+    loop {
+        let mut client = match ControlClient::connect(socket).and_then(|mut client| {
+            if authority.token().is_some() {
+                client.authenticate(authority.clone())?;
+            }
+            Ok(client)
+        }) {
+            Ok(client) => client,
+            Err(ControlError::UnsupportedVersion { actual }) => {
+                if let Some(asked) = by_name(socket).and_then(|here| gone_on(here, request)) {
+                    return Ok(asked);
+                }
+                return Err(if actual < PROTOCOL_VERSION {
+                    older()
+                } else {
+                    daemon_connection_error(ControlError::UnsupportedVersion { actual })
+                });
+            }
+            Err(error) => {
+                let changing = error.is_daemon_changing()
+                    && cagents::daemon::HostLease::is_held_at(socket).unwrap_or(false);
+                if !changing || away.get_or_insert_with(Instant::now).elapsed() >= AWAY {
+                    return Err(protocol_error(error));
+                }
+                thread::sleep(AGAIN);
+                continue;
+            }
+        };
+        match client.start_update(request.clone()) {
+            Ok(Some(answer)) => return Ok(Asked::of(answer, &mut client)),
+            Ok(None) => return Err(older()),
+            Err(error) if error.may_have_been_carried_out() => {
+                return underway_as(socket, authority, request)
+                    .ok_or_else(|| protocol_error(error));
+            }
+            Err(error) => {
+                let changing = error.is_daemon_changing()
+                    && cagents::daemon::HostLease::is_held_at(socket).unwrap_or(false);
+                if !changing || away.get_or_insert_with(Instant::now).elapsed() >= AWAY {
+                    return Err(protocol_error(error));
+                }
+                thread::sleep(AGAIN);
+            }
+        }
+    }
 }
 
 /// Goes back to the version that the service names. Naming it keeps a second
@@ -174,11 +223,14 @@ fn ask_at(socket: &Path, request: &StartUpdateRequest) -> Result<Option<Asked>, 
         let error = match ControlClient::connect(socket) {
             Ok(mut client) => match client.start_update(request.clone()) {
                 Ok(answer) => return Ok(answer.map(|answer| Asked::of(answer, &mut client))),
+                Err(error) if error.may_have_been_carried_out() => {
+                    return Ok(underway_as(socket, &Authority::default(), request));
+                }
                 Err(error) if error.is_daemon_changing() => error,
                 Err(error) if error.failure_class().is_some() => {
                     return Err(protocol_error(error));
                 }
-                Err(_) => return Ok(underway(socket, request)),
+                Err(_) => return Ok(underway_as(socket, &Authority::default(), request)),
             },
             Err(ControlError::UnsupportedVersion { .. }) => {
                 return Ok(by_name(socket).and_then(|here| gone_on(here, request)));
@@ -197,14 +249,29 @@ fn ask_at(socket: &Path, request: &StartUpdateRequest) -> Result<Option<Asked>, 
 }
 
 /// Whether the service took the request, although its answer didn't arrive or
-/// couldn't be read.
-fn underway(socket: &Path, request: &StartUpdateRequest) -> Option<Asked> {
-    let here = match stands(socket, &Authority::default(), Question::default()) {
-        Ok(status) => status?.here,
-        Err(ControlError::UnsupportedVersion { .. }) => by_name(socket)?,
-        Err(_) => return None,
-    };
-    gone_on(here, request)
+/// couldn't be read. Polls status across a takeover gap while the lease is held
+/// rather than letting callers re-send `start_update`.
+fn underway_as(
+    socket: &Path,
+    authority: &Authority,
+    request: &StartUpdateRequest,
+) -> Option<Asked> {
+    let mut away = None;
+    loop {
+        let error = match stands(socket, authority, Question::default()) {
+            Ok(status) => return gone_on(status?.here, request),
+            Err(ControlError::UnsupportedVersion { .. }) => {
+                return by_name(socket).and_then(|here| gone_on(here, request));
+            }
+            Err(error) => error,
+        };
+        let changing = error.is_daemon_changing()
+            && cagents::daemon::HostLease::is_held_at(socket).unwrap_or(false);
+        if !changing || away.get_or_insert_with(Instant::now).elapsed() >= AWAY {
+            return None;
+        }
+        thread::sleep(AGAIN);
+    }
 }
 
 /// Whether this computer goes on to what `request` asks for, or a later
@@ -277,11 +344,11 @@ fn follow_at(
                 ..
             }) = by_name(socket)
         {
-            if running == version {
+            if running == version || (!back && precedes(version, &running)) {
                 return Ok(output(
-                    version,
+                    &running,
                     true,
-                    format!("cagents {version} is running"),
+                    format!("cagents {running} is running"),
                 ));
             }
             if idle.get_or_insert_with(Instant::now).elapsed() >= UNDECIDED {
@@ -294,8 +361,10 @@ fn follow_at(
         match said {
             Ok(Some(status)) => {
                 away = None;
-                match status.arrived(version) {
-                    Some(Ok(())) => return Ok(output(version, true, arrival(&status, back))),
+                match arrived(&status, version, back) {
+                    Some(Ok(())) => {
+                        return Ok(output(&status.here.running, true, arrival(&status, back)));
+                    }
                     Some(Err(reason)) => return Err(AppError::new("update", reason)),
                     None if status.here.updating.is_some() => idle = None,
                     None if idle.get_or_insert_with(Instant::now).elapsed() < UNDECIDED => {}
@@ -332,6 +401,14 @@ fn follow_at(
         // Also for a service that answers at once although nothing is new.
         thread::sleep(AGAIN);
     }
+}
+
+fn arrived(status: &Status, version: &str, back: bool) -> Option<Result<(), String>> {
+    if let Some(outcome) = status.arrived(version) {
+        return Some(outcome);
+    }
+    (!back && status.here.updating.is_none() && precedes(version, &status.here.running))
+        .then_some(Ok(()))
 }
 
 fn goes_on(running: &str) -> AppError {
@@ -738,5 +815,96 @@ mod tests {
             nothing.unwrap_err().message,
             "There is no earlier version on this computer to go back to"
         );
+    }
+
+    fn stands_refusing(code: ProtocolErrorCode) -> Connection {
+        Box::new(move |wire| {
+            wire.greet(Capabilities::only(UpdateStatus::CAPABILITY));
+            wire.asked::<UpdateStatus>();
+            wire.refuse(PROTOCOL_VERSION, code);
+        })
+    }
+
+    #[test]
+    fn hosted_press_retries_through_a_switch_and_follows_lost_reply() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("cagentsd.sock");
+        let lease = File::create(directory.path().join("cagentsd.lock")).unwrap();
+        lease.try_lock().unwrap();
+        let stopping = || refuses(ProtocolErrorCode::DaemonShutdownCommitted);
+        let accepted = learns(
+            &socket,
+            vec![stopping(), answers(Answer::Switching(NEXT.into()))],
+            || start_in_service_at(&socket, &Authority::default(), &asked()),
+        )
+        .unwrap();
+        assert_eq!(accepted.answer, Answer::Switching(NEXT.into()));
+
+        // When the old service disconnects after accepting the press, poll
+        // status across transient takeover errors rather than re-sending
+        // start_update.
+        let gone = || takes(|_| ());
+        let running_next = stands_at(Here {
+            running: NEXT.into(),
+            updating: Some(NEXT.into()),
+            ..Here::default()
+        });
+        let followed = learns(
+            &socket,
+            vec![
+                gone(),
+                stands_refusing(ProtocolErrorCode::DaemonShutdownCommitted),
+                running_next,
+            ],
+            || start_in_service_at(&socket, &Authority::default(), &asked()),
+        )
+        .unwrap();
+        assert_eq!(followed.answer, Answer::Switching(NEXT.into()));
+    }
+
+    #[test]
+    fn unhosted_lost_reply_polls_status_across_switch_gap_without_resending() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("cagentsd.sock");
+        let lease = File::create(directory.path().join("cagentsd.lock")).unwrap();
+        lease.try_lock().unwrap();
+        let gone = || takes(|_| ());
+        let running_next = stands_at(Here {
+            running: NEXT.into(),
+            updating: Some(NEXT.into()),
+            ..Here::default()
+        });
+        let followed = learns(
+            &socket,
+            vec![
+                gone(),
+                stands_refusing(ProtocolErrorCode::DaemonShutdownCommitted),
+                running_next,
+            ],
+            || ask_at(&socket, &asked()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(followed.answer, Answer::Switching(NEXT.into()));
+    }
+
+    #[test]
+    fn forward_follow_succeeds_when_superseded_by_a_newer_version() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("cagentsd.sock");
+        let newer = "999.0.2";
+        let arrived = learns(
+            &socket,
+            vec![stands_at(Here {
+                running: newer.into(),
+                updating: None,
+                ..Here::default()
+            })],
+            || follow_at(&socket, &Authority::default(), NEXT, false),
+        )
+        .unwrap();
+        assert_eq!(arrived.human, format!("Updated to cagents {newer}"));
+        assert_eq!(arrived.data["version"], newer);
+        assert_eq!(arrived.data["updated"], true);
     }
 }

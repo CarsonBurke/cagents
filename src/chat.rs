@@ -1118,7 +1118,7 @@ impl Session {
     /// Without a remote, a begun thread joins the account's shared daemon just
     /// as a bare `unix://` does. A Codex that a person ran by hand in a
     /// terminal is saved that way.
-    fn codex_arguments_naming_remote(&self) -> Vec<String> {
+    pub(crate) fn codex_arguments_naming_remote(&self) -> Vec<String> {
         let mut arguments = self.launch.recipe.arguments.clone();
         if self.launch.provider == Provider::Codex
             && self.launch.session_id.is_some()
@@ -1393,13 +1393,10 @@ pub struct Snapshot {
     #[serde(skip)]
     #[doc(hidden)]
     pub request_readings: std::collections::BTreeMap<String, RequestReading>,
-    /// Action IDs the provider reads as declining each pending request, by
-    /// request ID, kept by the conversation that reads them; absent when no
-    /// recording is available (such as from a retained helper that predates
-    /// it).
+    /// Unix milliseconds when each pending request was first observed, by request ID.
     #[serde(skip)]
     #[doc(hidden)]
-    pub request_declines: std::collections::BTreeMap<String, Vec<String>>,
+    pub request_asked_at: std::collections::BTreeMap<String, u64>,
     pub capabilities: Capabilities,
     pub models: Vec<Model>,
     pub selected_model: Option<String>,
@@ -3005,10 +3002,6 @@ pub const REVIEW_LATE: &str = "The reviewer's answer reached the session too lat
 /// Why an answer that isn't the person's own was refused: its request is
 /// theirs alone; see [`Request::only_a_person_answers`].
 pub const PERSON_ONLY: &str = "Only a person can answer this request";
-/// Why a decline-only answer was refused: its action does not turn the pending
-/// request down, or the request is no longer pending.
-pub const SETTLED_RUN_DECLINE_ONLY: &str =
-    "A settled run may only decline a current pending request";
 
 impl ReviewedAnswer {
     /// Whether the answer, if any, answers `expected` and nothing else.

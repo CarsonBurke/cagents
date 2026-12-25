@@ -2228,6 +2228,7 @@ struct PtyRoot {
     exit: Option<libc::c_int>,
     exited_survivors: Vec<ExitedSurvivor>,
     private_tmp: Option<crate::daemon::codex_temp::PrivateDir>,
+    temp_cleanup: Option<thread::JoinHandle<()>>,
     activity: Option<crate::account::login_activity::Activity>,
     /// The terminal's orphans, which this holder reaps.
     orphans: Option<Orphans>,
@@ -2256,7 +2257,9 @@ impl PtyRoot {
         if let Some(activity) = self.activity.take() {
             activity.reaped();
         }
-        drop(self.private_tmp.take());
+        if let Some(private_tmp) = self.private_tmp.take() {
+            self.temp_cleanup = private_tmp.reclaim_in_background();
+        }
         // An exited root waiting to be reaped can hide exited orphans.
         self.reap_orphans();
         Some(status)
@@ -2630,6 +2633,7 @@ fn serve(control: UnixStream) -> i32 {
         exit: None,
         exited_survivors: Vec::new(),
         private_tmp,
+        temp_cleanup: None,
         activity,
         orphans,
         conversation_reports,
@@ -2848,6 +2852,9 @@ fn serve(control: UnixStream) -> i32 {
                 backoff = (backoff * 2).min(Duration::from_secs(2));
             }
         }
+    }
+    if let Some(cleanup) = root.temp_cleanup.take() {
+        let _ = cleanup.join();
     }
     0
 }
@@ -3238,6 +3245,7 @@ fn hand_over_root(
         exit,
         exited_survivors,
         private_tmp,
+        temp_cleanup,
         activity,
         orphans,
         conversation_reports,
@@ -3265,7 +3273,9 @@ fn hand_over_root(
                     if let Some(activity) = activity.take() {
                         activity.reaped();
                     }
-                    drop(private_tmp.take());
+                    if let Some(private_tmp) = private_tmp.take() {
+                        *temp_cleanup = private_tmp.reclaim_in_background();
+                    }
                     if let Some(orphans) = orphans.as_mut() {
                         orphans.reap(None);
                     }
@@ -3365,6 +3375,7 @@ fn hand_over_with(
                     execution_environment: recovery.execution_environment.clone(),
                     execution_recipe: recovery.execution_recipe.clone(),
                     archived_history: None,
+                    launched_ceiling: recovery.launched_ceiling.clone(),
                 }
             } else if archive_reference {
                 recovery.clone()
@@ -3513,8 +3524,12 @@ fn hand_over_with(
         // A rollback daemon reads directly but does not publish read offsets.
         history.invalidate();
     }
-    if proposed.is_some() {
-        *recovery = proposed;
+    if let Some(mut proposed) = proposed {
+        // What the terminal was allowed at its start stays as it was noted
+        // then, whatever the daemon taking it over makes of it.
+        let launched = recovery.take().and_then(|held| held.launched_ceiling);
+        proposed.launched_ceiling = launched.or(proposed.launched_ceiling);
+        *recovery = Some(proposed);
     }
     Ok(Some(Handover {
         protective,

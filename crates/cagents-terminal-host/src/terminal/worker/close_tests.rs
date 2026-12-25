@@ -120,6 +120,7 @@ impl CloseSafetyShell {
                 execution_environment: None,
                 execution_recipe: None,
                 archived_history: None,
+                launched_ceiling: None,
             });
         }
         let terminal = TerminalHandle::spawn_with_execution_installed(

@@ -1208,7 +1208,7 @@ impl Handle {
 
     /// The chat was at work when a daemon ended that kept no record of it.
     /// [`Self::restored`] settles whether it survived.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn was_at_work(
         &self,
         id: TerminalId,

@@ -34,7 +34,12 @@ def capture_review(root, output, index):
             or supplied.is_symlink()):
         raise ValueError('review capture requires a marked root and its private retry/reviews directory')
     destination.mkdir(mode=0o700, parents=True, exist_ok=True)
-    descriptor = os.open(root / 'home/.local/share/cagents-install/.update/status.json', os.O_RDONLY | os.O_NOFOLLOW)
+    install_rel = (
+        'home/Library/Application Support/cagents-install'
+        if sys.platform == 'darwin'
+        else 'home/.local/share/cagents-install'
+    )
+    descriptor = os.open(root / install_rel / '.update/status.json', os.O_RDONLY | os.O_NOFOLLOW)
     with os.fdopen(descriptor, 'rb') as stream:
         metadata = os.fstat(stream.fileno())
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:

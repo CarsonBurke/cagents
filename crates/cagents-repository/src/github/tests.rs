@@ -884,19 +884,30 @@ fn device_disconnected_availability_reports_connection_loss_without_string_match
 
     // Prose that happens to mention daemon/device phrasing does not trigger
     // `is_connection_failure`; only `gh`/`git` network errors do.
-    for reason in [
-        "lost the connection to upstream",
-        "I/O error while transferring IPC frame: Connection reset by peer",
-        "gh: Bad credentials (HTTP 401)",
+    for (reason, expected_guidance) in [
+        (
+            "lost the connection to upstream",
+            "GitHub couldn't be read:",
+        ),
+        (
+            "I/O error while transferring IPC frame: Connection reset by peer",
+            "GitHub couldn't be read:",
+        ),
+        ("gh: Bad credentials (HTTP 401)", "gh auth status"),
     ] {
         assert!(!is_connection_failure(reason), "{reason}");
         let availability = GitHubAvailability::Failed {
             detail: reason.into(),
         };
         assert!(!availability.is_out_of_reach(), "{reason}");
+        let guidance = availability.guidance();
         assert!(
-            availability.guidance().contains("gh auth status"),
-            "{reason}"
+            guidance.contains(expected_guidance),
+            "{reason} -> {guidance}"
+        );
+        assert!(
+            !guidance.contains("Check your connection"),
+            "{reason} -> {guidance}"
         );
     }
 

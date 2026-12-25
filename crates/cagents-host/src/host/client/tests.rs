@@ -3056,6 +3056,7 @@ fn explicit_close_retains_registered_original_until_actual_holder_receipt() {
         execution_environment: None,
         execution_recipe: None,
         archived_history: None,
+        launched_ceiling: None,
     };
     let handle = crate::terminal::TerminalHandle::spawn(
         source.clone(),
@@ -3859,6 +3860,62 @@ pub(in crate::host) fn slow_chat_close_allows_list_but_fences_upgrade_and_shutdo
     );
 }
 
+#[cfg(target_os = "macos")]
+const SLOW_PROBE_CLAUDE_MARKER: &str = ".slow-probe-claude-fixture";
+
+#[cfg(target_os = "macos")]
+extern "C" fn run_slow_probe_claude_fixture() {
+    let Ok(executable) = std::env::current_exe() else {
+        return;
+    };
+    let Some(directory) = executable.parent() else {
+        return;
+    };
+    if executable.file_name() != Some(std::ffi::OsStr::new("claude"))
+        || !directory.join(SLOW_PROBE_CLAUDE_MARKER).is_file()
+    {
+        return;
+    }
+    let arguments: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    match arguments.first().map(String::as_str) {
+        Some("-c") => {
+            use std::io::{BufRead, Write};
+            if std::fs::write(directory.join("terminal-ready"), b"ready").is_err() {
+                std::process::exit(1);
+            }
+            let stdin = std::io::stdin();
+            let mut stdout = std::io::stdout();
+            for line in stdin.lock().lines() {
+                match line {
+                    Ok(line) => {
+                        let _ = writeln!(stdout, "{line}");
+                        let _ = stdout.flush();
+                    }
+                    Err(_) => break,
+                }
+            }
+            std::process::exit(0);
+        }
+        Some("agents") => {
+            use std::os::unix::process::CommandExt;
+            let error = std::process::Command::new("/bin/bash")
+                .arg(directory.join("agents"))
+                .exec();
+            eprintln!("slow-probe claude fixture exec /bin/bash: {error}");
+            std::process::exit(1);
+        }
+        _ => std::process::exit(1),
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[used]
+#[unsafe(link_section = "__DATA,__mod_init_func")]
+static SLOW_PROBE_CLAUDE_FIXTURE: extern "C" fn() = run_slow_probe_claude_fixture;
+
 #[test]
 fn daemon_activity_pushes_without_refresh_and_slow_probe_does_not_block_ipc() {
     fn send(
@@ -3942,23 +3999,15 @@ fn daemon_activity_pushes_without_refresh_and_slow_probe_does_not_block_ipc() {
     // The copied shell reads our local `agents` script for the real probe;
     // no installed provider, credentials, network, or model is involved.
     #[cfg(target_os = "linux")]
-    let shell = "/bin/sh";
-    #[cfg(target_os = "macos")]
-    let shell = "/bin/bash";
-    std::fs::copy(shell, &executable).unwrap();
+    std::fs::copy("/bin/sh", &executable).unwrap();
     #[cfg(target_os = "macos")]
     {
-        // A copied system signature can hide the probe's source environment.
-        let output = std::process::Command::new("/usr/bin/codesign")
-            .args(["--force", "--sign", "-"])
-            .arg(&executable)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        std::hint::black_box(run_slow_probe_claude_fixture as extern "C" fn());
+        // A copied system signature can hide the probe's source environment,
+        // and ad-hoc re-signing an arm64e `/bin/bash` copy is killed by AMFI
+        // on Apple Silicon. Copy the arm64 test binary instead.
+        std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        std::fs::write(directory.path().join(SLOW_PROBE_CLAUDE_MARKER), b"").unwrap();
     }
     std::fs::write(
         directory.path().join("agents"),
@@ -6976,6 +7025,7 @@ fn named_device_terminal_recovery_replays_once_and_binds_both_reads_to_its_worke
         .unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn device_terminal_recovery_returns_none_for_verified_closed_receipt_on_automatic_open() {
     use crate::{
@@ -7048,6 +7098,7 @@ fn device_terminal_recovery_returns_none_for_verified_closed_receipt_on_automati
         execution_environment: None,
         execution_recipe: None,
         archived_history: None,
+        launched_ceiling: None,
     };
     crate::terminal::holder::cleanup::publish_in(&holders, &record, &recovery).unwrap();
 

@@ -45,7 +45,9 @@ use crate::{
     agent_execution::{
         Agent, Authority, HostedSession, Lineage, State as RunState, Update,
         directory::UsageLimit,
-        permission::{acts_unasked, allows_no_more, goes_on_without},
+        permission::{
+            LiveModeOutcome, acts_unasked, allows_no_more, claude_terminal_mode, goes_on_without,
+        },
     },
     chat::{
         self, Command,
@@ -54,7 +56,7 @@ use crate::{
         runtime,
     },
     host::{
-        chat::Availability,
+        chat::{Availability, recorded_agent_for_resume, trust::names_settings},
         model::{
             Cause, HeldRun, KeptSettings as Kept, LimitWait, Moved, Registry, Unsaid, WaitPhase,
             WaitsFor,
@@ -63,7 +65,7 @@ use crate::{
         state::LinedUp,
         unfinished::{self, Who},
     },
-    model::{AgentId, RunId, TerminalId},
+    model::{AgentId, LaunchRecipe, RunId, TerminalId, agent_recovery::AgentProcess},
     moment::{Calendar, timestamp_ms},
     terminal_ipc::{
         ProtocolError, ProtocolErrorCode, ServerResponse,
@@ -82,9 +84,9 @@ pub(in crate::host) mod network;
 mod waits;
 pub(in crate::host) use automation::{Routed, may_bill, route};
 use waits::{After, Begin, Followed};
+pub(super) use waits::{chats_out_of_usage, out_of_usage};
 pub(in crate::host) use waits::{
-    choosing_mode, folders_waited_in, plan, saved_limit, settings_chosen, waits_for_usage,
-    waits_for_usage_until,
+    choosing_mode, folders_waited_in, plan, settings_chosen, waits_for_usage, waits_for_usage_until,
 };
 
 /// What a run says that was to go on under an account the person archived.
@@ -4620,6 +4622,21 @@ fn allows_less(provider: Provider, mode: &str, launched: &PermissionPreview) -> 
     }
 }
 
+/// The mode a process of `provider` that `recipe` launches starts in. Claude
+/// Code's account names it where neither the launch nor the project does. A
+/// launch that names settings of its own, or leaves some out, can do so there,
+/// and then it isn't known.
+fn starts_in(recipe: &LaunchRecipe, provider: Provider) -> PermissionPreview {
+    match recipe_permission_mode(recipe, provider) {
+        PermissionPreview::ReadConfig
+            if provider == Provider::Claude && !names_settings(&recipe.arguments) =>
+        {
+            PermissionPreview::Known(chat::claude_configured_default_mode(recipe))
+        }
+        launched => launched,
+    }
+}
+
 fn place(host: &SharedHost, chat: TerminalId) -> Option<Place> {
     let place = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -5075,7 +5092,7 @@ pub(in crate::host) fn chosen_mode(
         .kept(&conversation_of(session))
         .or_else(|| modes.kept(&session.id.to_string()))
         .or_else(|| {
-            let launched = recipe_permission_mode(&session.launch.recipe, provider);
+            let launched = starts_in(&session.launch.recipe, provider);
             agent_mode.filter(|mode| allows_less(provider, mode, &launched))
         })
 }
@@ -5185,9 +5202,7 @@ pub(in crate::host) fn recall_mode(
         let mode = super::transcript::last_mode(launch).filter(|mode| {
             [&session.launch.recipe, &launch.recipe]
                 .iter()
-                .all(|recipe| {
-                    allows_less(provider, mode, &recipe_permission_mode(recipe, provider))
-                })
+                .all(|recipe| allows_less(provider, mode, &starts_in(recipe, provider)))
         });
         if let Some(mode) = mode
             && let Err(error) = owed_modes::owe_recorded(host, &conversation, &mode)
@@ -5200,21 +5215,19 @@ pub(in crate::host) fn recall_mode(
 }
 
 /// The conversation of `session` is about to go on in a process that `launch`
-/// starts, and has `saved` kept as the mode the person chose. Where Codex's own
-/// record names one since that allows less, it was chosen outside cagents. That
-/// one counts then, and the chat offers the other, which stays the most it may
-/// have. What can't be read says nothing, and nor does what a branch begins
-/// with. A long record takes a while to read, so one that wasn't written since
-/// the mode was known is left alone. The caller holds neither the host nor the
-/// registry.
+/// starts, and has `saved` kept as the mode it is to have. Where its own
+/// [record](chat::protocol::recorded_mode) names one since that allows less, it
+/// was given that outside cagents, or its process ended before the daemon heard
+/// of it. That one counts then, and the chat offers the other, which stays the
+/// most it may have. What can't be read says nothing, and nor does what a branch
+/// begins with. The caller holds neither the host nor the registry.
 pub(in crate::host) fn narrowed_elsewhere(
     host: &SharedHost,
     session: &chat::Session,
     launch: &chat::Launch,
     saved: Option<String>,
 ) {
-    let provider = session.launch.provider;
-    if provider != Provider::Codex || session.launch.session_id.is_none() {
+    if session.launch.session_id.is_none() {
         return;
     }
     let modes = host.services().owed_modes();
@@ -5228,13 +5241,8 @@ pub(in crate::host) fn narrowed_elsewhere(
         return;
     }
     let known = modes.known(&conversation);
-    let within = |mode: &str| allows_no_more(provider, mode, &saved);
-    let home = launch.provider.session_root(&launch.recipe);
-    let narrower = home
-        .zip(launch.session_id.as_deref())
-        .filter(|(home, id)| !chat::protocol::codex::unrecorded_since(home, id, known))
-        .and_then(|(home, id)| chat::protocol::codex::recorded_mode(&home, id))
-        .filter(|recorded| recorded.at.is_none_or(|at| at > known))
+    let within = |mode: &str| allows_no_more(session.launch.provider, mode, &saved);
+    let narrower = chat::protocol::recorded_mode(launch, known)
         // Where no mode stands for it, only what allows least isn't more.
         .filter(|recorded| !within(recorded.mode.as_deref().unwrap_or("readOnly")));
     let Some(narrower) = narrower else {
@@ -5254,7 +5262,8 @@ pub(in crate::host) fn narrowed_elsewhere(
     });
     let kept = owed_modes::save(host).and_then(|()| {
         with_registry(host, |registry| {
-            match registry.agent_for_session(session.id)? {
+            // Its agent can still have the chat this one goes on from.
+            match recorded_agent_for_resume(registry, session.id, session.launch.provider) {
                 Some(agent) => registry.choose_agent_mode(agent.id, instead.as_deref()),
                 None => Ok(()),
             }
@@ -5265,9 +5274,9 @@ pub(in crate::host) fn narrowed_elsewhere(
     }
 }
 
-/// Whether the provider's record of the conversation of `session`, which has no
-/// process, names what allows less than the mode `kept` for it and is newer. The
-/// next one has that then, and what waits was changed.
+/// Whether the record of the conversation of `session`, which has no process,
+/// names what allows less than the mode `kept` for it and is newer. The next one
+/// has that then, and what waits was changed.
 fn narrowed_meanwhile(host: &SharedHost, session: &chat::Session, kept: &Kept) -> bool {
     let Some(mode) = &kept.permission_mode else {
         return false;
@@ -5506,6 +5515,26 @@ pub(in crate::host) fn taken_over(host: &SharedHost, session: &chat::Session) {
     }
 }
 
+/// The permission mode the conversation of `launch` goes on with in a chat,
+/// where somebody chose one in its terminal since the agent `process` started
+/// there, and that allows less than the launch. Claude Code's own record names
+/// it. One that can't be told from there counts as asking.
+pub(in crate::host) fn narrowed_in_terminal(
+    process: &AgentProcess,
+    launch: &chat::Launch,
+) -> Option<String> {
+    let provider = launch.provider;
+    let since_it_started = || {
+        claude_terminal_mode(&process.recovery, (process.pid, process.start))
+            != LiveModeOutcome::NoFreshMode
+    };
+    if provider != Provider::Claude || !since_it_started() {
+        return None;
+    }
+    let mode = super::transcript::last_mode(launch).unwrap_or_else(|| "manual".to_owned());
+    allows_less(provider, &mode, &starts_in(&launch.recipe, provider)).then_some(mode)
+}
+
 /// The permission mode the conversation of `session` goes on with in a
 /// terminal, where its process in `handle` shows `shown`. A Codex terminal
 /// keeps the one its thread has, so a thread that is still to be given another
@@ -5729,8 +5758,11 @@ fn note_last_mode(host: &SharedHost, chat: TerminalId) -> Option<runtime::Handle
             modes.ended_in(&place.name, |_| false);
         }
     }
-    // What changed in it is known now, but not what did after it ended.
-    let until = if handle.is_completed() {
+    // What changed in it is known now, but not what did after it ended, or after
+    // the daemon lost its helper.
+    let until = if handle.lost_helper() || handle.is_out_of_reach() {
+        None
+    } else if handle.is_completed() {
         handle.finished_at()
     } else {
         Some(now())
@@ -6176,13 +6208,12 @@ pub(in crate::host) fn owe_ended_modes(
 
 /// Owes each conversation of a service that an update killed the permission
 /// mode it `had` there. Nothing opened any of them yet.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(in crate::host) fn owe_modes_had(
     host: &SharedHost,
     had: &[crate::update::EndedMode],
 ) -> Result<(), String> {
     let modes = host.services().owed_modes();
-    let until = now();
     let mut known = Vec::new();
     for ended in had.iter().filter(|ended| changes_modes(ended.provider)) {
         let unnamed = ended.chat.to_string();
@@ -6196,8 +6227,10 @@ pub(in crate::host) fn owe_modes_had(
         if !ended.as_launched && !is_kept(conversation) && !is_kept(&unnamed) {
             held.owe(Some(&ended.mode));
         }
-        // What its provider's record names is older.
-        modes.knows(conversation, until);
+        // What its provider's record names from before that is older.
+        if let Some(until) = ended.known_until {
+            modes.knows(conversation, until);
+        }
         known.push(ended.chat);
     }
     if known.is_empty() {
