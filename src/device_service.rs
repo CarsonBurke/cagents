@@ -1405,8 +1405,6 @@ fn recreate_worktree_command(
     if branch_oid(&command, &root, &branch)?.is_none() {
         return Err(recreated_branch_gone_error(&branch));
     }
-    // Before the record goes, which nothing would replace if this refused.
-    let add = checking_out(command.clone(), deadline)?;
     let reference = format!("refs/heads/{branch}");
     if let Some(elsewhere) = listed.iter().find(|worktree| {
         worktree.path != path && worktree.branch.as_deref() == Some(reference.as_str())
@@ -1417,6 +1415,8 @@ fn recreate_worktree_command(
         ));
     }
     service.refuse_replacing_recorded_work(&root, path, &CancellationToken::new())?;
+    // Before the record goes, which nothing would replace if this refused.
+    let add = checking_out(command.clone(), deadline)?;
     // The worktree's own missing record goes first, so the add needs no
     // --force, which would also pass over Git's own checks of the branch,
     // such as another worktree rebasing it. Without --force, Git keeps a
