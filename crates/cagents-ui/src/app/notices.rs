@@ -1357,7 +1357,7 @@ pub(super) fn save_lane_view(
                     category.label()
                 ),
                 format!(
-                    "Database: {path}\nFirst failure: {} · Attempts: {attempts}\nLast saved: {last_success}",
+                    "Database: {path}\nFirst failure: {} · Attempts: {attempts}, and cagents keeps trying\nLast saved: {last_success}",
                     unix_time_label(*first_failed_at_unix_ms),
                 ),
                 guidance,

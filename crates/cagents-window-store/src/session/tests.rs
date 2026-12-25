@@ -197,6 +197,8 @@ fn fast_persistence_config(max_automatic_attempts: u32) -> PersistenceConfig {
         max_delay: PERSIST_MAX_DELAY,
         retry_initial: Duration::from_millis(1),
         retry_max: Duration::from_millis(1),
+        // Far longer than any test waits, so an exhausted lane stays put.
+        retry_exhausted: Duration::from_secs(3600),
         max_automatic_attempts,
         shutdown_flush_budget: Duration::from_millis(20),
     }
@@ -924,6 +926,67 @@ fn health_contract_reports_failure_exhaustion_retry_and_recovery() {
     );
     assert!(last_error.lock().unwrap().is_none());
 
+    lock.lock().unwrap().shutdown = true;
+    changed.notify_one();
+    worker.join().unwrap();
+}
+
+#[test]
+fn an_exhausted_lane_saves_by_itself_once_storage_takes_writes_again() {
+    let queue = Arc::new((
+        Mutex::new(QueueState {
+            latest: Some(Arc::new(workspace())),
+            ..QueueState::default()
+        }),
+        Condvar::new(),
+    ));
+    let store = FakeStore::new([
+        FakeWrite::FailDiskFull,
+        FakeWrite::FailDiskFull,
+        FakeWrite::FailDiskFull,
+        FakeWrite::Succeed,
+    ]);
+    let attempts = Arc::clone(&store.attempts);
+    let (health_tx, health_rx) = async_channel::unbounded();
+    let health = HealthPublisher::new(health_tx);
+    let worker_queue = Arc::clone(&queue);
+    let worker = thread::spawn(move || {
+        run_persistence_worker(
+            store,
+            PendingWrites::restored(0, BTreeMap::new(), HashMap::new(), HashMap::new()),
+            worker_queue,
+            Arc::new(Mutex::new(None)),
+            health,
+            PersistenceConfig {
+                retry_exhausted: Duration::from_millis(1),
+                ..fast_persistence_config(2)
+            },
+        );
+    });
+
+    // Nobody presses Retry: the only thing that changes is the storage.
+    let mut exhausted = 0;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match health_rx.try_recv() {
+            Ok(event) => match event.health {
+                SessionSaveHealth::RetryExhausted { .. } => exhausted += 1,
+                SessionSaveHealth::Recovered { .. } => break,
+                _ => {}
+            },
+            Err(_) => {
+                assert!(Instant::now() < deadline, "the lane never tried again");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+    assert_eq!(
+        exhausted, 2,
+        "a failing slow attempt still stands as exhausted"
+    );
+    assert_eq!(attempts.load(Ordering::Relaxed), 4);
+
+    let (lock, changed) = &*queue;
     lock.lock().unwrap().shutdown = true;
     changed.notify_one();
     worker.join().unwrap();

@@ -70,6 +70,10 @@ impl From<Arc<WorkspaceState>> for SnapshotOffer {
 const PERSIST_RETRY_INITIAL: Duration = Duration::from_millis(100);
 const PERSIST_RETRY_MAX: Duration = Duration::from_secs(2);
 const PERSIST_MAX_AUTOMATIC_ATTEMPTS: u32 = 4;
+/// How often a batch is tried again once its quick attempts ran out and the
+/// reader was told. What stopped it, a full disk above all, is mostly cleared
+/// outside cagents, which nothing here hears of, so the lane keeps looking.
+const PERSIST_RETRY_EXHAUSTED: Duration = Duration::from_secs(30);
 
 /// How many times one batch may be rebased onto freshly read generations.
 ///
@@ -382,6 +386,7 @@ struct PersistenceConfig {
     max_delay: Duration,
     retry_initial: Duration,
     retry_max: Duration,
+    retry_exhausted: Duration,
     max_automatic_attempts: u32,
     shutdown_flush_budget: Duration,
 }
@@ -393,6 +398,7 @@ impl Default for PersistenceConfig {
             max_delay: PERSIST_MAX_DELAY,
             retry_initial: PERSIST_RETRY_INITIAL,
             retry_max: PERSIST_RETRY_MAX,
+            retry_exhausted: PERSIST_RETRY_EXHAUSTED,
             max_automatic_attempts: PERSIST_MAX_AUTOMATIC_ATTEMPTS,
             shutdown_flush_budget: SHUTDOWN_FLUSH_BUDGET,
         }
@@ -3379,9 +3385,10 @@ fn persistence_loop(
                 // reached `last_error` for the UI alone, so a window that had
                 // stopped saving left nothing in the log to explain it after
                 // the fact. One line per attempt would be a flood, so only the
-                // first failure of a cycle and the attempt that gives up are
-                // recorded.
-                if attempts_this_cycle == 1 || retry_exhausted {
+                // first failure of a cycle and the attempt that uses up the
+                // quick ones are recorded.
+                if attempts_this_cycle == 1 || attempts_this_cycle == config.max_automatic_attempts
+                {
                     crate::diagnostics::record(crate::diagnostics::Event::PersistenceFailed {
                         category: failure.unwrap_or(SaveFailureCategory::Database).into(),
                         exhausted: retry_exhausted,
@@ -3394,7 +3401,14 @@ fn persistence_loop(
                     );
                 }
                 health.failed(&errors, retry_exhausted);
-                due = (!retry_exhausted).then(|| Instant::now() + retry_delay);
+                due = Some(
+                    Instant::now()
+                        + if retry_exhausted {
+                            config.retry_exhausted
+                        } else {
+                            retry_delay
+                        },
+                );
                 retry_delay = retry_delay.saturating_mul(2).min(config.retry_max);
             }
         }
