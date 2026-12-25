@@ -381,11 +381,15 @@ impl ControlClient {
             return Ok(None);
         }
         let authority = self.device_authority(authority)?;
-        self.request_named(InterruptAgent {
-            authority,
-            agent,
-            including_subagents,
-        })
+        // It withdraws what is queued, then waits for the provider to confirm.
+        self.request_named_until(
+            InterruptAgent {
+                authority,
+                agent,
+                including_subagents,
+            },
+            Instant::now() + super::AGENT_SUBMIT_TIMEOUT,
+        )
     }
 
     /// What each open agent the caller may read lost when it stopped, answered by
@@ -998,6 +1002,70 @@ mod tests {
         ));
         assert_eq!(timeouts(&client), initial);
         peer.join().unwrap();
+    }
+
+    /// The interrupt says which prompts it withdrew, which a caller that gave
+    /// up on it would never learn.
+    #[test]
+    fn an_interrupt_waits_for_a_provider_slow_to_confirm_it() {
+        use crate::{
+            agent_execution::{Authority, Interrupted},
+            control::ordinary_budget,
+            model::{AgentId, RunId},
+            terminal_ipc::named::InterruptAgent,
+        };
+
+        let _budget = ordinary_budget::quick();
+        let (stream, mut daemon) = UnixStream::pair().unwrap();
+        let interrupted = Interrupted {
+            withdrawn: vec![RunId::new()],
+            next: None,
+        };
+        let answer = interrupted.clone();
+        let peer = thread::spawn(move || {
+            let proof = HostSessionProof {
+                host_session_id: "session".into(),
+                boot_id: "boot".into(),
+                host_incarnation: "incarnation".into(),
+            };
+            let connect: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
+            let welcome = ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(connect.request_id),
+                proof: proof.clone(),
+                message: ServerMessage::Response {
+                    response: ServerResponse::Connected {
+                        proof: proof.clone(),
+                        resumed: Vec::new(),
+                    },
+                },
+            };
+            write_frame(&mut daemon, &Capabilities::supported().with_frame(welcome)).unwrap();
+            let Frame::Named(request) = FrameCodec::new(MAX_FRAME_BYTES)
+                .read_decoding(&mut daemon, Frame::<ClientEnvelope>::decode)
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("the peer negotiated the named request");
+            };
+            assert_eq!(request.capability(), Some(InterruptAgent::CAPABILITY));
+            thread::sleep(ordinary_budget::QUICK + Duration::from_millis(100));
+            let reply = NamedEnvelope::new(
+                PROTOCOL_VERSION,
+                request.request_id,
+                proof,
+                InterruptAgent::CAPABILITY,
+                answer,
+            )
+            .unwrap();
+            // A client that gave up reads nothing more.
+            let _ = write_frame(&mut daemon, &reply.wire());
+        });
+        let mut client = ControlClient::from_stream(stream).unwrap();
+        let reply = client.interrupt_agent(Authority::default(), AgentId::new(), false);
+        drop(client);
+        peer.join().unwrap();
+        assert_eq!(reply.unwrap(), Some(interrupted));
     }
 
     #[test]

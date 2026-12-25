@@ -139,7 +139,10 @@ pub(super) fn operation_budget(operation: &Operation, has_deadline: bool) -> Opt
         // One poll of a wait for messages. Were it to give up before the
         // wait's deadline, its caller would read that as the end of the wait.
         Operation::Inbox(_) | Operation::PeekInbox(_) if has_deadline => None,
-        Operation::SendMessage(_)
+        // An interrupt or an answer waits for the provider to confirm it, and
+        // perhaps an earlier input first.
+        Operation::Control { .. }
+        | Operation::SendMessage(_)
         | Operation::Send(_)
         | Operation::Compact(_)
         | Operation::CompactTracked(_)

@@ -138,6 +138,30 @@ fn a_poll_for_messages_lasts_as_long_as_the_wait_it_is_part_of() {
     );
 }
 
+/// The daemon waits for the provider to confirm an interrupt or an answer, for
+/// longer than an ordinary reply may take.
+#[test]
+fn an_interrupt_or_answer_has_as_long_as_a_prompt() {
+    use crate::agent_execution::{Control, Operation};
+    let agent = crate::model::AgentId::new();
+    for command in [
+        Control::Interrupt {
+            including_subagents: true,
+        },
+        Control::Answer {
+            request_id: "request".into(),
+            action: "allow".into(),
+            answers: Vec::new(),
+        },
+    ] {
+        let operation = Operation::Control { agent, command };
+        assert_eq!(
+            super::agent_client::operation_budget(&operation, false),
+            Some(super::AGENT_SUBMIT_TIMEOUT)
+        );
+    }
+}
+
 #[test]
 fn require_empty_is_one_guarded_request_and_never_a_list_then_force() {
     let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
