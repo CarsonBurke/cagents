@@ -821,6 +821,7 @@ impl Page {
             Action::Earlier => match self.earlier {
                 Some(before) if !self.reading_earlier => {
                     self.reading_earlier = true;
+                    self.notice = None;
                     vec![Effect::Earlier {
                         id: self.id,
                         before,

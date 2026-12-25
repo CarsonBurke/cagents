@@ -462,6 +462,24 @@ fn turning_to_another_line_keeps_the_comment_being_written() {
     assert_eq!(drafts(&page), [("src/lib.rs", 2, "Please: Split this")]);
 }
 
+#[test]
+fn trying_earlier_events_again_takes_back_that_they_could_not_be_read() {
+    let mut page = page_showing(&[]);
+    page.earlier = Some(7);
+    page.update(Action::Earlier, true);
+    page.update(
+        Action::EarlierRead(Err("the database is locked".into())),
+        true,
+    );
+    assert!(page.notice.is_some());
+    let effects = page.update(Action::Earlier, true);
+    assert!(
+        matches!(effects[..], [Effect::Earlier { before: 7, .. }]),
+        "{effects:?}"
+    );
+    assert!(page.notice.is_none());
+}
+
 /// The turn is in the session that filed the candidate, or in the one its
 /// agent went on in once that ended.
 #[test]
