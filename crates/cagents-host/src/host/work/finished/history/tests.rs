@@ -188,7 +188,7 @@ fn only_a_discard_folder_without_use_keeps_no_worktree() {
     let fixture = Fixture::new();
     let store = discards::leave(&fixture.private, &fixture.worktree, "one");
     let batch = store.join("discard-one");
-    fixture.stays("it keeps 1 discarded file for Undo");
+    fixture.stays("it keeps 1 discarded file, draft,");
 
     let expire = || {
         let ago = SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60);

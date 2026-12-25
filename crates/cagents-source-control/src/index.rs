@@ -20,11 +20,23 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs, io,
-    path::Path,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 #[cfg(test)]
 mod tests;
+
+/// How long a removal waits for another discard or undo.
+const STORE_PATIENCE: Duration = Duration::from_secs(5);
+
+/// A file somebody discarded, of which a copy is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscardedFile {
+    pub path: RepoPath,
+    /// Where its copy is.
+    pub copy: PathBuf,
+}
 
 /// The index operations for one repository service. The service supplies the
 /// same Git configuration, executor and diagnostics as source-control reads.
@@ -1154,31 +1166,35 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
     pub fn saved_discards(&self, worktree: &Path) -> io::Result<Vec<SavedDiscard>> {
         let checkout = DiscardCheckout::open(worktree, None).map_err(io::Error::other)?;
         let mut recoveries = Vec::new();
-        for store in Store::existing(checkout.root(), checkout.admin())? {
+        for store in Store::existing(checkout.root(), checkout.admin(), None)? {
             recoveries.extend(store.list(checkout.root())?);
         }
         recoveries.sort_by(|(a, _), (b, _)| b.cmp(a));
         Ok(recoveries.into_iter().map(|(_, saved)| saved).collect())
     }
 
-    /// The discards saved in this checkout's own Git directory, which goes with
-    /// a linked worktree, without those due to go. Others are kept above the
-    /// checkout.
-    pub fn discards_going_with(&self, worktree: &Path) -> io::Result<Vec<SavedDiscard>> {
+    /// The files discarded in this checkout whose copies aren't due to go, by
+    /// path. Undo puts them back only while the checkout is there. Those in its
+    /// own Git directory go with a linked worktree; others are in a folder above
+    /// it, which checkouts there share.
+    pub fn discarded_files(&self, worktree: &Path) -> io::Result<Vec<DiscardedFile>> {
         let checkout = DiscardCheckout::open(worktree, None).map_err(io::Error::other)?;
-        let Some(store) = Store::in_repository(checkout.root(), checkout.admin(), false)? else {
-            return Ok(Vec::new());
-        };
-        let mut saved = store.list(checkout.root())?;
-        saved.retain(|(changed, _)| !discard_recovery::expired(*changed));
-        Ok(saved.into_iter().map(|(_, saved)| saved).collect())
+        let until = Instant::now() + STORE_PATIENCE;
+        let mut files = Vec::new();
+        for store in Store::existing(checkout.root(), checkout.admin(), Some(until))? {
+            files.extend(store.files(checkout.root())?);
+        }
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(files)
     }
 
     /// The name of the folder for discards in this checkout's own Git directory,
     /// if nothing in it is of use any more.
     pub fn spent_discards(&self, worktree: &Path) -> io::Result<Option<OsString>> {
         let checkout = DiscardCheckout::open(worktree, None).map_err(io::Error::other)?;
-        let Some(store) = Store::in_repository(checkout.root(), checkout.admin(), false)? else {
+        let until = Some(Instant::now() + STORE_PATIENCE);
+        let Some(store) = Store::in_repository(checkout.root(), checkout.admin(), false, until)?
+        else {
             return Ok(None);
         };
         Ok(store
@@ -1202,7 +1218,7 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
         let mut index_lock = checkout.lock_index().map_err(ValidationError::Io)?;
         let io_error = |error: io::Error| ValidationError::Io(error.to_string());
         let mut selected = None;
-        for store in Store::existing(checkout.root(), checkout.admin()).map_err(io_error)? {
+        for store in Store::existing(checkout.root(), checkout.admin(), None).map_err(io_error)? {
             if let Some((batch, paths)) =
                 store.for_restore(checkout.root(), id).map_err(io_error)?
             {

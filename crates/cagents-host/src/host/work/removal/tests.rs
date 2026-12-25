@@ -371,7 +371,7 @@ fn a_clearing_plan_leaves_what_a_person_might_miss() {
     let store = discards::leave(&admin, &landed, "one");
     assert_eq!(
         stays("landed").as_deref(),
-        Some("it keeps 1 discarded file for Undo, which would be lost with it")
+        Some("it keeps 1 discarded file, draft, which can't be put back afterwards")
     );
     std::fs::write(store.join("discard-one/original-paths"), "cut").unwrap();
     let unread = stays("landed").unwrap();
@@ -826,7 +826,7 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
     // Nor does anything go that Undo could still put back.
     let admin = fixture.repository.join(".git/worktrees/landed");
     let store = discards::leave(&admin, &landed, "one");
-    let error = stays(3, "it keeps 1 discarded file for Undo");
+    let error = stays(3, "it keeps 1 discarded file, draft,");
     assert!(matches!(error, Stays::Lasting(_)));
     std::fs::write(store.join("discard-one/original-paths"), "cut").unwrap();
     stays(3, "can't be read");
@@ -982,11 +982,37 @@ fn a_write_in_an_ignored_folder_after_the_check_stops_it() {
     // Nor does a discard made since go with it.
     let admin = fixture.repository.join(".git/worktrees/landed");
     let refusal = remove(&|| drop(discards::leave(&admin, &landed, "late"))).unwrap_err();
-    assert!(refusal.contains("1 discarded file for Undo"), "{refusal}");
+    assert!(refusal.contains("1 discarded file, draft,"), "{refusal}");
     assert!(landed.exists());
     std::fs::remove_dir_all(discards::leave(&admin, &landed, "late")).unwrap();
     remove(&|| ()).unwrap();
     assert!(!landed.exists());
+}
+
+#[test]
+fn discarded_files_are_named_first_few_only_and_readably() {
+    let lost = |names: &[&str]| {
+        let files = names
+            .iter()
+            .map(|name| cagents_source_control::DiscardedFile {
+                path: crate::repository::RepoPath::parse(name).unwrap(),
+                copy: "/copies/0".into(),
+            });
+        discards::Discards::of(files.collect()).lost()
+    };
+    assert_eq!(lost(&[]), None);
+    let named = |names: &[&str], said: &str| {
+        let expected = format!("keeps {said}, which can't be put back afterwards");
+        assert_eq!(lost(names), Some(expected));
+    };
+    // Discarded twice.
+    named(&["a", "a"], "1 discarded file, a");
+    named(&["b", "a"], "2 discarded files, a and b");
+    named(
+        &["e", "d", "c", "b", "a"],
+        "5 discarded files, a, b, c and 2 more",
+    );
+    named(&["a\nb"], r"1 discarded file, a\u{a}b");
 }
 
 /// The plan has no place for them, so the refusal names them and the way out.
@@ -1010,7 +1036,17 @@ fn discarded_files_undo_can_put_back_go_only_with_a_discard() {
     };
     for keep in [Keep::Nothing, Keep::Snapshot] {
         let error = refused(keep);
-        assert!(error.contains("it keeps 2 discarded files"), "{error}");
+        assert!(
+            error.contains("it keeps 1 discarded file, draft,"),
+            "{error}"
+        );
+        for id in ["one", "two"] {
+            let copy = store.join(format!("discard-{id}/0"));
+            assert!(
+                error.contains(&format!("draft from {}", copy.display())),
+                "{error}"
+            );
+        }
     }
     let paths = store.join("discard-one/original-paths");
     std::fs::write(paths, "cut").unwrap();

@@ -191,14 +191,10 @@ impl Handle {
                     }
                     checked = Ok(found);
                     if removal.keep != Keep::Discard {
-                        discards::ensure_none(&request.path).map_err(|reason| match care {
-                            Care::Accepted => format!(
-                                "Removal is refused: {reason}. To keep such files, put them back \
-                                 with Undo first. `--discard` removes the worktree without them \
-                                 and without anything unsaved in it."
-                            ),
-                            Care::Unattended { .. } => reason,
-                        })?;
+                        match care {
+                            Care::Accepted => discards::ensure_none_or_discard(&request.path),
+                            Care::Unattended { .. } => discards::ensure_none(&request.path),
+                        }?;
                     }
                     confirm_content(
                         request,

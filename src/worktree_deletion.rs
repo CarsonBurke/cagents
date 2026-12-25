@@ -171,8 +171,8 @@ pub enum Content {
         branch: Option<String>,
         token: String,
     },
-    /// Inspected, and files somebody discarded there go with it although they
-    /// could still be put back. No snapshot holds them. Also only for a client
+    /// Inspected, and files somebody discarded there, of which copies are kept,
+    /// can't be put back afterwards. No snapshot holds them. Also only for a client
     /// that offered [`Capability::WorktreeDisconnected`].
     WithDiscards {
         inspection: Inspection,

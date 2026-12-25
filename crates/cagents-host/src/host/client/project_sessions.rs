@@ -8,6 +8,7 @@ use crate::{
         agent_execution::continuation,
         chat,
         state::{ClientId, HostState},
+        work::removal::discards,
         workspace,
         worktree_removal::Reservation,
     },
@@ -54,6 +55,7 @@ pub(super) fn remove_worktree(
     }
     if close_sessions {
         removal.ensure_removable().map_err(refusal)?;
+        discards::ensure_none_for_older_window(removal.checkout().path()).map_err(refusal)?;
         let scope = ProjectSessionScope::new(vec![reservation.path().to_owned()], Vec::new());
         // Launch ownership authorizes the close. A reported working
         // directory can be stale or supplied by terminal output, so it only
@@ -64,9 +66,11 @@ pub(super) fn remove_worktree(
         })?;
     }
     reservation.ensure_unoccupied(host).map_err(refusal)?;
+    let checkout = removal.checkout().path().to_owned();
     removal
         .remove(deadline, || {
             reservation.ensure_no_device_processes()?;
+            discards::ensure_none_for_older_window(&checkout)?;
             check_close_open(host, deadline).map_err(|error| error.message)
         })
         .map_err(refusal)

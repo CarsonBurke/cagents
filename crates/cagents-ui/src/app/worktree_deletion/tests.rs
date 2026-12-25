@@ -1111,13 +1111,14 @@ fn stays(notice: TransientNotice) -> bool {
     log.next_expiry().is_none()
 }
 
-/// A clean worktree that keeps a discarded file for Undo.
+/// A clean worktree of which a discarded file is kept.
 fn with_discards() -> Review {
     let mut review = inspected(|_, _| {});
     if let Content::Inspected(inspection) = review.content {
         review.content = Content::WithDiscards {
             inspection,
-            discarded: "It keeps 1 discarded file for Undo, which would be lost with it.".into(),
+            discarded: "It keeps 1 discarded file, draft, which can't be put back afterwards."
+                .into(),
         };
     }
     review
@@ -1138,7 +1139,7 @@ fn discarded_files_kept_for_undo_are_told_as_lost() {
             Consequences {
                 kept: vec!["The branch feature is kept.".into()],
                 lost: vec![
-                    "It keeps 1 discarded file for Undo, which would be lost with it.".into()
+                    "It keeps 1 discarded file, draft, which can't be put back afterwards.".into()
                 ],
             }
         );

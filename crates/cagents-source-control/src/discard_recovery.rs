@@ -6,6 +6,8 @@
 //! those, a second receipt records what Git will write at the path, so undoing
 //! never overwrites a change made since.
 
+use crate::index::DiscardedFile;
+
 use cagents::{
     fs_safety::{self, FileRevision, Root},
     repository::{
@@ -16,12 +18,13 @@ use cagents::{
 use std::{
     collections::{BTreeSet, HashMap},
     ffi::{CString, OsStr, OsString},
-    fs::{File, Metadata},
+    fs::{File, Metadata, TryLockError},
     io::{self, Read, Write},
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::Path,
     sync::Arc,
-    time::{Duration, SystemTime},
+    thread,
+    time::{Duration, Instant, SystemTime},
 };
 
 const MAX_BATCHES: usize = 512;
@@ -50,17 +53,23 @@ impl Store {
     /// `admin` is the checkout's own Git directory: `.git`, or a linked
     /// worktree's folder in the main repository.
     pub(super) fn open(checkout: &Root, admin: &Root) -> io::Result<Self> {
-        if let Some(store) = Self::locate(checkout, true)?.pop() {
+        if let Some(store) = Self::locate(checkout, true, None)?.pop() {
             return Ok(store);
         }
-        Self::in_repository(checkout, admin, true)?.ok_or_else(|| {
+        Self::in_repository(checkout, admin, true, None)?.ok_or_else(|| {
             io::Error::other("no safe recovery directory on the checkout's filesystem")
         })
     }
 
-    pub(super) fn existing(checkout: &Root, admin: &Root) -> io::Result<Vec<Self>> {
-        let mut stores = Self::locate(checkout, false)?;
-        stores.extend(Self::in_repository(checkout, admin, false)?);
+    /// Every store that may hold a discard of this checkout. One that another
+    /// checkout is using is waited for, but not beyond `until`.
+    pub(super) fn existing(
+        checkout: &Root,
+        admin: &Root,
+        until: Option<Instant>,
+    ) -> io::Result<Vec<Self>> {
+        let mut stores = Self::locate(checkout, false, until)?;
+        stores.extend(Self::in_repository(checkout, admin, false, until)?);
         Ok(stores)
     }
 
@@ -77,11 +86,12 @@ impl Store {
         checkout: &Root,
         admin: &Root,
         create: bool,
+        until: Option<Instant>,
     ) -> io::Result<Option<Self>> {
         if admin.metadata()?.dev() != checkout.metadata()?.dev() {
             return Ok(None);
         }
-        Self::open_in(&Self::canonical(admin)?, create)
+        Self::open_in(&Self::canonical(admin)?, create, until)
     }
 
     /// `parent` under a stable name, for the private store's path-based setup.
@@ -94,7 +104,7 @@ impl Store {
     }
 
     /// The store in `parent`, or `None` when there is none to open.
-    fn open_in(parent: &Root, create: bool) -> io::Result<Option<Self>> {
+    fn open_in(parent: &Root, create: bool, until: Option<Instant>) -> io::Result<Option<Self>> {
         let name = Self::name();
         let name = Path::new(&name);
         let directory = if create {
@@ -119,7 +129,7 @@ impl Store {
         // store (in a shared folder such as /tmp) can be held by another
         // checkout's discard for a moment. Wait for it rather than failing;
         // stores are always taken nearest first.
-        lock.lock()?;
+        lock_until(&lock, until)?;
         if create {
             fs_safety::sync_directory(parent)?;
         }
@@ -129,7 +139,7 @@ impl Store {
         }))
     }
 
-    fn locate(checkout: &Root, create: bool) -> io::Result<Vec<Self>> {
+    fn locate(checkout: &Root, create: bool, until: Option<Instant>) -> io::Result<Vec<Self>> {
         let mut stores = Vec::new();
         for parent in fs_safety::RecoveryParentCandidates::new(Arc::new(checkout.try_clone()?))? {
             let parent = parent?;
@@ -137,7 +147,7 @@ impl Store {
                 continue;
             }
             // Ancestor discovery keeps ".." in its diagnostic path.
-            let Some(store) = Self::open_in(&Self::canonical(&parent)?, create)? else {
+            let Some(store) = Self::open_in(&Self::canonical(&parent)?, create, until)? else {
                 continue;
             };
             fs_safety::validate_recovery_parent(&store.directory, checkout, &[])?;
@@ -294,6 +304,40 @@ impl Store {
         Ok(true)
     }
 
+    /// The files saved from this checkout that aren't due to go. One batch that
+    /// can't be read is an error, unless it is another checkout's.
+    pub(super) fn files(&self, checkout: &Root) -> io::Result<Vec<DiscardedFile>> {
+        let mut files = Vec::new();
+        for id in self.batches()? {
+            let saved = fs_safety::metadata_beneath(&self.directory, Path::new(&id))
+                .map_err(io::Error::other)?;
+            if expired(saved.modified()?) {
+                continue;
+            }
+            let folder = self.directory.path().join(&id);
+            let paths = self
+                .batch(&id)
+                .and_then(|batch| Ok(retained_paths(&batch, checkout)?.map(|paths| (batch, paths))))
+                .map_err(|error| io::Error::other(format!("{}: {error}", folder.display())))?;
+            let Some((batch, paths)) = paths else {
+                continue;
+            };
+            files.extend(
+                paths
+                    .into_iter()
+                    // There is no copy of a file that had been deleted.
+                    .filter(|(slot, _)| {
+                        fs_safety::metadata_beneath(&batch, Path::new(&absence(slot))).is_err()
+                    })
+                    .map(|(slot, path)| DiscardedFile {
+                        path,
+                        copy: folder.join(slot),
+                    }),
+            );
+        }
+        Ok(files)
+    }
+
     pub(super) fn remove_batch(&self, batch: &Root) -> io::Result<()> {
         remove_batch(&self.directory, batch)?;
         fs_safety::sync_directory(&self.directory)
@@ -335,8 +379,28 @@ impl Store {
     }
 }
 
+fn lock_until(lock: &File, until: Option<Instant>) -> io::Result<()> {
+    let Some(until) = until else {
+        return lock.lock();
+    };
+    loop {
+        match lock.try_lock() {
+            Err(TryLockError::WouldBlock) if Instant::now() < until => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "a discard or an undo is still running; try again once it is done",
+                ));
+            }
+            taken => return taken.map_err(io::Error::from),
+        }
+    }
+}
+
 /// Whether a batch that last changed then goes with the next discard.
-pub(super) fn expired(changed: SystemTime) -> bool {
+fn expired(changed: SystemTime) -> bool {
     changed.elapsed().is_ok_and(|elapsed| elapsed >= RETENTION)
 }
 
@@ -1233,6 +1297,21 @@ fn encode_manifest(checkout: &Root, paths: &[RepoPath]) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Whether a manifest with `stamp` and `path` is from this checkout. A path is
+/// told from another even where the rest is damaged.
+fn is_from(stamp: &[u8], path: &[u8], checkout: &Root) -> io::Result<bool> {
+    if path != checkout.path().as_os_str().as_bytes() {
+        return Ok(false);
+    }
+    let recorded = std::str::from_utf8(stamp)
+        .ok()
+        .and_then(|stamp| stamp.strip_prefix("cagents-discard-v1 ")?.split_once(' '))
+        .and_then(|(device, inode)| Some((device.parse::<u64>().ok()?, inode.parse::<u64>().ok()?)))
+        .ok_or_else(|| io::Error::other("unknown discard recovery manifest"))?;
+    Ok(recorded == identity(&checkout.metadata()?))
+}
+
+/// What the batch still holds of this checkout, or `None` if it is another's.
 fn retained_paths(batch: &Root, checkout: &Root) -> io::Result<Option<Vec<(OsString, RepoPath)>>> {
     let marker = match fs_safety::metadata_beneath(batch, Path::new(PENDING)) {
         Ok(marker) => marker,
@@ -1245,19 +1324,21 @@ fn retained_paths(batch: &Root, checkout: &Root) -> io::Result<Option<Vec<(OsStr
         Err(error) => return Err(io::Error::other(error)),
     };
     let bytes = fs_safety::read_bounded(&mut receipt, MAX_MANIFEST)?;
-    let bytes = bytes
-        .strip_suffix(&[0])
-        .ok_or_else(|| io::Error::other("incomplete discard recovery manifest"))?;
-    let mut fields = bytes.split(|byte| *byte == 0);
-    let metadata = checkout.metadata()?;
-    let stamp = format!("cagents-discard-v1 {} {}", metadata.dev(), metadata.ino());
-    if fields.next() != Some(stamp.as_bytes())
-        || fields.next().map(OsStr::from_bytes) != Some(checkout.path().as_os_str())
-    {
+    let incomplete = || io::Error::other("incomplete discard recovery manifest");
+    let mut fields = bytes.splitn(3, |byte| *byte == 0);
+    let (Some(stamp), Some(path), Some(names)) = (fields.next(), fields.next(), fields.next())
+    else {
+        return Err(incomplete());
+    };
+    if !is_from(stamp, path, checkout)? {
         return Ok(None);
     }
     let mut paths = Vec::new();
-    for (position, name) in fields.enumerate() {
+    if names.is_empty() {
+        return Ok(Some(paths));
+    }
+    let names = names.strip_suffix(&[0]).ok_or_else(incomplete)?;
+    for (position, name) in names.split(|byte| *byte == 0).enumerate() {
         let slot = OsString::from(position.to_string());
         for entry in [slot.clone(), absence(&slot)] {
             match fs_safety::metadata_beneath(batch, Path::new(&entry)) {
@@ -1317,6 +1398,9 @@ mod tests {
         let (first, second) = (open("first"), open("second"));
         let held = Store::open(&first, &first).unwrap();
         let shared = identity(&held.directory.metadata().unwrap());
+        // A removal gives up in the end, as it can't tell what is in there.
+        let busy = Store::existing(&second, &second, Some(Instant::now()));
+        assert_eq!(busy.err().unwrap().kind(), io::ErrorKind::TimedOut);
         let (released, waiting) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             scope.spawn(move || {
@@ -1326,7 +1410,7 @@ mod tests {
             });
             // Stores come nearest first; a shared temporary directory above
             // the fixture may hold an unrelated one.
-            let stores = Store::existing(&second, &second).unwrap();
+            let stores = Store::existing(&second, &second, None).unwrap();
             assert_eq!(
                 stores
                     .first()
@@ -1498,7 +1582,7 @@ mod tests {
             Root::open(&path).unwrap()
         };
         let (checkout, admin) = (folder("checkout"), folder(admin));
-        let in_repository = |create| Store::in_repository(&checkout, &admin, create).unwrap();
+        let in_repository = |create| Store::in_repository(&checkout, &admin, create, None).unwrap();
         assert!(in_repository(false).is_none());
         let store = in_repository(true).unwrap();
         assert!(store.directory.path().starts_with(admin.path()));
@@ -1514,7 +1598,7 @@ mod tests {
         assert!(store.finish(batch).unwrap());
         drop(store);
 
-        let stores = Store::existing(&checkout, &admin).unwrap();
+        let stores = Store::existing(&checkout, &admin, None).unwrap();
         let (batch, paths) = stores
             .iter()
             .find_map(|store| store.for_restore(&checkout, &id).unwrap())
@@ -1766,7 +1850,7 @@ mod tests {
     fn a_folder_on_another_filesystem_is_refused() {
         let fixture = tempfile::tempdir().unwrap();
         let checkout = Root::open(&fixture.path().canonicalize().unwrap()).unwrap();
-        let store = Store::open_in(&checkout, true).unwrap().unwrap();
+        let store = Store::open_in(&checkout, true, None).unwrap().unwrap();
         let mounted = Root::open(Path::new(&format!("/proc/{}", std::process::id()))).unwrap();
         for name in ["cmdline", "deleted", "deleted/nested/file"] {
             let path = RepoPath::parse(name).unwrap();
@@ -1786,7 +1870,7 @@ mod tests {
         fs::create_dir(&admin).unwrap();
         fs::set_permissions(&admin, Permissions::from_mode(0o2770)).unwrap();
         let admin = Root::open(&admin).unwrap();
-        let store = Store::open_in(&admin, true).unwrap().unwrap();
+        let store = Store::open_in(&admin, true, None).unwrap().unwrap();
         assert_eq!(store.directory.metadata().unwrap().mode() & 0o7777, 0o700);
     }
 }

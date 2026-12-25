@@ -956,7 +956,7 @@ fn files_undo_could_put_back_are_named_before_they_go() {
         };
         assert_eq!(
             discarded(&named),
-            "It keeps 1 discarded file for Undo, which would be lost with it."
+            "It keeps 1 discarded file, draft, which can't be put back afterwards."
         );
 
         let all = Capabilities::supported();

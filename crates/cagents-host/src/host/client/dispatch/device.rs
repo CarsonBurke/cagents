@@ -177,7 +177,7 @@ fn execute(
             })?
         }
         operation => {
-            use crate::device_service::{self, Operation};
+            use crate::device_service::{self, GitOperation, Operation};
             let reply = match operation {
                 Operation::AccountsRead | Operation::AccountsRefresh => {
                     device_service::accounts(|| drop(shared))
@@ -198,6 +198,13 @@ fn execute(
                 Operation::ConversationHistory(request) => {
                     conversation_history(host, shared, request)
                 }
+                Operation::Git {
+                    root,
+                    operation: GitOperation::CheckWorktreeRemoval { name },
+                } => {
+                    drop(shared);
+                    check_worktree_removal(root, name)
+                }
                 operation => device_service::execute(operation),
             };
             reply.map_err(|message| {
@@ -206,6 +213,28 @@ fn execute(
         }
     };
     Ok((ServerResponse::DeviceOperation { reply }, Vec::new(), false))
+}
+
+/// Answers a window from before it could review a deletion: nothing, or why the
+/// worktree stays.
+fn check_worktree_removal(
+    root: std::path::PathBuf,
+    name: String,
+) -> Result<crate::device_service::Reply, String> {
+    use crate::device_service::{GitOperation, Operation, PreparedWorktreeRemoval, Reply};
+    let reply = crate::device_service::execute(Operation::Git {
+        root: root.clone(),
+        operation: GitOperation::CheckWorktreeRemoval { name: name.clone() },
+    })?;
+    if !matches!(&reply, Reply::Text(refusal) if refusal.is_empty()) {
+        return Ok(reply);
+    }
+    let kept = PreparedWorktreeRemoval::prepare(root, &name).and_then(|removal| {
+        crate::host::work::removal::discards::ensure_none_for_older_window(
+            removal.checkout().path(),
+        )
+    });
+    Ok(Reply::Text(kept.err().unwrap_or_default()))
 }
 
 /// A page reads up to hundreds of transcripts, which must not hold back

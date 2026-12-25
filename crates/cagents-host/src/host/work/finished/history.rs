@@ -54,7 +54,7 @@ const KNOWN: [&str; 19] = [
 /// holds every commit that its HEAD's log, ORIG_HEAD and REBASE_HEAD name. The
 /// log has to be whole, from the worktree's creation to the commit it is on.
 /// Nor may its Git directory hold anything that isn't [`KNOWN`], other than a
-/// folder for discards with nothing in it that Undo could still put back.
+/// folder for discards with nothing in it that isn't settled or due to go.
 ///
 /// A remote-tracking branch other than the default one holds nothing: a
 /// pruning fetch drops it once it is deleted on the remote. Nor does a branch's
