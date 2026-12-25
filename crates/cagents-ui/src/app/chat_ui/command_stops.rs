@@ -98,7 +98,7 @@ impl Runtime {
     }
 
     /// The commands that can be stopped from here, each with its row's id.
-    fn stoppable(&self) -> Vec<(&str, &LeftRunning)> {
+    fn stoppable_commands(&self) -> Vec<(&str, &LeftRunning)> {
         if !self.stops_commands() {
             return Vec::new();
         }
@@ -117,7 +117,7 @@ impl Runtime {
         let stops = &self.command_stops;
         let mut hasher = crate::fingerprint::hasher();
         (stops.menu, stops.keyboard).hash(&mut hasher);
-        for (item, task) in self.stoppable() {
+        for (item, task) in self.stoppable_commands() {
             (item, &task.label, stops.stopping(item)).hash(&mut hasher);
         }
         hasher.finish()
@@ -126,7 +126,7 @@ impl Runtime {
     /// Stop for what the agent left running, on the line that names it. It
     /// ends the one command there is, and with several asks which.
     pub(super) fn closing_stop(&self) -> Option<Element<'static, Message>> {
-        let commands = self.stoppable();
+        let commands = self.stoppable_commands();
         let (item, task) = *commands.first()?;
         let several = commands.len() > 1;
         let open = several && self.command_stops.menu;
@@ -284,7 +284,7 @@ impl Runtime {
     /// Lets go of the stops of commands that have ended, and says why the
     /// provider refused one asked for here.
     pub(super) fn settle_command_stops(&mut self) {
-        if self.command_stops.menu && self.stoppable().len() < 2 {
+        if self.command_stops.menu && self.stoppable_commands().len() < 2 {
             self.command_stops.menu = false;
         }
         if self.command_stops.asked.is_empty() {
@@ -416,7 +416,7 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
-        runtime.command_stops.menu = open && runtime.stoppable().len() > 1;
+        runtime.command_stops.menu = open && runtime.stoppable_commands().len() > 1;
         if !runtime.command_stops.menu {
             return Task::none();
         }
@@ -450,7 +450,7 @@ impl Cagents {
         if !runtime.command_stops.keyboard {
             return Task::none();
         }
-        let gone = runtime.stoppable().is_empty();
+        let gone = runtime.stoppable_commands().is_empty();
         if gone {
             runtime.command_stops.keyboard = false;
         }
