@@ -23,6 +23,10 @@ const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(30);
 /// can't take the window yet.
 const WAKING_TRIES: u8 = 3;
 
+const MIN_SIZE: iced::Size = iced::Size::new(480.0, 300.0);
+
+const KEEP_PROGRAMS_ID: &str = "device-reconnect.keep-programs";
+
 /// What a look found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Look {
@@ -73,6 +77,12 @@ pub enum ReconnectMessage {
     UpdateFinished(Result<Success, Failure>),
     OpenHere,
     OpenedHere(Result<(), String>),
+    /// Whether the device keeps this account's programs running once it is
+    /// signed out, where that is known.
+    KeepsPrograms(Option<bool>),
+    /// Have it do so.
+    KeepPrograms,
+    KeptPrograms(Result<(), String>),
     /// Copies a command the reason names.
     CopyCommand(String),
     Close,
@@ -125,6 +135,21 @@ impl Showing {
     }
 }
 
+/// What the device does with this account's programs, the terminals and chats
+/// it runs included, once the last connection to it ends.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum Programs {
+    /// It hasn't said, or can't.
+    #[default]
+    Unknown,
+    Kept,
+    Stopped,
+    /// It stops them, and was asked not to.
+    Asking,
+    /// It stops them, and why it couldn't be told not to.
+    Refused(String),
+}
+
 struct Reconnect {
     core: Core,
     request: Request,
@@ -154,6 +179,7 @@ struct Reconnect {
     /// refuses at once would otherwise look as though the button did nothing.
     retries: u32,
     last_retry: Option<std::time::SystemTime>,
+    programs: Programs,
 }
 
 impl Reconnect {
@@ -195,6 +221,26 @@ impl Reconnect {
             .await
             .unwrap_or_else(|error| Err((error.to_string(), None)));
             ReconnectMessage::Connected(result)
+        })
+    }
+
+    /// Asks a device that answered, and whose cagents only differs, what it
+    /// does with programs once it is signed out of.
+    fn ask_of_programs(&self) -> Task<ReconnectMessage> {
+        if self.programs != Programs::Unknown
+            || !matches!(&self.phase, Phase::Needs { need, .. } if *need != Need::Install)
+        {
+            return Task::none();
+        }
+        let device = self.request.device.clone();
+        cosmic::task::future(async move {
+            ReconnectMessage::KeepsPrograms(
+                tokio::task::spawn_blocking(move || {
+                    crate::device::lingering::keeps_programs(&device)
+                })
+                .await
+                .unwrap_or(None),
+            )
         })
     }
 
@@ -376,6 +422,7 @@ impl cosmic::Application for Reconnect {
             notice: None,
             retries: 0,
             last_retry: None,
+            programs: Programs::default(),
         };
         let task = screen.diagnose(reason, reachability);
         (screen, task)
@@ -416,7 +463,42 @@ impl cosmic::Application for Reconnect {
                     },
                     OpenFailure::Other(error) => Phase::Failed(error),
                 };
-                self.look_later()
+                Task::batch([self.ask_of_programs(), self.look_later()])
+            }
+            ReconnectMessage::KeepsPrograms(kept) => {
+                // An answer asked for earlier says nothing of what was
+                // pressed since.
+                if self.programs == Programs::Unknown {
+                    self.programs = match kept {
+                        Some(true) => Programs::Kept,
+                        Some(false) => Programs::Stopped,
+                        None => Programs::Unknown,
+                    };
+                }
+                Task::none()
+            }
+            ReconnectMessage::KeepPrograms => {
+                if !matches!(self.programs, Programs::Stopped | Programs::Refused(_)) {
+                    return Task::none();
+                }
+                self.programs = Programs::Asking;
+                let device = self.request.device.clone();
+                cosmic::task::future(async move {
+                    ReconnectMessage::KeptPrograms(
+                        tokio::task::spawn_blocking(move || {
+                            crate::device::lingering::keep_programs(&device)
+                        })
+                        .await
+                        .unwrap_or_else(|error| Err(error.to_string())),
+                    )
+                })
+            }
+            ReconnectMessage::KeptPrograms(result) => {
+                self.programs = match result {
+                    Ok(()) => Programs::Kept,
+                    Err(reason) => Programs::Refused(reason),
+                };
+                Task::none()
             }
             ReconnectMessage::Looked(wait, _) if wait != self.wait => Task::none(),
             // What is under way answers for itself; this only comes back to it.
@@ -625,29 +707,7 @@ impl cosmic::Application for Reconnect {
             Phase::Failed(reason) => {
                 retry = true;
                 rows.push(design::title(self.failed_title()).into());
-                match super::command_text::trailing_command(reason) {
-                    Some(trailing) => {
-                        if let Some(prose) = trailing.prose {
-                            rows.push(design::body(prose).into());
-                        }
-                        rows.push(super::command_text::command_row(
-                            trailing.command,
-                            crate::interaction::tooltip(
-                                crate::ui_controls::icon_button(
-                                    Icon::Copy,
-                                    format!("Copy the command {}", trailing.command),
-                                )
-                                .compact()
-                                .on_press(
-                                    ReconnectMessage::CopyCommand(trailing.command.to_owned()),
-                                ),
-                                "Copy command",
-                            ),
-                            design::base,
-                        ));
-                    }
-                    None => rows.push(design::body(reason.clone()).into()),
-                }
+                rows.extend(reason_rows(reason));
                 if self.away {
                     rows.push(
                         design::body(if self.woken == 0 {
@@ -680,19 +740,11 @@ impl cosmic::Application for Reconnect {
                 ));
             }
         }
-        let mut goes_on = Vec::new();
         if hosts_work {
-            // Linux ends them soon after the last sign-out, unless told to let
-            // the account's programs run on.
-            goes_on.push(format!(
-                "Terminals and chats running on {device} keep going, unless that computer stops your programs once you're disconnected."
-            ));
+            rows.extend(programs_rows(device, &self.programs));
         }
         if self.handed_over() {
-            goes_on.push("This goes on if you close this window.".to_owned());
-        }
-        if !goes_on.is_empty() {
-            rows.push(design::caption(goes_on.join(" ")).into());
+            rows.push(design::caption("This goes on if you close this window.").into());
         }
         if matches!(self.phase, Phase::Failed(_) | Phase::Needs { .. })
             && let Some(tried) = self.tried_again()
@@ -724,14 +776,118 @@ impl cosmic::Application for Reconnect {
                 .on_press_maybe(self.can_close().then_some(ReconnectMessage::Close))
                 .into(),
         );
-        rows.push(iced::widget::Space::new().height(Length::Fill).into());
-        rows.push(widget::row::with_children(actions).spacing(space::S).into());
-        widget::container(widget::column::with_children(rows).spacing(space::L))
-            .padding(space::XL)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        // The buttons stay in reach however much there is to read.
+        let reading = crate::interaction::overflow_fade_y(
+            crate::interaction::reveal_focus(
+                widget::scrollable(
+                    widget::container(widget::column::with_children(rows).spacing(space::L))
+                        .padding(design::with_vertical_rail(iced::Padding::ZERO))
+                        .width(Length::Fill),
+                )
+                .direction(iced::widget::scrollable::Direction::Vertical(
+                    design::scrollbar(),
+                ))
+                .overhang(crate::ui_controls::FOCUS_RING_REACH)
+                .width(Length::Fill)
+                .height(Length::Fill),
+            ),
+            design::base,
+        );
+        widget::container(
+            widget::column::with_children(vec![
+                reading,
+                widget::row::with_children(actions).spacing(space::S).into(),
+            ])
+            .spacing(space::L),
+        )
+        .padding(space::XL)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
     }
+}
+
+/// `reason`, with a command it ends by naming on a line of its own.
+fn reason_rows(reason: &str) -> Vec<Element<'_, ReconnectMessage>> {
+    let Some(trailing) = super::command_text::trailing_command(reason) else {
+        return vec![design::body(reason).into()];
+    };
+    let mut rows = Vec::new();
+    if let Some(prose) = trailing.prose {
+        rows.push(design::body(prose).into());
+    }
+    rows.push(command_line(trailing.command));
+    rows
+}
+
+/// `command`, with a button that copies it.
+fn command_line(command: &str) -> Element<'_, ReconnectMessage> {
+    super::command_text::command_row(
+        command,
+        crate::interaction::tooltip(
+            crate::ui_controls::icon_button(Icon::Copy, format!("Copy the command {command}"))
+                .compact()
+                .on_press(ReconnectMessage::CopyCommand(command.to_owned())),
+            "Copy command",
+        ),
+        design::base,
+    )
+}
+
+/// What becomes of the terminals and chats `device` runs while nothing here is
+/// connected to it, and, where it stops them, the press that has it not.
+fn programs_rows<'a>(
+    device: &'a str,
+    programs: &'a Programs,
+) -> Vec<Element<'a, ReconnectMessage>> {
+    let beneath = match programs {
+        Programs::Unknown => {
+            return vec![
+                design::caption(format!(
+                    "Terminals and chats running on {device} keep going, unless that computer stops your programs once you're disconnected."
+                ))
+                .into(),
+            ];
+        }
+        Programs::Kept => {
+            return vec![
+                design::caption(format!(
+                    "Terminals and chats running on {device} keep going while you're disconnected."
+                ))
+                .into(),
+            ];
+        }
+        Programs::Stopped | Programs::Asking => vec![
+            design::caption(format!(
+                "Now {device} stops them, your terminals and chats included, soon after your last connection to it ends. Letting them keep running also starts those set to start with your account when {device} starts. The button runs this there:"
+            ))
+            .into(),
+            command_line(crate::device::lingering::COMMAND),
+        ],
+        Programs::Refused(reason) => reason_rows(reason),
+    };
+    // Whatever kept it from being done may have passed, so it can be pressed
+    // again after a refusal.
+    let asking = *programs == Programs::Asking;
+    let question = widget::row::with_children(vec![
+        widget::container(design::heading(format!(
+            "Let your programs keep running on {device} after you disconnect?"
+        )))
+        .width(Length::Fill)
+        .into(),
+        crate::ui_controls::button::secondary("Let them keep running")
+            .id(widget::Id::new(KEEP_PROGRAMS_ID))
+            .name(format!(
+                "Let your programs keep running on {device} after you disconnect"
+            ))
+            .on_press_maybe((!asking).then_some(ReconnectMessage::KeepPrograms))
+            .into(),
+    ])
+    .spacing(space::S)
+    .align_y(Alignment::Center);
+    let mut rows: Vec<Element<'a, ReconnectMessage>> = vec![question.into()];
+    rows.extend(beneath);
+    vec![widget::column::with_children(rows).spacing(space::S).into()]
 }
 
 /// Runs the screen until it reopens the window, opens this computer's
@@ -750,7 +906,7 @@ pub fn run_device_reconnect(request: Request) -> Result<(), Box<dyn std::error::
         move || {
             let (window, open) = window::open(window::Settings {
                 size: iced::Size::new(640.0, 340.0),
-                min_size: Some(iced::Size::new(480.0, 300.0)),
+                min_size: Some(MIN_SIZE),
                 exit_on_close_request: false,
                 icon: Some(application_window_icon()),
                 // It stands in for the window it reopens, under the same
@@ -815,6 +971,7 @@ mod tests {
             notice: None,
             retries: 0,
             last_retry: None,
+            programs: Programs::default(),
         }
     }
 
@@ -1271,6 +1428,119 @@ mod tests {
             });
             let _ = screen.update(ReconnectMessage::StartUpdate);
             assert!(matches!(screen.phase, Phase::Needs { status: None, .. }));
+        }
+    }
+
+    /// What the device does with programs is asked once, and one press has it
+    /// keep them. A refusal stays in view with what to do about it.
+    #[test]
+    fn a_device_that_stops_programs_is_told_to_keep_them_by_one_press() {
+        let mut screen = screen(Phase::Checking);
+        drop(
+            screen.update(ReconnectMessage::Diagnosed(OpenFailure::Needs {
+                need: Need::Update(Some(1)),
+                blocked: None,
+            })),
+        );
+        // Nothing to press until it says it stops them.
+        assert_eq!(screen.programs, Programs::Unknown);
+        drop(screen.update(ReconnectMessage::KeepPrograms));
+        assert_eq!(screen.programs, Programs::Unknown);
+        drop(screen.update(ReconnectMessage::KeepsPrograms(None)));
+        assert_eq!(screen.programs, Programs::Unknown);
+
+        drop(screen.update(ReconnectMessage::KeepsPrograms(Some(false))));
+        assert_eq!(screen.programs, Programs::Stopped);
+        drop(screen.update(ReconnectMessage::KeepPrograms));
+        assert_eq!(screen.programs, Programs::Asking);
+        // An earlier question's answer doesn't bring the press back.
+        drop(screen.update(ReconnectMessage::KeepsPrograms(Some(false))));
+        assert_eq!(screen.programs, Programs::Asking);
+        // Nor does asking keep the screen from being closed.
+        assert!(screen.can_close());
+
+        drop(screen.update(ReconnectMessage::KeptPrograms(Err("refused".into()))));
+        assert_eq!(screen.programs, Programs::Refused("refused".into()));
+        // The connection may be back, so it can be pressed again.
+        drop(screen.update(ReconnectMessage::KeepPrograms));
+        assert_eq!(screen.programs, Programs::Asking);
+        drop(screen.update(ReconnectMessage::KeptPrograms(Ok(()))));
+        assert_eq!(screen.programs, Programs::Kept);
+    }
+
+    /// The closing buttons stay whole in the smallest window, however much
+    /// there is to read above them, and the press that keeps a device's
+    /// programs running is there to be seen without scrolling.
+    #[test]
+    fn the_buttons_stay_in_reach_in_a_small_window() {
+        use iced::advanced::{
+            Layout, layout,
+            widget::{Operation, Tree, operation::Focusable},
+        };
+        #[derive(Default)]
+        struct Controls {
+            all: Vec<iced::Rectangle>,
+            keep_programs: Option<iced::Rectangle>,
+        }
+        impl Operation for Controls {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn focusable(
+                &mut self,
+                id: Option<&widget::Id>,
+                bounds: iced::Rectangle,
+                _: &mut dyn Focusable,
+            ) {
+                self.all.push(bounds);
+                if id == Some(&widget::Id::new(KEEP_PROGRAMS_ID)) {
+                    self.keep_programs = Some(bounds);
+                }
+            }
+        }
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let size = MIN_SIZE;
+        for programs in [
+            Programs::Unknown,
+            Programs::Stopped,
+            Programs::Refused("Not allowed. Run `sudo loginctl enable-linger me`".into()),
+        ] {
+            let mut screen = screen(Phase::Needs {
+                need: Need::Update(Some(1)),
+                blocked: None,
+                status: None,
+            });
+            let offered = programs != Programs::Unknown;
+            screen.programs = programs;
+            let mut view = cosmic::Application::view(&screen);
+            let mut tree = Tree::new(view.as_widget());
+            let node = view.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, size),
+            );
+            let mut controls = Controls::default();
+            view.as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut controls);
+            // "Open on this computer" and "Close".
+            let closing = &controls.all[controls.all.len() - 2..];
+            for button in closing {
+                assert_eq!(button.height, design::DENSE_ROW_HEIGHT, "{button:?}");
+                assert!(
+                    button.y + button.height <= size.height
+                        && button.x + button.width <= size.width,
+                    "{button:?}"
+                );
+            }
+            assert_eq!(controls.keep_programs.is_some(), offered);
+            if let Some(button) = controls.keep_programs {
+                assert_eq!(button.height, design::DENSE_ROW_HEIGHT, "{button:?}");
+                assert!(
+                    button.y + button.height <= closing[0].y - space::L
+                        && button.x + button.width <= size.width - space::XL,
+                    "{button:?}"
+                );
+            }
         }
     }
 
