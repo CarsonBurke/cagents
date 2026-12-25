@@ -3,7 +3,11 @@
 
 By default this script performs a dry run and reports what it would remove and
 why every other worktree or branch stays. Pass --apply to remove eligible
-worktrees, branches, and stale Git worktree admin records.
+worktrees and branches.
+
+Git's record of a worktree whose folder is gone stays, and is listed: it holds
+the only trace of what was staged there. Drop one with
+`git worktree remove --force PATH`, never all of them with `git worktree prune`.
 
 A linked worktree is eligible for removal only when ALL of the following hold:
 - it is not the primary checkout, the current working tree, or listed with
@@ -44,6 +48,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -221,6 +226,21 @@ def parse_worktrees(repo: Path) -> list[WorktreeRecord]:
             current["prunable"] = True
     flush()
     return records
+
+
+GONE = ("its folder is gone", "its .git file is gone")
+
+
+def gone(record: WorktreeRecord) -> str | None:
+    """Why a worktree that isn't there is kept, and what drops its record, or None for one that is there."""
+    if not record.path.exists():
+        path = shlex.quote(str(record.path))
+        force = "--force --force" if record.locked else "--force"
+        return (f"{GONE[0]}{' and it is locked' if record.locked else ''}; `git worktree remove {force} {path}` "
+                "drops Git's record of it, with anything staged there")
+    if record.prunable:
+        return f"{GONE[1]}; `git worktree repair` makes it again"
+    return None
 
 
 def is_reserved_worktree(path: Path, primary: Path) -> bool:
@@ -533,10 +553,10 @@ def plan_prune(
     include_fresh: bool = False,
     now: float | None = None,
     process_cwds: set[Path] | None = None,
-) -> tuple[list[WorktreeDecision], list[BranchDecision], list[str]]:
+) -> tuple[list[WorktreeDecision], list[BranchDecision]]:
     records = parse_worktrees(repo)
     if not records:
-        return [], [], []
+        return [], []
     primary = records[0].path
     common_dir = resolve_common_dir(repo)
     branches = local_branch_tracks(repo)
@@ -552,12 +572,13 @@ def plan_prune(
         return squash_cache[commit]
 
     worktree_decisions: list[WorktreeDecision] = []
-    prunable_admin: list[str] = []
     kept_branches_in_use: set[str] = set()
 
     for index, record in enumerate(records):
-        if record.prunable or not record.path.exists():
-            prunable_admin.append(str(record.path))
+        if reason := gone(record):
+            worktree_decisions.append(WorktreeDecision(str(record.path), record.branch, "keep", reason, record.head))
+            if record.branch:
+                kept_branches_in_use.add(record.branch)
             continue
 
         if index == 0 or record.bare:
@@ -691,7 +712,7 @@ def plan_prune(
         else:
             branch_decisions.append(BranchDecision(name, "keep", "unmerged", sha))
 
-    return worktree_decisions, branch_decisions, prunable_admin
+    return worktree_decisions, branch_decisions
 
 
 def find_stray_shots_dirs(repo: Path) -> list[str]:
@@ -731,6 +752,9 @@ def remove_worktree(repo: Path, item: WorktreeDecision, disposable: frozenset[st
     # entering during earlier removals are never raced or lost.
     path = Path(item.path)
     if not path.exists():
+        for record in parse_worktrees(repo):
+            if record.path == path:
+                raise RuntimeError(gone(record))
         return
     if path_is_in_use(path, active_process_cwds()):
         raise RuntimeError("a live process is using this worktree")
@@ -785,7 +809,6 @@ def apply_prune(
     repo: Path,
     worktrees: list[WorktreeDecision],
     branches: list[BranchDecision],
-    prunable_admin: list[str],
     stray_shots: list[str] | None = None,
     base_ref: str | None = None,
     stopped: Sequence[int] = (),
@@ -814,15 +837,6 @@ def apply_prune(
             worktrees[index] = replace(item, action="keep", reason=str(error))
             refused.append(f"kept worktree {item.path}: {error}")
             branches_in_use.add(item.branch)
-
-    if stopped:
-        prunable_admin.clear()
-    elif prunable_admin or any(item.action == "remove" for item in worktrees):
-        try:
-            run_git(repo, "worktree", "prune", check=True)
-        except RuntimeError as error:
-            refused.append(f"kept the stale worktree records: {error}")
-            prunable_admin.clear()
 
     for index, item in enumerate(branches):
         if item.action != "delete":
@@ -971,7 +985,7 @@ def main(argv: list[str] | None = None) -> int:
         base_ref = resolve_base_ref(repo, args.base)
         keep_paths = {Path(os.path.realpath(p)) for p in args.keep}
         keep_branches = set(args.keep_branch)
-        worktrees, branches, prunable_admin = plan_prune(
+        worktrees, branches = plan_prune(
             repo=repo,
             base_ref=base_ref,
             cwd=cwd,
@@ -987,7 +1001,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.apply:
             with stopping_between_items() as stopped:
                 refused = apply_prune(
-                    repo, worktrees, branches, prunable_admin, stray_shots, base_ref=base_ref, stopped=stopped
+                    repo, worktrees, branches, stray_shots, base_ref=base_ref, stopped=stopped
                 )
     except RuntimeError as error:
         print(f"prune-worktrees: {error}", file=sys.stderr)
@@ -996,7 +1010,7 @@ def main(argv: list[str] | None = None) -> int:
         for line in refused:
             print(f"prune-worktrees: {line}", file=sys.stderr)
     with output_may_fail(sys.stdout) as failed:
-        print_report(args, base_ref, worktrees, branches, prunable_admin, stray_shots, refused)
+        print_report(args, base_ref, worktrees, branches, stray_shots, refused)
     return 128 + stopped[0] if stopped else 1 if refused or failed else 0
 
 
@@ -1005,7 +1019,6 @@ def print_report(
     base_ref: str,
     worktrees: list[WorktreeDecision],
     branches: list[BranchDecision],
-    prunable_admin: list[str],
     stray_shots: list[str],
     refused: list[str],
 ) -> None:
@@ -1015,7 +1028,6 @@ def print_report(
             "base": base_ref,
             "worktrees": [asdict(item) for item in worktrees],
             "branches": [asdict(item) for item in branches],
-            "prunable_admin": prunable_admin,
             "stray_shots": stray_shots,
         }
         print(json.dumps(payload, indent=2))
@@ -1029,29 +1041,28 @@ def print_report(
     for item in removed_wt:
         label = f"{item.path} ({item.branch})" if item.branch else item.path
         print(f"{verb} worktree: {label} [{item.reason}]")
-    for path in prunable_admin:
-        print(f"{'Pruned' if args.apply else 'Would prune'} stale worktree record: {path}")
     for item in deleted_br:
         print(f"{branch_verb} branch: {item.branch} [{item.reason}]")
     for path in stray_shots:
         print(f"{verb} stray shots directory: {path}")
 
+    for item in worktrees:
+        # Nothing else ever names one that is gone, so it is listed each time.
+        if item.action == "keep" and (args.verbose or item.reason.startswith(GONE)):
+            label = f"{item.path} ({item.branch})" if item.branch else item.path
+            print(f"Keep worktree: {label} [{item.reason}]")
     if args.verbose:
-        for item in worktrees:
-            if item.action == "keep":
-                label = f"{item.path} ({item.branch})" if item.branch else item.path
-                print(f"Keep worktree: {label} [{item.reason}]")
         for item in branches:
             if item.action == "keep":
                 print(f"Keep branch: {item.branch} [{item.reason}]")
 
-    if not removed_wt and not deleted_br and not prunable_admin and not stray_shots and not refused:
+    if not removed_wt and not deleted_br and not stray_shots and not refused:
         print(f"Nothing to prune against {base_ref}.")
     elif not args.apply:
         print(
             f"Dry run complete against {base_ref}: "
             f"{len(removed_wt)} worktree(s), {len(deleted_br)} branch(es), "
-            f"{len(prunable_admin)} stale record(s), {len(stray_shots)} stray shots dir(s). "
+            f"{len(stray_shots)} stray shots dir(s). "
             "Re-run with --apply to remove."
         )
 
