@@ -140,16 +140,7 @@ const FACT_NAME_WIDTH: f32 = 84.0;
 /// What an agent of `provider` started with permission `mode` is said to have.
 pub fn permission_label(provider: Provider, mode: Option<&str>) -> &str {
     mode.map_or("The agent's default", |mode| {
-        match (provider, mode) {
-            // An approval policy alone leaves the sandbox to Codex's settings.
-            (Provider::Codex, "never") => "Never ask",
-            (Provider::Codex, "on-request") => "Ask when the agent requests it",
-            (Provider::Codex, "on-failure") => "Ask on failure",
-            (Provider::Codex, "untrusted") => "Ask before unknown commands",
-            (Provider::Omp, "always-ask") => "Always ask",
-            (Provider::Omp, "write") => "Allow writes",
-            _ => permission_mode::label(provider, permission_mode::meaning(provider, mode)),
-        }
+        permission_mode::spec_label(provider, mode)
     })
 }
 
@@ -170,15 +161,7 @@ pub(super) fn while_asking(stewards: bool, merges: bool) -> &'static str {
 pub fn permission_allows(provider: Provider, mode: Option<&str>) -> String {
     match mode {
         None => format!("What {}'s own settings allow", provider.label()),
-        Some(mode) => match (provider, mode) {
-            (Provider::Codex, "never" | "on-request" | "on-failure" | "untrusted") => {
-                "What Codex's own sandbox setting allows".to_owned()
-            }
-            (Provider::Omp, "always-ask") => "Review every tool request".to_owned(),
-            (Provider::Omp, "write") => "Allow file changes; review other tool requests".to_owned(),
-            _ => permission_mode::description(provider, permission_mode::meaning(provider, mode))
-                .to_owned(),
-        },
+        Some(mode) => permission_mode::spec_description(provider, mode).to_owned(),
     }
 }
 

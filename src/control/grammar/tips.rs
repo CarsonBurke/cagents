@@ -52,8 +52,10 @@ const ELSEWHERE: &[(&str, &[&str], &str)] = &[
     ("account", &["use", "switch"], "account default"),
     ("automation", &["start", "trigger"], "automation run-now"),
     ("automation", &["log", "logs"], "automation history"),
+    ("automation", &["reject"], "automation decline"),
     ("chat", &["list", "ls", "status"], "sessions"),
     ("command", &["start"], "command run"),
+    ("command", &["decline"], "command reject"),
     ("gh", &["pr", "checks"], "gh pr-status"),
     ("gh", &["issue"], "gh issue-status"),
     ("linear", &["show", "get", "view"], "linear issue"),
@@ -199,13 +201,17 @@ fn listing(grammar: &Command, path: &[&str], argument: &str) -> Option<String> {
     if argument.starts_with('-') {
         return None;
     }
-    let (_, parents) = path.split_last()?;
+    let (verb, parents) = path.split_last()?;
+    let lists = match *verb {
+        "proposals" | "approve" | "decline" | "reject" => "proposals",
+        _ => "list",
+    };
     let parent = parents
         .iter()
         .try_fold(grammar, |command, name| command.find_subcommand(name))?;
     parent
-        .find_subcommand("list")
-        .map(|_| format!("{} list", parents.join(" ")))
+        .find_subcommand(lists)
+        .map(|_| format!("{} {lists}", parents.join(" ")))
 }
 
 #[cfg(test)]
@@ -246,6 +252,8 @@ mod tests {
             ("mobile status", "`cagents mobile phones`"),
             ("work delete", "`cagents work rm`"),
             ("work comments list", "`cagents work comments`"),
+            ("automation reject", "`cagents automation decline`"),
+            ("command decline", "`cagents command reject`"),
         ] {
             let error = refusal(typed);
             assert!(
@@ -312,6 +320,12 @@ mod tests {
         for (typed, listing) in [
             ("automation show 1a2b", "automation list"),
             ("automation run 1a2b", "automation history"),
+            ("automation proposals 1a2b", "automation proposals"),
+            (
+                "automation approve 1a2b --revision 1",
+                "automation proposals",
+            ),
+            ("command reject 1a2b --revision 1", "command proposals"),
         ] {
             let error = refusal(typed);
             let tip = format!("tip: it takes the whole ID, as `cagents {listing}` prints it");
