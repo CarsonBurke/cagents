@@ -76,7 +76,8 @@ mod waits;
 pub(in crate::host) use automation::{Routed, route};
 use waits::{After, Begin, Followed};
 pub(in crate::host) use waits::{
-    choosing_mode, plan, saved_limit, settings_chosen, waits_for_usage, waits_for_usage_until,
+    choosing_mode, folders_waited_in, plan, saved_limit, settings_chosen, waits_for_usage,
+    waits_for_usage_until,
 };
 
 /// What a run says that was to go on under an account the person archived.
