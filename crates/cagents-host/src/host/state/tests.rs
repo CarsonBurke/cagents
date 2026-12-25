@@ -4956,15 +4956,17 @@ fn follow_ups_are_lined_up_until_the_last_window_has_sent_them() {
 }
 
 #[test]
-fn a_window_that_goes_away_keeps_its_follow_ups_lined_up_until_one_lets_them_go() {
+fn a_window_that_goes_away_keeps_its_follow_ups_lined_up_until_it_is_back() {
     let host = HostLock::new(test_host());
     let held = host.held_followups();
     let [chat, next] = [(); 2].map(|()| TerminalId::new());
     held.set_held(chat, 11, true);
     held.set_held(chat, 12, true);
-    assert!(held.release_client(12));
-    assert_eq!(held.lined_up(chat), LinedUp::Held, "another still has them");
-    assert!(held.release_client(11));
+    assert!(held.release_client(12, 12));
+    assert_eq!(held.lined_up(chat), LinedUp::Held, "another holds some");
+    // That one was there all along, so what it lets go or sends is its own.
+    held.set_held(chat, 11, false);
+    held.sent(chat, 11);
     assert!(!held.is_held(chat), "messages needn't wait for it");
     assert_eq!(held.lined_up(chat), LinedUp::Away);
 
@@ -4976,17 +4978,48 @@ fn a_window_that_goes_away_keeps_its_follow_ups_lined_up_until_one_lets_them_go(
     held.carry_over(next, next);
     assert_eq!(held.lined_up(next), LinedUp::Away);
 
-    // Back, it says again what it held, and then sends that.
+    // Back, it can hold something new.
     held.set_held(next, 13, true);
-    assert!(held.expects(next));
     assert_eq!(held.lined_up(next), LinedUp::Held);
-    held.set_held(next, 13, false);
     assert!(!held.expects(next));
+    held.set_held(next, 13, false);
     assert!(matches!(held.lined_up(next), LinedUp::Coming(_)));
 
     // One that holds nothing leaves nothing behind.
-    assert!(!held.release_client(13));
+    assert!(!held.release_client(13, 13));
     assert!(matches!(held.lined_up(next), LinedUp::Coming(_)));
+}
+
+#[test]
+fn each_window_that_went_away_comes_back_for_itself() {
+    let host = HostLock::new(test_host());
+    let held = host.held_followups();
+    let chat = TerminalId::new();
+    held.set_held(chat, 11, true);
+    held.set_held(chat, 12, true);
+    held.release_client(11, 12);
+    held.release_client(12, 12);
+    // One is back with nothing held, and sends what it had as a draft.
+    held.sent(chat, 13);
+    held.sent(chat, 13);
+    assert_eq!(held.lined_up(chat), LinedUp::Away, "the other isn't back");
+    held.sent(chat, 14);
+    assert_eq!(held.lined_up(chat), LinedUp::No);
+}
+
+#[test]
+fn a_chat_closed_for_good_has_nothing_lined_up() {
+    let host = HostLock::new(test_host());
+    let held = host.held_followups();
+    let chat = TerminalId::new();
+    held.set_held(chat, 11, true);
+    held.set_held(chat, 12, true);
+    held.release_client(11, 12);
+    held.closed(chat);
+    assert_eq!(held.lined_up(chat), LinedUp::No);
+    // Its window goes away only after that.
+    assert!(!held.release_client(12, 12));
+    assert_eq!(held.lined_up(chat), LinedUp::No);
 }
 
 #[test]

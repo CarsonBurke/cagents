@@ -152,10 +152,11 @@ struct HeldFollowups {
     /// The conversations no window may hold anything for now, whose follow-ups
     /// are still on their way.
     coming: BTreeMap<TerminalId, Coming>,
-    /// The conversations a window held follow-ups for as it went away, by
-    /// closing or losing its connection. It keeps them, and sends them once it
-    /// is back.
-    away: BTreeSet<TerminalId>,
+    /// The conversations windows held follow-ups for as they went away, by
+    /// closing or losing their connection. A window keeps them, and sends them
+    /// once it is back. For each, the newest connection there was as it left:
+    /// only a newer one can be that window again.
+    away: BTreeMap<TerminalId, Vec<ClientId>>,
 }
 
 struct Coming {
@@ -183,6 +184,27 @@ impl HeldFollowups {
         self.coming.retain(|_, coming| coming.until > now);
         let until = now + within;
         self.coming.insert(chat_id, Coming { until, moved });
+    }
+
+    /// `client` holds, sends or lets go of what a person wrote for `chat_id`.
+    /// Where it can be a window that went away, that one is back.
+    fn came_back(&mut self, chat_id: TerminalId, client: ClientId) {
+        let Some(away) = self.away.get_mut(&chat_id) else {
+            return;
+        };
+        let Some(at) = away.iter().position(|newest| *newest < client) else {
+            return;
+        };
+        away.remove(at);
+        for newest in away.iter_mut() {
+            // It is one window, so another that left is still to come back.
+            *newest = client.max(*newest);
+        }
+        if away.is_empty() {
+            self.away.remove(&chat_id);
+        }
+        // What it says from now on is not what it held before a move.
+        self.coming.remove(&chat_id);
     }
 }
 
@@ -225,7 +247,7 @@ impl SharedHeldFollowups {
         }) {
             return LinedUp::Held;
         }
-        if held.away.contains(&chat_id) {
+        if held.away.contains_key(&chat_id) {
             return LinedUp::Away;
         }
         held.coming
@@ -242,23 +264,40 @@ impl SharedHeldFollowups {
     }
 
     /// Whether a window that says now that it holds follow-ups for `chat_id`
-    /// can mean those it held before the conversation moved there, or before
-    /// the window went away.
+    /// can mean those it held before the conversation moved there.
     pub(in crate::host) fn expects(&self, chat_id: TerminalId) -> bool {
-        let held = self.0.lock();
-        held.away.contains(&chat_id)
-            || held
-                .coming
-                .get(&chat_id)
-                .is_some_and(|coming| coming.moved && coming.until > Instant::now())
+        self.0
+            .lock()
+            .coming
+            .get(&chat_id)
+            .is_some_and(|coming| coming.moved && coming.until > Instant::now())
     }
 
     /// The conversation in `from` goes on in `to`, and so does what a window
     /// went away with.
     pub(in crate::host) fn carry_over(&self, from: TerminalId, to: TerminalId) {
         let mut map = self.0.lock();
-        if map.away.remove(&from) {
-            map.away.insert(to);
+        if let Some(away) = map.away.remove(&from) {
+            map.away.entry(to).or_default().extend(away);
+        }
+    }
+
+    /// `client` gave the conversation a message the person wrote.
+    pub(in crate::host) fn sent(&self, chat_id: TerminalId, client: ClientId) {
+        self.0.lock().came_back(chat_id, client);
+    }
+
+    /// The conversation was closed for good, so no window holds anything for
+    /// it any more, nor comes back with it.
+    pub(in crate::host) fn closed(&self, chat_id: TerminalId) {
+        let mut map = self.0.lock();
+        map.away.remove(&chat_id);
+        map.coming.remove(&chat_id);
+        if let Some(holders) = map.holders.get_mut(&chat_id) {
+            holders.retain(|client| *client == super::agent_execution::EXECUTION_CLIENT);
+            if holders.is_empty() {
+                map.holders.remove(&chat_id);
+            }
         }
     }
 
@@ -269,7 +308,11 @@ impl SharedHeldFollowups {
         held: bool,
     ) -> bool {
         let mut map = self.0.lock();
+        let person = client != super::agent_execution::EXECUTION_CLIENT;
         if held {
+            if person {
+                map.came_back(chat_id, client);
+            }
             return map.holders.entry(chat_id).or_default().insert(client);
         }
         let Some(holders) = map.holders.get_mut(&chat_id) else {
@@ -279,15 +322,15 @@ impl SharedHeldFollowups {
         if holders.is_empty() {
             map.holders.remove(&chat_id);
         }
-        if released && client != super::agent_execution::EXECUTION_CLIENT {
-            // A window that came back lets go of what it went away with too.
-            map.away.remove(&chat_id);
+        if released && person {
             map.comes(chat_id, Self::SENDING, false);
         }
         released
     }
 
-    pub(in crate::host) fn release_client(&self, client: ClientId) -> bool {
+    /// `client` is gone, and `newest` is the newest one there is. Returns
+    /// whether it held anything.
+    pub(in crate::host) fn release_client(&self, client: ClientId, newest: ClientId) -> bool {
         let mut map = self.0.lock();
         let mut released = Vec::new();
         map.holders.retain(|chat_id, holders| {
@@ -297,7 +340,12 @@ impl SharedHeldFollowups {
             !holders.is_empty()
         });
         let any = !released.is_empty();
-        map.away.extend(released);
+        for chat_id in released {
+            map.away
+                .entry(chat_id)
+                .or_default()
+                .push(newest.max(client));
+        }
         any
     }
 
@@ -3062,7 +3110,9 @@ impl HostState {
         if recheck_history {
             self.recheck_history_readers();
         }
-        self.held_followups.release_client(client_id);
+        let newest = self.clients.keys().next_back().copied();
+        self.held_followups
+            .release_client(client_id, newest.unwrap_or(client_id));
         let handles = self.presentation.disconnect_client(client_id);
         if let Some(delivery) = self.clients.remove(&client_id) {
             delivery.close_after_drain();

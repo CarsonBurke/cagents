@@ -302,14 +302,14 @@ once it works again Stop stops it as usual. The message goes to an account with
 usage left, and takes the chat there. With none left it stays in the composer,
 and the chat waits for you to send it. A message you lined up before the account
 ran out comes instead of the stopped turn too, also if you closed its window
-since: open it again and the message goes first. If the message hasn't been sent
-within five minutes of when the chat could go on, the chat is asked to finish
-the stopped turn first. **Start now** and **Try now** don't wait for the
-message. If the chat's process has already ended by the time you send a
-message, the chat still arrives under the other account and waits for you
-there, or is closed there; a message sent in that moment is refused and stays
-in the composer. The chat does not return to an account before that account's
-usage does.
+since: open it again and the message goes first. If the window stays closed, or
+an open one hasn't sent the message, for five minutes from when the chat could
+go on, the chat is asked to finish the stopped turn first. **Start now** and
+**Try now** don't wait for the message. If the chat's process has already ended
+by the time you send a message, the chat still arrives under the other account
+and waits for you there, or is closed there; a message sent in that moment is
+refused and stays in the composer. The chat does not return to an account
+before that account's usage does.
 
 A chat whose sign-in ran out during a turn never moves by itself. Beside **Sign
 in again** it offers **Continue on** another account that has usage left, or

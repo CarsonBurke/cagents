@@ -39,6 +39,8 @@ use std::{
 };
 
 const WINDOW: u64 = 1;
+/// The connection of a window that was closed and is open again.
+const REOPENED: u64 = 2;
 /// A command that ran, and its result, as Claude keeps them.
 const TOOL_RAN: &str = concat!(
     r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"make release"}}]}}"#,
@@ -605,8 +607,32 @@ impl Limited {
 
     /// It is open again and shows the conversation in `chat`.
     fn open_window(&self, chat: TerminalId) {
-        self.host.lock().unwrap().register_client(WINDOW);
-        self.show(chat);
+        self.host.lock().unwrap().register_client(REOPENED);
+        self.show_in(REOPENED, chat);
+    }
+
+    /// What the person lines up there, or lets go.
+    fn reopened_window_holds(&self, chat_id: TerminalId, held: bool) {
+        let request = ClientRequest::ChatHoldsFollowups { chat_id, held };
+        process_request(&self.host, REOPENED, request).unwrap();
+    }
+
+    /// What the person sends there.
+    fn reopened_window_sends(&self, chat_id: TerminalId, text: &str) {
+        let command = Command::Prompt {
+            text: text.into(),
+            attachments: Vec::new(),
+            mode: chat::PromptMode::Send,
+        };
+        let request = ClientRequest::ChatCommand { chat_id, command };
+        process_request(&self.host, REOPENED, request).unwrap();
+    }
+
+    fn assert_wait_ends(&self) {
+        eventually("the wait ending", || {
+            self.scan();
+            self.wait().is_none()
+        });
     }
 
     /// The conversation waits for its own account, and a window holds what the
@@ -754,9 +780,13 @@ impl Limited {
     /// does once that names it. A test can learn the name before the process
     /// is published, which the daemon refuses as something to ask again.
     fn show(&self, successor: TerminalId) {
+        self.show_in(WINDOW, successor);
+    }
+
+    fn show_in(&self, window: u64, successor: TerminalId) {
         eventually("the pane showing the conversation", || {
             let session = self.session(successor);
-            match process_request(&self.host, WINDOW, ClientRequest::ChatAttach { session }) {
+            match process_request(&self.host, window, ClientRequest::ChatAttach { session }) {
                 Ok(_) => true,
                 Err(error) => {
                     assert!(error.retryable, "{error:?}");
@@ -2197,7 +2227,7 @@ fn a_follow_up_a_window_never_sends_stops_holding_the_old_task_back() {
 }
 
 /// A window that closed still has the message, and sends it once it is open
-/// again. That is nothing the person wrote since the limit.
+/// again. Whatever it holds then comes instead of the old turn.
 #[test]
 fn a_message_lined_up_in_a_closed_window_goes_ahead_once_it_is_open_again() {
     if isolated("host::agent_execution::continuation::tests::a_message_lined_up_in_a_closed_window_goes_ahead_once_it_is_open_again").is_some() {
@@ -2209,19 +2239,85 @@ fn a_message_lined_up_in_a_closed_window_goes_ahead_once_it_is_open_again() {
     chat.account_is_back();
     chat.assert_rests();
     chat.open_window(id);
-    chat.window_holds(true);
-    chat.assert_rests();
-    assert!(chat.wait().is_some(), "it says only what it held before");
-    chat.window_holds(false);
-    chat.prompt(id, "the lined up message");
-    eventually("the wait ending", || {
-        chat.scan();
-        chat.wait().is_none()
-    });
+    chat.reopened_window_holds(id, true);
+    chat.assert_wait_ends();
+    chat.assert_stays(1);
+    chat.reopened_window_holds(id, false);
+    chat.reopened_window_sends(id, "the lined up message");
     let handle = chat.handle(id);
-    eventually("its turn ending", || handle.is_idle());
+    eventually("its turn ending", || {
+        chat.prompts().len() == 2 && handle.is_idle()
+    });
     chat.assert_stays(2);
     assert!(chat.prompts()[1].contains("the lined up message"));
+}
+
+/// What a window held as it closed can be an ordinary draft once it is open
+/// again. Sent by hand, it leaves nothing behind that a later message, written
+/// at the next limit, could be taken for.
+#[test]
+fn a_message_written_after_coming_back_goes_ahead_at_the_next_limit() {
+    if isolated("host::agent_execution::continuation::tests::a_message_written_after_coming_back_goes_ahead_at_the_next_limit").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_behind_a_follow_up();
+    let id = chat.chat.id;
+    let handle = chat.handle(id);
+    chat.close_window();
+    chat.open_window(id);
+    chat.reopened_window_sends(id, "the draft");
+    assert_eq!(chat.host.held_followups().lined_up(id), LinedUp::No);
+    chat.assert_wait_ends();
+    eventually("the draft's turn ending", || {
+        chat.prompts().len() == 2 && handle.is_idle()
+    });
+    chat.scan();
+
+    chat.reopened_window_sends(id, "USAGE_LIMIT");
+    eventually("the account running out again", || {
+        chat.prompts().len() == 3 && ran_out(&handle)
+    });
+    eventually("the conversation waiting again", || {
+        chat.scan();
+        chat.wait().is_some_and(|wait| wait.waits_for.is_some())
+    });
+    chat.reopened_window_holds(id, true);
+    chat.assert_wait_ends();
+    chat.account_is_back();
+    chat.assert_stays(3);
+}
+
+/// The time a window has to come back starts with the usage, also where the
+/// process shows no limit that would tell.
+#[test]
+fn a_window_has_its_time_only_once_usage_is_back() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_window_has_its_time_only_once_usage_is_back",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    chat.open_again();
+    let id = chat.chat.id;
+    // As one held it before the limit.
+    chat.host.held_followups().set_held(id, WINDOW, true);
+    chat.close_window();
+    let gives_way = || {
+        let courier = chat.continuations();
+        courier.continuations().giving_way(Lineage(id), now())
+    };
+    chat.assert_rests();
+    assert_eq!(gives_way(), None, "usage isn't back");
+    chat.account_is_back();
+    chat.assert_rests();
+    assert!(gives_way().is_some());
+    chat.continuations()
+        .continuations()
+        .gave_way_for(FOLLOW_UP_FIRST);
+    chat.look_now();
+    chat.assert_goes_on_where_it_is();
 }
 
 /// Where no window comes back, the old turn is finished all the same.
@@ -2257,20 +2353,17 @@ fn a_message_in_a_closed_window_goes_first_across_a_move() {
     chat.close_window();
     chat.keep_here(false);
     let successor = chat.assert_moved();
-    // As when the time an open window has to say it again is over.
-    chat.host.held_followups().expect(successor, Duration::ZERO);
     chat.assert_rests();
     chat.open_window(successor);
-    chat.window_holds_for(successor, true);
-    chat.assert_rests();
-    chat.window_holds_for(successor, false);
-    chat.prompt(successor, "the lined up message");
-    eventually("the wait ending", || {
-        chat.scan();
-        chat.wait().is_none()
-    });
+    chat.reopened_window_holds(successor, true);
+    chat.assert_wait_ends();
+    assert_eq!(chat.prompts().len(), 1);
+    chat.reopened_window_holds(successor, false);
+    chat.reopened_window_sends(successor, "the lined up message");
     let handle = chat.handle(successor);
-    eventually("its turn ending", || handle.is_idle());
+    eventually("its turn ending", || {
+        chat.prompts().len() == 2 && handle.is_idle()
+    });
     for _ in 0..3 {
         chat.scan();
     }
@@ -2458,17 +2551,7 @@ fn a_window_goes_first_only_where_it_would_send() {
     let id = chat.chat.id;
     chat.window_holds(true);
     let courier = chat.continuations();
-    let handle = chat.handle(id);
-    let wait = LimitWait::new(
-        Lineage(id),
-        chat.session(id),
-        None,
-        now(),
-        None,
-        Kept::default(),
-        None,
-    );
-    let ready = |summary: Option<&str>| {
+    let first = |summary: Option<&str>| {
         let limit = summary.map(|summary| UsageLimit {
             summary: summary.into(),
             reset: None,
@@ -2476,16 +2559,11 @@ fn a_window_goes_first_only_where_it_would_send() {
         });
         courier
             .continuations()
-            .ready(&chat.host, &wait, id, &handle, limit.as_ref(), now())
+            .window_first(&chat.host, Lineage(id), id, limit.as_ref(), now())
     };
-    eventually("the conversation being idle", || {
-        ready(Some("Claude weekly limit reached")).is_ok()
-    });
-    assert!(matches!(
-        ready(Some("Claude Opus limit reached")),
-        Err(Some(_))
-    ));
-    assert!(matches!(ready(None), Err(Some(_))));
+    assert_eq!(first(Some("Claude weekly limit reached")), None);
+    assert!(first(Some("Claude Opus limit reached")).is_some());
+    assert!(first(None).is_some());
 }
 
 /// The courier reads the limits before it looks at the turns they stopped. A

@@ -435,7 +435,7 @@ impl Continuations {
             .and_then(|(chat, ..)| limits.get(chat))
             .cloned();
         if let Some((chat, _, Availability::Running, handle)) = &live
-            && let Err(at) = self.ready(host, &wait, *chat, handle, limit.as_ref(), now)
+            && let Err(at) = self.ready(host, &wait, *chat, handle, now)
         {
             return Ok(Look::At(at));
         }
@@ -443,6 +443,12 @@ impl Continuations {
             Ok(reread) => reread,
             Err(at) => return Ok(Look::At(Some(at))),
         };
+        // Only from here on does the time run out that the window has.
+        if let Some((chat, _, Availability::Running, _)) = &live
+            && let Some(until) = self.window_first(host, wait.lineage, *chat, limit.as_ref(), now)
+        {
+            return Ok(Look::At(Some(until)));
+        }
         let not_before = self.state().not_before(wait.lineage);
         Ok(Look::Begin(Box::new(Begin {
             live: live.map(|(chat, turn, _, handle)| (chat, turn, handle)),
@@ -500,6 +506,8 @@ impl Continuations {
         let look = after(now, RECHECK);
         if let Some(followed) = self.state().waits.get_mut(&wait.lineage) {
             followed.look = Some(look);
+            // Its window has as long again once usage is back.
+            followed.gave_way = None;
         }
         Ok(Err(look.min(again)))
     }
