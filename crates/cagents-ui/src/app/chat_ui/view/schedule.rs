@@ -841,7 +841,7 @@ impl Runtime {
     /// next, as a time that reads differently as the clock moves.
     pub(in crate::app) fn lists_automation_due(&self) -> bool {
         self.activity.automations.iter().any(|automation| {
-            automation.enabled && automation.active_firing.is_none() && automation.next.is_some()
+            automation.enabled && !under_way(automation) && automation.next.is_some()
         })
     }
 
@@ -1219,6 +1219,15 @@ pub(in crate::app::chat_ui) fn automation_row_control(id: uuid::Uuid) -> String 
     format!("chat-automation-{id}")
 }
 
+/// Whether a run of `automation` is under way or waits. One that is over can
+/// still be held, until its chat closes or the person has dealt with it.
+fn under_way(automation: &crate::automations::RelatedAutomation) -> bool {
+    automation.active_firing.is_some()
+        && automation
+            .last_state
+            .is_none_or(crate::automations::FiringState::is_active)
+}
+
 /// How an automation stands for its row: its glyph, what its faint text
 /// says, and that said in full for its hover.
 struct AutomationState {
@@ -1233,11 +1242,30 @@ impl AutomationState {
         now: u64,
         calendar: &crate::ui_controls::Calendar,
     ) -> Self {
-        if automation.active_firing.is_some() {
-            return Self {
-                icon: Icon::AgentWorking,
-                faint: "running".into(),
-                full: "Running now".into(),
+        use crate::automations::FiringState;
+        if under_way(automation) {
+            return match automation.last_state {
+                Some(state @ FiringState::Waiting) => Self {
+                    icon: Icon::AgentWaiting,
+                    faint: lower_first(state.label()),
+                    full: state.label().into(),
+                },
+                // For a slot, usage or a sign-in: the reply doesn't say which.
+                Some(FiringState::Accepted) => Self {
+                    icon: Icon::AgentBackground,
+                    faint: "waiting".into(),
+                    full: "Waiting; open it to see what for".into(),
+                },
+                Some(state @ FiringState::Prechecking) => Self {
+                    icon: Icon::AgentWorking,
+                    faint: lower_first(state.label()),
+                    full: state.label().into(),
+                },
+                _ => Self {
+                    icon: Icon::AgentWorking,
+                    faint: "running".into(),
+                    full: "Running now".into(),
+                },
             };
         }
         // Paused by the person is what they would look for; why it could not
@@ -1246,7 +1274,13 @@ impl AutomationState {
             return Self {
                 icon: Icon::Repeat,
                 faint: "paused".into(),
-                full: "Paused".into(),
+                full: match &automation.blocked {
+                    // The system paused it over a run it still holds.
+                    Some(blocked) if automation.active_firing.is_some() => {
+                        format!("Paused: {blocked}")
+                    }
+                    _ => "Paused".into(),
+                },
             };
         }
         if let Some(blocked) = &automation.blocked {
@@ -1278,9 +1312,10 @@ impl AutomationState {
 fn last_run(state: crate::automations::FiringState) -> &'static str {
     use crate::automations::FiringState;
     match state {
-        FiringState::Prechecking | FiringState::Accepted => "starting",
+        FiringState::Prechecking => "checking",
+        FiringState::Accepted => "waiting",
         FiringState::Running => "running",
-        FiringState::Waiting => "waiting for an answer",
+        FiringState::Waiting => "waiting for input",
         FiringState::Succeeded => "finished",
         FiringState::Failed => "failed",
         FiringState::Skipped => "skipped",
@@ -2272,6 +2307,67 @@ mod tests {
             name(2).contains("can't run: Its account signed out"),
             "{}",
             name(2)
+        );
+    }
+
+    /// A held run says how it stands, and one that is over leaves the row to
+    /// say what comes next, or that the person has to act.
+    #[test]
+    fn a_held_run_is_running_only_while_it_runs() {
+        use crate::automations::{FiringState, Relation};
+        let now = chat::now_ms().unwrap();
+        let (mut runtime, _handle) = super::super::prepared_runtime_for_test(&[]);
+        let held = |state: FiringState, enabled: bool, blocked: Option<&str>| {
+            let mut held = automation(
+                "Nightly triage",
+                Relation::RunsHere,
+                enabled,
+                enabled.then_some(now + 6 * MINUTE),
+                blocked,
+            );
+            held.active_firing = Some(uuid::Uuid::new_v4());
+            held.last_state = Some(state);
+            held
+        };
+        let mut says = |row: crate::automations::RelatedAutomation| {
+            let id = automation_row_control(row.id);
+            runtime.set_activity(Arc::new(crate::app::chat_activity::Listing {
+                automations: vec![row],
+                ..Default::default()
+            }));
+            let due = runtime.lists_automation_due();
+            let (_, name) = mounted(&runtime, now)
+                .into_iter()
+                .find(|(control, _)| *control == id)
+                .unwrap();
+            let name = name
+                .strip_prefix("Nightly triage, automation, runs in this chat, ")
+                .and_then(|name| name.strip_suffix(", opens in Automations"))
+                .unwrap()
+                .to_owned();
+            (name, due)
+        };
+        for (state, expected) in [
+            (FiringState::Running, "running now"),
+            (FiringState::Waiting, "waiting for input"),
+            (FiringState::Accepted, "waiting; open it to see what for"),
+            (FiringState::Prechecking, "checking"),
+        ] {
+            assert_eq!(says(held(state, true, None)), (expected.into(), false));
+        }
+        // Over, and only its chat is still to close.
+        let (name, due) = says(held(FiringState::Succeeded, true, None));
+        assert!(name.starts_with("runs "), "{name}");
+        assert!(due, "it says when it runs next");
+        // Cut off, which pauses it until the person has seen to its agent.
+        let cut_off = held(
+            FiringState::Interrupted,
+            false,
+            Some("Its last run was cut off"),
+        );
+        assert_eq!(
+            says(cut_off),
+            ("paused: Its last run was cut off".into(), false)
         );
     }
 
