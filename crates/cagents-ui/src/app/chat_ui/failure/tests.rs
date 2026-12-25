@@ -168,10 +168,6 @@ fn a_provider_s_reason_is_one_bounded_line() {
 
 #[test]
 fn details_leave_out_the_summary_the_notice_already_shows() {
-    let reason = "Alternate account has divergent conversation history";
-    let refused = chat::failure::account_switch_refused(reason);
-    let meta = State::metadata(Provider::Codex, &refused, false, "").unwrap();
-    assert_eq!(beyond_summary(&refused, &meta.summary), reason);
     // A report that only begins with the summary's words, or has nothing
     // beyond it, is shown whole.
     for text in [

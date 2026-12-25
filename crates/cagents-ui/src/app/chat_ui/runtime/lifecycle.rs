@@ -126,6 +126,8 @@ impl Runtime {
         self.disconnected = disconnected;
         if disconnected {
             self.deferred_hold = false;
+            // Reconnecting comes before any other send.
+            self.withdraw_send_answer();
         } else {
             self.saved_view = None;
             self.connect = saved_view::Connect::default();

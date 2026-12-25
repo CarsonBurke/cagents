@@ -7677,7 +7677,7 @@ fn a_stop_waiting_for_confirmation_keeps_its_place_and_says_what_it_stops() {
         );
         let says = |laid: &Laid| {
             laid.text.iter().any(|text| {
-                text == "Press Stop or Esc again to cancel the turn and stop 2 background subagents"
+                text == "Press Stop or Esc again to stop the turn and its 2 background subagents"
             })
         };
         assert!(!says(&first));
@@ -7690,7 +7690,7 @@ fn a_stop_waiting_for_confirmation_keeps_its_place_and_says_what_it_stops() {
     assert!(!laid.controls.contains_key("chat-stop"));
     assert!(
         laid.text.iter().any(|text| {
-            text == "Press Esc again to cancel the turn and stop 2 background subagents"
+            text == "Press Esc again to stop the turn and its 2 background subagents"
         }),
         "{:?}",
         laid.text
@@ -14994,7 +14994,7 @@ fn composer_is_one_row_and_offers_stop_while_busy_with_an_empty_draft() {
                             "Attach files and more actions",
                             "Message",
                             "Send message",
-                            "Cancel active turn",
+                            "Stop the turn",
                             "Send while it works",
                             "Send when it's done",
                         ]
@@ -15020,7 +15020,7 @@ fn composer_is_one_row_and_offers_stop_while_busy_with_an_empty_draft() {
                 let send = find("Send message")
                     .or_else(|| find("Send while it works"))
                     .or_else(|| find("Send when it's done"));
-                let stop = find("Cancel active turn");
+                let stop = find("Stop the turn");
                 let trailing = match (busy, draft.is_empty()) {
                     (false, true) => {
                         assert!(stop.is_none(), "{state}: idle has nothing to stop");
@@ -15130,17 +15130,17 @@ fn stop_says_which_subagents_keep_running() {
             });
         let nodes = described(&runtime);
         assert!(
-            nodes.iter().any(
-                |(label, description)| label.starts_with("Cancel active turn")
-                    && description.ends_with(says)
-            ),
+            nodes
+                .iter()
+                .any(|(label, description)| label.starts_with("Stop the turn")
+                    && description.ends_with(says)),
             "{nodes:?}"
         );
     }
 }
 
 /// Stop and Send now are the two ways to reach a working turn, and each
-/// says how it differs from the other: Stop cancels the turn and what it
+/// says how it differs from the other: Stop ends the turn and what it
 /// started, Send now cancels nothing.
 #[test]
 fn stop_and_send_now_each_say_what_the_other_does() {
@@ -15154,7 +15154,7 @@ fn stop_and_send_now_each_say_what_the_other_does() {
     let nodes = described(&runtime);
     let stop = nodes
         .iter()
-        .find(|(label, _)| label.starts_with("Cancel active turn"))
+        .find(|(label, _)| label.starts_with("Stop the turn"))
         .unwrap_or_else(|| panic!("Stop: {nodes:?}"));
     assert!(
         stop.1.ends_with(
@@ -15168,7 +15168,7 @@ fn stop_and_send_now_each_say_what_the_other_does() {
         .find(|(label, _)| label == "Send the queued message now")
         .unwrap_or_else(|| panic!("Send now: {nodes:?}"));
     assert!(
-        send_now.1.contains("keep running") && send_now.1.contains("Stop cancels the turn"),
+        send_now.1.contains("keep running") && send_now.1.contains("Stop ends the turn"),
         "{send_now:?}"
     );
 }
@@ -17979,9 +17979,9 @@ fn a_stop_on_its_way_says_so_and_is_not_offered_again() {
                     node.is_disabled(),
                 )
             })
-            .find(|(label, _)| label.starts_with("Cancel active turn") || label == "Stopping…")
+            .find(|(label, _)| label.starts_with("Stop the turn") || label == "Stopping…")
     };
-    assert_eq!(stop(&app), Some(("Cancel active turn".into(), false)));
+    assert_eq!(stop(&app), Some(("Stop the turn".into(), false)));
     drop(app.handle_chat_ui(Action::Interrupt(target)));
     assert!(chat_runtime(&app, target.card).commands.stopping());
     assert_eq!(stop(&app), Some(("Stopping…".into(), true)));
