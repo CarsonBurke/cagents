@@ -607,6 +607,32 @@ mod tests {
         );
     }
 
+    /// A rule refused while Claude was still starting stays as it was typed,
+    /// and adding it again sends it again.
+    #[test]
+    fn a_refused_rule_stays_typed_and_can_be_added_again() {
+        let (mut app, card, target) = live_app_for(Provider::Claude, Some("starting"));
+        let rule = "Bash(npm test)";
+        drop(app.handle_chat_ui(Action::PermissionRuleText(target, rule.into())));
+        let add = || {
+            Action::PermissionSetting(
+                target,
+                chat::PermissionSettingsUpdate::AddRule {
+                    behavior: chat::PermissionBehavior::Deny,
+                    rule: rule.into(),
+                },
+            )
+        };
+        for _ in 0..2 {
+            drop(app.handle_chat_ui(add()));
+            assert!(chat_runtime(&app, card).commands.awaiting_permissions());
+            settle(&mut app, card, Err("Claude is still starting".into()));
+            let runtime = chat_runtime(&app, card);
+            assert!(!runtime.commands.awaiting_permissions());
+            assert_eq!(runtime.permissions_form.rule, rule);
+        }
+    }
+
     /// Codex says nothing of a turn it was told to stop, so the chat does,
     /// from the press until that turn ends.
     #[test]

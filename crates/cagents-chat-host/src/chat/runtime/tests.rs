@@ -784,6 +784,89 @@ fn verified_provider_exit_keeps_complete_queue_outside_the_snapshot() {
     assert!(!final_snapshot.queued_messages[0].editable);
 }
 
+/// A settings change the provider closed on is noted in the conversation,
+/// without standing in for the error the conversation ended with.
+#[test]
+fn a_provider_that_closes_on_a_settings_change_leaves_a_note() {
+    struct Unkept;
+    impl Adapter for Unkept {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![
+                    Event::Ready(true),
+                    Event::Error {
+                        message: "An earlier failure".into(),
+                        fatal: false,
+                    },
+                ],
+                ..Default::default()
+            })
+        }
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            Ok(Step {
+                writes: vec![serde_json::json!({"change": true})],
+                ..Default::default()
+            })
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn unkept_change_at_exit(&self) -> Option<Item> {
+            Some(Item {
+                id: "unkept".into(),
+                role: Role::System,
+                content: ItemContent::Delivery {
+                    kind: super::super::DeliveryKind::Notice,
+                    from: String::new(),
+                    sender: String::new(),
+                    summary: "The change wasn't kept".into(),
+                    body: String::new(),
+                },
+                at: None,
+                started_at: None,
+            })
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/sh".into(),
+        arguments: vec!["-c".into(), "IFS= read -r input".into()],
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+    };
+    let mut adapter = Unkept;
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, Box::new(adapter), initial, store, None, |_| {}).unwrap();
+    handle.command(Command::RefreshPermissions).unwrap();
+    let deadline = Instant::now() + crate::test_timing::EVENTUALLY;
+    while !handle.is_completed() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        handle.is_completed(),
+        "the fixture provider must exit on its own"
+    );
+    let snapshot = handle.snapshot(None).unwrap();
+    assert!(snapshot.exited);
+    assert_eq!(snapshot.error.as_deref(), Some("An earlier failure"));
+    assert_eq!(
+        snapshot
+            .items
+            .iter()
+            .filter(|item| item.id == "unkept")
+            .count(),
+        1
+    );
+}
+
 #[test]
 fn notification_final_provider_proof_survives_a_pending_transcript_flush_failure() {
     struct FinalFrame {
