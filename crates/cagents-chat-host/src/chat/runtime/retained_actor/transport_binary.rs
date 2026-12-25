@@ -2,7 +2,6 @@
 //! encodes and the daemon relays as bytes, and the changed files panel.
 use super::*;
 use crate::agent_execution::mailbox::ReceiptLookup;
-use crate::chat::find::Earlier;
 use crate::chat::own_window::{Ask, Scope};
 use crate::chat::runtime::{ReadFailure, ReceiptRetries};
 use crate::terminal_ipc::{PreparedResponse, ServerResponse};
@@ -83,9 +82,9 @@ impl RemoteActor {
         })
         .map(|(_, response)| response)
     }
-    /// What `ask` wants to be shown. A helper that ended leaves its newest
-    /// messages for it. One that predates the read, or left none, gives the
-    /// window its readers share, wherever that is.
+    /// What `ask` wants to be shown. A helper that predates the read gives
+    /// the window its readers share, wherever that is, and one that ended
+    /// left its newest messages.
     pub(in crate::chat::runtime) fn own_window(
         &self,
         ask: &Ask,
@@ -159,11 +158,11 @@ impl RemoteActor {
                     .unwrap_or_else(|p| p.into_inner());
                 after = after.filter(|&after| !shared.needs_snapshot(after, started));
             }
-            let (scope, response) = read(after, deadline)?;
+            let (mut scope, response) = read(after, deadline)?;
             // A window of one reader's own holds other rows than the one
             // readers share, so neither repairs a row for the other.
             let state = match scope {
-                Scope::Own { .. } => {
+                Scope::Own { .. } | Scope::Kept | Scope::Ended => {
                     after = None;
                     &self.0.receipt_own_window
                 }
@@ -175,6 +174,11 @@ impl RemoteActor {
             let Some(frames) = self.0.frames.get() else {
                 return Ok((scope, response));
             };
+            // A row of it can be recognized later, without any change to the
+            // helper's own, so the reader is always given them again.
+            if let Scope::Own { rows, .. } = &mut scope {
+                *rows = 0;
+            }
             let sampled = lock().clone();
             let now = Instant::now();
             let crossed_retry = sampled
@@ -365,30 +369,19 @@ impl RemoteActor {
         ask: &Ask,
         deadline: Instant,
     ) -> Result<Result<(Scope, PreparedResponse), String>, String> {
-        // Of a reader's own, so that it stays where it is as those who share
-        // the other window go through what the helper left.
-        if let Some(newest) = self.final_newest() {
-            let scope = Scope::Own {
-                full: false,
-                earlier: if newest.has_earlier {
-                    Earlier::NeedsResume
-                } else {
-                    Earlier::None
-                },
-            };
-            return Ok(self
-                .final_presentation(&newest, ask.chat, None)
-                .map(|response| (scope, response)));
-        }
-        let ended = self
+        let last = self
             .0
             .final_snapshot
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .is_some();
-        let codec = if ended {
-            None
-        } else if let Some(codec) = self.0.own_window_codec.get() {
+            .clone();
+        if let Some(last) = last {
+            let snapshot = self.final_newest().unwrap_or_else(|| last.as_ref().clone());
+            return Ok(self
+                .final_presentation(&snapshot, ask.chat, None)
+                .map(|response| (Scope::Ended, response)));
+        }
+        let codec = if let Some(codec) = self.0.own_window_codec.get() {
             *codec
         } else {
             let codec = match self.answer_until::<bool>(

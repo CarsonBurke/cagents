@@ -153,6 +153,7 @@ fn a_window_of_ones_own_shows_what_waits_for_the_person() {
         before: None,
         after,
         more: false,
+        held: None,
     };
     let read = |ask: &Ask| {
         let reply = crate::host::chat::own_window(&host, window, ask).unwrap();

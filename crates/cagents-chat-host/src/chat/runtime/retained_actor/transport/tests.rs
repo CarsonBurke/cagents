@@ -1797,6 +1797,7 @@ pub(super) fn own_window(chat: crate::model::TerminalId, rows: u32) -> chat::own
         before: None,
         after: None,
         more: false,
+        held: None,
     }
 }
 
@@ -4087,6 +4088,25 @@ fn a_helper_gives_one_reader_a_window_of_its_own() {
         let (_, own) = read(&own_window(chat, 256));
         assert_eq!(own.items[0].id, "message-44");
         assert_eq!(own.items.last().unwrap().id, "message-299");
+        // One that leaves out the newest is not sent again as it was.
+        let moved = Ask {
+            before: Some("message-200".into()),
+            ..own_window(chat, 128)
+        };
+        let (scope, own) = read(&moved);
+        let Scope::Own { rows, .. } = scope else {
+            panic!("a window of one's own");
+        };
+        let last = own.items.last().unwrap().id.clone();
+        assert_eq!(last, "message-199");
+        let (scope, kept) = read(&Ask {
+            held: Some(chat::own_window::Held { last, rows }),
+            ..moved
+        });
+        assert_eq!(scope, Scope::Kept);
+        assert_eq!(kept.generation, own.generation);
+        assert!(kept.items.is_empty());
+        assert!(kept.text_copy_sources.conversation.is_empty());
         assert_eq!(
             served.actor.snapshot(None).unwrap().items,
             held.items,
@@ -4103,9 +4123,9 @@ fn a_helper_gives_one_reader_a_window_of_its_own() {
         assert_eq!(
             methods,
             if binary {
-                vec!["own_window_codec", "own_window_binary", "own_window_binary"]
+                [vec!["own_window_codec"], vec!["own_window_binary"; 4]].concat()
             } else {
-                vec!["own_window", "own_window"]
+                vec!["own_window"; 4]
             }
         );
     }
@@ -4216,13 +4236,32 @@ fn the_newest_messages_are_read_after_the_helper_ended_with_its_window_elsewhere
         } else {
             assert!(!read.unwrap_err().transient);
         }
+        // A reader of a window of its own is given them too, and told that
+        // nothing more comes from the process that kept them.
+        let ask = own_window(served.actor.0.source.id, 128);
+        let (scope, response) = served.actor.own_window(&ask).unwrap();
+        assert_eq!(scope, chat::own_window::Scope::Ended);
+        let crate::terminal_ipc::ServerResponse::ChatSnapshot {
+            snapshot: Some(shown),
+            ..
+        } = response.decode().unwrap()
+        else {
+            panic!("what the conversation left is whole");
+        };
+        if published {
+            assert_eq!(shown.items.last().unwrap().id, "message-299");
+            assert!(!shown.has_later);
+        } else {
+            assert_eq!(shown.items, left);
+            assert!(shown.has_later);
+        }
     }
 }
 /// A phone that followed the conversation is shown its result, wherever a
 /// window on the computer was or goes.
 #[test]
 fn a_reader_with_a_window_of_its_own_is_shown_the_end_of_an_ended_conversation() {
-    use chat::{find::Earlier, own_window::Scope};
+    use chat::own_window::Scope;
     let read = |served: &ServedHelper, ask: &chat::own_window::Ask| {
         let (scope, response) = served.actor.own_window(ask).unwrap();
         let crate::terminal_ipc::ServerResponse::ChatSnapshot {
@@ -4249,16 +4288,11 @@ fn a_reader_with_a_window_of_its_own_is_shown_the_end_of_an_ended_conversation()
         // It had gone back as far as one reply holds.
         ask.before = Some("message-172".into());
         let (scope, shown) = read(&served, &ask);
+        assert_eq!(scope, Scope::Ended);
         if !published {
-            assert_eq!(scope, Scope::SharedOnly);
             assert_eq!(shown.items, left);
             continue;
         }
-        let own = Scope::Own {
-            full: false,
-            earlier: Earlier::NeedsResume,
-        };
-        assert_eq!(scope, own);
         assert_eq!(shown.items.last().unwrap().id, "message-299");
         assert!(shown.exited && shown.has_earlier && !shown.has_later);
 
@@ -4269,7 +4303,7 @@ fn a_reader_with_a_window_of_its_own_is_shown_the_end_of_an_ended_conversation()
             .unwrap();
         assert_eq!(served.actor.snapshot(None).unwrap().items, left);
         let (scope, moved) = read(&served, &ask);
-        assert_eq!(scope, own);
+        assert_eq!(scope, Scope::Ended);
         assert_eq!(moved.items, shown.items);
     }
 }

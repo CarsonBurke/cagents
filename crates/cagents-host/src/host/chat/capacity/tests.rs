@@ -78,7 +78,7 @@ fn the_resident_census_names_transcripts_held_by_close_and_handoff() {
 
 /// A chat on its way to a terminal has no process to read from. A reader who
 /// asks for a window of its own is given the one its receipt keeps, and told
-/// that it is that one.
+/// that no more comes from the process that kept the chat.
 #[test]
 fn a_chat_being_handed_off_has_only_the_window_its_receipt_keeps() {
     use crate::{
@@ -111,10 +111,11 @@ fn a_chat_being_handed_off_has_only_the_window_its_receipt_keeps() {
         before: None,
         after,
         more: false,
+        held: None,
     };
     let shown = |after| {
         let reply = own_window(&host, SHOWN, &ask(after)).unwrap();
-        assert_eq!(reply.scope, Scope::SharedOnly);
+        assert_eq!(reply.scope, Scope::Ended);
         match postcard::from_bytes(&reply.response).unwrap() {
             ServerResponse::ChatSnapshot { snapshot, .. } => snapshot,
             other => panic!("unexpected window: {other:?}"),
