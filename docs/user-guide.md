@@ -173,6 +173,10 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   for how a row says what its agents are doing.
   The All and Attention views keep separate scroll
   positions.
+- Chats and terminals in a folder that isn't in one of your projects are under
+  **Other folders**, after the projects, and so are those whose worktree was
+  deleted. Each row names its folder. The heading is there only while there are
+  any.
 - Right-click project or worktree rows for their actions. Icon tooltips appear
   after 300 milliseconds.
 - Deleting a worktree first shows what it holds. Uncommitted changes, and commits
@@ -311,7 +315,7 @@ determine which models and permissions are available.
   **Pull requests**, **Worktrees** or **Accounts**, then starts on its first
   one.
 - In the sidebar, **Left** on a channel or worktree goes to its heading. On a
-  project's, another **Left** folds it.
+  project's, another **Left** folds it. **Other folders** doesn't fold.
 - Closing a file, a diff, a pull request or a page such as Settings goes back to
   the pane you were in before it, as long as you haven't left the channel since.
   Closing a chat or terminal goes to the one beside it.

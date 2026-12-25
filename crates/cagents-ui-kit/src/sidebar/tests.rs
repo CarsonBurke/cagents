@@ -34,7 +34,7 @@ fn in_progress_rows<'a>(
     state: &SidebarState,
     compact: bool,
 ) -> Vec<InProgressRow<'a>> {
-    super::in_progress_rows(&model.projects, &state.nav, compact)
+    super::in_progress_rows(&model.projects, &model.other_folders, &state.nav, compact)
 }
 
 fn header_selection(
@@ -717,13 +717,14 @@ fn attention_cache_refolds_when_kept_pane_rows_go() {
         "the read pane keeps its row"
     );
     // Leaving the filter forgets the kept row. Nothing else places a pane
-    // with no scope and nothing to show, so its row goes, though neither
-    // attention nor the workspace changed.
+    // with no scope and nothing to show in the project, so its row leaves it,
+    // though neither attention nor the workspace changed.
     let rebuilt = state.attention_projection_rebuilds;
     state.apply(&SidebarAction::SetFilter(SidebarFilter::All));
     refresh_attention(&mut state, &mut model, &durable);
     assert_eq!(state.attention_projection_rebuilds, rebuilt + 1);
-    assert_eq!(state.pane_cards().count(), 0);
+    assert!(model.projects[0].panes.is_empty());
+    assert_eq!(model.other_folders[0].id, card.id);
 }
 
 #[test]
@@ -1732,6 +1733,7 @@ fn sidebar_projects_props_invalidates_approval_requests_and_channel_shares() {
     let mut entry = project();
     let proj_id = entry.id;
     let worktree_id = entry.worktrees[0].id;
+    let checkout = entry.worktrees[0].path.clone();
     let ch_a = ChannelId::from_uuid(Uuid::from_u128(901));
     let ch_b = ChannelId::from_uuid(Uuid::from_u128(902));
     entry.channels = vec![
@@ -1797,7 +1799,9 @@ fn sidebar_projects_props_invalidates_approval_requests_and_channel_shares() {
     let terminal_id = CardId::new();
     let mut terminal = compact_attention_terminal(terminal_id);
     terminal.title = "Shell".into();
+    let card_scopes: std::collections::HashMap<_, _> = [(terminal_id, checkout)].into();
     let durable_in_a = Arc::new(WorkspaceState {
+        card_scopes: card_scopes.clone().into(),
         cards: vec![card.clone(), terminal.clone()].into(),
         channels: vec![
             ProjectChannel {
@@ -1835,6 +1839,7 @@ fn sidebar_projects_props_invalidates_approval_requests_and_channel_shares() {
     // `nav`.
     terminal.title = "Renamed shell".into();
     let durable_unrelated = Arc::new(WorkspaceState {
+        card_scopes: card_scopes.clone().into(),
         cards: vec![card.clone(), terminal.clone()].into(),
         channels: durable_in_a.channels.clone(),
         ..Default::default()
@@ -1862,6 +1867,7 @@ fn sidebar_projects_props_invalidates_approval_requests_and_channel_shares() {
     // total attention and worktree attention maps are unchanged, only
     // `projected_attention.channels` changes.
     let durable_in_b = Arc::new(WorkspaceState {
+        card_scopes: card_scopes.into(),
         cards: vec![card, terminal].into(),
         channels: vec![
             ProjectChannel {
@@ -2573,6 +2579,12 @@ fn drawn_rows(model: &SidebarModel, state: &SidebarState, compact: bool) -> Vec<
                 )
                 .chain(project.panes.iter().map(|card| SelectionRow::Card(card.id)))
         })
+        .chain(
+            model
+                .other_folders
+                .iter()
+                .map(|card| SelectionRow::Card(card.id)),
+        )
         .map(|row| (selection_row_focus_id(row), row))
         .collect();
     published(&mut project_list(model, state, compact, false))
@@ -2962,7 +2974,7 @@ fn hidden_checkouts_keep_news_no_drawn_row_carries_on_the_rail_chip() {
 }
 
 #[test]
-fn a_quiet_alias_cannot_give_unowned_news_a_row() {
+fn a_quiet_alias_cannot_file_unowned_news_under_its_project() {
     let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![display_project()]);
     let linked = model.projects[0].worktrees[1].path.clone();
     let canonical = compact_attention_terminal(CardId::new());
@@ -2970,7 +2982,7 @@ fn a_quiet_alias_cannot_give_unowned_news_a_row() {
     alias.id = CardId::new();
     let durable = Arc::new(crate::model::WorkspaceState {
         card_scopes: [(alias.id, linked)].into_iter().collect(),
-        cards: vec![canonical.clone(), alias].into(),
+        cards: vec![canonical.clone(), alias.clone()].into(),
         ..Default::default()
     });
     let mut state = SidebarState::default();
@@ -2978,6 +2990,140 @@ fn a_quiet_alias_cannot_give_unowned_news_a_row() {
     state.observe_card_update(canonical.id);
     refresh_attention(&mut state, &mut model, &durable);
     assert!(model.projects[0].panes.is_empty());
+    // The news still has one row, which either pane leads to.
+    let [row] = model.other_folders.as_slice() else {
+        panic!("one row for the conversation");
+    };
+    assert_eq!((row.id, row.attention.unread), (canonical.id, 1));
+    assert_eq!(state.attention_card_row(alias.id), Some(canonical.id));
+}
+
+/// An agent whose folder no listed project holds still waits for the person,
+/// so its pane has a row like any other, after the projects.
+#[test]
+fn panes_outside_every_project_are_listed_after_the_projects() {
+    use crate::agent::{Activity, ActivityState, Provider};
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+    let [waiting, working, quiet] =
+        [101, 102, 103].map(|id| CardId::from_uuid(Uuid::from_u128(id)));
+    let durable = pane_workspace(&[
+        (waiting, Path::new("/srv/one/notes")),
+        (working, Path::new("/srv/two/notes")),
+        (quiet, Path::new("/repo/cagents/.worktrees/deleted")),
+    ]);
+    let mut state = expanded_worktree_state();
+    for (card, activity) in [
+        (waiting, ActivityState::Waiting),
+        (working, ActivityState::Working),
+    ] {
+        state.set_card_activity(card, Activity::new(Provider::Codex, activity));
+    }
+    refresh_attention(&mut state, &mut model, &durable);
+
+    assert!(model.projects[0].panes.is_empty());
+    assert_eq!(
+        model
+            .other_folders
+            .iter()
+            .map(|card| (card.id, card.place(None)))
+            .collect::<Vec<_>>(),
+        [
+            (waiting, Some("one/notes")),
+            (working, Some("two/notes")),
+            (quiet, Some("deleted")),
+        ],
+        "folders of one name are told apart"
+    );
+    let rows = [waiting, working, quiet].map(SelectionRow::Card);
+    let listed = visible_selection_rows(&model, &state, false);
+    assert_eq!(listed.first(), Some(&SelectionRow::Project(project_id(1))));
+    assert!(listed.ends_with(&rows), "{listed:?}");
+    assert!(drawn_rows(&model, &state, false).ends_with(&rows));
+    for row in rows {
+        assert_eq!(
+            pane_row_place(&model, &state, false, row),
+            Some(PaneRowPlace::OtherFolders)
+        );
+        let current = navigation::Current::find(&model, row).expect("the row opens");
+        assert!(current.project().is_none());
+    }
+    state.follow_card(Some(working));
+    assert_eq!(state.drawn_followed_card(), Some(working));
+
+    state.apply(&SidebarAction::SearchChanged("srv/two".into()));
+    assert_eq!(visible_selection_rows(&model, &state, false), [rows[1]]);
+    state.apply(&SidebarAction::SearchChanged(String::new()));
+
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    assert_eq!(
+        visible_selection_rows(&model, &state, false),
+        [rows[0], rows[1]],
+        "the waiting pane, then the one under Working"
+    );
+    assert_eq!(
+        pane_row_place(&model, &state, false, rows[1]),
+        Some(PaneRowPlace::InProgress)
+    );
+    assert_eq!(
+        in_progress_rows(&model, &state, false)[0].place(),
+        "two/notes"
+    );
+}
+
+/// A pane whose checkout two projects list is in neither, and goes back under
+/// its project once only one does. The heading goes with the last such pane.
+#[test]
+fn a_pane_two_projects_claim_is_listed_apart_until_one_does() {
+    let entry = project();
+    let mut other = entry.clone();
+    other.id = project_id(99);
+    let card = CardId::from_uuid(Uuid::from_u128(104));
+    let durable = pane_workspace(&[(card, &entry.worktrees[1].path)]);
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![entry, other]);
+    let mut state = expanded_worktree_state();
+    let headed = |model: &SidebarModel, state: &SidebarState| {
+        laid_out_texts(
+            project_list(model, state, false, false),
+            Size::new(320.0, 2_000.0),
+        )
+        .iter()
+        .any(|(text, _)| text == OTHER_FOLDERS)
+    };
+    let ids = |rows: &[SidebarCard]| rows.iter().map(|card| card.id).collect::<Vec<_>>();
+    refresh_attention(&mut state, &mut model, &durable);
+    assert!(
+        model
+            .projects
+            .iter()
+            .all(|project| project.panes.is_empty())
+    );
+    assert_eq!(ids(&model.other_folders), [card]);
+    assert!(headed(&model, &state));
+
+    // With no project at all the row is still drawn, while a first one loads
+    // and after it failed to.
+    let mut alone = model.clone();
+    alone.projects.clear();
+    for data_state in [
+        SidebarDataState::Loading,
+        SidebarDataState::Error("No folder".into()),
+    ] {
+        alone.data_state = data_state;
+        let names = accessible_names(
+            &headless_renderer(),
+            view(&alone, &state, SidebarMode::Expanded, 320.0, false),
+        );
+        assert!(
+            names.iter().any(|name| name.starts_with("Open pane Agent")),
+            "{names:?}"
+        );
+    }
+
+    model.projects.pop();
+    refresh_attention(&mut state, &mut model, &durable);
+    assert_eq!(ids(&model.projects[0].panes), [card]);
+    assert!(model.other_folders.is_empty());
+    assert!(!headed(&model, &state));
 }
 
 #[test]
@@ -11716,6 +11862,7 @@ fn no_two_controls_in_one_frame_share_an_identity() {
                     data_state: data_state.clone(),
                     projects: projects.into(),
                     unavailable_projects: SharedRevisioned::default(),
+                    other_folders: SharedRevisioned::default(),
                     project_ranks: SharedRevisioned::default(),
                     source_control: None,
                     external_editors: SharedRevisioned::default(),
@@ -12801,7 +12948,7 @@ fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
         .find(|card| card.id == ended)
         .unwrap();
     assert!(draws_work_spinner(&card_view(
-        &model.projects[0],
+        Some(&model.projects[0]),
         kept,
         &state.nav,
         state.drawn_followed_card(),
@@ -21174,15 +21321,19 @@ fn sidebar_hover_preserves_hide_read_visibility_and_releases_when_search_closes(
         .nav
         .retained_attention
         .insert(SelectionRow::Card(id), Listing::Read);
-    assert!(lists_kept_attention_rows(&filtered_projects(
-        &model, &state, true
-    )));
+    assert!(lists_kept_attention_rows(
+        &filtered_projects(&model, &state, true),
+        &[],
+        &state.nav,
+    ));
 
     state.apply(&SidebarAction::ToggleControls);
     state.apply(&SidebarAction::SearchChanged("Working pane".into()));
-    assert!(!lists_kept_attention_rows(&filtered_projects(
-        &model, &state, true
-    )));
+    assert!(!lists_kept_attention_rows(
+        &filtered_projects(&model, &state, true),
+        &[],
+        &state.nav,
+    ));
     state.hover_list(&model, true, true);
     let hold = state.nav.list_hold.get().unwrap();
     assert!(!hold.hide_read);

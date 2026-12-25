@@ -1023,7 +1023,7 @@ impl Cagents {
                 Some(sidebar::PaneRowPlace::InProgress) => {
                     self.sidebar_state.unfold_in_progress();
                 }
-                None => {}
+                Some(sidebar::PaneRowPlace::OtherFolders) | None => {}
             }
             if self.visible_sidebar_rows().contains(&row) {
                 return Some(row);

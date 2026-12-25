@@ -568,7 +568,7 @@ pub(super) fn navigation_search_ranks(
         .chain(project.panes.iter().map(|card| {
             (
                 SelectionRow::Card(card.id),
-                card.search_rank(project, query).unwrap_or(usize::MAX),
+                card.search_rank(Some(project), query).unwrap_or(usize::MAX),
             )
         }))
         .collect()
@@ -707,9 +707,14 @@ pub fn visible_selection_rows(
             }
         }
     }
+    rows.extend(
+        other_folder_rows(&model.other_folders, nav, compact)
+            .into_iter()
+            .map(|card| SelectionRow::Card(card.id)),
+    );
     if nav.in_progress_open {
         rows.extend(
-            in_progress_rows(&model.projects, nav, compact)
+            in_progress_rows(&model.projects, &model.other_folders, nav, compact)
                 .into_iter()
                 .map(InProgressRow::row),
         );
@@ -726,6 +731,23 @@ pub(super) fn project_filter_query(nav: &NavigationListState, compact: bool) -> 
     } else {
         fold(nav.query.trim())
     }
+}
+
+/// The panes outside every listed project that the list names after the
+/// projects: every one, or in the Attention list those it keeps in its main
+/// section. No checkout's row could stand for one, so showing checkouts hides
+/// none.
+pub(super) fn other_folder_rows<'a>(
+    cards: &'a [SidebarCard],
+    nav: &NavigationListState,
+    compact: bool,
+) -> Vec<&'a SidebarCard> {
+    let query = project_filter_query(nav, compact);
+    cards
+        .iter()
+        .filter(|card| nav.filter == SidebarFilter::All || nav.lists_card(card))
+        .filter(|card| query.is_empty() || card.search_rank(None, query.as_ref()).is_some())
+        .collect()
 }
 
 pub(super) fn filtered_projects<'a>(
@@ -784,7 +806,7 @@ pub(super) fn filtered_projects<'a>(
                     project.panes.iter().filter(|card| {
                         (lists_panes || nav.lists_card(card))
                             && (project_matches
-                                || card.search_rank(project, query.as_ref()).is_some())
+                                || card.search_rank(Some(project), query.as_ref()).is_some())
                     }),
                 )
             } else {
@@ -810,7 +832,10 @@ pub(super) fn filtered_projects<'a>(
                 });
                 worktrees
                     .sort_by_key(|worktree| worktree.search_rank(&query).unwrap_or(usize::MAX));
-                cards.sort_by_key(|card| card.search_rank(project, &query).unwrap_or(usize::MAX));
+                cards.sort_by_key(|card| {
+                    card.search_rank(Some(project), &query)
+                        .unwrap_or(usize::MAX)
+                });
             }
             let visible = match nav.filter {
                 SidebarFilter::All => {
@@ -863,7 +888,7 @@ pub(super) fn filtered_projects<'a>(
                     project
                         .cards
                         .iter()
-                        .filter_map(|card| card.search_rank(project.project, &query)),
+                        .filter_map(|card| card.search_rank(Some(project.project), &query)),
                 )
                 .chain(
                     nav.project_requests(project.project.id)
@@ -1054,15 +1079,22 @@ impl ListHold {
             state.drawn_followed_card(),
             compact,
         );
+        let other_folders = other_folder_rows(&model.other_folders, nav, compact);
         let mut hold = Self {
             in_progress: crate::interaction::hover_hold::Held::new(
                 state
                     .held_progress_rows(model, compact)
                     .map(InProgressRow::row),
             ),
-            hide_read: lists_kept_attention_rows(&projects),
+            hide_read: lists_kept_attention_rows(&projects, &other_folders, nav),
             ..Self::default()
         };
+        hold.listed.extend(
+            other_folders
+                .into_iter()
+                .filter(|card| nav.lists_card(card))
+                .map(|card| SelectionRow::Card(card.id)),
+        );
         if compact {
             hold.rail = Self::rail_rows(&model.projects, nav).collect();
         }
@@ -1113,7 +1145,8 @@ impl ListHold {
 /// pane whose agents are working and that needs nothing from the user.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct InProgressRow<'a> {
-    pub(super) project: &'a SidebarProject,
+    /// The project the row is in; `None` for a pane outside every listed one.
+    pub(super) project: Option<&'a SidebarProject>,
     pub(super) item: InProgressItem<'a>,
 }
 
@@ -1125,15 +1158,16 @@ pub(super) enum InProgressItem<'a> {
 
 impl InProgressRow<'_> {
     /// Where the row is, as its suffix and accessible name say: the project,
-    /// and for a pane the checkout it runs in.
+    /// and for a pane the checkout or the folder it runs in.
     pub(super) fn place(self) -> String {
-        let project = &self.project.name;
-        match self.item {
-            InProgressItem::Card(card) => match card.checkout(self.project) {
-                Some(checkout) => format!("{project} › {checkout}"),
-                None => project.clone(),
-            },
-            InProgressItem::Channel(_) => project.clone(),
+        let within = match self.item {
+            InProgressItem::Card(card) => card.place(self.project),
+            InProgressItem::Channel(_) => None,
+        };
+        match (self.project, within) {
+            (Some(project), Some(within)) => format!("{} › {within}", project.name),
+            (Some(project), None) => project.name.clone(),
+            (None, within) => within.unwrap_or(OTHER_FOLDERS).to_owned(),
         }
     }
 
@@ -1158,6 +1192,8 @@ pub enum PaneRowPlace {
     /// Under its project: in the Attention list's main section, or in a
     /// project whose checkouts are hidden.
     Project(ProjectId),
+    /// After the projects, among the panes outside all of them.
+    OtherFolders,
     /// In the Attention list's Working section.
     InProgress,
 }
@@ -1186,7 +1222,13 @@ pub fn pane_row_place(
     })
     .map(|project| PaneRowPlace::Project(project.project.id))
     .or_else(|| {
-        in_progress_rows(&model.projects, &state.nav, compact)
+        other_folder_rows(&model.other_folders, &state.nav, compact)
+            .into_iter()
+            .any(|card| SelectionRow::Card(card.id) == row)
+            .then_some(PaneRowPlace::OtherFolders)
+    })
+    .or_else(|| {
+        in_progress_rows(&model.projects, &model.other_folders, &state.nav, compact)
             .into_iter()
             .any(|candidate| candidate.row() == row)
             .then_some(PaneRowPlace::InProgress)
@@ -1194,10 +1236,12 @@ pub fn pane_row_place(
 }
 
 /// The Attention list's "Working" rows, in project order and then each
-/// project's own row order. A row here is never also in the main list: that
-/// one holds whatever needs the user or was dealt with there.
+/// project's own row order, and after those the panes of `other_folders`. A
+/// row here is never also in the main list: that one holds whatever needs the
+/// user or was dealt with there.
 pub(super) fn in_progress_rows<'a>(
     projects: &'a [SidebarProject],
+    other_folders: &'a [SidebarCard],
     nav: &NavigationListState,
     compact: bool,
 ) -> Vec<InProgressRow<'a>> {
@@ -1226,7 +1270,7 @@ pub(super) fn in_progress_rows<'a>(
             }))
             .into_iter()
             .map(|channel| InProgressRow {
-                project,
+                project: Some(project),
                 item: InProgressItem::Channel(channel),
             }),
         );
@@ -1237,16 +1281,31 @@ pub(super) fn in_progress_rows<'a>(
                 project.panes.iter().filter(|card| {
                     card.attention.only_in_progress()
                         && !nav.lists_card(card)
-                        && (project_matches || card.search_rank(project, query.as_ref()).is_some())
+                        && (project_matches
+                            || card.search_rank(Some(project), query.as_ref()).is_some())
                 }),
             )
             .into_iter()
             .map(|card| InProgressRow {
-                project,
+                project: Some(project),
                 item: InProgressItem::Card(card),
             }),
         );
     }
+    let outside = |card| InProgressRow {
+        project: None,
+        item: InProgressItem::Card(card),
+    };
+    rows.extend(
+        other_folders
+            .iter()
+            .filter(|card| {
+                card.attention.only_in_progress()
+                    && !nav.lists_card(card)
+                    && (query.is_empty() || card.search_rank(None, query.as_ref()).is_some())
+            })
+            .map(outside),
+    );
     let Some(hold) = nav.list_hold.get().filter(|_| nav.in_progress_open) else {
         return rows;
     };
@@ -1254,19 +1313,38 @@ pub(super) fn in_progress_rows<'a>(
     // only a row that went, or is going, gives its slot up. One pass finds
     // them all, however many rows are held.
     let mut held = BTreeMap::new();
+    for card in other_folders {
+        let row = SelectionRow::Card(card.id);
+        if hold.in_progress.contains(&row) {
+            held.insert(row, outside(card));
+        }
+    }
     for project in reachable {
+        let place = Some(project);
         for channel in &project.channels {
             let row = SelectionRow::Channel(channel.id);
             if channel.deletion != Some(RowDeletion::Deleting) && hold.in_progress.contains(&row) {
                 let item = InProgressItem::Channel(channel);
-                held.insert(row, InProgressRow { project, item });
+                held.insert(
+                    row,
+                    InProgressRow {
+                        project: place,
+                        item,
+                    },
+                );
             }
         }
         for card in &project.panes {
             let row = SelectionRow::Card(card.id);
             if hold.in_progress.contains(&row) {
                 let item = InProgressItem::Card(card);
-                held.insert(row, InProgressRow { project, item });
+                held.insert(
+                    row,
+                    InProgressRow {
+                        project: place,
+                        item,
+                    },
+                );
             }
         }
     }

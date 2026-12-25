@@ -34,9 +34,9 @@ struct LinkedCheckout {
 impl OpenRow {
     fn current(current: Current<'_>) -> Self {
         match current {
-            Current::Project(_) | Current::Worktree(..) => Self::Checkout {
+            Current::Project(project) | Current::Worktree(project, _) => Self::Checkout {
                 row: current.row(),
-                project: current.project().id,
+                project: project.id,
                 directory: Cagents::sidebar_checkout_directory(current).expect("a checkout row"),
                 birth: match current {
                     Current::Worktree(_, worktree) => worktree.checkout_birth_time(),

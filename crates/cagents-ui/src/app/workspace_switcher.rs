@@ -444,7 +444,7 @@ impl Cagents {
                 Some(Row {
                     destination,
                     action,
-                    project: Some(current.project().id),
+                    project: current.project().map(|project| project.id),
                     name,
                     place,
                 })
