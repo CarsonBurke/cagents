@@ -22,6 +22,7 @@ REHEARSED=
 CANARIES=
 EXPECTED_METADATA=
 SMOKE_ROOTFS=
+SMOKE_TESTED=false
 BRIDGE_DIR=
 SUMMARIES=
 export LC_ALL=C
@@ -35,7 +36,7 @@ fail() {
 
 usage() {
     printf '%s\n' \
-        'Usage: scripts/publish-release [--version VERSION] [--dist DIR] [--smoke-rootfs DIR] [--bridge DIR] [--summaries FILE] [--verify-only | --push-tag | --draft]' \
+        'Usage: scripts/publish-release [--version VERSION] [--dist DIR] [--smoke-rootfs DIR] [--bridge DIR] [--summaries FILE] [--verify-only | --push-tag | --draft [--smoke-tested]]' \
         '       scripts/publish-release --version VERSION --promote SHA256 [--bridge DIR] [--summaries FILE]' \
         '       scripts/publish-release --version VERSION --offer SHA256 --canaries FILE [--bridge DIR]' \
         'Validate an existing local bundle and publish it through authenticated gh.' \
@@ -50,6 +51,7 @@ usage() {
         'Defaults: version from Cargo manifests; dist from CAGENTS_DIST_DIR or checkout/dist.' \
         '--verify-only validates local files and the local tag without network access.' \
         'Every mode but --promote and --offer, whose release was smoke-tested before its draft was left, installs/runs/removes artifacts in private offline rootfs copies first.' \
+        '--smoke-tested leaves that out for a draft of files that the Release workflow smoke-tested before their digests were signed.' \
         '--smoke-rootfs overrides the runtime image prepared by the local release builder.' \
         "Older trust generations' metadata names carry the metadata of the release that began the next generation:" \
         '--verify-only reads those files, as published, from --bridge DIR; publication downloads them and compares any --bridge.' \
@@ -81,6 +83,7 @@ while (($#)); do
         --verify-only) VERIFY_ONLY=true; shift ;;
         --push-tag) PUSH_TAG=true; shift ;;
         --draft) DRAFT=true; shift ;;
+        --smoke-tested) SMOKE_TESTED=true; shift ;;
         --help|-h) usage; exit 0 ;;
         *) fail "unknown argument: $1" ;;
     esac
@@ -90,6 +93,10 @@ done
 if [[ -n $EXPECTED_METADATA ]]; then
     "$DRAFT" && [[ $EXPECTED_METADATA =~ ^[0-9a-f]{64}$ ]] \
         || fail '--expect-metadata takes a SHA-256 digest and is for --draft'
+fi
+if "$SMOKE_TESTED"; then
+    [[ -n $EXPECTED_METADATA && -z $SMOKE_ROOTFS ]] \
+        || fail '--smoke-tested is for a draft with --expect-metadata, whose files the Release workflow installed and ran before'
 fi
 if [[ -n $ON_GITHUB ]]; then
     [[ $REHEARSED =~ ^[0-9a-f]{64}$ ]] || fail '--promote and --offer take the SHA-256 of the rehearsed metadata'
@@ -833,7 +840,7 @@ if "$FILE_LISTS"; then check_file_lists "$DIST_DIR"; fi
 if "$ANDROID"; then
     "$ROOT_DIR/scripts/package-android" verify --dir "$DIST_DIR" --version "$VERSION"
 fi
-if [[ -z $ON_GITHUB ]]; then
+if [[ -z $ON_GITHUB ]] && ! "$SMOKE_TESTED"; then
     smoke_args=(--dist "$DIST_DIR" --version "$VERSION")
     if [[ -n $SMOKE_ROOTFS ]]; then smoke_args+=(--rootfs "$SMOKE_ROOTFS"); fi
     if ((! BUNDLED_EDITOR)); then smoke_args+=(--legacy-editor-layout); fi

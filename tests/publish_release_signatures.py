@@ -563,6 +563,23 @@ class PublisherSignatures(unittest.TestCase):
                            "not a signature by a key the tagged source trusts")
         self.assertFalse((self.directory / "github/releases/v0.2.5").exists())
 
+    def test_a_draft_of_files_the_workflow_installed_and_ran_is_not_installed_again(self):
+        self.publish_draft_predecessors()
+        candidate = self.desktop_bundle()
+        digest = hashlib.sha256((candidate / "release-metadata.json").read_bytes()).hexdigest()
+        self.assertRefused(self.publish("0.2.5", candidate, "--draft", "--smoke-tested"), "--expect-metadata")
+        self.smoke_calls.unlink(missing_ok=True)
+        tested = ("--draft", "--smoke-tested", "--expect-metadata", digest)
+        changed = candidate / "cagents-x86_64.AppImage"
+        content = changed.read_bytes()
+        changed.write_bytes(content + b"changed")
+        self.assertRefused(self.publish("0.2.5", candidate, *tested), "checksum verification failed: SHA256SUMS")
+        self.assertFalse((self.directory / "github/releases/v0.2.5").exists())
+        changed.write_bytes(content)
+        created = self.publish("0.2.5", candidate, *tested)
+        self.assertEqual(created.returncode, 0, created.stderr)
+        self.assertFalse(self.smoke_calls.exists())
+
     def test_historical_linux_only_draft_can_still_be_promoted(self):
         release = self.historical_draft()
         digest = hashlib.sha256((release / "release-metadata.json").read_bytes()).hexdigest()

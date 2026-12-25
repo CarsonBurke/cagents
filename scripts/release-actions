@@ -42,12 +42,14 @@
 #                 release could use bundles of COMMIT built there: it is on
 #                 main, after the newest release tag, and its release workflow
 #                 is the one running, so its tag would build it the same way.
-#   prepared-bundle COMMIT [linux|macos]
+#   prepared-bundle COMMIT [linux|macos|release]
 #                 Find a live bundle for COMMIT (default: linux) from a manual
 #                 release run on main in this repository whose job for that
 #                 platform succeeded, whatever the run's conclusion, taking the
 #                 artifact of the attempt in which it succeeded. Writes run_id=
-#                 and artifact_id= to $GITHUB_OUTPUT on a hit.
+#                 and artifact_id= to $GITHUB_OUTPUT on a hit. `release` is
+#                 the complete bundle of both platforms with its file lists,
+#                 whose metadata by itself is metadata_artifact_id=.
 #   qualified-commits [COMMIT]
 #                 List recent main commits (newest first), or COMMIT alone, that
 #                 already have an unexpired qualified Linux bundle on GitHub
@@ -67,8 +69,9 @@
 #                 one), with GH_TOKEN, which must be allowed to write them.
 #                 Refuses when the secret exists. However it ends, deletes
 #                 the release-keygen environment secret RELEASE_KEYGEN_TOKEN.
-#   sign DIR VERSION COMMIT
-#                 Verify the combined desktop bundle DIR, then sign its
+#   sign DIR VERSION COMMIT [listed]
+#                 Verify the combined desktop bundle DIR, or with `listed` only
+#                 that DIR's metadata lists a complete one, then sign that
 #                 metadata with RELEASE_SIGNING_KEY and check the signature
 #                 against RELEASE_SIGNING_PUBLIC_KEY. Write metadata_sha256=.
 #   status-keygen Make the key that signs update statuses, and nothing else, in
@@ -471,19 +474,31 @@ qualified_job_span() {
 # Reuse the one unexpired qualified-PLATFORM-ATTEMPT artifact of COMMIT that RUN,
 # started at HEAD on main in this repository, made, if there is one: write its
 # run and artifact IDs and succeed.
+# For both platforms together that includes the artifact with only their metadata.
 reuse_qualified_artifact() {
-    local run=$1 attempt=$2 platform=$3 label=$4 commit=$5 repository_id=$6 head=$7 name artifact
-    name=qualified-$platform-$attempt
-    artifact=$(gh api --method GET "repos/$REPOSITORY/actions/runs/$run/artifacts" -f "name=$name" \
+    local run=$1 attempt=$2 platform=$3 label=$4 commit=$5 repository_id=$6 head=$7 artifact metadata=
+    artifact=$(qualified_artifact "$run" "qualified-$platform-$attempt" "$repository_id" "$head") || exit 1
+    [[ $artifact =~ ^[1-9][0-9]*$ ]] || return 1
+    if [[ $platform == release ]]; then
+        metadata=$(qualified_artifact "$run" "qualified-release-metadata-$attempt" "$repository_id" "$head") || exit 1
+        [[ $metadata =~ ^[1-9][0-9]*$ ]] || return 1
+        output "metadata_artifact_id=$metadata"
+    fi
+    output "run_id=$run" "artifact_id=$artifact"
+    notice "Reusing the verified $label bundle for $commit from release run $run, attempt $attempt."
+}
+
+# The ID of the one unexpired artifact NAME that RUN, started at HEAD on main in
+# this repository, made; nothing without one.
+qualified_artifact() {
+    local run=$1 name=$2 repository_id=$3 head=$4
+    gh api --method GET "repos/$REPOSITORY/actions/runs/$run/artifacts" -f "name=$name" \
         | jq -r --arg name "$name" --arg sha "$head" --argjson run "$run" --argjson repo "$repository_id" '
             [.artifacts[] | select(.name == $name and .expired == false and (.workflow_run as $source
                 | $source.id == $run and $source.repository_id == $repo and $source.head_repository_id == $repo
                 and $source.head_sha == $sha and $source.head_branch == "main"))]
             | select(length == 1) | .[0].id
-        ') || fail "cannot list prepared release artifacts for run $run"
-    [[ $artifact =~ ^[1-9][0-9]*$ ]] || return 1
-    output "run_id=$run" "artifact_id=$artifact"
-    notice "Reusing the verified $label bundle for $commit from release run $run, attempt $attempt."
+        ' || fail "cannot list prepared release artifacts for run $run"
 }
 
 prepared_bundle() {
@@ -495,7 +510,8 @@ prepared_bundle() {
         linux) label='Linux' job='Qualify the Linux bundle' ;;
         macos) label='Apple Silicon' job='Qualify the Apple Silicon bundle'
                fallback='Qualify the Apple Silicon bundle (fallback)' ;;
-        *) fail "prepared-bundle platform must be linux or macos, not $platform" ;;
+        release) label='complete' job=$FILES_JOB ;;
+        *) fail "prepared-bundle platform must be linux, macos or release, not $platform" ;;
     esac
     # A run qualifies a platform when that platform's job succeeded, whatever
     # became of the other job or the run as a whole: runner capacity can cancel
@@ -666,12 +682,16 @@ require_checked_files() {
     fail "$commit is not qualified: $reason; unless a run of it is still going, start one: gh workflow run release.yml -R $REPOSITORY --ref main -f commit=$commit -f verify_macos=true. It refuses a commit whose release.yml is not main's any more; cut a newer one then"
 }
 
+# Signs the metadata in DIST, after comparing it with the bundle beside it, or
+# with `listed`, of a bundle that is elsewhere: publication compares that one.
 sign() {
-    local dist=$1 version=$2 commit=$3 private public metadata_sha256
+    local dist=$1 version=$2 commit=$3 files=${4:-} private public metadata_sha256
+    local -a check=(check --dir "$dist" --require-assets desktop)
+    [[ -z $files || $files == listed ]] || fail "sign takes 'listed' after the commit, not $files"
+    [[ -z $files ]] || check=(check-listed --metadata "$dist/release-metadata.json")
     [[ $version =~ $VERSION_PATTERN && $commit =~ ^[0-9a-f]{40}$ ]] || fail 'sign needs DIR VERSION COMMIT'
     [[ ! -e $dist/release-metadata.json.sig && ! -L $dist/release-metadata.json.sig ]] || fail "$dist is signed already"
-    metadata_sha256=$("$ROOT_DIR/scripts/release-metadata" check --dir "$dist" --version "$version" \
-        --source-commit "$commit" --require-assets desktop) \
+    metadata_sha256=$("$ROOT_DIR/scripts/release-metadata" "${check[@]}" --version "$version" --source-commit "$commit") \
         || fail 'the bundle does not match its metadata, version or commit'
     public=$(keys_of "${RELEASE_SIGNING_PUBLIC_KEY:-}")
     [[ -n $public && $(wc -l <<< "$public") == 1 ]] || fail 'RELEASE_SIGNING_PUBLIC_KEY must be one key'
@@ -775,10 +795,10 @@ case ${1:-} in
     record-tests) (($# == 2)) || fail 'usage: record-tests COMMIT'; record_tests "$2" ;;
     require-tests) (($# == 2)) || fail 'usage: require-tests COMMIT'; require_tests "$2" ;;
     require-qualifiable) (($# == 2)) || fail 'usage: require-qualifiable COMMIT'; require_qualifiable "$2" ;;
-    prepared-bundle) (($# == 2 || $# == 3)) || fail 'usage: prepared-bundle COMMIT [linux|macos]'; prepared_bundle "$2" "${3:-linux}" ;;
+    prepared-bundle) (($# == 2 || $# == 3)) || fail 'usage: prepared-bundle COMMIT [linux|macos|release]'; prepared_bundle "$2" "${3:-linux}" ;;
     qualified-commits) (($# <= 2)) || fail 'usage: qualified-commits [COMMIT]'; qualified_commits "${2:-}" ;;
     require-checked-files) (($# == 2)) || fail 'usage: require-checked-files COMMIT'; require_checked_files "$2" ;;
-    sign) (($# == 4)) || fail 'usage: sign DIR VERSION COMMIT'; sign "$2" "$3" "$4" ;;
+    sign) (($# == 4 || $# == 5)) || fail 'usage: sign DIR VERSION COMMIT [listed]'; sign "$2" "$3" "$4" "${5:-}" ;;
     status-keygen) (($# == 1)) || fail 'usage: status-keygen'; status_keygen ;;
     require-status-environment) (($# == 1)) || fail 'usage: require-status-environment'; require_status_environment ;;
     sign-status) (($# == 4)) || fail 'usage: sign-status DOCUMENT SHA256 STATUS'; sign_status "$2" "$3" "$4" ;;
