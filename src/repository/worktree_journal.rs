@@ -1323,6 +1323,15 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     return;
                 }
             }
+            // Hooks run after the files are there, and stop with Git.
+            if !journal.checkout_completed
+                && let Some(warning) = journal.warnings.last_mut()
+                && warning.kind == ProcessFailureKind::Cancelled
+            {
+                warning.message =
+                    "It was cancelled when its files were complete, so a hook that sets it up may not have finished"
+                        .into();
+            }
             journal.admin_dir = admin_dir;
             journal.state = WorktreeOperationState::Created;
             journal.outcome = Some(WorktreeCreationOutcome::Created {

@@ -2288,6 +2288,13 @@ fn cancellation_during_real_git_hook_preserves_reconciled_created_worktree() {
     waiter.join().unwrap();
     assert!(cancellation.is_cancelled());
     assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    assert!(
+        matches!(&report.outcome, Some(WorktreeCreationOutcome::Created { warnings, .. })
+            if warnings.len() == 1
+                && warnings[0].message
+                    == "It was cancelled when its files were complete, so a hook that sets it up may not have finished"),
+        "{report:?}"
+    );
     assert_eq!(
         fixture
             .service
