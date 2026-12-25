@@ -546,6 +546,8 @@ pub enum Action {
     SideQuestionExpired(Target, String),
     DismissSideQuestion(Target),
     CopySideAnswer(Target),
+    ToggleSideQuestionHistory(Target),
+    RetrySideQuestion(Target),
     /// Moves a draft just opened on a provider Accounts finds missing, if it
     /// is still untouched.
     MoveDraftOffMissingProvider(Target),
@@ -1246,6 +1248,8 @@ impl Action {
             Self::SideQuestionExpired(..) => "SideQuestionExpired",
             Self::DismissSideQuestion(..) => "DismissSideQuestion",
             Self::CopySideAnswer(..) => "CopySideAnswer",
+            Self::ToggleSideQuestionHistory(..) => "ToggleSideQuestionHistory",
+            Self::RetrySideQuestion(..) => "RetrySideQuestion",
             Self::MoveDraftOffMissingProvider(..) => "MoveDraftOffMissingProvider",
             Self::ComposerActions(..) => "ComposerActions",
             Self::ComposerActionsQuery(..) => "ComposerActionsQuery",
@@ -1515,6 +1519,8 @@ impl Action {
             | Self::ChangeLimitWait(..)
             | Self::DismissSideQuestion(..)
             | Self::CopySideAnswer(..)
+            | Self::ToggleSideQuestionHistory(..)
+            | Self::RetrySideQuestion(..)
             | Self::Dictate(..)
             | Self::DictationStop(..)
             | Self::DictationDiscard(..)

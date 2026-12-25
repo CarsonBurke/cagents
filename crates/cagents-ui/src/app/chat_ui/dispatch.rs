@@ -4263,6 +4263,10 @@ impl Cagents {
             Action::SideQuestionExpired(target, id) => self.side_question_expired(target, &id),
             Action::DismissSideQuestion(target) => return self.dismiss_side_question(target),
             Action::CopySideAnswer(target) => return self.copy_side_answer(target),
+            Action::ToggleSideQuestionHistory(target) => {
+                self.toggle_side_question_history(target);
+            }
+            Action::RetrySideQuestion(target) => return self.retry_side_question(target),
             Action::MoveDraftOffMissingProvider(target) => {
                 if matches!(self.cards.get(&target.card),
                     Some(CardRuntime::Chat(runtime)) if runtime.target == target)
