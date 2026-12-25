@@ -712,13 +712,24 @@ impl Cagents {
         };
         let sign_in = || -> Option<Element<'_, Message>> {
             let account = account()?;
-            let running = self.signing_in(&account);
+            let open = self.sign_in_card(&account);
+            let starting = open.is_none() && self.signing_in(&account);
+            let press = match open {
+                // It may be in another project, or in none.
+                Some(card) => Some(Message::Sidebar(SidebarAction::OpenCard { card })),
+                None => (!starting).then(|| Message::Start(Action::SignIn(account))),
+            };
             Some(
                 button("Sign in")
-                    .instead("Signing in…", running)
-                    .name(format!("Sign in to {name}"))
-                    .disabled_reason("Finish the sign-in that's open first")
-                    .on_press_maybe((!running).then(|| Message::Start(Action::SignIn(account))))
+                    .instead("Signing in…", starting)
+                    .instead(account_ui::SHOW_SIGN_IN, open.is_some())
+                    .name(if open.is_some() {
+                        format!("{} to {name}", account_ui::SHOW_SIGN_IN)
+                    } else {
+                        format!("Sign in to {name}")
+                    })
+                    .disabled_reason("The sign-in is starting")
+                    .on_press_maybe(press)
                     .into(),
             )
         };

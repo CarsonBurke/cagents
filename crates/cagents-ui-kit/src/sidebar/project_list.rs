@@ -1210,15 +1210,15 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
     // Search results are revealed while their input is available, including
     // the compact popover. Otherwise preserve explicit project collapses.
     let searching = (!compact || nav.controls_expanded) && !nav.query.trim().is_empty();
-    let first_project = match &props.first_project {
-        SidebarDataState::Ready => None,
-        SidebarDataState::Loading => Some(loading()),
-        SidebarDataState::Error(message) => Some(error(message, compact, modal_open)),
+    // A search or a filter with no match has its own way back, which how the
+    // first project stands must not take the place of.
+    let whole_list = !searching && nav.filter == SidebarFilter::All;
+    let without_projects = || match &props.first_project {
+        SidebarDataState::Loading if whole_list => loading(),
+        SidebarDataState::Error(message) if whole_list => error(message, compact, modal_open),
+        _ => empty(nav, compact, modal_open, props.beside_start_page),
     };
     if projects.is_empty() && unavailable.is_empty() && other_folders.is_empty() {
-        let unsettled = first_project.is_some();
-        let top = first_project
-            .unwrap_or_else(|| empty(nav, compact, modal_open, props.beside_start_page));
         return project_scroll(
             match in_progress {
                 Some(in_progress) => {
@@ -1226,16 +1226,16 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
                         .padding(RowGrid::list_padding(compact))
                         .width(Length::Fill)
                         .into();
-                    if searching && !unsettled {
+                    if searching {
                         // The search matched, just nothing that needs the user:
                         // "No matches" above the matches would contradict them.
                         in_progress
                     } else {
                         // Nothing needs the user, though agents are still at work.
-                        widget::column::with_children(vec![top, in_progress]).into()
+                        widget::column::with_children(vec![without_projects(), in_progress]).into()
                     }
                 }
-                None => top,
+                None => without_projects(),
             },
             nav.filter,
             sticky_viewport,
@@ -1294,10 +1294,7 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
     let mut column = if ids.is_empty() {
         // A pane outside every project leaves a first folder still to open. A
         // filter or a search leaves no such gap: it found these panes.
-        first_project.or_else(|| {
-            (!searching && nav.filter == SidebarFilter::All)
-                .then(|| empty(nav, compact, modal_open, props.beside_start_page))
-        })
+        whole_list.then(without_projects)
     } else {
         Some(RowInteraction::projects(
             column.into(),

@@ -3154,6 +3154,41 @@ fn a_first_project_shows_its_progress_above_other_folders() {
     }
 }
 
+/// A search or a filter that finds nothing keeps its own way back, however
+/// opening a first project went.
+#[test]
+fn a_first_projects_state_leaves_a_search_and_a_filter_their_way_back() {
+    let card = CardId::from_uuid(Uuid::from_u128(107));
+    let durable = pane_workspace(&[(card, Path::new("/srv/notes"))]);
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, Vec::new());
+    let mut searched = SidebarState::default();
+    refresh_attention(&mut searched, &mut model, &durable);
+    let mut filtered = searched.clone();
+    searched.apply(&SidebarAction::SearchChanged("nothing".into()));
+    filtered.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    for data_state in [
+        SidebarDataState::Loading,
+        SidebarDataState::Error("No folder".into()),
+    ] {
+        model.data_state = data_state;
+        for (state, way_back) in [(&searched, "Clear search"), (&filtered, "Show all")] {
+            let names = accessible_names(
+                &headless_renderer(),
+                project_list(&model, state, false, false),
+            );
+            assert!(
+                names.iter().any(|name| name.starts_with(way_back)),
+                "{way_back}, {:?}: {names:?}",
+                model.data_state
+            );
+            assert!(!names.iter().any(|name| name == "Choose a folder"));
+            assert!(!draws_work_spinner(&project_list(
+                &model, state, false, false
+            )));
+        }
+    }
+}
+
 /// A sign-in or an install runs in the home folder, which is no work of the
 /// person's there. It has a row only while it waits for them.
 #[test]
@@ -11959,6 +11994,15 @@ fn no_two_controls_in_one_frame_share_an_identity() {
         )],
     );
     let populated = vec![crowded, other];
+    // With no project, a pane outside them all shares the list with the empty
+    // or failed state.
+    let outside = SidebarCard::new(
+        CardId::from_uuid(Uuid::from_u128(106)),
+        "Agent".into(),
+        true,
+        None,
+        AttentionSummary::default(),
+    );
     let selections = [
         None,
         Some(SidebarSelection::Project(project_id(1))),
@@ -11981,13 +12025,17 @@ fn no_two_controls_in_one_frame_share_an_identity() {
             SidebarDataState::Loading,
             SidebarDataState::Error("git exited with status 128".to_owned()),
         ] {
-            for projects in [Vec::new(), populated.clone()] {
+            for (projects, other_folders) in [
+                (Vec::new(), Vec::new()),
+                (populated.clone(), Vec::new()),
+                (Vec::new(), vec![outside.clone()]),
+            ] {
                 let model = SidebarModel {
                     mode,
                     data_state: data_state.clone(),
                     projects: projects.into(),
                     unavailable_projects: SharedRevisioned::default(),
-                    other_folders: SharedRevisioned::default(),
+                    other_folders: other_folders.into(),
                     project_ranks: SharedRevisioned::default(),
                     source_control: None,
                     external_editors: SharedRevisioned::default(),
@@ -12016,10 +12064,12 @@ fn no_two_controls_in_one_frame_share_an_identity() {
                             assert!(
                                 seen.insert(id.clone()),
                                 "{id} is rendered twice at {mode:?} \
-                                     with {} project(s), {data_state:?}, \
+                                     with {} project(s) and {} pane(s) \
+                                     outside them, {data_state:?}, \
                                      selection {selection:?}, controls \
                                      {controls_expanded}",
-                                model.projects.len()
+                                model.projects.len(),
+                                model.other_folders.len()
                             );
                         }
                     }

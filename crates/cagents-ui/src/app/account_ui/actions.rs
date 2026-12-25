@@ -1675,16 +1675,8 @@ impl Cagents {
                         return Task::none();
                     }
                 };
-                if self
-                    .account_ui
-                    .account(&id)
-                    .is_some_and(|state| self.account_sign_in_running(&state.account))
-                {
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Asked,
-                        "This account is already signing in. Finish or close its sign-in terminal first.",
-                    ));
-                    return Task::none();
+                if self.signing_in(&id) {
+                    return self.show_running_sign_in(&id);
                 }
                 self.open_account_sign_in(&id, recipe)
             }
@@ -2958,6 +2950,21 @@ impl Cagents {
         })
     }
 
+    /// Leads to the terminal `id` is signing in from, which may be in another
+    /// project than the one on screen, or in none.
+    fn show_running_sign_in(&mut self, id: &AccountId) -> Task<Message> {
+        self.close_account_popover();
+        self.account_ui.table.close_popups();
+        if let Some(card) = self.sign_in_card(id) {
+            return cosmic::task::message(Message::Sidebar(SidebarAction::OpenCard { card }));
+        }
+        self.status = Some(TransientNotice::warning(
+            Raised::Asked,
+            "This account's sign-in is already starting.",
+        ));
+        Task::none()
+    }
+
     /// Finds the CLI to sign in with off the interface thread, as probes do.
     pub(super) fn sign_in(&mut self, id: AccountId, device: bool) -> Task<Message> {
         // The computer this window shows signs Codex in with a code, so this
@@ -2972,11 +2979,7 @@ impl Cagents {
             return Task::none();
         };
         if self.account_sign_in_running(&account) {
-            self.status = Some(TransientNotice::warning(
-                Raised::Asked,
-                "This account is already signing in. Finish or close its sign-in terminal first.",
-            ));
-            return Task::none();
+            return self.show_running_sign_in(&id);
         }
         let owner = self
             .account_ui
@@ -3080,11 +3083,7 @@ impl Cagents {
         // Discovery is asynchronous: another request may have opened this
         // home's login before this one found the CLI.
         if self.account_sign_in_running(&state.account) {
-            self.status = Some(TransientNotice::warning(
-                Raised::Asked,
-                "This account is already signing in. Finish or close its sign-in terminal first.",
-            ));
-            return Task::none();
+            return self.show_running_sign_in(id);
         }
         let launch =
             program
@@ -3209,30 +3208,44 @@ impl Cagents {
             .is_some_and(|state| self.account_sign_in_running(&state.account))
     }
 
+    /// The open terminal `id` is signing in from. A sign-in still being
+    /// prepared has none yet.
+    pub(in crate::app) fn sign_in_card(&self, id: &AccountId) -> Option<CardId> {
+        self.account_sign_in_card(&self.account_ui.account(id)?.account)
+    }
+
     pub(in crate::app) fn account_sign_in_running(&self, account: &Account) -> bool {
-        let listed = self
-            .account_ui
-            .account(&account.id())
-            .filter(|state| state.account == *account);
-        if listed.is_some_and(|state| self.account_ui.preparing_logins.contains(&state.owner)) {
-            return true;
-        }
+        self.account_ui.account(&account.id()).is_some_and(|state| {
+            state.account == *account && self.account_ui.preparing_logins.contains(&state.owner)
+        }) || self.account_sign_in_card(account).is_some()
+    }
+
+    fn account_sign_in_card(&self, account: &Account) -> Option<CardId> {
         let failed = |card: CardId| matches!(self.cards.get(&card), Some(CardRuntime::Failed(_)));
         // Within an update the workspace or the accounts may have moved on
         // from the index, which the update's end brings up to date.
         if !self.sign_ins_current() {
             return self
                 .running_sign_ins()
-                .any(|(card, launch)| !failed(card) && signs_in(account, launch));
+                .find(|(card, launch)| !failed(*card) && signs_in(account, launch))
+                .map(|(card, _)| card);
         }
-        self.sign_ins.running.iter().any(|sign_in| {
-            !failed(sign_in.card)
-                && if listed.is_some() {
-                    sign_in.accounts.contains(account)
-                } else {
-                    signs_in(account, &sign_in.launch)
-                }
-        })
+        let listed = self
+            .account_ui
+            .account(&account.id())
+            .is_some_and(|state| state.account == *account);
+        self.sign_ins
+            .running
+            .iter()
+            .find(|sign_in| {
+                !failed(sign_in.card)
+                    && if listed {
+                        sign_in.accounts.contains(account)
+                    } else {
+                        signs_in(account, &sign_in.launch)
+                    }
+            })
+            .map(|sign_in| sign_in.card)
     }
 
     /// The open terminals running a provider's sign-in whose process has not
