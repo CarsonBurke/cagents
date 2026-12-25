@@ -1016,6 +1016,32 @@ pub(super) fn stop_asked(db: &Connection, run: RunId) -> Result<bool, ExecutionE
     )?)
 }
 
+/// Notes that nobody had asked `run` to stop, where that wasn't known.
+#[cfg(target_os = "linux")]
+pub(super) fn nobody_asked_to_stop(db: &Connection, run: RunId) -> Result<(), String> {
+    db.execute(
+        "UPDATE agent_runs SET stop_asked = 0 WHERE id = ?1 AND stop_asked = ?2",
+        params![run.to_string(), STOP_NOT_KNOWN],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
+/// See [`Registry::choose_agent_mode`].
+pub(super) fn choose_mode(
+    db: &Connection,
+    agent: AgentId,
+    mode: Option<&str>,
+) -> Result<(), String> {
+    db.execute(
+        "INSERT INTO agent_policies(agent, permission_mode) VALUES (?1, ?2)
+         ON CONFLICT(agent) DO UPDATE SET permission_mode = excluded.permission_mode",
+        params![agent.to_string(), mode],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
 /// Why `agent`'s automation keeps the run it has from going on by itself, if
 /// it does.
 fn why_over(db: &Connection, agent: &Agent) -> Result<Option<&'static str>, ExecutionError> {
@@ -1549,14 +1575,15 @@ impl Registry {
         Ok(true)
     }
 
-    /// Ends `run` with the answer its provider saved for the turn `key`, which
-    /// it was thought to be cut off in: its process outlived the daemon, or
-    /// completed the turn as the daemon went, so there is nothing to go on
-    /// with. Not once the run went on or had that turn counted. Whether it did.
+    /// Ends `run` in `state` with what its provider saved of the turn `key`,
+    /// which it was thought to be cut off in: its process outlived the daemon,
+    /// or ended the turn as the daemon went, so there is nothing to go on with.
+    /// Not once the run went on or had that turn counted. Whether it did.
     pub(in crate::host) fn finish_cut_turn(
         &mut self,
         run: RunId,
         key: &str,
+        state: State,
         turn: ResultSummary,
         now_ms: u64,
     ) -> Result<bool, String> {
@@ -1571,11 +1598,11 @@ impl Registry {
         if run.state != State::Accepted || run.provider_key.as_deref() != Some(key) {
             return Ok(false);
         }
-        let answered = super::Update::Finished {
-            state: State::Succeeded,
+        let ended = super::Update::Finished {
+            state,
             result: turn,
         };
-        super::apply_run_update(&tx, run, answered, now_ms, super::Settler::Daemon)?;
+        super::apply_run_update(&tx, run, ended, now_ms, super::Settler::Daemon)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(true)
     }
@@ -1706,14 +1733,7 @@ impl Registry {
         agent: AgentId,
         mode: Option<&str>,
     ) -> Result<(), String> {
-        self.db
-            .execute(
-                "INSERT INTO agent_policies(agent, permission_mode) VALUES (?1, ?2)
-                 ON CONFLICT(agent) DO UPDATE SET permission_mode = excluded.permission_mode",
-                params![agent.to_string(), mode],
-            )
-            .map(drop)
-            .map_err(|error| error.to_string())
+        choose_mode(&self.db, agent, mode)
     }
 
     /// The only process `run` goes on in, where it goes on past a usage limit.

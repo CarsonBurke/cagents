@@ -3404,9 +3404,9 @@ pub(super) fn said_after(
 
 /// Reads the turn `run` was cut off in from the conversation its provider
 /// saved, unless it was read before or the run wasn't cut off. Where the
-/// provider completed it, as when its process outlived the daemon, the run
-/// ends with its answer, which this returns, instead of asking the agent to
-/// look at finished work again. Otherwise what the turn said and used is
+/// provider ended it, as when its process outlived the daemon, the run ends
+/// with its answer, or stopped, which this returns, instead of asking the agent
+/// to look at finished work again. Otherwise what the turn said and used is
 /// added to the run's result once it is over: no process is left to report it,
 /// and the run's owner hears nothing more of it.
 ///
@@ -3429,8 +3429,8 @@ fn settle_cut_turn(
         let Some(saved) = transcript::turn(host, &chat, &key)? else {
             return Ok(None);
         };
-        if saved.answered && turn != CutTurn::Stopped {
-            let ended = locked().finish_cut_turn(run, &key, saved.did, now())?;
+        if let Some(state) = saved.ended.filter(|_| turn != CutTurn::Stopped) {
+            let ended = locked().finish_cut_turn(run, &key, state, saved.did, now())?;
             return Ok(ended.then(|| chat.into_owned()));
         }
         if turn != CutTurn::MayGoOn {

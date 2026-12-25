@@ -6311,9 +6311,8 @@ fn codex_finished() -> String {
     codex_event(serde_json::json!({"type": "task_complete", "last_agent_message": "Done."}))
 }
 
-/// A Codex agent's run that was cut off after it said "Done.", and the file
-/// its conversation is saved in, which doesn't have the turn's end yet.
-fn cut_off_codex_run() -> (SharedHost, chat::Session, RunId, PathBuf) {
+/// A Codex agent and its run under way, whose turn its provider knows by `key`.
+fn codex_run(key: &str) -> (SharedHost, chat::Session, RunId) {
     let (host, mut request, path) = fixture();
     host.lock().unwrap().register_client(WINDOW);
     let Destination::New(spec) = &mut request.destination else {
@@ -6337,32 +6336,45 @@ fn cut_off_codex_run() -> (SharedHost, chat::Session, RunId, PathBuf) {
         let bound = HostedSession::Chat(session.clone());
         registry.bind_agent(accepted.agent.id, None, bound)?;
         let started = Update::Started {
-            provider_key: "codex:run".into(),
+            provider_key: key.into(),
         };
         let run = accepted.run;
         registry.update_agent_run(run.id, run.revision, started, now())?;
         Ok(run.id)
     })
     .unwrap();
-    cut_off_at_exit(&host);
+    (host, session, run)
+}
 
+/// Has Codex save the conversation of `session` as `rows`. Returns the file.
+fn save_rollout(session: &chat::Session, rows: &[String]) -> PathBuf {
     let home = Provider::Codex.session_root(&session.launch.recipe);
     let day = home.unwrap().join("sessions/2026/11/06");
     std::fs::create_dir_all(&day).unwrap();
-    let said = serde_json::json!({"type": "response_item", "payload": {
-        "type": "message", "id": "a", "role": "assistant",
-        "content": [{"type": "output_text", "text": "Done."}],
-    }});
-    let saved = [
-        codex_event(serde_json::json!({"type": "task_started"})),
-        codex_event(serde_json::json!({"type": "item_completed", "item": {
-            "type": "UserMessage", "id": "item", "client_id": "run", "content": [],
-        }})),
-        format!("{said}\n"),
-    ]
-    .concat();
+    let conversation = session.launch.session_id.as_ref().unwrap();
     let rollout = day.join(format!("rollout-2026-11-06T12-00-00-{conversation}.jsonl"));
-    std::fs::write(&rollout, saved).unwrap();
+    std::fs::write(&rollout, rows.concat()).unwrap();
+    rollout
+}
+
+fn codex_says(text: &str) -> String {
+    let said = serde_json::json!({"type": "response_item", "payload": {
+        "type": "message", "id": text, "role": "assistant",
+        "content": [{"type": "output_text", "text": text}],
+    }});
+    format!("{said}\n")
+}
+
+/// A Codex agent's run that was cut off after it said "Done.", and the file
+/// its conversation is saved in, which doesn't have the turn's end yet.
+fn cut_off_codex_run() -> (SharedHost, chat::Session, RunId, PathBuf) {
+    let (host, session, run) = codex_run("codex:run");
+    cut_off_at_exit(&host);
+    let asked = codex_event(serde_json::json!({"type": "item_completed", "item": {
+        "type": "UserMessage", "id": "item", "client_id": "run", "content": [],
+    }}));
+    let started = codex_event(serde_json::json!({"type": "task_started"}));
+    let rollout = save_rollout(&session, &[started, asked, codex_says("Done.")]);
     (host, session, run, rollout)
 }
 
@@ -6415,6 +6427,83 @@ fn a_codex_run_that_finishes_after_a_person_took_over_keeps_its_answer() {
     super::super::fail_dispatch(&host, &accepted, RunState::Interrupted, why.into(), None);
     let ended = with_registry(&host, |registry| registry.agent_run(run)).unwrap();
     assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    assert_eq!(ended.result.text, "Done.");
+}
+
+/// Version 0.2.19 told Codex nothing to know a turn by, and is killed while its
+/// agent works. How Codex ends that turn without it, `ending`, ends the run,
+/// not the turn before it or one that Codex began by itself since.
+#[cfg(target_os = "linux")]
+fn codex_run_through_an_update(ending: serde_json::Value) -> Run {
+    let (host, session, run) = codex_run("codex-request:cagents-10");
+    let event = |at_ms: u64, payload: serde_json::Value| {
+        let at = crate::moment::timestamp_ms(at_ms).unwrap().to_string();
+        let row = serde_json::json!({"timestamp": at, "type": "event_msg", "payload": payload});
+        format!("{row}\n")
+    };
+    let started = |at_ms| event(at_ms, serde_json::json!({"type": "task_started"}));
+    let finished = |at_ms, answer: &str| {
+        let payload = serde_json::json!({"type": "task_complete", "last_agent_message": answer});
+        event(at_ms, payload)
+    };
+    let asked_ms = with_registry(&host, |registry| registry.agent_run(run))
+        .unwrap()
+        .started_ms
+        .unwrap();
+    let ended_ms = asked_ms + 2;
+    let saved = [
+        started(asked_ms - 9_000),
+        codex_says("Before."),
+        finished(asked_ms - 1_000, "Before."),
+        started(asked_ms + 1),
+        codex_says("Done."),
+    ];
+    let rollout = save_rollout(&session, &saved);
+
+    let mut noted = crate::update::Hosted::default();
+    noted.ended_ms = ended_ms;
+    noted.stayed.push(crate::update::StayedChat {
+        chat: session.id,
+        permission_mode: None,
+    });
+    let root = PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
+    let next = replaced(&host, &root, None, &noted);
+    let read = || with_registry(&next, |registry| registry.agent_run(run)).unwrap();
+    assert_eq!(read().state, RunState::Accepted);
+
+    let since = [
+        event(ended_ms + 1, ending),
+        started(ended_ms + 2),
+        codex_says("Later."),
+        finished(ended_ms + 3, "Later."),
+    ];
+    append(&rollout, &since.concat());
+    super::super::start_queued(&next, |_| false).unwrap();
+    read()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_codex_run_that_works_on_through_an_update_has_its_answer() {
+    if isolated("host::agent_execution::continuation::tests::a_codex_run_that_works_on_through_an_update_has_its_answer").is_some() {
+        return;
+    }
+    let ending = serde_json::json!({"type": "task_complete", "last_agent_message": "Done."});
+    let ended = codex_run_through_an_update(ending);
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    assert_eq!(ended.result.text, "Done.");
+}
+
+/// Somebody had asked it to stop just before the update, which only Codex knows.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_codex_run_stopped_as_an_update_began_does_not_go_on() {
+    if isolated("host::agent_execution::continuation::tests::a_codex_run_stopped_as_an_update_began_does_not_go_on").is_some() {
+        return;
+    }
+    let ending = serde_json::json!({"type": "turn_aborted", "reason": "interrupted"});
+    let ended = codex_run_through_an_update(ending);
+    assert_eq!(ended.state, RunState::Cancelled, "{ended:?}");
     assert_eq!(ended.result.text, "Done.");
 }
 
@@ -9752,38 +9841,11 @@ impl Limited {
         hosted
     }
 
-    /// An update kills the daemon, and the chat's provider ends with it. The
-    /// next one is given what was `noted`.
-    /// Nothing looks for work there until a courier starts.
+    /// An update kills the daemon, and the chat's provider ends with it; see
+    /// [`replaced`].
     fn replaced_at_once(&mut self, noted: &crate::update::Hosted) {
-        use crate::host::model::Registry;
-        let note = self.root.join("hosted.json");
-        std::fs::write(&note, serde_json::to_vec(noted).unwrap()).unwrap();
         self.save_pane(self.session(self.chat.id));
-
-        // A killed daemon writes nothing more to its store, unlike this one.
-        let store = self.root.join("registry.sqlite3");
-        let left = self.root.join("left.sqlite3");
-        rusqlite::Connection::open(&store)
-            .unwrap()
-            .execute("VACUUM INTO ?1", [left.to_str().unwrap()])
-            .unwrap();
-        self.courier = None;
-        crate::host::finish_chat_shutdown(&self.host).unwrap();
-        for file in ["registry.sqlite3-wal", "registry.sqlite3-shm"] {
-            let _ = std::fs::remove_file(self.root.join(file));
-        }
-        std::fs::rename(&left, &store).unwrap();
-        Registry::downgrade_at(&store, 65).unwrap();
-
-        let (next, ..) = fixture_served("execution-fixture", "a-later-boot".into());
-        crate::host::update_recovery::continue_ended(&next, &note).unwrap();
-        Registry::at(&store)
-            .unwrap()
-            .interrupt_unproven_agent_runs(now())
-            .unwrap();
-        next.lock().unwrap().register_client(WINDOW);
-        self.host = next;
+        self.host = replaced(&self.host, &self.root, self.courier.take(), noted);
     }
 
     /// Opens the conversation of `session` again. Its last message was sent in
@@ -9797,6 +9859,44 @@ impl Limited {
         let opened = resume::reopen(&self.host, session, resume::Basis::Boot).unwrap();
         self.goes_on_in(opened.session.id)
     }
+}
+
+/// An update kills the daemon `host`, as version 0.2.19 was. The next one is
+/// given what was `noted`. Nothing looks for work there until a courier starts.
+#[cfg(target_os = "linux")]
+fn replaced(
+    host: &SharedHost,
+    root: &Path,
+    courier: Option<Courier>,
+    noted: &crate::update::Hosted,
+) -> SharedHost {
+    use crate::host::model::Registry;
+    let note = root.join("hosted.json");
+    std::fs::write(&note, serde_json::to_vec(noted).unwrap()).unwrap();
+
+    // A killed daemon writes nothing more to its store, unlike this one.
+    let store = root.join("registry.sqlite3");
+    let left = root.join("left.sqlite3");
+    rusqlite::Connection::open(&store)
+        .unwrap()
+        .execute("VACUUM INTO ?1", [left.to_str().unwrap()])
+        .unwrap();
+    drop(courier);
+    crate::host::finish_chat_shutdown(host).unwrap();
+    for file in ["registry.sqlite3-wal", "registry.sqlite3-shm"] {
+        let _ = std::fs::remove_file(root.join(file));
+    }
+    std::fs::rename(&left, &store).unwrap();
+    Registry::downgrade_at(&store, 65).unwrap();
+
+    let (next, ..) = fixture_served("execution-fixture", "a-later-boot".into());
+    crate::host::update_recovery::continue_ended(&next, &note).unwrap();
+    Registry::at(&store)
+        .unwrap()
+        .interrupt_unproven_agent_runs(now())
+        .unwrap();
+    next.lock().unwrap().register_client(WINDOW);
+    next
 }
 
 /// The update notes the mode each chat had, also at rest.
