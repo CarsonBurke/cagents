@@ -731,7 +731,7 @@ pub enum Message {
         fingerprint: String,
         result: Result<(), String>,
     },
-    /// Sets up a worktree whose creating window closed before it could.
+    /// Sets up a worktree that nothing is known to have set up.
     RunWorktreeSetup(crate::model::OperationId),
     WorktreeSetupPrepared {
         worktree: PathBuf,

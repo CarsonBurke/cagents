@@ -90,8 +90,9 @@ pub(super) enum NoticeKey {
     /// Creating a worktree, which ended without one. Dismissing its row, and
     /// creating it again from what was typed, withdraw this.
     WorktreeCreate(crate::model::OperationId),
-    /// Setting up what this creation made, which the window closed too early to
-    /// begin. Dismissing it is remembered; running it withdraws it.
+    /// Setting up what this creation made, which nothing is known to have
+    /// begun. Dismissing it is remembered; running it, and making another
+    /// worktree in its place, withdraw it.
     WorktreeSetup(crate::model::OperationId),
     /// Deleting this worktree, which is still there. Deleting it again, and
     /// keeping it, withdraw this.

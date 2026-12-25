@@ -95,8 +95,11 @@ and 32 commands, scans to 100,000 directory entries, copies to 10,000 files and
 individual files to 64 MiB. Exceeding a limit reports an error and keeps the
 checkout. Existing production/development sessions are unaffected by setup.
 
-If Cagents closes after a worktree was created and before its setup began, the
-next start says so in Notices and offers **Run setup**. It never runs setup by
+If a worktree was created and its setup never began, because Cagents closed first
+or couldn't confirm the creation, the next start says in Notices that it may not
+have been set up and offers **Run setup**. The offer is for the folder that the
+creation made, not for a later one at the same path; where the filesystem
+doesn't record when a folder was made, there is none. Cagents never runs setup by
 itself, commands still need trust, and dismissing the notice is remembered. A
 worktree that was deleted since, or a pull request checkout that changed since it
 was reviewed, is not set up, here or on a device; the window says why. This is

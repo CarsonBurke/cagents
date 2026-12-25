@@ -422,7 +422,7 @@ impl Cagents {
             Message::Sidebar(SidebarAction::EditWorktreeOperation(id)),
         ))
     }
-    /// The way to set up a worktree whose creating window closed too early.
+    /// The way to set up a worktree that nothing is known to have set up.
     pub(super) fn worktree_setup_action(
         &self,
         id: OperationId,
@@ -437,7 +437,8 @@ impl Cagents {
         ))
     }
     pub(super) fn run_worktree_setup(&mut self, id: OperationId) -> Task<Message> {
-        if self.refuse_workspace_write() {
+        // Pressed twice, it runs once.
+        if !self.notice_stands(NoticeKey::WorktreeSetup(id)) || self.refuse_workspace_write() {
             return Task::none();
         }
         let Some((worktree, intent)) = self.worktree_operations.get(&id).and_then(|operation| {
@@ -448,6 +449,25 @@ impl Cagents {
         };
         self.resolve_notice(NoticeKey::WorktreeSetup(id));
         self.prepare_worktree_setup_task(id, worktree, &intent, Duration::ZERO)
+    }
+    /// Withdraws the offers to set up what creations other than `by` made at
+    /// `path`.
+    fn withdraw_setups_at(&mut self, path: &Path, by: OperationId) {
+        let replaced: Vec<_> = self
+            .worktree_operations
+            .iter()
+            .filter(|&(&id, operation)| {
+                id != by
+                    && operation
+                        .created_worktree
+                        .as_ref()
+                        .is_some_and(|(created, _)| created == path)
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for id in replaced {
+            self.resolve_notice(NoticeKey::WorktreeSetup(id));
+        }
     }
     /// Remembers that the person dismissed the offer to set up a worktree in
     /// the notice `entry_id`, or in any.
@@ -573,6 +593,10 @@ impl Cagents {
             }
         };
         let failure = operation.failure_notice(id);
+        // An older creation's worktree was removed for this one to be there.
+        if let Some((made, _)) = operation.created_worktree.clone() {
+            self.withdraw_setups_at(&made, id);
+        }
         self.sync_worktree_operation_rows();
         if let Some(failure) = failure {
             self.report_notice(failure);
@@ -655,11 +679,12 @@ impl Cagents {
                 tokio::task::spawn_blocking(move || {
                     let mut reports = RepositoryService::system("git")
                         .rehydrate_worktree_operations(store.as_ref())?;
-                    // A worktree removed since has nothing left to set up.
+                    // A worktree removed since has nothing left to set up, and
+                    // one made there again has a creation of its own.
                     for report in &mut reports {
                         if waits_for_setup(report)
+                            && report.folder_stands() != Some(true)
                             && let Some(request) = &mut report.request
-                            && !request.destination.is_dir()
                         {
                             request.setup_intent = None;
                         }
@@ -727,8 +752,7 @@ impl Cagents {
                             TransientNotice::warning(
                                 Raised::Background,
                                 format!(
-                                    "Cagents closed before it set up the worktree {}, so its \
-                                     setup may not have run.",
+                                    "The worktree {} may not have been set up.",
                                     worktree_operation_label(report.request.as_ref())
                                 ),
                             )
@@ -1113,19 +1137,73 @@ mod tests {
         }
     }
 
-    /// An app whose journal has `report`, made from a pull request if
-    /// `reviewed`, as a restart finds it.
+    /// The person may recreate a worktree where an older one was.
+    #[test]
+    fn a_setup_is_offered_only_for_the_folder_its_creation_made() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let worktree = root.join(".worktrees/topic");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let Some(born) =
+            crate::repository::worktree_birth_time(&std::fs::metadata(&worktree).unwrap())
+        else {
+            return; // The filesystem doesn't say when a folder was made.
+        };
+        for (made, offered) in [(born, true), (born - 1, false)] {
+            let mut report = set_up_report(setup(Some(false)));
+            let request = report.request.as_mut().unwrap();
+            request.repository.clone_from(&root);
+            request.managed_root = root.join(".worktrees");
+            request.destination.clone_from(&worktree);
+            let (app, _directory) = reopened_with(&report, |row| {
+                row.payload["outcome"]["worktree"]["created_at_unix_ms"] = made.into();
+            });
+            let reports = answer(
+                app.rehydrate_worktree_operations(),
+                |message| match message {
+                    Message::WorktreeOperationsRehydrated(reports) => Some(reports),
+                    _ => None,
+                },
+            )
+            .unwrap();
+            assert_eq!(reports.len(), 1);
+            assert_eq!(waits_for_setup(&reports[0]), offered);
+        }
+    }
+
+    #[test]
+    fn making_a_worktree_again_withdraws_the_older_ones_setup_offer() {
+        let (mut app, project) = app_with_repo();
+        let old = set_up_report(setup(Some(false)));
+        let offer = NoticeKey::WorktreeSetup(old.operation_id);
+        drop(app.restore_worktree_operations(Ok(vec![old])));
+        assert!(app.notice_stands(offer.clone()));
+        let again = set_up_report(setup(Some(false)));
+        let id = again.operation_id;
+        app.worktree_operations.insert(
+            id,
+            ActiveWorktreeOperation {
+                generation: again.generation,
+                request: again.request.clone(),
+                created_worktree: None,
+                finished: false,
+                state: None,
+                ..created(project, "topic")
+            },
+        );
+        drop(app.finish_worktree_operation(id, again.generation, Ok(again)));
+        assert!(!app.notice_stands(offer));
+    }
+
+    /// An app whose journal has `report`, in a row that `edit` changes, as a
+    /// restart finds it.
     fn reopened_with(
         report: &WorktreeOperationReport,
-        reviewed: bool,
+        edit: impl FnOnce(&mut crate::repository::PendingOperation),
     ) -> (Cagents, tempfile::TempDir) {
         use crate::{
-            github::GitHubRepoKey,
             persistence::PendingOperationStatus,
-            repository::{
-                Oid, PrWorktreeCreationConsent, ValidatedBranchName,
-                test_fixture::settled_setup_creation_fixture,
-            },
+            repository::test_fixture::settled_setup_creation_fixture,
         };
         let (mut app, _) = app_with_repo();
         let directory = tempfile::tempdir().unwrap();
@@ -1135,16 +1213,7 @@ mod tests {
         )
         .unwrap();
         let mut row = settled_setup_creation_fixture(report.request.as_ref().unwrap());
-        if reviewed {
-            let consent = PrWorktreeCreationConsent::new(
-                GitHubRepoKey::new("github.com", None, "o", "r").unwrap(),
-                ValidatedBranchName::parse("topic").unwrap(),
-                Oid::parse("a".repeat(40)).unwrap(),
-                "origin".into(),
-                false,
-            );
-            row.payload["pr_checkout"] = serde_json::to_value(consent.unwrap()).unwrap();
-        }
+        edit(&mut row);
         let store = session.operation_store();
         store.begin_operation(&row).unwrap();
         store
@@ -1153,6 +1222,22 @@ mod tests {
         app.session = Some(session);
         drop(app.restore_worktree_operations(Ok(vec![report.clone()])));
         (app, directory)
+    }
+
+    /// What `task` answers, as `pick` finds it among its messages.
+    fn answer<T>(task: Task<Message>, pick: impl Fn(Message) -> Option<T>) -> T {
+        use cosmic::iced::futures::StreamExt;
+        crate::app::tests::current_thread_runtime().block_on(async {
+            let mut stream = iced::runtime::task::into_stream(task).expect("a task");
+            loop {
+                if let iced::runtime::Action::Output(cosmic::Action::App(message)) =
+                    stream.next().await.expect("the task answers")
+                    && let Some(answer) = pick(message)
+                {
+                    break answer;
+                }
+            }
+        })
     }
 
     fn handled(app: &Cagents, id: OperationId) -> serde_json::Value {
@@ -1165,7 +1250,7 @@ mod tests {
     fn a_dismissed_setup_offer_is_not_made_again() {
         let report = set_up_report(setup(Some(false)));
         let id = report.operation_id;
-        let (mut app, _directory) = reopened_with(&report, false);
+        let (mut app, _directory) = reopened_with(&report, |_| {});
         assert_eq!(handled(&app, id), serde_json::json!(false));
         let entry = app.notices.recent().next().expect("the offer").id;
         let dismissed = app.acknowledge_notices(Some(entry));
@@ -1177,22 +1262,33 @@ mod tests {
     /// reviewed at another commit.
     #[test]
     fn a_changed_pull_request_checkout_is_not_set_up() {
-        use cosmic::iced::futures::StreamExt;
+        use crate::{
+            github::GitHubRepoKey,
+            repository::{Oid, PrWorktreeCreationConsent, ValidatedBranchName},
+        };
         let report = set_up_report(setup(Some(false)));
         let id = report.operation_id;
-        let (mut app, _directory) = reopened_with(&report, true);
+        let consent = PrWorktreeCreationConsent::new(
+            GitHubRepoKey::new("github.com", None, "o", "r").unwrap(),
+            ValidatedBranchName::parse("topic").unwrap(),
+            Oid::parse("a".repeat(40)).unwrap(),
+            "origin".into(),
+            false,
+        )
+        .unwrap();
+        let (mut app, _directory) = reopened_with(&report, |row| {
+            row.payload["pr_checkout"] = serde_json::to_value(consent).unwrap();
+        });
         let task = app.run_worktree_setup(id);
         assert!(!app.notice_stands(NoticeKey::WorktreeSetup(id)));
-        let prepared = crate::app::tests::current_thread_runtime().block_on(async {
-            let mut stream = iced::runtime::task::into_stream(task).expect("a setup");
-            loop {
-                if let iced::runtime::Action::Output(cosmic::Action::App(
-                    Message::WorktreeSetupPrepared { result, .. },
-                )) = stream.next().await.expect("the setup answers")
-                {
-                    break result;
-                }
-            }
+        let again = app.run_worktree_setup(id);
+        assert!(
+            iced::runtime::task::into_stream(again).is_none(),
+            "a second press runs nothing"
+        );
+        let prepared = answer(task, |message| match message {
+            Message::WorktreeSetupPrepared { result, .. } => Some(result),
+            _ => None,
         });
         let refused = prepared.expect_err("it no longer is what was reviewed");
         assert!(refused.contains("no longer matches"), "{refused}");
