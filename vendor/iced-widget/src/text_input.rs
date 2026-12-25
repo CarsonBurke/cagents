@@ -953,7 +953,7 @@ where
 
                     match key.to_latin(*physical_key) {
                         Some('c')
-                            if state.keyboard_modifiers.command()
+                            if crate::text_editor::command_only(modifiers)
                                 && !self.is_secure =>
                         {
                             if let Some((start, end)) =
@@ -969,7 +969,7 @@ where
                             return;
                         }
                         Some('x')
-                            if state.keyboard_modifiers.command()
+                            if crate::text_editor::command_only(modifiers)
                                 && !self.is_secure =>
                         {
                             let Some(on_input) = &self.on_input else {
@@ -998,8 +998,9 @@ where
                             return;
                         }
                         Some('v')
-                            if state.keyboard_modifiers.command()
-                                && !state.keyboard_modifiers.alt() =>
+                            if crate::text_editor::paste_modifiers(
+                                modifiers,
+                            ) =>
                         {
                             if self.on_input.is_none() {
                                 return;
@@ -1028,7 +1029,9 @@ where
                             shell.capture_event();
                             return;
                         }
-                        Some('a') if state.keyboard_modifiers.command() => {
+                        Some('a')
+                            if crate::text_editor::command_only(modifiers) =>
+                        {
                             let cursor_before = state.cursor;
 
                             state.cursor.select_all(&self.value);

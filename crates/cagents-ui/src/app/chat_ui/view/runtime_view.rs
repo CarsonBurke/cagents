@@ -324,16 +324,19 @@ impl Runtime {
         }
     }
 
-    /// The model a child runs on, as its provider reports it. An unreported
+    /// The model a child runs on, by its human name where known. An unreported
     /// model is left out rather than said to be missing; the provider is the
     /// conversation's own, so it goes unsaid.
-    pub(super) fn child_model(agent: &chat::Subagent) -> Option<String> {
+    pub(super) fn child_model(&self, agent: &chat::Subagent) -> Option<String> {
         agent
             .model
             .as_deref()
             .map(str::trim)
             .filter(|model| !model.is_empty())
-            .map(|model| format!("Model: {}", Self::short_description(model, 80)))
+            .map(|model| {
+                let named = self.model_display_name(self.session.launch.provider, model);
+                format!("Model: {}", Self::short_description(&named, 80))
+            })
     }
 
     /// What a child's tab says beyond its name, as its tooltip and its
@@ -347,7 +350,7 @@ impl Runtime {
         label: &str,
     ) -> String {
         let mut identity = format!("{label} · {}", self.native_child_status(agent));
-        if let Some(model) = Self::child_model(agent) {
+        if let Some(model) = self.child_model(agent) {
             identity.push_str(" · ");
             identity.push_str(&model);
         }
@@ -2449,6 +2452,7 @@ impl Runtime {
             unfolded.sort_unstable();
             unfolded.hash(&mut revision);
             self.card_disclosure(item, coordinated).hash(&mut revision);
+            self.model_catalogs.borrow().version().hash(&mut revision);
         }
         revision.finish()
     }

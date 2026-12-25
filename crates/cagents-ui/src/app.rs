@@ -138,7 +138,7 @@ use projection_state::*;
 use repository_load::*;
 use routing::*;
 use streams::*;
-pub use succession::window_of;
+pub use succession::{window_of, window_presented};
 use terminal_launch::*;
 pub(super) use terminal_launch::{Relaunch, fresh_terminal_session, terminal_relaunch_plan};
 pub use terminal_launch::{RestoredAgentAttachment, StartedTerminal, TerminalStartIntent};

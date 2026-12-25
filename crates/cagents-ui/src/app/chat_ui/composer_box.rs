@@ -51,6 +51,9 @@ pub(in crate::app) struct State {
     draft: Option<CardState>,
     /// The one an earlier window kept, until the box first opens.
     kept: Option<UnsentChat>,
+    /// Attachments a device hasn't received of the box's draft, until the box
+    /// opens a card for it.
+    unsent_attachments: Option<attachment_inserts::Unsent>,
     /// An older quick-chat draft that gave way to a later save, offered in
     /// the box's composer history until edited, sent, or expired.
     aside: Option<UnsentChat>,
@@ -106,6 +109,16 @@ impl State {
         self.draft.as_mut().filter(|card| card.id == id)
     }
 
+    pub(in crate::app) fn has_unsent_attachments(&self) -> bool {
+        self.unsent_attachments.is_some()
+    }
+
+    pub(in crate::app) fn unsent_attachments_owed(&self) -> Option<attachment_inserts::Owed<'_>> {
+        self.unsent_attachments
+            .as_ref()
+            .map(attachment_inserts::Unsent::owed)
+    }
+
     pub(in crate::app) fn draft_card(&self) -> Option<CardId> {
         self.draft.as_ref().map(|card| card.id)
     }
@@ -121,7 +134,6 @@ impl State {
     pub(in crate::app) fn clear_aside(&mut self) {
         self.aside = None;
     }
-
     /// Whether keys go on to the control the box opened over.
     fn arriving(&self) -> bool {
         self.shown && self.keyboard != Keyboard::Here
@@ -450,11 +462,29 @@ impl Cagents {
     }
 
     /// The box's draft, whether or not the box is open.
-    fn quick_chat_target(&self) -> Option<Target> {
+    pub(in crate::app) fn quick_chat_target(&self) -> Option<Target> {
         let card = self.quick_chat.draft.as_ref()?.id;
         match self.cards.get(&card) {
             Some(CardRuntime::Chat(runtime)) => Some(runtime.target),
             _ => None,
+        }
+    }
+
+    /// Puts back what an earlier process left of attachments the quick chat's
+    /// device hadn't received.
+    pub(in crate::app) fn restore_quick_chat_owed(&mut self, unsent: attachment_inserts::Unsent) {
+        if let Some(target) = self.quick_chat_target()
+            && let Some(runtime) = self.chat_runtime_mut(target)
+        {
+            match &mut runtime.attachment_inserts.unsent {
+                Some(existing) => existing.append(unsent),
+                slot @ None => *slot = Some(unsent),
+            }
+        } else {
+            match &mut self.quick_chat.unsent_attachments {
+                Some(existing) => existing.append(unsent),
+                slot @ None => *slot = Some(unsent),
+            }
         }
     }
 
@@ -521,6 +551,16 @@ impl Cagents {
         ) {
             *text = attachment_inserts::without_references(text, images);
         }
+        if let Some(unsent) = self.quick_chat.unsent_attachments.take() {
+            match self.chat_ui.unsent_attachments.entry(card) {
+                std::collections::hash_map::Entry::Occupied(mut existing) => {
+                    existing.get_mut().append(unsent);
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(unsent);
+                }
+            }
+        }
         let opened = self.open_chat_draft(card, session);
         let aside = self
             .quick_chat
@@ -585,6 +625,7 @@ impl Cagents {
             runtime.replace_attachments(Vec::new());
             runtime.attachment_inserts.unsent = None;
         }
+        self.carried.move_unread_attachments_to_quick_chat(source);
         let card = CardId::new();
         self.move_chat_draft(source, card);
         let opened = self.open_quick_chat_draft(card, session);
@@ -604,7 +645,7 @@ impl Cagents {
             return None;
         };
         if !runtime.is_draft()
-            || !runtime.composer_has_draft()
+            || (!runtime.composer_has_draft() && runtime.attachment_inserts.unsent.is_none())
             || runtime.send_under_way()
             || self.chat_start_pending(card)
         {
@@ -615,6 +656,7 @@ impl Cagents {
             .as_deref()
             .or_else(|| runtime.declined_send_note())
             .map(str::to_owned)
+            .or_else(|| runtime.attachment_inserts.kept_send_caption())
     }
 
     /// Why the message last sent from `card` is still in its composer, and
@@ -836,7 +878,9 @@ impl Cagents {
             .dictation
             .as_ref()
             .is_some_and(dictation::Pane::is_session)
-            || (!runtime.composer_has_draft() && runtime.attachment_inserts.count() == 0)
+            || (!runtime.composer_has_draft()
+                && runtime.attachment_inserts.count() == 0
+                && runtime.attachment_inserts.unsent.is_none())
             || runtime.command_leaves_quotes(mode)
             || side_question::invocation(&text).is_some()
             || matches!(
@@ -911,6 +955,7 @@ impl Cagents {
         let mut card = self.quick_chat.draft.take().ok_or(unread)?;
         card.generation = self.durable.generation;
         let id = card.id;
+        self.carried.move_quick_chat_unread_attachments(id);
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&id) {
             runtime.name_pictures();
         }
@@ -1061,12 +1106,17 @@ impl Cagents {
         (self.window_geometry.height - 2.0 * MARGIN).max(0.0)
     }
 
+    fn quick_chat_kept_empty(&self, card: CardId, runtime: &chat_ui::Runtime) -> bool {
+        let (text, attachments) = runtime.persistent_draft();
+        self.chat_draft_is_empty(card) || (text.is_empty() && attachments.is_empty())
+    }
+
     /// The open box, for the window's next process. A message with something
     /// in it is kept by [`Self::unsent_quick_chat`].
     pub(in crate::app) fn kept_quick_chat(&self) -> Option<KeptQuickChat> {
         let card = self.quick_chat.shown_card()?;
-        let empty = self.chat_draft_is_empty(card);
         let runtime = self.chat_runtime(self.quick_chat_target()?)?;
+        let empty = self.quick_chat_kept_empty(card, runtime);
         Some(KeptQuickChat {
             empty: empty.then(|| runtime.session.clone()),
         })
@@ -1100,7 +1150,7 @@ impl Cagents {
             return;
         };
         true.hash(state);
-        let empty = self.chat_draft_is_empty(card);
+        let empty = self.quick_chat_kept_empty(card, runtime);
         empty.hash(state);
         if empty {
             let ok = serde_json::to_writer(HashWriter(state), &runtime.session).is_ok();
@@ -1121,7 +1171,7 @@ impl Cagents {
                 attachments: Vec::new(),
             });
         }
-        if self.quick_chat.kept.is_none() {
+        if self.quick_chat.kept.is_none() && self.quick_chat.unsent_attachments.is_none() {
             return Task::none();
         }
         match self.quick_chat_draft() {
@@ -1136,7 +1186,10 @@ impl Cagents {
             let target = self.quick_chat_target()?;
             let runtime = self.chat_runtime(target)?;
             let (text, attachments) = runtime.persistent_draft();
-            (!text.is_empty() || !attachments.is_empty()).then(|| UnsentChat {
+            (!text.is_empty()
+                || !attachments.is_empty()
+                || runtime.attachment_inserts.owes_device())
+            .then(|| UnsentChat {
                 session: runtime.session.clone(),
                 text,
                 attachments,
@@ -1149,6 +1202,7 @@ impl Cagents {
         self.quick_chat = State {
             kept: unsent.chat.take(),
             pictures: unsent.chat_picture.take().into_iter().collect(),
+            unsent_attachments: self.quick_chat.unsent_attachments.take(),
             ..State::default()
         };
     }
