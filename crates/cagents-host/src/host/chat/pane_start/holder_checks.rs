@@ -8,7 +8,7 @@ use crate::{
 };
 
 /// `allocations` is sorted and deduplicated by the pane admission guard.
-pub(super) fn any_retained(
+pub(in crate::host) fn any_retained(
     directory: &Path,
     kind: Kind,
     allocations: &[TerminalId],

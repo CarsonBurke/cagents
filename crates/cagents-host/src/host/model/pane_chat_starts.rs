@@ -548,6 +548,35 @@ pub(super) fn allocation_in(
         .filter(|current| !current.as_uuid().is_nil()))
 }
 
+pub(super) fn allocation_pane_in(
+    db: &Connection,
+    allocation: TerminalId,
+) -> Result<Option<CardId>, String> {
+    Ok(allocation_binding(db, allocation)?.map(|binding| binding.pane))
+}
+
+pub(super) fn pane_current_allocation_in(
+    db: &Connection,
+    pane: CardId,
+) -> Result<Option<TerminalId>, String> {
+    let raw: Option<String> = db
+        .prepare_cached("SELECT current_allocation FROM pane_chat_starts WHERE pane=?1")
+        .and_then(|mut statement| {
+            statement
+                .query_row([pane.to_string()], |row| row.get(0))
+                .optional()
+        })
+        .map_err(|error| error.to_string())?;
+    let current = raw
+        .map(|current| {
+            current
+                .parse::<TerminalId>()
+                .map_err(|_| "Stored pane allocation is invalid".to_owned())
+        })
+        .transpose()?;
+    Ok(current.filter(|current| !current.as_uuid().is_nil()))
+}
+
 pub(super) fn prepared_resume(
     db: &Connection,
     allocation: TerminalId,
@@ -885,10 +914,7 @@ pub(super) fn retained_owner(allocation: TerminalId) -> Result<bool, String> {
     use crate::daemon::holder_registry::{self as registry, Kind};
     for kind in [Kind::Native, Kind::Terminal] {
         let directory = registry::directory(kind)?;
-        if registry::recovery_candidate(&registry::socket(&directory, allocation), kind)
-            .map_err(|error| error.to_string())?
-            .is_some()
-        {
+        if crate::host::chat::pane_start::any_retained(&directory, kind, &[allocation])? {
             return Ok(true);
         }
     }

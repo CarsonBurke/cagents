@@ -1655,6 +1655,7 @@ fn adopt_workspace_after_reopen(
         }
         save_abandoned_identities(host);
         workspace::adopt_foreign_panes(host);
+        chat::adopt_resumed_panes(host);
         save_agent_pane_identities(host);
     }
     true
@@ -2328,6 +2329,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             // A second daemon over the same data may have stamped panes of
             // chats this one serves with its own proof (#4118).
             workspace::adopt_foreign_panes(&host);
+            chat::adopt_resumed_panes(&host);
             unfinished::restored(&host);
         }
         // An open agent's own ID is the daemon's record whatever restore
@@ -2386,7 +2388,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
         });
         let confirmed = activated.is_ok();
-        {
+        let adopt_resumed = {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             if let Err(error) = activated {
                 let detail = format!("Could not finish activating the selected terminals: {error}");
@@ -2395,9 +2397,16 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
             state.end_parked_update();
             state.set_publishing_startup(false);
-        }
+            confirmed
+                && state.startup_recovery().is_none()
+                && !state.shutting_down()
+                && !state.is_shutting_down()
+        };
         if confirmed {
             update_recovery::publish_archived_proof(&host);
+        }
+        if adopt_resumed {
+            chat::adopt_resumed_panes(&host);
         }
     }
     #[cfg(all(test, target_os = "linux"))]

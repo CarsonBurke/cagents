@@ -1441,16 +1441,46 @@ fn windows_keep_what_is_typed_through_an_account_change() {
                 },
             )
         };
+        let watcher = {
+            let mut state = chat.host.lock().unwrap();
+            let queue = state.register_client(2);
+            state.watchers_state.subscribe_model(2);
+            queue
+        };
         let (response, _) = chat.run(|_| {});
         let ServerResponse::ChatAttached { session: moved, .. } = response.unwrap() else {
             panic!("the conversation was not opened on the other account")
         };
-        let saved = save(&moved, revision).unwrap();
-        let proof = saved
-            .effects
-            .chat_transfer_source
-            .expect("the daemon names the process that goes on");
-        assert_eq!((proof.previous, &proof.current), (shown.id, &moved));
+        assert_eq!(
+            registry
+                .lock()
+                .unwrap()
+                .chat_pane_descriptor(moved.id)
+                .unwrap(),
+            Some(moved.clone()),
+            "named: {named}"
+        );
+        let current_revision = registry.lock().unwrap().view_revision(&scope).unwrap();
+        assert!(current_revision > revision, "named: {named}");
+        watcher.close_after_drain();
+        assert!(
+            std::iter::from_fn(|| watcher.pop()).any(|delivery| matches!(
+                delivery.into_message(),
+                ServerMessage::WorkspaceModelEdited { effects, .. }
+                    if effects
+                        .views
+                        .iter()
+                        .any(|view| view.scope == scope && view.after == Some(current_revision))
+            )),
+            "peer windows are notified when account recovery adopts the pane (named: {named})"
+        );
+        assert_eq!(
+            save(&moved, revision).unwrap_err().code,
+            ProtocolErrorCode::ViewConflict,
+            "named: {named}"
+        );
+        let saved = save(&moved, current_revision).unwrap();
+        assert!(saved.effects.views.is_empty(), "named: {named}");
         assert!(
             registry
                 .lock()
