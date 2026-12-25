@@ -57,12 +57,13 @@ A session can also start and drive agents on a linked device with `--device NAME
 ```sh
 cagents agent list
 cagents agent status 1a2b --tail 40
+cagents agent wait --timeout 300
 cagents agent wait 1a2b 9f8e --any --timeout 300
 cagents agent send 1a2b 'Investigate the first finding' --wait
-cagents agent requests 1a2b
+cagents agent requests
 cagents agent answer 1a2b REQUEST_ID submit --field choice='review first'
 cagents agent interrupt 1a2b
-cagents agent close 1a2b
+cagents agent close 1a2b 9f8e
 cagents agent close --interrupted
 ```
 
@@ -217,16 +218,20 @@ with its `session`, `provider`, `title`, `agent` and the `failure` that stopped
 it, and `data.in_app_only`, how many more only their panes in the app can
 reopen. `agent close` still retires a stopped agent.
 
-Every command takes an agent by its exact name, or an agent or run by its whole ID or any unique prefix of one, matched against the caller's open agents and their latest runs; an ambiguous prefix fails and names the candidates. An agent handle stands for its latest run, and a run handle for its agent. A whole ID outside that list is passed on as an agent, or to `wait` as an older run. Names resolve without case sensitivity and take precedence over ID prefixes. People read eight-character IDs; JSON always carries whole ones.
+Every command takes an agent by its exact name, or an agent or run by its whole ID or any unique prefix of one, matched against the caller's open agents and their latest runs; an ambiguous prefix fails and names the candidates. An agent handle stands for its latest run, and a run handle for its agent. A whole ID outside that list is passed on as an agent, or to `wait` as an older run. The ID of an agent's session, as `cagents ls` lists it, names the agent too. Names resolve without case sensitivity and take precedence over ID prefixes. People read eight-character IDs; JSON always carries whole ones.
 
-Human output is compact: one line per agent, and a run's state followed by the last 20 lines of its result (`--tail N`, or `--full`). Lines before those that show a picture in Markdown are printed too, up to eight. `--json` before `agent` selects the regular CLI envelope. Spawn/send return `data.agent`, `data.run`, `data.created`, and `data.idempotency_key`, plus `data.timed_out` with `--wait`; status returns `data.agent`, `data.run`, and `data.timed_out`; wait always returns `data.results` (each with `agent`, `run`, and `outcome`), `data.timed_out`, `data.ended_by`, and the aggregate `data.outcome`; list returns `data.agents`, a compact row per agent: its `id`, `name`, `provider`, `model`, `account`, lowercase `state`, `taken_over` where a person took the agent over after its run was interrupted, latest `run`, `project` name, `directory`, `channel` or `worktree`, hosted `session` and `console` IDs, `stopped` where work was cut off, and `created_at` in Unix seconds, leaving out what an agent lacks, such as a name or model it was not given. There `id` is the agent's ID and `session` its session's, where a session listing's `id` is the session's and `agent` the agent's. `agent status` prints an agent's whole record, its hosted session's and console's launch recipes included, though no recipe includes its `environment`, whose values can be credentials. `agent list --fields name,state,run` returns only those fields of each row, stating every field named; requests, answer, and interrupt return `data.requests`, the requests still pending.
+Human output is compact: one line per agent, and a run's state followed by the last 400 lines of its result (`--tail N`, or `--full`). Lines before those that show a picture in Markdown are printed too, up to eight. `--json` before `agent` selects the regular CLI envelope. Spawn/send return `data.agent`, `data.run`, `data.created`, and `data.idempotency_key`, plus `data.timed_out` with `--wait`; status returns `data.agent`, `data.run`, and `data.timed_out`; wait always returns `data.results` (each with `agent`, `run`, and `outcome`), `data.timed_out`, `data.ended_by`, and the aggregate `data.outcome`; list returns `data.agents`, a compact row per agent: its `id`, `name`, `provider`, `model`, `account`, lowercase `state`, `taken_over` where a person took the agent over after its run was interrupted, latest `run`, `project` name, `directory`, `channel` or `worktree`, hosted `session` and `console` IDs, `stopped` where work was cut off, `background` where an agent left a command running or will go on by itself (`Still going:` in the text), and `created_at` in Unix seconds, leaving out what an agent lacks, such as a name or model it was not given. There `id` is the agent's ID and `session` its session's, where a session listing's `id` is the session's and `agent` the agent's. `agent status` prints an agent's whole record, its hosted session's and console's launch recipes included, though no recipe includes its `environment`, whose values can be credentials. `agent list --fields name,state,run` returns only those fields of each row, stating every field named; requests, answer, and interrupt return `data.requests`, the requests still pending; `agent requests` without an agent returns `data.agents` instead, each with its `agent` and `requests`, or the `error` that kept them from being read.
 
 An agent can start another turn on its own after its last run ends. While that
 turn is active, `list` reports the agent's current state. `status` and `wait`
 report the current activity alongside the saved run. Their JSON includes a
 `state` field alongside `run` when the live state differs from `run.state`.
 
-`wait` returns once every handle has settled or is waiting for input, or with `--any` once one has. An agent handle waits for its standing run and checks the live turn. An explicit run ID waits for that run's recorded outcome. `--wait` on spawn or send does the same for the run just accepted. Both are bounded by `--timeout` seconds (60 by default) and report the last known state when it passes; a waiting run is polled until then, so one answered meanwhile is not reported stale.
+`agent requests` without an agent lists what each of your agents waiting for input asks, and `--all` what every session's agent and chat asks.
+
+`agent close` takes several agents, and closes none unless it knows each one. If some can't be closed the others still are, and the error names both.
+
+`wait` without a handle is for every agent of yours that is working, queued or waiting for input. It returns once every handle has settled or is waiting for input, or with `--any` once one has. An agent handle waits for its standing run and checks the live turn. An explicit run ID waits for that run's recorded outcome. `--wait` on spawn or send does the same for the run just accepted. Both are bounded by `--timeout` seconds (60 by default) and report the last known state when it passes; a waiting run is polled until then, so one answered meanwhile is not reported stale.
 
 Waiting commands outlast the background service. When an update, a crash or `cagents daemon restart` replaces it, `agent wait`, `agent spawn --wait`, `agent send --wait`, `ask`, `reply --wait`, `inbox --wait`, `command run --wait`, `automation propose --wait`, `automation proposal --wait`, `terminal wait` and `transcript --follow` go on with the one that takes over, still bounded by their timeout. They never start it on this computer, and give up once none has answered for five minutes, or at once when the new one no longer speaks their protocol. `send`, `ask` and `reply` also look for the service that takes over, for 90 seconds, and leave their message once even if the first had already kept it. Where that can't be told, as with an older service, the error says the message may or may not have been sent. `agent spawn`, `agent send` and `command run`, `create` and `edit` in a session look for it as long, and their key does the work once.
 

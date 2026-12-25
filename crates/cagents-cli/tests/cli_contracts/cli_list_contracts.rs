@@ -305,6 +305,62 @@ impl Listing {
                     diagnostics: vec![],
                 }))
             }
+            // The agent's own session, whose run left a command going.
+            (
+                Self::Agents,
+                ClientRequest::Agent {
+                    operation: Operation::Sessions(scope),
+                    ..
+                },
+            ) => {
+                use agent_execution::directory::{Delegation, Owner, Relation};
+                use cagents::agent::background::{Background, Task, Tasks};
+                let id = "00000000-0000-4000-8000-000000000003".parse().unwrap();
+                ServerResponse::Agent(agent_execution::Reply::Sessions(
+                    agent_execution::directory::Sessions {
+                        caller: None,
+                        scope,
+                        sessions: vec![agent_execution::directory::Member {
+                            session: agent_execution::directory::Entry {
+                                id,
+                                surface: agent_execution::directory::Surface::Chat,
+                                provider: Some(Provider::Claude),
+                                title: None,
+                                channel: None,
+                                view_scope: None,
+                                channel_repository: None,
+                                lineage_channel: None,
+                                state: cagents::agent::ActivityState::LeftRunning,
+                                directory: Some("/fixture".into()),
+                                worktree: Some("/fixture".into()),
+                                project: Some("/fixture/.git".into()),
+                                project_name: Some("Fixture".into()),
+                                delegation: Some(Delegation {
+                                    agent: "abcdef00-0000-4000-8000-000000000001".parse().unwrap(),
+                                    owner: Owner::User,
+                                    run: None,
+                                    run_state: None,
+                                }),
+                                relation: Relation::Child,
+                                lineage: agent_execution::Lineage(id),
+                            },
+                            exited: false,
+                            failure: None,
+                            active_at: None,
+                            limit: None,
+                            account: None,
+                            cache: None,
+                            context: None,
+                            request: None,
+                            background: Some(Background {
+                                tasks: Tasks::new([Task::new(None, "npm run dev", true)]),
+                                ..Default::default()
+                            }),
+                            standing: None,
+                        }],
+                    },
+                ))
+            }
             (
                 Self::Agents,
                 ClientRequest::Agent {
@@ -657,7 +713,8 @@ fn output_with(listing: Listing, populated: bool, json: bool, extra: &[&str]) ->
                 assert_eq!(request.proof.as_ref(), Some(&proof));
                 // A read that only chooses what a Work listing covers
                 // precedes it on the same connection, a populated agent
-                // listing follows with one that names its projects, and a
+                // listing follows with those that name its projects and say
+                // what its agents left going, and a
                 // populated session listing with the model, to mark a chat no
                 // pane shows. A field selection does not need that metadata.
                 let preliminary = match listing {
@@ -671,7 +728,7 @@ fn output_with(listing: Listing, populated: bool, json: bool, extra: &[&str]) ->
                                 ClientRequest::Agent {
                                     operation: Operation::List,
                                     ..
-                                }
+                                } | ClientRequest::ReadWorkspaceMetadata { .. }
                             )
                     }
                     Listing::Compact => matches!(
@@ -1286,10 +1343,13 @@ fn agent_list_names_its_project_and_the_next_step() {
         "{human}"
     );
     assert!(!human.contains("PROJECT"), "{human}");
+    // Its run says nothing of what the agent left going.
     assert!(
         human.trim_end().ends_with(
             "hint: `cagents --device local agent status abcdef00` shows its latest result; \
-             `cagents --device local agent requests abcdef00` lists what it asks"
+             `cagents --device local agent requests abcdef00` lists what it asks\n\n\
+             Still going:\n  \
+             abcdef00  A background command is still running: npm run dev"
         ),
         "{human}"
     );
@@ -1344,7 +1404,8 @@ fn agent_list_json_reports_compact_rows() {
             "directory": "/fixture",
             "channel": channel,
             "console": "00000000-0000-4000-8000-000000000002",
-            "created_at": 0
+            "created_at": 0,
+            "background": "A background command is still running: npm run dev"
         }]})
     );
 }

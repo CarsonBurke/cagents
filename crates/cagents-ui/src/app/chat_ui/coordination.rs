@@ -284,7 +284,10 @@ impl Step {
                 // Codex names the agents waited on only once the wait ends.
                 Act::Wait { agents } if agents.is_empty() => ("Waited for", "agents".into()),
                 Act::Wait { agents } => ("Waited for", names(agents)),
-                Act::Requests { agent } => ("Read what", format!("{} is asking", name(agent))),
+                Act::Requests { agent: Some(agent) } => {
+                    ("Read what", format!("{} is asking", name(agent)))
+                }
+                Act::Requests { agent: None } => ("Read what", "agents are asking".into()),
                 Act::Answer {
                     agent,
                     request: _,
