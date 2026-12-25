@@ -3182,11 +3182,6 @@ def remote_command(arguments):
     return ["python3", "-c", BOOTSTRAP, encoded]
 
 
-def remote_payload(encoded):
-    """The agent and arguments `remote_command` encoded as `encoded`."""
-    return json.loads(zlib.decompress(base64.b64decode(encoded)))
-
-
 BOOTSTRAP = f"'{BOOTSTRAP_CODE}'"
 
 

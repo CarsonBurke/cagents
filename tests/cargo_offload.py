@@ -71,6 +71,11 @@ def local_agent_command(*arguments):
     return [sys.executable, "-I", "-B", "-c", offload.BOOTSTRAP_CODE, offload.remote_command(arguments)[-1]]
 
 
+def remote_payload(encoded):
+    """The agent and arguments that `remote_command` encoded."""
+    return json.loads(zlib.decompress(base64.b64decode(encoded)))
+
+
 def setUpModule():
     """Fails the suite if it leaves anything in the runtime directories'
     `cof`, where the build host's agent puts each slot's temporary files by
@@ -282,7 +287,7 @@ class RemoteCommand(unittest.TestCase):
         self.assertNotIn("'", bootstrap[1:-1])
         echo = "import sys; print(repr(sys.argv[1:]))"
         command = " ".join(words).replace("REMOTE_AGENT", "")
-        payload = offload.remote_payload(words[-1])
+        payload = remote_payload(words[-1])
         self.assertEqual(payload[1], arguments)
         # The kernel takes no single argument longer than 128 KiB; the agent
         # alone is near that, and a lease's arguments carry Cargo settings.
@@ -1732,7 +1737,7 @@ fn bounded_allocation() {
         """How many slots the build host was asked to lease."""
         if not log.exists():
             return 0
-        requests = [offload.remote_payload(shlex.split(line)[-1])[1]
+        requests = [remote_payload(shlex.split(line)[-1])[1]
                     for line in log.read_text().splitlines() if "cargo-offload" in line]
         return sum(1 for request in requests if request[:1] == ["lease"])
 
@@ -1850,7 +1855,7 @@ fn bounded_allocation() {
         env = self.remote_env() | {"STAND_IN_LOG": str(log), "CAGENTS_BUILD_REMOTE_WORKSPACES": "7"}
         result = self.gate_run("check", env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
-        requests = [offload.remote_payload(shlex.split(line)[-1])[1]
+        requests = [remote_payload(shlex.split(line)[-1])[1]
                     for line in log.read_text().splitlines() if "cargo-offload" in line]
         # The agent reads it as its fifteenth argument.
         self.assertEqual([request[14] for request in requests if request[:1] == ["lease"]], ["7"])
@@ -5170,7 +5175,7 @@ class Sources(unittest.TestCase):
                 return real_digests(root, names, known)
 
             def transfer(command, *, data=None, **_options):
-                kind = "rsync" if command[0] == "rsync" else offload.remote_payload(command[-1])[1][0]
+                kind = "rsync" if command[0] == "rsync" else remote_payload(command[-1])[1][0]
                 calls.append((kind, data))
                 stdout = b"needed\nlib.rs\0" if kind == "sources" else b""
                 return subprocess.CompletedProcess(command, 0, stdout, b"")
