@@ -2088,11 +2088,11 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
             match &startup {
                 Some(terminal::ipc::StartupState::Restoring { awaiting }) => {
                     human.push_str(&format!(
-                        "\nstartup: restoring; {awaiting} original owners await their outcome"
+                        "\nstartup: still reopening earlier chats and terminals ({awaiting} left)"
                     ))
                 }
                 Some(terminal::ipc::StartupState::Retained { detail }) => {
-                    human.push_str("\nstartup: recovery holds original ownership: ");
+                    human.push_str("\nstartup: some chats and terminals couldn't be reopened after the update: ");
                     human.push_str(detail);
                 }
                 Some(terminal::ipc::StartupState::Ready) | None => {}

@@ -2098,7 +2098,7 @@ fn retained_text(device: Option<&str>) -> String {
         ),
     };
     format!(
-        "{update} couldn't reopen every saved chat and terminal, so cagents is holding them{there} as they were. Their original processes are still running, and nothing was closed or deleted. New chats and terminals can start meanwhile. To end the hold, let what is held finish, or close it, then run {stop}. The update has not been verified."
+        "{update} couldn't reopen some chats and terminals{there}. They are still running, and nothing was closed or deleted. You can start new ones meanwhile. To get the earlier ones back, let them finish or close them, then run {stop}, which also closes the new ones."
     )
 }
 

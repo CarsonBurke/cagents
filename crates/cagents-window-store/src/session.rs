@@ -169,7 +169,7 @@ impl SaveFailureCategory {
         match self {
             Self::Busy => "database busy or locked",
             Self::ReadOnly => "database is read-only",
-            Self::DiskFull => "storage is full",
+            Self::DiskFull => "the disk is full",
             Self::PermissionDenied => "permission denied",
             Self::StorageUnavailable => "storage path is unavailable",
             Self::Corrupt => "database is corrupt",

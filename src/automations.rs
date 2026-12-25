@@ -369,7 +369,7 @@ impl LifecycleCause {
                 "This computer restarted before the result of its first command was saved. Check what the command did, then enable the automation again."
             }
             Self::RunInterrupted => {
-                "Its last run was cut off, and its agent may still be at work. End its agent, then enable the automation again."
+                "Its last run was cut off. Check what its chat got done, end that chat, then enable the automation again."
             }
             Self::ReleaseBlocked => {
                 "Its last run is over, but its chat is still open. End that chat, then enable the automation again."

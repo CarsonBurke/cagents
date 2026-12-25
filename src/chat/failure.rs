@@ -1382,14 +1382,14 @@ delivery_outcomes! {
     /// conversation stayed on its account; the daemon may be hung, which the
     /// daemon health banner reports with its own restart.
     refused send ACCOUNT_SWITCH_UNANSWERED: "Your message wasn't sent. This conversation's account can't be used right now, and the cagents daemon didn't respond in time to move the conversation to another account.",
-        "Send again, or restart the daemon if this keeps happening.";
+        "Send again, or restart the background service if this keeps happening.";
     /// A send that needed an automatic account switch, when no daemon could
     /// be reached to ask: its socket was missing or refused the connection,
     /// the connection closed before its handshake, or it speaks another
     /// protocol. Nothing was asked, so the conversation stayed on its
     /// account; a daemon that is gone or mismatched has its own banner.
     refused send ACCOUNT_SWITCH_UNREACHED: "Your message wasn't sent. This conversation's account can't be used right now, and the cagents daemon couldn't be reached to move the conversation to another account.",
-        "Send again, or restart the daemon if this keeps happening.";
+        "Send again, or restart the background service if this keeps happening.";
 }
 
 impl DeliveryOutcome {

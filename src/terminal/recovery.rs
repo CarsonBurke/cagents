@@ -437,7 +437,7 @@ pub fn inspect(
                 unfinished_check_refusal()
             })? {
                 return Err(format!(
-                    "This terminal was still held by process {pid}, which the daemon isn't showing, when Cagents checked, {NOTHING_STARTED}: a second copy could run beside it. If you no longer need what it was running, stop that process if it hasn't exited, then use Retry or Close again. Otherwise leave the pane in place."
+                    "This terminal's earlier process (PID {pid}) may still be running, {NOTHING_STARTED} beside it. If you no longer need what it was running, stop that process, then use Retry or Close again. Otherwise leave this pane open."
                 ));
             }
         }

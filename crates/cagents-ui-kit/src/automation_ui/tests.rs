@@ -2505,7 +2505,7 @@ fn a_skipped_run_says_why_in_history_and_on_its_page() {
 #[test]
 fn an_interrupted_run_that_holds_its_automation_says_it_is_paused() {
     let closing = "Its session hasn't closed yet, and the automation counts it as running until it has. Subagents that are still working keep it open.";
-    let paused = "Its automation is paused, because its agent may still be at work. End its agent, then enable the automation again.";
+    let paused = "Its automation is paused because this run was cut off. Check what its chat got done, end that chat, then enable the automation again.";
     let mut detail = diagnostic_run(None, None);
     detail.firing.state = crate::automations::FiringState::Interrupted;
     detail.firing.release_pending = true;
