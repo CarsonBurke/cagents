@@ -561,6 +561,22 @@ impl Limited {
         chat
     }
 
+    /// The conversation waits for either account, so the daemon chooses between
+    /// them once it is to start. A window may hold what the person `lined_up`
+    /// before the limit.
+    fn waiting_for_either(lined_up: bool) -> Self {
+        let chat = Self::held("1", |accounts, _| {
+            accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+        });
+        if lined_up {
+            chat.window_holds(true);
+        }
+        chat.run_out();
+        chat.settled();
+        assert_eq!(chat.plan(None), Some(LimitWaitState::Waiting));
+        chat
+    }
+
     /// The conversation moved with what a window held, was asked nothing, and
     /// still waits to be asked.
     fn moved_with_a_follow_up() -> (Self, TerminalId) {
@@ -676,10 +692,19 @@ impl Limited {
     }
 
     /// Shows the window the process the conversation moved to, as its pane
-    /// does once that names it.
+    /// does once that names it. A test can learn the name before the process
+    /// is published, which the daemon refuses as something to ask again.
     fn show(&self, successor: TerminalId) {
-        let session = self.session(successor);
-        process_request(&self.host, WINDOW, ClientRequest::ChatAttach { session }).unwrap();
+        eventually("the pane showing the conversation", || {
+            let session = self.session(successor);
+            match process_request(&self.host, WINDOW, ClientRequest::ChatAttach { session }) {
+                Ok(_) => true,
+                Err(error) => {
+                    assert!(error.retryable, "{error:?}");
+                    false
+                }
+            }
+        });
     }
 }
 
@@ -2067,7 +2092,7 @@ fn start_goes_ahead_of_what_the_person_lined_up() {
     {
         return;
     }
-    let chat = Limited::waiting_behind_a_follow_up();
+    let chat = Limited::waiting_for_either(true);
     chat.started_while_accounts_are_read(|| chat.window_holds(true));
     chat.assert_goes_on_where_it_is();
 }
@@ -2094,7 +2119,7 @@ fn a_message_sent_after_start_comes_instead_of_the_old_task() {
     if isolated("host::agent_execution::continuation::tests::a_message_sent_after_start_comes_instead_of_the_old_task").is_some() {
         return;
     }
-    let chat = Limited::waiting();
+    let chat = Limited::waiting_for_either(false);
     chat.started_while_accounts_are_read(|| chat.prompt(chat.chat.id, "something else"));
     eventually("the wait ending", || {
         chat.scan();
@@ -2169,7 +2194,8 @@ fn an_agents_stopped_run_waits_for_what_a_person_lined_up() {
     assert_eq!(agent.chat.prompts().len(), 3, "it is asked to go on once");
 }
 
-/// The same where the limit was gone again before the stop was followed.
+/// The same where the limit was gone again before the stop was followed. A
+/// window that never sends the message doesn't leave the run waiting for good.
 #[test]
 fn a_held_run_no_limit_stops_any_more_waits_for_what_a_person_lined_up() {
     if isolated("host::agent_execution::continuation::tests::a_held_run_no_limit_stops_any_more_waits_for_what_a_person_lined_up").is_some() {
@@ -2191,8 +2217,14 @@ fn a_held_run_no_limit_stops_any_more_waits_for_what_a_person_lined_up() {
     let until = after(stopped, FOLLOW_UP_FIRST);
     assert_eq!(look(after(stopped, RETRY)), Some(until));
     assert!(agent.is_held(run));
-    look(until);
+    // The message is still lined up. The run goes on, rather than ending at
+    // the limit it was held for.
+    assert_eq!(look(until), None);
     assert!(!agent.is_held(run));
+    agent.assert_succeeded(run);
+    let prompts = agent.chat.prompts();
+    assert_eq!(prompts.len(), 3, "{prompts:?}");
+    assert!(prompts[2].contains(chat::CARRY_ON), "{prompts:?}");
 }
 
 /// A window sends what it holds at a model's limit, which another model can
@@ -3013,7 +3045,8 @@ impl Limited {
     }
 
     /// The person has the conversation start now, and does `meanwhile` while
-    /// the daemon looks for an account.
+    /// the daemon looks for an account, which it does only where it may choose
+    /// another.
     fn started_while_accounts_are_read(&self, meanwhile: impl FnOnce()) {
         let reservations = Arc::clone(self.host.account_reservations());
         let routing = account_selection::Routing::lock(&reservations);
@@ -4237,6 +4270,14 @@ fn a_run_goes_on_where_it_was_once_no_limit_stops_it() {
     let sure = after(since, RETRY);
     assert_eq!(look(since), Some(sure), "the limit may not have been read");
     assert!(agent.is_held(run));
+    assert_eq!(
+        look(sure),
+        Some(after(since, FOLLOW_UP_FIRST)),
+        "what the person lined up goes first"
+    );
+    assert!(agent.is_held(run));
+    let chat = agent.chat.chat.id;
+    agent.chat.host.held_followups().clear_chat(chat);
     assert_eq!(look(sure), None);
     assert!(!agent.is_held(run));
     let ended = run_ended(&agent.chat.host, run);

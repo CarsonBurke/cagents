@@ -21,7 +21,10 @@ impl State {
     }
 
     pub fn report_steward_error(&mut self, what: &str, error: &str) {
-        self.notice = Some(format!("{what} {}", design::failure_cause(error)));
+        self.keep_notice(
+            Pressed::Control,
+            format!("{what} {}", design::failure_cause(error)),
+        );
     }
 
     fn queue_item(&self) -> Option<ItemRef> {

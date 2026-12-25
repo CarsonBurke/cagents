@@ -261,6 +261,11 @@ pub(crate) fn slot_lock_name(slot: &str) -> String {
     format!("{APPLICATION_LOCK_FILE}.{slot}")
 }
 
+/// Held while a screen explains why device window `slot` did not open.
+pub(crate) fn device_reconnect_lock_name(slot: &str) -> String {
+    format!("{APPLICATION_LOCK_FILE}-reconnect-{slot}")
+}
+
 pub(crate) fn device_identity_file_name(slot: &str) -> String {
     format!("{ACTIVATION_SOCKET_FILE}.{slot}.device")
 }
@@ -295,9 +300,33 @@ fn touch_device_identity_file(runtime: &Path, slot: &str) {
 
 const DEAD_DEVICE_FILE_GRACE: Duration = Duration::from_secs(60);
 
+/// Removes what closed device windows left, except those in `reopening`.
+fn clean_up_device_windows(runtime: &Path, reopening: &[String]) {
+    if let Err(error) = sweep_dead_device_files_in(runtime, DEAD_DEVICE_FILE_GRACE, reopening) {
+        tracing::debug!(%error, "could not sweep stale device runtime files");
+    }
+    if let Some(dirs) = project_dirs()
+        && let Err(error) = crate::device::window_retirement::reap_stale_device_windows(
+            dirs.data_dir(),
+            runtime,
+            DEAD_DEVICE_FILE_GRACE,
+            Duration::from_secs(3600),
+            reopening,
+        )
+    {
+        tracing::debug!(%error, "could not reap stale device window directories");
+    }
+}
+
 /// Sweep stale `{ACTIVATION_SOCKET_FILE}.{slot}.device` files whose slot lock
-/// is unheld and whose modification time is older than `min_age`.
-fn sweep_dead_device_files_in(runtime: &Path, min_age: Duration) -> io::Result<usize> {
+/// is unheld, whose window no screen waits to open, and whose modification
+/// time is older than `min_age`. A failed update can still open those in
+/// `reopening`, whose device only this file names.
+fn sweep_dead_device_files_in(
+    runtime: &Path,
+    min_age: Duration,
+    reopening: &[String],
+) -> io::Result<usize> {
     require_owned_runtime_directory(runtime)?;
     let prefix = format!("{ACTIVATION_SOCKET_FILE}.");
     let suffix = ".device";
@@ -316,7 +345,7 @@ fn sweep_dead_device_files_in(runtime: &Path, min_age: Duration) -> io::Result<u
         else {
             continue;
         };
-        if validate_window_slot(slot).is_err() {
+        if validate_window_slot(slot).is_err() || reopening.iter().any(|name| name == slot) {
             continue;
         }
         let path = entry.path();
@@ -326,29 +355,35 @@ fn sweep_dead_device_files_in(runtime: &Path, min_age: Duration) -> io::Result<u
         if !meta.is_file() || meta.uid() != uid {
             continue;
         }
-        if !min_age.is_zero() {
-            let old_enough = meta
-                .modified()
-                .ok()
-                .and_then(|modified| now.duration_since(modified).ok())
-                .is_some_and(|age| age >= min_age);
-            if !old_enough {
-                continue;
-            }
+        let old_enough = |meta: &fs::Metadata| {
+            min_age.is_zero()
+                || meta
+                    .modified()
+                    .ok()
+                    .and_then(|modified| now.duration_since(modified).ok())
+                    .is_some_and(|age| age >= min_age)
+        };
+        if !old_enough(&meta) {
+            continue;
         }
-        // Only sweep when the window's slot lock is absent or unheld.
-        let slot_lock_path = runtime.join(slot_lock_name(slot));
-        let _slot_lock = match open_owned_lock_if_exists(&slot_lock_path) {
-            Ok(Some(file)) => match owned_file_lock(file, libc::LOCK_EX | libc::LOCK_NB) {
-                Ok(lock) => Some(lock),
-                Err(_) => continue,
-            },
-            Ok(None) => None,
-            Err(_) => continue,
+        // Only sweep when both locks are absent or unheld. The screen's comes
+        // first: the window it opens may be taking the slot lock now.
+        let unheld = |name: String| -> io::Result<Option<OwnedLock>> {
+            open_owned_lock_if_exists(&runtime.join(name))?
+                .map(|file| owned_file_lock(file, libc::LOCK_EX | libc::LOCK_NB))
+                .transpose()
+        };
+        let Ok(_reconnect_lock) = unheld(device_reconnect_lock_name(slot)) else {
+            continue;
+        };
+        let Ok(_slot_lock) = unheld(slot_lock_name(slot)) else {
+            continue;
         };
         // Hold the identity file exclusively before unlinking so concurrent
-        // readers cannot observe a half-removed file.
+        // readers cannot observe a half-removed file. A window that closed for
+        // an update since its age was read has made it new again.
         if let Ok(Some(file)) = open_owned_lock_if_exists(&path)
+            && file.metadata().is_ok_and(|meta| old_enough(&meta))
             && let Ok(_id_lock) = owned_file_lock(file, libc::LOCK_EX | libc::LOCK_NB)
             && fs::remove_file(&path).is_ok()
         {
@@ -616,18 +651,11 @@ impl WindowLease {
             private_lock_is_held(&daemon_admission::fence_path_in(&runtime)),
             Ok(false)
         ) {
-            if let Err(error) = sweep_dead_device_files_in(&runtime, DEAD_DEVICE_FILE_GRACE) {
-                tracing::debug!(%error, "could not sweep stale device runtime files");
-            }
-            if let Some(dirs) = project_dirs()
-                && let Err(error) = crate::device::window_retirement::reap_stale_device_windows(
-                    dirs.data_dir(),
-                    &runtime,
-                    DEAD_DEVICE_FILE_GRACE,
-                    Duration::from_secs(3600),
-                )
-            {
-                tracing::debug!(%error, "could not reap stale device window directories");
+            match crate::update::slots_to_reopen() {
+                Ok(reopening) => clean_up_device_windows(&runtime, &reopening),
+                Err(error) => {
+                    tracing::debug!(%error, "could not tell which windows an update may reopen");
+                }
             }
         }
         crate::worktree_cleanup::register_display_protection();
@@ -1168,6 +1196,25 @@ pub fn window_database_path(slot: &str) -> io::Result<PathBuf> {
             .join(slot)
             .join("sessions.sqlite3")
     })
+}
+
+/// Marks what window `slot` saved as in use from now. A device window holds
+/// none of its locks until its device has answered, and the cleanup of closed
+/// ones goes by when each was last used.
+pub fn mark_window_opening(slot: &str) -> io::Result<()> {
+    mark_window_opening_at(&window_database_path(slot)?)
+}
+
+pub(crate) fn mark_window_opening_at(database: &Path) -> io::Result<()> {
+    let Some(directory) = database.parent() else {
+        return Ok(());
+    };
+    match File::open(directory) {
+        Ok(directory) => directory.set_modified(std::time::SystemTime::now()),
+        // It has saved nothing yet.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 pub fn window_database_paths() -> io::Result<Vec<PathBuf>> {
@@ -1896,15 +1943,15 @@ pub fn launch_window(new_window: bool, slot: Option<&str>, source: Option<&str>)
 
 fn device_reconnect_lock_path(slot: &str) -> io::Result<PathBuf> {
     validate_window_slot(slot)?;
-    Ok(runtime_directory()?.join(format!("{APPLICATION_LOCK_FILE}-reconnect-{slot}")))
+    Ok(runtime_directory()?.join(device_reconnect_lock_name(slot)))
 }
 
 /// Claims the screen that explains why device window `slot` did not open,
 /// or `None` when one already does.
 pub fn hold_device_reconnect(slot: &str) -> io::Result<Option<OwnedLock>> {
     let path = device_reconnect_lock_path(slot)?;
-    // `device_reconnect_showing` holds the lock for an instant to look; a
-    // screen holds it for as long as it shows.
+    // `device_reconnect_showing` and the cleanup of closed windows hold the
+    // lock for an instant to look; a screen holds it for as long as it shows.
     for attempt in 0..5 {
         match owned_lock(&path, libc::LOCK_EX | libc::LOCK_NB) {
             Ok(lock) => return Ok(Some(lock)),
@@ -3714,7 +3761,7 @@ printf 'ready\n'
         fs::write(&dead_device, b"old-host").unwrap();
 
         assert_eq!(
-            sweep_dead_device_files_in(runtime.path(), Duration::ZERO).unwrap(),
+            sweep_dead_device_files_in(runtime.path(), Duration::ZERO, &[]).unwrap(),
             1
         );
         assert!(!dead_device.exists());
@@ -3737,6 +3784,46 @@ printf 'ready\n'
         .unwrap();
         drop(update_lease);
         assert!(update_device.exists());
+    }
+
+    /// An update names the device of a window that waits by this file.
+    #[test]
+    fn a_window_waiting_to_reconnect_keeps_its_device_file() {
+        let runtime = tempfile::tempdir().unwrap();
+        fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let slot = "device-0123456789abcdef";
+        let device = runtime.path().join(device_identity_file_name(slot));
+        fs::write(&device, b"build-host").unwrap();
+        let screen = owned_lock(
+            &runtime.path().join(device_reconnect_lock_name(slot)),
+            libc::LOCK_EX | libc::LOCK_NB,
+        )
+        .unwrap();
+        let sweep = || sweep_dead_device_files_in(runtime.path(), Duration::ZERO, &[]).unwrap();
+        assert_eq!(sweep(), 0);
+        assert!(device.exists());
+
+        drop(screen);
+        assert_eq!(sweep(), 1);
+        assert!(!device.exists());
+    }
+
+    /// `cagents daemon reopen-update-windows` finds their devices by it.
+    #[test]
+    fn a_window_an_update_may_reopen_keeps_its_device_file() {
+        let runtime = tempfile::tempdir().unwrap();
+        fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let slot = "device-0123456789abcdef";
+        let device = runtime.path().join(device_identity_file_name(slot));
+        fs::write(&device, b"build-host").unwrap();
+        let sweep = |reopening: &[String]| {
+            sweep_dead_device_files_in(runtime.path(), Duration::ZERO, reopening).unwrap()
+        };
+        assert_eq!(sweep(&[slot.to_owned()]), 0);
+        assert!(device.exists());
+
+        assert_eq!(sweep(&[]), 1);
+        assert!(!device.exists());
     }
 
     #[test]

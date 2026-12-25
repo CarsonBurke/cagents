@@ -169,7 +169,7 @@ impl Cagents {
         let row = self
             .workspace
             .focused()
-            .filter(|card| !had_row && self.card_holds_keyboard(*card))
+            .filter(|card| !had_row && self.card_holds_keyboard(*card) && !self.landed_on(*card))
             .and_then(|card| Some((card, self.candidates_row_for_keys(card)?)));
         row.map_or_else(Task::none, |(card, row)| {
             crate::workspace_widget::handoff_focus(self.card_header_widget_id(card), row)

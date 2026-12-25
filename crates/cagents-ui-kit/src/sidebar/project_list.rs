@@ -2747,9 +2747,11 @@ pub(super) fn worktree_group_row(
 }
 
 /// Whether the project's checkouts sit behind a "Worktrees" disclosure. The
-/// Attention list lists no checkout rows, so it has none to fold away.
+/// Attention list lists no checkout rows, so it has none to fold away, and a
+/// search shows every checkout it finds.
 fn has_worktree_group(project: &SidebarProject, nav: &NavigationListState) -> bool {
     nav.filter != SidebarFilter::Attention
+        && !nav.has_search_query()
         && nav.worktree_display(project.id) == crate::settings::SidebarWorktrees::Grouped
         && project
             .worktrees
@@ -2958,7 +2960,9 @@ pub(super) fn project_view<'a>(
         },
     );
 
-    let disclosure: Element<'static, SidebarAction> = if has_children {
+    // A search shows what it finds whether or not the project is folded, so
+    // folding would do nothing but surprise the person once it ends.
+    let disclosure: Element<'static, SidebarAction> = if has_children && !nav.has_search_query() {
         icon_action(
             if expanded {
                 Icon::ChevronDown
@@ -4648,7 +4652,7 @@ pub(super) fn in_progress_section(
     let count = rows.len();
     // A channel can have more than one agent at work, so the header counts
     // agents, as its accessible name does, rather than the rows below it.
-    let agents: usize = rows.iter().map(|row| row.attention().working).sum();
+    let agents: usize = rows.iter().map(|row| row.attention().in_progress()).sum();
     let name = format!(
         "{} Working, {agents} agent{} working",
         if collapsed { "Expand" } else { "Collapse" },

@@ -3830,6 +3830,7 @@ impl NavigationListState {
     /// checkout's. A folder's has one only where the Attention list names it.
     fn listed_under(&self, project: &SidebarProject) -> navigation::Listed {
         navigation::Listed {
+            search: self.has_search_query(),
             checkouts: self.shows_checkouts(project.id),
             panes: project.kind == ProjectKind::Git
                 || (self.filter == SidebarFilter::Attention
