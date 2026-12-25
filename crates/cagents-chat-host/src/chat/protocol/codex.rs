@@ -985,6 +985,8 @@ enum Pending {
     },
     /// A typed `/goal`, whose answer settles what the composer sent.
     Goal(goal::Request),
+    /// The model chosen while a goal goes on, for the turns Codex starts.
+    GoalModel,
     /// The pause that goes with an interrupt, or Codex would start the goal's
     /// next turn.
     GoalStop {

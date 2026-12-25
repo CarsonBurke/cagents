@@ -824,3 +824,283 @@ fn a_goal_codex_cannot_take_says_why() {
     assert!(slash(&mut codex, "/goal resume").is_err());
     assert!(codex.pending.is_empty());
 }
+
+/// What a pick says where no goal takes it.
+const WAITS: &str =
+    "Model/reasoning selection will apply to your next new turn, not the running turn";
+
+fn offer_models(codex: &mut Codex) {
+    for id in ["next-model", "last-model"] {
+        codex.models.push(Model {
+            id: id.into(),
+            label: id.into(),
+            reasoning: vec!["high".into()],
+        });
+    }
+}
+
+/// A chat whose thread has "model" and whose goal Codex reports as `status`.
+fn with_goal(status: &str) -> Codex {
+    let mut codex = adapter();
+    offer_models(&mut codex);
+    codex.effective_model = Some("model".into());
+    codex.effective_reasoning = Some("future-effort".into());
+    codex.receive(updated("Fix the build", status)).unwrap();
+    codex
+}
+
+fn pick(codex: &mut Codex, model: &str) -> Step {
+    codex
+        .command(Command::SetModel {
+            model: model.into(),
+            reasoning: Some("high".into()),
+        })
+        .unwrap()
+}
+
+/// All that a pick may ask of the thread: no sandbox, approval or permission.
+fn only_model(model: &str) -> Value {
+    json!({"threadId":"thread-exact","model":model,"effort":"high"})
+}
+
+/// The parameters of each change `step` asks of the thread's settings.
+fn thread_settings(step: &Step) -> Vec<Value> {
+    step.writes
+        .iter()
+        .filter(|frame| frame["method"] == "thread/settings/update")
+        .map(|frame| frame["params"].clone())
+        .collect()
+}
+
+/// Codex's answer to the change of settings in `step`.
+fn settings_answer(step: &Step, refused: Option<&str>) -> Value {
+    let id = sent_request(step, "thread/settings/update").unwrap();
+    match refused {
+        Some(message) => json!({"id":id,"error":{"code":-32600,"message":message}}),
+        None => json!({"id":id,"result":{}}),
+    }
+}
+
+fn settings_updated(model: &str) -> Value {
+    json!({"method":"thread/settings/updated","params":{"threadId":"thread-exact",
+        "threadSettings":{"model":model,"effort":"high"}}})
+}
+
+fn status_text(step: &Step) -> Option<&str> {
+    step.events.iter().rev().find_map(|event| match event {
+        Event::Status { detail, .. } => Some(detail.as_str()),
+        _ => None,
+    })
+}
+
+fn errors(step: &Step) -> Vec<&str> {
+    step.events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Error { message, .. } => Some(message.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The model of the turn a message sent now would start.
+fn sent_model(codex: &mut Codex) -> Value {
+    let step = codex
+        .command(Command::Prompt {
+            text: "And the docs".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        })
+        .unwrap();
+    assert_eq!(methods(&step), ["turn/start"]);
+    step.writes[0]["params"]["model"].clone()
+}
+
+#[test]
+fn a_model_picked_during_a_goal_runs_its_next_turn() {
+    for running in [true, false] {
+        let mut codex = with_goal("active");
+        codex
+            .receive(turn("turn/started", "one", "inProgress"))
+            .unwrap();
+        if !running {
+            codex
+                .receive(turn("turn/completed", "one", "completed"))
+                .unwrap();
+        }
+        let picked = pick(&mut codex, "next-model");
+        assert_eq!(thread_settings(&picked), [only_model("next-model")]);
+        assert_eq!(
+            status_text(&picked),
+            Some("Model/reasoning selection will apply from the goal's next turn")
+        );
+        let answered = codex.receive(settings_answer(&picked, None)).unwrap();
+        assert!(answered.events.is_empty() && answered.writes.is_empty());
+        codex.receive(settings_updated("next-model")).unwrap();
+        if running {
+            assert_eq!(codex.running_model.as_deref(), Some("model"));
+            codex
+                .receive(turn("turn/completed", "one", "completed"))
+                .unwrap();
+        }
+        codex
+            .receive(turn("turn/started", "two", "inProgress"))
+            .unwrap();
+        assert_eq!(codex.running_model.as_deref(), Some("next-model"));
+        assert_eq!(codex.running_reasoning.as_deref(), Some("high"));
+        codex
+            .receive(turn("turn/completed", "two", "completed"))
+            .unwrap();
+        assert_eq!(sent_model(&mut codex), "next-model");
+    }
+}
+
+#[test]
+fn a_goal_takes_the_picked_model_over_the_wire() {
+    let mut chat = Chat::new();
+    offer_models(&mut chat.codex);
+    chat.types("/goal Fix the build");
+    let picked = pick(&mut chat.codex, "next-model");
+    chat.take(picked);
+    assert_eq!(
+        chat.asked("thread/settings/update"),
+        [&only_model("next-model")]
+    );
+    assert_ne!(chat.codex.running_model.as_deref(), Some("next-model"));
+    chat.finish_turn();
+    assert!(chat.snapshot.busy, "Codex began the goal's next turn");
+    assert_eq!(chat.codex.running_model.as_deref(), Some("next-model"));
+}
+
+/// Codex reads no effort as the one the thread has, which belongs to the
+/// earlier model.
+#[test]
+fn a_model_picked_during_a_goal_without_an_effort_takes_its_default() {
+    let mut codex = with_goal("active");
+    codex
+        .default_reasoning
+        .insert("next-model".into(), "high".into());
+    let picked = codex
+        .command(Command::SetModel {
+            model: "next-model".into(),
+            reasoning: None,
+        })
+        .unwrap();
+    assert_eq!(thread_settings(&picked), [only_model("next-model")]);
+}
+
+#[test]
+fn a_model_picked_with_no_goal_under_way_waits_for_the_next_message() {
+    for ended in [
+        updated("Fix the build", "paused"),
+        updated("Fix the build", "blocked"),
+        updated("Fix the build", "complete"),
+        json!({"method":"thread/goal/cleared","params":{"threadId":"thread-exact"}}),
+    ] {
+        let mut codex = with_goal("active");
+        codex.receive(ended.clone()).unwrap();
+        let picked = pick(&mut codex, "next-model");
+        assert!(picked.writes.is_empty(), "{ended}");
+        assert_eq!(status_text(&picked), Some(WAITS));
+        assert_eq!(sent_model(&mut codex), "next-model");
+    }
+}
+
+#[test]
+fn a_refused_model_leaves_the_goal_its_earlier_one_and_keeps_the_choice() {
+    for paused in [false, true] {
+        let mut codex = with_goal("active");
+        let picked = pick(&mut codex, "next-model");
+        if paused {
+            codex.receive(updated("Fix the build", "paused")).unwrap();
+        }
+        let refused = codex
+            .receive(settings_answer(&picked, Some("the disk is full")))
+            .unwrap();
+        assert!(refused.writes.is_empty());
+        assert_eq!(status_text(&refused), Some(WAITS));
+        let told = "The goal's next turns keep the earlier model and effort. Your choice waits for the next turn you start. Codex didn't take it for the goal: the disk is full";
+        // A paused goal has no next turns to warn of.
+        assert_eq!(
+            errors(&refused),
+            if paused { vec![] } else { vec![told] },
+            "paused: {paused}"
+        );
+        assert_eq!(codex.selected.as_deref(), Some("next-model"));
+        codex
+            .receive(turn("turn/started", "one", "inProgress"))
+            .unwrap();
+        assert_eq!(codex.running_model.as_deref(), Some("model"));
+        codex
+            .receive(turn("turn/completed", "one", "completed"))
+            .unwrap();
+        assert_eq!(sent_model(&mut codex), "next-model");
+    }
+}
+
+#[test]
+fn the_last_of_two_quick_picks_counts() {
+    let refusal = Some("the disk is full");
+    // What Codex answers to each, and the model the goal's next turn has.
+    for (first, last, model) in [
+        (None, None, "last-model"),
+        (refusal, None, "last-model"),
+        (None, refusal, "next-model"),
+        (refusal, refusal, "model"),
+    ] {
+        let mut codex = with_goal("active");
+        let picks = ["next-model", "last-model"].map(|id| pick(&mut codex, id));
+        assert_eq!(thread_settings(&picks[1]), [only_model("last-model")]);
+        for ((picked, id), refused) in picks
+            .iter()
+            .zip(["next-model", "last-model"])
+            .zip([first, last])
+        {
+            let answered = codex.receive(settings_answer(picked, refused)).unwrap();
+            // Only the last pick's refusal is worth telling.
+            let told = usize::from(refused.is_some() && id == "last-model");
+            assert_eq!(errors(&answered).len(), told, "{id} {refused:?}");
+            if refused.is_none() {
+                codex.receive(settings_updated(id)).unwrap();
+            }
+        }
+        codex
+            .receive(turn("turn/started", "one", "inProgress"))
+            .unwrap();
+        assert_eq!(codex.running_model.as_deref(), Some(model));
+        assert_eq!(codex.selected.as_deref(), Some("last-model"));
+    }
+}
+
+#[test]
+fn a_pick_that_crosses_a_pause_goes_with_the_resumed_goal() {
+    let mut codex = with_goal("active");
+    codex.interrupt_by_reader().unwrap();
+    let crossing = pick(&mut codex, "next-model");
+    assert_eq!(thread_settings(&crossing), [only_model("next-model")]);
+    codex.receive(updated("Fix the build", "paused")).unwrap();
+    assert!(pick(&mut codex, "last-model").writes.is_empty());
+    let resumed = slash(&mut codex, "/goal resume").unwrap();
+    assert_eq!(methods(&resumed), ["thread/settings/update"]);
+    assert_eq!(thread_settings(&resumed), [only_model("last-model")]);
+}
+
+/// The goal is sent once the first pick is set, so a second one has to reach
+/// Codex before that.
+#[test]
+fn a_pick_while_the_goals_model_is_set_replaces_it() {
+    let mut codex = with_goal("paused");
+    pick(&mut codex, "next-model");
+    let asked = slash(&mut codex, "/goal resume").unwrap();
+    let picked = pick(&mut codex, "last-model");
+    assert_eq!(thread_settings(&picked), [only_model("last-model")]);
+    let answered = codex.receive(settings_answer(&asked, None)).unwrap();
+    assert_eq!(methods(&answered), ["thread/goal/set"]);
+
+    // A stop keeps the goal back, so there are no turns to change.
+    let mut codex = with_goal("paused");
+    pick(&mut codex, "next-model");
+    slash(&mut codex, "/goal resume").unwrap();
+    codex.interrupt_by_reader().unwrap();
+    assert!(pick(&mut codex, "last-model").writes.is_empty());
+}

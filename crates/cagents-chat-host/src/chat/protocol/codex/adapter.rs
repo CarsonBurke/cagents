@@ -482,7 +482,7 @@ impl Adapter for Codex {
                 if reasoning.as_ref().is_some_and(|r| !selected.reasoning.contains(r)) { return Err("The model does not advertise this reasoning effort".into()); }
                 self.selected = Some(model); self.reasoning = reasoning; self.selection_dirty = true;
                 self.model_events(&mut step);
-                step.events.push(Event::Status { busy: self.activity.is_busy(), detail: "Model/reasoning selection will apply to your next new turn, not the running turn".into() });
+                if self.goal_goes_on() { self.change_goal_model(&mut step); } else { step.events.push(self.choice_waits()); }
                 self.change_running_model(&mut step);
             }
             Command::SetFastMode { enabled } => {

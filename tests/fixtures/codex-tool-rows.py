@@ -112,6 +112,8 @@ thread/goal/set, get and clear, as Codex does; without it those calls are
 unknown, as to an older Codex. A thread idle with an active goal starts its
 next turn by itself, after an interrupt too, and GOAL_TURNS finished turns
 complete the goal. Resuming the thread reports the goal, or that there is none.
+A thread/settings/update of the model and effort alone is taken for the turns
+after the running one, and reported when it changes them; null keeps what is set.
 """
 
 import sys
@@ -1086,8 +1088,14 @@ class Scenario:
                 and (Path(codex_home) / "fixture-goals").is_file():
             return self._goal(identifier, method, params)
         elif method == "thread/settings/update" and params.keys() == {"threadId", "model", "effort"}:
-            self.model, self.reasoning = params["model"], params["effort"]
+            before = self.model, self.reasoning
+            self.model = params["model"] or self.model
+            self.reasoning = params["effort"] or self.reasoning
             result = {}
+            if (self.model, self.reasoning) != before:
+                after = [{"method": "thread/settings/updated", "params": {
+                    "threadId": self.thread,
+                    "threadSettings": {"model": self.model, "effort": self.reasoning}}}]
         elif method == "thread/goal/get" and idle_goal.is_file():
             if params.get("threadId") != self.thread:
                 return [{"id": identifier, "error": {"code": -32602, "message": "Unknown fixture thread"}}]
