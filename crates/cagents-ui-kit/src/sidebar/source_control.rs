@@ -803,6 +803,12 @@ impl SourceControlModel {
             && self.commit_all_rows().next().is_some()
     }
 
+    /// Whether untracked files were left out of the last read, because their
+    /// section is folded or there are too many to list.
+    pub fn omits_untracked(&self) -> bool {
+        self.totals.untracked_omitted
+    }
+
     fn uncommitted_rows(&self) -> impl Iterator<Item = &ChangeRow> {
         [ChangeArea::Unstaged, ChangeArea::Untracked]
             .into_iter()

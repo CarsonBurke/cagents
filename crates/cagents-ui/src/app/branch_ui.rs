@@ -38,6 +38,14 @@ fn review_scope_words(scope: &ReviewScope) -> (&'static str, &'static str) {
     }
 }
 
+/// The branch checked out in `source`, or `None` for a detached `HEAD`.
+fn head_branch(source: &SourceControlModel) -> Option<&str> {
+    match &source.head {
+        HeadState::Branch { name, .. } => Some(name),
+        HeadState::Unborn { .. } | HeadState::Detached { .. } | HeadState::Unknown => None,
+    }
+}
+
 /// What to say of a comparison that isn't of what the list beside it holds:
 /// briefly, and in full.
 fn comparison_state(
@@ -706,20 +714,23 @@ impl Cagents {
     }
 
     /// The branch's changes, or those last read while they are read again
-    /// after a commit or can't be.
+    /// after a commit or can't be. A worktree the panel isn't on is compared
+    /// again only once it is, so its branch keeps those until then.
     fn listed_branch<'a>(
         &'a self,
         source: &'a SourceControlModel,
     ) -> Option<&'a BranchChangesModel> {
+        let cached = self.branch_ui.cached.get(&source.key);
         match &source.branch_changes {
-            BranchChanges::Ready(branch) => Some(branch),
-            BranchChanges::Loading(_) | BranchChanges::Error { .. } => self
-                .branch_ui
-                .cached
-                .get(&source.key)
-                .map(|(_, branch)| branch.as_ref()),
-            _ => None,
+            BranchChanges::Ready(branch) => return Some(branch),
+            BranchChanges::Loading(_) | BranchChanges::Error { .. } => cached,
+            BranchChanges::Unavailable(_) if !self.source_control_is_bound(&source.key) => cached
+                .filter(|(compared, _)| {
+                    compared.branch.is_some() && compared.branch.as_deref() == head_branch(source)
+                }),
+            BranchChanges::Unavailable(_) | BranchChanges::OnBase => None,
         }
+        .map(|(_, branch)| branch.as_ref())
     }
 
     /// Notes that the row of `path` in the panel in `opener` has just opened
