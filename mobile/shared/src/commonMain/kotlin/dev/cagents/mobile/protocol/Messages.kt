@@ -873,6 +873,9 @@ data class TextAppend(
     val at: Long? = null,
 )
 
+/** The ID of the system item that ends a conversation whose newest items are left out. */
+const val NEWER_ITEMS = "cagents:newer-messages"
+
 @Serializable
 data class ConversationState(
     val title: String? = null,
@@ -888,6 +891,8 @@ data class ConversationState(
     val error: String? = null,
     @SerialName("read_only") val readOnly: String? = null,
     @SerialName("has_earlier") val hasEarlier: Boolean = false,
+    /** Whether newer items than the last one exist: [NEWER_ITEMS] stands for them. */
+    @SerialName("has_later") val hasLater: Boolean = false,
     @SerialName("loading_earlier") val loadingEarlier: Boolean = false,
     val model: String? = null,
     val requests: List<PendingRequest> = emptyList(),

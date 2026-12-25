@@ -361,13 +361,27 @@ impl Cagents {
             tasks.push(self.flush_pending_panel_open(card));
         }
         if saved
-            && let Some(key) = self.sidebar_state.active_worktree().cloned()
-            && self.card_state(card).is_some_and(|state| {
-                matches!(&state.kind, CardKind::Repository(view)
-                    if view.worktree == key.canonical_path)
-            })
+            && let Some(worktree) = self
+                .card_state(card)
+                .filter(|state| matches!(state.kind, CardKind::Repository(_)))
+                .and_then(|_| self.inspected_directory(card).map(Path::to_path_buf))
         {
-            tasks.push(self.reload_source_control(&key));
+            let mut keys = Vec::new();
+            if let Some(key) = self
+                .sidebar_state
+                .active_worktree()
+                .filter(|key| key.canonical_path == worktree)
+            {
+                keys.push(key.clone());
+            }
+            for key in self.inspector_sources.entries.keys() {
+                if key.canonical_path == worktree && !keys.contains(key) {
+                    keys.push(key.clone());
+                }
+            }
+            for key in keys {
+                tasks.push(self.reload_source_control(&key));
+            }
         }
         if save_finished {
             tasks.push(self.stage_after_save_finished(card, landed));

@@ -1276,11 +1276,13 @@ impl State {
                 }
                 self.discussion.busy = false;
                 self.discussion.confirmation = None;
+                let applied = outcome == Outcome::Applied;
                 // A comment that wasn't posted is still there to be written.
-                let returns_to = self.discussion.returns_to.take().filter(|_| {
-                    outcome == Outcome::Applied
-                        || self.discussion.sent != Some(cache::Sent::Composer)
-                });
+                let returns_to = self
+                    .discussion
+                    .returns_to
+                    .take()
+                    .filter(|_| applied || self.discussion.sent != Some(cache::Sent::Composer));
                 if let Some(saved) = self.discussion.receipt.take()
                     && !matches!(outcome, Outcome::Unsent(_))
                 {
@@ -1385,13 +1387,16 @@ impl State {
                 }
                 if self.target.as_ref().is_some_and(|target| {
                     self.api
-                        .polling_ready(&target.repository.authority(), false)
+                        .polling_ready(&target.repository.authority(), applied)
                 }) {
                     self.refreshing = true;
                     let load = self.start_load();
                     self.notice_survives_load = Some(self.load_generation);
                     self.discussion.returns_to = returns_to;
                     return load;
+                }
+                if applied && self.target.is_some() {
+                    self.arm_review_catch_up(Instant::now());
                 }
                 // No read follows to give it back.
                 self.effects.extend(returns_to);
@@ -1785,8 +1790,11 @@ impl State {
             | Action::CommentBox(_)
             | Action::Cancel => {}
             Action::PostComment => {
+                if self.discussion.asking || self.comment_of_another().is_some() {
+                    return ActionTask::none();
+                }
                 let body = self.discussion.comment.text();
-                if body.trim().is_empty() || self.comment_of_another().is_some() {
+                if body.trim().is_empty() {
                     return ActionTask::none();
                 }
                 if let Some(authority) = self.authority() {
@@ -2036,7 +2044,7 @@ impl State {
     pub fn is_asking(&self, target: &ReviewTarget) -> bool {
         self.discussion.asking
             && self.target.as_ref().is_some_and(|shown| {
-                shown.repository == target.repository
+                shown.repository.same_repository(&target.repository)
                     && shown.pull_request.number == target.pull_request.number
             })
     }
@@ -2127,11 +2135,17 @@ impl State {
                 self.discussion.busy && self.discussion.sent == Some(cache::Sent::Comment),
             )
             .on_press_maybe(
-                (written && another.is_none() && self.can_mutate_discussion())
-                    .then_some(Action::PostComment),
+                (written
+                    && another.is_none()
+                    && !self.discussion.asking
+                    && self.can_mutate_discussion())
+                .then_some(Action::PostComment),
             );
         let post: Element<'_, Action> = match &self.context {
             Some(_) if another.is_some() => post.into(),
+            Some(_) if self.discussion.asking && self.can_mutate_discussion() => {
+                crate::interaction::disabled_tooltip(post, "Wait for the agent chat to open")
+            }
             Some(context) if self.can_mutate_discussion() => crate::interaction::tooltip(
                 post,
                 format!(
@@ -3212,13 +3226,22 @@ fn not_listed(path: &str) -> String {
 
 /// Where a new comment beside `thread` goes.
 fn thread_place(thread: &PullRequestReviewThread) -> Destination {
-    match thread.line.filter(|_| !thread.outdated) {
-        Some(line) => Destination::Line(Anchor {
-            path: thread.path.clone(),
-            side: thread.side,
-            start_line: thread.start_line.unwrap_or(line),
-            line,
-        }),
+    match thread.line.filter(|&line| !thread.outdated && line > 0) {
+        Some(line) => {
+            let same_side = thread
+                .start_side
+                .is_none_or(|start_side| start_side == thread.side);
+            let start_line = thread
+                .start_line
+                .filter(|&start| same_side && start > 0 && start <= line)
+                .unwrap_or(line);
+            Destination::Line(Anchor {
+                path: thread.path.clone(),
+                side: thread.side,
+                start_line,
+                line,
+            })
+        }
         None => Destination::File(thread.path.clone()),
     }
 }
@@ -3437,6 +3460,19 @@ impl State {
                 .collect(),
             everywhere: (self.discussion.composer.as_ref())
                 .is_some_and(|composer| self.adrift(composer)),
+        }
+    }
+
+    /// The line anchor of the open draft comment when it sits on the current
+    /// pull request's changes rather than above every file.
+    pub(crate) fn line_composer_anchor(&self) -> Option<&Anchor> {
+        let composer = self.discussion.composer.as_ref()?;
+        if !self.has_discussion_authority() || self.composer_stale(composer) {
+            return None;
+        }
+        match &composer.destination {
+            Destination::Line(anchor) => Some(anchor),
+            Destination::File(_) | Destination::Reply(_) | Destination::Edit(_) => None,
         }
     }
 

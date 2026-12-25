@@ -148,6 +148,19 @@ pub(crate) struct ConversationClaim {
     token: [u8; 32],
 }
 
+impl ConversationClaim {
+    /// The claim of those among `ids`, and that of the others.
+    pub(crate) fn partition(self, ids: &[MessageId]) -> (Self, Self) {
+        let (among, others) = self.ids.into_iter().partition(|id| ids.contains(id));
+        let claim = |ids| Self {
+            ids,
+            session: self.session,
+            token: self.token,
+        };
+        (claim(among), claim(others))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum ClaimOutcome {
     KeepDelivered,
@@ -194,6 +207,19 @@ fn earlier_message_waits(db: &Connection, id: MessageId, now: u64) -> Result<boo
                  AND {ELIGIBLE_PENDING} AND NOT {RETURNED})"
         ),
         rusqlite::named_params! {":id": id.to_string(), ":now": now as i64},
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Whether a session waits for the answer to a message that its recipient,
+/// who is also that of `id`, has yet to be given.
+fn recipient_is_awaited(db: &Connection, id: MessageId, now: u64) -> Result<bool, String> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages given JOIN messages m
+             ON m.recipient_lineage = given.recipient_lineage
+         WHERE given.id = ?1 AND m.state = 'pending' AND m.wait_until_ms > ?2)",
+        params![id.to_string(), now as i64],
         |row| row.get(0),
     )
     .map_err(|error| error.to_string())
@@ -1266,6 +1292,11 @@ impl Registry {
     /// A message that must wait, behind an earlier one or for room, stays
     /// pending. One a follow-up goes behind `waits_for_slot` as a run instead,
     /// as the follow-up does.
+    ///
+    /// While a session waits for the recipient's answer, the recipient takes
+    /// its messages past the agent limit: the asker holds a slot itself, and
+    /// with every slot held by askers none of them would get an answer. This
+    /// only starts agents that are already open, one run each.
     pub(crate) fn hand_message_to_agent(
         &mut self,
         id: MessageId,
@@ -1285,6 +1316,11 @@ impl Registry {
         if earlier_message_waits(&tx, id, now)? {
             return Ok(MessageHandoff::Behind);
         }
+        let slots = if recipient_is_awaited(&tx, id, now)? {
+            usize::MAX
+        } else {
+            slots
+        };
         let claimed = prepare_delivery_claim(&tx)
             .and_then(|mut update| {
                 update.execute(rusqlite::named_params! {

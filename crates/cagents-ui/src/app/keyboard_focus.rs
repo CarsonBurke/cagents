@@ -1684,7 +1684,7 @@ impl Cagents {
             // No pane to step to: only the history's cycle changed.
             return (Task::none(), Projection::Unchanged);
         }
-        if let Some(answer) = self.chrome_key_event(&event) {
+        if let Some(answer) = self.chrome_key_event_captured(&event, captured) {
             return answer;
         }
         if is_escape_press(&event)
@@ -1939,6 +1939,43 @@ impl Cagents {
                     card,
                     overwrite: false,
                 })),
+                Projection::Full,
+            );
+        }
+        // The file editor handles font zoom through its own key binding and
+        // captures it; diffs, previews, and other non-editor surfaces of a
+        // repository or pull-request review pane handle the same chord here,
+        // leaving editable inputs (Find, comment boxes, commit boxes) alone.
+        if !captured
+            && let keyboard::Event::KeyPressed {
+                key,
+                physical_key,
+                modifiers,
+                ..
+            } = &event
+            && let Some(delta) = crate::interaction::font_zoom_chord(key, *physical_key, *modifiers)
+            && !self.input_focus.input_trace.keyboard(&event).in_field()
+            && !self.input_focus.input_trace.in_text_field(&event)
+            && let Some(card) = self.workspace.focused()
+            && !self.pane_content_inputs_blocked(card)
+            && match self.cards.get(&card) {
+                Some(CardRuntime::Repository(runtime)) => {
+                    runtime.find_available() && !runtime.find_input_is_focused()
+                }
+                Some(CardRuntime::PullRequests(pane)) => {
+                    pane.review.selected().is_some()
+                        && pane.runtime.find_available()
+                        && !pane.runtime.find_input_is_focused()
+                }
+                _ => false,
+            }
+        {
+            return (
+                self.dispatch(Message::ZoomFont {
+                    card,
+                    delta,
+                    editor: true,
+                }),
                 Projection::Full,
             );
         }
