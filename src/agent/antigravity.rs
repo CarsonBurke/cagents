@@ -277,6 +277,14 @@ pub const MODES: &[(&str, &str)] = &[
 /// and the only way its ACP server's documentation gives to skip prompts.
 pub const BYPASS_SWITCH: &str = "--dangerously-skip-permissions";
 
+/// The session mode a conversation started with [`BYPASS_SWITCH`] also takes,
+/// in a chat and in the terminal it is handed to.
+/// On an organisation's account the switch covers commands only: Antigravity
+/// 1.6.4 still asks before each file edit unless the session accepts edits.
+/// Antigravity applies both itself, so what the organisation forbids still
+/// asks.
+pub const BYPASS_SESSION_MODE: &str = "accept-edits";
+
 pub fn bypass_options(argv: &[String]) -> impl Iterator<Item = Range<usize>> + '_ {
     options(argv, &[BYPASS_SWITCH]).filter_map(|(range, value)| value.is_none().then_some(range))
 }

@@ -77,6 +77,9 @@ pub(super) enum NoticeKey {
     ChatAttach(CardId),
     /// Saving the account that one sign-in produced.
     SignIn(uuid::Uuid),
+    /// This account is listed, but needs signing in again before it can be
+    /// used. Opening its sign-in withdraws this.
+    AccountSignIn(crate::account::AccountId),
     /// Adding an existing account home from the accounts table.
     AccountLink,
     /// Removing or forgetting this account.
@@ -87,6 +90,9 @@ pub(super) enum NoticeKey {
     GitCommit(ActiveWorktreeKey),
     /// Pushing from this exact worktree identity.
     GitPush(ActiveWorktreeKey),
+    /// Creating a worktree, which ended without one. Dismissing its row, and
+    /// creating it again from what was typed, withdraw this.
+    WorktreeCreate(crate::model::OperationId),
     /// Deleting this worktree, which is still there. Deleting it again, and
     /// keeping it, withdraw this.
     WorktreeDelete(crate::model::WorktreeId),
@@ -143,6 +149,9 @@ pub(super) enum NoticeKey {
     /// Sending a pasted image or dropped files to a terminal's device: one
     /// key per transfer, so the first to finish withdraws only its own.
     TerminalTransfer(uuid::Uuid),
+    /// Creating a pull request: one key per submission, so the first to be
+    /// answered withdraws only its own.
+    PullRequestCreation(uuid::Uuid),
     /// An incoming shared change held behind this editor's unsaved work.
     SharedEditorChange(CardId),
     /// A locally closed worktree pane whose shared close can be retried.
@@ -182,7 +191,10 @@ pub(super) enum NoticeKey {
     /// Opening the image the app stores itself with this digest, read
     /// from the device, in another app.
     StoredImageOpen(String),
-    /// Worktrees whose deletion saved unsaved work, and bringing them back.
+    /// Worktrees deleted with nothing left to bring back. The report of the
+    /// next one names them all, so it takes this one's place.
+    WorktreesDeleted,
+    /// Worktrees whose deletion saved what they held, and bringing them back.
     WorktreeRestore(uuid::Uuid),
     /// Reviewing a merged checkout before removing it.
     MergedWorktree(crate::model::WorktreeId),
@@ -194,11 +206,25 @@ pub(super) enum NoticeKey {
     AskedLines(CardId),
     /// Pinning a card of the Work board. Pinning again withdraws it.
     WorkPin,
+    /// Reading this device project, which lost the connection. An outage the
+    /// window's banner names withdraws it.
+    ProjectLost(ProjectId),
+    /// Following this project's Git state as it changes. Its folder being
+    /// gone withdraws it.
+    GitWatch(ProjectId),
+    /// Reading this project's Git status. Its folder being gone withdraws it.
+    GitStatus(ProjectId),
     /// Queuing the work of the worktree at this path for stewarding.
     StewardWorktree(PathBuf),
+    /// Finding the session that a link names by this ID or start of one.
+    /// Opening the link again replaces what became of it.
+    SessionLink(String),
     /// The pane that last left the channel this window shows, and the way to
     /// it or back.
     PaneMoved,
+    /// Closing this chat with something unsent, which was kept. The chat
+    /// taking that back withdraws it.
+    KeptDraft(CardId),
 }
 
 impl NoticeKey {
@@ -869,7 +895,7 @@ impl TransientNotice {
     /// work still under way.
     fn lifetime(&self) -> Option<Duration> {
         (self.severity == NoticeSeverity::Success && !self.kept).then_some(match self.key {
-            Some(NoticeKey::PaneMoved) => NOTICE_OFFER_LIFETIME,
+            Some(NoticeKey::PaneMoved | NoticeKey::KeptDraft(_)) => NOTICE_OFFER_LIFETIME,
             _ => NOTICE_SUCCESS_LIFETIME,
         })
     }

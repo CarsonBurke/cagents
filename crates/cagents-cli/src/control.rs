@@ -636,6 +636,7 @@ where
             TopCommand::Daemon {
                 command: DaemonCommand::Bridge { .. }
                     | DaemonCommand::Upgrade { .. }
+                    | DaemonCommand::LatestUpdate
                     | DaemonCommand::RecoverUpdate { .. }
                     | DaemonCommand::ReopenUpdateWindows { .. }
                     | DaemonCommand::InspectPendingUpdateRecovery { .. }
@@ -1197,6 +1198,7 @@ fn routes_to_staged_owner(command: &TopCommand) -> bool {
             | TopCommand::Daemon {
                 command: DaemonCommand::ProtocolVersion
                     | DaemonCommand::VerifyUpdateLease
+                    | DaemonCommand::LatestUpdate
                     | DaemonCommand::CaptureUpdateCensus { .. }
                     | DaemonCommand::VerifyUpdateCensus { .. }
                     | DaemonCommand::InspectUpdateRecovery { .. }
@@ -1710,7 +1712,7 @@ fn describe_unattached(
         ),
         (
             UnattachedDisposition::Stopped,
-            "chat{s} could not be restarted after the background service update. Each restart was stopped and nothing was resent; open each in cagents to reopen it.",
+            "chat{s} could not be restarted after the background service update. The update left none of them running and resent nothing; open each in cagents to reopen it, unless its line below names another way.",
         ),
     ] {
         let group = conversations
@@ -2146,6 +2148,18 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                 command: "daemon.downgrade_store",
                 data: json!({ "schema": schema, "converted": !printed.is_empty() }),
                 human: printed,
+            })
+        }
+        DaemonCommand::LatestUpdate => {
+            let update = cagents::update::status()
+                .map_err(|error| AppError::new("update", error))?
+                .map(cagents::device::provision::LatestUpdate::from);
+            Ok(CommandOutput {
+                command: "daemon.latest_update",
+                human: update
+                    .as_ref()
+                    .map_or_else(|| "Nothing was updated.".into(), ToString::to_string),
+                data: json!({ "update": update }),
             })
         }
         DaemonCommand::ProtocolVersion => Ok(CommandOutput {
@@ -2608,12 +2622,19 @@ fn terminal_output(
             ))
         }
         TerminalCommand::Show { terminal_id } => {
+            let terminal_id = channels::terminal_id(&mut client, terminal_id)?;
             let terminals = client.list().map_err(protocol_error)?;
             let terminal = terminals
                 .iter()
                 .find(|terminal| terminal.session.id == terminal_id)
                 .ok_or_else(|| {
-                    AppError::new("not_found", format!("Unknown terminal {terminal_id}"))
+                    AppError::new(
+                        "not_found",
+                        format!(
+                            "Unknown terminal {terminal_id}; `{} terminal list --all` lists them",
+                            format::program()
+                        ),
+                    )
                 })?;
             Ok(terminal_list::show(terminal, client.proof()))
         }
@@ -2674,6 +2695,7 @@ fn terminal_output(
             })
         }
         TerminalCommand::Write { terminal_id, text } => {
+            let terminal_id = channels::terminal_id(&mut client, terminal_id)?;
             let bytes = text.into_bytes();
             client
                 .write_awaiting_approval(terminal_id, bytes)
@@ -2685,6 +2707,7 @@ fn terminal_output(
             })
         }
         TerminalCommand::Close { terminal_id } => {
+            let terminal_id = channels::terminal_id(&mut client, terminal_id)?;
             client.close_terminal(terminal_id).map_err(protocol_error)?;
             Ok(CommandOutput {
                 command: "terminal.close",
@@ -2693,6 +2716,7 @@ fn terminal_output(
             })
         }
         TerminalCommand::Snapshot { terminal_id } => {
+            let terminal_id = channels::terminal_id(&mut client, terminal_id)?;
             let snapshot = client.snapshot(terminal_id).map_err(protocol_error)?;
             let human = snapshot.text.clone();
             Ok(CommandOutput {
@@ -2707,6 +2731,7 @@ fn terminal_output(
             timeout,
         } => {
             let deadline = Instant::now() + Duration::from_secs_f64(timeout);
+            let terminal_id = channels::terminal_id(&mut client, terminal_id)?;
             let snapshot = patience::patiently(&mut client, Some(deadline), |client| {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 client.wait_for_text(terminal_id, &text, remaining)
@@ -2984,6 +3009,24 @@ fn project_command_mutates(command: &ProjectCommand) -> bool {
         | ProjectCommand::Close { .. }
         | ProjectCommand::Order { .. } => true,
         ProjectCommand::List => false,
+    }
+}
+
+/// Whether a channel is given other than by its whole ID, and so is looked up
+/// in the shared model.
+fn channel_command_names_one(command: &ChannelCommand) -> bool {
+    let named = |handle: &Option<Handle<ChannelId>>| matches!(handle, Some(Handle::Named(_)));
+    match command {
+        ChannelCommand::Move { to, .. } => named(to),
+        ChannelCommand::Close { channel_id } => matches!(channel_id, Handle::Named(_)),
+        ChannelCommand::Rename { channel, .. } => named(channel),
+        ChannelCommand::Order {
+            channel,
+            before,
+            after,
+            ..
+        } => [channel, before, after].into_iter().any(named),
+        ChannelCommand::Spawn { .. } | ChannelCommand::List { .. } => false,
     }
 }
 
@@ -3327,8 +3370,8 @@ fn execute_channel_with(
             error
         }
     })?;
-    let model = selected
-        .map(|_| client.read_workspace_model())
+    let model = (selected.is_some() || channel_command_names_one(&command))
+        .then(|| client.read_workspace_model())
         .transpose()
         .map_err(protocol_error)?;
     let command = command.resolved_with_model(model.as_ref())?;
@@ -3390,6 +3433,7 @@ impl ResolveChannel for ChannelCommand {
         self,
         model: Option<&WorkspaceModel>,
     ) -> Result<ResolvedChannel, AppError> {
+        let id = |handle| channels::channel_in(model, handle);
         Ok(match self {
             Self::Move {
                 target,
@@ -3400,7 +3444,7 @@ impl ResolveChannel for ChannelCommand {
                 target,
                 to: match (to, new) {
                     (Some(channel), _) => {
-                        cagents::workspace_model::PaneDestination::Channel(channel)
+                        cagents::workspace_model::PaneDestination::Channel(id(channel)?)
                     }
                     (None, Some(title)) => match project {
                         // The daemon finds the open project holding this
@@ -3456,14 +3500,18 @@ impl ResolveChannel for ChannelCommand {
                     .transpose()?,
                 limit,
             },
-            Self::Close { channel_id } => ResolvedChannel::Close { channel_id },
+            Self::Close { channel_id } => ResolvedChannel::Close {
+                channel_id: id(channel_id)?,
+            },
             Self::Rename {
                 channel: Some(channel),
                 agent_name: true,
                 ..
-            } => ResolvedChannel::RemoveAgentName { channel },
+            } => ResolvedChannel::RemoveAgentName {
+                channel: id(channel)?,
+            },
             Self::Rename { name, channel, .. } => ResolvedChannel::Rename {
-                channel,
+                channel: channel.map(id).transpose()?,
                 name: name.unwrap_or_default(),
             },
             Self::Order {
@@ -3473,8 +3521,8 @@ impl ResolveChannel for ChannelCommand {
                 first,
                 ..
             } => ResolvedChannel::Order {
-                channel,
-                place: channels::place(before, after, first),
+                channel: channel.map(id).transpose()?,
+                place: channels::place(before, after, first).map(id).transpose()?,
             },
         })
     }

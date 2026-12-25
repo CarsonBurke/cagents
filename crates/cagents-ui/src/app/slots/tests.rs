@@ -494,11 +494,17 @@ fn going_to_a_pane_by_any_route_opens_it_in_the_marked_slot() {
     drop(app.update(Message::Slots(Action::Toggle)));
     drop(app.update(Message::Slots(Action::Remove(a1))));
     assert_eq!(strip(&app), [a2]);
+    app.status = None;
+    app.notices.clear();
     // As the palette's pane jump, a notification or an automation ask.
     drop(app.update(Message::FocusCard(b1)));
     assert_eq!(app.slots_ui.slots.cards(), [b1]);
     assert_eq!(app.workspace.focused(), Some(b1));
-    assert!(app.status.is_none(), "no notice that the pane is missing");
+    assert_eq!(
+        super::super::tests::last_notice(&app),
+        None,
+        "no notice that the pane is missing"
+    );
     assert!(is_open(&app, a2));
 }
 
