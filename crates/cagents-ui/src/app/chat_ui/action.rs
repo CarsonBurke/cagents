@@ -508,6 +508,10 @@ pub enum Action {
     /// it again.
     ToggleQueue(Target),
     RemoveQueued(Target, QueueEntry),
+    /// Drops what another agent or the CLI queued for this chat's agent.
+    RemoveWaitingWork(Target, uuid::Uuid),
+    /// What the daemon said of that, or why it wasn't dropped.
+    WaitingWorkRemoved(Target, uuid::Uuid, Result<(), String>),
     /// Hands everything the provider holds queued to the running turn now,
     /// without stopping its subagents.
     SendQueuedNow(Target),
@@ -528,6 +532,8 @@ pub enum Action {
         Arc<()>,
         Result<Option<crate::terminal_ipc::named::LimitWaitsReply>, String>,
     ),
+    /// What the daemon says waits for agents, as others gave it to them.
+    WaitingWorkRead(Vec<waiting_work::Answer>),
     /// The provider took a side question, by its identifier, or refused it.
     SideQuestionSent(Target, String, Result<(), String>),
     SideQuestionExpired(Target, String),
@@ -1209,12 +1215,15 @@ impl Action {
             Self::TakeBackAllQueued(..) => "TakeBackAllQueued",
             Self::ToggleQueue(..) => "ToggleQueue",
             Self::RemoveQueued(..) => "RemoveQueued",
+            Self::RemoveWaitingWork(..) => "RemoveWaitingWork",
+            Self::WaitingWorkRemoved(..) => "WaitingWorkRemoved",
             Self::SendQueuedNow(..) => "SendQueuedNow",
             Self::SendQueueByKey(..) => "SendQueueByKey",
             Self::DismissRestoredWaiting(..) => "DismissRestoredWaiting",
             Self::DismissComposerNote(..) => "DismissComposerNote",
             Self::ChangeLimitWait(..) => "ChangeLimitWait",
             Self::LimitWaitRead(..) => "LimitWaitRead",
+            Self::WaitingWorkRead(..) => "WaitingWorkRead",
             Self::SideQuestionSent(..) => "SideQuestionSent",
             Self::SideQuestionExpired(..) => "SideQuestionExpired",
             Self::DismissSideQuestion(..) => "DismissSideQuestion",
@@ -1848,6 +1857,7 @@ impl Action {
             | Self::TakeBackAllQueued(target)
             | Self::ToggleQueue(target)
             | Self::RemoveQueued(target, _)
+            | Self::RemoveWaitingWork(target, _)
             | Self::SendQueuedNow(target)
             | Self::SendQueueByKey(target, _)
             | Self::Model(target, _)
