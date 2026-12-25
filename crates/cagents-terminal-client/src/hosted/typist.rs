@@ -48,6 +48,8 @@ struct Kept {
     after: u64,
     /// That one was refused for good, so this one is not to arrive either.
     orphaned: bool,
+    /// It overtook what was typed before it.
+    interrupts: bool,
     sent: Sent,
 }
 
@@ -191,6 +193,8 @@ impl Typist {
                 self.release(kept.number);
             }
         }
+        // Turned away and settled all the same: an interrupt dropped it.
+        self.owe_again(|kept| kept.number <= known.through && kept.sent == Sent::No);
         account.settled += self.settle(known.through);
         account
     }
@@ -240,6 +244,29 @@ impl Typist {
         settled
     }
 
+    /// Numbers the releases anew that are among what an interrupt `dropped`.
+    /// Each is still owed for a press that wasn't dropped with it.
+    fn owe_again(&mut self, dropped: impl Fn(&Kept) -> bool) {
+        let dropped: Vec<_> = self
+            .kept
+            .iter()
+            .filter(|kept| dropped(kept))
+            .map(|kept| (kept.number, kept.press))
+            .collect();
+        for (number, press) in &dropped {
+            let owed =
+                press.is_some_and(|press| dropped.iter().all(|(number, _)| *number != press));
+            if owed
+                && let Some(index) = self.position(*number)
+                && let Some(kept) = self.kept.remove(index)
+            {
+                let number = self.next;
+                self.next += 1;
+                self.queue(number, kept.command, kept.press);
+            }
+        }
+    }
+
     fn position(&self, number: u64) -> Option<usize> {
         self.kept
             .binary_search_by_key(&number, |kept| kept.number)
@@ -286,6 +313,7 @@ impl Typist {
             press,
             after: 0,
             orphaned: false,
+            interrupts: false,
             sent: Sent::No,
         });
     }
@@ -307,12 +335,15 @@ impl Typist {
         };
         let number = kept.number;
         // An interrupt overtakes what waits, whatever became of that.
+        let interrupts = input.is_interrupt();
         let after = match index.checked_sub(1) {
-            Some(before) if !input.is_interrupt() => self.kept[before].number,
+            Some(before) if !interrupts => self.kept[before].number,
             _ => 0,
         };
         let kept = &mut self.kept[index];
-        (kept.sent, kept.after) = (Sent::Unanswered, after);
+        kept.sent = Sent::Unanswered;
+        (kept.after, kept.orphaned) = (after, false);
+        kept.interrupts = interrupts;
         Some((
             number,
             Typing {
@@ -335,32 +366,19 @@ impl Typist {
             lost: self.may_miss(known),
             ..Account::default()
         };
+        let mut interrupts = false;
         if let Some(index) = self.position(number) {
             let kept = &mut self.kept[index];
             account.settled += usize::from(kept.is_open());
             kept.sent = Sent::Taken;
+            interrupts = kept.interrupts;
         }
-        // An interrupt dropped what this daemon had turned away before. The
-        // release of a press that wasn't dropped with it is still owed.
-        let dropped = |kept: &&Kept| kept.number <= known.through && kept.sent == Sent::No;
-        let releases: Vec<_> = self
-            .kept
-            .iter()
-            .filter(dropped)
-            .filter(|kept| {
-                kept.press.is_some_and(|press| {
-                    let mut dropped = self.kept.iter().filter(dropped);
-                    dropped.all(|dropped| dropped.number != press)
-                })
-            })
-            .map(|kept| (kept.command.clone(), kept.press))
-            .collect();
+        if interrupts {
+            // The daemon answers in order, so what it hasn't taken by now it
+            // had turned away before, and the interrupt dropped that.
+            self.owe_again(|kept| kept.number < number && kept.sent != Sent::Taken);
+        }
         account.settled += self.settle(known.through);
-        for (command, press) in releases {
-            let number = self.next;
-            self.next += 1;
-            self.queue(number, command, press);
-        }
         account
     }
 

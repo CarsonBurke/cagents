@@ -657,8 +657,50 @@ fn a_release_arrives_though_something_before_it_may_be_missing() {
 }
 
 /// Ctrl+C drops what was typed before it, but the program saw that key go down.
+/// The view hears of the drop from the answer or from the next daemon.
 #[test]
 fn a_release_arrives_though_an_interrupt_dropped_it() {
+    let press = pressed(TerminalKey::Character('a'), KeyModifiers::default());
+    let release = KeyInput {
+        action: KeyAction::Release,
+        ..press.clone()
+    };
+    for answered in [true, false] {
+        let mut service = Service::begin();
+        service.type_all(&[ClientCommand::Key(press.clone())]);
+        service.serve(1);
+        service.type_all(&[
+            ClientCommand::Key(release.clone()),
+            ClientCommand::Input(vec![3]),
+        ]);
+        let (second, _) = service.typing();
+        let (third, interrupt) = service.typing();
+        service.turn_away(second);
+        service.take(interrupt);
+        service.known.through = 3;
+        if answered {
+            service.reply(third);
+        }
+        service.end(false);
+        service.resume();
+        service.meet();
+        service.serve(1);
+        assert_eq!(
+            service.got,
+            [
+                TypedInput::Key(press.clone()),
+                TypedInput::Bytes(vec![3]),
+                TypedInput::HeldKey(release.clone()),
+            ]
+        );
+        service.finish(false);
+    }
+}
+
+/// A paste that is part written goes on after Ctrl+C, so the daemon can't say
+/// yet that everything before that is settled.
+#[test]
+fn a_release_arrives_though_a_paste_before_it_goes_on() {
     let press = pressed(TerminalKey::Character('a'), KeyModifiers::default());
     let release = KeyInput {
         action: KeyAction::Release,
@@ -668,26 +710,59 @@ fn a_release_arrives_though_an_interrupt_dropped_it() {
     service.type_all(&[ClientCommand::Key(press.clone())]);
     service.serve(1);
     service.type_all(&[
+        ClientCommand::Paste("long".into(), PasteOrigin::Clipboard),
         ClientCommand::Key(release.clone()),
         ClientCommand::Input(vec![3]),
     ]);
     let (second, _) = service.typing();
-    let (third, interrupt) = service.typing();
-    service.turn_away(second);
+    let (third, _) = service.typing();
+    let (fourth, interrupt) = service.typing();
+    service.reply(second);
+    service.turn_away(third);
     service.take(interrupt);
-    service.known.through = 3;
-    service.reply(third);
+    service.reply(fourth);
     service.end(false);
     service.resume();
     service.meet();
-    service.serve(1);
+    service.serve(3);
     assert_eq!(
         service.got,
         [
             TypedInput::Key(press),
             TypedInput::Bytes(vec![3]),
+            TypedInput::Paste {
+                text: "long".into(),
+                origin: PasteOrigin::Clipboard,
+            },
             TypedInput::HeldKey(release),
         ]
     );
+    service.finish(false);
+}
+
+/// What was typed after a refused input is refused only by the daemon that
+/// refused that. The next one gets it, also if it has to be met twice.
+#[test]
+fn what_followed_a_refused_input_goes_to_the_next_daemon() {
+    let mut service = Service::begin();
+    for text in ["1", "2", "3"] {
+        service.type_text(text);
+    }
+    service.serve(1);
+    let (second, _) = service.typing();
+    service.typing();
+    service
+        .mock
+        .refuse(Some(second), ProtocolErrorCode::QueueFull, true);
+    service.expect_rejection();
+    service.end(true);
+    service.resume();
+    service.meet();
+    let (third, _) = service.typing();
+    service.forget();
+    service.lacks(third);
+    service.meet();
+    service.serve(1);
+    assert_eq!(service.got, texts(&["1", "3"]));
     service.finish(false);
 }
