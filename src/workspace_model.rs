@@ -750,7 +750,9 @@ impl WorkspaceModel {
     /// [`Self::sidebar_navigation`].
     pub fn sidebar_channels(&self, repository: &Path) -> Vec<&ModelChannel> {
         let channels: std::collections::HashMap<_, _> = self
-            .project_channels(repository)
+            .channels
+            .iter()
+            .filter(|channel| channel.repository.as_os_str() == repository.as_os_str())
             .map(|channel| (channel.id, channel))
             .collect();
         self.sidebar_navigation(repository)
