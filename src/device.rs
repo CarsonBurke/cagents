@@ -1630,21 +1630,30 @@ pub fn linked() -> io::Result<Vec<Linked>> {
 
 #[cfg(feature = "host")]
 fn linked_from_path(path: &Path) -> io::Result<Vec<Linked>> {
-    let mut known = std::collections::BTreeMap::new();
-    let mut linked: Vec<Linked> = Vec::new();
-    for saved in read_devices(path)? {
-        let apart = saved.extra.get("update_together");
-        let together = apart.is_none_or(|it| it.get() != "false");
+    use std::collections::BTreeSet;
+
+    let saved = read_devices(path)?;
+    let is_apart = |saved: &SavedDevice| {
+        let together = saved.extra.get("update_together");
+        together.is_some_and(|together| together.get() == "false")
+    };
+    // A device can be kept apart under any of its names, also under one that
+    // can't be connected to.
+    let apart: BTreeSet<DeviceId> = saved
+        .iter()
+        .filter(|saved| is_apart(saved))
+        .filter_map(|saved| saved.device_id)
+        .collect();
+    let mut known = BTreeSet::new();
+    let mut linked = Vec::new();
+    for saved in saved {
         let id = saved.device_id;
+        let together = !is_apart(&saved) && id.is_none_or(|id| !apart.contains(&id));
         let Ok(device) = saved.into_connectable() else {
             continue;
         };
-        let next = linked.len();
-        let place = id.map_or(next, |id| *known.entry(id).or_insert(next));
-        match linked.get_mut(place) {
-            // Under any of its names it can be kept apart.
-            Some(same) => same.together &= together,
-            None => linked.push(Linked { device, together }),
+        if id.is_none_or(|id| known.insert(id)) {
+            linked.push(Linked { device, together });
         }
     }
     Ok(linked)
