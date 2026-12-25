@@ -156,7 +156,7 @@ mod agents;
 pub(in crate::app) mod blocked_recovery_tests;
 pub(in crate::app) mod carried_look;
 mod changes;
-pub(in crate::app) use changes::{Follow as FollowChanges, HeldEdit};
+pub(in crate::app) use changes::{Follow as FollowChanges, HeldEdit, OpenedEdit};
 mod close_refusal;
 #[cfg(test)]
 pub(in crate::app) use close_refusal::{close_refusal_dismiss_id, close_refusal_end_id};
