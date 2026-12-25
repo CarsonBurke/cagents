@@ -593,6 +593,22 @@ lease.
 
 ### When the daemon stops without an upgrade
 
+On Linux, a daemon that crashes or is killed is started again at once. Once it
+serves, it starts a small supervisor process, `cagents-keeper`, and hands it
+copies of its listening socket and its lease. They outlast the daemon, so
+clients that connect meanwhile wait for the next daemon instead of being
+refused, and no other daemon can take the place. The supervisor starts the same
+program again, waiting longer each time daemons in a row end within a minute of
+their start. It gives up after three in a row that ended before they served, and
+whoever starts the next daemon then learns why it fails. If the supervisor ends,
+the daemon starts another.
+
+A daemon that is meant to stop says so to its supervisor first: from the signal
+handler on `SIGTERM` and `SIGINT`, before an update takes over, and when a client
+asks it to stop. The supervisor then lets go of the lease and the socket and
+ends. `CAGENTS_DAEMON_SUPERVISOR=off` starts a daemon without a supervisor, for
+a test that kills it and looks at what is left.
+
 A daemon that crashes or is killed first restores authenticated same-boot
 holders as described above. After a reboot, or for older sessions without a
 surviving holder, the application recovers each terminal card from its saved

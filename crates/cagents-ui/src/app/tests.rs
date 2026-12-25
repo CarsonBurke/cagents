@@ -11003,11 +11003,11 @@ fn find_in_pane_opens_the_focused_work_boards_card_filter() {
         generation,
         crate::work_ui::Watch::Board {
             version: crate::work_ui::BoardVersion {
-                daemon: Arc::new(HostSessionProof {
+                daemon: Arc::new(crate::model::DaemonRun::from(HostSessionProof {
                     host_session_id: crate::model::HostSessionId::new("host"),
                     boot_id: crate::model::BootId::new("boot"),
                     host_incarnation: crate::model::HostIncarnation::new("incarnation"),
-                }),
+                })),
                 revision: 1,
             },
             board: Arc::new(crate::work::Board {
@@ -23303,11 +23303,11 @@ fn cross_view_pull_request_state_syncs_through_app_update_with_distinct_read_tim
             generation,
             crate::work_ui::Watch::Board {
                 version: crate::work_ui::BoardVersion {
-                    daemon: Arc::new(HostSessionProof {
+                    daemon: Arc::new(crate::model::DaemonRun::from(HostSessionProof {
                         host_session_id: crate::model::HostSessionId::new("host"),
                         boot_id: crate::model::BootId::new("boot"),
                         host_incarnation: crate::model::HostIncarnation::new("incarnation"),
-                    }),
+                    })),
                     revision: rev,
                 },
                 board: Arc::new(Board {

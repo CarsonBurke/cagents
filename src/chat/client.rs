@@ -4,7 +4,7 @@ use crate::{
     account::LiveReport,
     agent::{ActivityState, background::Background},
     device::DeviceEndpoint,
-    model::{HostSessionProof, TerminalId},
+    model::{DaemonRun, DaemonTurn, HostSessionProof, TerminalId},
     terminal_ipc::{
         self as ipc, ClientEnvelope, ClientRequest, FrameCodec, PROTOCOL_VERSION, ServerEnvelope,
         ServerMessage, ServerResponse,
@@ -100,7 +100,7 @@ fn chat_stream(endpoint: DeviceEndpoint, intent: Intent) -> Result<ChatStream, S
 enum ChatStream {
     Proven {
         stream: UnixStream,
-        proof: HostSessionProof,
+        run: DaemonRun,
         capabilities: Capabilities,
     },
     Bare(UnixStream),
@@ -115,10 +115,10 @@ impl From<UnixStream> for ChatStream {
 impl From<crate::control::ControlClient> for ChatStream {
     fn from(client: crate::control::ControlClient) -> Self {
         let capabilities = client.capabilities();
-        let (stream, proof) = client.into_handshaken_stream();
+        let (stream, run) = client.into_handshaken_stream();
         Self::Proven {
             stream,
-            proof,
+            run,
             capabilities,
         }
     }
@@ -560,6 +560,7 @@ struct InnerPayload {
     /// The stranded card this handle's daemon-prepared successor replaces.
     resumed_from: Option<Session>,
     proof: HostSessionProof,
+    turn: Option<DaemonTurn>,
     wire: Arc<Mutex<Wire>>,
     cancel: UnixStream,
     publication: Arc<Publications>,
@@ -1145,6 +1146,7 @@ impl ClientHandle {
                     upgrade_recovery: None,
                     resumed_from: None,
                     proof,
+                    turn: None,
                     wire: Arc::new(Mutex::new(Wire {
                         stream,
                         codec: FrameCodec::new(ipc::MAX_FRAME_BYTES),
@@ -1971,7 +1973,7 @@ impl ClientHandle {
             None => source.clone(),
         };
         let open_history = intent == Intent::OpenHistory;
-        let (mut stream, proof, capabilities) =
+        let (mut stream, DaemonRun { proof, turn }, capabilities) =
             chat_handshake(stream.into(), &mut codec, expected.as_ref(), intent).map_err(
                 |error| {
                     if unasked {
@@ -2539,6 +2541,7 @@ impl ClientHandle {
                 upgrade_recovery,
                 resumed_from,
                 proof: proof.clone(),
+                turn,
                 wire: wire.clone(),
                 cancel,
                 publication: publication.clone(),
@@ -3223,6 +3226,13 @@ impl ClientHandle {
     }
     pub fn proof(&self) -> Option<HostSessionProof> {
         Some(self.inner.proof.clone())
+    }
+    /// Which run of the daemon this connection is to.
+    pub fn run(&self) -> DaemonRun {
+        DaemonRun {
+            proof: self.inner.proof.clone(),
+            turn: self.inner.turn,
+        }
     }
     fn lock_pending_reply<'a, T>(
         &self,

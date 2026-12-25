@@ -35,6 +35,8 @@ pub mod process_scope;
 pub mod restart;
 #[doc(hidden)]
 pub mod standby;
+#[cfg(feature = "host")]
+pub mod supervision;
 
 use std::{
     env,
@@ -60,11 +62,15 @@ use std::{
 };
 
 use serde::Deserialize;
-#[cfg(any(feature = "host", target_os = "macos", feature = "test-support"))]
+#[cfg(any(
+    feature = "host",
+    feature = "test-support",
+    all(test, target_os = "macos")
+))]
 use serde::Serialize;
 use thiserror::Error;
 
-use crate::model::{BootId, HostSessionProof};
+use crate::model::{BootId, DaemonTurn, HostSessionProof};
 pub use crate::user_runtime::current_uid;
 use crate::{instance, terminal_ipc::SOCKET_FILE_NAME};
 
@@ -352,16 +358,37 @@ impl Drop for RecoveryLease {
     }
 }
 
+/// Who hands a starting daemon a lease that is already held.
+#[cfg(any(feature = "host", feature = "test-support"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeaseGiver {
+    Updater,
+    Supervisor,
+}
+
+#[cfg(any(feature = "host", feature = "test-support"))]
+struct InheritedLease {
+    lock: File,
+    from: LeaseGiver,
+}
+
 /// The daemon's exclusive lease on its instance, released when dropped.
 #[doc(hidden)]
 pub struct HostLease {
     socket_path: PathBuf,
     lock: File,
     shared_handoff: bool,
+    /// `None` for a lease no daemon serves under.
+    turn: Option<DaemonTurn>,
     _store_maintenance: Option<crate::instance::OwnedLock>,
 }
 
 impl HostLease {
+    /// Which daemon of this boot holds this lease.
+    pub fn turn(&self) -> Option<DaemonTurn> {
+        self.turn
+    }
+
     #[cfg(any(feature = "host", feature = "test-support"))]
     pub fn acquire(paths: &RuntimePaths, proof: &HostSessionProof) -> Result<Self, PlatformError> {
         Self::acquire_with_handoff(paths, proof, None)
@@ -376,6 +403,33 @@ impl HostLease {
         Self::acquire_before_owner_write(paths, proof, inherited, |_, _| Ok(()))
     }
 
+    /// Takes the lease a supervisor kept from a daemon that has ended. It kept
+    /// the daemon's listener too, so clients can connect to the socket already.
+    #[cfg(any(feature = "host", feature = "test-support"))]
+    pub fn acquire_again(
+        paths: &RuntimePaths,
+        proof: &HostSessionProof,
+        kept: File,
+    ) -> Result<Self, PlatformError> {
+        Self::acquire_with_copy_observation(
+            paths,
+            proof,
+            Some(InheritedLease {
+                lock: kept,
+                from: LeaseGiver::Supervisor,
+            }),
+            |_, _| Ok(()),
+            lease_taker_exited,
+            |_| std::thread::sleep(PREDECESSOR_COPY_POLL),
+        )
+    }
+
+    /// Another descriptor of this lease, for the supervisor to keep.
+    #[cfg(feature = "host")]
+    pub fn copy(&self) -> io::Result<File> {
+        self.lock.try_clone()
+    }
+
     #[cfg(any(feature = "host", feature = "test-support"))]
     pub(crate) fn acquire_before_owner_write(
         paths: &RuntimePaths,
@@ -386,7 +440,10 @@ impl HostLease {
         Self::acquire_with_copy_observation(
             paths,
             proof,
-            inherited,
+            inherited.map(|lock| InheritedLease {
+                lock,
+                from: LeaseGiver::Updater,
+            }),
             before_write,
             lease_taker_exited,
             |_| std::thread::sleep(PREDECESSOR_COPY_POLL),
@@ -397,14 +454,14 @@ impl HostLease {
     fn acquire_with_copy_observation(
         paths: &RuntimePaths,
         proof: &HostSessionProof,
-        inherited: Option<File>,
+        inherited: Option<InheritedLease>,
         before_write: impl FnOnce(&File, &[u8]) -> io::Result<()>,
         taker_exited: impl Fn(&File) -> bool,
         mut wait: impl FnMut(LeaseWait),
     ) -> Result<Self, PlatformError> {
         prepare_runtime_directory(&paths.directory)?;
-        let shared_handoff = inherited.is_some();
-        let mut inherited = inherited;
+        let giver = inherited.as_ref().map(|lease| lease.from);
+        let mut inherited = inherited.map(|lease| lease.lock);
         // A daemon that crashed can leave its lease and listener held for a
         // moment by a child it had forked and not yet execed: the child holds
         // a copy of every descriptor until exec closes them. Once the process
@@ -449,7 +506,7 @@ impl HostLease {
             }
             lock.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
             let waiting = match try_inventory_lease(&lock, || {
-                !shared_handoff && copies_closing(&lock, false)
+                giver.is_none() && copies_closing(&lock, false)
             })? {
                 InventoryLeaseAttempt::Acquired => break (lock, maintenance),
                 InventoryLeaseAttempt::WaitForCopies => LeaseWait::InheritedLock,
@@ -471,18 +528,23 @@ impl HostLease {
             wait(waiting);
         };
         // Holding the lease, only the predecessor's copies can still listen.
-        loop {
+        // The supervisor's is the one this daemon goes on with.
+        while giver != Some(LeaseGiver::Supervisor) {
             match recover_stale_socket(&paths.socket) {
                 Err(PlatformError::AlreadyRunning { .. }) if copies_closing(&lock, true) => {
                     wait(LeaseWait::InheritedListener);
                 }
-                result => break result?,
+                result => {
+                    result?;
+                    break;
+                }
             }
         }
-        let record = lock_owner_bytes(std::process::id(), proof)?;
+        let turn = next_turn(&lock, &proof.boot_id);
+        let record = lock_owner_bytes(std::process::id(), proof, turn)?;
         before_write(&lock, &record)?;
         #[cfg(all(feature = "host", any(test, target_os = "macos")))]
-        if !shared_handoff
+        if giver.is_none()
             && let Some(runtime) = previous_boot_runtime(paths, &lock, &proof.boot_id)
         {
             holder_registry::retire_previous_boot(&runtime);
@@ -491,7 +553,8 @@ impl HostLease {
         Ok(Self {
             socket_path: paths.socket.clone(),
             lock,
-            shared_handoff,
+            shared_handoff: giver == Some(LeaseGiver::Updater),
+            turn: Some(turn),
             _store_maintenance: None,
         })
     }
@@ -567,6 +630,7 @@ impl HostLease {
             socket_path: paths.socket.clone(),
             lock,
             shared_handoff: false,
+            turn: None,
             _store_maintenance: None,
         })
     }
@@ -598,6 +662,7 @@ impl HostLease {
             socket_path: paths.socket.clone(),
             lock,
             shared_handoff: false,
+            turn: None,
             _store_maintenance: None,
         })
     }
@@ -627,6 +692,7 @@ impl HostLease {
                 socket_path: paths.socket.clone(),
                 lock,
                 shared_handoff: true,
+                turn: None,
                 _store_maintenance: Some(maintenance),
             });
         }
@@ -851,6 +917,11 @@ fn recorded_daemon_exited(pid: u32) -> io::Result<bool> {
 
 impl Drop for HostLease {
     fn drop(&mut self) {
+        // The next daemon goes on with this lease and listener.
+        #[cfg(feature = "host")]
+        if supervision::SERVICE.restarts() {
+            return;
+        }
         match fs::remove_file(&self.socket_path) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -865,18 +936,49 @@ impl Drop for HostLease {
     }
 }
 
-#[cfg(any(feature = "host", target_os = "macos", feature = "test-support"))]
+#[cfg(any(
+    feature = "host",
+    feature = "test-support",
+    all(test, target_os = "macos")
+))]
 #[derive(Serialize)]
 struct LockMetadata<'a> {
     pid: u32,
     proof: &'a HostSessionProof,
+    turn: DaemonTurn,
 }
 
-#[cfg(any(feature = "host", target_os = "macos", feature = "test-support"))]
-pub(crate) fn lock_owner_bytes(pid: u32, proof: &HostSessionProof) -> io::Result<Vec<u8>> {
-    let mut record = serde_json::to_vec(&LockMetadata { pid, proof })?;
+#[cfg(any(
+    feature = "host",
+    feature = "test-support",
+    all(test, target_os = "macos")
+))]
+pub(crate) fn lock_owner_bytes(
+    pid: u32,
+    proof: &HostSessionProof,
+    turn: DaemonTurn,
+) -> io::Result<Vec<u8>> {
+    let mut record = serde_json::to_vec(&LockMetadata { pid, proof, turn })?;
     record.push(b'\n');
     Ok(record)
+}
+
+/// The turn of the daemon that takes this lease in `boot`. The record of an
+/// earlier boot, a torn one, and one by a daemon that names no turn say
+/// nothing of this boot's turns, and the new daemon's proof differs from
+/// theirs, so counting starts over.
+#[cfg(any(feature = "host", feature = "test-support"))]
+fn next_turn(lock: &File, boot: &BootId) -> DaemonTurn {
+    #[derive(Deserialize)]
+    struct Previous {
+        proof: HostSessionProof,
+        turn: DaemonTurn,
+    }
+    lease_handoff::read_owner_bytes(lock)
+        .ok()
+        .and_then(|record| serde_json::from_slice::<Previous>(&record).ok())
+        .filter(|previous| previous.proof.is_complete() && previous.proof.boot_id == *boot)
+        .map_or(DaemonTurn::FIRST, |previous| previous.turn.next())
 }
 
 /// Keep the inode and the single JSON record legacy readers expect. If the
@@ -1634,6 +1736,8 @@ fn kernel_boot_id() -> io::Result<String> {
 
 #[cfg(feature = "host")]
 extern "C" fn request_termination(_signal: c_int) {
+    // Before anything that lets the daemon end.
+    supervision::SERVICE.leave();
     TERMINATION_REQUESTED.store(true, Ordering::Release);
     TERMINATION_EDGE.store(true, Ordering::Release);
     let fd = WAKEUP_FD.load(Ordering::Acquire);
@@ -1668,8 +1772,8 @@ pub fn install_signal_handlers() -> io::Result<()> {
     wakeup()?;
     // SAFETY: zero initialization plus an empty mask forms a valid sigaction.
     // request_termination is async-signal-safe because it only stores into
-    // lock-free atomics and writes a byte to a descriptor that outlives the
-    // process, and both constants are valid POSIX signals.
+    // lock-free atomics and writes to descriptors that outlive the process,
+    // and both constants are valid POSIX signals.
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
         libc::sigemptyset(&mut action.sa_mask);

@@ -212,12 +212,14 @@ pub(super) fn sent(
         client_id,
         &ClientRequest::AcknowledgeNotification { id: question.key },
     )?;
-    let became = host
-        .services()
-        .chat_deliveries()
-        .map_or(crate::chat::sent::Became::Unknown, |deliveries| {
-            deliveries.became(question.key, question.service == *proof)
-        });
+    let became = host.services().chat_deliveries().map_or(
+        crate::chat::sent::Became::Unknown,
+        |deliveries| {
+            // One who names no turn may ask about an earlier run of this
+            // service, which could have taken the message.
+            deliveries.became(question.key, question.service == host.run())
+        },
+    );
     reply::<ChatSent>(frame, proof, ChatSentReply(became), Vec::new())
 }
 
