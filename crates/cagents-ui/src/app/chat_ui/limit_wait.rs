@@ -730,14 +730,18 @@ impl Cagents {
                 }
                 if stopped_cut {
                     let provider = runtime.session.launch.provider.label();
-                    runtime.note_attempt(format!("{provider} won't continue by itself."));
+                    runtime.note_attempt(format!("{provider} won’t continue by itself."));
                 }
+                let stopped = stopped_cut.then(|| runtime.session.clone());
                 if shown != view.is_some() {
                     // The transcript and this line take turns to say it.
                     runtime.refresh_failure_ui();
                 }
                 let chat = runtime.session.id;
                 self.limit_wait_told(chat, view);
+                if let Some(session) = stopped {
+                    self.waits_no_more_after_cut(&session);
+                }
                 Task::none()
             }
             Err(error) if changed => {

@@ -676,9 +676,9 @@ fn a_chat_that_waits_to_go_on_after_it_was_cut_off_can_be_left_stopped() {
     stop(&mut app);
     assert!(!says(&app, "The daemon is busy"));
     answer(&mut app, target, Ok(Vec::new()));
-    told_waiting(&mut app, target, false);
-    assert!(says(&app, "Claude Code won't continue by itself."));
+    assert!(says(&app, "Claude Code won’t continue by itself."));
     assert!(!says(&app, "Don’t continue"));
+    told_waiting(&mut app, target, false);
     assert!(says(&app, "without reporting whether its work finished"));
 }
 

@@ -112,6 +112,14 @@ pub(super) fn observe(
         .map_err(|error| error.to_string())
 }
 
+/// Whether `chat` is `session`, or an earlier one of its conversation.
+fn is_of(chat: &Chat, session: &Session) -> bool {
+    chat.session == session.id
+        || chat.provider == session.launch.provider
+            && chat.conversation.is_some()
+            && chat.conversation == session.launch.session_id
+}
+
 impl Cagents {
     pub(super) fn unfinished_changed(&mut self, reply: Reply) {
         self.notification_ui.unfinished = Unfinished::new(reply);
@@ -152,18 +160,21 @@ impl Cagents {
     /// How `session`, or an earlier one of its conversation, was cut off,
     /// while it waits to go on by itself.
     pub(in crate::app) fn waits_after_cut(&self, session: &Session) -> Option<&Fact> {
-        let conversation = session.launch.session_id.as_ref();
         self.notification_ui
             .unfinished
             .waiting
             .iter()
-            .find(|chat| {
-                chat.session == session.id
-                    || chat.provider == session.launch.provider
-                        && conversation.is_some()
-                        && chat.conversation.as_ref() == conversation
-            })
+            .find(|chat| is_of(chat, session))
             .map(|chat| &chat.fact)
+    }
+
+    /// The daemon no longer has `session` go on. It tells every window of what
+    /// waits too, a moment later.
+    pub(in crate::app) fn waits_no_more_after_cut(&mut self, session: &Session) {
+        self.notification_ui
+            .unfinished
+            .waiting
+            .retain(|chat| !is_of(chat, session));
     }
 
     /// Every open chat whose last run went wrong, and how, until it is
@@ -267,6 +278,7 @@ impl Cagents {
                 .map(|chat| chat.session)
                 .chain(unfinished.settled.iter().copied())
                 .collect(),
+            waiting: unfinished.waiting.clone(),
             ..Reply::default()
         };
         self.notification_ui.changed(|pending| {
