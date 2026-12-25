@@ -9,7 +9,7 @@
 use std::{
     io::{Read, Write},
     os::unix::process::ExitStatusExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::{ExitCode, Stdio},
     time::Duration,
 };
@@ -71,6 +71,9 @@ pub(super) fn serve(mut arguments: impl Iterator<Item = std::ffi::OsString>) -> 
     {
         return refuse("The diagram could not be read.");
     }
+    if let Some(cache) = font_cache() {
+        discard_unfinished_fonts(&cache, UNFINISHED_AFTER);
+    }
     let drawing = match draw(&source, dark) {
         Ok(drawing) => drawing,
         Err(message) => return refuse(&message),
@@ -84,6 +87,42 @@ pub(super) fn serve(mut arguments: impl Iterator<Item = std::ffi::OsString>) -> 
     match written {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
+    }
+}
+
+/// Where the diagram library keeps the fonts it found.
+fn font_cache() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?;
+    Some(base.join("mmdr").join("font-cache"))
+}
+
+/// Longer than a helper lives, so its font is not one still being written.
+const UNFINISHED_AFTER: Duration = Duration::from_secs(60);
+
+/// Removes cached fonts that lack their `.meta` file.
+///
+/// The library writes a font and then its `.meta`, and never again once the
+/// font exists. A helper ended between the two would leave every later one to
+/// search all installed fonts.
+fn discard_unfinished_fonts(cache: &Path, after: Duration) {
+    let Ok(entries) = std::fs::read_dir(cache) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let unfinished = path
+            .extension()
+            .is_some_and(|extension| extension == "font")
+            && !path.with_extension("meta").exists()
+            && entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(|written| written.elapsed().is_ok_and(|age| age >= after));
+        if unfinished {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -325,6 +364,26 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.contains("2 MiB"), "{error}");
+    }
+
+    #[test]
+    fn a_font_whose_helper_was_ended_is_cached_again() {
+        let cache = tempfile::tempdir().unwrap();
+        for name in ["whole.font", "whole.meta", "unfinished.font"] {
+            std::fs::write(cache.path().join(name), "x").unwrap();
+        }
+        let left = || {
+            let mut names: Vec<_> = std::fs::read_dir(cache.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        discard_unfinished_fonts(cache.path(), LONG);
+        assert_eq!(left().len(), 3, "one still being written stays");
+        discard_unfinished_fonts(cache.path(), Duration::ZERO);
+        assert_eq!(left(), ["whole.font", "whole.meta"]);
     }
 
     #[tokio::test]

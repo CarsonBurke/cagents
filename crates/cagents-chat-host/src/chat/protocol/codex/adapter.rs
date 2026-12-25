@@ -23,6 +23,37 @@ impl Adapter for Codex {
         super::super::ProviderMetadata::Codex { idle_policy }
     }
 
+    fn unanswered_permission_mode(&self) -> Option<String> {
+        let asked = self
+            .pending
+            .iter()
+            .filter_map(|(id, pending)| match pending {
+                Pending::PermissionMode { mode } => Some((id, mode)),
+                _ => None,
+            })
+            // The IDs count up.
+            .max_by_key(|(id, _)| (id.len(), *id))
+            .map(|(_, mode)| mode);
+        asked
+            .or(self.mode_unreported.as_ref().map(|(mode, _)| mode))
+            .filter(|mode| self.permission_mode.as_ref() != Some(*mode))
+            .cloned()
+    }
+
+    fn may_begin_by_itself(&self) -> bool {
+        let queue_unsettled = self.pending.values().any(|pending| {
+            matches!(
+                pending,
+                Pending::QueueAdd
+                    | Pending::QueueStart
+                    | Pending::QueueDelete(_)
+                    | Pending::QueueList
+            )
+        });
+        !self.goals.at_rest()
+            || self.queue_available && (queue_unsettled || self.queue_stale || !self.queue_empty)
+    }
+
     fn can_reopen_after_idle_retirement(&self) -> bool {
         self.idle_retirement.goal_finished
             && !self.idle_retirement.changed_settings
@@ -73,6 +104,11 @@ impl Adapter for Codex {
         self.stop_with_goal(stopped, "user")
     }
 
+    fn interrupt_for_close(&mut self) -> Result<Step, String> {
+        self.closing = true;
+        self.command(Command::Interrupt)
+    }
+
     fn interrupt_for_daemon(&mut self) -> Result<Step, String> {
         let stopped = self.command(Command::Interrupt);
         self.stop_with_goal(stopped, "automatic")
@@ -111,9 +147,8 @@ impl Adapter for Codex {
             .filter(|execution| execution.run == run)
             .ok_or(inactive)?;
         let mut step = Step::default();
-        if let Some(turn) = execution.turn.as_deref() {
-            let params = json!({"threadId":self.thread,"turnId":turn});
-            self.call(&mut step, "turn/interrupt", params, Pending::Other)?;
+        if let Some(turn) = execution.turn.clone() {
+            self.send_interrupt(turn, &mut step)?;
         } else if self.starting_turn() {
             self.held_stop = HeldStop::Waiting;
         } else {
@@ -412,7 +447,7 @@ impl Adapter for Codex {
             Command::Interrupt => {
                 self.goals.keep_turn();
                 match self.turn().map(str::to_owned) {
-                    Some(turn) => self.call(&mut step, "turn/interrupt", json!({"threadId":self.thread,"turnId":turn}), Pending::Other)?,
+                    Some(turn) => self.send_interrupt(turn, &mut step)?,
                     None if self.starting_turn() => self.held_stop = HeldStop::Waiting,
                     // The turn has stopped, and what was written since is
                     // about to start the next.
@@ -582,6 +617,13 @@ impl Adapter for Codex {
 
     fn held_stop(&self) -> HeldStop {
         self.held_stop
+    }
+    fn unstopped_turn_runs(&self) -> bool {
+        // A held stop goes by itself once its turn is named.
+        self.held_stop != HeldStop::Waiting
+            && self
+                .turn()
+                .is_some_and(|turn| self.interrupted_turn.as_deref() != Some(turn))
     }
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
         let reply = frame.get("id").is_some() && frame.get("method").is_none();

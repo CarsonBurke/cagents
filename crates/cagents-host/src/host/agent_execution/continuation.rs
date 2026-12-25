@@ -44,6 +44,7 @@ use crate::{
     agent::Provider,
     agent_execution::{
         Agent, Authority, HostedSession, Lineage, State as RunState, Update, directory::UsageLimit,
+        permission::allows_no_more,
     },
     chat::{self, Command, runtime},
     host::{
@@ -75,7 +76,7 @@ mod waits;
 pub(in crate::host) use automation::{Routed, route};
 use waits::{After, Begin, Followed};
 pub(in crate::host) use waits::{
-    choosing_mode, plan, settings_chosen, waits_for_usage, waits_for_usage_until,
+    choosing_mode, plan, saved_limit, settings_chosen, waits_for_usage, waits_for_usage_until,
 };
 
 /// What a run says that was to go on under an account the person archived.
@@ -2581,6 +2582,10 @@ impl<'a> Attempt<'a> {
         if self.during(|moving| moving.closed) {
             return Err(Outcome::after(After::Over).into());
         }
+        if self.wait.automation.is_some() {
+            // Nobody else would have it go on.
+            return Err(Outcome::after(After::Closed).into());
+        }
         if self.wait.run.is_some() {
             // The next attempt opens it, or its owner's next prompt.
             return Err(Outcome::told(self.failed(), failure).into());
@@ -4150,6 +4155,75 @@ pub(super) fn owe_chosen_mode(
         .hold(&conversation, CONFIRM)
         .ok_or(SETTINGS_ON_THE_WAY)?;
     owed_modes::owe(host, &conversation, Some(&mode))
+}
+
+/// The permission mode a conversation goes on in after its provider ended, of
+/// the one it last had `shown` and one `chosen` since that it never answered.
+/// The choice counts where it allows no more; a wider one was to count only
+/// once it was shown. None where the two can't be compared.
+fn mode_to_keep(
+    provider: Provider,
+    shown: Option<String>,
+    chosen: Option<String>,
+) -> Option<String> {
+    let Some(chosen) = chosen else { return shown };
+    let shown = shown?;
+    if allows_no_more(provider, &shown, &chosen) {
+        Some(chosen)
+    } else {
+        allows_no_more(provider, &chosen, &shown).then_some(shown)
+    }
+}
+
+/// Whether `handle` stopped by itself with a permission mode chosen that it
+/// never answered, and [neither that nor the one it had](mode_to_keep) can be
+/// said to allow less.
+pub(in crate::host) fn ended_mode_unknown(
+    session: &chat::Session,
+    handle: &runtime::Handle,
+) -> bool {
+    if session.launch.provider != crate::agent::Provider::Codex
+        || !session.owns_codex_listener()
+        || !handle.ended_by_itself()
+    {
+        return false;
+    }
+    let chosen = handle.unanswered_permission_mode();
+    chosen.is_some()
+        && mode_to_keep(session.launch.provider, handle.permission_mode(), chosen).is_none()
+}
+
+/// Owes each Codex conversation whose server ended by itself the permission
+/// mode [it goes on in](mode_to_keep). The next daemon opens it again without naming one.
+pub(in crate::host) fn owe_ended_modes(
+    host: &SharedHost,
+    chats: &[(chat::Session, runtime::Handle, uuid::Uuid)],
+) {
+    let modes = host.services().owed_modes();
+    let mut noted = false;
+    for (session, handle, _) in chats {
+        if session.launch.provider != crate::agent::Provider::Codex
+            || !session.owns_codex_listener()
+            || !handle.ended_by_itself()
+        {
+            continue;
+        }
+        if let Some(conversation) = handle.confirmed_session_id()
+            && let Some(mode) = mode_to_keep(
+                session.launch.provider,
+                handle.permission_mode(),
+                handle.unanswered_permission_mode(),
+            )
+            // One it is still owed came first, and it never had that.
+            && modes.get(&conversation).is_none()
+        {
+            modes.note(&conversation, Some(&mode));
+            noted = true;
+        }
+    }
+    if noted && let Err(error) = owed_modes::save(host) {
+        tracing::warn!(%error, "cannot save the permission modes of chats whose provider ended");
+    }
 }
 
 /// The computer ends this daemon and the agents with it, as when it shuts

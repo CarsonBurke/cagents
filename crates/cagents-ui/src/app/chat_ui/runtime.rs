@@ -1322,6 +1322,27 @@ impl Runtime {
         }
     }
 
+    /// The messages asked back whose text has not returned, in the order they
+    /// waited. What the provider last said comes first: an answer, or that it
+    /// ended with its queue, returns the text to the draft here.
+    pub(super) fn unanswered_take_backs(&mut self) -> Vec<chat::QueuedMessage> {
+        let last = self.latest_snapshot();
+        self.settle_recalls(&last);
+        self.restore_exited_queue();
+        let mut unanswered: Vec<_> = self
+            .recalling
+            .iter()
+            .filter(|recall| recall.returns && !self.queue_taken_back(&recall.message.id))
+            .map(|recall| recall.message.clone())
+            .collect();
+        unanswered.sort_by_key(|message| {
+            last.queued_messages
+                .iter()
+                .position(|queued| queued.id == message.id)
+        });
+        unanswered
+    }
+
     /// Nothing more will be said of these: the queue they wait in ended, and
     /// `last` is all its provider said of them.
     pub(super) fn end_recalls(&mut self, last: &Snapshot) {
@@ -1965,7 +1986,13 @@ impl Runtime {
             return false;
         }
         self.dismiss_suggestion();
-        self.replace_edited_draft(text_editor::Content::with_text(&expected.text));
+        // What is still loading into the empty draft follows it.
+        self.insert_in_draft(
+            text_editor::Content::with_text(&expected.text),
+            0,
+            attachment_draft::Side::After,
+        );
+        self.end_history_walk();
         true
     }
 
@@ -1995,6 +2022,7 @@ impl Runtime {
             }
             // The same goes for the model its settings name.
             self.configured_model.retarget();
+            self.limit_wait.retarget();
             self.target = target;
         }
     }
@@ -2030,6 +2058,21 @@ impl Runtime {
             None => draft_input::Mutation::Attachments,
         });
         self.set_draft(composer);
+    }
+
+    /// Adds `text` after what the composer shows, with `apart` between them.
+    /// What is still loading keeps its place.
+    pub(super) fn append_to_draft(&mut self, text: &str, apart: &str) {
+        // A recalled message is the draft from here on, so what loads into
+        // it stays too.
+        self.adopt_recalled_prompt();
+        let written = self.composer.text();
+        let apart = if written.trim().is_empty() { "" } else { apart };
+        self.insert_in_draft(
+            text_editor::Content::with_text(&format!("{written}{apart}{text}")),
+            written.len(),
+            attachment_draft::Side::Before,
+        );
     }
 
     fn set_draft(&mut self, composer: quotes::Composer) {
@@ -2699,7 +2742,7 @@ impl Runtime {
                         field.id != chat::DENIAL_NOTE
                             || (action == chat::DENY && self.denial_notes.contains(&request.id))
                     })
-                    .cloned()
+                    .map(|value| value.sent(field))
                     .unwrap_or_default(),
             })
             .collect()

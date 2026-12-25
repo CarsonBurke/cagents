@@ -252,6 +252,31 @@ impl Record {
         )
     }
 
+    /// Keeps the clients of `previous` attached to this record, which is about
+    /// to take its place under the same ID and the same host lock: a window
+    /// that asked for nothing goes on showing the conversation. Their notices
+    /// start after `after_generation` of this record's actor.
+    fn carry_subscribers(&self, previous: &Self, after_generation: u64) {
+        // One stream at a time: both have the same lock rank.
+        let (subscribers, observations) = {
+            let previous = previous.stream();
+            (previous.subscribers.clone(), previous.observations.clone())
+        };
+        let mut stream = self.stream();
+        for (client, visible) in subscribers {
+            stream.subscribers.insert(client, visible);
+            stream.observations.insert(
+                client,
+                Observation {
+                    epoch: observations.get(&client).map_or(0, |known| known.epoch),
+                    after_generation,
+                    notified: false,
+                },
+            );
+        }
+        stream.handle.set_visible(stream.any_visible());
+    }
+
     /// Only the last visible subscriber leaving changes the actor's visibility.
     pub(super) fn detach(&mut self, client: ClientId) -> bool {
         self.stream().detach(client)
