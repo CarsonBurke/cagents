@@ -1758,7 +1758,9 @@ impl Editor {
             shortcuts: self.shortcuts.clone(),
             resets: self.settings_resets,
         };
-        preference_task(self.capture_preference(write))
+        let save = self.capture_preference(write);
+        self.shortcuts_generation = save.generation;
+        preference_task(save)
     }
 
     /// Captures the settings to write; `reset` marks a Reset all, which

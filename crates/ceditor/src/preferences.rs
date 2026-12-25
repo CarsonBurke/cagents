@@ -597,19 +597,23 @@ fn canonical_chord(value: &str) -> String {
 /// would take no further change until the pair was found.
 fn refuse_taken_chord(table: &toml::Table, changed: &[String]) -> Result<(), String> {
     let (shortcuts, _) = parse_shortcuts(table.clone()).map_err(|error| error.to_string())?;
-    let chords: Vec<(String, String)> = shortcut_entries(&shortcuts)
-        .into_iter()
-        .filter_map(|(key, value)| Some((key, canonical_chord(value.as_str()?))))
-        .filter(|(_, chord)| !chord.is_empty())
+    let entries = shortcut_entries(&shortcuts);
+    let chords: Vec<(&String, &str, String)> = entries
+        .iter()
+        .filter_map(|(key, value)| {
+            let written = value.as_str()?.trim();
+            Some((key, written, canonical_chord(written)))
+        })
+        .filter(|(_, _, chord)| !chord.is_empty())
         .collect();
-    for (key, chord) in chords.iter().filter(|(key, _)| changed.contains(key)) {
-        if let Some((other, _)) = chords
+    for (key, written, chord) in chords.iter().filter(|(key, ..)| changed.contains(key)) {
+        if let Some((other, ..)) = chords
             .iter()
-            .find(|(other, taken)| other != key && taken == chord)
+            .find(|(other, _, taken)| other != key && taken == chord)
         {
             let action = |key: &str| key.replace('_', " ");
             return Err(format!(
-                "Shortcuts weren't saved. The one for \"{}\" is already the one for \"{}\", \
+                "Shortcuts weren't saved. {written} for \"{}\" already belongs to \"{}\", \
                  which changed outside this window. Choose another.",
                 action(key),
                 action(other),

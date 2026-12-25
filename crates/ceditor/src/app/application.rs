@@ -206,6 +206,7 @@ impl Application for Editor {
                 shortcut_resets_written: 0,
             })),
             preference_generation: 0,
+            shortcuts_generation: 0,
             settings_resets: 0,
             system_url_opener: cagents_ui_kit::file_manager::SystemUrlOpener::default(),
         };
@@ -2326,9 +2327,12 @@ impl Application for Editor {
                     }
                     Task::none()
                 }
-                Message::ShortcutsSaved(result) => {
-                    // Taken back by the next shortcut that is accepted.
-                    if let Err(error) = result {
+                Message::ShortcutsSaved(generation, result) => {
+                    // Taken back by the next shortcut that is accepted, which
+                    // a write from before it must not undo.
+                    if generation == self.shortcuts_generation
+                        && let Err(error) = result
+                    {
                         self.set_notice(NoticeSource::Shortcut, Some(error));
                     }
                     Task::none()

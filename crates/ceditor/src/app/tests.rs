@@ -1527,6 +1527,7 @@ fn editor() -> Editor {
             shortcut_resets_written: 0,
         })),
         preference_generation: 0,
+        shortcuts_generation: 0,
         settings_resets: 0,
         system_url_opener: cagents_ui_kit::file_manager::SystemUrlOpener::default(),
     }
@@ -6949,7 +6950,9 @@ fn two_windows_cannot_give_two_actions_one_shortcut() {
     assert_eq!(saved(&first).quick_open, "Ctrl+P");
     let told = second.notices_text().unwrap();
     assert!(
-        told.contains("quick open") && told.contains("go to line"),
+        ["alt+g", "quick open", "go to line"]
+            .iter()
+            .all(|named| told.contains(named)),
         "{told}"
     );
 
@@ -6957,6 +6960,21 @@ fn two_windows_cannot_give_two_actions_one_shortcut() {
     change_shortcut(&mut second, EditorShortcut::QuickOpen, "Alt+P");
     assert_eq!(saved(&first).go_to_line, "Alt+G");
     assert_eq!(saved(&first).quick_open, "Alt+P");
+    assert_eq!(second.notices_text(), None);
+
+    // Nor is there when the refusal comes after the next choice was made.
+    let refused = second.update(Message::ShortcutChanged(
+        EditorShortcut::QuickOpen,
+        "Alt+G".into(),
+    ));
+    let accepted = second.update(Message::ShortcutChanged(
+        EditorShortcut::QuickOpen,
+        "Alt+O".into(),
+    ));
+    run_tasks(&mut second, refused);
+    assert_eq!(saved(&first).quick_open, "Alt+P");
+    run_tasks(&mut second, accepted);
+    assert_eq!(saved(&first).quick_open, "Alt+O");
     assert_eq!(second.notices_text(), None);
 }
 
