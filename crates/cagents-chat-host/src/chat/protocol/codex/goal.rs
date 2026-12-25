@@ -124,7 +124,7 @@ pub(super) struct Goals {
     unwanted: Option<String>,
     /// When Codex answered a stop while none of the goal's turns ran. It can
     /// have begun one just before, and announce it only after.
-    stopped_at: Option<std::time::Instant>,
+    stopped_at: Option<Instant>,
     /// Rows that arrived before the answer to the `/goal` that caused them.
     held: Vec<Event>,
 }
@@ -654,7 +654,7 @@ impl Codex {
                 if next_turn == NextTurn::End
                     && self.turn().is_none_or(|turn| Some(turn) == interrupted)
                 {
-                    self.goals.stopped_at = Some(std::time::Instant::now());
+                    self.goals.stopped_at = Some(Instant::now());
                 }
                 self.end_next_turn(interrupted, next_turn, step)?;
             }

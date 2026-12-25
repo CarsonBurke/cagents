@@ -1161,6 +1161,35 @@ fn a_closes_interrupt_is_over_when_its_own_turn_ends() {
     assert!(!codex.interrupted_turn_ended());
 }
 
+/// A close waits for the goal's next turn only once the stop interrupts it.
+#[test]
+fn a_goals_next_turn_holds_a_close_once_it_is_interrupted() {
+    let mut codex = adapter();
+    for frame in [
+        updated("Fix the build", "active"),
+        turn("turn/started", "one", "inProgress"),
+    ] {
+        codex.receive(frame).unwrap();
+    }
+    let stop = codex.interrupt_by_reader().unwrap();
+    for frame in [
+        turn("turn/completed", "one", "interrupted"),
+        turn("turn/started", "two", "inProgress"),
+        json!({"id":stop.writes[0]["id"],
+            "result":{"goal":goal_of("Fix the build", "paused")}}),
+    ] {
+        codex.receive(frame).unwrap();
+        assert!(codex.interrupted_turn_ended());
+    }
+    let shown = codex.receive(works("two")).unwrap();
+    assert_eq!(methods(&shown), ["turn/interrupt"]);
+    assert!(!codex.interrupted_turn_ended());
+    codex
+        .receive(turn("turn/completed", "two", "interrupted"))
+        .unwrap();
+    assert!(codex.interrupted_turn_ended());
+}
+
 #[test]
 fn a_goals_next_turn_is_due_for_a_moment_after_the_last() {
     let mut codex = adapter();
