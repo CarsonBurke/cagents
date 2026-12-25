@@ -717,10 +717,12 @@ fn closing_processes(proc: &Path, daemon: u32, scope: &Path) -> io::Result<Vec<u
         else {
             continue;
         };
-        // "<pid> (<name>) <state> <parent> …", where the name may hold anything.
-        let parent = std::fs::read_to_string(entry.path().join("stat"))
+        // "<pid> (<name>) <state> <parent> …", where the name may hold anything,
+        // even part of a character.
+        let parent = std::fs::read(entry.path().join("stat"))
             .ok()
             .and_then(|stat| {
+                let stat = String::from_utf8_lossy(&stat);
                 let (_, fields) = stat.rsplit_once(')')?;
                 fields.split_whitespace().nth(1)?.parse::<u32>().ok()
             });
