@@ -297,13 +297,14 @@ fn a_lock_nobody_holds_is_left_to_the_person() {
             format!("cagents is {doing} this worktree (6f1c1f0e-3a53-4d0c-9d5e-0d6c3f1b2a47)");
         git(&["worktree", "add", "-q", "../feature tree", "feature"]);
         git(&["worktree", "lock", "--reason", &reason, "../feature tree"]);
-        // Git wouldn't remove it before it is unlocked.
+        // Git wouldn't move it before it is unlocked.
         let error = fixture.restore(&snapshot).unwrap_err();
-        let (unlock, remove) = (
+        let (unlock, away) = (
             error.find("worktree unlock -- "),
-            error.find("remove --force"),
+            error.find("worktree move -- "),
         );
-        assert!(unlock.is_some() && unlock < remove, "{error}");
+        assert!(unlock.is_some() && unlock < away, "{error}");
+        assert!(!error.contains("remove --force"), "{error}");
         std::fs::remove_dir_all(&fixture.worktree).unwrap();
         let error = fixture.restore(&snapshot).unwrap_err();
         assert!(error.contains("worktree unlock -- "), "{error}");
@@ -314,6 +315,46 @@ fn a_lock_nobody_holds_is_left_to_the_person() {
         git(&["worktree", "remove", "../feature tree"]);
     }
     fixture.restore(&snapshot).unwrap();
+}
+
+/// What is in a later worktree is in no snapshot.
+#[test]
+fn a_later_worktree_is_moved_away_with_its_work() {
+    for locked in [false, true] {
+        let fixture = Fixture::new();
+        let snapshot = fixture.remove();
+        let git = |arguments: &[&str]| git(&fixture.repository, arguments);
+        git(&["worktree", "add", "-q", "../feature tree", "feature"]);
+        std::fs::write(fixture.worktree.join("later"), "only staged\n").unwrap();
+        git(&["-C", "../feature tree", "add", "later"]);
+        if locked {
+            git(&["worktree", "lock", "../feature tree"]);
+        }
+        let error = fixture.restore(&snapshot).unwrap_err();
+        assert!(!error.contains("worktree remove"), "{error}");
+        let commands = error
+            .split('`')
+            .filter(|part| part.starts_with("git ") && part.contains(" worktree "))
+            .collect::<Vec<_>>();
+        assert_eq!(commands.len(), 1 + usize::from(locked), "{error}");
+        for command in commands {
+            let command = command.replace("NEW-PATH", "../moved");
+            let done = std::process::Command::new("sh")
+                .args(["-c", &command])
+                .current_dir(&fixture.repository)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap();
+            assert!(done.success(), "{command}");
+        }
+        let moved = fixture.repository.with_file_name("moved");
+        assert_eq!(
+            std::fs::read_to_string(moved.join("later")).unwrap(),
+            "only staged\n"
+        );
+        fixture.restore(&snapshot).unwrap();
+    }
 }
 
 /// The person must not be told to unlock or remove what only the record can

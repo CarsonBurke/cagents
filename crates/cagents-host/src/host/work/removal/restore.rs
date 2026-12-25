@@ -175,8 +175,9 @@ fn shell_word(path: &Path) -> String {
     crate::process::shell_quote(&path.to_string_lossy())
 }
 
-/// The way out for a worktree that is there without its work. Git removes none
-/// that is `locked`.
+/// The way out for a worktree that is there already. Even one that cagents
+/// locked can hold somebody's files, so it is moved, not removed. Git moves
+/// none that is `locked`.
 fn start_over(repository: &Path, path: &Path, locked: bool) -> String {
     let (repository, path) = (shell_word(repository), shell_word(path));
     let unlock = if locked {
@@ -185,7 +186,7 @@ fn start_over(repository: &Path, path: &Path, locked: bool) -> String {
         String::new()
     };
     format!(
-        "If an earlier try left it unfinished and you have changed nothing there since, run {unlock}`git -C {repository} worktree remove --force -- {path}` and try again"
+        "To restore the removed worktree in its place, first move it away with everything in it: run {unlock}`git -C {repository} worktree move -- {path} NEW-PATH` and try again"
     )
 }
 
@@ -425,7 +426,11 @@ fn ensure_free(
             match progress {
                 Some(Progress::Unfinished(_) | Progress::Decided(_) | Progress::Unmade(_)) =>
                     unended(repository, path),
-                progress => start_over(repository, path, progress.is_some()),
+                _ => start_over(
+                    repository,
+                    path,
+                    registered.is_some_and(|record| record.lock.locked),
+                ),
             }
         )),
         (true, false) => Err(format!(
