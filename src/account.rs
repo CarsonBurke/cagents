@@ -2058,7 +2058,7 @@ fn shorter_of<'a>(
             .filter(|(window, reset)| {
                 !reset
                     && !std::ptr::eq(*window, lead)
-                    && window.key != lead.key
+                    && (window.key.is_empty() || window.key != lead.key)
                     && same_allowance_group(window, lead)
                     && {
                         let span = effective_span(window);
@@ -2077,6 +2077,20 @@ fn summarize<'a>(
     focus: AllowanceFocus,
 ) -> UsageSummary<'a> {
     let current_standing = verdict.map_or(UsageStatus::Ok, |v| standing(v, windows.clone()));
+    if matches!(
+        current_standing,
+        UsageStatus::NeedsLogin | UsageStatus::Unavailable
+    ) {
+        return UsageSummary {
+            standing: current_standing,
+            lead: None,
+            shorter: None,
+            waiting: None,
+            refilled: false,
+            limited_beyond: false,
+            needs_attention: current_standing == UsageStatus::NeedsLogin,
+        };
+    }
     let waiting = (current_standing == UsageStatus::Limited)
         .then(|| holding(windows.clone()))
         .flatten();
@@ -2152,18 +2166,13 @@ fn summarize<'a>(
     let any_window_warns = windows
         .clone()
         .any(|(w, reset)| !reset && w.used > WARNING_FRACTION);
-    let needs_attention = match current_standing {
-        UsageStatus::NeedsLogin | UsageStatus::Limited => true,
-        UsageStatus::Unavailable => false,
-        UsageStatus::Ok | UsageStatus::Warning => {
-            lead.is_some_and(|w| w.used > WARNING_FRACTION)
-                || matches!(
-                    shorter,
-                    Some((_, ShorterState::Critical | ShorterState::Out))
-                )
-                || (current_standing == UsageStatus::Warning && !any_window_warns)
-        }
-    };
+    let needs_attention = current_standing == UsageStatus::Limited
+        || lead.is_some_and(|w| w.used > WARNING_FRACTION)
+        || matches!(
+            shorter,
+            Some((_, ShorterState::Critical | ShorterState::Out))
+        )
+        || (current_standing == UsageStatus::Warning && !any_window_warns);
     UsageSummary {
         standing: current_standing,
         lead,

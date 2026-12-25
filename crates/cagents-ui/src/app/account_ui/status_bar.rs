@@ -972,6 +972,7 @@ impl Cagents {
             (None, Some(_)) => caption(figure).into(),
             (None, None) => caption(figure).width(Length::Fill).into(),
         };
+        let has_shorter = shorter.is_some();
         let mut under: Vec<Element<'a, Message>> = vec![match shorter {
             Some(shorter) => {
                 let secondary = widget::container(
@@ -991,12 +992,18 @@ impl Cagents {
             }
             None => lead_caption,
         }];
-        // An account named for where it lives is not told so twice.
+        // An account named for where it lives is not told so twice. When the
+        // caption carries both the week and the shorter limit, put the origin
+        // on the top line beside any tags so the usage figures keep the width.
         if let Some(origin) = state
             .account_origin(account)
             .filter(|origin| *origin != name)
         {
-            under.push(one_line(origin).into());
+            if has_shorter {
+                line.push(one_line(origin).into());
+            } else {
+                under.push(one_line(origin).into());
+            }
         }
         let columns = |items: Vec<Element<'a, Message>>| {
             widget::row::with_children(items)

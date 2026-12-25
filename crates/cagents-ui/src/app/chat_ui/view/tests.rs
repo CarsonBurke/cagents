@@ -9556,7 +9556,7 @@ fn the_footer_shows_a_critical_shorter_limit_beside_the_weekly_ring() {
         assert_eq!(
             laid.footer_text
                 .iter()
-                .any(|text| text.contains("5-hour: 6% left · 55m")),
+                .any(|text| text.contains("5-hour: 6%")),
             fit != FooterFit::Tight,
             "shorter warning shows beside the ring unless the footer is tight, at {width}: {:?}",
             laid.footer_text

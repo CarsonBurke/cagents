@@ -1086,6 +1086,7 @@ fn an_account_that_is_out_says_everywhere_when_it_is_back() {
         key: key.into(),
         kind,
         label: label.into(),
+        span_secs: None,
         ..window(1.0, Some(now + resets_in))
     };
     let (session, weekly) = (WindowKind::Session, WindowKind::Weekly);
@@ -1293,10 +1294,12 @@ fn the_account_gauge_leads_with_the_main_week_whatever_is_marked_binding() {
     weekly.key = "seven_day".into();
     weekly.kind = WindowKind::Weekly;
     weekly.label = "Weekly".into();
+    weekly.span_secs = Some(7 * 86_400);
     let mut fable = window(1.0, Some(now + 2 * 86_400));
     fable.key = "seven_day_fable".into();
     fable.kind = WindowKind::Scoped;
     fable.label = "Fable".into();
+    fable.span_secs = Some(7 * 86_400);
     let state = state_with(Some(snapshot(vec![session, weekly, fable], NOW)));
     for (mode, fraction, figure, shorter_figure) in [
         (AccountUsageDisplay::Left, 0.48, "48% left", "5% left"),
@@ -1531,6 +1534,7 @@ fn every_summary_of_an_account_leads_with_its_main_week() {
         weekly.key = "weekly".into();
         weekly.kind = WindowKind::Weekly;
         weekly.label = "Weekly".into();
+        weekly.span_secs = Some(7 * 86_400);
         // The provider's binding mark does not override the weekly lead.
         weekly.binding = false;
         app.account_ui
@@ -1848,6 +1852,7 @@ fn an_expired_limiting_window_stops_coloring_current_usage_as_exhausted() {
     weekly.key = "weekly".into();
     weekly.kind = WindowKind::Weekly;
     weekly.label = "Weekly".into();
+    weekly.span_secs = Some(7 * 86_400);
     let mut lifted = snapshot(vec![session, weekly], NOW - 120_000);
     assert_eq!(lifted.status, UsageStatus::Limited);
     lifted.ordinary_usage_allowed = Some(false);
