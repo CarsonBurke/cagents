@@ -93,7 +93,7 @@ impl Codex {
             .any(|pending| matches!(pending, Pending::Turn { .. }))
     }
 
-    pub(super) fn receive_frame(&mut self, frame: Value) -> Result<Step, String> {
+    pub(super) fn receive_frame(&mut self, mut frame: Value) -> Result<Step, String> {
         let mut step = Step::default();
         if !frame.is_object() {
             return Err("Codex sent a non-object JSON-RPC frame".into());
@@ -108,6 +108,9 @@ impl Codex {
                 .pending
                 .remove(&id)
                 .ok_or("Codex response has an unknown request ID")?;
+            if let Some(error) = frame.get_mut("error") {
+                plain_refusal(error);
+            }
             if let Pending::IdleGoal { revision } = pending {
                 self.idle_retirement.goal_api_unavailable = frame["error"]["code"] == -32601;
                 if revision == self.idle_retirement.goal_revision {
@@ -117,6 +120,17 @@ impl Codex {
                 }
                 return Ok(step);
             }
+            let pending = match pending {
+                Pending::Goal(request) => {
+                    self.goal_answered(request, &frame, &mut step)?;
+                    return Ok(step);
+                }
+                Pending::GoalStop { turn, held } => {
+                    self.goal_stop_answered(turn.as_deref(), held, &frame, &mut step)?;
+                    return Ok(step);
+                }
+                pending => pending,
+            };
             if matches!(pending, Pending::RetiredChild) {
                 return Ok(step);
             }
@@ -155,9 +169,12 @@ impl Codex {
                 self.history_loading = false;
             }
             // The composer that wrote the message waits for this answer.
-            let prompt = matches!(pending, Pending::Steer | Pending::QueueAdd)
-                .then(|| string(&frame, "id").map(str::to_owned))
-                .transpose()?;
+            let prompt = matches!(
+                pending,
+                Pending::Steer | Pending::QueueAdd | Pending::Turn { steered: true, .. }
+            )
+            .then(|| string(&frame, "id").map(str::to_owned))
+            .transpose()?;
             let releases_reservation =
                 matches!(pending, Pending::Turn { .. }) && self.activity.is_busy();
             if releases_reservation {
@@ -408,8 +425,8 @@ impl Codex {
                 .get("result")
                 .ok_or("Codex RPC response is missing result/error")?;
             match pending {
-                Pending::IdleGoal { .. } => {
-                    unreachable!("idle evidence handled before provider outcomes")
+                Pending::IdleGoal { .. } | Pending::Goal(_) | Pending::GoalStop { .. } => {
+                    unreachable!("goal answers handled before provider outcomes")
                 }
                 Pending::LoginRecovery {
                     failure,
@@ -516,6 +533,7 @@ impl Codex {
                         self.cursor = None;
                         self.history_initialized = false;
                         self.received_live_plan = false;
+                        self.goals.fresh();
                     }
                     self.thread = Some(id.into());
                     self.attached = true;
@@ -562,7 +580,9 @@ impl Codex {
                         busy: self.activity.is_busy(),
                         detail: "Connected to Codex".into(),
                     });
-                    step.events.push(Event::Commands(Vec::new()));
+                    let commands = self.direct_input.then(goal::listed);
+                    step.events
+                        .push(Event::Commands(commands.into_iter().collect()));
                     self.model_events(&mut step);
                     self.listing_generation += 1;
                     self.list_children(&mut step, None, 0, Vec::new())?;
@@ -888,6 +908,7 @@ impl Codex {
                     tier,
                     mut early,
                     terminal_ids_overflowed,
+                    steered: _,
                 } => {
                     self.materialized = true;
                     let id = string(&result["turn"], "id")?;
@@ -1506,6 +1527,7 @@ impl Codex {
                     self.idle_retirement.goal_revision.wrapping_add(1);
                 self.idle_retirement.goal_finished =
                     method == "thread/goal/cleared" || params["goal"]["status"] == "complete";
+                self.goal_reported(&params["goal"], &mut step);
             }
             "thread/settings/updated" => {
                 let settings = &params["threadSettings"];

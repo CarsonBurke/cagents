@@ -3419,6 +3419,21 @@ Pass the head the reviewer approved.
 The helper refuses a different head and skips automatic branch updates so a
 conflict must be resolved and the resulting head reviewed before landing.
 
+To hold landings, for example while `main` doesn't compile, give the reason in a
+setting that all of this repository's worktrees share:
+
+```sh
+git config --local cagents.landingHold "ui-build: main's UI doesn't compile; only its repair lands"
+git config --local --unset-all cagents.landingHold   # let landings go on
+```
+
+Until it is cleared, the helper refuses every PR, in dry runs too, and prints the
+reason. It looks again before it updates the branch and before it merges. For a
+PR the reason lets through, pass the hold's name, which is what stands before the
+first colon: `--during-hold ui-build`. A later hold needs its own name. A copy of
+the helper from before this setting doesn't know it, so land from a worktree that
+is up to date with `origin/main`.
+
 It squash-merges the PR pinned to the head it checked (a REST merge with
 `sha=`), so a push made meanwhile can't land unseen. The squash message is the PR
 title with `(#1234)` and a `*` bullet per commit message, with AI attribution
@@ -3449,6 +3464,14 @@ changes what that covers: two PRs can take the same protocol number, and
 section of the user guide that no page in `website/lib/docs.js` shows, stops the
 website deploying. Run that script after renaming a heading; it needs none of the
 website's packages.
+
+It must not define a Rust item twice either. Two PRs that each add the same
+method, function, type, field or enum variant merge without a conflict, are each
+right alone, and stop `main` compiling. `scripts/rust_items.py` tells such names
+from the text of the changed files, in a second or two; the refusal says where
+both stand. It leaves out what a `cfg` other than `cfg(test)` may drop, methods
+of generic types, and those whose type it can't tell from others of the same
+name. If it is wrong, pass `--allow-same-name`.
 
 Three more checks run on the whole merged tree, unpacked below `/var/tmp` for a
 few seconds, since a change to one file can make another's list wrong:
