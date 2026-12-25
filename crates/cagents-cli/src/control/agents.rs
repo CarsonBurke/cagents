@@ -1582,6 +1582,9 @@ pub(super) fn execute_with_context(
             };
             let owner = channel_repository.as_deref().unwrap_or(&repository);
             // The daemon refuses a checkout whose view it does not hold.
+            let channel = channel
+                .map(|channel| super::channels::channel_id(session.client()?, channel))
+                .transpose()?;
             let explicit = channel
                 .map(cagents::agent_execution::Placement::Channel)
                 .or_else(|| {

@@ -240,16 +240,8 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
         attention: arguments.attention,
     };
     if let Some(channel) = arguments.channel {
-        let channel =
-            if channel.is_empty() {
-                None
-            } else {
-                Some(channel.parse().map_err(|_| {
-                    AppError::new("target", format!("{channel} is not a channel UUID"))
-                })?)
-            };
         return members(
-            channel,
+            super::channels::named_scope(&channel)?,
             arguments.all,
             limit,
             filter,
