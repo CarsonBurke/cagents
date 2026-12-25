@@ -25,9 +25,9 @@ pub(in crate::host) use upgrade::restore_upgrade_with_process_fixture;
 use upgrade::*;
 pub(super) use upgrade::{
     DeliberateClose, PairedCodex, RestoredUpgrade, confirmed_preparation_refusal, finish_upgrade,
-    forget_deliberate_close, forget_deliberate_close_for_reopened, prepare_preserving_upgrade,
-    prepare_upgrade, preservation_directory_refusal, restore_orphaned_holders,
-    restore_orphaned_holders_preserving, restore_upgrade_with_digest,
+    forget_deliberate_close, forget_deliberate_close_for_reopened, loses_carried_terminal,
+    prepare_preserving_upgrade, prepare_upgrade, preservation_directory_refusal,
+    restore_orphaned_holders, restore_orphaned_holders_preserving, restore_upgrade_with_digest,
     retire_recovered_upgrade_chat, retire_stopped_upgrade_chat, retire_unattached_upgrade_chat,
     stopped_upgrade_reason, terminal_checkpoint, terminal_input_busy, unresolved_checkpoint,
 };

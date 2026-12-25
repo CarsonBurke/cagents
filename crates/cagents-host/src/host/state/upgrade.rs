@@ -819,6 +819,45 @@ pub(super) fn holder_socket(holders: &std::path::Path, terminal: TerminalId) -> 
     crate::terminal::holder::socket(holders, terminal)
 }
 
+/// Whether replaying `checkpoint` must fail because a terminal it carried is
+/// gone. Restore finds that out only after it has restarted conversations. Ask
+/// this only of a checkpoint from an earlier boot: within its own, a holder
+/// that doesn't answer can still be running.
+///
+/// Such a terminal can only be adopted from a holder that runs now. Restore
+/// goes on without one where it may start the terminal again, keeps an
+/// interrupted worktree setup for review, and lets a retained agent reopen its
+/// console.
+pub(in crate::host) fn loses_carried_terminal(
+    checkpoint: &crate::upgrade::handoff::Checkpoint,
+) -> bool {
+    use crate::daemon::holder_registry::{self as registry, Kind};
+
+    if !checkpoint.preserve_carried {
+        return false;
+    }
+    let holders = holder_directory().ok();
+    let held = |id| {
+        holders.as_deref().is_some_and(|holders| {
+            let socket = holder_socket(holders, id);
+            match registry::recovery_candidate(&socket, Kind::Terminal) {
+                Ok(Some(_)) => true,
+                Ok(None) => registry::connect(&socket).is_ok(),
+                // Adoption refuses such a record, too.
+                Err(_) => false,
+            }
+        })
+    };
+    checkpoint.carried.iter().any(|terminal| {
+        let id = terminal.source.id;
+        !crate::upgrade::is_worktree_setup_recipe(&terminal.source.launch)
+            && !checkpoint.chats.iter().any(|chat| {
+                chat.source.id == id && chat.source.native_continuity.is_supported_retained_actor()
+            })
+            && !held(id)
+    })
+}
+
 /// Provider close must succeed before Ready can authorize another writer.
 pub(in crate::host) fn finish_upgrade(host: &SharedHost) -> Result<(), String> {
     let Some(PreparedUpgrade {

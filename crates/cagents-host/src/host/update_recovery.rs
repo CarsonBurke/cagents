@@ -5,7 +5,7 @@ use super::{
 };
 use crate::instance::state_claim::{BootComputer, StateClaim};
 use crate::upgrade::{
-    handoff::{Carried, EndedByReboot, Store},
+    handoff::{Carried, EndedByReboot, Phase, Store},
     recovery::{self, verified::ready},
 };
 use std::collections::BTreeSet;
@@ -19,7 +19,9 @@ use std::collections::BTreeSet;
 /// Only `claim` can show that the boot was this computer's. One that another
 /// computer ran refuses this start, as that computer's update may be at work.
 /// Where nothing recorded the computer, as with every claim of version 0.2.19,
-/// restore decides from the checkpoint alone.
+/// restore decides from the checkpoint alone. It isn't asked where the reboot
+/// left its replay no way to succeed: it would restart conversations before it
+/// found out, and again at every later start.
 pub(super) fn set_aside_ended_by_reboot(
     host: &SharedHost,
     claim: Option<&StateClaim>,
@@ -52,7 +54,17 @@ fn set_aside_ended_by_reboot_with(
     })?;
     let (source, archive) = match ended {
         EndedByReboot::No => return Ok(false),
-        EndedByReboot::LeftForRestore => return Ok(false),
+        EndedByReboot::LeftForRestore => {
+            // Restore refuses one it can't read.
+            let lost = store.load().ok().flatten().is_some_and(|checkpoint| {
+                checkpoint.phase == Phase::Ready && state::loses_carried_terminal(&checkpoint)
+            });
+            return if lost {
+                Err(HostError::UpdateFromAnotherBoot)
+            } else {
+                Ok(false)
+            };
+        }
         EndedByReboot::AnotherComputers => return Err(HostError::UpdateFromAnotherBoot),
         EndedByReboot::Finished { archive } => {
             tracing::info!(archive = %archive.display(),
@@ -2142,7 +2154,15 @@ mod tests {
             let host = Arc::new(state::HostLock::new(state));
 
             let left = std::fs::read(&store.path).unwrap();
-            assert!(!set_aside_ended_by_reboot(&host, None).unwrap());
+            let decided = set_aside_ended_by_reboot(&host, None);
+            if phase == Phase::Ready {
+                assert!(
+                    matches!(decided, Err(HostError::UpdateFromAnotherBoot)),
+                    "the terminal is gone, so a replay can't succeed: {decided:?}"
+                );
+            } else {
+                assert!(!decided.unwrap(), "{phase:?}: restore decides");
+            }
             if phase == Phase::Prepared {
                 let refusal = restore_settled(&host).unwrap_err();
                 assert!(refusal.contains(NOT_SETTLED), "{refusal}");
@@ -2198,6 +2218,169 @@ mod tests {
             super::super::save_abandoned_identities(&host);
             assert_eq!(cards(&host), expected, "{phase:?}");
         }
+    }
+
+    /// A lost terminal fails a replay only after conversations restarted. What
+    /// can still be replayed must be.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_replay_that_lost_a_terminal_to_a_reboot_is_refused_before_it_starts_anything() {
+        use crate::{
+            agent::Provider,
+            chat::NativeContinuity,
+            upgrade::handoff::{Carried, Chat, Checkpoint, Phase, Store},
+        };
+        use std::os::unix::fs::PermissionsExt;
+        if !super::super::state::tests::upgrade_fixture_in_fresh_process() {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        for name in ["provider", "run"] {
+            crate::secure_file::prepare_private_directory(&root.join(name)).unwrap();
+        }
+        let (program, started) = (root.join("provider/codex"), root.join("started"));
+        fs::write(
+            &program,
+            format!("#!/bin/sh\n: > '{}'\nexit 91\n", started.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let proof = |boot: &str, name: &str| HostSessionProof {
+            host_session_id: HostSessionId::new(name),
+            boot_id: BootId::new(boot),
+            host_incarnation: HostIncarnation::new(name),
+        };
+        let start = |name: &str| {
+            let mut state = state::HostState::new(proof("this-boot", name));
+            state.install_model(
+                super::super::model::Registry::at(&root.join(format!("{name}.sqlite3"))).unwrap(),
+            );
+            Arc::new(state::HostLock::new(state))
+        };
+        let checkpoint = |boot: &str, carries_terminal: bool| {
+            let source = proof(boot, "source");
+            let mut codex = Session {
+                id: TerminalId::new(),
+                launch: chat::Launch {
+                    provider: Provider::Codex,
+                    recipe: LaunchRecipe {
+                        program: program.to_string_lossy().into_owned(),
+                        arguments: vec!["--remote".into(), "unix://".into()],
+                        working_directory: root.clone(),
+                        environment: Default::default(),
+                        unset_environment: Default::default(),
+                    },
+                    session_id: None,
+                    draft_model: None,
+                },
+                proof: Some(source.clone()),
+                terminal: None,
+                owned_codex_listener: None,
+                native_continuity: Default::default(),
+            };
+            assert!(codex.claim_owned_codex_listener(&root.join("run"), &source));
+            let mut launch = codex.launch.clone();
+            launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+            let mut checkpoint = Checkpoint::new(
+                source.clone(),
+                Vec::new(),
+                carries_terminal
+                    .then(|| Carried {
+                        source: shell_terminal(&root, &source),
+                        previous_sources: Vec::new(),
+                        relaunches: Vec::new(),
+                        options: Default::default(),
+                    })
+                    .into_iter()
+                    .collect(),
+                vec![Chat {
+                    source: codex,
+                    previous_sources: Vec::new(),
+                    launch,
+                }],
+            );
+            checkpoint.phase = Phase::Ready;
+            checkpoint.preserve_carried = true;
+            checkpoint
+        };
+        let store = Store::discover().unwrap();
+        let untouched = |host: &SharedHost, saved: &[u8]| {
+            assert_eq!(fs::read(&store.path).unwrap(), saved);
+            assert!(!started.exists(), "a conversation was restarted");
+            let state = host.lock().unwrap();
+            assert!(state.chats.is_empty() && state.terminals.is_empty());
+            assert_eq!(state.startup_recovery(), None);
+        };
+
+        let lost = checkpoint("earlier-boot", true);
+        store.save(&lost).unwrap();
+        let saved = fs::read(&store.path).unwrap();
+        for attempt in ["first", "second"] {
+            let host = start(attempt);
+            assert!(matches!(
+                set_aside_ended_by_reboot(&host, None),
+                Err(HostError::UpdateFromAnotherBoot)
+            ));
+            untouched(&host, &saved);
+        }
+
+        // Within its own boot, restore decides.
+        store.save(&checkpoint("this-boot", true)).unwrap();
+        let saved = fs::read(&store.path).unwrap();
+        let host = start("same-boot");
+        assert!(!set_aside_ended_by_reboot(&host, None).unwrap());
+        untouched(&host, &saved);
+
+        // Restore already refuses one a start left partway.
+        let mut partway = checkpoint("earlier-boot", true);
+        partway.phase = Phase::Restoring;
+        store.save(&partway).unwrap();
+        let saved = fs::read(&store.path).unwrap();
+        let host = start("partway");
+        assert!(!set_aside_ended_by_reboot(&host, None).unwrap());
+        assert!(!restore_settled(&host).unwrap());
+        assert!(restore_ordinary_with_process_fixture(&host, &root).is_err());
+        untouched(&host, &saved);
+
+        // Without the terminal, the same checkpoint is replayed.
+        store.save(&checkpoint("earlier-boot", false)).unwrap();
+        let host = start("replayed");
+        assert!(!set_aside_ended_by_reboot(&host, None).unwrap());
+        restore_ordinary_with_process_fixture(&host, &root).unwrap();
+        assert!(store.load().unwrap().is_none());
+        assert_eq!(store.abandoned_checkpoints().unwrap().count(), 0);
+
+        // So is each that restore can finish without the terminal's process.
+        assert!(state::loses_carried_terminal(&lost));
+        let mut restartable = lost.clone();
+        restartable.preserve_carried = false;
+        assert!(!state::loses_carried_terminal(&restartable));
+        let mut setup = lost.clone();
+        setup.carried[0]
+            .source
+            .launch
+            .environment
+            .insert("CAGENTS_WORKTREE_SETUP".into(), "1".into());
+        assert!(!state::loses_carried_terminal(&setup));
+        let mut console = lost.clone();
+        let mut agent = lost.chats[0].clone();
+        agent.source.id = lost.carried[0].source.id;
+        agent.source.launch.provider = Provider::Claude;
+        agent.source.owned_codex_listener = None;
+        agent.source.native_continuity = NativeContinuity::RetainedClaudeActor {
+            protocol: NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+        };
+        console.chats.push(agent);
+        assert!(!state::loses_carried_terminal(&console));
+        console.carried.push(Carried {
+            source: shell_terminal(&root, &console.proof),
+            ..console.carried[0].clone()
+        });
+        assert!(
+            state::loses_carried_terminal(&console),
+            "another lost terminal still fails the replay"
+        );
     }
 
     /// A finished update can leave its Prepared checkpoint behind, and cards

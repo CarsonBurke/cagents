@@ -611,7 +611,9 @@ unless the update is recorded as finished. A Linux computer whose hostname
 changed counts as another one. If nothing recorded the computer, because a
 version that doesn't record it had the data last or an unreadable claim was
 moved aside, restore decides from the checkpoint alone, as it does without a
-reboot.
+reboot. The daemon refuses to start before that only if the checkpoint carries a
+running terminal that restore may not start again: the reboot ended it, so
+restore would fail, but only after it had restarted conversations.
 
 Cleanup reads the archives too, for the sessions they name. One that this
 version can't decode is skipped with a warning, once per daemon. While it is
