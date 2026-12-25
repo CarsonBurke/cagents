@@ -1627,7 +1627,7 @@ impl Handle {
         let repository = if projects.iter().any(|project| project.repository == path) {
             path.to_owned()
         } else if path.is_relative() {
-            agent_execution::named(&projects, path)?
+            crate::project_location::named(&projects, path)?
         } else {
             let Some(repository) = crate::project_location::place_among(path, &projects).project
             else {

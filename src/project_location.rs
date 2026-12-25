@@ -333,6 +333,32 @@ pub fn place_among(path: &Path, projects: &[crate::workspace_model::ModelProject
     })
 }
 
+/// The open project called `name`, ignoring case. Names are not unique, so a
+/// name two projects share is refused with their paths.
+pub fn named(
+    projects: &[crate::workspace_model::ModelProject],
+    name: &Path,
+) -> Result<PathBuf, String> {
+    let wanted = name.to_string_lossy();
+    let matches: Vec<_> = projects
+        .iter()
+        .filter(|project| project.name.eq_ignore_ascii_case(&wanted))
+        .collect();
+    match matches.as_slice() {
+        [project] => Ok(project.repository.clone()),
+        [] => Err(format!("No open project is named {wanted}")),
+        projects => Err(format!(
+            "{} open projects are named {wanted}; pass one's path: {}",
+            projects.len(),
+            projects
+                .iter()
+                .map(|project| project.repository.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
 fn placed(directory: &Path, opened: &dyn Fn(&Path) -> bool) -> Placement {
     let checkout = checkout(directory);
     // An open folder keeps its own identity, as in `resolve`, and the nearest

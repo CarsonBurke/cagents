@@ -45,6 +45,15 @@ pub enum WorkCommand {
         #[arg(long)]
         project: Option<PathBuf>,
     },
+    /// Make a worktree for a branch and print its path.
+    #[command(
+        after_help = "Makes it as the app's New worktree dialog does: a branch that exists is checked out, any \
+            other is started from --base or the default branch, fetched first. The worktree goes \
+            where the settings say. Then it copies the files `.cagents/worktree.toml` names, and \
+            runs its commands if they are trusted.\n\n\
+            Only the path goes to standard output, so `cd \"$(cagents work new BRANCH)\"` works."
+    )]
+    New(NewArgs),
     /// Remove a card's worktree, or every landed one, keeping the branch.
     #[command(
         visible_alias = "remove",
@@ -236,6 +245,24 @@ pub enum WorkSetupCommand {
         #[arg(long)]
         skip: bool,
     },
+}
+
+#[derive(Debug, clap::Args)]
+pub struct NewArgs {
+    /// One that exists here or on a remote, or the name of a new one.
+    /// REMOTE/BRANCH says which remote's.
+    pub branch: String,
+    /// What a new branch starts from: a branch, a tag or a full commit ID.
+    /// The default is the project's default branch.
+    #[arg(long, value_name = "REF")]
+    pub base: Option<String>,
+    /// The open project to make it in, by name or path. The default is the
+    /// project containing the current directory.
+    #[arg(long)]
+    pub project: Option<PathBuf>,
+    /// Leave out what `.cagents/worktree.toml` copies and runs.
+    #[arg(long)]
+    pub no_setup: bool,
 }
 
 #[derive(Debug, clap::Args)]

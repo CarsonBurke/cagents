@@ -8,6 +8,7 @@
 - [Linear tickets from the CLI](#linear-tickets-from-the-cli)
 - [A chat's work](#a-chats-work)
 - [Work board](#work-board)
+- [Making a worktree](#making-a-worktree)
 - [Preparing a worktree (`.cagents/worktree.toml`)](#preparing-a-worktree-cagentsworktreetoml)
 - [Removing a worktree](#removing-a-worktree)
 - [Windows](#windows)
@@ -740,7 +741,8 @@ one commit first. To delete one, open the
 **⋯** menu on its row in the Worktrees pane and choose **Delete worktree…**.
 Its uncommitted changes are saved first, and you can
 [restore them](#restore-what-a-removal-kept).
-[Removing a worktree](#removing-a-worktree) covers doing it from a terminal.
+From a terminal, see [Making a worktree](#making-a-worktree) and
+[Removing a worktree](#removing-a-worktree).
 
 A new worktree can take the place of one whose folder is gone. Commits that only
 the old one still knew are saved in a snapshot first. If Git still keeps changes
@@ -1235,6 +1237,66 @@ entry and shortcut then go away, and the window stops checking the daemon for
 candidates. Agents can still file work with the `cagents` CLI, and it is there
 when you turn the setting back on.
 
+## Making a worktree
+
+`cagents work new` makes a worktree for a branch as the New worktree dialog
+does, and prints its path:
+
+```sh
+cd "$(cagents work new fix/login)"           # a new branch from the default branch
+cagents work new fix/login --base v2.1       # from another branch, a tag or a full commit ID
+cagents work new fix/login --project app     # in another open project, by name or path
+cagents work new fix/login --no-setup        # leave out .cagents/worktree.toml
+```
+
+- A branch that exists, here or on a remote, is checked out with its history,
+  so it takes no `--base`. `origin/fix/login` checks out a local `fix/login` if
+  there is one, and keeps commits only it has.
+- A branch that has a worktree already is refused, with where that worktree is.
+- The worktree goes where the settings say, by default in `.worktrees/`.
+- A base on a remote is fetched first. Without a connection the worktree starts
+  from the last fetch, and the command says so.
+- Files that `.cagents/worktree.toml` names are copied, and its commands run if
+  you [trust them](worktree-setup.md). If you don't, the command names them and
+  what to run next. The worktree is made either way.
+
+Only the path goes to standard output. Warnings and what setup prints go to
+standard error. The exit status isn't zero if no worktree was made or if its
+setup failed; a worktree whose setup failed stays.
+
+Setup commands get no input, so the command is safe in a `while read` loop.
+
+The background service makes the worktree. If you press Ctrl+C, it finishes a
+worktree it has started, and its setup is left waiting. A cagents window
+connected from another computer may start that setup or offer to. Otherwise,
+`cagents work setup run PATH` does it.
+
+With `--device`, the worktree is made on that device and its files are copied
+there, but its setup commands wait until you run them there.
+
+In a cagents chat or terminal, an agent may make a worktree if it has full
+approval, as for its other changes to projects.
+
+With `--json`, `data` holds:
+
+| Field | Meaning |
+| --- | --- |
+| `path` | The worktree's folder |
+| `branch` | The branch checked out in it |
+| `head` | The commit it is at |
+| `project` | The project's repository, as `cagents project list` names it |
+| `warnings` | What went wrong without stopping it, such as a failed fetch |
+| `setup.status` | `none` (not configured), `skipped` (`--no-setup`), `done`, `needs_trust`, `not_run` (on a device), `elsewhere` (a cagents window does it) or `failed` |
+| `setup.copied`, `setup.left_out`, `setup.missing` | Files copied, files left out as `path` and `reason`, and patterns that matched nothing. All three are `null` if copying failed or its answer was lost, as some files may be there |
+| `setup.commands` | The configured commands, run or not |
+| `setup.stdout`, `setup.stderr`, `setup.error` | What the commands printed and why setup failed, or `null` |
+
+An error goes to standard error with an `error.kind`. For
+`work_new_checked_out`, `error.details.path` is the worktree the branch has. For
+`work_new_setup_failed`, `error.details` holds all of the fields above. After
+`work_new_unanswered` or `work_new_unconfirmed` the worktree may exist, so look
+in `cagents work list` before you try again.
+
 ## Preparing a worktree (`.cagents/worktree.toml`)
 
 If a repository's primary checkout defines `.cagents/worktree.toml` (for copying
@@ -1387,7 +1449,7 @@ A worktree goes only if all of this holds:
   worktree's own log is missing or incomplete, it stays. Git trims that log
   after 90 days by default, so an older worktree may stay for that reason
 
-Its branch always stays, so `git worktree add` brings the worktree back. Files
+Its branch always stays, so `cagents work new BRANCH` brings the worktree back. Files
 in folders that tools recreate, such as `node_modules`, `build` or `dist`, are
 not kept. If a project's build folders keep its worktrees and you never put
 anything of your own there, set

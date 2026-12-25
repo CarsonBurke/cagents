@@ -244,6 +244,7 @@ mod tests {
             ("project add", "`cagents project open`"),
             ("provider list", "`cagents provider status`"),
             ("mobile status", "`cagents mobile phones`"),
+            ("work create", "`cagents work new`"),
             ("work delete", "`cagents work rm`"),
             ("work comments list", "`cagents work comments`"),
         ] {

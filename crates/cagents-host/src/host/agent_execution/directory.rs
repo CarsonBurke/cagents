@@ -27,8 +27,8 @@ use crate::{
         },
     },
     model::{ChannelId, TerminalId},
-    project_location::{Placement, place_among},
-    workspace_model::{ModelProject, NEW_CHAT, is_unnamed_chat},
+    project_location::{Placement, named, place_among},
+    workspace_model::{NEW_CHAT, is_unnamed_chat},
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -742,29 +742,6 @@ pub(super) fn list(
         saved,
         placement,
     })
-}
-
-/// The open project called `name`, ignoring case. Names are not unique, so a
-/// name two projects share is refused with their paths.
-pub(in crate::host) fn named(projects: &[ModelProject], name: &Path) -> Result<PathBuf, String> {
-    let wanted = name.to_string_lossy();
-    let matches: Vec<_> = projects
-        .iter()
-        .filter(|project| project.name.eq_ignore_ascii_case(&wanted))
-        .collect();
-    match matches.as_slice() {
-        [project] => Ok(project.repository.clone()),
-        [] => Err(format!("No open project is named {wanted}")),
-        projects => Err(format!(
-            "{} open projects are named {wanted}; pass one's path: {}",
-            projects.len(),
-            projects
-                .iter()
-                .map(|project| project.repository.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        )),
-    }
 }
 
 /// Chats a pane still shows that this daemon is not hosting, such as one
