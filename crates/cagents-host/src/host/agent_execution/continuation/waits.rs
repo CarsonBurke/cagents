@@ -449,8 +449,14 @@ impl Continuations {
             .as_ref()
             .and_then(|(chat, ..)| limits.get(chat))
             .cloned();
-        if let Some((chat, _, Availability::Running, handle)) = &live
-            && let Err(at) = self.ready(host, &wait, *chat, handle, now)
+        #[cfg(test)]
+        if let Some((chat, _, Availability::Running, _)) = &live
+            && self.state().kept == Some(*chat)
+        {
+            return Ok(Look::At(Some(after(now, RETRY))));
+        }
+        if let Some((_, _, Availability::Running, handle)) = &live
+            && let Err(at) = Self::ready(&wait, handle, now)
         {
             return Ok(Look::At(at));
         }

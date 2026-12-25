@@ -895,20 +895,9 @@ impl Continuations {
         Ok(Verdict::GoesOn)
     }
 
-    /// Whether the conversation of `wait`, in `chat`, can go on now. Otherwise
-    /// when to look again: at that time, or at the next edge.
-    fn ready(
-        &self,
-        host: &SharedHost,
-        wait: &LimitWait,
-        chat: TerminalId,
-        handle: &runtime::Handle,
-        now: u64,
-    ) -> Result<(), Option<u64>> {
-        #[cfg(test)]
-        if self.state().kept == Some(chat) {
-            return Err(Some(after(now, RETRY)));
-        }
+    /// Whether the conversation of `wait`, which `handle` runs, can go on now.
+    /// Otherwise when to look again: at that time, or at the next edge.
+    fn ready(wait: &LimitWait, handle: &runtime::Handle, now: u64) -> Result<(), Option<u64>> {
         if !handle.takes_courier() || !handle.requests().is_empty() {
             // A message the person queued goes first, and a question waits
             // for its answer. Either ends in an edge.
