@@ -3,7 +3,7 @@ Type=Application
 Name=ceditor
 GenericName=Text Editor
 Comment=Native file editing and Git diff review
-Exec=ceditor %F
+Exec=env CAGENTS_FROM_MENU=1 ceditor %F
 Icon=io.github.cagents.ceditor
 Terminal=false
 Categories=Development;TextEditor;

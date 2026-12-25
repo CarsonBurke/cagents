@@ -652,7 +652,7 @@ fi
 
 sed \
     -e "s/^Name=cagents\$/Name=$PACKAGE_NAME/" \
-    -e "s/^Exec=cagents ui\$/Exec=$COMMAND_NAME ui/" \
+    -e "s/^Exec=env CAGENTS_FROM_MENU=1 cagents ui\$/Exec=env CAGENTS_FROM_MENU=1 $COMMAND_NAME ui/" \
     -e "s/^TryExec=cagents\$/TryExec=$COMMAND_NAME/" \
     -e "s/^Icon=dev\\.cagents\\.Cagents\$/Icon=$DESKTOP_ID/" \
     -e "s/^StartupWMClass=dev\\.cagents\\.Cagents\$/StartupWMClass=$DESKTOP_ID/" \
@@ -735,14 +735,15 @@ chmod 0644 "$DEB_ROOT/usr/libexec/$PACKAGE_NAME/.cagents-daemon-protocol"
 ln -s "../libexec/$PACKAGE_NAME/cagents" "$DEB_ROOT/usr/bin/$COMMAND_NAME"
 if [ "$VARIANT" = full ]; then
     ln -s "../libexec/$PACKAGE_NAME/ceditor" "$DEB_ROOT/usr/bin/ceditor"
-    sed 's|^Exec=ceditor |Exec=/usr/bin/ceditor |' "$SHARE_DIR/applications/$EDITOR_DESKTOP_ID.desktop" \
+    sed 's|^Exec=env CAGENTS_FROM_MENU=1 ceditor |Exec=env CAGENTS_FROM_MENU=1 /usr/bin/ceditor |' \
+        "$SHARE_DIR/applications/$EDITOR_DESKTOP_ID.desktop" \
         > "$DEB_ROOT/usr/share/applications/$EDITOR_DESKTOP_ID.desktop"
     chmod 0644 "$DEB_ROOT/usr/share/applications/$EDITOR_DESKTOP_ID.desktop"
     install -m 0644 "$SHARE_DIR/icons/hicolor/scalable/apps/$EDITOR_DESKTOP_ID.svg" \
         "$DEB_ROOT/usr/share/icons/hicolor/scalable/apps/$EDITOR_DESKTOP_ID.svg"
 fi
 sed \
-    -e "s|^Exec=.*|Exec=/usr/bin/$COMMAND_NAME ui|" \
+    -e "s|^Exec=.*|Exec=env CAGENTS_FROM_MENU=1 /usr/bin/$COMMAND_NAME ui|" \
     -e "s|^TryExec=.*|TryExec=/usr/bin/$COMMAND_NAME|" \
     "$SHARE_DIR/applications/$DESKTOP_ID.desktop" \
     > "$DEB_ROOT/usr/share/applications/$DESKTOP_ID.desktop"

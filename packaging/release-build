@@ -288,7 +288,7 @@ editor_desktop=io.github.cagents.ceditor
 check_editor_desktop() {
     local share=$1 command=$2 entry=$1/applications/$editor_desktop.desktop
     desktop-file-validate "$entry"
-    grep -Fqx "Exec=$command %F" "$entry"
+    grep -Fqx "Exec=env CAGENTS_FROM_MENU=1 $command %F" "$entry"
     grep -Fqx "Icon=$editor_desktop" "$entry"
     grep -Fqx "StartupWMClass=$editor_desktop" "$entry"
     [[ -s $share/icons/hicolor/scalable/apps/$editor_desktop.svg ]]
@@ -298,7 +298,7 @@ for product in cagents; do
     tar -xzf "/dist/$product-$VERSION-$CAGENTS_RELEASE_TARGET.tar.gz" -C "$staging"
     root="$staging/$product-$VERSION"
     desktop-file-validate "$root/share/applications/$desktop.desktop"
-    grep -Fqx "Exec=$product ui" "$root/share/applications/$desktop.desktop"
+    grep -Fqx "Exec=env CAGENTS_FROM_MENU=1 $product ui" "$root/share/applications/$desktop.desktop"
     grep -Fqx "TryExec=$product" "$root/share/applications/$desktop.desktop"
     grep -Fqx "StartupWMClass=$desktop" "$root/share/applications/$desktop.desktop"
     [[ -x $root/bin/$product && -s $root/share/icons/hicolor/scalable/apps/$desktop.svg ]]
@@ -338,7 +338,7 @@ for product in cagents; do
     mkdir "$debian_root"
     dpkg-deb --extract "/dist/${product}_${VERSION}_${DEB_ARCH}.deb" "$debian_root"
     desktop-file-validate "$debian_root/usr/share/applications/$desktop.desktop"
-    grep -Fqx "Exec=/usr/bin/$product ui" "$debian_root/usr/share/applications/$desktop.desktop"
+    grep -Fqx "Exec=env CAGENTS_FROM_MENU=1 /usr/bin/$product ui" "$debian_root/usr/share/applications/$desktop.desktop"
     grep -Fqx "TryExec=/usr/bin/$product" "$debian_root/usr/share/applications/$desktop.desktop"
     grep -Fqx "StartupWMClass=$desktop" "$debian_root/usr/share/applications/$desktop.desktop"
     appstreamcli validate --no-net "$debian_root/usr/share/metainfo/$desktop.metainfo.xml"

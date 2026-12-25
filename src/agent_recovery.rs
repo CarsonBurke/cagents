@@ -1593,6 +1593,16 @@ pub fn fresh_native_environment(
             .filter(|(name, value)| fresh_environment_key(provider, name, value, persistable))
             .collect()
     };
+    // The daemon asks the shell again as it starts this, so a window opened
+    // from the menu leaves out the answer it got earlier.
+    #[cfg(target_os = "linux")]
+    if !crate::device::is_remote()
+        && let Some(path) = environment.get_mut("PATH")
+        && let Some(launcher) = crate::account::probe::login_path::path_before_window()
+        && let Ok(launcher) = launcher.into_string()
+    {
+        *path = launcher;
+    }
     normalize_temporary_environment(&mut environment);
     environment
 }

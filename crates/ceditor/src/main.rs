@@ -75,13 +75,15 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
+    // SAFETY: no thread has been started yet.
+    let ask_login_shell_again = unsafe { cagents::account::probe::login_path::adopt_in_window() };
     // Diagnostics precede ordinary UI startup: a panic in a render or
     // worker thread used to take the window with it and leave nothing behind
     // in ceditor's data directory.
     cagents::instance::install_panic_hook(PRODUCT);
     cagents::instance::install_tracing(PRODUCT, DEFAULT_LOG_FILTER);
     cagents::github::polling::share_cooldowns();
-    let result = run(arguments);
+    let result = run(arguments, ask_login_shell_again);
     if result.is_err() {
         cagents::instance::report_startup_failure();
     }
@@ -107,7 +109,10 @@ fn settings_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
         .join("settings.toml"))
 }
 
-fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
+fn run(
+    arguments: Arguments,
+    ask_login_shell_again: Option<impl FnOnce() + Send + 'static>,
+) -> Result<(), Box<dyn std::error::Error>> {
     use std::os::unix::process::CommandExt;
     if let Some(executable) = cagents::control::staged_editor_executable()? {
         let mut command = std::process::Command::new(executable);
@@ -141,6 +146,9 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         }
         launch::Launch::Run(instance) => instance,
     };
+    if let Some(ask) = ask_login_shell_again {
+        std::thread::spawn(ask);
+    }
     cagents::worktree_cleanup::prepare_standalone_editor_protection();
     if let Some(dirs) = directories::ProjectDirs::from("io", "cagents", PRODUCT) {
         cagents_ui_kit::editor::unsaved::keep_in(dirs.data_dir().join("unsaved-edits"));

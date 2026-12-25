@@ -1,5 +1,5 @@
-//! The `PATH` a daemon adopts from its user's login shell, and on macOS a
-//! window opened from the Dock or Finder.
+//! The `PATH` a daemon adopts from its user's login shell, and a window opened
+//! from the application menu, or on macOS from the Dock or Finder.
 //!
 //! Whatever starts the daemon hands it its own `PATH`, which is often not the
 //! one a terminal sees. sshd runs a command, such as a device
@@ -54,15 +54,30 @@ pub const ADOPTED_ENV: &str = "CAGENTS_LOGIN_PATH_ADOPTED";
 #[cfg(target_os = "linux")]
 static DAEMON_LAUNCHER_PATH: std::sync::OnceLock<Option<OsString>> = std::sync::OnceLock::new();
 
-/// The `PATH` a window opened by launchd gave itself, for a daemon started from
-/// it, by whichever process. See [`launched_with`].
+/// The `PATH` a window opened by a launcher gave itself, for a daemon started
+/// from it, by whichever process. See [`launched_with`].
 const WINDOW_PATH_ENV: &str = "CAGENTS_WINDOW_PATH";
+
+/// The `PATH` that window had been given, empty if none.
+const WINDOW_LAUNCHER_PATH_ENV: &str = "CAGENTS_WINDOW_LAUNCHER_PATH";
+
+/// Set by the application menu's entries, in `packaging`, `install.sh` and
+/// `scripts/package-linux.sh`. A variable rather than an argument, so that an
+/// entry can start a version that doesn't know it, as during an update.
+const FROM_MENU_ENV: &str = "CAGENTS_FROM_MENU";
 
 /// The directories launchd gives what it starts.
 const LAUNCHD_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
+/// How long a first window waits for the shell. Nothing says that a Linux
+/// window is on its way, as the Dock does.
+const WINDOW_TIMEOUT: Duration = if cfg!(target_os = "macos") {
+    SHELL_TIMEOUT
+} else {
+    Duration::from_secs(2)
+};
+
 /// How long the shell gets when no window waits for it.
-#[cfg(target_os = "macos")]
 const BACKGROUND_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Gives this process the login shell's `PATH`, whichever launcher started
@@ -77,12 +92,13 @@ const BACKGROUND_TIMEOUT: Duration = Duration::from_secs(60);
 /// Must be called before the process starts a second thread: it changes the
 /// process environment, which another thread may be reading.
 pub unsafe fn adopt() {
-    let inherited = std::env::var_os("PATH");
+    let launcher = own_launcher_path();
     #[cfg(target_os = "linux")]
-    DAEMON_LAUNCHER_PATH.get_or_init(|| inherited.clone());
-    let window = std::env::var_os(WINDOW_PATH_ENV);
-    // SAFETY: the caller guarantees the process is still single-threaded.
-    unsafe { std::env::remove_var(WINDOW_PATH_ENV) };
+    DAEMON_LAUNCHER_PATH.get_or_init(|| launcher.clone());
+    for name in [WINDOW_PATH_ENV, WINDOW_LAUNCHER_PATH_ENV, FROM_MENU_ENV] {
+        // SAFETY: the caller guarantees the process is still single-threaded.
+        unsafe { std::env::remove_var(name) };
+    }
     if !wanted(|name| std::env::var_os(name).is_some()) {
         return;
     }
@@ -93,7 +109,7 @@ pub unsafe fn adopt() {
     let (Ok(shell), Some(home)) = (crate::model::login_shell(), std::env::var_os("HOME")) else {
         return;
     };
-    let launcher = launched_with(inherited.as_deref(), window.as_deref());
+    let launcher = launcher.as_deref();
     let Some(login) = read(Path::new(&shell), Path::new(&home), launcher, SHELL_TIMEOUT) else {
         return;
     };
@@ -103,15 +119,35 @@ pub unsafe fn adopt() {
     }
 }
 
-/// The `PATH` to ask the shell with. A window's own answer is not one: the
-/// shell may since have dropped a directory from it. The daemon still keeps
-/// that answer when its shell gives none.
-fn launched_with<'a>(inherited: Option<&'a OsStr>, window: Option<&OsStr>) -> Option<&'a OsStr> {
-    if window.is_some() && window == inherited {
-        Some(OsStr::new(LAUNCHD_PATH))
-    } else {
-        inherited
+/// The `PATH` to ask the shell with: `inherited`, or `given`, what the window
+/// had been given, where `inherited` still is what `window` made of it. That
+/// holds the shell's earlier answer, and the shell may since have dropped a
+/// directory from it. The daemon still keeps that answer when its shell gives
+/// none.
+fn launched_with<'a>(
+    inherited: Option<&'a OsStr>,
+    window: Option<&OsStr>,
+    given: Option<&'a OsStr>,
+) -> Option<&'a OsStr> {
+    if window.is_none() || window != inherited {
+        return inherited;
     }
+    match given {
+        Some(given) => Some(given).filter(|path| !path.is_empty()),
+        // A window from before it said, which only macOS had.
+        None if cfg!(target_os = "macos") => Some(OsStr::new(LAUNCHD_PATH)),
+        None => inherited,
+    }
+}
+
+/// [`launched_with`] for this process, before [`adopt`] or in a window.
+fn own_launcher_path() -> Option<OsString> {
+    launched_with(
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os(WINDOW_PATH_ENV).as_deref(),
+        std::env::var_os(WINDOW_LAUNCHER_PATH_ENV).as_deref(),
+    )
+    .map(OsStr::to_owned)
 }
 
 /// Whether a process whose environment holds the variables `set` names should
@@ -121,25 +157,36 @@ fn wanted(set: impl Fn(&str) -> bool) -> bool {
     !set(ADOPTED_ENV)
 }
 
-/// Gives a window opened from the Dock or Finder the login shell's `PATH`, so
-/// it finds the same `gh`, language servers and editors as one started from a
-/// terminal, whose own `PATH` is left alone.
+/// Gives a window opened from the application menu, or on macOS from the Dock
+/// or Finder, the login shell's `PATH`, so it finds the same `gh`, language
+/// servers and editors as one started from a terminal, whose own `PATH` is
+/// left alone.
 ///
 /// The window can't open until this returns, so it takes the answer the last
 /// such window got. Only the first asks the shell. Later ones, and a first
 /// whose shell stayed silent, get back what asks again in the background, for
 /// the window after them.
 ///
+/// Call it in every window, wherever it was opened from: it also takes the
+/// menu's mark away, which what the window starts must not inherit.
+///
 /// # Safety
 ///
 /// Must be called before the process starts a second thread: it changes the
 /// process environment, which another thread may be reading.
-#[cfg(target_os = "macos")]
 pub unsafe fn adopt_in_window() -> Option<impl FnOnce() + Send + 'static> {
-    let inherited = std::env::var_os("PATH");
-    if !started_by_launchd(inherited.as_deref()) {
+    let from_menu = std::env::var_os(FROM_MENU_ENV).is_some();
+    // SAFETY: the caller guarantees the process is still single-threaded.
+    unsafe { std::env::remove_var(FROM_MENU_ENV) };
+    let opened_by_launcher = if cfg!(target_os = "macos") {
+        started_by_launchd(std::env::var_os("PATH").as_deref())
+    } else {
+        from_menu && wanted(|name| std::env::var_os(name).is_some())
+    };
+    if !opened_by_launcher {
         return None;
     }
+    let launcher = own_launcher_path();
     let shell = PathBuf::from(crate::model::login_shell().ok()?);
     let home = PathBuf::from(std::env::var_os("HOME")?);
     let file = crate::instance::window_database_path(crate::instance::PRIMARY_WINDOW)
@@ -147,20 +194,21 @@ pub unsafe fn adopt_in_window() -> Option<impl FnOnce() + Send + 'static> {
         .with_file_name("login-path");
     let remembered = remembered(&file);
     let ask = {
-        let inherited = inherited.clone();
-        move |timeout| ask_and_remember(&shell, &home, inherited.as_deref(), &file, timeout)
+        let launcher = launcher.clone();
+        move |timeout| ask_and_remember(&shell, &home, launcher.as_deref(), &file, timeout)
     };
     let (login, later) = match remembered {
         Some(login) => (login, Some(ask)),
         None => {
-            let login = ask(SHELL_TIMEOUT);
-            let silent = Some(&login) == inherited.as_ref();
+            let login = ask(WINDOW_TIMEOUT);
+            let silent = Some(&login) == launcher.as_ref();
             (login, silent.then_some(ask))
         }
     };
-    if let Some(path) = merged(inherited.as_deref(), &login) {
+    if let Some(path) = merged(launcher.as_deref(), &login) {
         // SAFETY: the caller guarantees the process is still single-threaded.
         unsafe {
+            std::env::set_var(WINDOW_LAUNCHER_PATH_ENV, launcher.unwrap_or_default());
             std::env::set_var(WINDOW_PATH_ENV, &path);
             std::env::set_var("PATH", path);
         }
@@ -170,7 +218,6 @@ pub unsafe fn adopt_in_window() -> Option<impl FnOnce() + Send + 'static> {
 
 /// Whether `path` is the one launchd gives what it starts: no directory but
 /// the system's own.
-#[cfg(any(test, target_os = "macos"))]
 fn started_by_launchd(path: Option<&OsStr>) -> bool {
     path.is_none_or(|path| {
         std::env::split_paths(path)
@@ -181,7 +228,6 @@ fn started_by_launchd(path: Option<&OsStr>) -> bool {
 /// Asks `shell` for its `PATH` and keeps the answer in `file`. A shell that
 /// doesn't answer leaves an earlier answer alone; with none, `inherited` is
 /// kept, so the next window doesn't wait for that shell too.
-#[cfg(any(test, target_os = "macos"))]
 fn ask_and_remember(
     shell: &Path,
     home: &Path,
@@ -200,14 +246,16 @@ fn ask_and_remember(
         .or_else(|| inherited.map(OsStr::to_owned))
         .unwrap_or_default();
     if known.as_ref() != Some(&login) {
-        // Unwritten, as before the first window has made its directory, the
-        // next window asks for itself.
+        // The first window comes before anything has made the directory.
+        // Unwritten, the next one asks for itself.
+        if let Some(directory) = file.parent().filter(|directory| !directory.exists()) {
+            let _ = crate::secure_file::prepare_private_directory(directory);
+        }
         let _ = crate::mobile::push::write_private(file, login.as_bytes());
     }
     login
 }
 
-#[cfg(any(test, target_os = "macos"))]
 fn remembered(file: &Path) -> Option<OsString> {
     use std::os::unix::ffi::OsStringExt;
     std::fs::read(file)
@@ -352,7 +400,16 @@ pub(super) fn launcher_path() -> Option<OsString> {
     DAEMON_LAUNCHER_PATH
         .get()
         .cloned()
-        .unwrap_or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_else(own_launcher_path)
+}
+
+/// The `PATH` this window was given, once it has taken the shell's. A chat it
+/// starts is described with this one: the daemon adds what the shell says
+/// then, without a directory it has dropped since the window opened.
+#[cfg(all(target_os = "linux", any(feature = "host", feature = "ui")))]
+pub(crate) fn path_before_window() -> Option<OsString> {
+    let launcher = own_launcher_path()?;
+    (Some(&launcher) != std::env::var_os("PATH").as_ref()).then_some(launcher)
 }
 
 #[cfg(target_os = "linux")]
@@ -578,15 +635,107 @@ mod tests {
     #[test]
     fn a_daemon_asks_its_shell_without_what_its_window_remembered() {
         let remembered = Some(OsStr::new("/opt/dropped/bin:/usr/bin"));
+        let given = Some(OsStr::new("/run/current-system/sw/bin:/usr/bin"));
+        assert_eq!(launched_with(remembered, remembered, given), given);
         assert_eq!(
-            launched_with(remembered, remembered),
-            Some(OsStr::new(LAUNCHD_PATH))
+            launched_with(remembered, remembered, Some(OsStr::new(""))),
+            None
         );
+        // An earlier window, on macOS, didn't say what it had been given.
+        let unsaid = if cfg!(target_os = "macos") {
+            Some(OsStr::new(LAUNCHD_PATH))
+        } else {
+            remembered
+        };
+        assert_eq!(launched_with(remembered, remembered, None), unsaid);
         // A script between the two put its own directory in front.
         let script = Some(OsStr::new("/fixture/bin:/opt/dropped/bin:/usr/bin"));
-        assert_eq!(launched_with(script, remembered), script);
-        assert_eq!(launched_with(remembered, None), remembered);
-        assert_eq!(launched_with(None, None), None);
+        assert_eq!(launched_with(script, remembered, given), script);
+        assert_eq!(launched_with(remembered, None, None), remembered);
+        assert_eq!(launched_with(None, None, None), None);
+    }
+
+    /// Runs itself once per launch, whose environment is the whole subject.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_window_the_menu_opened_takes_the_remembered_path() {
+        const CASE: &str = "CAGENTS_TEST_WINDOW_LAUNCH";
+        const GIVEN: &str = "/given/bin:relative:/usr/bin";
+        let var = |name: &str| std::env::var_os(name);
+        if let Some(case) = var(CASE) {
+            let database =
+                crate::instance::window_database_path(crate::instance::PRIMARY_WINDOW).unwrap();
+            std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+            std::fs::write(
+                database.with_file_name("login-path"),
+                "node_modules/.bin:/opt/login/bin:/usr/bin",
+            )
+            .unwrap();
+            // SAFETY: the harness runs this test alone, and its own thread
+            // only waits for it.
+            let ask_again = unsafe { adopt_in_window() }.is_some();
+            assert_eq!(var(FROM_MENU_ENV), None);
+            let given = Some(OsString::from(GIVEN));
+            if case != "menu" {
+                assert!(!ask_again);
+                assert_eq!(var("PATH"), given);
+                assert_eq!(var(WINDOW_PATH_ENV), None);
+                return;
+            }
+            assert!(ask_again);
+            // The shell's relative entry, which would name the repository's
+            // own programs, is gone.
+            let taken = Some(OsString::from("/given/bin:/opt/login/bin:/usr/bin"));
+            assert_eq!(var("PATH"), taken);
+            // What it looks up, and the chats it starts, begin with what it
+            // was given.
+            assert_eq!(launcher_path(), given);
+            #[cfg(any(feature = "host", feature = "ui"))]
+            assert_eq!(
+                crate::model::agent_recovery::fresh_native_environment(
+                    crate::agent::Provider::Claude,
+                    false
+                )["PATH"],
+                GIVEN
+            );
+            // A window opened from this one is not from the menu.
+            // SAFETY: as above.
+            assert!(unsafe { adopt_in_window() }.is_none());
+            assert_eq!(var("PATH"), taken);
+            // So does the daemon it starts, which is spared the shell here.
+            // SAFETY: as above.
+            unsafe {
+                std::env::set_var(ADOPTED_ENV, "1");
+                adopt();
+            }
+            assert_eq!(var("PATH"), taken);
+            assert_eq!(launcher_path(), given);
+            assert_eq!(var(WINDOW_PATH_ENV), None);
+            assert_eq!(var(WINDOW_LAUNCHER_PATH_ENV), None);
+            return;
+        }
+        let launches: [(&str, &[&str]); 3] = [
+            ("menu", &[FROM_MENU_ENV]),
+            ("terminal", &[]),
+            ("menu in an answered session", &[FROM_MENU_ENV, ADOPTED_ENV]),
+        ];
+        for (case, variables) in launches {
+            let home = tempfile::tempdir().unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "account::probe::login_path::tests::only_a_window_the_menu_opened_takes_the_remembered_path",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env(CASE, case)
+                .env("HOME", home.path())
+                .env("PATH", GIVEN)
+                .envs(variables.iter().map(|name| (name, "1")))
+                .status()
+                .unwrap();
+            assert!(status.success(), "{case}");
+        }
     }
 
     #[test]
@@ -788,7 +937,8 @@ eval "$3"
     #[test]
     fn a_window_leaves_the_next_one_its_answer() {
         let root = tempfile::tempdir().unwrap();
-        let file = root.path().join("login-path");
+        // Before anything has made the directory.
+        let file = root.path().canonicalize().unwrap().join("data/login-path");
         let launchd = OsStr::new("/usr/bin:/bin");
         let ask = |script: &str, timeout| {
             let shell = install_shell(root.path(), script);
@@ -809,5 +959,10 @@ eval "$3"
 
         assert_eq!(Some(ask(silent, brief)), homebrew);
         assert_eq!(remembered(&file), homebrew);
+
+        // A directory the shell has dropped goes with its next answer.
+        let dropped = "#!/bin/sh\nprintf '__cagents_path__%d:%s\\0' 13 \"$PATH\"\n";
+        assert_eq!(ask(dropped, Duration::from_secs(10)), launchd);
+        assert_eq!(remembered(&file).as_deref(), Some(launchd));
     }
 }

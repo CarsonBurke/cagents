@@ -2611,9 +2611,10 @@ desktop_string_escape() {
 
 desktop_exec_command() {
     # GLib checks the executable before expanding %% in Exec. Keep paths
-    # containing percent signs out of that lookup and only in arguments.
+    # containing percent signs out of that lookup and only in arguments. In
+    # the menu's entries env would take one containing = for a variable.
     case $1 in
-        *%*) printf '%s' '/bin/sh -c "exec \\"\\$@\\"" cagents-desktop ' ;;
+        *[%=]*) printf '%s' '/bin/sh -c "exec \\"\\$@\\"" cagents-desktop ' ;;
     esac
     printf '"%s"\n' "$(desktop_exec_escape "$1")"
 }
@@ -2625,7 +2626,7 @@ rewrite_editor_desktop() {
     {
         while IFS= read -r line || [ -n "$line" ]; do
             case $line in
-                Exec=*) printf 'Exec=%s %%F\nTryExec=%s\n' "$editor_exec" "$editor_try_exec" ;;
+                Exec=*) printf 'Exec=env CAGENTS_FROM_MENU=1 %s %%F\nTryExec=%s\n' "$editor_exec" "$editor_try_exec" ;;
                 TryExec=*) ;;
                 *) printf '%s\n' "$line" ;;
             esac
@@ -2651,7 +2652,7 @@ DESKTOP_FILE=$INSTALL_STAGE/$TOP_LEVEL/share/applications/dev.cagents.Cagents.de
 {
     while IFS= read -r line || [ -n "$line" ]; do
         case $line in
-            Exec=*) printf 'Exec=%s ui\n' "$DESKTOP_EXEC" ;;
+            Exec=*) printf 'Exec=env CAGENTS_FROM_MENU=1 %s ui\n' "$DESKTOP_EXEC" ;;
             TryExec=*) printf 'TryExec=%s\n' "$DESKTOP_TRY_EXEC" ;;
             Icon=*) printf 'Icon=%s\n' "$DESKTOP_ICON" ;;
             *) printf '%s\n' "$line" ;;
