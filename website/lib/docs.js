@@ -279,10 +279,10 @@ export const DOC_GROUPS = [
       devices: {
         title: "Remote devices",
         file: "devices.md",
-        summary: "Run terminals and agents on another computer over SSH, and keep them running when you disconnect.",
+        summary: "How to run terminals and agents on another computer over SSH and keep them running when you disconnect.",
         search: {
           title: "Run agents on a remote machine over SSH",
-          description: "Connect cagents to another computer over SSH, run terminals and coding agents there, and keep them running after you disconnect.",
+          description: "Connect cagents to another computer over SSH, run terminals and coding agents there, and see how to keep them running after you disconnect.",
         },
       },
       cli: {

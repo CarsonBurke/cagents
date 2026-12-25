@@ -108,7 +108,9 @@ it. `enable` and `disable` leave alone a unit of that name that cagents did not
 write. To manage another machine, run the command there, for example
 `ssh HOST cagents daemon boot enable`.
 
-After a restart, the daemon reopens stopped chats and agents by itself only
+After a restart, agents cut off in a task they were given go on by themselves
+([Results and retries](agent-execution.md#results-and-retries)). The daemon
+reopens other stopped chats and agents by itself only
 when the computer's **Reopen chats and agents** setting is on, as `cagents daemon boot enable --resume-sessions` turns it on; otherwise,
 resume them with `cagents resume`. A session that could not resume is reported
 in notifications, which a computer with no window never shows, so there run
@@ -197,8 +199,8 @@ cagents daemon stop --confirm
 | `daemon downgrade-store SCHEMA` | Convert the shared workspace store back to an older schema for an older release; refuses while a daemon runs |
 | `terminal list`, `spawn`, `write`, `close`, `snapshot`, `wait` | Inspect and drive daemon-hosted terminals |
 | `project open`, `list`, `close` | Manage the projects every window shares, with or without a window running |
-| `channel spawn`, `list`, `close` | Manage the channels every window shares |
-| `channel move [PANE_OR_SESSION_OR_AGENT] (--to CHANNEL_ID \| --new TITLE [--project PATH])` | Move a live pane to a channel of any open project without restarting its session, into an existing channel or a new one titled `TITLE`, made in the project the pane is shown in or the one `--project` (also `--repository`) names. A chat or terminal no pane shows, such as one from `terminal spawn`, opens its pane there. The pane keeps working in its own checkout, and the reply says so when that is another project; a file or pull request view stays among its project's channels; accepts full pane/session IDs or an agent's full ID, unique ID prefix or unique name, and says where the pane now is. From a cagents terminal, leaving out the pane moves that terminal's own; see [Hosted agent execution](agent-execution.md#finding-other-sessions) |
+| `channel spawn`, `list`, `close` | Manage the channels every window shares. Commands take a channel by its title, its ID or at least four characters of that; one that fits several names them and does nothing |
+| `channel move [PANE_OR_SESSION_OR_AGENT] (--to CHANNEL \| --new TITLE [--project PATH])` | Move a live pane to a channel of any open project without restarting its session, into an existing channel or a new one titled `TITLE`, made in the project the pane is shown in or the one `--project` (also `--repository`) names. A chat or terminal no pane shows, such as one from `terminal spawn`, opens its pane there. The pane keeps working in its own checkout, and the reply says so when that is another project; a file or pull request view stays among its project's channels; accepts full pane/session IDs or an agent's full ID, unique ID prefix or unique name, and says where the pane now is. From a cagents terminal, leaving out the pane moves that terminal's own; see [Hosted agent execution](agent-execution.md#finding-other-sessions) |
 | `sessions [--project PATH \| --all \| --channel [CHANNEL] [--all]]` (alias `ls`), `whoami` | List live chats and agents in terminals in this project or everyone in a channel, or identify the caller and its peers; see [Hosted agent execution](agent-execution.md#finding-other-sessions) |
 | `transcript SESSION [-n N] [--before CURSOR] [--tools] [--full]` (alias `history`) | Read one page of a chat from its provider's saved history; see [Reading your channel](agent-execution.md#reading-your-channel) |
 | `resume [SESSION... \| --channel [CHANNEL] \| --project PATH \| --all] [--list]` | Reopen chats whose agent stopped, as each pane's Resume does in the app, for example on a headless machine after a reboot; exits 4 when one could not resume, saying why. With nothing named, or `--list`, lists what can be resumed and why each stopped; see [Resume a saved chat](user-guide.md#resume-a-saved-chat) |
@@ -258,6 +260,8 @@ cagents daemon stop --confirm
   stop.
 - `terminal spawn` without a command starts the default shell described in
   [Configuration](configuration.md#default-shell); `--cwd` sets its directory.
+  Its latest output is kept, as in a window, and shown again when the terminal
+  is started again after a restart of the computer.
 - Inside a hosted session, `terminal write` and `close` reach only the
   terminals that session controls; see
   [Hosted agent execution](agent-execution.md#finding-other-sessions).
@@ -875,7 +879,7 @@ Manual sidebar order is stored by the selected device daemon and shared across w
 
 ### Merged worktree notices
 
-Settings → Notifications → **Tell me when a merged worktree still has my files** is disabled by default. When enabled, sidebar PR refreshes look for GitHub worktrees whose exact branch and current commit were merged, one at a time, and show a notice naming what deleting each would discard, such as uncommitted changes or an ignored `.env`. The notice keeps the worktree, its catalog entry and its branch: an inventory cannot exclude files another program writes later, so a worktree goes only by a confirmed **Delete worktree**, by `cagents work rm`, or once a person has turned on [Delete finished worktrees](user-guide.md#delete-finished-worktrees-by-themselves). The daemon refuses automatic-removal requests from older clients. See [Merged worktree notices and ignored files](configuration.md#merged-worktree-notices-and-ignored-files).
+Settings → Notifications → **Tell me when a merged worktree still has my files** is disabled by default. When enabled, sidebar PR refreshes look for GitHub worktrees whose exact branch and current commit were merged, one at a time, and show a notice naming what deleting each would discard, such as uncommitted changes or an ignored `.env`. The notice keeps the worktree, its catalog entry and its branch: an inventory cannot exclude files another program writes later, so a worktree goes only by a confirmed **Delete worktree**, by `cagents work rm`, or once a person has turned on [Delete finished worktrees](user-guide.md#delete-finished-worktrees-by-themselves). Each one that goes by that setting is first written, with its path, branch and last commit, in `${XDG_STATE_HOME:-$HOME/.local/state}/cagents/deleted-worktrees.log`, and stays if that fails. The daemon refuses automatic-removal requests from older clients. See [Merged worktree notices and ignored files](configuration.md#merged-worktree-notices-and-ignored-files).
 
 Directory protection covers both the pathname and a held directory identity. Moving an open checkout with `git worktree move` preserves its protection, and replacing its old pathname does not bypass the original path lease.
 

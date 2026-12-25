@@ -55,6 +55,18 @@ impl Codex {
         }
     }
 
+    /// Has Codex end `turn` of this thread.
+    pub(super) fn send_interrupt(&mut self, turn: String, step: &mut Step) -> Result<(), String> {
+        self.call(
+            step,
+            "turn/interrupt",
+            json!({"threadId":self.thread,"turnId":turn}),
+            Pending::Interrupt(turn.clone()),
+        )?;
+        self.interrupted_turn = Some(turn);
+        Ok(())
+    }
+
     pub(super) fn confirmed_turn(&self) -> Option<&str> {
         self.turn_boundary
             .current()
@@ -1173,6 +1185,7 @@ impl Codex {
         self.queue_inputs.clear();
         self.queue_cursors.clear();
         self.queue_stale = false;
+        self.queue_empty = false;
         self.call(
             step,
             "thread/queue/list",
@@ -1216,16 +1229,13 @@ impl Codex {
     }
 
     pub(super) fn queue_after_turn(&mut self, interrupted: bool, step: &mut Step) {
+        self.goals.keep_turn();
         if interrupted {
             if self.stopped.is_none() {
                 self.stop_queue();
             }
             self.read_stopped_queue(step);
-        } else if !self
-            .pending
-            .values()
-            .any(|pending| matches!(pending, Pending::GoalStop { .. }))
-        {
+        } else if !self.stop_unconfirmed() {
             // A goal can have begun another turn, which such a stop is for.
             self.stopped = None;
         }
@@ -1255,7 +1265,9 @@ impl Codex {
             || self.pending.values().any(|pending| {
                 matches!(
                     pending,
-                    Pending::QueueStart | Pending::QueueDelete(_) | Pending::GoalStop { .. }
+                    Pending::QueueStart
+                        | Pending::QueueDelete(_)
+                        | Pending::GoalStop { until: Some(_), .. }
                 )
             })
         {
@@ -1404,6 +1416,7 @@ impl Codex {
         } else if self.queue_stale {
             self.read_queue(step)?;
         } else {
+            self.queue_empty = self.queue_listing.is_empty();
             self.submissions
                 .listed(std::mem::take(&mut self.queue_inputs));
             step.events
@@ -1669,6 +1682,13 @@ impl Codex {
     pub(super) fn report_permission_mode(&mut self, mode: Option<String>, step: &mut Step) {
         let offered = self.capabilities();
         self.permission_mode.clone_from(&mode);
+        if self
+            .mode_unreported
+            .as_ref()
+            .is_some_and(|(taken, _)| Some(taken) == mode.as_ref())
+        {
+            self.mode_unreported = None;
+        }
         step.events.push(Event::PermissionMode(mode));
         let offers = self.capabilities();
         if offers != offered {
@@ -1984,6 +2004,17 @@ impl Codex {
                 }
                 items.push(marker);
             }
+            // A failure this child was seen to end on is in its transcript
+            // already, with details its history doesn't keep.
+            if turn["status"] == "failed"
+                && turn["error"].is_object()
+                && !self
+                    .child_failure
+                    .as_ref()
+                    .is_some_and(|(turn, _)| turn == turn_id)
+            {
+                items.push(failed_marker(turn_id, errors::error_report(&turn["error"])));
+            }
         }
         if !earlier {
             self.child_history_outcome(turns.first(), step);
@@ -2137,6 +2168,7 @@ impl Codex {
         // Close revokes current notification ownership. Pending exact
         // managed outcomes may still settle independently at their ACK.
         self.notification_revision = self.notification_revision.wrapping_add(1);
+        let turn = self.turn().unwrap_or("closed").to_owned();
         self.turn_boundary.retire();
         self.history_turn = None;
         if self.held_stop == HeldStop::Waiting {
@@ -2144,6 +2176,8 @@ impl Codex {
         }
         self.ready = false;
         self.attached = false;
+        // Nothing of its queue is started any more.
+        self.stopped = None;
         self.subagent_waiting = false;
         self.subagent_detail = if method == "thread/deleted" {
             "Removed by Codex"
@@ -2156,10 +2190,9 @@ impl Codex {
         self.activity.end_turn();
         self.activity.set_reserved(false);
         // Nothing more comes of what it had under way.
-        if let Err(error) = self.queue_unlisted(step) {
-            tracing::debug!(%error, "Could not show a message a Codex hook blocked");
+        if let Err(error) = self.messages_abandoned(&turn, step) {
+            tracing::debug!(%error, "Could not show a message Codex didn't record");
         }
-        self.submissions = Default::default();
         self.stop_active_items(step);
         self.outage_unanswered(None, step);
         self.compaction_starting = false;
@@ -2408,6 +2441,8 @@ impl Codex {
             "item/tool/requestUserInput" | "mcpServer/elicitation/request" => terms::Asked::Form,
             _ => terms::Asked::Other,
         };
+        // The title of a form that asks to approve an MCP tool's call.
+        let mut tool_call = None;
         let (title, kind) = match method {
             "item/commandExecution/requestApproval" => {
                 description = format!(
@@ -2645,17 +2680,10 @@ impl Codex {
                                 fields = value;
                                 actions.insert("accept".into(), json!("accept"));
                                 if fields.is_empty() {
-                                    let lasting = actions.len();
                                     actions.extend(terms::lasting_tool_approvals(&params["_meta"]));
-                                    // A server can send the same marks itself, so what is
-                                    // allowed to last says whose request it is, whatever
-                                    // the server's own words say. Codex runs the person's
-                                    // connectors as one server of its own.
-                                    if actions.len() > lasting
-                                        && let Some(server) = params["serverName"].as_str()
-                                        && server != "codex_apps"
-                                    {
-                                        description.push_str(&format!("\nAsked for by the MCP server {server}."));
+                                    if terms::asks_for_tool(&params["_meta"]) {
+                                        tool_call = Some(terms::tool_title(params));
+                                        description = terms::tool_call(params, agent, &mut subject);
                                     }
                                 }
                             }
@@ -2687,20 +2715,26 @@ impl Codex {
         step.events.push(Event::Request(Request {
             kind: match &kind {
                 RequestKind::Decision | RequestKind::Permissions => chat::RequestKind::Approval,
+                // A form with nothing to fill in: it asks for permission.
+                RequestKind::Elicitation if tool_call.is_some() => chat::RequestKind::Approval,
                 RequestKind::Questions => chat::RequestKind::Question,
                 RequestKind::Elicitation => chat::RequestKind::Consent,
             },
             id: id.clone(),
-            title: if child {
-                format!("Child agent · {title}")
-            } else {
-                title.into()
+            title: {
+                let title = tool_call.as_deref().unwrap_or(title);
+                if child {
+                    format!("Child agent · {title}")
+                } else {
+                    title.into()
+                }
             },
             description,
             fields,
             actions: choices,
-            subject: matches!(kind, RequestKind::Decision | RequestKind::Permissions)
-                .then(|| Box::new(subject)),
+            subject: (tool_call.is_some()
+                || matches!(kind, RequestKind::Decision | RequestKind::Permissions))
+            .then(|| Box::new(subject)),
         }));
         self.requests.insert(
             id,

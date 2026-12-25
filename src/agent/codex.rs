@@ -5,6 +5,7 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     provider: Provider::Codex,
     executable: "codex",
     aliases: &[],
+    packaged_program: |_| false,
     label: "Codex",
     recognizes_script: |path| {
         matches!(
@@ -13,10 +14,7 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
         )
     },
     background_command: super::shared_background_command,
-    session_file_id: |stem| {
-        (stem.starts_with("rollout-") && stem.len() >= 36).then_some(())?;
-        stem.get(stem.len() - 36..)
-    },
+    session_file_id: |stem| Some(rollout_ids(stem)?.0),
     session_root: |launch, home| {
         Some(
             launch
@@ -222,49 +220,258 @@ pub fn apply_permission_mode(
     Ok(())
 }
 
+/// The IDs in a rollout's name, given without its extension: the thread's
+/// and, in one that Codex began when the person went back to an earlier
+/// message, the rollout's own. Such a rollout is named
+/// `rollout-<time>-<thread>_<rollout>`, any other `rollout-<time>-<thread>`.
+pub(crate) fn rollout_ids(stem: &str) -> Option<(&str, Option<&str>)> {
+    fn last_id(text: &str) -> Option<&str> {
+        text.get(text.len().checked_sub(36)?..)
+    }
+    let last = last_id(stem.strip_prefix("rollout-")?)?;
+    let thread = stem[..stem.len() - last.len()]
+        .strip_suffix('_')
+        .and_then(last_id)
+        .filter(|thread| uuid::Uuid::parse_str(thread).is_ok());
+    Some(match thread {
+        Some(thread) => (thread, Some(last)),
+        None => (last, None),
+    })
+}
+
 /// Directory entries a rollout search visits before giving up.
 #[cfg(any(feature = "ui", feature = "host"))]
 const ROLLOUT_SCAN: usize = 262_144;
 
-/// The one rollout recording thread `id` under a Codex home: Codex files each
-/// as `sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl`, dated locally. A
-/// time-ordered thread ID names its day, so the days around it are searched
-/// first; otherwise, or when they hold none, every day is. The home itself
-/// may be a link, as when it is kept with other configuration; links inside
-/// it are refused and the scan is bounded, so a damaged or hostile history
-/// cannot redirect or stall it.
+#[cfg(any(feature = "ui", feature = "host"))]
+const MISSING: &str = "The Codex thread's rollout is missing";
+
+/// Where Codex keeps, among other things, which rollout each thread is at.
+#[cfg(any(feature = "ui", feature = "host"))]
+const STATE_DB: &str = "state_5.sqlite";
+
+/// The rollout that thread `id` under a Codex home is at.
+///
+/// Codex files each as `sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl`, dated
+/// locally. When the person goes back to an earlier message it leaves that
+/// file as it was and goes on in a new one, filed on the day it did; its index
+/// says which one the thread is at.
+///
+/// Without it, every day is searched. An index that doesn't have the thread
+/// tells of no later rollout, so the days around the one that a time-ordered
+/// thread ID names are searched first. The home itself may be a link, as when
+/// it is kept with other configuration; links inside it are refused and the
+/// scan is bounded, so a damaged or hostile history cannot redirect or stall
+/// it.
 #[cfg(any(feature = "ui", feature = "host"))]
 pub fn rollout(home: &std::path::Path, id: &str) -> Result<PathBuf, String> {
-    let suffix = rollout_suffix(id)?;
-    let sessions = resolved_home(home)?.join("sessions");
+    check_thread_id(id)?;
+    let home = resolved_home(home)?;
+    let sessions = home.join("sessions");
     let mut budget = ROLLOUT_SCAN;
-    let mut found = Vec::new();
-    for day in creation_days(id) {
-        find_rollouts(&sessions.join(day), 1, &suffix, &mut budget, &mut found)?;
+    let named = |thread: &str, _: Option<&str>| thread == id;
+    match indexed_rollout(&home, id) {
+        Ok(Some(path)) if path.starts_with(&sessions) => return Ok(path),
+        // The thread is archived. Rollouts it left behind stay in the tree.
+        Ok(Some(_)) => return Err(MISSING.into()),
+        Ok(None) => {
+            let mut found = Vec::new();
+            for day in creation_days(id) {
+                find_rollouts(&sessions.join(day), 1, &named, &mut budget, &mut found)?;
+            }
+            if !found.is_empty() {
+                return current_rollout(found);
+            }
+        }
+        // The thread may have gone on in a rollout filed on any later day.
+        Err(error) => tracing::debug!(%error, "Codex's thread index does not help"),
     }
-    if !found.is_empty() {
-        return one_rollout(found);
-    }
     let mut found = Vec::new();
-    find_rollouts(&sessions, 4, &suffix, &mut budget, &mut found)?;
-    one_rollout(found)
+    find_rollouts(&sessions, 4, &named, &mut budget, &mut found)?;
+    current_rollout(found)
 }
 
 /// A rollout Codex archived, which it moves out of the dated tree into one
 /// flat directory.
 #[cfg(feature = "host")]
 pub fn archived_rollout(home: &std::path::Path, id: &str) -> Result<PathBuf, String> {
-    let suffix = rollout_suffix(id)?;
+    check_thread_id(id)?;
+    let home = resolved_home(home)?;
+    let archive = home.join("archived_sessions");
+    if let Ok(Some(path)) = indexed_rollout(&home, id)
+        && path.starts_with(&archive)
+    {
+        return Ok(path);
+    }
     let mut found = Vec::new();
     let mut budget = ROLLOUT_SCAN;
-    find_rollouts(
-        &resolved_home(home)?.join("archived_sessions"),
-        1,
-        &suffix,
-        &mut budget,
-        &mut found,
-    )?;
-    one_rollout(found)
+    let named = |thread: &str, _: Option<&str>| thread == id;
+    find_rollouts(&archive, 1, &named, &mut budget, &mut found)?;
+    current_rollout(found)
+}
+
+/// What a rollout's first record says of the conversation in it.
+#[cfg(feature = "host")]
+#[derive(Default, serde::Deserialize)]
+pub struct RolloutHead {
+    /// The thread, which stays the same in every rollout of it.
+    pub id: Option<String>,
+    history_mode: Option<String>,
+    pub(crate) history_base: Option<HistoryBase>,
+    subagent_history_start_ordinal: Option<u64>,
+}
+
+/// The rollout that holds what came before another's first record, and how
+/// much of it does. It may have gone on since, without the other.
+#[cfg(feature = "host")]
+#[derive(serde::Deserialize)]
+pub struct HistoryBase {
+    /// Codex's name for it is older than rollouts with an ID of their own.
+    #[serde(rename = "thread_id")]
+    pub rollout: String,
+    end_ordinal_exclusive: u64,
+    pub end_byte_offset: u64,
+}
+
+#[cfg(feature = "host")]
+impl RolloutHead {
+    /// Reads it from the start of a rollout. One that says nothing, as an
+    /// empty file does, leaves everything out.
+    pub fn read(rollout: impl std::io::Read) -> Self {
+        use std::io::BufRead as _;
+        const BYTES: u64 = 1024 * 1024;
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
+        enum Record {
+            SessionMeta(RolloutHead),
+        }
+        let mut line = Vec::new();
+        std::io::BufReader::new(rollout.take(BYTES))
+            .read_until(b'\n', &mut line)
+            .ok()
+            .and_then(|_| serde_json::from_slice::<Record>(&line).ok())
+            .map(|Record::SessionMeta(head)| head)
+            .unwrap_or_default()
+    }
+
+    /// Whether Codex records everything said in it as items, whose messages
+    /// are only what was said, beside the messages its model is given.
+    pub fn paginated(&self) -> bool {
+        self.history_mode.as_deref() == Some("paginated")
+    }
+
+    /// Where the conversation before this rollout is. What a subagent only
+    /// inherited for its model to know is not part of its own.
+    pub fn base(self) -> Option<HistoryBase> {
+        let own = self.subagent_history_start_ordinal.unwrap_or(0);
+        self.history_base
+            .filter(|base| base.end_byte_offset > 0 && base.end_ordinal_exclusive > own)
+    }
+}
+
+/// The rollout with the ID `id` that the one at `rollout` continues, wherever
+/// in the same Codex home it is.
+#[cfg(feature = "host")]
+pub fn base_rollout(rollout: &std::path::Path, id: &str) -> Result<PathBuf, String> {
+    check_thread_id(id)?;
+    let home = rollout
+        .ancestors()
+        .find(|directory| {
+            directory
+                .file_name()
+                .is_some_and(|name| name == "sessions" || name == "archived_sessions")
+        })
+        .and_then(std::path::Path::parent)
+        .ok_or(MISSING)?;
+    let sessions = home.join("sessions");
+    let mut budget = ROLLOUT_SCAN;
+    // The first rollout of a thread goes by the thread's ID.
+    let named = |thread: &str, own: Option<&str>| own.unwrap_or(thread) == id;
+    let mut found = Vec::new();
+    for day in creation_days(id) {
+        find_rollouts(&sessions.join(day), 1, &named, &mut budget, &mut found)?;
+    }
+    for (directory, depth) in [(home.join("archived_sessions"), 1), (sessions, 4)] {
+        if found.is_empty() {
+            find_rollouts(&directory, depth, &named, &mut budget, &mut found)?;
+        }
+    }
+    match <[PathBuf; 1]>::try_from(found) {
+        Ok([path]) => Ok(path),
+        Err(found) if found.is_empty() => Err(MISSING.into()),
+        Err(_) => Err("Codex has more than one rollout of that ID".into()),
+    }
+}
+
+/// The rollout Codex's index has thread `id` at, or nothing when it doesn't
+/// have the thread. It is an error when there is no index in the canonical
+/// `home`, as when Codex was told to keep it elsewhere, or when what it names
+/// is not a file of that thread's there.
+#[cfg(any(feature = "ui", feature = "host"))]
+fn indexed_rollout(home: &std::path::Path, id: &str) -> Result<Option<PathBuf>, String> {
+    use rusqlite::OptionalExtension as _;
+    let index = thread_index(home)?.ok_or("Codex keeps no thread index in its home")?;
+    let Some(path) = index
+        .query_row(
+            "SELECT rollout_path FROM threads WHERE id = ?1",
+            [id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    PathBuf::from(path)
+        .canonicalize()
+        .ok()
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension == "jsonl")
+                && ["sessions", "archived_sessions"]
+                    .iter()
+                    .any(|directory| path.starts_with(home.join(directory)))
+                && path
+                    .file_stem()
+                    .and_then(|stem| rollout_ids(stem.to_str()?))
+                    .is_some_and(|(thread, _)| thread == id)
+        })
+        .map(Some)
+        .ok_or_else(|| "Codex's thread index names no rollout of the thread".into())
+}
+
+/// Codex's thread index in the canonical `home`, opened to read, or nothing
+/// where Codex keeps none.
+#[cfg(any(feature = "ui", feature = "host"))]
+pub(crate) fn thread_index(home: &std::path::Path) -> Result<Option<rusqlite::Connection>, String> {
+    use rusqlite::{OpenFlags, config::DbConfig};
+    let regular_file = |name: &str| {
+        let path = home.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Ok(metadata) if metadata.is_file() => Ok(Some(path)),
+            Ok(_) => Err(format!("{} is not a regular file.", path.display())),
+            Err(error) => Err(error.to_string()),
+        }
+    };
+    let Some(path) = regular_file(STATE_DB)? else {
+        return Ok(None);
+    };
+    for suffix in ["-wal", "-shm", "-journal"] {
+        regular_file(&format!("{STATE_DB}{suffix}"))?;
+    }
+    let index = rusqlite::Connection::open_with_flags(
+        crate::secure_file::sqlite_path(&path),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|error| error.to_string())?;
+    index
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
+        .and_then(|_| index.busy_timeout(std::time::Duration::from_millis(500)))
+        .map_err(|error| error.to_string())?;
+    Ok(Some(index))
 }
 
 /// The Codex home with its links resolved, or a missing history when there
@@ -272,27 +479,33 @@ pub fn archived_rollout(home: &std::path::Path, id: &str) -> Result<PathBuf, Str
 #[cfg(any(feature = "ui", feature = "host"))]
 fn resolved_home(home: &std::path::Path) -> Result<PathBuf, String> {
     match home.canonicalize() {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Err("The Codex thread's rollout is missing".into())
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(MISSING.into()),
         result => result.map_err(|error| format!("The Codex history is unavailable: {error}")),
     }
 }
 
 #[cfg(any(feature = "ui", feature = "host"))]
-fn rollout_suffix(id: &str) -> Result<String, String> {
+fn check_thread_id(id: &str) -> Result<(), String> {
     if id.len() != 36 || uuid::Uuid::parse_str(id).is_err() {
         return Err("Codex thread ID is not an exact UUID".into());
     }
-    Ok(format!("-{id}.jsonl"))
+    Ok(())
 }
 
+/// Which of a thread's rollouts it is at: the newest, once Codex began
+/// another for it. Two that Codex never named so are not told apart.
 #[cfg(any(feature = "ui", feature = "host"))]
-fn one_rollout(found: Vec<PathBuf>) -> Result<PathBuf, String> {
-    match <[PathBuf; 1]>::try_from(found) {
-        Ok([path]) => Ok(path),
-        Err(found) if found.is_empty() => Err("The Codex thread's rollout is missing".into()),
-        Err(_) => Err("The Codex thread has more than one rollout".into()),
+fn current_rollout(mut found: Vec<PathBuf>) -> Result<PathBuf, String> {
+    found.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    let newest = found.pop().ok_or(MISSING)?;
+    let has_own_id = newest
+        .file_stem()
+        .and_then(|stem| rollout_ids(stem.to_str()?))
+        .is_some_and(|(_, rollout)| rollout.is_some());
+    if found.is_empty() || has_own_id {
+        Ok(newest)
+    } else {
+        Err("The Codex thread has more than one rollout".into())
     }
 }
 
@@ -325,7 +538,7 @@ fn creation_days(id: &str) -> Vec<String> {
 fn find_rollouts(
     root: &std::path::Path,
     depth: usize,
-    suffix: &str,
+    named: &dyn Fn(&str, Option<&str>) -> bool,
     budget: &mut usize,
     found: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
@@ -344,9 +557,14 @@ fn find_rollouts(
         *budget -= 1;
         let entry = entry.map_err(|error| error.to_string())?;
         let kind = entry.file_type().map_err(|error| error.to_string())?;
+        let name = entry.file_name();
         if kind.is_dir() {
-            find_rollouts(&entry.path(), depth - 1, suffix, budget, found)?;
-        } else if kind.is_file() && entry.file_name().to_string_lossy().ends_with(suffix) {
+            find_rollouts(&entry.path(), depth - 1, named, budget, found)?;
+        } else if kind.is_file()
+            && let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".jsonl"))
+            && let Some((thread, rollout)) = rollout_ids(stem)
+            && named(thread, rollout)
+        {
             found.push(entry.path());
         }
     }
@@ -419,5 +637,74 @@ mod tests {
                 .unwrap_err()
                 .contains("missing")
         );
+    }
+
+    #[test]
+    fn a_thread_taken_back_to_an_earlier_message_is_read_where_it_went_on() {
+        let id = "01a1b0ba-e200-7000-8000-000000000002";
+        let own = "01a1bf2d-9600-7000-8000-000000000003";
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().canonicalize().unwrap();
+        let file = |directory: &str, name: String| {
+            let directory = home.join(directory);
+            std::fs::create_dir_all(&directory).unwrap();
+            let path = directory.join(name);
+            std::fs::write(&path, "").unwrap();
+            path
+        };
+        let first = file(
+            "sessions/2026/11/06",
+            format!("rollout-2026-11-06T10-00-00-{id}.jsonl"),
+        );
+        // Days later, so not where a search by the thread's age begins.
+        let name = format!("rollout-2026-11-09T10-00-00-{id}_{own}.jsonl");
+        let later = file("sessions/2026/11/09", name.clone());
+        assert_eq!(rollout_ids("rollout-other"), None);
+        for (path, rollout) in [(&first, None), (&later, Some(own))] {
+            let stem = path.file_stem().unwrap().to_str().unwrap();
+            assert_eq!(rollout_ids(stem), Some((id, rollout)));
+            assert_eq!(Provider::Codex.session_file_id(path).as_deref(), Some(id));
+        }
+
+        // Codex may keep its index elsewhere.
+        assert_eq!(rollout(&home, id).unwrap(), later);
+        std::fs::write(home.join(STATE_DB), "").unwrap();
+        let index = rusqlite::Connection::open(home.join(STATE_DB)).unwrap();
+        // An index that can't be asked leaves the files' names to say.
+        assert_eq!(rollout(&home, id).unwrap(), later);
+        index
+            .execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL)")
+            .unwrap();
+        let point = |path: &std::path::Path| {
+            index
+                .execute(
+                    "INSERT OR REPLACE INTO threads VALUES (?1, ?2)",
+                    [id, path.to_str().unwrap()],
+                )
+                .unwrap();
+        };
+        point(&later);
+        assert_eq!(rollout(&home, id).unwrap(), later);
+        point(&first);
+        assert_eq!(rollout(&home, id).unwrap(), first);
+        // It is not followed out of the history, nor to another thread.
+        let outside = file("elsewhere", name.clone());
+        point(&outside);
+        assert_eq!(rollout(&home, id).unwrap(), later);
+        let other = file(
+            "sessions/2026/11/09",
+            format!("rollout-2026-11-09T10-00-00-{own}.jsonl"),
+        );
+        point(&other);
+        assert_eq!(rollout(&home, id).unwrap(), later);
+        // One the index doesn't have is found by its name.
+        assert_eq!(rollout(&home, own).unwrap(), other);
+
+        // Archiving moves only the rollout the thread is at.
+        std::fs::remove_file(&later).unwrap();
+        let archived = file("archived_sessions", name);
+        point(&archived);
+        assert!(rollout(&home, id).unwrap_err().contains("missing"));
+        assert_eq!(archived_rollout(&home, id).unwrap(), archived);
     }
 }

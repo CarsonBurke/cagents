@@ -1012,6 +1012,37 @@ pub(super) fn press_named<'a>(
     Some(messages)
 }
 
+/// A file that isn't opened over another says what that one still needs, for
+/// as long as it does.
+#[test]
+fn a_file_kept_open_says_what_it_waits_for() {
+    use crate::repository_widget::RepositoryRuntime;
+
+    let card = crate::model::CardId::new();
+    let (mut state, _) = state();
+    open_with(
+        &mut state,
+        loaded(vec![entry("a.rs", ChangeKind::Modified)], vec![]),
+    );
+    drop(state.take_effects());
+    let (mut runtime, saved) = RepositoryRuntime::post_persist_failure_fixture(card);
+    let _ = state.apply_action(card, Action::SelectFile(path("a.rs")), &mut runtime);
+    assert_eq!(state.notice.as_deref(), Some(EDITS_SAVING));
+    drop(runtime.update(saved));
+    drop(state.changes_read(&runtime));
+    assert_eq!(state.notice.as_deref(), Some(SAVE_UNCONFIRMED));
+
+    drop(state.changes_read(&RepositoryRuntime::dirty_fixture(card)));
+    assert_eq!(state.notice.as_deref(), Some(UNSAVED_EDITS));
+    let (saved, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "saved\n");
+    drop(state.changes_read(&saved));
+    assert_eq!(state.notice, None);
+
+    state.notice = Some("Comment posted to GitHub.".into());
+    drop(state.changes_read(&saved));
+    assert!(state.notice.is_some(), "it is about something else");
+}
+
 /// Every read that fails says why and offers Try again that repeats
 /// that read, except while GitHub's pacing holds reads, which resume on
 /// their own; a review read again successfully drops the failure.
@@ -1837,6 +1868,28 @@ fn repository_search_adds_to_local_matches_and_clearing_keeps_loaded_depth() {
     state.browser_viewport.scroll_to(300.0);
     drop(state.update(Action::BrowserQuery("  ".into())));
     assert_eq!(state.browser_viewport.offset(), 300.0);
+}
+
+#[test]
+fn a_pull_request_search_with_text_can_be_cleared_in_its_field() {
+    use crate::ui_controls::accessibility_probe::press_field_end;
+    let (mut state, _) = state();
+    drop(state.set_source(Some(ReviewSource {
+        repository: target(1).repository,
+        worktree: "/repo".into(),
+    })));
+    let press = |state: &State, modal_open: bool| {
+        press_field_end(|| state.browser(modal_open), "Search title, #123, @author")
+    };
+    assert!(press(&state, false).is_empty(), "there is nothing to clear");
+
+    drop(state.update(Action::BrowserQuery("login".into())));
+    assert!(press(&state, true).is_empty());
+    let pressed = press(&state, false);
+    assert!(
+        matches!(pressed.as_slice(), [Action::BrowserQuery(query)] if query.is_empty()),
+        "{pressed:?}"
+    );
 }
 
 #[test]
@@ -3909,7 +3962,7 @@ fn going_on_from_a_half_written_comment_leads_back_to_it() {
         Action::Discussion(Discussion::Reanchored {
             generation: state.generation,
             composer_revision: state.discussion.composer_revision(),
-            context: state.context.clone().unwrap(),
+            context: Box::new(state.context.clone().unwrap()),
             result: Ok(discussion::Anchor {
                 path: "c.rs".into(),
                 side: crate::github::ReviewDiffSide::Right,

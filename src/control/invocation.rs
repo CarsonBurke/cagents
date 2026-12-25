@@ -128,8 +128,8 @@ pub(crate) fn coordination(argv: &[String], stdin: Text) -> Option<Kind> {
                 directory: directory
                     .map(|directory| directory.display().to_string())
                     .unwrap_or_default(),
-                channel,
-                placement: channel.map(crate::agent_execution::Placement::Channel),
+                channel: known(channel.as_ref()),
+                placement: known(channel.as_ref()).map(crate::agent_execution::Placement::Channel),
                 waits: wait.wait,
             }),
             AgentCommand::Send {
@@ -450,6 +450,14 @@ fn arrived(output: &str) -> Vec<crate::chat::coordination::Received> {
         })
 }
 
+/// The channel an ID names. A title's is known once the reply says it.
+fn known(channel: Option<&Handle<crate::model::ChannelId>>) -> Option<crate::model::ChannelId> {
+    match channel? {
+        Handle::Id(id) => Some(*id),
+        Handle::Named(_) => None,
+    }
+}
+
 /// The leading subcommand words of `argv`, such as `terminal list`. It reads
 /// the commands [`parse_cli`] built parsing the same `argv`.
 fn subcommand_path(argv: &[String]) -> String {
@@ -740,6 +748,14 @@ mod tests {
         assert_eq!(spawn.channel, Some(channel));
         assert_eq!(spawn.model, "gpt-6-luna");
         assert!(spawn.provider.is_empty());
+
+        // Only the reply says which channel a title named.
+        let Kind::Spawn(named) =
+            parse("cagents agent spawn --channel research Review", None).unwrap()
+        else {
+            panic!()
+        };
+        assert!(named.channel.is_none() && named.placement.is_none());
     }
 
     #[test]

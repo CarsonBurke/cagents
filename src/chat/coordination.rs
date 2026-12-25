@@ -475,7 +475,10 @@ impl Coordination {
     /// One of several invocations stands as its own output says, rather than
     /// as the command's end does: one that confirmed itself went through
     /// though a later one failed, and one a later invocation followed has
-    /// ended though the command still runs.
+    /// ended though the command still runs. A message that confirmed itself
+    /// also went though it was the only one, and the command failed or was
+    /// stopped at what came after it. One that waits for the run it began
+    /// has only gone through once that run succeeded.
     pub fn status(&self, reported: ToolStatus) -> ToolStatus {
         let outcome = &self.outcome;
         let confirmed = outcome.receipt.is_some()
@@ -488,6 +491,11 @@ impl Coordination {
         let unanswered = matches!(&self.kind, Kind::Message(message) if message.waits)
             && outcome.receipt.is_some()
             && outcome.messages.is_empty();
+        let unfinished = matches!(&self.kind, Kind::Message(message) if message.waits)
+            && outcome
+                .run
+                .as_ref()
+                .is_some_and(|run| run.state != Some(crate::agent_execution::State::Succeeded));
         let reported = match self.sequence.as_ref().map(|sequenced| sequenced.progress) {
             Some(_) if unanswered => ToolStatus::Failed,
             Some(_) if confirmed => ToolStatus::Succeeded,
@@ -496,6 +504,15 @@ impl Coordination {
                     reported,
                     ToolStatus::Running | ToolStatus::Failed | ToolStatus::Stopped
                 ) =>
+            {
+                ToolStatus::Succeeded
+            }
+            None if self.cli
+                && confirmed
+                && !unanswered
+                && !unfinished
+                && matches!(self.kind, Kind::Message(_))
+                && matches!(reported, ToolStatus::Failed | ToolStatus::Stopped) =>
             {
                 ToolStatus::Succeeded
             }
@@ -2087,6 +2104,60 @@ mod tests {
         // Waiting failed; delivery itself was confirmed, just as in human output.
         assert_eq!(sent.status(ToolStatus::Succeeded), ToolStatus::Succeeded);
         assert_eq!(sent.status(ToolStatus::Failed), ToolStatus::Failed);
+    }
+
+    #[test]
+    fn a_message_that_went_was_sent_though_its_command_was_cut_short() {
+        let sent =
+            "Sent 45d4828a to session 95fcd1b9; it arrives as soon as that conversation is idle\n";
+        let accepted = "Accepted agent 1a2b3c4d run 5e6f7a8b\n";
+        for (line, output, went) in [
+            ("cagents send 95fcd1b9 hi && sleep 300", sent, true),
+            (
+                "cagents agent send 1a2b3c4d Continue && sleep 300",
+                accepted,
+                true,
+            ),
+            ("cagents send 95fcd1b9 hi && sleep 300", "", false),
+            // How a launch went is its agent's to say.
+            ("cagents agent spawn Review && sleep 300", accepted, false),
+        ] {
+            let step = cli(line, output).unwrap();
+            for ended in [ToolStatus::Failed, ToolStatus::Stopped] {
+                let stands = if went { ToolStatus::Succeeded } else { ended };
+                assert_eq!(step.status(ended), stands, "{line}: {output}");
+            }
+            assert_eq!(step.status(ToolStatus::Running), ToolStatus::Running);
+        }
+    }
+
+    /// A prompt that waits prints how its run stood, and no receipt.
+    #[test]
+    fn a_prompt_that_waits_stands_as_its_run_does() {
+        for (output, finished) in [
+            ("Accepted agent 1a2b3c4d run 5e6f7a8b\n", false),
+            (
+                "agent 1a2b3c4d (codex) run 5e6f7a8b Running (wait timed out)\n",
+                false,
+            ),
+            ("agent 1a2b3c4d (codex) run 5e6f7a8b Failed\n", false),
+            (
+                "agent 1a2b3c4d (codex) run 5e6f7a8b Succeeded\n\nDone\n",
+                true,
+            ),
+        ] {
+            let step = cli("cagents agent send 1a2b3c4d --wait Continue", output).unwrap();
+            assert!(matches!(&step.kind, Kind::Message(message) if message.waits));
+            assert!(step.outcome.run.is_some(), "{output}");
+            for ended in [ToolStatus::Failed, ToolStatus::Stopped] {
+                let stands = if finished {
+                    ToolStatus::Succeeded
+                } else {
+                    ended
+                };
+                assert_eq!(step.status(ended), stands, "{output}");
+            }
+        }
     }
 
     #[test]

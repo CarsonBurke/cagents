@@ -10,8 +10,9 @@ pub struct SessionsArgs {
     /// List only the open project with this name, or containing this path.
     #[arg(long, conflicts_with = "channel")]
     pub project: Option<PathBuf>,
-    /// List what is in this channel, or in yours when no UUID is given, with
-    /// how recently each was active. Includes chats whose agent exited.
+    /// List what is in this channel, by its title, its ID or at least four
+    /// characters of that, or in yours when none is given, with how recently
+    /// each was active. Includes chats whose agent exited.
     #[arg(long, value_name = "CHANNEL", num_args = 0..=1, default_missing_value = "")]
     pub channel: Option<String>,
     /// Show at most this many, those that need attention first, or
