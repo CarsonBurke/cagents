@@ -1524,6 +1524,35 @@ fn a_conversation_carried_on_elsewhere_is_not_asked_after_a_reboot() {
     assert_eq!(chat.prompts().len(), 1);
 }
 
+/// The provider read what its background work came to before it ended. Opened
+/// again, its conversation shows that as the last turn, which nobody sent.
+#[test]
+fn a_turn_the_provider_began_leaves_the_stopped_one_to_go_on_after_a_reboot() {
+    if isolated("host::agent_execution::continuation::tests::a_turn_the_provider_began_leaves_the_stopped_one_to_go_on_after_a_reboot").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    let stopped = chat.wait().unwrap().point.unwrap();
+    let path = chat.history(&chat.accounts.default);
+    let own = uuid::Uuid::new_v4().to_string();
+    let read = serde_json::json!({
+        "type": "user", "sessionId": path.file_stem().unwrap().to_str().unwrap(),
+        "uuid": own, "parentUuid": stopped.turn(),
+        "timestamp": "2026-11-01T00:00:01.000Z",
+        "origin": {"kind": "task-notification"},
+        "message": {"role": "user", "content": "<task-notification><task-id>agent-1</task-id><status>completed</status><summary>Agent finished</summary><result>Done</result></task-notification>"},
+    });
+    let saved = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{saved}{read}\n")).unwrap();
+    chat.account_is_back();
+    chat.assert_goes_on_where_it_is();
+    let snapshot = chat.handle(chat.running()[0].0).snapshot(None).unwrap();
+    assert!(
+        snapshot.items.iter().any(|item| item.id.starts_with(&own)),
+        "the conversation shows the provider's own turn"
+    );
+}
+
 /// Claude may never have saved the message the limit refused. The last turn in
 /// the file is then an older one, which is not someone having gone on.
 #[test]
@@ -1800,6 +1829,34 @@ fn a_move_waits_for_a_subagent_that_still_works() {
     });
     // It looks again within seconds.
     chat.assert_moved();
+}
+
+/// Nobody went on with the conversation when its provider began a turn to read
+/// what its subagent came to.
+#[test]
+fn a_turn_the_provider_begins_by_itself_leaves_the_stopped_one_to_go_on() {
+    if isolated("host::agent_execution::continuation::tests::a_turn_the_provider_begins_by_itself_leaves_the_stopped_one_to_go_on").is_some() {
+        return;
+    }
+    let chat = Limited::new();
+    std::fs::write(chat.root.join("reads-reports"), "").unwrap();
+    chat.hold(true);
+    chat.run_out_with("USAGE_LIMIT LIMIT_BEHIND_SUBAGENT");
+    let handle = chat.handle(chat.chat.id);
+    std::fs::write(chat.root.join("subagent-release"), "").unwrap();
+    eventually("the stop being saved", || {
+        chat.scan();
+        chat.wait().is_some()
+    });
+    let stopped = handle.turn_generation();
+    std::fs::write(chat.root.join("report-turn"), "").unwrap();
+    eventually("the provider's own turn ending", || {
+        handle.turn_generation() > stopped && handle.is_idle() && handle.finished_at().is_some()
+    });
+    chat.scan();
+    assert!(chat.wait().is_some(), "it still goes on");
+    chat.hold(false);
+    chat.assert_goes_on_where_it_is();
 }
 
 /// A first turn can be seen to run out before it confirms its conversation.

@@ -208,6 +208,92 @@ pub(super) fn close_project(
     Ok(())
 }
 
+/// Ends every run under way for `why`, once what a damaged registry said of
+/// some is lost: which of them already ran can't be told any more. With
+/// `pause`, what started them is lost as well, so each automation waits for
+/// the person to turn it on again, from then on. Each is left as one they can
+/// turn on, edit and remove.
+pub(super) fn end_after_damage(
+    tx: &Transaction<'_>,
+    why: &str,
+    pause: bool,
+    now_ms: u64,
+) -> Result<(), String> {
+    // The state's column has it as JSON.
+    tx.execute(
+        "UPDATE automation_firings SET state = '\"interrupted\"', record = json_set(record,
+             '$.state', 'interrupted', '$.finished_ms', ?1, '$.diagnostic', ?2)
+         WHERE state IN ('\"prechecking\"', '\"accepted\"', '\"running\"', '\"waiting\"')",
+        params![now_ms, why],
+    )
+    .and_then(|_| {
+        tx.execute(
+            "UPDATE automation_firings
+                 SET record = json_set(record, '$.release_pending', json('false'))
+             WHERE json_extract(record, '$.release_pending') = 1",
+            [],
+        )
+    })
+    .map_err(|error| error.to_string())?;
+    let records = tx
+        .prepare("SELECT record FROM automations WHERE deleted_ms IS NULL")
+        .map_err(|error| error.to_string())?
+        .query_map([], |row| row.get::<_, String>(0))
+        .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+        .map_err(|error| error.to_string())?;
+    for record in records {
+        let mut automation: Automation = decode(&record)?;
+        automation.active_firing = None;
+        automation.also_active.clear();
+        // Only the run that did it, which is let go of, could lift it.
+        automation.blocked = None;
+        if let Some(agent) = automation.reuse_agent
+            && !row_exists(tx, "SELECT 1 FROM agents WHERE id=?1", [agent.to_string()])?
+        {
+            automation.reuse_agent = None;
+        }
+        if !row_exists(
+            tx,
+            "SELECT 1 FROM automation_revisions WHERE automation=?1 AND revision=?2",
+            params![automation.id.to_string(), automation.execution_revision],
+        )? {
+            tx.execute(
+                "INSERT INTO automation_revisions(automation,revision,definition,target_identity)
+                 VALUES(?1,?2,?3,?4)",
+                params![
+                    automation.id.to_string(),
+                    automation.execution_revision,
+                    encode(&automation.definition)?,
+                    encode(&TargetIdentity::from(automation.target_identity.clone()))?
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        let paused = pause && automation.enabled;
+        if paused {
+            automation.enabled = false;
+            automation.next = None;
+            automation.updated_ms = now_ms;
+        }
+        write_automation(tx, &automation)?;
+        if paused {
+            automation_merges::disarm(tx, automation.id)?;
+            automation_audit::record(tx, &automation, LifecycleCause::Disabled, None)?;
+        }
+    }
+    Ok(())
+}
+
+fn row_exists(
+    tx: &Transaction<'_>,
+    query: &str,
+    of: impl rusqlite::Params,
+) -> Result<bool, String> {
+    tx.prepare_cached(query)
+        .and_then(|mut statement| statement.exists(of))
+        .map_err(|error| error.to_string())
+}
+
 /// Whether an event in any project starts `automation`, such as one that
 /// answers the prompts of every project's agents, so it belongs to no single
 /// project.

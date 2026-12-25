@@ -592,11 +592,32 @@ fn parked_antigravity_reopens_the_confirmed_model_and_permission_mode() {
         },
         "Antigravity did not confirm its new model",
     );
+    // A window shows the conversation, and asks for nothing from here on.
+    let window = host.lock().unwrap().register_client(17);
+    let chat = |request| crate::host::chat::process(&host, 17, request).unwrap();
+    chat(ClientRequest::ChatAttach {
+        session: source.clone(),
+    });
+    chat(ClientRequest::ChatVisibility {
+        chat_id: source.id,
+        visible: true,
+    });
+    let read = |after_generation| match chat(ClientRequest::ChatRead {
+        chat_id: source.id,
+        after_generation,
+    }) {
+        ServerResponse::ChatSnapshot {
+            snapshot: Some(snapshot),
+            ..
+        } => snapshot,
+        other => panic!("the window was not given the whole conversation: {other:?}"),
+    };
     let process = handle.provider_process().unwrap();
     assert!(handle.supports_provider_retirement());
     retire_idle_provider(&handle);
     assert!(process.reaped());
     assert!(handle.provider_parked());
+    let paused = read(None);
 
     let (next, receipt) = prompt(
         &host,
@@ -612,6 +633,21 @@ fn parked_antigravity_reopens_the_confirmed_model_and_permission_mode() {
     .unwrap();
     assert_eq!(receipt, Start::Sent { resumed: true });
     assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
+    // The window follows the provider that the prompt woke, whose work is
+    // newer than what the window holds of the paused one.
+    let followed = read(Some(paused.generation));
+    assert!(!followed.exited);
+    assert!(followed.generation > paused.generation);
+    window.close_after_drain();
+    let mut told = false;
+    while let Some(outbound) = window.pop() {
+        if let crate::terminal_ipc::ServerMessage::ChatActivity { generation, .. } =
+            outbound.into_message()
+        {
+            told |= generation > paused.generation;
+        }
+    }
+    assert!(told, "the window did not hear that the agent works");
     let reopened = host.lock().unwrap().chats[&source.id].handle();
     assert_eq!(
         reopened.confirmed_session_id(),
