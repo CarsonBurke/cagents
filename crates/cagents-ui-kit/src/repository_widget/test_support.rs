@@ -79,6 +79,10 @@ pub fn finish_comparison(runtime: &mut RepositoryRuntime, before: &str, after: &
         new_label: "Head".into(),
     };
     runtime.set_diff_state(runtime.diff_basis.clone(), DiffState::ready(comparison));
+    if runtime.editable_working_diff() {
+        runtime.working_diff.applied = runtime.wanted_working_diff();
+        runtime.working_diff.error = None;
+    }
 }
 
 /// Answers the comparison `runtime` is waiting on with why it couldn't be
@@ -125,6 +129,15 @@ pub fn top_line(runtime: &RepositoryRuntime) -> Option<u32> {
 /// Which of the comparison's changes the reader is at, from zero.
 pub fn current_change(runtime: &RepositoryRuntime) -> usize {
     runtime.diff_change
+}
+
+/// The diff font size and laid-out row height currently applied to `runtime`.
+pub fn diff_font_and_row_height(runtime: &RepositoryRuntime) -> (f32, f32) {
+    let typography = runtime.diff_typography();
+    let row_height = runtime
+        .diff_layout()
+        .map_or(typography.line_height, |layout| layout.row_height());
+    (typography.size, row_height)
 }
 
 #[derive(Debug)]

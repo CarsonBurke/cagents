@@ -33,6 +33,18 @@ Pane membership has two writers:
   `chat_reader_held`) stay out too, so only the window they were written in
   sends them.
 
+Beside each window's `sessions.sqlite3` is a `carried.sqlite3`, with what the
+window's next process must show again whatever ends this one: an update, a crash
+or a kill. The window's store takes a whole snapshot, a second or so after a
+change; this file takes single values and has them within a tenth of a second.
+Each is JSON under a key (the window or a pane) and a facet (such as what is
+typed outside the chats). Each save of the window's store says, in the same
+commit, how many of these changes it has. So a value counts as missed once a
+version that doesn't keep the file, or the facet, has saved the window: then what
+the store has wins. Text that was never saved and gives way to other text
+this way stays in the file for 30 days. The rules for adding a facet are at the
+top of `crates/cagents-window-store/src/persistence/carried.rs`.
+
 The window's `cards` table carries the same descriptor the daemon's pane
 carries (`shared_kind` strips only browser scroll and the repository project),
 plus local presentation. Each window reconciles its copy against the daemon
@@ -77,7 +89,7 @@ every other window answers the pushed edit by reading that full model again.
 
 ### Runtime directory leaks (tmpfs, RAM-backed)
 
-- Retained Claude helpers publish a `.final` receipt with the full final
+- Chat helpers publish a `.final` receipt with the full final
   transcript snapshot (up to 34 MiB) and a small `.retired` receipt. Nothing
   removes either: `final_snapshot::remove` has no caller. 106 pairs held 58 MB.
 - A transcript cache directory with an actor journal is reclaimable only after
@@ -106,7 +118,7 @@ pane JSON, in `pending_chat_admissions`, and in `.final` receipts.
 | Closed-pane history (resume, reopen, identity fences) | daemon | yes | `workspace-model.sqlite3` |
 | Chat drafts and draft attachments | daemon | yes | `workspace-model.sqlite3` |
 | Feedback on candidates, what was typed for saved commands and commit messages, until sent (`unsent_text`) | window | no | window store |
-| Filed candidates, and what the person did with the Work board's items: comments, last look | daemon | yes | `candidates.sqlite3` |
+| Filed candidates, comments on the Work board's items, and when the person last looked at them | daemon | yes | `candidates.sqlite3` |
 | What every conversation used: counts by quarter of an hour, model, directory and account | daemon | yes | `usage.sqlite3` |
 | What was said in every conversation the providers keep, for searching | daemon | yes | `messages.sqlite3`, in the cache directory |
 | Which chats are at work, what stopped ones left unfinished, whose last turn failed, and which of those the person marked as done | daemon | yes | `chats.sqlite3` |
@@ -773,9 +785,38 @@ stores, so an old copy can never feed a later upgrade or seed.
 
 ## Compatibility and rollback
 
-- The daemon schema changes in stages 3 and 5 are new `user_version`s. The
-  daemon compares the store's whole layout with the one it expects, so an
-  older daemon refuses the migrated store outright. Restoring the pre-migration
+- `user_version` is the oldest schema that may use the store, not the newest
+  that did. From schema 73 on (0.2.20) a daemon needs everything it knows to be
+  there exactly as it knows it, and leaves alone what stands on other tables. A
+  release that only adds tables leaves the number as it is, and it and the
+  release before it take turns on one store, with nothing to convert.
+  `schema/additions.rs` lists the added tables and the rules for one:
+  - It refers to an earlier table only with `ON DELETE CASCADE` or `SET NULL`,
+    since an older daemon deletes rows there without knowing of it. No column,
+    index or trigger is added to an earlier table: older daemons refuse the
+    store, and on a `STRICT` table a new column also has SQLite check every row
+    (`ADD COLUMN` on `agent_runs` took 0.5 s with a cold cache, 6 s with ten
+    times the runs, where eight new tables take under a millisecond).
+  - A missing row means "not known". An older daemon adds none.
+  - A row about something an older daemon can change names the revision it is
+    about.
+  - A run or an agent that an older daemon would get wrong without the table has
+    a row in `holds`: its ID, and the name of the feature it needs. A daemon that
+    doesn't know that feature leaves the run in its agent's queue, where it can
+    be cancelled, and starts nothing behind it. It doesn't start the provider of
+    an agent marked itself either, but one that already runs goes on.
+  - `last_opened` names the build that opened the store last, so that one that
+    finds another there can look again at what may have changed since.
+  - `schema/published.txt` records every definition. A test refuses one that
+    changed or went, since the release before needs it.
+- Raise the number only for a step that changes, drops or rewrites what earlier
+  releases use, in the transaction of its first change. That takes the store from
+  every release that doesn't know the new number, so split it: one release stops
+  needing the old shape and accepts both numbers, and a later one makes the
+  change.
+- Up to schema 72 every change was a new number, and a daemon compares the
+  store's whole layout with the one it expects, so an older daemon refuses the
+  migrated store outright. Restoring the pre-migration
   backup is not a rollback: it discards every daemon write since, including
   native actor ownerships and retirements that running helpers depend on.
   Each schema stage therefore ships a converter back to the previous layout
@@ -851,6 +892,11 @@ stores, so an old copy can never feed a later upgrade or seed.
   with the reason and the prompt's text, up to 4,000 characters, where `within_lead` is
   set or the agent is an Antigravity one that is to start in the sandbox. Only
   the run's result says so.
+- Schema 73 changes nothing the store has. It says that tables may stand beside
+  the ones a daemon knows. The 73 → 72 step drops all of those, whichever release
+  added them, and ends what `holds` keeps waiting, with everything else that the
+  same agent has yet to begin: a prompt not yet sent as cancelled, with the
+  reason and its text, and a run waiting to go on after an update as interrupted.
 - An added field needs no step: a reader skips it. An automation's
   `account_chosen`, whether someone chose the account it names, is absent from
   definitions saved before it was kept, and an older daemon drops it from those
@@ -864,6 +910,19 @@ stores, so an old copy can never feed a later upgrade or seed.
   `chat::Request::subject` is stored only in JSON (settled permission prompts,
   final chat snapshots), and its `Command::RevisePlan` is never stored, so 325
   reads a store 326 wrote.
+- What agents with Full approvals write in `candidates.sqlite3` needs no step
+  either; that store stays at version 1. `candidate_feedback_agents` holds the
+  lineage and session of the agent that sent a feedback event, and
+  `item_comments.by_session` the session whose words a comment has. Without
+  them, both are the person's. A daemon from before them ignores both, so after
+  going back a release:
+  - An agent's feedback reads as the person's. Where it didn't arrive, the app
+    offers "Try again", which posts the agent's words as the person's own prompt.
+  - A comment of an agent's that is reworded keeps that agent's session. It
+    isn't shown there, but the comment reads as the agent's again after the
+    next update, with words the person wrote.
+  - A steward queue item's `queued_by`, in its JSON, is skipped, and dropped
+    when a waiting item is marked again. The item then reads as the person's.
 - The wire changes (scope revisions on edits, `ReadWorkspaceView`, draft
   edits) bump `PROTOCOL_VERSION`. Window and daemon versions are a matched set,
   so the in-app update performs a full daemon upgrade, with its existing

@@ -312,19 +312,32 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         self.git_read(worktree, Self::status_arguments(untracked))
     }
 
+    /// Like [`Self::status_command`], but asks Git for `--untracked-files=normal`
+    /// so untracked directories are reported once instead of walked file by file.
+    pub fn status_summary_command(&self, worktree: &Path) -> CommandSpec {
+        self.git_read(
+            worktree,
+            Self::status_arguments_with("--untracked-files=normal"),
+        )
+    }
+
     pub(super) fn status_arguments(untracked: bool) -> [&'static str; 6] {
+        // Every untracked file individually, not just the directory
+        // that contains them: staging and discarding act on files.
+        Self::status_arguments_with(if untracked {
+            "--untracked-files=all"
+        } else {
+            "--untracked-files=no"
+        })
+    }
+
+    fn status_arguments_with(untracked: &'static str) -> [&'static str; 6] {
         [
             "status",
             "--porcelain=v2",
             "--branch",
             "--ahead-behind",
-            // Every untracked file individually, not just the directory
-            // that contains them: staging and discarding act on files.
-            if untracked {
-                "--untracked-files=all"
-            } else {
-                "--untracked-files=no"
-            },
+            untracked,
             "-z",
         ]
     }
@@ -967,6 +980,36 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             .map(|(status, _)| status)
     }
 
+    /// Reads a checkout's head, upstream comparison, tracked changes, and
+    /// untracked files without descending into untracked directories
+    /// (`--untracked-files=normal`). Clears per-path `entries` since only
+    /// summary counts are kept, and falls back to tracked changes only when
+    /// even the collapsed untracked listing exceeds the output bound.
+    pub fn status_summary(
+        &self,
+        worktree: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<StatusSnapshot, RepositoryError> {
+        let mut status = match self.run_status_command(
+            worktree,
+            self.status_summary_command(worktree),
+            false,
+            cancellation,
+        ) {
+            Ok((status, _)) => status,
+            Err(RepositoryError::Process(failure))
+                if failure.kind == ProcessFailureKind::OutputLimit =>
+            {
+                let mut status = self.status_with_untracked(worktree, false, cancellation)?;
+                status.untracked_overflow = true;
+                status
+            }
+            Err(error) => return Err(error),
+        };
+        status.entries.clear();
+        Ok(status)
+    }
+
     /// [`Self::status_with_untracked`] with the raw output it parsed.
     pub(super) fn status_with_output(
         &self,
@@ -974,18 +1017,29 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         untracked: bool,
         cancellation: &CancellationToken,
     ) -> Result<(StatusSnapshot, Vec<u8>), RepositoryError> {
-        let (command, copy) = self.through_private_index(
+        self.run_status_command(
             worktree,
             self.status_command_with_untracked(worktree, untracked),
-            true,
-        );
+            !untracked,
+            cancellation,
+        )
+    }
+
+    fn run_status_command(
+        &self,
+        worktree: &Path,
+        command: CommandSpec,
+        untracked_omitted: bool,
+        cancellation: &CancellationToken,
+    ) -> Result<(StatusSnapshot, Vec<u8>), RepositoryError> {
+        let (command, copy) = self.through_private_index(worktree, command, true);
         let output = self.run_checked(&command, cancellation);
         drop(copy);
         let output = output?;
         let parsed = parse_status(&output.stdout);
         match parsed {
             Ok(mut status) => {
-                status.untracked_omitted = !untracked;
+                status.untracked_omitted = untracked_omitted;
                 Ok((status, output.stdout))
             }
             Err(error) => Err(RepositoryError::InvalidGitOutput {
@@ -4573,12 +4627,8 @@ fn here_and_brief(command: CommandSpec) -> CommandSpec {
 }
 
 fn empty_repository_base_error(remotes: &[RemoteRecord]) -> ValidationError {
-    let remote = remotes
-        .iter()
-        .find(|remote| remote.name == "origin")
-        .or_else(|| remotes.first());
-    match remote {
+    match preferred_remote(remotes) {
         None => ValidationError::NoCommits,
-        Some(remote) => ValidationError::NothingFetched(remote.name.clone()),
+        Some(remote) => ValidationError::NothingFetched(remote.to_owned()),
     }
 }

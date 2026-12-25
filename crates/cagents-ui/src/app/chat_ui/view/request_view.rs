@@ -18,6 +18,10 @@ use crate::text_selection::document::CLEARS_SELECTION;
 /// values line up beside them.
 const DETAIL_LABEL: f32 = 96.0;
 
+/// Minimum width reserved for an unshown-change warning beside its button
+/// before the button moves beneath it.
+const UNSHOWN_MIN_LABEL_WIDTH: f32 = 160.0;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::app::chat_ui) enum RequestSurface {
     Transcript,
@@ -636,18 +640,21 @@ impl<'a> RequestCard<'a> {
             return Some(says.into());
         }
         Some(
-            widget::row::with_children(vec![
-                says.into(),
-                crate::ui_controls::button::secondary(if card.opened {
+            crate::ui_controls::labeled_controls(
+                says,
+                [crate::ui_controls::button::secondary(if card.opened {
                     "Open again"
                 } else {
                     "Open the change"
                 })
                 .on_press(action(Action::OpenRequestWhole(self.target, card.serial)))
-                .into(),
-            ])
-            .spacing(step::GAP_S)
-            .align_y(Alignment::Center)
+                .into()],
+            )
+            .min_label(UNSHOWN_MIN_LABEL_WIDTH)
+            .label_gap(step::GAP_S)
+            .stacked_gap(space::XS)
+            .stacked_align(iced::alignment::Horizontal::Left)
+            .stack_if_shorter()
             .into(),
         )
     }
@@ -784,15 +791,23 @@ impl<'a> RequestCard<'a> {
             );
         }
         let with_keys = self.card_with_keys();
+        let submit = submit_answer(request).map(|choice| choice.id.as_str());
+        let requires_answers = requires_all_answers(request);
+        let submittable = question_submittable(request, self.answers);
         let mut controls: Vec<Element<'a, Message>> = ordered
             .into_iter()
             .map(|choice| {
-                let control = if main == Some(&choice.id) {
+                let is_submit = submit == Some(choice.id.as_str());
+                let incomplete = is_submit && !submittable;
+                let mut control = if main == Some(&choice.id) {
                     crate::ui_controls::button::primary(choice.label.as_str())
                 } else {
                     crate::ui_controls::button::secondary(choice.label.as_str())
                 }
-                .on_press_maybe(self.answerable().then(|| self.answer(choice)));
+                .on_press_maybe((self.answerable() && !incomplete).then(|| self.answer(choice)));
+                if is_submit && requires_answers && self.answerable() {
+                    control = control.disabled_reason(incomplete_answer_reason(request));
+                }
                 // Custom IDs retain state globally in iced. The transcript
                 // and popup render the same answers simultaneously, so each
                 // names its own.
@@ -2039,5 +2054,233 @@ mod tests {
         assert_eq!(described(false), [vec![refuses], vec![]]);
         let closes = "Escape: close the note".to_owned();
         assert_eq!(described(true), [vec![closes.clone()], vec![closes]]);
+    }
+
+    #[test]
+    fn a_claude_question_disables_submit_until_every_field_is_answered() {
+        use iced_accessibility::accesskit::Role;
+
+        let button_state = |request: &chat::Request, answers: &Answers, label: &str| {
+            let cards = cards(request);
+            let renderer = crate::app::tests::headless_renderer();
+            let mut element = on(&cards, answers).view();
+            let (tree, node) = laid_out(&mut element, &renderer, PANE);
+            let nodes = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            let button = a11y_nodes(&nodes)
+                .find(|node| {
+                    node.node().role() == Role::Button && node.node().label() == Some(label)
+                })
+                .unwrap_or_else(|| panic!("missing button {label}"));
+            (
+                button.node().is_disabled(),
+                button.node().description().map(str::to_owned),
+            )
+        };
+
+        let question_field = |text: &str, header: &str, choices_only: bool| chat::Field {
+            id: text.into(),
+            label: header.into(),
+            description: text.into(),
+            choices: vec![
+                choice("Token bucket", "Token bucket", "Allows bursts"),
+                choice("Sliding window", "Sliding window", "Smooth cap"),
+            ],
+            multiple: false,
+            secret: false,
+            initial: String::new(),
+            choices_only,
+        };
+
+        let single = chat::Request {
+            kind: chat::RequestKind::Question,
+            id: "ask".into(),
+            title: "Claude question".into(),
+            description: chat::CLAUDE_SINGLE_QUESTION_WAITING.into(),
+            fields: vec![question_field("Which algorithm?", "Algorithm", false)],
+            actions: vec![
+                choice("allow", "Submit answer", ""),
+                choice("deny", "Skip question", ""),
+            ],
+            subject: None,
+        };
+
+        // Nothing selected or typed: Submit is disabled with an explanation,
+        // while Skip stays enabled.
+        let empty = Answers::new();
+        assert_eq!(
+            button_state(&single, &empty, "Submit answer"),
+            (true, Some("Choose or type an answer first".to_owned()))
+        );
+        assert_eq!(
+            button_state(&single, &empty, "Skip question"),
+            (false, None)
+        );
+
+        // Whitespace-only text still does not enable Submit.
+        let mut blank_typed = Answers::new();
+        blank_typed.insert(
+            ("ask".into(), "Which algorithm?".into()),
+            FieldValue {
+                chosen: Vec::new(),
+                typed: "   ".into(),
+            },
+        );
+        assert_eq!(
+            button_state(&single, &blank_typed, "Submit answer"),
+            (true, Some("Choose or type an answer first".to_owned()))
+        );
+
+        // Selecting an option enables Submit and clears the disabled reason.
+        let mut chosen = Answers::new();
+        chosen.insert(
+            ("ask".into(), "Which algorithm?".into()),
+            FieldValue {
+                chosen: vec!["Token bucket".into()],
+                typed: String::new(),
+            },
+        );
+        assert_eq!(
+            button_state(&single, &chosen, "Submit answer"),
+            (false, None)
+        );
+
+        // Typing a non-blank answer also enables Submit.
+        let mut typed = Answers::new();
+        typed.insert(
+            ("ask".into(), "Which algorithm?".into()),
+            FieldValue {
+                chosen: Vec::new(),
+                typed: "Leaky bucket".into(),
+            },
+        );
+        assert_eq!(
+            button_state(&single, &typed, "Submit answer"),
+            (false, None)
+        );
+
+        // Choices-only single question uses the choice-only reason.
+        let choices_only = chat::Request {
+            fields: vec![question_field("Which algorithm?", "Algorithm", true)],
+            ..single.clone()
+        };
+        assert_eq!(
+            button_state(&choices_only, &empty, "Submit answer"),
+            (true, Some("Choose an answer first".to_owned()))
+        );
+
+        // Multi-question prompt requires every field to be answered.
+        let many = chat::Request {
+            title: "Claude questions".into(),
+            description: chat::CLAUDE_QUESTION_WAITING.into(),
+            fields: vec![
+                question_field("Which algorithm?", "Algorithm", false),
+                question_field("Which store?", "Store", false),
+            ],
+            actions: vec![
+                choice("allow", "Submit answers", ""),
+                choice("deny", "Skip questions", ""),
+            ],
+            ..single.clone()
+        };
+        assert_eq!(
+            button_state(&many, &chosen, "Submit answers"),
+            (true, Some("Answer every question first".to_owned()))
+        );
+        assert_eq!(
+            button_state(&many, &chosen, "Skip questions"),
+            (false, None)
+        );
+        let mut both = chosen;
+        both.insert(
+            ("ask".into(), "Which store?".into()),
+            FieldValue {
+                chosen: Vec::new(),
+                typed: "Redis".into(),
+            },
+        );
+        assert_eq!(button_state(&many, &both, "Submit answers"), (false, None));
+
+        // Non-QUESTION_WAITING forms (such as optional ACP elicitations) stay
+        // submittable even when fields are left blank.
+        let optional_form = chat::Request {
+            description: "Optional deployment notes.".into(),
+            ..single
+        };
+        assert_eq!(
+            button_state(&optional_form, &empty, "Submit answer"),
+            (false, None)
+        );
+    }
+
+    /// On a narrow request card, the unshown-change banner stacks its button
+    /// beneath the warning instead of squeezing the text; on a wide card, they
+    /// stay inline on one row.
+    #[test]
+    fn narrow_unshown_banner_stacks_button_instead_of_crushing_warning() {
+        let answers = Answers::new();
+        let mut request = asks(vec![too_large("a.rs"), too_large("b.rs")]);
+        request.subject.as_mut().unwrap().whole = Some("/state/change.diff".into());
+        let cards = cards(&request);
+        let card = cards.get("ask").unwrap();
+        let renderer = crate::app::tests::headless_renderer();
+        let lay_out = |width: f32| {
+            let mut element = on(&cards, &answers).unshown(card).expect("unshown banner");
+            laid_out(&mut element, &renderer, iced::Size::new(width, 2000.0)).1
+        };
+
+        // Narrow 236px card interior (260px pane minus card padding).
+        let narrow = lay_out(236.0);
+        let [narrow_says, narrow_button] = narrow.children() else {
+            panic!("expected warning and button: {narrow:?}");
+        };
+        let narrow_says = narrow_says.bounds();
+        let narrow_button = narrow_button.bounds();
+        assert!(
+            narrow_says.width >= 180.0 && narrow_says.height > 0.0,
+            "warning must stay legible at 236px: {narrow_says:?}"
+        );
+        assert!(
+            narrow_button.y >= narrow_says.y + narrow_says.height,
+            "button stacks beneath warning: says={narrow_says:?}, button={narrow_button:?}"
+        );
+        assert_eq!(narrow_button.x, 0.0);
+        assert!(
+            narrow_button.x + narrow_button.width <= 236.0 + 0.5,
+            "button stays within width: {narrow_button:?}"
+        );
+
+        // Wide 600px card interior: warning and button stay inline on one row.
+        let wide = lay_out(600.0);
+        let [wide_says, wide_button] = wide.children() else {
+            panic!("expected warning and button: {wide:?}");
+        };
+        let wide_says = wide_says.bounds();
+        let wide_button = wide_button.bounds();
+        assert!(
+            wide_says.width >= UNSHOWN_MIN_LABEL_WIDTH && wide_says.height > 0.0,
+            "{wide_says:?}"
+        );
+        assert!(
+            wide_button.x >= wide_says.x + wide_says.width,
+            "button sits beside warning: says={wide_says:?}, button={wide_button:?}"
+        );
+        assert!(
+            wide_button.x + wide_button.width <= 600.0 + 0.5,
+            "{wide_button:?}"
+        );
+        assert!(
+            (wide_says.center_y() - wide_button.center_y()).abs() < 0.5,
+            "wide row stays vertically centered: says={wide_says:?}, button={wide_button:?}"
+        );
+        assert!(
+            wide.size().height < narrow.size().height,
+            "wide single-row ({}) is shorter than narrow stacked ({})",
+            wide.size().height,
+            narrow.size().height
+        );
     }
 }

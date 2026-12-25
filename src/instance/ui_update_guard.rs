@@ -654,6 +654,37 @@ impl UiUpdateGuard {
         }
     }
 
+    /// Takes over the launch fence this process inherited, to finish an update
+    /// that the process holding the other copy began. That one waits for this
+    /// process and doesn't use its copy again.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_inherited(timeout: Duration) -> io::Result<Self> {
+        use std::os::fd::FromRawFd;
+
+        let deadline = Instant::now() + timeout;
+        // An earlier attempt may have released the fence to reopen windows
+        // before it ended. Locking a description that holds the lock is free.
+        // SAFETY: flock takes scalar values; a missing descriptor is EBADF.
+        while unsafe { libc::flock(INSTALL_GUARD_FD, libc::LOCK_EX | libc::LOCK_NB) } == -1 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::WouldBlock || Instant::now() >= deadline {
+                return Err(error);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        validate_install_fence(false)?;
+        let mut guard = Self::acquire_legacy(runtime_directory()?)?;
+        // SAFETY: the validated descriptor is this process's own copy, and
+        // nothing else here owns it.
+        guard.lock = Some(unsafe {
+            if libc::fcntl(INSTALL_GUARD_FD, libc::F_SETFD, libc::FD_CLOEXEC) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            OwnedLock::held(File::from_raw_fd(INSTALL_GUARD_FD))
+        });
+        Ok(guard)
+    }
+
     /// Wait on a fresh description for the installer or successor to release
     /// its inherited launch fence. A timed-out waiter owns no queued flock.
     #[cfg(target_os = "linux")]
@@ -1858,12 +1889,21 @@ pub(super) fn validate_install_fence(require_closed: bool) -> io::Result<()> {
     Ok(())
 }
 
-impl Drop for UiUpdateGuard {
-    fn drop(&mut self) {
-        for slot in &self.prepared {
-            if update_window(&self.runtime, slot, "update-cancel", Duration::from_secs(2)).is_ok() {
+impl UiUpdateGuard {
+    /// Has the windows that prepared to close stay open. One that is closing
+    /// already is gone once this returns.
+    pub(crate) fn cancel_prepared_windows(&mut self) {
+        for slot in std::mem::take(&mut self.prepared) {
+            if update_window(
+                &self.runtime,
+                &slot,
+                "update-cancel",
+                Duration::from_secs(2),
+            )
+            .is_ok()
+            {
                 // A UI that already accepted Commit must refuse cancellation.
-                self.closed.retain(|candidate| candidate != slot);
+                self.closed.retain(|candidate| *candidate != slot);
             }
         }
         // A committed close is already on its bounded LSP teardown path.
@@ -1877,6 +1917,12 @@ impl Drop for UiUpdateGuard {
         {
             std::thread::sleep(Duration::from_millis(25));
         }
+    }
+}
+
+impl Drop for UiUpdateGuard {
+    fn drop(&mut self) {
+        self.cancel_prepared_windows();
         let devices = crate::device::list().unwrap_or_default();
         let closed_devices: Vec<(String, Option<String>)> = self
             .closed

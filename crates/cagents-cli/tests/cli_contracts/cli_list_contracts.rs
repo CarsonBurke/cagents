@@ -916,6 +916,7 @@ impl PrivateHome {
             .env("XDG_CONFIG_HOME", root.join("config"))
             .env("XDG_DATA_HOME", root.join("data"))
             .env("XDG_CACHE_HOME", root.join("cache"))
+            .env_remove("COLUMNS")
             .timeout(Duration::from_secs(10))
             .output_limits(64 * 1024, 64 * 1024);
         if json {
@@ -954,6 +955,7 @@ fn accept(listener: &UnixListener, deadline: Instant) -> UnixStream {
 enum AcceptedWait {
     CodedError,
     Disconnect,
+    DisconnectThenFinish,
     WrongStatus,
     Running,
     QueuedInterrupt,
@@ -1198,6 +1200,16 @@ fn accepted_wait_output(
                         run_reads += 1;
                         match behavior {
                             AcceptedWait::Disconnect => break,
+                            AcceptedWait::DisconnectThenFinish if run_reads == 1 => break,
+                            AcceptedWait::DisconnectThenFinish => {
+                                let mut run = accepted.run.clone();
+                                run.state = State::Succeeded;
+                                run.finished_ms = Some(789);
+                                Reply::Status {
+                                    agent: accepted.agent.clone(),
+                                    run,
+                                }
+                            }
                             AcceptedWait::CodedError => {
                                 respond(
                                     &mut stream,
@@ -1305,15 +1317,29 @@ fn accepted_wait_errors_retain_original_receipts_without_resubmission() {
     }
 }
 
-/// The daemon may only be on its way back, and the work goes on without it.
+/// Losing the connection through the wait deadline reports a connection
+/// failure with the original acceptance receipt rather than a false exit-3
+/// timeout. Regaining the connection before the deadline reads the real
+/// finished state and succeeds.
 #[test]
-fn an_accepted_wait_that_loses_its_daemon_ends_at_its_own_timeout() {
+fn an_accepted_wait_that_loses_its_daemon_reports_connection_loss_or_recovers() {
     for spawn in [false, true] {
         let (output, acceptance) =
             accepted_wait_output(spawn, None, true, AcceptedWait::Disconnect);
-        assert_eq!(output.exit_code, Some(3));
+        assert_eq!(output.exit_code, Some(1));
+        assert!(output.stdout.is_empty());
+        let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["ok"], false);
+        assert_eq!(error["error"]["kind"], "connection");
+        assert_eq!(error["error"]["details"]["acceptance"], acceptance);
+
+        let (output, acceptance) =
+            accepted_wait_output(spawn, None, true, AcceptedWait::DisconnectThenFinish);
+        assert_eq!(output.exit_code, Some(0));
+        assert!(output.stderr.is_empty());
         let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(response["data"]["timed_out"], true);
+        assert_eq!(response["data"]["timed_out"], false);
+        assert_eq!(response["data"]["run"]["state"], "Succeeded");
         assert_eq!(response["data"]["run"]["id"], acceptance["run"]["id"]);
         assert_eq!(
             response["data"]["idempotency_key"],
@@ -1409,7 +1435,7 @@ fn standalone_lists_show_headers_or_explicit_empty_states_without_debug_values()
             Listing::Channels,
             "CHANNEL",
             "No channels",
-            "Fixture channel",
+            "/fixture    Fixture channel",
         ),
         (
             Listing::Automations,

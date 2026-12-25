@@ -5,9 +5,9 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::{
-    Registry, automation_chat_detached, decode, encode, keep_channel, open_launch, read_automation,
-    read_definition, read_firing, settle_item, steward_queue, still_current, work_target,
-    write_automation, write_firing,
+    Registry, agent_over_stored, automation_chat_detached, decode, keep_channel, open_launch,
+    read_automation, read_definition, read_firing, settle_item, steward_queue, still_current,
+    work_target, write_automation, write_firing,
 };
 use crate::{
     agent_execution::{Accepted, Agent, Origin, Run, State},
@@ -69,12 +69,16 @@ impl Registry {
     }
 
     /// The run of `firing`, where it waits for its scheduler to send it. One
-    /// that waits for its account goes on from the agent's queue instead.
+    /// that waits for its account goes on from the agent's queue instead, and
+    /// one that waits for a later version is that version's to send.
     pub(crate) fn unsent_automation_run(&self, firing: &Firing) -> Result<Option<Unsent>, String> {
         let Some(id) = firing.run else {
             return Ok(None);
         };
-        if !self.agent_run_is_queued(id)? || super::super::execution::run_was_held(&self.db, id)? {
+        if !self.agent_run_is_queued(id)?
+            || super::super::execution::run_was_held(&self.db, id)?
+            || self.agent_run_waits_for_newer(id)?
+        {
             return Ok(None);
         }
         let run = self.agent_run(id)?;
@@ -187,7 +191,7 @@ impl Registry {
         agent.spec.account = Some(on.account.clone());
         tx.execute(
             "UPDATE agents SET record=?2 WHERE id=?1",
-            params![agent.id.to_string(), encode(&agent)?],
+            params![agent.id.to_string(), agent_over_stored(&tx, &agent)?],
         )
         .map_err(|error| error.to_string())?;
         firing.account = Some(on.clone());
@@ -221,7 +225,7 @@ impl Registry {
         agent.console = None;
         tx.execute(
             "UPDATE agents SET record=?2,session_id=NULL WHERE id=?1",
-            params![agent.id.to_string(), encode(&agent)?],
+            params![agent.id.to_string(), agent_over_stored(&tx, &agent)?],
         )
         .map_err(|error| error.to_string())?;
         tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])

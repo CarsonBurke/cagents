@@ -9895,6 +9895,143 @@ fn an_antigravity_resume_restores_the_confirmed_mode_from_its_own_home() {
     assert_eq!(resume(&saved, &records, false), (true, None));
 }
 
+/// A mode change that waits on the turn, or is withdrawn, never hides that the
+/// turn is being stopped or waits on its background commands.
+#[test]
+fn a_mode_change_keeps_saying_what_the_turn_is_at() {
+    let data = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let launch = antigravity_launch(home.path(), &["--mode", "default"]);
+    let records = antigravity_records(data.path(), home.path());
+    let startup =
+        antigravity::startup_following_choice(&launch, Some(&records), false, false).unwrap();
+    let (_, mut acp) =
+        prepare_startup(&antigravity::PROFILE, &launch, startup, Some(records)).unwrap();
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Start the build and wait for it.");
+    let choose = |acp: &mut Acp, mode: &str| {
+        let step = acp
+            .command(Command::SetPermissionMode { mode: mode.into() })
+            .unwrap();
+        statuses(&step)
+            .into_iter()
+            .map(|(busy, detail)| (busy, detail.to_owned()))
+            .collect::<Vec<_>>()
+    };
+
+    // At plain work, the change says what it waits for.
+    let waits = choose(&mut acp, BYPASS);
+    assert!(
+        matches!(waits.as_slice(), [(true, detail)]
+            if detail.contains("Always proceed when this turn ends")),
+        "{waits:?}"
+    );
+    assert_eq!(
+        choose(&mut acp, "default"),
+        [(true, "Working".to_owned())],
+        "withdrawn"
+    );
+
+    for frame in [
+        json!({"sessionUpdate": "tool_call", "toolCallId": "build", "kind": "execute",
+            "title": "make release", "status": "in_progress"}),
+        json!({"sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "The build runs in the background."}}),
+        json!({"sessionUpdate": "usage_update", "used": 200, "size": 1048576}),
+    ] {
+        acp.receive(update(&session, frame)).unwrap();
+    }
+    let background = [(true, chat::WAITING_ON_BACKGROUND_WORK.to_owned())];
+    assert_eq!(choose(&mut acp, BYPASS), background);
+    assert_eq!(choose(&mut acp, "default"), background, "withdrawn");
+
+    acp.command(Command::Interrupt).unwrap();
+    let stopping = [(true, chat::TURN_STOPPING.to_owned())];
+    assert_eq!(choose(&mut acp, BYPASS), stopping);
+    assert_eq!(choose(&mut acp, "default"), stopping, "withdrawn");
+}
+
+/// A helper takes over what was decided here. Were it to decide again, an
+/// account that approves everything by then would lift this conversation's
+/// rules.
+#[test]
+fn an_adapter_made_from_what_was_prepared_decides_nothing_again() {
+    use crate::chat::protocol::{self, create_for_start, create_prepared};
+
+    let home = tempfile::tempdir().unwrap();
+    let launch = antigravity_launch(home.path(), &[]);
+    let account = |permission: &str| {
+        save_antigravity_settings(
+            home.path(),
+            &json!({"toolPermission": permission, "permissions": {"deny": ["command(example)"]}})
+                .to_string(),
+        );
+    };
+    let hand_over = |launch: &Launch, adapter: &dyn Adapter| {
+        let mut prepared = protocol::Prepared::of(launch, adapter).unwrap();
+        let sent = serde_json::to_vec(&prepared.acp).unwrap();
+        prepared.acp = serde_json::from_slice(&sent).unwrap();
+        prepared
+    };
+
+    account("strict");
+    let (spec, adapter) = create_for_start(&launch).unwrap();
+    let prepared = hand_over(&launch, adapter.as_ref());
+    account("always-proceed");
+    let (mut made, mut helper) = create_prepared(prepared.clone()).unwrap();
+    assert_eq!(made.arguments, spec.arguments);
+    assert!(!adapter.delegation_restrictions().is_empty());
+    assert_eq!(
+        helper.delegation_restrictions(),
+        adapter.delegation_restrictions()
+    );
+    helper.place_private_files(&mut made.arguments).unwrap();
+    let settings = crate::agent::antigravity::settings_path(None, home.path());
+    let placed = settings
+        .parent()
+        .unwrap()
+        .join(made.arguments.last().unwrap());
+    let written: Value =
+        serde_json::from_slice(&std::fs::read(placed.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(written["toolPermission"], "strict");
+    assert_eq!(written["permissions"]["deny"], json!(["command(example)"]));
+    drop(helper);
+    assert!(!placed.exists());
+
+    // Without the rules it was to start with, it isn't started at all.
+    let mut unruled = prepared.clone();
+    let policy = &mut unruled.acp.as_mut().unwrap().policy;
+    policy.as_mut().unwrap().pinned = None;
+    assert!(create_prepared(unruled).is_err());
+    let mut unruled = prepared;
+    unruled.acp.as_mut().unwrap().policy = None;
+    assert!(create_prepared(unruled).is_err());
+
+    // One that approves everything goes on doing so.
+    let (spec, adapter) = create_for_start(&launch).unwrap();
+    let prepared = hand_over(&launch, adapter.as_ref());
+    account("strict");
+    let (mut made, mut helper) = create_prepared(prepared).unwrap();
+    helper.place_private_files(&mut made.arguments).unwrap();
+    assert_eq!(made.arguments, spec.arguments);
+    assert_eq!(
+        made.arguments.last().map(String::as_str),
+        Some(crate::agent::antigravity::BYPASS_SWITCH)
+    );
+    let policy = helper.provider_metadata().antigravity_startup_policy();
+    assert_eq!(policy.unwrap().mode(), BYPASS);
+
+    // A Muse chat still puts the model of the terminal it came from first.
+    let mut launch = launch;
+    launch.provider = crate::agent::Provider::Muse;
+    launch.recipe.program = "/opt/fixture/muse-upstream".into();
+    let (_, adapter) = protocol::create_for_terminal_handoff(&launch).unwrap();
+    let prepared = hand_over(&launch, adapter.as_ref());
+    assert!(!prepared.acp.as_ref().unwrap().prefer_loaded_model);
+    let (_, helper) = create_prepared(prepared).unwrap();
+    let again = hand_over(&launch, helper.as_ref());
+    assert!(!again.acp.unwrap().prefer_loaded_model);
+}
 /// On an organisation's account the switch leaves edits asking, so such a
 /// conversation also takes Antigravity's own mode that accepts them. Failing
 /// to is said, but neither ends the conversation nor changes its shown or
@@ -9997,7 +10134,6 @@ fn an_antigravity_that_approves_everything_also_accepts_edits() {
         }
     }
 }
-
 /// Antigravity takes Always proceed only as a switch of its process, so an
 /// open chat crossing it moves to a new process that resumes the same
 /// conversation, once the running turn ends, and its choice is kept.

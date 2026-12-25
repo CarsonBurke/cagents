@@ -47,12 +47,13 @@ pub enum AgentCommand {
         /// to the one containing the agent's directory.
         #[arg(long, visible_alias = "project")]
         repository: Option<PathBuf>,
-        /// The agent's working directory; defaults to the --project path, or
-        /// else the current directory.
+        /// The agent's working directory; defaults to --channel's worktree if
+        /// it has one, else the --project path or the current directory.
         #[arg(long)]
         directory: Option<PathBuf>,
         /// Place the agent in this channel, by its title, its ID or at least
-        /// four characters of that; the default is below.
+        /// four characters of that; a channel bound to a worktree starts there
+        /// unless --directory names another. The default is below.
         #[arg(long)]
         channel: Option<Handle<ChannelId>>,
         /// Place the agent among the panes of the project's folder or of
@@ -236,8 +237,8 @@ pub enum AgentCommand {
 // flattens these options (see `deferred_commands_keep_their_own_summaries`).
 #[derive(Debug, clap::Args)]
 pub struct PromptArgs {
-    /// The prompt, which may begin with `-`; a lone `-` reads standard input.
-    #[arg(value_name = "PROMPT", allow_hyphen_values = true)]
+    /// The prompt; pass `--` before text beginning with `-`, or a lone `-` to read standard input.
+    #[arg(value_name = "PROMPT")]
     pub text: Option<String>,
     /// Read the prompt from this file, or from standard input for `-`.
     #[arg(

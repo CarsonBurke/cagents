@@ -300,7 +300,9 @@ impl LocalHandle {
         }));
         let visible = Arc::new(AtomicBool::new(false));
         let observe_next = Arc::new(AtomicBool::new(true));
-        let record_observer = spec.followed.then(|| Arc::new(AtomicBool::new(false)));
+        let record_observer = spec
+            .followed
+            .then(|| Arc::new(super::RecordObserver::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let completed = Arc::new(AtomicBool::new(false));
         let exited_recovery_queue = Arc::new(Mutex::new(None));
@@ -527,12 +529,17 @@ impl LocalHandle {
                         let child = if actor.native_holder.is_some() {
                             Ok(None)
                         } else {
-                            spawn_provider(
-                                &spec,
-                                &actor.stop,
-                                scope_wake,
-                                actor.adapter.needs_private_temp(),
-                            )
+                            actor
+                                .adapter
+                                .place_private_files(&mut spec.arguments)
+                                .and_then(|()| {
+                                    spawn_provider(
+                                        &spec,
+                                        &actor.stop,
+                                        scope_wake,
+                                        actor.adapter.needs_private_temp(),
+                                    )
+                                })
                         };
                         let child = child.and_then(|child| {
                             if let Some(child) = &child {
@@ -1056,11 +1063,24 @@ impl LocalHandle {
         })?;
         // An answer is sent before the command, and with it `written`, is
         // dropped, so either way the answer is in hand if there is one.
+        // If a deferred steer fails before flushing, `written` is dropped
+        // while `reply` stays open until actor exit settles it.
         crossbeam_channel::select! {
             recv(reply) -> outcome => Ok(CourierAnswer::answered(
                 outcome.unwrap_or_else(|_| Err(unacknowledged_command())),
             )),
-            recv(deferred) -> _ => Ok(CourierAnswer::pending(reply, true)),
+            recv(deferred) -> signal => match signal {
+                Ok(()) => Ok(CourierAnswer::pending(reply, true)),
+                Err(_) => match reply.try_recv() {
+                    Ok(outcome) => Ok(CourierAnswer::answered(outcome)),
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                        Ok(CourierAnswer::answered(Err(unacknowledged_command())))
+                    }
+                    Err(crossbeam_channel::TryRecvError::Empty) => {
+                        Ok(CourierAnswer::pending(reply, false))
+                    }
+                },
+            },
             // A prompt the actor has yet to reach still gets its answer.
             default(wait) => Ok(CourierAnswer::pending(reply, false)),
         }
@@ -1568,6 +1588,11 @@ impl LocalHandle {
     ) -> Result<Option<super::super::FileChangeReply>, String> {
         self.0.cache_reader.file_query(command)
     }
+    /// Whether the actor still gives earlier messages: from its provider, or
+    /// from the saved conversation it reads.
+    fn live(&self) -> bool {
+        !self.0.completed.load(Ordering::Acquire) && !self.0.stop.load(Ordering::Acquire)
+    }
     /// Finds text in the cached conversation, off the actor and its store.
     /// A search that comes to the oldest cached item has the provider's
     /// earlier pages read for the next one.
@@ -1584,10 +1609,7 @@ impl LocalHandle {
             None => matches!(request.from, Start::After(_)),
         };
         if found.done && !later {
-            let live = !self.0.history_only
-                && !self.0.completed.load(Ordering::Acquire)
-                && !self.0.stop.load(Ordering::Acquire);
-            found.earlier = store().earlier_for_find(live, request.retry);
+            found.earlier = store().earlier_for_find(self.live(), request.retry);
             // The last of them may have arrived behind this search.
             if had_earlier && found.earlier == Earlier::None {
                 found.earlier = Earlier::Loading;
@@ -1679,6 +1701,17 @@ impl LocalHandle {
             .permission_mode
             .clone()
     }
+    /// See [`Handle::delegation_restrictions`](super::Handle::delegation_restrictions).
+    pub(super) fn delegation_restrictions(
+        &self,
+    ) -> Vec<crate::agent_execution::permission::Restriction> {
+        self.0
+            .provider_policy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .delegation_restrictions
+            .clone()
+    }
     pub(crate) fn waiting_content(&self) -> Option<crate::notifications::Content> {
         let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         super::super::notification::waiting_content(state.title.as_deref(), state.open_requests())
@@ -1696,14 +1729,34 @@ impl LocalHandle {
     /// follows the conversation without presenting it; `again` names items
     /// to serve once more. See [`store::Unread`].
     pub fn unread(&self, again: &[String]) -> Result<(store::Unread, bool), String> {
+        self.follow(|store| store.unread(again))
+    }
+    /// [`Self::unread`], for a follower in another process that `received`
+    /// so many reads; see [`Store::unread_after`].
+    pub(super) fn unread_after(
+        &self,
+        received: u64,
+        again: &[String],
+    ) -> Result<(store::Unread, bool), String> {
+        self.follow(|store| store.unread_after(received, again))
+    }
+    fn follow(
+        &self,
+        read: impl FnOnce(&mut Store) -> Result<store::Unread, String>,
+    ) -> Result<(store::Unread, bool), String> {
         // Arm before reading, so a write racing this read still signals.
         if let Some(observer) = &self.0.record_observer {
-            observer.store(true, Ordering::Release);
+            observer.arm();
         }
         let mut store = self.0.store.lock().unwrap_or_else(|p| p.into_inner());
-        let unread = store.unread(again)?;
+        let unread = read(&mut store)?;
         let busy = self.0.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
         Ok((unread, busy))
+    }
+    /// How often the record changed for a follower that had read it.
+    pub(super) fn record_changes(&self) -> u64 {
+        let observer = self.0.record_observer.as_ref();
+        observer.map_or(0, |observer| observer.changes())
     }
     /// What the leading pending request asks ([`crate::chat::leading_request`]),
     /// in a line, with one-tap answers as the provider reads each action,
@@ -1786,6 +1839,14 @@ impl LocalHandle {
     /// of it stay as they are.
     pub(crate) fn newest(&self) -> Result<Snapshot, String> {
         let mut store = self.0.store.lock().unwrap_or_else(|p| p.into_inner());
+        let mut snapshot = self.unwindowed(&mut store);
+        store.newest_into(&mut snapshot)?;
+        snapshot.sampled_at = observed_at();
+        Ok(snapshot)
+    }
+    /// The conversation's state, for a window that is not the shared one to
+    /// be read into.
+    fn unwindowed(&self, store: &mut Store) -> Snapshot {
         let mut snapshot = self
             .0
             .state
@@ -1795,9 +1856,71 @@ impl LocalHandle {
         if let Err(error) = store.publish_files(&mut snapshot) {
             snapshot.error = Some(format!("Cannot read reported edits: {error}"));
         }
-        store.newest_into(&mut snapshot)?;
+        snapshot
+    }
+    /// What `ask` wants to be shown. The shared window answers while it shows
+    /// just that, with only what changed where it can. Any other window is
+    /// built for this read and is whole, so what the reader holds of one is
+    /// never the base of a change to the other. It is not built while the
+    /// rows the reader holds of it stand.
+    pub(crate) fn own_window(
+        &self,
+        ask: &crate::chat::own_window::Ask,
+    ) -> Result<
+        (
+            crate::chat::own_window::Scope,
+            crate::terminal_ipc::ServerResponse,
+        ),
+        String,
+    > {
+        use crate::{
+            chat::{find::Earlier, own_window::Scope},
+            terminal_ipc::ServerResponse,
+        };
+        let mut store = self.0.store.lock().unwrap_or_else(|p| p.into_inner());
+        if ask.opening() && store.follows_newest() {
+            let response = self
+                .presentation_locked(ask.chat, ask.after, store, |_| {})
+                .unwrap_or(ServerResponse::ChatSnapshot {
+                    chat_id: ask.chat,
+                    snapshot: None,
+                });
+            return Ok((Scope::Shared, response));
+        }
+        let mut snapshot = self.unwindowed(&mut store);
+        if let Some(held) = &ask.held
+            && store.still_holds(held)?
+        {
+            drop(store);
+            snapshot.items.clear();
+            snapshot.text_copy_sources.conversation.clear();
+            snapshot.sampled_at = observed_at();
+            return Ok((
+                Scope::Kept,
+                ServerResponse::ChatSnapshot {
+                    chat_id: ask.chat,
+                    snapshot: Some(snapshot),
+                },
+            ));
+        }
+        let (full, earlier) = store.own_into(&mut snapshot, ask, self.live())?;
+        let rows = store.own_rows();
+        drop(store);
+        if earlier == Earlier::Loading {
+            self.wake();
+        }
         snapshot.sampled_at = observed_at();
-        Ok(snapshot)
+        Ok((
+            Scope::Own {
+                full,
+                earlier,
+                rows,
+            },
+            ServerResponse::ChatSnapshot {
+                chat_id: ask.chat,
+                snapshot: Some(snapshot),
+            },
+        ))
     }
     /// The last publication is retained for other readers of the same revision.
     /// Readers that missed it receive the authoritative full snapshot instead.
@@ -2192,6 +2315,34 @@ impl LocalHandle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .claude_settings()
+    }
+    /// None too where the provider ended in a mode it had not confirmed.
+    pub(super) fn stopped_antigravity_settings(
+        &self,
+    ) -> Option<super::super::protocol::acp::antigravity::ResumeSettings> {
+        let policy = self
+            .0
+            .stopped_continuity
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .antigravity_policy()?;
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        Some(super::super::protocol::acp::antigravity::ResumeSettings {
+            policy,
+            model: state.selected_model.clone(),
+            reasoning: state.reasoning.clone(),
+        })
+    }
+    /// Whether the provider runs under permission rules of its own, which it
+    /// can be started with again, rather than under the account's.
+    pub(super) fn preserves_tool_rules(&self) -> bool {
+        self.0
+            .provider_policy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .antigravity_startup
+            .as_ref()
+            .is_some_and(|policy| policy.preserves_tool_rules())
     }
     /// When the latest turn and its delegated work finished, in daemon Unix
     /// milliseconds; absent while a turn runs or before the first one ends.

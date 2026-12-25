@@ -682,6 +682,41 @@ fn a_refused_run_is_tried_again_and_makes_one_notice_for_each_cause() {
     assert_eq!(registry.untold_wait(900_000).unwrap(), None);
 }
 
+/// The daemon ended with the notice in the journal and its receipt unread, and
+/// the run went on before the next one told of the wait again.
+#[test]
+fn a_wait_that_ends_before_its_notice_is_confirmed_ends_the_notice() {
+    let (mut registry, _directory, definition) = fixture();
+    let automation = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    slot_wait_refuse(&registry, "a cause");
+    let refused = slot_wait_claim(&mut registry, automation.id, 1_000);
+    let untold = registry.untold_wait(61_000).unwrap().expect("a notice");
+    registry.telling_of_wait(&untold).unwrap();
+    assert_eq!(
+        registry.untold_wait(61_000).unwrap(),
+        Some(untold.clone()),
+        "nobody was told yet"
+    );
+
+    registry
+        .db
+        .execute_batch("DROP TRIGGER temp.refuse_run")
+        .unwrap();
+    assert!(matches!(
+        registry
+            .retry_automation_slot(refused.firing.id, 70_000)
+            .unwrap(),
+        SlotRetry::Started(_)
+    ));
+    assert!(
+        registry
+            .automation_attention_resolved(automation.id, untold.sequence)
+            .unwrap()
+    );
+}
+
 #[test]
 fn a_refused_run_can_be_cancelled_before_it_starts() {
     let (mut registry, _directory, definition) = fixture();

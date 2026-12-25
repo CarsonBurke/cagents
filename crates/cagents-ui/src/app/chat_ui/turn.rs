@@ -1937,6 +1937,11 @@ pub(super) fn shown_path<'a>(path: &'a str, working_directory: &std::path::Path)
     crate::chat::step_title::shown_path(path, working_directory, crate::ui_controls::home_folder())
 }
 
+/// A path as a clean absolute path; see [`crate::chat::step_title::full_path`].
+pub(super) fn full_path(path: &str, working_directory: &std::path::Path) -> Option<String> {
+    crate::chat::step_title::full_path(path, working_directory, crate::ui_controls::home_folder())
+}
+
 /// Where a command ran, as its caption shows it, or `None` when it ran in the
 /// conversation's own directory; see
 /// [`crate::chat::step_title::command_directory`].
