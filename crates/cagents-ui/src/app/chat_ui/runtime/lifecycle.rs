@@ -169,7 +169,10 @@ impl Runtime {
         let changed = self.visible.swap(visible, Ordering::Relaxed) != visible;
         if changed && !visible {
             self.find_navigation.reader_moved();
-            self.look_away();
+            // Behind a subagent's transcript it was out of sight already.
+            if self.selected_subagent.is_none() {
+                self.look_away();
+            }
         }
         let rewarmed = visible && self.warm.take().is_some();
         if !visible && changed && self.warm.is_none() && self.keeps_warm() {

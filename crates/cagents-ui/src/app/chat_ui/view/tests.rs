@@ -1759,16 +1759,22 @@ fn one_back_from_a_subagent_catches_up_with_what_they_missed() {
         // One comes that says nothing new.
         runtime.refresh();
     };
-    let steps: [(&str, bool, &dyn Fn(&mut NativeReader)); 6] = [
+    let shown_again = |reader: &mut NativeReader| {
+        reader.runtime_mut().set_visible(false).unwrap();
+        reader.runtime_mut().set_visible(true).unwrap();
+        reader.handle.deliver_unchanged_for_test();
+        reader.runtime_mut().refresh();
+    };
+    let steps: [(&str, bool, &dyn Fn(&mut NativeReader)); 7] = [
         ("at a subagent", true, &|_| {}),
         ("at one from a held window", false, &|_| {}),
+        (
+            "at one from a held window, shown again",
+            false,
+            &shown_again,
+        ),
         ("at another", true, &|reader| show(reader, Some("other"))),
-        ("at one in a chat shown again", true, &|reader| {
-            reader.runtime_mut().set_visible(false).unwrap();
-            reader.runtime_mut().set_visible(true).unwrap();
-            reader.handle.deliver_unchanged_for_test();
-            reader.runtime_mut().refresh();
-        }),
+        ("at one in a chat shown again", true, &shown_again),
         ("back before it", false, &|reader| show(reader, None)),
         ("back as the subagent is gone", false, &|reader| {
             reader.publish(|snapshot| snapshot.subagents.clear());
@@ -1794,7 +1800,7 @@ fn one_back_from_a_subagent_catches_up_with_what_they_missed() {
         let rest = reader.runtime().scroll_memory.resting();
         assert_eq!(rest.expect("rests at its first line").message, "answer");
 
-        reader.runtime_mut().window_held = place == "at one from a held window";
+        reader.runtime_mut().window_held = place.contains("held window");
         show(&mut reader, Some("scout"));
         step(&mut reader);
         reader.publish(|snapshot| {
