@@ -218,6 +218,7 @@ impl Adapter for Omp {
                     let mime = super::super::file_references::image_extension_mime(&ext);
                     prepared.push((attachment, path, mime));
                 }
+                let typed = message.clone();
                 let mut message = message;
                 let mut images = Vec::new();
                 let mut listed = Vec::new();
@@ -288,10 +289,13 @@ impl Adapter for Omp {
                         request: text(&request, "id").into(),
                         sequence: self.sequence,
                         said: text(&request, "message").into(),
+                        typed,
                         images: request["images"].is_array(),
+                        attached: !attachments.is_empty(),
                         answered: None,
                         stop: None,
                         unclear: false,
+                        doubted: false,
                         reading: false,
                         told: false,
                     });
@@ -779,11 +783,16 @@ impl Adapter for Omp {
                             self.configured_reasoning = None;
                             self.plan.clear();
                             self.usage = chat::Usage::default();
-                            self.leave_handed(&mut step);
                             step.events.push(Event::Reset {
                                 reason: "OMP changed the current conversation.".into(),
                             });
                             step.events.push(Event::Ready(false));
+                            // After the reset, which clears what is shown.
+                            self.leave_handed(
+                                state_sequence.unwrap_or(self.sequence),
+                                data,
+                                &mut step,
+                            );
                         }
                         self.session_id = Some(id.into());
                         // Every release that counts these has the Stop that
@@ -793,6 +802,7 @@ impl Adapter for Omp {
                             self.settle_overtaken(requested, data, &mut step);
                             self.forget_read(requested, data);
                         }
+                        self.doubt_live_steers(&data["queuedMessages"]["liveSteered"]);
                         let streaming = data["isStreaming"].as_bool();
                         let compacting = data["isCompacting"].as_bool();
                         let idle = streaming == Some(false) && compacting == Some(false);
@@ -894,7 +904,7 @@ impl Adapter for Omp {
                         } else {
                             self.load_history_when_idle(&mut step);
                         }
-                        if let Some(text) = self.branch_draft.take() {
+                        if let Some(text) = self.returned_draft.take() {
                             step.events.push(Event::Composer { text });
                         }
                         if let Some(mode) = data["interruptMode"].as_str() {
@@ -1041,7 +1051,7 @@ impl Adapter for Omp {
                             self.branch_request = None;
                             self.clear_children();
                             step.writes.push(self.request("get_state"));
-                            self.branch_draft = data["text"].as_str().map(str::to_owned);
+                            self.returned_draft = data["text"].as_str().map(str::to_owned);
                         }
                     }
                     "get_available_commands" => step.events.extend(self.command_catalog(data)),
@@ -1149,6 +1159,7 @@ impl Adapter for Omp {
                 }
             }
             "queue_update" => {
+                self.doubt_live_steers(&frame["liveSteered"]);
                 step.writes.push(self.request("get_state"));
             }
             kind @ ("message_start" | "message_end") => {

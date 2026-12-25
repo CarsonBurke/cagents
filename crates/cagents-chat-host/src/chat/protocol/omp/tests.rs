@@ -7986,6 +7986,174 @@ fn a_message_is_still_answered_for_after_the_conversation_changes() {
     }
 }
 
+/// Has Oh My Pi change to another conversation, whose state adds `data`.
+fn change_conversation(adapter: &mut Omp, data: &Value) -> Step {
+    let request = adapter.request("get_state");
+    let mut reply = state_reply(&request, "another");
+    for (key, value) in data.as_object().unwrap() {
+        reply["data"][key] = value.clone();
+    }
+    adapter.receive(reply).unwrap()
+}
+
+fn returned_draft(step: &Step) -> Option<&str> {
+    step.events.iter().find_map(|event| match event {
+        Event::Composer { text } => Some(text.as_str()),
+        _ => None,
+    })
+}
+
+const LEFT_UNREAD: &str = "Oh My Pi changed conversations before it read your message. Send it again if you still want it read.";
+const LEFT_UNSURE: &str = "Oh My Pi changed conversations and may not have read your message. Check the earlier one before you send it again.";
+
+/// An extension's new conversation empties the queues without a word.
+#[test]
+fn a_new_conversation_gives_back_the_messages_it_dropped() {
+    // Newer releases list each queue; 18.2.9 only counts them.
+    for cleared in [queues(&[], &[]), json!({"queuedMessageCount":0})] {
+        let mut adapter = working_adapter();
+        for (text, mode) in [
+            ("Then the tests", PromptMode::Queue),
+            ("Check the docs", PromptMode::Steer),
+        ] {
+            let (sent, _) = hand(&mut adapter, text, mode);
+            adapter.receive(answer(&sent, None)).unwrap();
+        }
+        let changed = change_conversation(&mut adapter, &cleared);
+        let notice = "Oh My Pi changed conversations before it read your messages. Send them again if you still want them read.";
+        assert_eq!(shown(&changed), [(Role::System, notice.to_owned())]);
+        let words = "Then the tests\nCheck the docs";
+        assert_eq!(returned_draft(&changed), Some(words));
+        // Kept in the chat too, as the message box may hold a draft.
+        assert!(changed.events.iter().any(|event| matches!(event,
+            Event::Item(Item { content: ItemContent::Delivery { body, .. }, .. }) if body == words)));
+        let at = |wanted: fn(&Event) -> bool| changed.events.iter().position(wanted).unwrap();
+        let reset = at(|event| matches!(event, Event::Reset { .. }));
+        assert!(reset < at(|event| matches!(event, Event::Item(_))));
+        assert!(reset < at(|event| matches!(event, Event::Composer { .. })));
+        assert!(
+            changed
+                .writes
+                .iter()
+                .all(|write| !matches!(text(write, "type"), "prompt" | "steer" | "follow_up"))
+        );
+        assert!(adapter.steers.is_empty() && adapter.follow_ups.is_empty());
+
+        let again = change_conversation(&mut adapter, &json!({"sessionId":"third"}));
+        assert!(shown(&again).is_empty() && returned_draft(&again).is_none());
+    }
+}
+
+#[test]
+fn a_new_conversation_calls_no_message_unread_that_may_have_been_read() {
+    type Before = fn(&mut Omp, bool);
+    let cases: [(&str, Before, Option<&str>); 4] = [
+        (
+            "read as sent",
+            |adapter, steering| {
+                adapter.receive(reads("Check the docs", steering)).unwrap();
+            },
+            None,
+        ),
+        (
+            "read in other words",
+            |adapter, steering| {
+                adapter.receive(reads("Docs, expanded", steering)).unwrap();
+            },
+            Some(LEFT_UNSURE),
+        ),
+        (
+            "still listed after another message was read",
+            |adapter, steering| {
+                adapter.receive(reads("Someone's own", steering)).unwrap();
+                let listed = &["Check the docs"][..];
+                observe_queue(
+                    adapter,
+                    if steering {
+                        queues(listed, &[])
+                    } else {
+                        queues(&[], listed)
+                    },
+                );
+            },
+            Some(LEFT_UNREAD),
+        ),
+        ("waiting", |_, _| {}, Some(LEFT_UNREAD)),
+    ];
+    for (case, before, notice) in cases {
+        for mode in [PromptMode::Steer, PromptMode::Queue] {
+            let mut adapter = working_adapter();
+            let (sent, _) = hand(&mut adapter, "Check the docs", mode);
+            adapter.receive(answer(&sent, None)).unwrap();
+            before(&mut adapter, mode == PromptMode::Steer);
+            let changed = change_conversation(&mut adapter, &queues(&[], &[]));
+            let expected = notice.map(|notice| (Role::System, notice.to_owned()));
+            assert_eq!(shown(&changed), Vec::from_iter(expected), "{case} {mode:?}");
+            assert_eq!(
+                returned_draft(&changed),
+                notice.map(|_| "Check the docs"),
+                "{case} {mode:?}"
+            );
+        }
+    }
+}
+
+/// A live steer reaches the model before the conversation shows it.
+#[test]
+fn a_new_conversation_does_not_call_a_live_steer_unread() {
+    let mut adapter = working_adapter();
+    let (steer, _) = hand(&mut adapter, "Check the docs", PromptMode::Steer);
+    adapter.receive(answer(&steer, None)).unwrap();
+    adapter
+        .receive(json!({"type":"queue_update","steering":["Check the docs"],
+            "followUp":[],"liveSteered":1}))
+        .unwrap();
+    let changed = change_conversation(&mut adapter, &queues(&[], &[]));
+    assert_eq!(shown(&changed), [(Role::System, LEFT_UNSURE.to_owned())]);
+}
+
+/// The message box gets the words as they were written, not as sent.
+#[test]
+fn a_message_a_new_conversation_dropped_says_its_files_are_missing() {
+    let directory = tempfile::tempdir().unwrap();
+    let notes = directory.path().join("notes.txt");
+    std::fs::write(&notes, b"notes").unwrap();
+    let mut adapter = working_adapter();
+    let sent = adapter
+        .command(Command::Prompt {
+            text: "Read these".into(),
+            attachments: vec![chat::Attachment::file(notes)],
+            mode: PromptMode::Queue,
+        })
+        .unwrap();
+    adapter.receive(answer(&sent.writes[0], None)).unwrap();
+    let changed = change_conversation(&mut adapter, &queues(&[], &[]));
+    assert_eq!(returned_draft(&changed), Some("Read these"));
+    assert!(changed.events.iter().any(|event| matches!(event,
+        Event::Item(Item { content: ItemContent::Delivery { body, .. }, .. })
+            if body == "Read these\n\nThe attachments didn't come back. Attach them again.")));
+}
+
+/// A fork keeps its queue, so Oh My Pi reads the message there.
+#[test]
+fn a_message_that_moves_to_the_next_conversation_is_not_given_back() {
+    for mode in [PromptMode::Steer, PromptMode::Queue] {
+        let mut adapter = working_adapter();
+        let (sent, _) = hand(&mut adapter, "Check the docs", mode);
+        adapter.receive(answer(&sent, None)).unwrap();
+        let listed = &["Check the docs"][..];
+        let carried = if mode == PromptMode::Steer {
+            queues(listed, &[])
+        } else {
+            queues(&[], listed)
+        };
+        let changed = change_conversation(&mut adapter, &carried);
+        assert!(shown(&changed).is_empty(), "{mode:?}");
+        assert_eq!(returned_draft(&changed), None, "{mode:?}");
+        assert_eq!(adapter.steers.len() + adapter.follow_ups.len(), 1);
+    }
+}
+
 /// Oh My Pi 18.2.9 starts again by itself on a steer it hadn't read. Nothing
 /// is sent to stop that turn, and the person hears of it once.
 #[test]

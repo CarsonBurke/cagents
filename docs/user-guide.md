@@ -2604,7 +2604,9 @@ starts work by itself: the messages return to the composer in the order you
 wrote them, above anything typed since, with their attachments. A message that
 reads **Sent** is already with the agent and can't be taken back. If you
 stop Oh My Pi before it has read a message, newer versions give the message
-back and older ones still read it, and the chat says which. What you write
+back and older ones still read it, and the chat says which. If Oh My Pi
+changes to another conversation before it has read a message, the message
+returns to an empty composer and the chat says so. What you write
 after pressing it goes once the turn has stopped: the composer then says **Send
 once it has stopped**. When the turn is stopped from another window, your phone
 or the command line, the messages stay in the queue. They read **Waits for you
