@@ -58,6 +58,16 @@ fn an_agent_name_matching_another_lineages_id_prefix_is_refused() {
         "{error}"
     );
     assert_eq!(resolve("fade0000-0000").unwrap(), Some(Lineage(original)));
+    // One nothing runs or shows any more still says which conversation it was.
+    let replaced: TerminalId = "0dd00000-0000-4000-8000-000000000001".parse().unwrap();
+    drop(store.succeed(replaced, id, None, |_| false).unwrap());
+    let resolve = |handle: &str| super::resolve(&store, &[], &Lineage, &Origin::User, handle);
+    assert_eq!(resolve(&replaced.to_string()).unwrap(), None);
+    for handle in [replaced.to_string().as_str(), "0DD00000"] {
+        assert_eq!(earlier(&store, handle).unwrap(), Some(Lineage(original)));
+    }
+    assert_eq!(earlier(&store, "0dd0").unwrap(), None);
+    assert_eq!(earlier(&store, "not an ID").unwrap(), None);
     assert_eq!(
         resolve(&other.id.to_string()).unwrap(),
         Some(Lineage(original))
@@ -1472,11 +1482,7 @@ fn a_message_from_cagents_waits_for_the_turn_to_end() {
     let registry = fixture.registry.clone();
     // Kept once, however often it is posted again after a restart.
     for _ in 0..2 {
-        registry
-            .lock()
-            .unwrap()
-            .keep_relayed_message(&told)
-            .unwrap();
+        registry.lock().unwrap().keep_message_once(&told).unwrap();
     }
     let state = || {
         registry
@@ -1532,7 +1538,7 @@ fn a_stopped_conversation_hears_nothing_from_cagents() {
             ..fixture.messages[0].clone()
         };
         let mut registry = fixture.registry.lock().unwrap();
-        registry.keep_relayed_message(&message).unwrap();
+        registry.keep_message_once(&message).unwrap();
         message.id
     };
     let state = |id| {
@@ -1568,7 +1574,7 @@ fn what_cagents_says_goes_in_a_prompt_of_its_own() {
     };
     {
         let mut registry = fixture.registry.lock().unwrap();
-        registry.keep_relayed_message(&message).unwrap();
+        registry.keep_message_once(&message).unwrap();
     }
     fixture.pass();
     fixture.assert_batch();
@@ -2494,6 +2500,13 @@ fn a_sender_learns_how_its_message_reached_the_conversation() {
         crate::control::transcript_output::receipt_recipient_label(&unlisted.sent, None),
         unlisted.sent.message.to.label()
     );
+    // Asked about again once it was read, or once its conversation closed.
+    let mut later = steered;
+    later.taken = None;
+    later.sent.reach = Reach::Offline;
+    assert_eq!(said(&later), Arrival::Prompted);
+    later.sent.message.state = State::Read;
+    assert_eq!(said(&later), Arrival::Read);
 }
 
 /// What `cagents send` tells the sender of `message` when `hand_now`
@@ -2819,7 +2832,7 @@ fn mail_for_a_linked_computers_session_reaches_it_while_that_computer_relays() {
             session: None,
             title: None,
             device: None,
-            relayed: None,
+            id: None,
         };
         let outgoing = Outgoing {
             to: To::Sender(asked.id.to_string()),

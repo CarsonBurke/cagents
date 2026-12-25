@@ -38,6 +38,8 @@ struct FakeStore {
     rebases: Arc<AtomicUsize>,
     /// Counts the clean shutdowns the lane recorded.
     shutdowns: Arc<AtomicUsize>,
+    /// Counts how often the lane synced what it had written.
+    syncs: Arc<AtomicUsize>,
     /// Counts every write the lane offered, whatever its outcome.
     attempts: Arc<AtomicUsize>,
     shutdown_failure: bool,
@@ -50,6 +52,7 @@ impl FakeStore {
             exhausted: FakeWrite::Succeed,
             rebases: Arc::new(AtomicUsize::new(0)),
             shutdowns: Arc::new(AtomicUsize::new(0)),
+            syncs: Arc::new(AtomicUsize::new(0)),
             attempts: Arc::new(AtomicUsize::new(0)),
             shutdown_failure: false,
         }
@@ -61,6 +64,7 @@ impl FakeStore {
             exhausted: write,
             rebases: Arc::new(AtomicUsize::new(0)),
             shutdowns: Arc::new(AtomicUsize::new(0)),
+            syncs: Arc::new(AtomicUsize::new(0)),
             attempts: Arc::new(AtomicUsize::new(0)),
             shutdown_failure: false,
         }
@@ -176,6 +180,10 @@ impl SessionStore for FakeStore {
 
     fn stored_worktree_generation(&self, _worktree: WorktreeId) -> Result<Option<u64>, StoreError> {
         Ok(None)
+    }
+
+    fn sync_log(&self) {
+        self.syncs.fetch_add(1, Ordering::Relaxed);
     }
 
     fn shutdown(&self) -> Result<(), StoreError> {
@@ -804,6 +812,46 @@ fn health_category_tracks_the_current_batch_deterministically() {
             attempts: 3,
         }
     );
+}
+
+/// A message goes out once its window is told that storage no longer has it as
+/// waiting, which has to hold after a power loss too.
+#[test]
+fn what_a_checkpoint_vouches_for_is_on_the_disk() {
+    let (response, receiver) = std::sync::mpsc::sync_channel(1);
+    let queue = Arc::new((
+        Mutex::new(QueueState {
+            latest: Some(Arc::new(workspace())),
+            checkpoints: vec![Checkpoint::Window(response)],
+            ..QueueState::default()
+        }),
+        Condvar::new(),
+    ));
+    let store = FakeStore::new([FakeWrite::Succeed]);
+    let syncs = Arc::clone(&store.syncs);
+    let (health_tx, _health_rx) = async_channel::unbounded();
+    let worker_queue = Arc::clone(&queue);
+    let worker = thread::spawn(move || {
+        run_persistence_worker(
+            store,
+            PendingWrites::restored(0, BTreeMap::new(), HashMap::new(), HashMap::new()),
+            worker_queue,
+            Arc::new(Mutex::new(None)),
+            HealthPublisher::new(health_tx),
+            fast_persistence_config(2),
+        );
+    });
+
+    receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the checkpoint is answered")
+        .expect("the write succeeded");
+    assert_eq!(syncs.load(Ordering::Relaxed), 1);
+
+    let (lock, changed) = &*queue;
+    lock.lock().unwrap().shutdown = true;
+    changed.notify_one();
+    worker.join().unwrap();
 }
 
 #[test]
@@ -1520,6 +1568,7 @@ fn queue_only_runtime(
         restored_worktrees: Vec::new(),
         restore_warnings: Vec::new(),
         unread_device_layouts: 0,
+        damaged_copy: None,
         operation_store: store,
     }
 }
@@ -3910,12 +3959,19 @@ fn a_closed_pane_offered_open_again_stays_closed_and_fails_no_barrier() {
     state.cards.push(other.clone());
     runtime.snapshot(Arc::new(state.clone()));
     runtime.flush(timeout).unwrap();
-    let closed_card = state.cards.remove(0);
+    let closed_card = state.cards[0].clone();
+    state.cards.get_mut(0).unwrap().existence = Existence::Closed {
+        tombstone: crate::model::Tombstone {
+            operation_id: None,
+            closed_at_unix_ms: 1,
+            reason: Some("closed by user".into()),
+        },
+    };
     runtime.snapshot(Arc::new(state.clone()));
     runtime.flush(timeout).unwrap();
 
     let resurrected = closed_card.id;
-    state.cards.insert(0, closed_card);
+    state.cards.replace(0, closed_card);
     state.cards[1].title = "renamed beside it".into();
     // Even focused, as a pane back in view would be.
     state.focused = Some(resurrected);
@@ -5332,5 +5388,232 @@ fn every_reason_the_writer_gives_is_a_complete_sentence() {
 
     for reason in reasons {
         assert!(reads_as_sentences(&reason), "{reason:?}");
+    }
+}
+
+/// A database with one saved window and `notes` further rows, closed.
+fn saved_window(path: &Path, notes: usize) -> WorkspaceState {
+    let state = workspace();
+    let (mut runtime, _) = SessionRuntime::open(path, BootId::new("saved")).unwrap();
+    runtime.snapshot(Arc::new(state.clone()));
+    runtime.shutdown();
+    let mut connection = Connection::open(path).unwrap();
+    let transaction = connection.transaction().unwrap();
+    for note in 0..notes {
+        transaction
+            .execute(
+                "INSERT INTO metadata (key, value) VALUES (?1, ?2)",
+                [
+                    format!("note-{note:04}"),
+                    format!("text-{note:04} {}", "x".repeat(200)),
+                ],
+            )
+            .unwrap();
+    }
+    transaction.commit().unwrap();
+    connection
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .unwrap();
+    state
+}
+
+/// Overwrites the start of the page `at` is in, as a bad sector would.
+fn damage_page(path: &Path, at: usize) {
+    let mut bytes = std::fs::read(path).unwrap();
+    let page = usize::from(u16::from_be_bytes([bytes[16], bytes[17]]));
+    let start = at / page * page;
+    bytes[start..start + 512].fill(0xff);
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn first_page_of(path: &Path, table: &str) -> usize {
+    let connection = Connection::open(path).unwrap();
+    let root = connection
+        .query_row(
+            "SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND name = ?1",
+            [table],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
+    let page = connection
+        .query_row("PRAGMA page_size", [], |row| row.get::<_, i64>(0))
+        .unwrap();
+    usize::try_from((root - 1) * page).unwrap()
+}
+
+fn note(path: &Path, note: usize) -> Option<String> {
+    Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            [format!("note-{note:04}")],
+            |row| row.get(0),
+        )
+        .optional()
+        .unwrap()
+}
+
+/// Losing one table's page costs what was on it, never the window: it opens,
+/// its panes are there if their own rows are, and it saves again.
+#[test]
+fn a_window_opens_and_saves_after_a_page_of_any_table_is_damaged() {
+    for table in [
+        "metadata",
+        "projects",
+        "worktrees",
+        "workspaces",
+        "cards",
+        "terminal_recipes",
+        "pending_operations",
+    ] {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("sessions.sqlite3");
+        let saved = saved_window(&path, 0);
+        damage_page(&path, first_page_of(&path, table));
+        let damaged = std::fs::read(&path).unwrap();
+        // As a save that met the page would leave it.
+        std::fs::write(directory.path().join("sessions.sqlite3.damage-noted"), "").unwrap();
+
+        let boot = BootId::new("saved");
+        let (mut runtime, restored) = SessionRuntime::open_or_repair(&path, boot.clone()).unwrap();
+        let kept = runtime.damaged_copy().unwrap().to_owned();
+        assert_eq!(kept, directory.path().join("sessions.sqlite3.damaged"));
+        assert_eq!(std::fs::read(&kept).unwrap(), damaged, "{table}");
+        let cards = restored.as_ref().map_or(0, |state| state.cards.len());
+        if matches!(table, "cards" | "terminal_recipes") {
+            assert_eq!(cards, 0, "{table}");
+        } else {
+            assert_eq!(cards, saved.cards.len(), "{table}");
+        }
+        let mut next = restored.unwrap_or_else(workspace);
+        for card in &mut next.cards {
+            card.title = "Again".into();
+        }
+        runtime.snapshot(Arc::new(next));
+        runtime.flush(Duration::from_secs(10)).unwrap();
+        runtime.shutdown();
+
+        let (mut reopened, _) = SessionRuntime::open_or_repair(&path, boot).unwrap();
+        assert_eq!(reopened.damaged_copy(), None, "{table}");
+        reopened.shutdown();
+    }
+}
+
+/// What stands before and after a damaged page is kept, and only an ordinary
+/// start replaces the file.
+#[test]
+fn only_the_rows_on_a_damaged_page_are_lost() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("sessions.sqlite3");
+    saved_window(&path, 400);
+    let bytes = std::fs::read(&path).unwrap();
+    let at = bytes
+        .windows(9)
+        .position(|text| text == b"text-0200")
+        .unwrap();
+    damage_page(&path, at);
+    // Damage inside a value, which SQLite doesn't notice.
+    let mut bytes = std::fs::read(&path).unwrap();
+    let at = bytes
+        .windows(9)
+        .position(|text| text == b"text-0300")
+        .unwrap();
+    bytes[at] = 0xff;
+    std::fs::write(&path, bytes).unwrap();
+    let boot = BootId::new("saved");
+
+    // No page a start reads is damaged, so only a save can find it.
+    let (runtime, _) = SessionRuntime::open_or_repair(&path, boot.clone()).unwrap();
+    assert_eq!(runtime.damaged_copy(), None);
+    runtime.operation_store().note_damage();
+    drop(runtime);
+
+    let (runtime, restored) = SessionRuntime::open_or_repair(&path, boot).unwrap();
+    assert!(runtime.damaged_copy().is_some());
+    assert_eq!(restored.unwrap().cards.len(), workspace().cards.len());
+    drop(runtime);
+    for kept in [0, 150, 250, 399] {
+        assert!(note(&path, kept).is_some(), "{kept}");
+    }
+    for lost in [200, 300] {
+        assert_eq!(note(&path, lost), None, "{lost}");
+    }
+    assert!(
+        !directory
+            .path()
+            .join("sessions.sqlite3.damage-noted")
+            .exists()
+    );
+}
+
+/// One value that can't be read hides every pane of a window, so the panes come
+/// back without it.
+#[test]
+fn a_bad_value_beside_the_damage_costs_no_pane() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("sessions.sqlite3");
+    let saved = saved_window(&path, 0);
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT OR REPLACE INTO metadata (key, value) VALUES (?1, '{')",
+            [format!(
+                "workspace:{}:navigation:pending_chat_admissions",
+                saved.id
+            )],
+        )
+        .unwrap();
+    damage_page(&path, first_page_of(&path, "projects"));
+    std::fs::write(directory.path().join("sessions.sqlite3.damage-noted"), "").unwrap();
+
+    let (runtime, restored) = SessionRuntime::open_or_repair(&path, BootId::new("saved")).unwrap();
+    assert!(runtime.damaged_copy().is_some());
+    assert_eq!(restored.unwrap().cards.len(), saved.cards.len());
+}
+
+/// Stopped just before the new file got the name, the old one has lost its log
+/// there. It isn't read again without it.
+#[test]
+fn a_replacement_cut_short_is_finished() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("sessions.sqlite3");
+    let kept = directory.path().join("sessions.sqlite3.damaged");
+    let saved = saved_window(&path, 0);
+    std::fs::rename(&path, directory.path().join("sessions.sqlite3.replacement")).unwrap();
+    std::fs::write(&path, "not an SQLite database").unwrap();
+    std::fs::hard_link(&path, &kept).unwrap();
+    let kept_log = directory.path().join("sessions.sqlite3.damaged-wal");
+    std::fs::write(&kept_log, "its log").unwrap();
+
+    let (runtime, restored) = SessionRuntime::open_or_repair(&path, BootId::new("saved")).unwrap();
+    assert_eq!(runtime.damaged_copy(), Some(&*kept));
+    assert_eq!(restored.unwrap().cards.len(), saved.cards.len());
+    assert_eq!(
+        std::fs::read_to_string(&kept).unwrap(),
+        "not an SQLite database"
+    );
+    assert_eq!(std::fs::read_to_string(&kept_log).unwrap(), "its log");
+}
+
+#[test]
+fn a_file_with_nothing_to_read_is_kept_and_the_window_starts_anew() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("sessions.sqlite3");
+    let text = "not an SQLite database".repeat(400);
+    for copy in ["sessions.sqlite3.damaged", "sessions.sqlite3.damaged-2"] {
+        std::fs::write(&path, &text).unwrap();
+        let refused = SessionRuntime::open(&path, BootId::new("strict"));
+        assert!(refused.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+        let (mut runtime, restored) =
+            SessionRuntime::open_or_repair(&path, BootId::new("anew")).unwrap();
+        assert_eq!(restored, None);
+        let kept = directory.path().join(copy);
+        assert_eq!(runtime.damaged_copy(), Some(&*kept));
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), text);
+        runtime.snapshot(Arc::new(workspace()));
+        runtime.flush(Duration::from_secs(10)).unwrap();
+        runtime.shutdown();
     }
 }

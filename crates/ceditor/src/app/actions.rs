@@ -553,6 +553,8 @@ impl Editor {
             snapshot_loading: false,
             snapshot_refresh_pending: false,
             close_when_saved: false,
+            leaving_for_folder: None,
+            discard_on_exit: false,
             deleted: false,
             carried_text: None,
             pending_sidebar_focus: None,
@@ -1158,6 +1160,14 @@ impl Editor {
                 tab.suppress_editor_focus = None;
             }
         }
+        // Comes before saving or leaving anything here: this tab keeps what
+        // it shows when the change belongs to another.
+        if let Some(tab) = self.tab(id) {
+            let file = tab.runtime.descriptor.worktree.join(path.as_path());
+            if let Some(owner) = self.file_owner(&file).filter(|owner| *owner != id) {
+                return self.open_change_in_owner(id, owner, path, area, origin);
+            }
+        }
         let travel = match origin {
             OpenOrigin::History(direction, _) => Some(direction),
             OpenOrigin::Initial(_) | OpenOrigin::Visit => None,
@@ -1201,36 +1211,11 @@ impl Editor {
         let Some(tab) = self.tab_mut(id) else {
             return Task::none();
         };
-        let Some((file, basis)) = tab
-            .sidebar
-            .source_control
-            .as_ref()
-            .and_then(|source| source.working_diff_target(path, area))
-        else {
+        let Some((file, basis)) = tab.working_diff_target(path, area) else {
             return Task::none();
         };
-        let file_name = path
-            .as_path()
-            .file_name()
-            .unwrap_or(path.as_path().as_os_str())
-            .to_string_lossy()
-            .into_owned();
         let changed = tab.runtime.selected_path() != Some(path.as_path());
-        tab.title = file_name;
-        // The row may not exist on disk. Record it anyway, so the session and
-        // the language-server document follow this change rather than the
-        // file that was open before the click.
-        tab.owned_file = Some(tab.runtime.descriptor.worktree.join(path.as_path()));
-        tab.opened_symlinks.clear();
-        tab.deleted = false;
-        tab.pending_file = None;
-        tab.clear_pending_view();
-        let task = repository_task(tab.runtime.update(RepositoryAction::OpenWorkingDiff {
-            card: id,
-            file,
-            basis,
-        }));
-        tab.sync_file_selection();
+        let task = tab.show_working_change(file, basis);
         if !matches!(origin, OpenOrigin::Initial(_))
             && (travel.is_some() || (changed && self.active == Some(id)))
             && let Some(previous) = previous
@@ -1241,10 +1226,83 @@ impl Editor {
         task
     }
 
+    /// Opens a change listed in `id` in the tab that already has its file. A
+    /// second copy would take edits of its own, and the two would overwrite
+    /// or conflict with each other. Edits not saved yet stay on screen there
+    /// instead of the change.
+    fn open_change_in_owner(
+        &mut self,
+        id: CardId,
+        owner: CardId,
+        path: &RepoPath,
+        area: cagents::repository::ChangeArea,
+        origin: OpenOrigin,
+    ) -> Task<Message> {
+        // A tab opening in the background must not steal a later selection.
+        if matches!(origin, OpenOrigin::Initial(_)) && self.active != Some(id) {
+            return Task::none();
+        }
+        let Some(tab) = self.tab(id) else {
+            return Task::none();
+        };
+        // The list that was clicked is the fresher one: a tab in the
+        // background is not refreshed until it is shown.
+        let Some((file, basis)) = tab.working_diff_target(path, area) else {
+            return Task::none();
+        };
+        let root = tab.runtime.descriptor.worktree.clone();
+        let opened = root.join(path.as_path());
+        if let OpenOrigin::History(direction, _) = origin
+            && let Some(from) = self.current().map(Tab::location)
+        {
+            self.history.depart(from, Some(direction));
+            self.active = Some(owner);
+        }
+        let select = self.select_tab(owner);
+        let shown = match self.tab_mut(owner) {
+            Some(tab) if tab.git && tab.runtime.descriptor.worktree == root => {
+                if tab.runtime.blocks_navigation() {
+                    // Still leaving another file for this one: the change
+                    // opens once that file is saved. An open of anything
+                    // else gives way to this one.
+                    tab.pending_file = tab
+                        .pending_file
+                        .take()
+                        .filter(|pending| pending.canonical.as_ref() == Some(&opened))
+                        .map(|pending| PendingFile {
+                            origin: OpenOrigin::Visit,
+                            path: path.as_path().to_owned(),
+                            change: Some(area),
+                            ..pending
+                        });
+                    Task::none()
+                } else {
+                    tab.show_working_change(file, basis)
+                }
+            }
+            // Opened from another folder, it has no such change to show.
+            _ => Task::none(),
+        };
+        Task::batch([select, shown, self.focus_active_editor()])
+    }
+
     pub(super) fn resume_pending_files(&mut self) -> Task<Message> {
         if self.modal_open() || self.exiting {
             return Task::none();
         }
+        let mut leaving = Vec::new();
+        for tab in &mut self.tabs {
+            if !tab.runtime.blocks_navigation()
+                && let Some((direction, epoch)) = tab.leaving_for_folder.take()
+                && epoch == self.selection_epoch
+            {
+                leaving.push((tab.id, direction));
+            }
+        }
+        let mut tasks: Vec<_> = leaving
+            .into_iter()
+            .map(|(id, direction)| self.travel_to_folder(id, direction))
+            .collect();
         let pending: Vec<_> = self
             .tabs
             .iter()
@@ -1260,7 +1318,6 @@ impl Editor {
                     .flatten()
             })
             .collect();
-        let mut tasks = Vec::new();
         for (id, canonical) in pending {
             let Some(tab) = self.tab(id) else { continue };
             let Some(pending) = &tab.pending_file else {
@@ -1507,6 +1564,9 @@ impl Editor {
     /// background operation.
     pub(super) fn close_prompt_focus(&self, id: CardId) -> Option<&'static str> {
         let tab = self.tab(id)?;
+        if tab.discard_on_exit {
+            return None;
+        }
         // Window shutdown keeps untitled notes on disk for the next session,
         // so only closing one on its own asks what to do with its text. An
         // editor that doesn't keep the saved tabs has no next session.
@@ -1578,12 +1638,7 @@ impl Editor {
         }
         if self.exiting {
             // This tab is settled; shutdown closes it with the others once
-            // every tab is, so cancelling a later prompt keeps it open. A
-            // note the reader discarded where no session reopens it closes
-            // now, or the next prompt would ask about it again.
-            if !self.owns_session && self.tab(id).is_some_and(|tab| self.tab_is_untitled(tab)) {
-                self.remove_tab(id);
-            }
+            // every tab is, so cancelling a later prompt keeps it open.
             self.closing = None;
             self.close_confirmed = false;
             return self.continue_exit();
@@ -1662,6 +1717,9 @@ impl Editor {
             return self.request_close(id);
         }
         self.close_launch_requests();
+        for tab in self.tabs.iter_mut().filter(|tab| tab.discard_on_exit) {
+            let _ = tab.runtime.abandon_unsaved_changes();
+        }
         for id in self.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>() {
             self.remove_tab(id);
         }
@@ -1691,6 +1749,16 @@ impl Editor {
         // Preference changes are low frequency. One ordered atomic write avoids
         // competing snapshots overwriting newer values.
         preference_task(self.capture_settings(reset))
+    }
+
+    /// Saves the shortcuts changed since they were last saved, or all of them
+    /// after a Reset all.
+    pub(super) fn save_shortcuts(&mut self) -> Task<Message> {
+        let write = PreferenceWrite::Shortcuts {
+            shortcuts: self.shortcuts.clone(),
+            resets: self.settings_resets,
+        };
+        preference_task(self.capture_preference(write))
     }
 
     /// Captures the settings to write; `reset` marks a Reset all, which
@@ -2091,7 +2159,7 @@ impl Editor {
         let Some(tab) = self.tab_mut(id) else {
             // The tab closed before GitHub answered for marks made there.
             if let Some(said) = action.refused_marks() {
-                self.notice = Some(said);
+                self.push_notice(said);
             }
             return Task::none();
         };
