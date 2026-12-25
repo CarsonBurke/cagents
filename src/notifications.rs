@@ -9,13 +9,19 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 use crate::{
-    agent::Provider,
+    agent::{Provider, standing::Standing},
+    chat::failure::{Failure, FailureKind},
     model::{RunId, TerminalId},
 };
 
 /// Ends the evidence key of a notice that a scheduled run failed before it had
 /// an agent; one its schedule skipped has the same key without it.
 pub const FAILED_RUN: &str = ":failed";
+
+/// Ends the evidence key of a notice that a usage limit ended a conversation's
+/// turn, so that it says so with message previews off, and to a client that
+/// predates it reads as any failure.
+const OUT_OF_USAGE: &str = ":out-of-usage";
 
 /// Why a merged worktree alert was raised, without naming any user files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -299,6 +305,36 @@ pub struct Evidence {
     pub kind: Kind,
 }
 
+impl Evidence {
+    /// Whether a usage limit ended the turn.
+    pub fn out_of_usage(&self) -> bool {
+        self.kind == Kind::Failed && self.key.ends_with(OUT_OF_USAGE)
+    }
+
+    /// The boundary itself, whatever was known of why the turn ended when it
+    /// was told: one outcome told twice is one notice.
+    pub fn boundary(&self) -> Self {
+        let key = if self.out_of_usage() {
+            self.key.trim_end_matches(OUT_OF_USAGE)
+        } else {
+            &self.key
+        };
+        Self {
+            key: key.to_owned(),
+            kind: self.kind,
+        }
+    }
+
+    /// [`Kind::label`], or what every view calls an agent out of usage.
+    pub fn label(&self) -> &'static str {
+        if self.out_of_usage() {
+            Standing::Limited.words()
+        } else {
+            self.kind.label()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum RequestType {
     Approval,
@@ -402,6 +438,22 @@ impl Event {
             evidence,
             content: None,
         }
+    }
+
+    /// Adds what the conversation says of its outcome. A failed turn's preview
+    /// is its provider's error, which tells whether a usage limit ended it.
+    pub fn with_content(mut self, content: Option<Content>) -> Self {
+        if self.evidence.kind == Kind::Failed
+            && !self.evidence.out_of_usage()
+            && let Some(provider) = self.provider
+            && let Some(content) = &content
+            && Failure::parse(provider, &content.preview)
+                .is_some_and(|failure| failure.kind == FailureKind::AccountLimit)
+        {
+            self.evidence.key.push_str(OUT_OF_USAGE);
+        }
+        self.content = content;
+        self
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -818,6 +870,48 @@ mod tests {
         });
         let bytes = postcard::to_stdvec(&event).unwrap();
         assert_eq!(postcard::from_bytes::<Event>(&bytes).unwrap(), event);
+    }
+
+    #[test]
+    fn a_turn_a_usage_limit_ended_says_so_with_previews_off_too() {
+        let failed = |error: &str| {
+            Event::session(
+                TerminalId::new(),
+                Provider::Claude,
+                "/srv/atlas".into(),
+                Evidence {
+                    key: "turn".into(),
+                    kind: Kind::Failed,
+                },
+            )
+            .with_content(Some(Content {
+                conversation: "Fix the parser".into(),
+                preview: error.into(),
+                request: None,
+            }))
+        };
+        let limited = failed("You've hit your weekly limit · resets Nov 8, 8am");
+        assert_eq!(
+            presentation::message(&limited, true).body,
+            "Out of usage: You've hit your weekly limit · resets Nov 8, 8am\nClaude Code · atlas"
+        );
+        let mut private = limited.clone();
+        private.content = None;
+        assert_eq!(presentation::message(&private, true).body, "Out of usage");
+        assert_eq!(private.evidence.label(), "Out of usage");
+        assert_eq!(
+            private.evidence.boundary(),
+            Evidence {
+                key: "turn".into(),
+                kind: Kind::Failed,
+            }
+        );
+        assert!(private.validate().is_ok());
+
+        let other = failed("Ran out of memory");
+        assert!(!other.evidence.out_of_usage());
+        assert_eq!(other.evidence.boundary(), other.evidence);
+        assert_eq!(presentation::message(&other, false).body, "Run failed");
     }
 
     #[test]

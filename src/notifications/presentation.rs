@@ -41,6 +41,7 @@ fn message_from(event: &super::Event, previews: bool, device: Option<&str>) -> M
                 "Scheduled run skipped"
             }
         }
+        Kind::Failed if event.evidence.out_of_usage() => event.evidence.label(),
         Kind::Failed => "Run failed",
         // A turn the person stopped, in the words the transcript uses.
         Kind::Cancelled => "Run stopped",

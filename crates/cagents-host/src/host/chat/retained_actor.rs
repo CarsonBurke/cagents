@@ -898,13 +898,13 @@ fn commit_semantic_entry(
     {
         acknowledge_retained_turn(host, target, Some(sequence), deadline)?;
         let kind = evidence.kind;
-        let mut event = crate::notifications::Event::session(
+        let event = crate::notifications::Event::session(
             target.source.id,
             target.source.launch.provider,
             target.source.launch.recipe.working_directory.clone(),
             evidence,
-        );
-        event.content = content;
+        )
+        .with_content(content);
         if let Some(receipt) = queue_attention(host, target, event, sequence)? {
             let remaining = deadline
                 .checked_duration_since(Instant::now())
@@ -4423,13 +4423,13 @@ fn finish_close_inner(
             {
                 acknowledge_retained_turn(host, &target, Some(entry.sequence), deadline)?;
                 let kind = evidence.kind;
-                let mut notification = crate::notifications::Event::session(
+                let notification = crate::notifications::Event::session(
                     source.id,
                     source.launch.provider,
                     source.launch.recipe.working_directory.clone(),
                     evidence,
-                );
-                notification.content = content;
+                )
+                .with_content(content);
                 if let Some(receipt) = queue_attention(host, &target, notification, entry.sequence)?
                 {
                     receipt

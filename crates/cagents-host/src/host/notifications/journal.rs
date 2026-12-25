@@ -632,7 +632,8 @@ impl Journal {
             .transpose()
             .map_err(|error| error.to_string())?;
         let session = event.target().storage_key();
-        let evidence = serde_json::to_string(&event.evidence).map_err(|error| error.to_string())?;
+        let evidence =
+            serde_json::to_string(&event.evidence.boundary()).map_err(|error| error.to_string())?;
         let serialized = serde_json::to_string(&event).map_err(|error| error.to_string())?;
         let tx = self.0.transaction().map_err(|error| error.to_string())?;
         if let Some((actor, sequence)) = &retained

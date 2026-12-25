@@ -913,16 +913,19 @@ fn changed_for_instance(
                 super::unfinished::failed(&host, &stream.current_session());
             }
             if let Some(notifications) = host.services().notifications() {
-                let mut event = crate::notifications::Event::session(
-                    id,
-                    stream.session.launch.provider,
-                    stream.session.launch.recipe.working_directory.clone(),
-                    evidence.clone(),
+                let content = match &update {
+                    Update::AttentionContext { content, .. } => content.clone(),
+                    _ => None,
+                };
+                notifications.record(
+                    crate::notifications::Event::session(
+                        id,
+                        stream.session.launch.provider,
+                        stream.session.launch.recipe.working_directory.clone(),
+                        evidence.clone(),
+                    )
+                    .with_content(content),
                 );
-                if let Update::AttentionContext { content, .. } = &update {
-                    event.content = content.clone();
-                }
-                notifications.record(event);
             }
             if evidence.kind == crate::notifications::Kind::Waiting {
                 host.services().sandbox_approvals().provider_waiting(id);
