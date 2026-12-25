@@ -604,6 +604,15 @@ fn finished_worktrees_are_found_where_there_is_no_work() {
     assert!(says(&state, "Show 1 in Branches"));
     state.update(Action::Query("one".into()));
     assert!(says(&state, "Show 1 finished worktree"));
+
+    // It does in another project too.
+    let items = vec![merged("One", 1), branch("comet", "b", "One more", 2)];
+    let mut state = viewing(board(&["atlas", "comet"], items), Vec::new());
+    state.update(Action::PullRequests(PullRequestFilter::With));
+    state.update(Action::Project(Some("/atlas/.git".into())));
+    assert!(says(&state, "Look in all projects"));
+    state.update(Action::ShowElsewhere);
+    assert!(shown(&state).contains(&"One more".to_owned()));
 }
 
 /// An agent that waits for the person is under Branches wherever it is, with
@@ -629,11 +638,20 @@ fn an_agent_that_waits_is_listed_where_there_is_no_work() {
         item.worktree.as_mut().unwrap().primary = true;
         item
     };
-    for waiting in [
-        on_main(ActivityState::Approval),
-        doing("idea", ActivityState::Approval),
+    let mut dismissed = doing("again", ActivityState::Approval);
+    dismissed.comparison.as_mut().unwrap().ahead = 2;
+    let filed = Candidate {
+        project: "/atlas/.git".into(),
+        branch: "again".into(),
+        state: CandidateState::Discarded,
+        ..candidate(1, "Dismissed", NOW)
+    };
+    for (waiting, filed) in [
+        (on_main(ActivityState::Approval), Vec::new()),
+        (doing("idea", ActivityState::Approval), Vec::new()),
+        (dismissed, vec![filed]),
     ] {
-        let mut state = viewing(board(&["atlas"], vec![waiting]), Vec::new());
+        let mut state = viewing(board(&["atlas"], vec![waiting]), filed);
         state.set_pull_request_filter(PullRequestFilter::With);
         assert_eq!(state.pull_request_filter(), PullRequestFilter::Without);
         assert_eq!(shown(&state).len(), 1);
@@ -649,6 +667,8 @@ fn an_agent_that_waits_is_listed_where_there_is_no_work() {
         assert_eq!(picked(&state).len(), 1);
         assert_eq!(state.clearable().count(), 0);
         assert!(state.update(Action::DeleteSelected).is_empty());
+        assert_eq!(state.stewardable().count(), 0);
+        assert!(says(&state, "An agent there waits for you"));
     }
     let at_work = vec![
         on_main(ActivityState::Working),

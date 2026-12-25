@@ -805,7 +805,8 @@ impl State {
     }
 
     /// Where there is something to list while the list has nothing: under the
-    /// other tab, or else in the other projects.
+    /// other tab, or else in the other projects. Finished worktrees are only
+    /// offered where none of these has any work.
     fn elsewhere(&self) -> Option<Elsewhere> {
         let here = &self.filter;
         let other = match here.pull_requests {
@@ -827,20 +828,21 @@ impl State {
                 ..all_projects()
             });
         }
-        places.into_iter().find_map(|place| {
-            let work = place.finds(&self.rows);
-            let finished = work == 0;
-            let found = if finished {
-                place.finds_finished(&self.rows)
-            } else {
-                work
-            };
-            (found > 0).then_some(Elsewhere {
-                place,
-                found,
-                finished,
+        let first_with = |finished: bool| {
+            places.iter().find_map(|place| {
+                let found = if finished {
+                    place.finds_finished(&self.rows)
+                } else {
+                    place.finds(&self.rows)
+                };
+                (found > 0).then(|| Elsewhere {
+                    place: place.clone(),
+                    found,
+                    finished,
+                })
             })
-        })
+        };
+        first_with(false).or_else(|| first_with(true))
     }
 
     /// Whether Git reads run on this computer, where the candidates are.
@@ -1127,8 +1129,12 @@ impl State {
     }
 
     /// The branch or pull request a row is, where the steward queue can take
-    /// it: one that isn't work any more has it refuse all it is marked with.
+    /// it: one that isn't work any more has it refuse all it is marked with,
+    /// and one the person dismissed is only listed for the agent there.
     fn item_to_steward(&self, row: &Row) -> Option<&crate::work::Item> {
+        if !row.is_work() {
+            return None;
+        }
         let projects = &self.board.as_ref()?.projects;
         self.item(row).filter(|item| {
             projects

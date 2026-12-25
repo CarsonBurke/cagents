@@ -1295,7 +1295,8 @@ impl<'a> View<'a> {
         if state.selection.is_empty() {
             return None;
         }
-        let listed = state.selected_rows().len();
+        let selected_rows = state.selected_rows();
+        let listed = selected_rows.len();
         let hidden = state.selection.len() - listed;
         let count = |words: String| {
             design::body(words)
@@ -1334,6 +1335,16 @@ impl<'a> View<'a> {
                 .spacing(space::XS)
                 .align_y(Alignment::Center),
         );
+        // Nothing is offered for these, which says why.
+        if listed > 0 && selected_rows.iter().all(|row| row.waits) {
+            let why = if listed == 1 {
+                "An agent there waits for you"
+            } else {
+                "Agents there wait for you"
+            };
+            toolbar = toolbar
+                .push(design::caption(why).class(cosmic::theme::Text::Custom(design::muted_text)));
+        }
         // Each says how many it is about where that isn't all of them.
         let some = |count: usize,
                     all: &'static str,
