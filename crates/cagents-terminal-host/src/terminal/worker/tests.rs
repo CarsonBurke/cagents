@@ -730,7 +730,11 @@ fn a_recognized_agent_replaces_the_shells_title() {
     let deadline = Instant::now() + Duration::from_secs(3);
     while worker.agent_process.is_none() {
         worker.observe_foreground();
-        assert!(Instant::now() < deadline, "the agent was never recognized");
+        assert!(
+            Instant::now() < deadline,
+            "the agent was never recognized; {}",
+            foreground_evidence(&worker)
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(worker.display_title, "claude · casmi");
@@ -3186,7 +3190,11 @@ fn fresh_omp_activity_does_not_require_a_resumable_session() {
     });
     let deadline = Instant::now() + Duration::from_secs(3);
     while worker.observe_agent_process().is_none() {
-        assert!(Instant::now() < deadline, "PTY foreground never became OMP");
+        assert!(
+            Instant::now() < deadline,
+            "PTY foreground never became OMP; {}",
+            foreground_evidence(&worker)
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
     // Only Linux verifies OMP's synthetic /dev/pts marker. Darwin should
@@ -3377,7 +3385,8 @@ fn activity_application_rejects_replaced_processes_and_expired_results() {
         }
         assert!(
             Instant::now() < startup_deadline,
-            "PTY foreground never became Claude"
+            "PTY foreground never became Claude; {}",
+            foreground_evidence(&worker)
         );
         std::thread::sleep(Duration::from_millis(1));
     };
@@ -4834,7 +4843,8 @@ fn foreground_sampling_discovers_shell_exec_without_a_process_group_change() {
         worker.observe_foreground();
         assert!(
             std::time::Instant::now() < deadline,
-            "unchanged foreground group hid shell exec"
+            "unchanged foreground group hid shell exec; {}",
+            foreground_evidence(&worker)
         );
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -4854,12 +4864,23 @@ fn agent_sleep_fixture(path: &std::path::Path) {
 
 #[cfg(target_os = "macos")]
 fn agent_sleep_fixture(path: &std::path::Path) {
-    // Give the stand-in an inspectable provider environment. The protected
-    // system sleep binary does not expose the environment on Darwin.
-    fs::copy("/bin/sleep", path).unwrap();
-    let result = std::process::Command::new("/usr/bin/codesign")
-        .args(["--force", "--sign", "-"])
-        .arg(path)
+    // Darwin hides the environment of its own sleep, and kills a copy signed
+    // here: system programs are arm64e, which only Apple may sign. Rust links
+    // with the system compiler, so one is present to build a stand-in.
+    const SOURCE: &str = r#"
+#include <stdlib.h>
+#include <time.h>
+int main(int argc, char **argv) {
+    double seconds = argc > 1 ? atof(argv[1]) : 0;
+    struct timespec left = {(time_t)seconds, (long)((seconds - (time_t)seconds) * 1e9)};
+    return nanosleep(&left, NULL);
+}
+"#;
+    let source = tempfile::Builder::new().suffix(".c").tempfile().unwrap();
+    fs::write(source.path(), SOURCE).unwrap();
+    let result = std::process::Command::new("/usr/bin/cc")
+        .arg("-o")
+        .args([path, source.path()])
         .output()
         .unwrap();
     assert!(
@@ -4867,6 +4888,27 @@ fn agent_sleep_fixture(path: &std::path::Path) {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+}
+
+/// What the kernel says holds the terminal's foreground, for a test whose
+/// agent was not recognized. It counts the environment rather than showing it.
+fn foreground_evidence(worker: &Worker) -> String {
+    let Some(group) = worker.foreground_group() else {
+        return "no foreground group".into();
+    };
+    let program = crate::process::program_of(group.unsigned_abs())
+        .map(|(path, arguments)| (path, String::from_utf8_lossy(&arguments).into_owned()));
+    #[cfg(target_os = "linux")]
+    let kernel = fs::read_to_string(format!("/proc/{group}/stat"));
+    #[cfg(target_os = "macos")]
+    let kernel = (
+        crate::process::table::record(group)
+            .map(|record| (record.name(), record.bsd.pbsi_status, record.session)),
+        crate::process::inspect::arguments(group.unsigned_abs())
+            .map(|read| (read.arguments.len(), read.environment.len())),
+        crate::process::inspect::working_directory(group.unsigned_abs()),
+    );
+    format!("group {group}: program {program:?}, kernel {kernel:?}")
 }
 
 #[test]
