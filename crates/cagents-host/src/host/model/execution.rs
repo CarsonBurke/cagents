@@ -1607,6 +1607,10 @@ impl Registry {
                 } else {
                     super::views::adopt_authenticated_agent_pane(tx, agent.id, retained, &adopted)?
                 };
+                // Rewriting the record drops that the process before ended.
+                if process_ended(tx, agent.id)? {
+                    note_interrupted_process_gone_in(tx, agent.id)?;
+                }
                 tx.execute(
                     "UPDATE agents SET record = ?2 WHERE id = ?1",
                     params![agent.id.to_string(), agent_over_stored(tx, &agent)?],
