@@ -689,6 +689,39 @@ impl UiUpdateGuard {
         Ok(guard)
     }
 
+    /// Lets go of the launch fence for `work`, which changes nothing that is in
+    /// use, and takes it back. Windows open and agents start meanwhile, so what
+    /// was seen under the fence before has to be looked at again.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn while_free<T>(
+        &self,
+        timeout: Duration,
+        work: impl FnOnce() -> T,
+    ) -> io::Result<T> {
+        let lock = self
+            .lock
+            .as_ref()
+            .ok_or_else(|| io::Error::other("update launch fence was released"))?;
+        lock.unlock()?;
+        let done = work();
+        let deadline = Instant::now() + timeout;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => return Ok(done),
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "cagents is starting or being installed elsewhere; try again in a moment",
+                    ));
+                }
+                Err(fs::TryLockError::Error(error)) => return Err(error),
+            }
+        }
+    }
+
     /// Wait on a fresh description for the installer or successor to release
     /// its inherited launch fence. A timed-out waiter owns no queued flock.
     #[cfg(target_os = "linux")]
