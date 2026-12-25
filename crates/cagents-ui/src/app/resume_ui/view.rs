@@ -42,6 +42,8 @@ const LIST_SHARE: f32 = 0.5;
 /// conversation to be worth the room it takes from the titles.
 const DETAIL_MIN_WIDTH: f32 = 360.0;
 const PANEL_MAX_WIDTH: f32 = 1040.0;
+/// The most of a project's or worktree's name its segment shows.
+const REACH_LABEL: f32 = 200.0;
 const PANEL_MAX_HEIGHT: f32 = 720.0;
 /// The room beneath the header the preview keeps however few rows there
 /// are, so a single match still shows how its conversation went.
@@ -274,7 +276,7 @@ impl Cagents {
         ])
         .spacing(space::S);
         if let Some(scope) = &state.scope {
-            header = header.push(resume_reaches(scope, &state.counts));
+            header = header.push(resume_reaches(scope, state.holds_unsent(), &state.counts));
         }
         for unlisted in self.resume_unlisted() {
             // Text, so on the title's column; the field and the reach
@@ -688,7 +690,7 @@ impl Cagents {
         let state = &self.resume_ui;
         // The nearest place, in the order Tab visits them, that has matches.
         let elsewhere = state.scope.as_ref().and_then(|scope| {
-            let order: Vec<Reach> = scope.reaches().collect();
+            let order: Vec<Reach> = scope.reaches(state.holds_unsent()).collect();
             let at = order.iter().position(|reach| *reach == scope.reach)?;
             (1..order.len()).find_map(|presses| {
                 let reach = order[(at + presses) % order.len()];
@@ -710,7 +712,11 @@ impl Cagents {
                     1 => "1 chat".to_owned(),
                     count => format!("{count} chats"),
                 },
-                if presses == 1 { "" } else { " twice" }
+                match presses {
+                    1 => "",
+                    2 => " twice",
+                    _ => " three times",
+                }
             ));
         }
         let mut lines = lines.into_iter();
@@ -1283,10 +1289,14 @@ fn resume_exchange(row: &Row) -> impl Iterator<Item = Element<'_, Message>> {
 }
 
 /// Where the picker looks, with how many conversations each place holds.
-pub(super) fn resume_reaches<'a>(scope: &Scope, counts: &[usize; 3]) -> Element<'a, Message> {
+pub(super) fn resume_reaches<'a>(
+    scope: &Scope,
+    unsent: bool,
+    counts: &[usize; Reach::ALL.len()],
+) -> Element<'a, Message> {
     crate::ui_controls::segmented_controls(
         scope
-            .reaches()
+            .reaches(unsent)
             .map(|reach| {
                 let selected = reach == scope.reach;
                 let count = counts[reach.index()].to_string();
@@ -1296,12 +1306,13 @@ pub(super) fn resume_reaches<'a>(scope: &Scope, counts: &[usize; 3]) -> Element<
                 let room = "0".repeat(count.len().max(3));
                 let counted = |count: String| -> Element<'a, Message> {
                     let label = if selected {
-                        design::heading(scope.label(reach))
+                        FadeText::heading(scope.label(reach))
                     } else {
-                        design::body(scope.label(reach))
+                        crate::ui_controls::fade_text(scope.label(reach))
                     };
                     widget::row::with_children(vec![
-                        label.into(),
+                        // A long branch leaves the other reaches their room.
+                        widget::container(label).max_width(REACH_LABEL).into(),
                         crate::ui_controls::filter_count_badge(count, selected),
                     ])
                     .spacing(space::XS + space::XXS)
@@ -1313,7 +1324,7 @@ pub(super) fn resume_reaches<'a>(scope: &Scope, counts: &[usize; 3]) -> Element<
                 let icon = match reach {
                     Reach::Worktree => Some(crate::ui_controls::Icon::Worktree),
                     Reach::Project => Some(crate::ui_controls::Icon::Folder),
-                    Reach::Everywhere => None,
+                    Reach::Everywhere | Reach::Unsent => None,
                 };
                 let mut contents: Vec<Element<'_, Message>> = Vec::new();
                 if let Some(icon) = icon {
@@ -1332,7 +1343,10 @@ pub(super) fn resume_reaches<'a>(scope: &Scope, counts: &[usize; 3]) -> Element<
                         .spacing(space::XS)
                         .align_y(Alignment::Center),
                 )
-                .name(format!("Show chats from {}", scope.label(reach)))
+                .name(match reach {
+                    Reach::Unsent => "Show chats with something unsent".to_owned(),
+                    reach => format!("Show chats from {}", scope.label(reach)),
+                })
                 .selected(selected)
                 .padding([space::XXS + 1.0, space::S + space::XXS])
                 .class(crate::ui_controls::segment_button_style(selected))

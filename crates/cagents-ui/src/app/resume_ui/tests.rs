@@ -20,8 +20,8 @@ fn climbing_counts_keep_the_reach_segments_in_place() {
             nested: Vec::new(),
         }),
     };
-    let segments = |counts: [usize; 3]| {
-        let mut bar = resume_reaches(&scope, &counts);
+    let segments = |unsent: bool, counts: [usize; 4]| {
+        let mut bar = resume_reaches(&scope, unsent, &counts);
         let renderer = crate::app::tests::headless_renderer();
         let mut tree = Tree::new(bar.as_widget());
         let node = bar.as_widget_mut().layout(
@@ -36,12 +36,14 @@ fn climbing_counts_keep_the_reach_segments_in_place() {
             .iter()
             .flat_map(|bar| bar.children().iter().map(layout::Node::bounds))
             .collect();
-        assert_eq!(segments.len(), 3, "{counts:?}");
+        assert_eq!(segments.len(), 3 + usize::from(unsent), "{counts:?}");
         (node.size(), segments)
     };
-    let first = segments([1, 4, 9]);
-    for counts in [[12, 40, 98], [120, 400, 999]] {
-        assert_eq!(segments(counts), first, "{counts:?}");
+    for unsent in [false, true] {
+        let first = segments(unsent, [1, 4, 9, 1]);
+        for counts in [[12, 40, 98, 12], [120, 400, 999, 120]] {
+            assert_eq!(segments(unsent, counts), first, "{counts:?}");
+        }
     }
 }
 
@@ -3606,7 +3608,7 @@ fn the_picker_looks_in_its_project_until_told_to_look_wider() {
         cards
     };
     assert_eq!(listed(&app), sorted(vec![inside.card, branch.card]));
-    assert_eq!(app.resume_ui.counts, [1, 2, 3]);
+    assert_eq!(app.resume_ui.counts, [1, 2, 3, 0]);
     let tab = |app: &mut Cagents, shift: bool| {
         let mut event = crate::app::dialog_ui::tests::key_press(keyboard::key::Named::Tab);
         if let keyboard::Event::KeyPressed { modifiers, .. } = &mut event {
@@ -3630,7 +3632,7 @@ fn the_picker_looks_in_its_project_until_told_to_look_wider() {
     let _ = app.update_resume(Action::Reach(Reach::Project));
     let _ = app.update_resume(Action::Query("zzzz".into()));
     assert!(listed(&app).is_empty());
-    assert_eq!(app.resume_ui.counts, [0, 0, 0]);
+    assert_eq!(app.resume_ui.counts, [0, 0, 0, 0]);
 }
 
 /// Chats of other projects can be read before this one's, so an empty list says
@@ -3914,11 +3916,14 @@ fn a_loose_match_is_listed_only_when_no_chat_has_the_word() {
         resume_matches(rows, query, &heard::Listening::default(), scope, None)
     };
     let mut rows = vec![row(here, "Port a rewrite")];
-    assert_eq!(matches(&rows, "port", Some(&scope)), (vec![0], [0, 1, 1]));
-    assert_eq!(matches(&rows, "prt", Some(&scope)), (vec![0], [0, 1, 1]));
+    assert_eq!(
+        matches(&rows, "port", Some(&scope)),
+        (vec![0], [0, 1, 1, 0])
+    );
+    assert_eq!(matches(&rows, "prt", Some(&scope)), (vec![0], [0, 1, 1, 0]));
     rows.push(row(there, "Read the prt file"));
-    assert_eq!(matches(&rows, "prt", Some(&scope)), (vec![], [0, 0, 1]));
-    assert_eq!(matches(&rows, "prt", None), (vec![1], [0, 0, 1]));
+    assert_eq!(matches(&rows, "prt", Some(&scope)), (vec![], [0, 0, 1, 0]));
+    assert_eq!(matches(&rows, "prt", None), (vec![1], [0, 0, 1, 0]));
 }
 
 /// The row the reader chose stays the one Enter resumes when a chat that has
@@ -3964,16 +3969,16 @@ fn a_chosen_loose_match_stays_chosen_when_a_chat_with_the_word_arrives() {
     assert_eq!(listed(&app), ["Part of the plan"]);
     assert_eq!(chosen(&app), "Part of the plan");
     // Each reach counts what it lists: elsewhere, only the chat with the word.
-    assert_eq!(app.resume_ui.counts, [0, 1, 1]);
+    assert_eq!(app.resume_ui.counts, [0, 1, 1, 0]);
 
     arrives(&mut app, row(here, "Open a prt file", 4));
     assert_eq!(listed(&app), ["Part of the plan", "Open a prt file"]);
     assert_eq!(chosen(&app), "Part of the plan");
-    assert_eq!(app.resume_ui.counts, [0, 2, 2]);
+    assert_eq!(app.resume_ui.counts, [0, 2, 2, 0]);
 
     let _ = app.update_resume(Action::Reach(Reach::Everywhere));
     assert_eq!(listed(&app), ["Open a prt file", "Read the prt file"]);
-    assert_eq!(app.resume_ui.counts, [0, 1, 2]);
+    assert_eq!(app.resume_ui.counts, [0, 1, 2, 0]);
 }
 
 /// An open picker listing a chat for each of `titles`, the newest first.
@@ -5150,6 +5155,56 @@ fn a_closed_chat_says_it_has_an_unsent_message_and_is_found_by_its_words() {
         Some("Ask about the zeppelin invoice")
     );
     assert!(app.kept_chat_entry(entry.card).is_none());
+}
+
+/// The Unsent reach lists what was never sent wherever its chat ran, and is
+/// offered only while there is some.
+#[test]
+fn unsent_messages_of_every_project_are_one_press_away() {
+    let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let sent = SavedConversation {
+        session: {
+            let mut session = saved(here.path()).session;
+            session.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+            session
+        },
+        ..saved(here.path())
+    };
+    let unsent = saved(there.path());
+    let looked = |app: &mut Cagents| {
+        let scope = Scope {
+            reach: Reach::Project,
+            project: "shop".into(),
+            roots: vec![here.path().into()],
+            worktree: None,
+        };
+        app.resume_ui.open = true;
+        app.resume_ui.scope = Some(scope);
+        let generation = app.resume_ui.generation;
+        app.resume_ui.rows.clear();
+        list(app, generation, vec![sent.clone(), unsent.clone()]);
+    };
+    let back = |app: &mut Cagents| {
+        assert!(app.step_resume_reach(true).units() > 0);
+        app.resume_ui.scope.as_ref().unwrap().reach
+    };
+    looked(&mut app);
+    assert_eq!(app.resume_ui.counts, [0, 1, 2, 0]);
+    assert_eq!(back(&mut app), Reach::Everywhere, "nothing is unsent");
+
+    closed_with(&mut app, &unsent, "Ask about the invoice");
+    looked(&mut app);
+    assert_eq!(app.resume_ui.counts, [0, 1, 2, 1]);
+    assert_eq!(app.resume_ui.row_at(0).unwrap().card, sent.card);
+    assert_eq!(back(&mut app), Reach::Unsent);
+    assert_eq!(app.resume_ui.visible.len(), 1);
+    assert_eq!(app.resume_ui.row_at(0).unwrap().card, unsent.card);
+    // A search that finds none of them keeps it, to say so.
+    let _ = app.update_resume(Action::Query("zzzz".into()));
+    hears(&mut app, Vec::new(), false);
+    assert_eq!(app.resume_empty_reason(), "No chats match “zzzz”.");
+    assert!(app.resume_ui.holds_unsent());
 }
 
 /// A chat found by what it had not sent stays where it was left: its words
