@@ -2031,8 +2031,8 @@ A saved command is instructions you start an agent on again and again, such as
 on them. Choose one and press **Enter**: it runs in the current project, or
 the open pull request's when none is selected. One that takes a pull request
 runs on the one open in the focused pane, or else the current worktree's. A
-command that needs something the palette cannot tell from where you are, such as an issue number
-or a note you type, asks for it in the palette first.
+command that needs something the palette cannot tell from where you are, such
+as an issue number or a note you type, asks for it in the palette first.
 
 Once started, the palette shows where the run went, as provider, account and
 model, with why that account was chosen, and **Open agent** focuses the new
