@@ -8,8 +8,9 @@
 //! notice reaches this computer's attention journal, sessions or phone.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::mpsc::{Receiver, Sender, channel},
+    time::Instant,
 };
 
 use uuid::Uuid;
@@ -45,6 +46,10 @@ pub(super) struct DeviceNotices {
     claims: BTreeMap<ClientId, Claim>,
     /// By desktop identity, which a conversation keeps from notice to notice.
     posted: BTreeMap<Uuid, Posted>,
+    /// What an earlier daemon may have left on the desktop, by the same
+    /// identity, and when to take off what no window has claimed of it.
+    left: BTreeSet<Uuid>,
+    left_due: Option<Instant>,
     /// Windows waiting to hear whether their claim is on the desktop.
     waiting: Vec<(ClientId, Sender<Outcome>)>,
 }
@@ -70,6 +75,11 @@ impl Steps {
             // A window that gave up waiting has nothing left to hear.
             let _ = waiting.send(outcome.clone().map(|()| declined));
         }
+    }
+
+    /// The toasts these put on the desktop.
+    pub(super) fn toasts(&self) -> impl Iterator<Item = Uuid> {
+        self.post.iter().map(|(toast, _)| toast.id)
     }
 
     /// Whether a desktop is needed: also to answer a window that has nothing
@@ -119,9 +129,31 @@ impl DeviceNotices {
         self.posted.get(&id).cloned()
     }
 
+    /// An earlier daemon may have left the toasts `left` on the desktop. The
+    /// windows that asked for them have until `due` to come back.
+    pub(super) fn left_behind(&mut self, left: BTreeSet<Uuid>, due: Instant) {
+        self.left = left;
+        self.left_due = Some(due);
+    }
+
+    /// When what an earlier daemon left is next looked at.
+    pub(super) fn left_due(&self) -> Option<Instant> {
+        self.left_due
+            .filter(|due| !self.left.is_empty() && *due > Instant::now())
+    }
+
+    /// What an earlier daemon left that no window named in time.
+    fn abandoned(&self) -> impl Iterator<Item = &Uuid> {
+        let due = self.left_due.is_some_and(|due| due <= Instant::now());
+        self.left
+            .iter()
+            .filter(move |id| due && !self.posted.contains_key(id))
+    }
+
     /// Whether a notice nobody claims is still on the desktop.
     pub(super) fn has_stale(&self) -> bool {
-        !self.posted.is_empty() && {
+        let mut shown = self.posted.keys().chain(self.abandoned()).peekable();
+        shown.peek().is_some() && {
             let claimed: Vec<Uuid> = self
                 .claims
                 .values()
@@ -132,7 +164,7 @@ impl DeviceNotices {
                         .map(|(_, event)| desktop_id(&claim.device, &event.target))
                 })
                 .collect();
-            self.posted.keys().any(|id| !claimed.contains(id))
+            shown.any(|id| !claimed.contains(id))
         }
     }
 
@@ -165,6 +197,7 @@ impl DeviceNotices {
         let remove = self
             .posted
             .keys()
+            .chain(self.abandoned())
             .filter(|id| !wanted.contains_key(id))
             .copied()
             .collect();
@@ -234,6 +267,7 @@ pub(super) async fn carry_out(
 
 impl DeviceNotices {
     pub(super) fn note(&mut self, id: Uuid, posted: Option<Posted>) {
+        self.left.remove(&id);
         match posted {
             Some(posted) => self.posted.insert(id, posted),
             None => self.posted.remove(&id),
@@ -389,6 +423,42 @@ mod tests {
         policy.enabled = false;
         let steps = settle(&mut notices, &policy, &own);
         assert_eq!((steps.remove.len(), steps.post.len()), (1, 0));
+    }
+
+    /// Its window may be closed for good, or come back and name it.
+    #[test]
+    fn what_the_last_daemon_left_goes_unless_its_window_comes_back() {
+        let policy = Preferences::default();
+        let own = Snapshot::default();
+        let kept = (
+            Uuid::new_v4(),
+            event(Target::Session(TerminalId::new()), Kind::Waiting),
+        );
+        let shown = desktop_id("build-host", &kept.1.target);
+        let abandoned = Uuid::new_v4();
+        let mut notices = DeviceNotices::default();
+        let later = Instant::now() + std::time::Duration::from_secs(60 * 60);
+        notices.left_behind([shown, abandoned].into(), later);
+        assert_eq!(notices.left_due(), Some(later));
+        assert!(!notices.has_stale(), "its windows may still come back");
+        assert!(!notices.steps(&policy, &own).need_desktop());
+
+        drop(notices.claim(
+            WINDOW,
+            claim("build-host", std::slice::from_ref(&kept)),
+            &[kept.0],
+        ));
+        notices.left_due = Some(Instant::now());
+        assert!(notices.has_stale());
+        let steps = settle(&mut notices, &policy, &own);
+        assert_eq!(steps.remove, [abandoned]);
+        assert!(steps.post.is_empty(), "it shows already");
+        assert!(!notices.has_stale());
+        assert_eq!(notices.left_due(), None);
+
+        assert!(notices.forget(WINDOW));
+        assert_eq!(settle(&mut notices, &policy, &own).remove, [shown]);
+        assert!(!notices.has_stale());
     }
 
     #[test]

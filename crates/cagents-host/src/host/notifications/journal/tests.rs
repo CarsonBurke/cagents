@@ -1922,3 +1922,17 @@ fn a_merged_worktree_back_in_an_earlier_state_says_so_without_a_new_alert() {
     assert_eq!(notice.id, second.id);
     assert!(notice.acknowledged);
 }
+
+#[test]
+fn a_devices_toasts_are_known_after_reopening_until_they_are_gone() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("attention.sqlite3");
+    let (gone, left) = (Uuid::new_v4(), Uuid::new_v4());
+    let mut journal = Journal::open(&path).unwrap();
+    journal.remember_device_toasts([gone, left]).unwrap();
+    journal.remember_device_toasts([left]).unwrap();
+    journal.forget_device_toast(gone).unwrap();
+    drop(journal);
+    let journal = Journal::open(&path).unwrap();
+    assert_eq!(journal.device_toasts(), Ok(BTreeSet::from([left])));
+}
