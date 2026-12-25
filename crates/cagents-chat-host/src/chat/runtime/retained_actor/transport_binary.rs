@@ -425,13 +425,15 @@ impl RemoteActor {
             let _ = self.0.own_window_codec.set(codec);
             codec
         };
+        let shared = || {
+            self.presentation_until(ask.chat, ask.after, deadline)
+                .map(|answer| answer.map(|response| (Scope::SharedOnly, response)))
+        };
         match codec {
-            None => Ok(self
-                .presentation_until(ask.chat, ask.after, deadline)?
-                .map(|response| (Scope::SharedOnly, response))),
+            None => shared(),
             Some(false) => {
                 let present = |ask: &Ask| {
-                    self.answer_until::<(Scope, reading::Presented)>(
+                    self.answer_until::<(reading::Shown, reading::Presented)>(
                         "own_window",
                         json!([ask]),
                         deadline,
@@ -445,7 +447,10 @@ impl RemoteActor {
                     })?;
                 }
                 Ok(match answer {
-                    Ok((scope, reading::Presented::Known(response))) => {
+                    // Which rows a window of an unknown kind has is anybody's
+                    // guess, so this reader follows the one all share.
+                    Ok((reading::Shown(None), _)) => return shared(),
+                    Ok((reading::Shown(Some(scope)), reading::Presented::Known(response))) => {
                         Ok((scope, response.into()))
                     }
                     Ok((_, reading::Presented::UnknownChange)) => Err(ONLY_CHANGES.into()),

@@ -194,7 +194,7 @@ impl Runtime {
             self.drop_kept_place();
         }
         if changed && !visible {
-            self.find_navigation.reader_moved();
+            self.find_navigation.reader_left();
             // Behind a subagent's transcript it was out of sight already.
             if self.selected_subagent.is_none() {
                 self.look_away();

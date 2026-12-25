@@ -4760,7 +4760,7 @@ impl Runtime {
                     .values()
                     .filter_map(|cached| cached.item.as_ref())
                     .any(|item| !current.contains(&Arc::as_ptr(item)));
-                self.prepared_kept_rows = !replaced;
+                self.prepared_kept_rows = !replaced && !cache.is_empty();
                 read_anew |= replaced;
             }
         }
@@ -4797,7 +4797,7 @@ impl Runtime {
                     carried.insert(key.clone());
                     return true;
                 }
-                if context_changed && (cached.reader_context != context || !listed) {
+                if read_anew && (cached.reader_context != context || !listed) {
                     return false;
                 }
                 cached.item.as_ref().is_some_and(|item| {

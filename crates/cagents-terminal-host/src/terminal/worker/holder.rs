@@ -32,6 +32,7 @@ use orphans::Orphans;
 use watch::Watch;
 
 use std::{
+    collections::VecDeque,
     fs::{File, OpenOptions},
     io::{self, Read, Write},
     os::{
@@ -44,7 +45,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -834,43 +835,71 @@ fn attach_with_replay_protection(
         return Err("Parking a terminal requires an authenticated registered holder".into());
     }
     let mut original_role = None;
-    if let Some(record) = &evidence
-        && record.application != crate::instance::APPLICATION_ID
-    {
-        let next = recovery
-            .as_ref()
-            .ok_or("Cross-role adoption requires issued recovery lineage")?;
-        let proof = next
-            .source
-            .continuity
-            .live_proof()
-            .ok_or("Cross-role adoption has no successor proof")?;
-        let (original, _) = inspect_current(socket, record, &proof)?;
-        if next.execution_recipe != original.execution_recipe
-            || next.execution_environment != original.execution_environment
-            || next.source.launch != original.source.launch
-            || (next.source != original.source && !next.previous_sources.contains(&original.source))
-        {
-            return Err(
-                "Cross-role adoption does not retain the holder's exact issued source".into(),
-            );
-        }
-        original_role = crate::daemon::holder_registry::OriginalRole::authenticated(
-            record,
-            &original
+    let recovery = match (&evidence, recovery) {
+        (Some(record), Some(recovery)) => {
+            let cross_role = record.application != crate::instance::APPLICATION_ID;
+            let proof = recovery
                 .source
                 .continuity
                 .live_proof()
-                .ok_or("Original holder source has no proof")?,
-            &proof,
-        )?;
-    }
-    let recovery = match (&evidence, recovery) {
-        (Some(record), Some(recovery)) => {
-            Some(prepare_registered_adoption(socket, record, recovery)?)
+                .ok_or(if cross_role {
+                    "Cross-role adoption has no successor proof"
+                } else {
+                    "Adoption has no successor proof"
+                })?;
+            let (current, archives_history) = match take_cached_inspection(socket, record, &proof) {
+                Some(cached) => cached,
+                None => {
+                    let (current, _, _, archives_history) =
+                        inspect_replay(socket, record, &proof, false)?;
+                    (current, archives_history)
+                }
+            };
+            if cross_role {
+                if recovery.execution_recipe != current.execution_recipe
+                    || recovery.execution_environment != current.execution_environment
+                    || recovery.source.launch != current.source.launch
+                    || (recovery.source != current.source
+                        && !recovery.previous_sources.contains(&current.source))
+                {
+                    return Err(
+                        "Cross-role adoption does not retain the holder's exact issued source"
+                            .into(),
+                    );
+                }
+                original_role = crate::daemon::holder_registry::OriginalRole::authenticated(
+                    record,
+                    &current
+                        .source
+                        .continuity
+                        .live_proof()
+                        .ok_or("Original holder source has no proof")?,
+                    &proof,
+                )?;
+            }
+            Some(prepare_registered_adoption_from(
+                record,
+                &proof,
+                recovery,
+                current,
+                archives_history,
+            )?)
         }
-        (_, recovery) => recovery,
+        (Some(record), None) => {
+            invalidate_cached_inspection(socket, record.terminal);
+            if record.application != crate::instance::APPLICATION_ID {
+                return Err("Cross-role adoption requires issued recovery lineage".into());
+            }
+            None
+        }
+        (None, recovery) => recovery,
     };
+    if evidence
+        .as_ref()
+        .is_some_and(|record| !record.holder.is_current() || recovery.is_none())
+    {
+        return Err("holder adoption requires matching live process evidence and lineage".into());
+    }
     let failed =
         |error: io::Error| format!("adopt terminal holder at {}: {error}", socket.display());
     let deadline = Instant::now() + HANDOVER_TIMEOUT;
@@ -3473,6 +3502,87 @@ fn hand_over_with(
     }))
 }
 
+const MAX_CACHED_INSPECTIONS: usize = 128;
+
+struct CachedInspection {
+    socket: PathBuf,
+    record: Record,
+    proof: crate::model::HostSessionProof,
+    recovery: Recovery,
+    archives_history: bool,
+    inspected_at: Instant,
+}
+
+fn recent_inspections() -> &'static Mutex<VecDeque<CachedInspection>> {
+    static CACHE: OnceLock<Mutex<VecDeque<CachedInspection>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn cache_inspection(
+    socket: &Path,
+    record: &Record,
+    proof: &crate::model::HostSessionProof,
+    recovery: Recovery,
+    archives_history: bool,
+) {
+    let now = Instant::now();
+    let mut cache = recent_inspections()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.retain(|entry| {
+        now.saturating_duration_since(entry.inspected_at) < HANDOVER_TIMEOUT
+            && entry.socket != socket
+            && entry.record.terminal != record.terminal
+    });
+    if cache.len() >= MAX_CACHED_INSPECTIONS {
+        cache.pop_front();
+    }
+    cache.push_back(CachedInspection {
+        socket: socket.to_path_buf(),
+        record: record.clone(),
+        proof: proof.clone(),
+        recovery,
+        archives_history,
+        inspected_at: now,
+    });
+}
+
+fn invalidate_cached_inspection(socket: &Path, terminal: crate::model::TerminalId) {
+    let mut cache = recent_inspections()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.retain(|entry| entry.socket != socket && entry.record.terminal != terminal);
+}
+
+fn take_cached_inspection(
+    socket: &Path,
+    record: &Record,
+    proof: &crate::model::HostSessionProof,
+) -> Option<(Recovery, bool)> {
+    let now = Instant::now();
+    let mut matched = None;
+    {
+        let mut cache = recent_inspections()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut kept = VecDeque::with_capacity(cache.len());
+        while let Some(entry) = cache.pop_front() {
+            if now.saturating_duration_since(entry.inspected_at) >= HANDOVER_TIMEOUT {
+                continue;
+            }
+            if entry.socket == socket || entry.record.terminal == record.terminal {
+                if entry.socket == socket && entry.record == *record && entry.proof == *proof {
+                    matched = Some((entry.recovery, entry.archives_history));
+                }
+                continue;
+            }
+            kept.push_back(entry);
+        }
+        *cache = kept;
+    }
+    matched.filter(|_| record.holder.is_current())
+}
+
 /// Reads only the memory of a proven orphan holder; does not adopt or release it.
 pub fn inspect(
     socket: &Path,
@@ -3480,10 +3590,13 @@ pub fn inspect(
     proof: &crate::model::HostSessionProof,
 ) -> Result<(Recovery, bool), String> {
     let (mut recovery, lost, _, archives_history) = inspect_replay(socket, expected, proof, false)?;
+    let raw = recovery.clone();
     if !archives_history {
         recovery.archived_history = recovery.legacy_history(expected)?.flatten();
     }
-    Ok((recovery.with_history()?, lost))
+    let expanded = recovery.with_history()?;
+    cache_inspection(socket, expected, proof, raw, archives_history);
+    Ok((expanded, lost))
 }
 
 /// Reads only the immediate issuing owner and its execution settings.
@@ -3504,17 +3617,13 @@ pub fn protects_replay(
     inspect_replay(socket, expected, proof, true).map(|(_, _, supported, _)| supported)
 }
 
-fn prepare_registered_adoption(
-    socket: &Path,
+fn prepare_registered_adoption_from(
     record: &Record,
+    proof: &crate::model::HostSessionProof,
     recovery: Recovery,
+    mut current: Recovery,
+    archives_history: bool,
 ) -> Result<Recovery, String> {
-    let proof = recovery
-        .source
-        .continuity
-        .live_proof()
-        .ok_or("Adoption has no successor proof")?;
-    let (mut current, _, _, archives_history) = inspect_replay(socket, record, &proof, false)?;
     if archives_history {
         return recovery.transfer_history_from(&current);
     }
@@ -3525,7 +3634,7 @@ fn prepare_registered_adoption(
     let current_binding = current.legacy_history(record)?;
     let migrated = current_binding.is_some();
     current.archived_history = current_binding.flatten();
-    let same_owner = current.source.continuity.live_proof().as_ref() == Some(&proof);
+    let same_owner = current.source.continuity.live_proof().as_ref() == Some(proof);
     let recovery = if migrated {
         recovery.transfer_history_from(&current)?
     } else {
@@ -3543,9 +3652,12 @@ fn inspect_replay(
     proof: &crate::model::HostSessionProof,
     omit_history: bool,
 ) -> Result<(Recovery, bool, bool, bool), String> {
-    let control =
-        crate::daemon::holder_registry::connect_until(socket, Instant::now() + HANDOVER_TIMEOUT)
-            .map_err(|error| error.to_string())?;
+    if !expected.holder.is_current() {
+        return Err("holder socket does not belong to the recorded process".into());
+    }
+    let deadline = Instant::now() + HANDOVER_TIMEOUT;
+    let control = crate::daemon::holder_registry::connect_until(socket, deadline)
+        .map_err(|error| error.to_string())?;
     let peer = peer_credentials(&control).map_err(|error| error.to_string())?;
     if peer.uid != crate::daemon::current_uid()
         || i64::from(peer.pid) != i64::from(expected.holder.pid)
@@ -3553,13 +3665,7 @@ fn inspect_replay(
     {
         return Err("holder socket does not belong to the recorded process".into());
     }
-    control
-        .set_read_timeout(Some(HANDOVER_TIMEOUT))
-        .map_err(|error| error.to_string())?;
-    control
-        .set_write_timeout(Some(HANDOVER_TIMEOUT))
-        .map_err(|error| error.to_string())?;
-    send(
+    crate::descriptor_frame::send_json_with_fds_until(
         &control,
         &Request::Inspect {
             proof: proof.clone(),
@@ -3568,9 +3674,12 @@ fn inspect_replay(
             history_version: HISTORY_VERSION,
         },
         &[],
-    )
-    .map_err(|error| error.to_string())?;
-    let Some((
+        deadline,
+        MAX_FRAME as usize,
+        0,
+        crate::descriptor_frame::FrameByteOrder::LittleEndian,
+    )?;
+    let (
         Report::Inspected {
             record,
             recovery,
@@ -3579,7 +3688,13 @@ fn inspect_replay(
             archives_history,
         },
         descriptors,
-    )) = receive::<Report>(&control).map_err(|error| error.to_string())?
+    ) = crate::descriptor_frame::receive_json_with_fds_until::<Report>(
+        &control,
+        deadline,
+        MAX_FRAME as usize,
+        0,
+        crate::descriptor_frame::FrameByteOrder::LittleEndian,
+    )?
     else {
         return Err("holder did not return discovery evidence".into());
     };

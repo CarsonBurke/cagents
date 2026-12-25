@@ -1397,7 +1397,13 @@ fn blocked_runtime_primary_hides_temporal_and_internal_reasons() {
             .find(|incident| incident.key == key)
             .unwrap();
         let (tree, _) = frame(runtime.failure_view(incident), 900.0, None);
-        assert!(labels(&tree).iter().any(|text| text.contains(raw)));
+        // The opened Details hold the report as text; its button names only the
+        // plain summary.
+        assert!(
+            a11y_nodes(&tree)
+                .filter_map(|node| node.node().value())
+                .any(|text| text.contains(raw))
+        );
         assert!(
             runtime
                 .failure_details(&incident.key)
