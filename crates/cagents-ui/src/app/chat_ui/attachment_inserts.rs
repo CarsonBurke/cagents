@@ -918,7 +918,7 @@ fn stage_files(
             path,
             provider,
             &mut |received, total| {
-                activity.progress();
+                activity.progress(received, total);
                 file_total = total;
                 progress(
                     done.saturating_add(received),
@@ -1003,15 +1003,29 @@ impl StagingLane {
     }
 }
 
-struct StagingActivity(watch::Sender<Option<PathBuf>>);
+struct StagingActivity(watch::Sender<StagingStep>);
+
+/// Where a staging worker is, for whoever waits on it.
+#[derive(Default)]
+struct StagingStep {
+    file: Option<PathBuf>,
+    /// How much longer than a stalled link the step it is on may take.
+    extra: Duration,
+}
 
 impl StagingActivity {
     fn file(&self, path: &Path) {
-        self.0.send_replace(Some(path.to_owned()));
+        self.0.send_replace(StagingStep {
+            file: Some(path.to_owned()),
+            extra: Duration::ZERO,
+        });
     }
 
-    fn progress(&self) {
-        self.0.send_modify(|_| {});
+    /// The device holds `received` bytes of `total`.
+    fn progress(&self, received: u64, total: u64) {
+        self.0.send_modify(|step| {
+            step.extra = crate::device_service::file_upload::last_part_extra(received, total);
+        });
     }
 }
 
@@ -1020,8 +1034,9 @@ pub(super) fn staging_idle_timeout() -> Duration {
         // A transfer reports progress before it connects, then after each
         // part the device takes. Connecting takes at most the remote
         // handshake and an I/O budget to authenticate; a part, at most the
-        // transfer's stall budget. The transfer says why it stopped by then,
-        // and this is only the backstop for a worker that doesn't return.
+        // transfer's stall budget, which `StagingStep::extra` lengthens for a
+        // file's last one. The transfer says why it stopped by then, and this
+        // is only the backstop for a worker that doesn't return.
         crate::control::REMOTE_HANDSHAKE_TIMEOUT
             + crate::control::io_timeout()
             + crate::device_service::image_upload::TRANSFER_STALL
@@ -1045,7 +1060,7 @@ async fn run_staging<T: Send + 'static>(
 ) -> Result<T, clipboard_image::StagingError> {
     // Keep the sender alive here too so worker completion is only reported by
     // the reply, even if the worker drops its sender first.
-    let (activity, mut updates) = watch::channel(None);
+    let (activity, mut updates) = watch::channel(StagingStep::default());
     let worker = ticket.clone();
     let report = StagingActivity(activity.clone());
     let mut task = images::start_file_worker("chat-attachment", permit, move || {
@@ -1060,6 +1075,7 @@ async fn run_staging<T: Send + 'static>(
         ))
     })?;
     loop {
+        let idle = idle + updates.borrow().extra;
         tokio::select! {
             biased;
             result = &mut task => {
@@ -1070,8 +1086,8 @@ async fn run_staging<T: Send + 'static>(
             update = tokio::time::timeout(idle, updates.changed()) => {
                 if update.is_err() {
                     ticket.cancel();
-                    let path = updates.borrow();
-                    let message = path.as_ref().map_or_else(
+                    let step = updates.borrow();
+                    let message = step.file.as_ref().map_or_else(
                         || timeout_message.to_owned(),
                         |path| format!("Timed out while attaching {}. Check that the file is reachable and try again.", path.display()),
                     );
@@ -2008,7 +2024,7 @@ impl Cagents {
                         image,
                         provider,
                         &mut |received, total| {
-                            activity.progress();
+                            activity.progress(received, total);
                             progress(received, total);
                         },
                         worker,
@@ -2947,7 +2963,7 @@ pub(super) mod tests {
             move |_, activity| {
                 entered.send(()).unwrap();
                 reporting.recv_timeout(Duration::from_secs(5)).unwrap();
-                activity.progress();
+                activity.progress(0, u64::MAX);
                 reported.send(()).unwrap();
                 resume.recv_timeout(Duration::from_secs(5)).unwrap();
                 Ok(())
@@ -2975,6 +2991,52 @@ pub(super) mod tests {
         tokio::time::resume();
         release.send(()).unwrap();
         task.await.unwrap();
+    }
+
+    /// The device answers a file's last part once the whole file is on its
+    /// disk, which the transfer itself waits longer for.
+    #[tokio::test]
+    async fn staging_waits_longer_for_a_files_last_part() {
+        const IDLE: Duration = Duration::from_secs(10);
+        let extra = crate::device_service::file_upload::last_part_extra(0, 1);
+        assert!(extra > IDLE);
+        let _admission = attachment_draft::test_admission();
+        let (mut ticket, _lease) = attachment_draft::admit().unwrap();
+        // The timed-out worker outlives the fixture's admission.
+        ticket.release_admission();
+        let permit = StagingLane::Clipboard
+            .try_acquire(CLIPBOARD_WORKERS_BUSY)
+            .unwrap();
+        let (reported, progress) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel::<()>();
+        let task = run_staging(
+            permit,
+            &ticket,
+            IDLE,
+            "staging fixture timed out",
+            move |_, activity| {
+                activity.progress(0, 1);
+                reported.send(()).unwrap();
+                let _ = resume.recv();
+                Ok(())
+            },
+        );
+        tokio::pin!(task);
+        tokio::select! {
+            biased;
+            _ = &mut task => panic!("staging finished before it started"),
+            result = progress => result.unwrap(),
+        }
+        assert!(iced::futures::poll!(&mut task).is_pending());
+        tokio::time::pause();
+        tokio::time::advance(extra).await;
+        assert!(iced::futures::poll!(&mut task).is_pending());
+        tokio::time::advance(IDLE + Duration::from_secs(1)).await;
+        assert!(matches!(
+            task.await,
+            Err(clipboard_image::StagingError::TimedOut(_))
+        ));
+        drop(release);
     }
 
     #[test]
@@ -3274,7 +3336,7 @@ pub(super) mod tests {
                 Provider::Claude,
                 Box::new(|_, _| {}),
                 &worker,
-                &StagingActivity(watch::channel(None).0),
+                &StagingActivity(watch::channel(StagingStep::default()).0),
             )
         };
         let (attachments, stopped) = stage(true).unwrap();

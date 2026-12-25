@@ -2,6 +2,7 @@
 
 use std::{
     borrow::Cow,
+    cell::{Cell, RefCell},
     fs,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
@@ -410,17 +411,34 @@ fn send_file(
     active: &dyn Fn() -> Result<(), String>,
     transfer: &crate::device_service::file_upload::Cancellation,
 ) -> Result<crate::chat::Attachment, StagingError> {
+    const READING_REPORTS: Duration = Duration::from_secs(1);
     active().map_err(StagingError::Refused)?;
     let total = fs::metadata(path).map_or(0, |metadata| metadata.len());
     progress(0, total);
+    let progress = RefCell::new(progress);
+    let held = Cell::new(0);
+    let reported = Cell::new(Instant::now());
+    let report = || {
+        reported.set(Instant::now());
+        (*progress.borrow_mut())(held.get(), total);
+    };
     crate::device_service::file_upload::send(
         path,
         provider,
         |received| {
-            progress(received, total);
+            held.set(received);
+            report();
             active()
         },
-        active,
+        // Reading a large file from a slow disk before its first part goes
+        // is no stall either.
+        &|| {
+            active()?;
+            if reported.get().elapsed() >= READING_REPORTS {
+                report();
+            }
+            Ok(())
+        },
         transfer,
     )
     .map_err(|error| match error {
