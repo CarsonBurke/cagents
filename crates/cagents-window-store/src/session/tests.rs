@@ -2568,6 +2568,166 @@ fn chat_recovery_reports_busy_and_permanent_failures_without_a_later_retry() {
     }
 }
 
+type Answer<E> = std::sync::mpsc::Receiver<std::result::Result<(), E>>;
+
+/// Queues a snapshot, then a chat's change of conversation, then a copy of a
+/// chat's text, each answered to the receipt returned for it.
+fn requests_behind_a_snapshot() -> (PendingWrites, Answer<ChatRebindError>, Answer<String>) {
+    let state = workspace();
+    let source = staged_chat(&state);
+    let mut replacement = source.clone();
+    replacement.id = TerminalId::new();
+    let mut copied = state.cards[0].clone();
+    copied.id = CardId::new();
+    copied.kind = CardKind::Chat(source.clone());
+    let copy = crate::persistence::RetainedChatCopy {
+        workspace: state.id,
+        source_card: state.cards[0].id,
+        source: source.clone(),
+        copy: copied,
+        draft: "Keep exact retry bytes".into(),
+        attachments: Vec::new(),
+        draft_model: None,
+        scope: None,
+        channel: None,
+    };
+    let (rebind_reply, rebound) = std::sync::mpsc::sync_channel(1);
+    let (copy_reply, copied) = std::sync::mpsc::sync_channel(1);
+    let mut writes = empty_writes();
+    writes.conversions.extend([
+        ConversionCheckpoint::Snapshot(Arc::new(state)),
+        ConversionCheckpoint::ChatRecovery(Box::new(ChatRecoveryWrite {
+            kind: ChatRecoveryKind::Account,
+            card: CardId::new(),
+            source,
+            replacement,
+            reply: rebind_reply,
+        })),
+        ConversionCheckpoint::RetainedChatCopy {
+            copy: Box::new(copy),
+            reply: Some(copy_reply),
+        },
+    ]);
+    (writes, rebound, copied)
+}
+
+/// A chat waits for its answer before it does anything else, so a write that
+/// fails ahead of its change has to answer it too.
+#[test]
+fn a_failed_write_answers_the_requests_queued_behind_it() {
+    for failure in [FakeWrite::FailDiskFull, FakeWrite::Busy] {
+        let (mut writes, rebound, copied) = requests_behind_a_snapshot();
+        let store = FakeStore::always(failure);
+        let mut rebases = PERSIST_REBASES_PER_BATCH;
+        assert!(writes.awaits_answer());
+        assert_eq!(
+            flush_rebasing_stale_bases(&mut writes, &store, &mut rebases).len(),
+            1
+        );
+        assert!(matches!(
+            (failure, rebound.try_recv().unwrap()),
+            (FakeWrite::Busy, Err(ChatRebindError::Busy(_)))
+                | (FakeWrite::FailDiskFull, Err(ChatRebindError::Failed(_)))
+        ));
+        assert!(copied.try_recv().unwrap().is_err());
+        assert!(!writes.awaits_answer());
+        assert!(
+            matches!(
+                writes.conversions.make_contiguous(),
+                [
+                    ConversionCheckpoint::Snapshot(_),
+                    ConversionCheckpoint::RetainedChatCopy { reply: None, .. }
+                ]
+            ),
+            "the refused change is gone, and the text is still to be saved: {:?}",
+            writes.conversions
+        );
+    }
+}
+
+#[test]
+fn a_rebased_write_carries_the_requests_queued_behind_it() {
+    let (mut writes, rebound, copied) = requests_behind_a_snapshot();
+    let store = FakeStore::new([FakeWrite::FailStale]);
+    let mut rebases = PERSIST_REBASES_PER_BATCH;
+    let errors = flush_rebasing_stale_bases(&mut writes, &store, &mut rebases);
+    assert!(errors.is_empty(), "{errors:?}");
+    rebound.try_recv().unwrap().unwrap();
+    copied.try_recv().unwrap().unwrap();
+    assert!(writes.is_settled());
+}
+
+/// Rebinds a chat through a writer loop over `store`, once the loop has given
+/// up on an earlier write if `exhausted`, and returns the answer if one comes.
+fn rebind_through_the_writer_loop(
+    store: FakeStore,
+    config: PersistenceConfig,
+    exhausted: bool,
+) -> Option<std::result::Result<(), ChatRebindError>> {
+    let directory = tempdir().unwrap();
+    let state = Arc::new(workspace());
+    let runtime = queue_only_runtime(&directory, &state, false);
+    if !exhausted {
+        runtime.queue.0.lock().unwrap().latest = None;
+    }
+    let queue = runtime.queue.clone();
+    let (health_tx, health) = async_channel::unbounded();
+    let worker = thread::spawn(move || {
+        persistence_loop(
+            store,
+            empty_writes(),
+            queue,
+            Arc::new(Mutex::new(None)),
+            &mut HealthPublisher::new(health_tx),
+            config,
+        )
+    });
+    if exhausted {
+        health_until(&health, |event| {
+            matches!(event.health, SessionSaveHealth::RetryExhausted { .. })
+        });
+    }
+    let source = staged_chat(&state);
+    let mut replacement = source.clone();
+    replacement.id = TerminalId::new();
+    let answer = runtime
+        .rebind_chat_account(state.cards[0].id, source, replacement)
+        .unwrap()
+        .recv_timeout(Duration::from_secs(5))
+        .ok();
+    runtime.queue.0.lock().unwrap().shutdown = true;
+    runtime.queue.1.notify_one();
+    assert!(matches!(worker.join().unwrap(), WriterExit::Shutdown(_)));
+    answer
+}
+
+#[test]
+fn a_chat_is_answered_after_the_automatic_attempts_are_spent() {
+    let answer = rebind_through_the_writer_loop(
+        FakeStore::always(FakeWrite::FailDiskFull),
+        fast_persistence_config(2),
+        true,
+    );
+    assert!(
+        matches!(answer, Some(Err(ChatRebindError::Failed(_)))),
+        "{answer:?}"
+    );
+}
+
+#[test]
+fn a_chat_does_not_wait_out_the_debounce_for_its_answer() {
+    let answer = rebind_through_the_writer_loop(
+        FakeStore::new([]),
+        PersistenceConfig {
+            debounce: Duration::from_secs(60),
+            max_delay: Duration::from_secs(120),
+            ..PersistenceConfig::default()
+        },
+        false,
+    );
+    assert!(matches!(answer, Some(Ok(()))), "{answer:?}");
+}
+
 #[test]
 fn upgrade_recovery_translates_queued_source_snapshots_before_the_next_save() {
     let directory = tempfile::tempdir().unwrap();
@@ -4119,7 +4279,8 @@ fn an_earlier_io_failure_rejects_queued_recovery_but_retains_its_current_work() 
             recovery,
             reply,
         });
-    assert!(!writes.flush(&store).is_empty());
+    let mut rebases = PERSIST_REBASES_PER_BATCH;
+    assert!(!flush_rebasing_stale_bases(&mut writes, &store, &mut rebases).is_empty());
     assert!(
         receipt
             .recv_timeout(Duration::from_secs(1))

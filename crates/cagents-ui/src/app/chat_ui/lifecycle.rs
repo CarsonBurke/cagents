@@ -1893,7 +1893,6 @@ impl Cagents {
     /// conversation's first message, once.
     pub(in crate::app) fn restore_saved_draft(&mut self, card: CardId, runtime: &mut Runtime) {
         runtime.load_recovered_prompts(&self.durable.recovered_chat_prompts);
-        self.restore_unsent_answers(runtime);
         if let Some(messages) = self.chat_ui.unconfirmed.remove(&card) {
             runtime.commands.restore_unconfirmed(messages);
         }
@@ -1963,6 +1962,8 @@ impl Cagents {
         {
             runtime.note_attempt(note.text.clone());
         }
+        // Last, as they may join the draft.
+        self.restore_unsent_answers(runtime);
     }
 
     pub(in crate::app) fn shared_chat_has_local_work(&self, card: CardId) -> bool {
@@ -2308,6 +2309,11 @@ impl Cagents {
                 }
             }
 
+            let chat = runtime.session.id;
+            self.chat_ui
+                .unsent_answers
+                .retain(|answer| answer.chat != chat);
+            self.chat_ui.unsent_answers.extend(runtime.unsent_answers());
             if attachments.is_empty() {
                 self.chat_ui.draft_attachments.remove(&card);
             } else {
@@ -3192,11 +3198,13 @@ impl Cagents {
             _ => false,
         }
     }
+    /// Why the window can't go for a chat whose pane isn't live to say so.
     pub(in crate::app) fn parked_chat_restart_blocker(&self) -> Option<&'static str> {
         self.chat_ui
             .parked
             .values()
             .find_map(|runtime| runtime.restart_blocker())
+            .or_else(|| self.stashed_attachments_blocker())
     }
     /// The conversation a close of `card` would stop while it is working, or
     /// while something it left running goes on, and whether that is known.

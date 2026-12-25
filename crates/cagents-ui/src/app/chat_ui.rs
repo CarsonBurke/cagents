@@ -4702,7 +4702,8 @@ pub(super) struct Runtime {
     /// repeat a message the conversation received, and which one. Cleared
     /// once the transcript settles it, or the reader edits the text.
     draft_echo: Option<(u64, DraftEcho)>,
-    /// A refresh removed delivered text that may still be in the last save.
+    /// A refresh removed delivered text that may still be in the last save,
+    /// or put in the draft what was typed for a question that is gone.
     draft_echo_settled: bool,
     expanded: Revised<HashSet<String>>,
     /// The rare duplicate IDs in the active window need independent widget
@@ -4724,6 +4725,8 @@ pub(super) struct Runtime {
     answers: view::Answers,
     /// Answers a window saved, whose question hasn't come back.
     saved_answers: Vec<crate::model::UnsentAnswer>,
+    /// The requests whose answer was sent and may have arrived.
+    doubtful_answers: HashSet<String>,
     /// The pending requests whose refusal the reader is writing a note for.
     denial_notes: HashSet<String>,
     /// The card of each pending request.

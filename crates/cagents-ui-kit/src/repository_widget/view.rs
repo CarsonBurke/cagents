@@ -5617,6 +5617,6 @@ pub(super) fn empty_file_hint(runtime: &RepositoryRuntime) -> &'static str {
     if runtime.standalone {
         "Choose a file from the sidebar."
     } else {
-        "Choose a file from Files in the inspector."
+        "Choose a file in the inspector."
     }
 }

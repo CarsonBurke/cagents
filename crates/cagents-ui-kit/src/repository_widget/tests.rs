@@ -5619,17 +5619,23 @@ fn file_discussion_is_offered_only_where_the_diff_can_show_it() {
         !runtime.can_show_file_discussion(),
         "a pending comparison may fail and strand a new file draft"
     );
+    assert_eq!(runtime.comment_room(), CommentRoom::Shown, "it may not");
     runtime.set_diff_state(
         DiffBasis::IndexToWorktree,
         DiffState::ready(RenderedDiff::Error("unreadable".into())),
     );
     assert!(!runtime.can_show_file_discussion());
+    assert_eq!(runtime.comment_room(), CommentRoom::Failed);
     // Once a retry provides a renderable diff, a draft can be offered.
     runtime.set_diff_state(
         DiffBasis::IndexToWorktree,
         DiffState::ready(staged_text_diff(crate::diff_view::build_diff("", "line\n"))),
     );
     assert!(runtime.can_show_file_discussion());
+    assert_eq!(runtime.comment_room(), CommentRoom::Shown);
+    runtime.source_surface = SourceSurface::Editor;
+    assert_eq!(runtime.comment_room(), CommentRoom::Covered);
+    runtime.source_surface = SourceSurface::Diff;
     runtime.set_diff_state(
         DiffBasis::IndexToWorktree,
         DiffState::ready(RenderedDiff::Error("unreadable".into())),
@@ -5670,7 +5676,9 @@ fn revealing_a_diff_line_waits_for_the_diff() {
     let card = CardId::new();
     let (mut runtime, _) = diff_runtime(card);
     runtime.source_surface = SourceSurface::Editor;
-    drop(runtime.update(RepositoryAction::RevealDiffLine { card, line: 80 }));
+    let side = crate::github::ReviewDiffSide::Right;
+    let line = 80;
+    drop(runtime.update(RepositoryAction::RevealDiffLine { card, side, line }));
     assert_eq!(runtime.source_surface, SourceSurface::Diff);
     assert!(runtime.pending_diff_source.is_some());
     runtime.set_diff_state(
@@ -5682,6 +5690,31 @@ fn revealing_a_diff_line_waits_for_the_diff() {
     );
     assert!(runtime.pending_diff_source.is_none());
     assert_eq!(diff_source_line(&runtime), Some(80));
+}
+
+/// The old side can have lines the new one doesn't.
+#[test]
+fn revealing_a_line_of_the_old_side_goes_to_that_line() {
+    let card = CardId::new();
+    let (mut runtime, _) = diff_runtime(card);
+    let removed: String = (1..=200).map(|line| format!("line {line}\n")).collect();
+    runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(staged_text_diff(crate::diff_view::build_diff(
+            &removed, "line 1\n",
+        ))),
+    );
+    for mode in [DiffMode::Inline, DiffMode::Split] {
+        runtime.diff_mode = mode;
+        let side = crate::github::ReviewDiffSide::Left;
+        let line = 80;
+        drop(runtime.update(RepositoryAction::RevealDiffLine { card, side, line }));
+        let Some(diff_layout::Anchor::Row { row, .. }) = runtime.current_diff_viewport().row else {
+            panic!("a row is at the top");
+        };
+        let shown = diff_row_lines(runtime.diff_model().unwrap(), mode, row).0;
+        assert_eq!(shown, Some(80), "{mode:?}");
+    }
 }
 
 #[test]
@@ -15893,6 +15926,42 @@ fn ignoring_whitespace_during_a_push_keeps_the_readers_line() {
     assert_eq!(top_text(&runtime), "line 120");
 }
 
+/// A line of the new version is looked for in that version, not among the
+/// rows that stand in for it until it is read.
+#[test]
+fn revealing_a_diff_line_during_a_push_waits_for_the_new_rows() {
+    let card = CardId::new();
+    let (mut runtime, _) = diff_runtime(card);
+    let new = numbered(1..=200);
+    let old = new.replace("line 90\n", "was 90\n");
+    let pushed = format!("pushed 1\npushed 2\n{new}");
+    read_committed(
+        &mut runtime,
+        card,
+        "notes.txt",
+        &pull_request_basis(),
+        (&old, &new),
+    );
+    let mut head = pull_request_basis();
+    if let DiffBasis::PullRequest { head, .. } = &mut head {
+        *head = fixture_oid(3);
+    }
+    drop(runtime.update(RepositoryAction::OpenCommittedFile {
+        card,
+        path: RepoPath::parse("notes.txt").unwrap(),
+        old_path: None,
+        basis: head.clone(),
+    }));
+    assert!(runtime.shows_earlier_rows());
+    let side = crate::github::ReviewDiffSide::Right;
+    let line = 92;
+    drop(runtime.update(RepositoryAction::RevealDiffLine { card, side, line }));
+    let model = crate::diff_view::build_diff(&old, &pushed);
+    runtime.set_diff_state(head, DiffState::ready(staged_text_diff(model)));
+    assert!(runtime.pending_diff_source.is_none());
+    assert_eq!(diff_source_line(&runtime), Some(92));
+}
+
 /// A fold doesn't call lines unchanged whose whitespace changes are hidden.
 #[test]
 fn a_fold_says_how_many_whitespace_changes_it_hides() {
@@ -17923,7 +17992,7 @@ fn the_empty_file_hint_names_where_this_window_lists_files() {
     let (mut runtime, _) = RepositoryRuntime::selection_fixture(CardId::new(), "old.txt");
     assert_eq!(
         super::view::empty_file_hint(&runtime),
-        "Choose a file from Files in the inspector."
+        "Choose a file in the inspector."
     );
     runtime.set_standalone(true);
     assert_eq!(

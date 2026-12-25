@@ -2965,18 +2965,52 @@ impl PendingWrites {
         }
     }
 
-    fn reject_queued_terminal_recoveries(&mut self, error: &StoreError) {
-        self.conversions = std::mem::take(&mut self.conversions).into_iter().map(|checkpoint| {
-            match checkpoint {
+    /// Whether somebody waits on the outcome of a queued change.
+    fn awaits_answer(&self) -> bool {
+        self.conversions.iter().any(|checkpoint| match checkpoint {
+            ConversionCheckpoint::ChatRecovery(_)
+            | ConversionCheckpoint::TerminalOwnershipRecovery { .. } => true,
+            ConversionCheckpoint::RetainedChatCopy { reply, .. } => reply.is_some(),
+            ConversionCheckpoint::Snapshot(_)
+            | ConversionCheckpoint::PaneAdoptions { .. }
+            | ConversionCheckpoint::IdentityReplacement(_) => false,
+        })
+    }
+
+    /// Answers everybody whose change is still queued behind the write that
+    /// failed with `error`. No later attempt may be due, so an unanswered
+    /// change would leave a chat waiting for good. A change of conversation
+    /// or owner goes with its answer, as when its own write fails; what holds
+    /// only a person's text stays to be saved.
+    fn reject_queued_requests(&mut self, error: &StoreError) {
+        let category = save_failure_category(error);
+        self.conversions = std::mem::take(&mut self.conversions)
+            .into_iter()
+            .filter_map(|checkpoint| match checkpoint {
                 ConversionCheckpoint::TerminalOwnershipRecovery { snapshot, reply, .. } => {
                     let _ = reply.send(Err(format!(
                         "Recovery could not begin because an earlier session write failed: {error}. Retry save, then review recovery again."
                     )));
-                    ConversionCheckpoint::Snapshot(snapshot)
+                    Some(ConversionCheckpoint::Snapshot(snapshot))
                 }
-                other => other,
-            }
-        }).collect();
+                ConversionCheckpoint::ChatRecovery(recovery) => {
+                    let reason = category.label().to_owned();
+                    let _ = recovery.reply.send(Err(match category {
+                        SaveFailureCategory::Busy => ChatRebindError::Busy(reason),
+                        _ => ChatRebindError::Failed(reason),
+                    }));
+                    None
+                }
+                ConversionCheckpoint::RetainedChatCopy {
+                    copy,
+                    reply: Some(reply),
+                } => {
+                    let _ = reply.send(Err(category.label().to_owned()));
+                    Some(ConversionCheckpoint::RetainedChatCopy { copy, reply: None })
+                }
+                other => Some(other),
+            })
+            .collect();
     }
 
     /// Applies everything still pending. A write that failed for a reason that
@@ -3005,9 +3039,6 @@ impl PendingWrites {
             && let Err(error) = self.flush_checkpoints(store)
         {
             errors.push(error);
-        }
-        if let Some(error) = errors.first() {
-            self.reject_queued_terminal_recoveries(error);
         }
 
         for (id, mut project) in std::mem::take(&mut self.projects) {
@@ -3351,6 +3382,9 @@ fn persistence_loop(
         let checkpoints = std::mem::take(&mut state.checkpoints);
         let should_persist = shutdown
             || !checkpoints.is_empty()
+            // A chat stays inactive until its change is answered, also once
+            // the automatic attempts are spent. Each flush answers them all.
+            || writes.awaits_answer()
             || due.is_some_and(|deadline| Instant::now() >= deadline);
         drop(state);
         drop(retired_workspace);
@@ -3572,6 +3606,19 @@ fn only_stale_bases(errors: &[StoreError]) -> bool {
 /// bases, so a store that momentarily cannot be read keeps its recovery for
 /// the ordinary retry instead of losing it to a failed read.
 fn flush_rebasing_stale_bases(
+    writes: &mut PendingWrites,
+    store: &impl SessionStore,
+    rebases_remaining: &mut u32,
+) -> Vec<StoreError> {
+    let errors = flush_batch_rebasing_stale_bases(writes, store, rebases_remaining);
+    // Only once a rebase had its turn: what it lets through needs no refusal.
+    if let Some(error) = errors.first() {
+        writes.reject_queued_requests(error);
+    }
+    errors
+}
+
+fn flush_batch_rebasing_stale_bases(
     writes: &mut PendingWrites,
     store: &impl SessionStore,
     rebases_remaining: &mut u32,

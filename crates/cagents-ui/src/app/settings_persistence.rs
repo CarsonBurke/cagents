@@ -750,10 +750,15 @@ impl Cagents {
     }
 
     /// Commits the pane's drafts when focus leaves it, so an edit is never
-    /// left pending behind a pane the user has moved on from.
+    /// left pending behind a pane the user has moved on from. A change
+    /// reported as saved is old news on leaving the pane or coming back.
     pub(super) fn flush_settings_on_blur(&mut self) -> Task<Message> {
         let focused = self.settings_card_focused();
-        let blurred = std::mem::replace(&mut self.settings_ui.pane_focused, focused) && !focused;
+        let was_focused = std::mem::replace(&mut self.settings_ui.pane_focused, focused);
+        if was_focused != focused {
+            self.settings_ui.dismiss_saved();
+        }
+        let blurred = was_focused && !focused;
         if blurred {
             self.flush_settings_drafts()
         } else {
