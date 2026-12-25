@@ -23,12 +23,10 @@ impl Cagents {
                 }
                 return self.end_chat_at(target, result.ok(), Some(session), retire_conversation);
             }
-            // It never was this pane's: another may show it, or an agent run
-            // it with none. Closing here only lets go of it.
             if let Ok(handle) = &result
                 && moved_chat::ran_already(handle, &session)
             {
-                return Task::none();
+                return self.let_go_of_moved_chat(target.card, handle.session());
             }
             return self.retire_chat(target.card, result.ok(), Some(session));
         }
