@@ -2952,11 +2952,12 @@ impl PendingWrites {
                     }
                 }
                 ConversionCheckpoint::RetainedChatCopy { copy, reply } => {
+                    let copy_id = copy.copy.id;
                     match store.preserve_chat_copy(&copy) {
                         Ok(commit) => {
                             self.workspace_generation = commit.generation;
                             self.card_generations = commit.card_generations;
-                            self.retained_chat_copies.insert(copy.copy.id, *copy);
+                            self.retained_chat_copies.insert(copy_id, *copy);
                             match store.sync_log() {
                                 Ok(()) => {
                                     if let Some(reply) = reply {
@@ -2966,7 +2967,7 @@ impl PendingWrites {
                                 Err(error) => {
                                     record_one_shot_refusal(
                                         crate::diagnostics::RefusedWrite::RetainedChatCopy,
-                                        copy.copy.id.as_uuid(),
+                                        copy_id.as_uuid(),
                                         &error,
                                     );
                                     if let Some(reply) = reply {
@@ -2979,7 +2980,7 @@ impl PendingWrites {
                         Err(error) => {
                             record_one_shot_refusal(
                                 crate::diagnostics::RefusedWrite::RetainedChatCopy,
-                                copy.copy.id.as_uuid(),
+                                copy_id.as_uuid(),
                                 &error,
                             );
                             if let Some(reply) = reply {
