@@ -3225,6 +3225,7 @@ impl Runtime {
             let has_text = preview.is_some_and(|preview| !preview.first.is_empty());
             let expanded = has_text && self.row_expanded(item);
             let mut elapsed = reasoning_elapsed(items, index, finished, finished_at);
+            let since = item.started_at.filter(|_| !finished);
             // A closed row names the thought by its text. An open one shows
             // that text beneath, once, so its header names it as a row with
             // nothing to read does.
@@ -3260,7 +3261,9 @@ impl Runtime {
                 name,
                 Icon::Reasoning,
                 (!finished).then_some(chat::ToolStatus::Running.into()),
-                elapsed.map(disclosure::Elapsed::Static),
+                since
+                    .map(|start_ms| disclosure::Elapsed::live(start_ms, self.shared_source_clock()))
+                    .or_else(|| elapsed.map(disclosure::Elapsed::Static)),
                 has_text.then_some(expanded),
                 has_text.then(|| Action::Toggle(target, self.row_target(item))),
             );

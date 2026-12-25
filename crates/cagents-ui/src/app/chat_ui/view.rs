@@ -2688,6 +2688,7 @@ fn turn_state_row<'a>(
     glyph: TurnStateGlyph,
     label: String,
     tooltip: Option<String>,
+    elapsed: Option<disclosure::Elapsed>,
     failure: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     let ink = if glyph == TurnStateGlyph::Icon(Icon::Error) {
@@ -2717,6 +2718,16 @@ fn turn_state_row<'a>(
         }
         parts.push(failure);
     }
+    if let Some(elapsed) = elapsed {
+        parts.push(
+            widget::tooltip(
+                widget::container(elapsed.view()).padding(iced::Padding::ZERO.left(step::GAP_S)),
+                design::caption("Since the message this work began with"),
+                widget::tooltip::Position::Top,
+            )
+            .into(),
+        );
+    }
     let status = widget::scrollable(widget::row::with_children(parts).align_y(Alignment::Center))
         .width(Length::Fill)
         .direction(iced::widget::scrollable::Direction::Horizontal(
@@ -2742,9 +2753,10 @@ fn turn_state_row<'a>(
 fn activity_row<'a>(
     glyph: TurnStateGlyph,
     label: String,
+    elapsed: Option<disclosure::Elapsed>,
     failure: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    turn_state_row(glyph, label, None, failure)
+    turn_state_row(glyph, label, None, elapsed, failure)
 }
 
 /// What leads a [`menu_row`]: nothing, in a list without icons, or the list

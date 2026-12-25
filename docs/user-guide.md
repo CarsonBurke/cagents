@@ -2437,6 +2437,11 @@ Subagents have tabs with their own transcript and status. When a Codex subagent
 asks for permission, the request says that it is a subagent's. OMP's subagents can
 only be watched: you can't write to one, stop it or start it again from the chat.
 
+Each running step and thought shows how long it has taken. Before the agent's first
+step, and while it only writes, the line at the end of the chat, such as
+**Responding**, counts from your message. It shows no time where the agent began by
+itself, is being stopped, or was already at work when you opened the chat.
+
 ### When a chat has finished
 
 Once the agent and anything it delegated are done, the chat ends with a line such
