@@ -1915,11 +1915,11 @@ fn work_setup_init_grammar_and_end_to_end_dry_run_write_and_force() {
 }
 
 #[test]
-fn work_rm_plan_blockers_collects_and_deduplicates_chats_terminals_and_agents() {
+fn work_rm_plan_blockers_matches_active_agents_rule_and_respects_ownership() {
     use cagents::{
         agent::{ActivityState, Provider},
         agent_execution::{
-            Agent, Lineage, Origin, Placement, Spec, Surface as AgentSurface, Target,
+            Agent, Lineage, Origin, Placement, Spec, State, Surface as AgentSurface, Target,
             directory::{
                 Delegation, Directory, Entry, Owner, Relation, Scope as DirScope, Surface,
             },
@@ -1937,9 +1937,13 @@ fn work_rm_plan_blockers_collects_and_deduplicates_chats_terminals_and_agents() 
     let shell_id: TerminalId = "a1b2c3d4-1111-4000-8000-000000000003".parse().unwrap();
     let visitor_id: TerminalId = "b2c3d4e5-1111-4000-8000-000000000004".parse().unwrap();
     let exited_id: TerminalId = "eeeeffff-1111-4000-8000-000000000005".parse().unwrap();
-    let durable_agent_id: AgentId = "c3d4e5f6-1111-4000-8000-000000000006".parse().unwrap();
+    let active_unbound_id: AgentId = "c3d4e5f6-1111-4000-8000-000000000006".parse().unwrap();
     let auto_agent_id: AgentId = "d4e5f6a7-1111-4000-8000-000000000007".parse().unwrap();
     let closed_agent_id: AgentId = "f6a7b8c9-1111-4000-8000-000000000008".parse().unwrap();
+    let finished_unbound_id: AgentId = "11112222-1111-4000-8000-000000000009".parse().unwrap();
+    let failed_unbound_id: AgentId = "33334444-1111-4000-8000-000000000010".parse().unwrap();
+    let cancelled_unbound_id: AgentId = "55556666-1111-4000-8000-000000000011".parse().unwrap();
+    let interrupted_unbound_id: AgentId = "77778888-1111-4000-8000-000000000012".parse().unwrap();
 
     let directory = Directory {
         caller: None,
@@ -1965,7 +1969,7 @@ fn work_rm_plan_blockers_collects_and_deduplicates_chats_terminals_and_agents() 
                     run: None,
                     run_state: None,
                 }),
-                relation: Relation::Peer,
+                relation: Relation::Child,
                 lineage: Lineage(chat_id),
             },
             Entry {
@@ -2037,7 +2041,7 @@ fn work_rm_plan_blockers_collects_and_deduplicates_chats_terminals_and_agents() 
     };
     let agents = vec![
         make_agent(metrics_agent_id, Some("metrics"), Origin::User, false),
-        make_agent(durable_agent_id, Some("export"), Origin::User, false),
+        make_agent(active_unbound_id, Some("export"), Origin::User, false),
         make_agent(
             auto_agent_id,
             Some("nightly"),
@@ -2047,7 +2051,26 @@ fn work_rm_plan_blockers_collects_and_deduplicates_chats_terminals_and_agents() 
             false,
         ),
         make_agent(closed_agent_id, Some("done"), Origin::User, true),
+        // Unbound open agents with terminal run states must NOT block preview.
+        make_agent(finished_unbound_id, Some("finished"), Origin::User, false),
+        make_agent(failed_unbound_id, Some("failed"), Origin::User, false),
+        make_agent(cancelled_unbound_id, Some("cancelled"), Origin::User, false),
+        make_agent(
+            interrupted_unbound_id,
+            Some("interrupted"),
+            Origin::User,
+            false,
+        ),
     ];
+    let agent_states = BTreeMap::from([
+        (metrics_agent_id, State::Running),
+        (active_unbound_id, State::Accepted),
+        (auto_agent_id, State::Waiting),
+        (finished_unbound_id, State::Succeeded),
+        (failed_unbound_id, State::Failed),
+        (cancelled_unbound_id, State::Cancelled),
+        (interrupted_unbound_id, State::Interrupted),
+    ]);
 
     let board_sessions = vec![
         Session {
@@ -2070,9 +2093,11 @@ fn work_rm_plan_blockers_collects_and_deduplicates_chats_terminals_and_agents() 
 
     let blockers = collect_plan_blockers(
         &worktree,
+        BlockerCaller::User,
         Some(&directory),
         &[shell, visitor, exited],
         &agents,
+        &agent_states,
         &board_sessions,
         "cagents",
     );
@@ -2083,43 +2108,300 @@ fn work_rm_plan_blockers_collects_and_deduplicates_chats_terminals_and_agents() 
                 kind: "chat",
                 id: "7584e428".into(),
                 name: Some("metrics".into()),
-                close_command: Some("cagents agent close 7584e428".into()),
-                automation: false,
+                owner: "you".into(),
+                close_command: Some("cagents agent close 99998888".into()),
+                ownership: BlockerOwnership::OwnedAgent {
+                    close_command: "cagents agent close 99998888".into(),
+                },
             },
             PlanBlocker {
                 kind: "terminal",
                 id: "a1b2c3d4".into(),
                 name: None,
-                close_command: Some("cagents terminal close a1b2c3d4".into()),
-                automation: false,
+                owner: "person".into(),
+                close_command: None,
+                ownership: BlockerOwnership::Person,
             },
             PlanBlocker {
                 kind: "terminal",
                 id: "b2c3d4e5".into(),
                 name: None,
-                close_command: Some("cagents terminal close b2c3d4e5".into()),
-                automation: false,
+                owner: "person".into(),
+                close_command: None,
+                ownership: BlockerOwnership::Person,
             },
             PlanBlocker {
                 kind: "agent",
                 id: "c3d4e5f6".into(),
                 name: Some("export".into()),
+                owner: "you".into(),
                 close_command: Some("cagents agent close c3d4e5f6".into()),
-                automation: false,
+                ownership: BlockerOwnership::OwnedAgent {
+                    close_command: "cagents agent close c3d4e5f6".into(),
+                },
             },
             PlanBlocker {
                 kind: "automation",
                 id: "d4e5f6a7".into(),
                 name: Some("nightly".into()),
+                owner: "automation".into(),
                 close_command: None,
-                automation: true,
+                ownership: BlockerOwnership::Automation,
             },
         ]
+    );
+
+    // An open agent with a bound session still blocks removal even after its
+    // run succeeded (matching `a.session_id IS NOT NULL` in `active_agents()`),
+    // while an unbound open agent with a terminal run does not.
+    let bound_id: AgentId = "abababab-1111-4000-8000-000000000013".parse().unwrap();
+    let mut bound_agent = make_agent(bound_id, Some("bound"), Origin::User, false);
+    bound_agent.session = Some(cagents::agent_execution::HostedSession::Terminal(
+        TerminalDescriptor::relaunchable(
+            TerminalId::new(),
+            LaunchRecipe::shell(worktree.clone()).unwrap(),
+            None,
+        )
+        .session,
+    ));
+    let terminal_states = BTreeMap::from([
+        (bound_id, State::Succeeded),
+        (finished_unbound_id, State::Succeeded),
+    ]);
+    assert!(agent_is_active(&bound_agent, &terminal_states));
+    assert!(!agent_is_active(
+        &make_agent(finished_unbound_id, Some("finished"), Origin::User, false),
+        &terminal_states
+    ));
+}
+
+#[test]
+fn work_rm_close_commands_are_emitted_only_for_caller_owned_agents() {
+    use cagents::{
+        agent::{ActivityState, Provider},
+        agent_execution::{
+            Agent, Lineage, Origin, Placement, Spec, State, Surface as AgentSurface, Target,
+            directory::{
+                Delegation, Directory, Entry, Owner, Relation, Scope as DirScope, Surface,
+            },
+        },
+        model::AgentId,
+    };
+
+    let worktree = PathBuf::from("/repo/.worktrees/feat-auth");
+    let primary = PathBuf::from("/repo");
+
+    let caller_id: TerminalId = "10000000-1111-4000-8000-000000000001".parse().unwrap();
+    let other_parent_id: TerminalId = "20000000-1111-4000-8000-000000000002".parse().unwrap();
+    let own_child_session: TerminalId = "30000000-1111-4000-8000-000000000003".parse().unwrap();
+    let own_child_agent: AgentId = "31111111-1111-4000-8000-000000000003".parse().unwrap();
+    let other_child_session: TerminalId = "40000000-1111-4000-8000-000000000004".parse().unwrap();
+    let other_child_agent: AgentId = "41111111-1111-4000-8000-000000000004".parse().unwrap();
+    let person_chat_id: TerminalId = "50000000-1111-4000-8000-000000000005".parse().unwrap();
+    let user_agent_session: TerminalId = "60000000-1111-4000-8000-000000000006".parse().unwrap();
+    let user_agent_id: AgentId = "61111111-1111-4000-8000-000000000006".parse().unwrap();
+
+    let make_entry =
+        |id: TerminalId, title: &str, delegation: Option<Delegation>, relation: Relation| Entry {
+            id,
+            surface: Surface::Chat,
+            provider: Some(Provider::Claude),
+            title: Some(title.into()),
+            channel: None,
+            view_scope: None,
+            channel_repository: None,
+            lineage_channel: None,
+            state: ActivityState::Working,
+            directory: Some(worktree.clone()),
+            worktree: Some(worktree.clone()),
+            project: Some(primary.clone()),
+            project_name: Some("repo".into()),
+            delegation,
+            relation,
+            lineage: Lineage(id),
+        };
+
+    let directory = Directory {
+        caller: Some(make_entry(caller_id, "Caller lead", None, Relation::Myself)),
+        scope: DirScope::All,
+        sessions: vec![
+            make_entry(
+                own_child_session,
+                "Own child",
+                Some(Delegation {
+                    agent: own_child_agent,
+                    owner: Owner::Session(Lineage(caller_id)),
+                    run: None,
+                    run_state: Some(State::Running),
+                }),
+                Relation::Child,
+            ),
+            make_entry(
+                other_child_session,
+                "Other child",
+                Some(Delegation {
+                    agent: other_child_agent,
+                    owner: Owner::Session(Lineage(other_parent_id)),
+                    run: None,
+                    run_state: Some(State::Running),
+                }),
+                Relation::Peer,
+            ),
+            make_entry(person_chat_id, "Person chat", None, Relation::Peer),
+            make_entry(
+                user_agent_session,
+                "User CLI agent",
+                Some(Delegation {
+                    agent: user_agent_id,
+                    owner: Owner::User,
+                    run: None,
+                    run_state: Some(State::Running),
+                }),
+                Relation::Peer,
+            ),
+        ],
+    };
+
+    let make_agent = |id: AgentId, name: &str, origin: Origin| Agent {
+        name: Some(name.into()),
+        id,
+        origin,
+        spec: Spec {
+            provider: Provider::Claude,
+            account: None,
+            target: Target {
+                repository: primary.clone(),
+                directory: worktree.clone(),
+                placement: None,
+            },
+            surface: AgentSurface::Chat,
+            model: None,
+            permission_mode: None,
+            reasoning_effort: None,
+        },
+        placement: Placement::Channel(ChannelId::new()),
+        session: None,
+        console: None,
+        created_ms: 0,
+        closed: false,
+    };
+    let agents = vec![
+        make_agent(
+            own_child_agent,
+            "own-worker",
+            Origin::Child {
+                parent: Lineage(caller_id),
+            },
+        ),
+        make_agent(
+            other_child_agent,
+            "other-worker",
+            Origin::Child {
+                parent: Lineage(other_parent_id),
+            },
+        ),
+        make_agent(user_agent_id, "user-worker", Origin::User),
+    ];
+    let agent_states = BTreeMap::from([
+        (own_child_agent, State::Running),
+        (other_child_agent, State::Running),
+        (user_agent_id, State::Running),
+    ]);
+
+    let caller = BlockerCaller::Session {
+        id: caller_id,
+        lineage: Lineage(caller_id),
+    };
+    let blockers = collect_plan_blockers(
+        &worktree,
+        caller,
+        Some(&directory),
+        &[],
+        &agents,
+        &agent_states,
+        &[],
+        "cagents",
+    );
+    assert_eq!(blockers.len(), 5);
+
+    // 1. Caller itself: no close command.
+    assert_eq!(blockers[0].id, "10000000");
+    assert_eq!(blockers[0].close_command, None);
+    assert_eq!(blockers[0].ownership, BlockerOwnership::SelfSession);
+    let self_line = format_plan_blocker(&blockers[0]);
+    assert!(self_line.contains("your own session"), "{self_line}");
+    assert!(!self_line.contains("close with"), "{self_line}");
+
+    // 2. Caller's own child agent: gets `cagents agent close`.
+    assert_eq!(blockers[1].id, "30000000");
+    assert_eq!(
+        blockers[1].close_command.as_deref(),
+        Some("cagents agent close 31111111")
+    );
+    let own_line = format_plan_blocker(&blockers[1]);
+    assert!(
+        own_line.contains("close with `cagents agent close 31111111`"),
+        "{own_line}"
+    );
+
+    // 3. Another session's child agent: no close command; names owner session.
+    assert_eq!(blockers[2].id, "40000000");
+    assert_eq!(blockers[2].close_command, None);
+    let other_line = format_plan_blocker(&blockers[2]);
+    assert!(
+        other_line.contains("belongs to session 20000000"),
+        "{other_line}"
+    );
+    assert!(other_line.contains("ask them"), "{other_line}");
+    assert!(!other_line.contains("close with"), "{other_line}");
+
+    // 4. The person's own chat: no close command; says belongs to the person.
+    assert_eq!(blockers[3].id, "50000000");
+    assert_eq!(blockers[3].close_command, None);
+    let person_line = format_plan_blocker(&blockers[3]);
+    assert!(
+        person_line.contains("belongs to the person"),
+        "{person_line}"
+    );
+    assert!(person_line.contains("ask them"), "{person_line}");
+    assert!(!person_line.contains("close with"), "{person_line}");
+
+    // 5. The person's CLI-started agent (when caller is a session): no close command.
+    assert_eq!(blockers[4].id, "60000000");
+    assert_eq!(blockers[4].close_command, None);
+    let user_agent_line = format_plan_blocker(&blockers[4]);
+    assert!(
+        user_agent_line.contains("belongs to the person"),
+        "{user_agent_line}"
+    );
+    assert!(!user_agent_line.contains("close with"), "{user_agent_line}");
+
+    // Mixed refusal must never tell an agent to close everything.
+    let refusal = blockers_refusal(&blockers);
+    assert!(!refusal.contains("Close"), "{refusal}");
+    assert!(refusal.contains("ask its owners"), "{refusal}");
+
+    // Unknown caller emits NO close commands even for agents.
+    let unknown_blockers = collect_plan_blockers(
+        &worktree,
+        BlockerCaller::Unknown,
+        Some(&directory),
+        &[],
+        &agents,
+        &agent_states,
+        &[],
+        "cagents",
+    );
+    assert!(
+        unknown_blockers
+            .iter()
+            .all(|blocker| blocker.close_command.is_none()),
+        "unknown caller must never get close commands: {unknown_blockers:?}"
     );
 }
 
 #[test]
-fn work_rm_preview_and_dry_run_warn_on_blockers_instead_of_suggesting_yes() {
+fn work_rm_preview_and_dry_run_warn_on_blockers_and_incomplete_reads() {
     let plan = RemovalPlan {
         project: "/repo/.git".into(),
         project_name: "repo".into(),
@@ -2146,8 +2428,11 @@ fn work_rm_preview_and_dry_run_warn_on_blockers_instead_of_suggesting_yes() {
         kind: "chat",
         id: "7584e428".into(),
         name: Some("metrics".into()),
-        close_command: Some("cagents agent close 7584e428".into()),
-        automation: false,
+        owner: "you".into(),
+        close_command: Some("cagents agent close 99998888".into()),
+        ownership: BlockerOwnership::OwnedAgent {
+            close_command: "cagents agent close 99998888".into(),
+        },
     };
     let base_args = |dry_run: bool, yes: bool| RemoveArgs {
         item: Some("feat/metrics-export".into()),
@@ -2162,14 +2447,14 @@ fn work_rm_preview_and_dry_run_warn_on_blockers_instead_of_suggesting_yes() {
         yes,
     };
 
+    let complete_blockers = PlanBlockers {
+        blockers: vec![blocker.clone()],
+        incomplete: false,
+    };
+
     // Without --yes: refuses and names the blocking chat instead of telling
     // the user to pass --yes.
-    let preview = match decide_removal(
-        &plan,
-        std::slice::from_ref(&blocker),
-        &base_args(false, false),
-        None,
-    ) {
+    let preview = match decide_removal(&plan, &complete_blockers, &base_args(false, false), None) {
         Err(error) => error,
         Ok(_) => panic!("blocked preview must be refused"),
     };
@@ -2180,7 +2465,7 @@ fn work_rm_preview_and_dry_run_warn_on_blockers_instead_of_suggesting_yes() {
         preview.message
     );
     assert!(
-        preview.message.contains("`cagents agent close 7584e428`"),
+        preview.message.contains("`cagents agent close 99998888`"),
         "{}",
         preview.message
     );
@@ -2189,16 +2474,17 @@ fn work_rm_preview_and_dry_run_warn_on_blockers_instead_of_suggesting_yes() {
         "{}",
         preview.message
     );
+    assert!(
+        !preview.message.contains("may be incomplete"),
+        "{}",
+        preview.message
+    );
 
     // With --dry-run: succeeds and includes the blocking chat in both human
     // text and structured JSON.
-    let PlanDecision::DryRun(dry_run) = decide_removal(
-        &plan,
-        std::slice::from_ref(&blocker),
-        &base_args(true, false),
-        None,
-    )
-    .unwrap() else {
+    let PlanDecision::DryRun(dry_run) =
+        decide_removal(&plan, &complete_blockers, &base_args(true, false), None).unwrap()
+    else {
         panic!("expected DryRun outcome");
     };
     assert!(
@@ -2207,17 +2493,79 @@ fn work_rm_preview_and_dry_run_warn_on_blockers_instead_of_suggesting_yes() {
         dry_run.human
     );
     assert!(
-        dry_run.human.contains("`cagents agent close 7584e428`"),
+        dry_run.human.contains("`cagents agent close 99998888`"),
         "{}",
         dry_run.human
     );
     assert_eq!(dry_run.data["blockers"][0]["id"], "7584e428");
     assert_eq!(dry_run.data["blockers"][0]["name"], "metrics");
+    assert!(dry_run.data.get("blockers_incomplete").is_none());
+
+    // Failed auxiliary read with partial blockers warns that the list may be incomplete.
+    let partial_blockers = PlanBlockers {
+        blockers: vec![blocker],
+        incomplete: true,
+    };
+    let PlanDecision::DryRun(partial_dry_run) =
+        decide_removal(&plan, &partial_blockers, &base_args(true, false), None).unwrap()
+    else {
+        panic!("expected DryRun outcome");
+    };
+    assert!(
+        partial_dry_run.human.contains("may be incomplete"),
+        "{}",
+        partial_dry_run.human
+    );
+    assert_eq!(partial_dry_run.data["blockers_incomplete"], json!(true));
+    let partial_preview =
+        match decide_removal(&plan, &partial_blockers, &base_args(false, false), None) {
+            Err(error) => error,
+            Ok(_) => panic!("partial blocked preview must be refused"),
+        };
+    assert!(
+        partial_preview.message.contains("may be incomplete"),
+        "{}",
+        partial_preview.message
+    );
+
+    // Failed auxiliary read with no blockers still warns that running sessions may exist.
+    let empty_incomplete = PlanBlockers {
+        blockers: Vec::new(),
+        incomplete: true,
+    };
+    let PlanDecision::DryRun(empty_dry_run) =
+        decide_removal(&plan, &empty_incomplete, &base_args(true, false), None).unwrap()
+    else {
+        panic!("expected DryRun outcome");
+    };
+    assert!(
+        empty_dry_run
+            .human
+            .contains("Could not read all running sessions from the daemon"),
+        "{}",
+        empty_dry_run.human
+    );
+    assert_eq!(empty_dry_run.data["blockers_incomplete"], json!(true));
+    let empty_preview =
+        match decide_removal(&plan, &empty_incomplete, &base_args(false, false), None) {
+            Err(error) => error,
+            Ok(_) => panic!("unconfirmed preview must require --yes"),
+        };
+    assert_eq!(empty_preview.kind, "work_removal_unconfirmed");
+    assert!(
+        empty_preview
+            .message
+            .contains("Could not read all running sessions from the daemon"),
+        "{}",
+        empty_preview.message
+    );
+
+    let no_blockers = PlanBlockers::default();
 
     // With --dry-run from inside the worktree: warns about the current shell.
     let PlanDecision::DryRun(inside) = decide_removal(
         &plan,
-        &[],
+        &no_blockers,
         &base_args(true, false),
         Some(Path::new("/repo/.worktrees/feat-metrics-export/src")),
     )
@@ -2233,7 +2581,7 @@ fn work_rm_preview_and_dry_run_warn_on_blockers_instead_of_suggesting_yes() {
     );
 
     // Without blockers: unconfirmed still prompts for --yes, and --yes proceeds.
-    let unconfirmed = match decide_removal(&plan, &[], &base_args(false, false), None) {
+    let unconfirmed = match decide_removal(&plan, &no_blockers, &base_args(false, false), None) {
         Err(error) => error,
         Ok(_) => panic!("unconfirmed removal must require --yes"),
     };
@@ -2246,7 +2594,7 @@ fn work_rm_preview_and_dry_run_warn_on_blockers_instead_of_suggesting_yes() {
         unconfirmed.message
     );
     let PlanDecision::Proceed { keep, token } =
-        decide_removal(&plan, &[], &base_args(false, true), None).unwrap()
+        decide_removal(&plan, &no_blockers, &base_args(false, true), None).unwrap()
     else {
         panic!("confirmed unblocked removal must proceed");
     };

@@ -6,9 +6,9 @@
 //! it see the reservation in `ensure_outside`. Sessions elsewhere keep running.
 //! The removal itself runs outside control admission, so a daemon upgrade or
 //! shutdown is refused until it finishes, as for an account operation.
-use super::state::SharedHost;
+use super::state::{ClientId, SharedHost};
 use crate::{
-    agent_execution::{Agent, HostedSession, Origin},
+    agent_execution::{Agent, HostedSession, Lineage, Origin},
     model::{AgentId, TerminalId},
     terminal_ipc::{ProtocolError, ProtocolErrorCode},
 };
@@ -260,6 +260,17 @@ impl Scope {
     /// automation work targets it, or an account operation is changing a
     /// credential directory inside it. Call outside HostState.
     pub(super) fn ensure_unoccupied(&self, host: &SharedHost) -> Result<(), String> {
+        self.ensure_unoccupied_for(host, RemovalCaller::Unknown)
+    }
+
+    /// [`Self::ensure_unoccupied`] attributed to `caller`, so the refusal only
+    /// suggests closing agents `caller` owns and identifies other owners so
+    /// they can be asked.
+    pub(super) fn ensure_unoccupied_for(
+        &self,
+        host: &SharedHost,
+        caller: RemovalCaller,
+    ) -> Result<(), String> {
         // An agent observation running in the worktree was admitted before
         // this reservation, since later ones are refused. Wait for it to end.
         let probes = Arc::clone(host.agent_probes());
@@ -320,7 +331,7 @@ impl Scope {
                     session: Some(session.id),
                     title: None,
                     chat_handle: None,
-                    close: CloseAction::Chat,
+                    close: CloseAction::Wait,
                 });
             }
             for directory in state.chat_bindings.working_directories() {
@@ -365,21 +376,17 @@ impl Scope {
                     session: Some(id),
                     title: None,
                     chat_handle: None,
-                    close: CloseAction::Chat,
+                    close: CloseAction::Wait,
                 });
             }
             for session in state.execution_startups.sessions() {
-                let (id, directory, close) = match &session {
-                    HostedSession::Chat(session) => (
-                        session.id,
-                        session.launch.recipe.working_directory.clone(),
-                        CloseAction::Chat,
-                    ),
-                    HostedSession::Terminal(session) => (
-                        session.id,
-                        session.launch.working_directory.clone(),
-                        CloseAction::Terminal,
-                    ),
+                let (id, directory) = match &session {
+                    HostedSession::Chat(session) => {
+                        (session.id, session.launch.recipe.working_directory.clone())
+                    }
+                    HostedSession::Terminal(session) => {
+                        (session.id, session.launch.working_directory.clone())
+                    }
                 };
                 hosted.push(HostedEntry {
                     owner: "A starting agent",
@@ -387,7 +394,7 @@ impl Scope {
                     session: Some(id),
                     title: None,
                     chat_handle: None,
-                    close,
+                    close: CloseAction::Wait,
                 });
             }
             hosted
@@ -430,6 +437,7 @@ impl Scope {
                     &matching_agents,
                     has_running_automation,
                     &registry,
+                    caller,
                 )
             };
             if let Some(message) = format_occupants(&occupants) {
@@ -657,6 +665,28 @@ impl Scope {
     }
 }
 
+/// Who asked to remove a worktree, which decides which running agents the
+/// refusal may suggest closing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::host) enum RemovalCaller {
+    /// The person, outside any cagents session or in a shell they opened.
+    User,
+    /// An agent session acting for this lineage.
+    Session(Lineage),
+    /// No specific caller (for example, an unattended check).
+    Unknown,
+}
+
+impl RemovalCaller {
+    pub(in crate::host) fn of_client(host: &SharedHost, client_id: ClientId) -> Self {
+        match host.client_standing().standing(client_id) {
+            (Some(lineage), _) => Self::Session(lineage),
+            (None, false) => Self::User,
+            (None, true) => Self::Unknown,
+        }
+    }
+}
+
 /// How a person ends or waits for hosted work blocking worktree removal.
 #[derive(Clone, Copy)]
 enum CloseAction {
@@ -676,13 +706,23 @@ struct HostedEntry {
     close: CloseAction,
 }
 
+#[derive(Clone)]
 enum OccupantNextStep {
+    /// An agent owned by the caller; only these get a close command.
     CloseAgent(String),
-    CloseTerminal(String),
+    /// The caller's own session.
+    OwnSession,
+    /// Belongs to the person (their chat, terminal, or user-started agent).
+    AskPerson,
+    /// Belongs to another session.
+    AskSession(String),
+    /// Started by an automation.
     CancelAutomation,
+    /// Started from the browser, or in transition (starting/closing/adopting/handoff).
     Wait,
 }
 
+#[derive(Clone)]
 struct Occupant {
     owner: &'static str,
     short_id: Option<String>,
@@ -698,22 +738,44 @@ fn short_prefix(id: impl Display) -> String {
 }
 
 fn clean_label(raw: &str) -> Option<String> {
-    let line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
-    let cleaned: String = line
-        .chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
-        .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
     const MAX_CHARS: usize = 48;
-    let mut chars = trimmed.chars();
-    let shown: String = chars.by_ref().take(MAX_CHARS).collect();
-    if chars.next().is_some() {
-        Some(format!("{}…", shown.trim_end()))
-    } else {
-        Some(shown)
+    raw.lines()
+        .map(|line| crate::device_trust::plain_line(line, MAX_CHARS))
+        .find(|line| !line.is_empty())
+}
+
+fn classify_agent_occupant(
+    agent: &Agent,
+    default_owner: &'static str,
+    caller: RemovalCaller,
+) -> (&'static str, OccupantNextStep, bool) {
+    match &agent.origin {
+        Origin::Automation { .. } => ("An automation", OccupantNextStep::CancelAutomation, true),
+        Origin::Browser => (default_owner, OccupantNextStep::Wait, false),
+        Origin::User => match caller {
+            RemovalCaller::User => (
+                default_owner,
+                OccupantNextStep::CloseAgent(short_prefix(agent.id)),
+                false,
+            ),
+            RemovalCaller::Session(_) => ("The person's agent", OccupantNextStep::AskPerson, false),
+            RemovalCaller::Unknown => (default_owner, OccupantNextStep::AskPerson, false),
+        },
+        Origin::Child { parent } => {
+            if caller == RemovalCaller::Session(*parent) {
+                (
+                    default_owner,
+                    OccupantNextStep::CloseAgent(short_prefix(agent.id)),
+                    false,
+                )
+            } else {
+                (
+                    "Another session's agent",
+                    OccupantNextStep::AskSession(short_prefix(parent)),
+                    false,
+                )
+            }
+        }
     }
 }
 
@@ -723,6 +785,7 @@ fn collect_occupants(
     matching_agents: &[&Agent],
     has_running_automation: bool,
     registry: &super::model::Registry,
+    caller: RemovalCaller,
 ) -> Vec<Occupant> {
     let mut occupants = Vec::new();
     let mut seen_sessions = BTreeSet::<TerminalId>::new();
@@ -757,25 +820,47 @@ fn collect_occupants(
                 })
                 .or_else(|| entry.title.as_deref().and_then(clean_label))
                 .filter(|label| !label.eq_ignore_ascii_case(&short_id));
-            let is_automation =
-                agent.is_some_and(|agent| matches!(agent.origin, Origin::Automation { .. }));
-            if is_automation {
-                has_automation = true;
-            }
-            let next_step = match entry.close {
-                CloseAction::Wait => OccupantNextStep::Wait,
-                _ if is_automation => OccupantNextStep::CancelAutomation,
-                CloseAction::Chat => OccupantNextStep::CloseAgent(short_id.clone()),
-                CloseAction::Terminal => {
-                    if let Some(agent) = agent {
-                        OccupantNextStep::CloseAgent(short_prefix(agent.id))
-                    } else {
-                        OccupantNextStep::CloseTerminal(short_id.clone())
+            let session_lineage = registry
+                .session_lineage(id)
+                .ok()
+                .flatten()
+                .unwrap_or(Lineage(id));
+            let is_self = caller == RemovalCaller::Session(session_lineage);
+            let (owner, next_step) = if is_self {
+                ("Your own session", OccupantNextStep::OwnSession)
+            } else if matches!(entry.close, CloseAction::Wait) {
+                (entry.owner, OccupantNextStep::Wait)
+            } else if let Some(agent) = agent {
+                let (owner, step, is_auto) = classify_agent_occupant(agent, entry.owner, caller);
+                if is_auto {
+                    has_automation = true;
+                }
+                (owner, step)
+            } else {
+                match entry.close {
+                    CloseAction::Chat => ("The person's chat", OccupantNextStep::AskPerson),
+                    CloseAction::Terminal => {
+                        match registry.terminal_owner(session_lineage).ok().flatten() {
+                            Some(owner_lineage)
+                                if caller == RemovalCaller::Session(owner_lineage) =>
+                            {
+                                ("A terminal you started", OccupantNextStep::Wait)
+                            }
+                            Some(owner_lineage) => (
+                                "Another session's terminal",
+                                OccupantNextStep::AskSession(short_prefix(owner_lineage)),
+                            ),
+                            None if caller == RemovalCaller::User => {
+                                ("A terminal", OccupantNextStep::Wait)
+                            }
+                            None => ("The person's terminal", OccupantNextStep::AskPerson),
+                        }
                     }
+                    CloseAction::Wait => (entry.owner, OccupantNextStep::Wait),
                 }
             };
             occupants.push(Occupant {
-                owner: entry.owner,
+                owner,
                 short_id: Some(short_id),
                 label,
                 next_step,
@@ -816,17 +901,28 @@ fn collect_occupants(
                     .and_then(clean_label)
             })
             .filter(|label| !label.eq_ignore_ascii_case(&short_id));
-        let is_automation = matches!(agent.origin, Origin::Automation { .. });
-        if is_automation {
-            has_automation = true;
-        }
-        let next_step = if is_automation {
-            OccupantNextStep::CancelAutomation
+        let is_self = match (caller, agent.session.as_ref()) {
+            (RemovalCaller::Session(caller_lineage), Some(session)) => {
+                registry
+                    .session_lineage(session.id())
+                    .ok()
+                    .flatten()
+                    .unwrap_or(Lineage(session.id()))
+                    == caller_lineage
+            }
+            _ => false,
+        };
+        let (owner, next_step) = if is_self {
+            ("Your own session", OccupantNextStep::OwnSession)
         } else {
-            OccupantNextStep::CloseAgent(short_id.clone())
+            let (owner, step, is_auto) = classify_agent_occupant(agent, "Agent work", caller);
+            if is_auto {
+                has_automation = true;
+            }
+            (owner, step)
         };
         occupants.push(Occupant {
-            owner: "Agent work",
+            owner,
             short_id: Some(short_id),
             label,
             next_step,
@@ -876,13 +972,25 @@ fn format_occupants(occupants: &[Occupant]) -> Option<String> {
     } else {
         format!(" ({})", tags.join("; "))
     };
+    let has_unowned_others = others
+        .iter()
+        .any(|occupant| !matches!(occupant.next_step, OccupantNextStep::CloseAgent(_)));
     let action = match &first.next_step {
-        OccupantNextStep::CloseAgent(id) => {
+        OccupantNextStep::CloseAgent(id) if !has_unowned_others => {
             format!("Close it with `cagents agent close {id}`, then try again.")
         }
-        OccupantNextStep::CloseTerminal(id) => {
-            format!("Close it with `cagents terminal close {id}`, then try again.")
+        OccupantNextStep::CloseAgent(id) => format!(
+            "Close your agent with `cagents agent close {id}`, and ask the owners of the other running work before trying again."
+        ),
+        OccupantNextStep::OwnSession => {
+            "Finish here and remove this worktree from outside, then try again.".to_owned()
         }
+        OccupantNextStep::AskPerson => {
+            "Ask the person before removing this worktree, then try again.".to_owned()
+        }
+        OccupantNextStep::AskSession(owner) => format!(
+            "It belongs to session {owner}; ask them before removing this worktree, then try again."
+        ),
         OccupantNextStep::CancelAutomation => {
             "Cancel its automation's run, then try again.".to_owned()
         }
