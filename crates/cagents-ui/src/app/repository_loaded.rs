@@ -442,8 +442,7 @@ impl Cagents {
                                     ),
                                 );
                             }
-                            let left =
-                                std::mem::replace(&mut existing.primary, Some(primary.clone()));
+                            let left = existing.primary.replace(primary.clone());
                             existing.worktrees.retain(|row| {
                                 // One opened beside the old one comes back
                                 // below, where its record opens too.

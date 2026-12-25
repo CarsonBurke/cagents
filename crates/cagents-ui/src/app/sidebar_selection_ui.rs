@@ -140,8 +140,15 @@ pub(in crate::app) mod tests {
             SidebarAction::DeleteRow(gone),
         ] {
             app.status = None;
+            app.notices.clear();
             drop(app.update(Message::Sidebar(delete)));
-            let said = &app.status.as_ref().unwrap().message;
+            let said = &app
+                .notices
+                .entries
+                .back()
+                .expect("unreadable deletion notice")
+                .notice
+                .message;
             assert!(said.contains("couldn't be read"), "{said}");
             assert!(app.sidebar_selection_ui.dialog.is_none());
             assert!(!app.project_ui.modal_open());

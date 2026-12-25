@@ -463,6 +463,20 @@ pub(super) fn missing_root<'a>(
         })
 }
 
+/// A linked worktree of the Git directory `repository` that is still on disk.
+fn live_linked_worktree(repository: &Path, cancellation: &CancellationToken) -> Option<PathBuf> {
+    RepositoryService::system("git")
+        .list_worktrees(repository, cancellation)
+        .ok()?
+        .into_iter()
+        .find(|record| {
+            !record.bare
+                && record.path != repository
+                && worktree_ui::worktree_directory_available(&record.path)
+        })
+        .map(|record| record.path)
+}
+
 /// Whether the project at the Git directory `repository` goes on without the
 /// main checkout known for it: it is bare now, a linked worktree is there, or
 /// Git names a main checkout elsewhere.
@@ -571,20 +585,28 @@ pub(super) fn load_repository_checkout(
         .map_err(|error| project_path_error(path, Some(ProjectKind::Git), error))?;
     let (location, _) = project_read_location(&directory, Some(ProjectKind::Git));
     let shown = display_path(location);
-    let repository = service
-        .discover(&directory, cancellation)
-        .map_err(|error| {
+    let repository = match service.discover(&directory, cancellation) {
+        Ok(repository) => repository,
+        Err(error @ RepositoryError::NoWorkTree { ref git_dir }) => {
+            if let Some(linked) = live_linked_worktree(git_dir, cancellation)
+                && let Ok(repository) = service.discover(&linked, cancellation)
+            {
+                repository
+            } else {
+                tracing::debug!(path = %directory.display(), %error, "Git discovery failed");
+                return Err(format!(
+                    "cagents can't find this project's main folder, only {shown}, where Git keeps its data. Open the main folder as a project to bring it back."
+                ));
+            }
+        }
+        Err(error) => {
             tracing::debug!(path = %directory.display(), %error, "Git discovery failed");
-            closed_to_git(&directory, &error).map_or_else(
-                || match error {
-                    crate::repository::RepositoryError::NoWorkTree { .. } => format!(
-                        "cagents can't find this project's main folder, only {shown}, where Git keeps its data. Open the main folder as a project to bring it back."
-                    ),
-                    _ => unread_repository(&shown),
-                },
+            return Err(closed_to_git(&directory, &error).map_or_else(
+                || unread_repository(&shown),
                 |closed| discover_checkout_error(&directory, closed).summary,
-            )
-        })?;
+            ));
+        }
+    };
     let mut records = service
         .list_worktrees(&repository.common_dir, cancellation)
         .map_err(|error| {
