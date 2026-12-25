@@ -1,5 +1,6 @@
 //! An agent opens a file of its channel's worktree in an editor pane beside
-//! its own, at a line, where it could rename the channel.
+//! its own, at a line, where it could rename the channel. Without a pane in
+//! one, its lineage or its working directory says which channel that is.
 use super::*;
 use crate::{
     host::client::process_request,
@@ -511,4 +512,171 @@ fn agents_open_files_of_their_channel_beside_their_own_pane() {
         denied.unwrap_err().code,
         ProtocolErrorCode::PermissionDenied
     );
+}
+
+#[test]
+fn an_agent_without_a_pane_opens_files_in_its_directorys_channel() {
+    if isolated("host::agent_execution::tests::file_opens::an_agent_without_a_pane_opens_files_in_its_directorys_channel").is_some() {
+        return;
+    }
+    let (host, _, path) = fixture();
+    let root = path.parent().unwrap().to_owned();
+    let checkout = crate::workspace_model::CheckoutFixture::new();
+    std::fs::write(checkout.main.join("main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(checkout.linked.join("feature.rs"), "fn feature() {}\n").unwrap();
+    const USER: u64 = 1;
+    const FEATURE: u64 = 2;
+    const MAIN: u64 = 3;
+    const LIMITED: u64 = 4;
+    for client in [USER, FEATURE, MAIN, LIMITED] {
+        host.lock().unwrap().register_client(client);
+    }
+    let request_as = |client: u64, request: ClientRequest| {
+        process_request(&host, client, request).map(|(response, _, _)| response)
+    };
+    let edit = |edit: ModelEdit| {
+        request_as(USER, ClientRequest::EditWorkspaceModel { edit }).unwrap();
+    };
+    edit(ModelEdit::OpenProject {
+        repository: checkout.repository.clone(),
+        name: "Git".into(),
+        kind: crate::model::ProjectKind::Git,
+    });
+    let channel = |title: &str, checkout_path: Option<&Path>| {
+        let id = ChannelId::new();
+        edit(ModelEdit::CreateChannel {
+            id,
+            repository: checkout.repository.clone(),
+            title: title.into(),
+            title_source: ChannelTitleSource::Prompt,
+            checkout: checkout_path.map(Path::to_path_buf),
+        });
+        id
+    };
+    // A session of `program` in `directory`, as `client`, shown in no pane.
+    let start = |client: u64, program: String, arguments: Vec<String>, directory: &Path| {
+        let recipe = LaunchRecipe {
+            unset_environment: Default::default(),
+            program,
+            arguments,
+            working_directory: directory.to_path_buf(),
+            environment: Default::default(),
+        };
+        let session = TerminalSession {
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            id: TerminalId::new(),
+            launch: recipe.clone(),
+            transcript_path: None,
+            resume_hint: None,
+            continuity: TerminalContinuity::RelaunchAvailable {
+                recipe,
+                last_exit: None,
+            },
+        };
+        let options = TerminalSpawnOptions::default();
+        let session = match request_as(USER, ClientRequest::Spawn { session, options }).unwrap() {
+            ServerResponse::Spawned { terminal } => terminal.session,
+            response => panic!("unexpected spawn reply {response:?}"),
+        };
+        let authority = registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .retained_agent_authority(session.id)
+            .unwrap();
+        request_as(client, ClientRequest::Authenticate { authority }).unwrap();
+        session
+    };
+    let full = || {
+        (
+            root.join("bin/claude").to_string_lossy().into_owned(),
+            vec!["--dangerously-skip-permissions".to_owned()],
+        )
+    };
+    let open_as = |client: u64, path: &Path| {
+        request_as(
+            client,
+            ClientRequest::OpenFile(FileOpen {
+                path: path.to_owned(),
+                line: None,
+                channel: None,
+            }),
+        )
+        .map(|response| match response {
+            ServerResponse::FileOpened(opened) => *opened,
+            response => panic!("unexpected open reply {response:?}"),
+        })
+    };
+    let asks_for_a_channel = |result: Result<FileOpened, ProtocolError>| {
+        let error = result.unwrap_err();
+        assert_eq!(error.code, ProtocolErrorCode::InvalidRequest);
+        assert!(error.message.contains("--channel"), "{}", error.message);
+    };
+    let (main_file, feature_file) = (
+        checkout.main.join("main.rs"),
+        checkout.linked.join("feature.rs"),
+    );
+    let (program, arguments) = full();
+    let in_feature = start(FEATURE, program, arguments, &checkout.linked);
+    let (program, arguments) = full();
+    let in_main = start(MAIN, program, arguments, &checkout.main);
+    start(
+        LIMITED,
+        "/bin/sh".into(),
+        vec!["-c".into(), "cat".into()],
+        &checkout.linked,
+    );
+
+    // The main checkout's only channel is its agent's, but not that of an
+    // agent in a worktree, which has none yet.
+    let main = channel("Main", None);
+    let opened = open_as(MAIN, &main_file).unwrap();
+    assert!(opened.opened);
+    assert_eq!(opened.channel.id, main);
+    asks_for_a_channel(open_as(FEATURE, &feature_file));
+
+    // A worktree's is its oldest, as for an agent spawned into it.
+    let feature = channel("Feature", Some(&checkout.linked));
+    channel("Later", Some(&checkout.linked));
+    let opened = open_as(FEATURE, &feature_file).unwrap();
+    assert!(opened.opened);
+    assert_eq!(opened.channel.id, feature);
+    assert_eq!(editor(&opened.pane).worktree, checkout.linked);
+
+    // Knowing the channel allows no more than naming it does.
+    let error = open_as(LIMITED, &feature_file).unwrap_err();
+    assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+
+    // Between two channels of the main checkout the directory can't say
+    // which, but the one the agent last belonged to does.
+    let second = channel("Second", None);
+    asks_for_a_channel(open_as(MAIN, &main_file));
+    let last_belonged = |session: TerminalId, channel: ChannelId| {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO session_channels(session, channel) VALUES (?1, ?2)",
+                [session.to_string(), channel.to_string()],
+            )
+            .unwrap();
+    };
+    last_belonged(in_main.id, second);
+    assert_eq!(open_as(MAIN, &main_file).unwrap().channel.id, second);
+    // It also goes before the directory's, as for an agent it would spawn.
+    last_belonged(in_feature.id, main);
+    assert_eq!(open_as(FEATURE, &feature_file).unwrap().channel.id, main);
+
+    // A pane in the worktree's own view names the worktree's channel.
+    edit(ModelEdit::SeedView {
+        scope: Scope::Worktree {
+            repository: checkout.repository.clone(),
+            path: checkout.linked.clone(),
+        },
+        panes: vec![pane(CardKind::Terminal(in_feature))],
+        closed: vec![],
+    });
+    let again = open_as(FEATURE, &feature_file).unwrap();
+    assert_eq!((again.channel.id, again.opened), (feature, false));
 }
