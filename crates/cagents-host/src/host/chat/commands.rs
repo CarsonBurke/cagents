@@ -584,7 +584,7 @@ pub(super) fn prepare_resume(
         return Ok(session);
     }
     retained_actor::release_ended_startups(host, &source, false).map_err(retryable_unavailable)?;
-    retained_actor::forget_lost_startups(host, &source).map_err(retryable_unavailable)?;
+    retained_actor::forget_lost_startups(host, &source);
     if hosted_retry {
         // The alias authorizes attachment or exact failed-start cleanup.
         // It never creates a successor from an unacknowledged launch.

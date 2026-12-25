@@ -412,28 +412,36 @@ pub(in crate::host) fn release_ended_startups(
 /// Promotion precedes any input, so an entry still pending never ran a turn.
 /// Its helper, its provider and everything in their process groups and
 /// sessions must be gone; while anything is left, or that cannot be read, the
-/// entry stays and the checks that follow refuse as before.
-pub(in crate::host::chat) fn forget_lost_startups(
-    host: &SharedHost,
-    source: &Session,
-) -> Result<(), String> {
+/// entry stays and the checks that follow refuse as before. This grants nothing
+/// and refuses nothing itself, so what it cannot read is left to those checks.
+pub(in crate::host::chat) fn forget_lost_startups(host: &SharedHost, source: &Session) {
+    if !chat::runtime::supports_retained_json_lines(source.launch.provider) {
+        return;
+    }
     let proof = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.shutting_down() {
-            return Ok(());
+            return;
         }
         state.proof().clone()
     };
-    let registry = crate::host::agent_execution::registry(host)?;
+    let Ok(registry) = crate::host::agent_execution::registry(host) else {
+        return;
+    };
     let mut after = None;
     loop {
         let page = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .native_actor_ownerships_in(after, 128, ActorCensus::Boot(&proof.boot_id))?;
-        if page.is_empty() {
-            return Ok(());
-        }
+            .native_actor_ownerships_in(after, 128, ActorCensus::Boot(&proof.boot_id));
+        let page = match page {
+            Ok(page) if page.is_empty() => return,
+            Ok(page) => page,
+            Err(error) => {
+                tracing::warn!(session = %source.id, %error, "Starts lost with an earlier daemon could not be read; they stay recorded");
+                return;
+            }
+        };
         for ownership in page {
             after = Some(ownership.actor());
             let id = ownership.source().id;
@@ -478,7 +486,9 @@ pub(in crate::host::chat) fn forget_lost_startups(
                 continue;
             }
             // Its record would otherwise read as an owner to reconnect to.
-            chat::native_holder::retire_abandoned(ownership.owner())?;
+            if let Err(error) = chat::native_holder::retire_abandoned(ownership.owner()) {
+                tracing::warn!(actor = %ownership.actor(), %error, "An uninstalled helper's record was not retired");
+            }
         }
     }
 }
