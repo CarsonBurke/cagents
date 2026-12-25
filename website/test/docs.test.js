@@ -179,9 +179,9 @@ test("a section or guide written after the release says so, and one that only mo
   // the same words over the text.
   const twice = (text) => text.replace(/(\n## Worktrees\n\n)[\s\S]*?(?=\n### )/, "$1### First\n\nOther words.\n\n### Worktrees\n\nOlder words.\n");
   assert.match(notes(renderDocs(root, undefined, released("user-guide.md", twice)).pages.worktrees.html)[0], /^Updated since 9\.9\.9.*docs\/user-guide\.md#worktrees-1">/);
-  const bare = (text) => text.replace(/(\n## Worktrees\n\n)[\s\S]*?(?=\n### )/, "$1").replace("\n### Worktrees\n", "\n### The worktree list\n");
+  const bare = (text) => text.replace(/(\n## Worktrees\n\n)[\s\S]*?(?=\n### )/, "$1");
   assert.match(notes(renderDocs(root, undefined, released("user-guide.md", bare)).pages.worktrees.html)[0], /^Updated since 9\.9\.9.*docs\/user-guide\.md#worktrees">/, "a heading alone was still there");
-  const elsewhere = (text) => bare(text).replace("\n### The worktree list\n", `\n### The worktree list\n\n${text.match(/\n## Worktrees\n\n([\s\S]*?)\n\n/)[1]}\n`);
+  const elsewhere = (text) => bare(text).replace("\n## Work board\n", `\n### The worktree list\n\n${text.match(/\n## Worktrees\n\n([\s\S]*?)\n\n/)[1]}\n\n## Work board\n`);
   assert.match(notes(renderDocs(root, undefined, released("user-guide.md", elsewhere)).pages.worktrees.html)[0], /docs\/user-guide\.md#the-worktree-list">/, "text under another heading is worth more than a heading alone");
   assert.match(notes(renderDocs(root, undefined, released("notifications.md", (text) => text.replace(/^(# .+\n\n)[\s\S]*?(?=\n## )/, "$1Older words.\n"))).pages.notifications.html)[0], /^Updated since 9\.9\.9.*docs\/notifications\.md#notifications">/);
   // A new heading over text the release had under another one leads to that one.
