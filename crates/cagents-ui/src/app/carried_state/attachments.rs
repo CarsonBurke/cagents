@@ -36,6 +36,13 @@ pub(in crate::app) struct Attachments {
     /// Items in `things` from a newer version that this one couldn't read,
     /// for the quick chat.
     quick_chat_unread: Option<Unread>,
+    /// Cards whose unreadable entries moved since the last
+    /// [`Cagents::carry_attachments`], reconciled inside the next
+    /// `carry_changes` batch.
+    unread_dirty: HashSet<CardId>,
+    /// Whether the quick chat's unreadable entries moved since the last
+    /// [`Cagents::carry_attachments`].
+    quick_chat_unread_dirty: bool,
     /// What the process before this one left, of open panes, closed ones and
     /// the quick chat.
     open: HashMap<CardId, Unsent>,
@@ -56,6 +63,7 @@ impl Unread {
         if self.reason.is_empty() {
             self.reason = other.reason;
         }
+        self.closed_at_unix_ms = None;
     }
 }
 
@@ -196,6 +204,26 @@ fn keep_unread(
         closed_at_unix_ms: closed_at,
     };
     store.keep(key, facet, &left);
+}
+
+fn is_open_chat(workspace: &WorkspaceState, card: CardId) -> bool {
+    workspace.cards.iter().any(|known| {
+        known.id == card && known.existence.is_open() && matches!(known.kind, CardKind::Chat(_))
+    })
+}
+
+fn unread_closed_at(workspace: &WorkspaceState, card: CardId, unread: &mut Unread) -> Option<i64> {
+    if is_open_chat(workspace, card) {
+        unread.closed_at_unix_ms = None;
+        return None;
+    }
+    let closed_at = workspace
+        .kept_chat_drafts
+        .get(&card)
+        .map(|draft| draft.closed_at_unix_ms)
+        .unwrap_or_else(|| *unread.closed_at_unix_ms.get_or_insert_with(unix_millis));
+    unread.closed_at_unix_ms = Some(closed_at);
+    Some(closed_at)
 }
 
 #[derive(Default, Deserialize)]
@@ -339,8 +367,11 @@ impl State {
             // missed.
             let (unsent, all_pictures) = found.unsent(things, all && !missed, &files);
             let known = workspace.cards.iter().find(|known| known.id == card);
-            let open = known.is_some_and(|known| known.existence.is_open());
-            let has_place = known.is_some() || workspace.kept_chat_drafts.contains_key(&card);
+            let open = known.is_some_and(|known| {
+                known.existence.is_open() && matches!(known.kind, CardKind::Chat(_))
+            });
+            let has_place = known.is_some_and(|known| matches!(known.kind, CardKind::Chat(_)))
+                || workspace.kept_chat_drafts.contains_key(&card);
             let over = now.saturating_sub(closed_at) > KeptChatDraft::RETENTION_MS;
             let has_unsent = unsent.is_some();
             if !unread_things.is_empty() && (open || !over) {
@@ -384,9 +415,18 @@ impl State {
                     }
                     self.attachments.closed.insert(card, unsent);
                 }
-                _ if (!all || (has_unsent && !has_place)) && !over => {
-                    if !open
-                        && recorded_closed_at.is_none()
+                _ if (!all || (has_unsent && !has_place)) && (open || !over) => {
+                    if open {
+                        if recorded_closed_at.is_some()
+                            && let Some(object) = raw.as_object_mut()
+                        {
+                            object.remove("closed_at_unix_ms");
+                            if missed {
+                                object.remove("send");
+                            }
+                            self.set(key, ATTACHMENTS, Some(&raw));
+                        }
+                    } else if recorded_closed_at.is_none()
                         && let Some(object) = raw.as_object_mut()
                     {
                         object.insert("closed_at_unix_ms".into(), serde_json::json!(closed_at));
@@ -435,7 +475,8 @@ impl State {
     }
 
     /// Moves unreadable foreign attachment entries from `from` to `to` when a
-    /// chat's draft moves to another card.
+    /// chat's draft moves to another card. Reconciled with `carried.sqlite3`
+    /// inside the next [`Cagents::carry_attachments`] batch.
     pub(in crate::app) fn move_unread_attachments(&mut self, from: CardId, to: CardId) {
         if from == to {
             return;
@@ -445,6 +486,8 @@ impl State {
         };
         self.attachments.known.remove(&from);
         self.attachments.known.remove(&to);
+        self.attachments.unread_dirty.insert(from);
+        self.attachments.unread_dirty.insert(to);
         match self.attachments.unread.entry(to) {
             std::collections::hash_map::Entry::Occupied(mut existing) => {
                 existing.get_mut().extend(moved);
@@ -456,22 +499,19 @@ impl State {
                 });
             }
         }
-        if let Some(store) = &self.store
-            && let Some(unread) = self.attachments.unread.get(&to)
-        {
-            keep_unread(store, CarriedKey::Card(to), ATTACHMENTS, unread, None);
-        }
-        self.set::<()>(CarriedKey::Card(from), ATTACHMENTS, None);
     }
 
     /// Moves unreadable foreign attachment entries from a refused chat card
-    /// into the quick chat.
+    /// into the quick chat. Reconciled inside the next
+    /// [`Cagents::carry_attachments`] batch.
     pub(in crate::app) fn move_unread_attachments_to_quick_chat(&mut self, from: CardId) {
         let Some(moved) = self.attachments.unread.remove(&from) else {
             return;
         };
         self.attachments.known.remove(&from);
         self.attachments.quick_chat_known = None;
+        self.attachments.unread_dirty.insert(from);
+        self.attachments.quick_chat_unread_dirty = true;
         match &mut self.attachments.quick_chat_unread {
             Some(existing) => existing.extend(moved),
             slot @ None => {
@@ -481,22 +521,19 @@ impl State {
                 });
             }
         }
-        if let Some(store) = &self.store
-            && let Some(unread) = self.attachments.quick_chat_unread.as_ref()
-        {
-            keep_unread(store, CarriedKey::Window, QUICK_CHAT, unread, None);
-        }
-        self.set::<()>(CarriedKey::Card(from), ATTACHMENTS, None);
     }
 
     /// Moves unreadable foreign attachment entries from the quick chat onto
-    /// the card created when its message is sent.
+    /// the card created when its message is sent. Reconciled inside the next
+    /// [`Cagents::carry_attachments`] batch.
     pub(in crate::app) fn move_quick_chat_unread_attachments(&mut self, to: CardId) {
         let Some(moved) = self.attachments.quick_chat_unread.take() else {
             return;
         };
         self.attachments.quick_chat_known = None;
         self.attachments.known.remove(&to);
+        self.attachments.quick_chat_unread_dirty = true;
+        self.attachments.unread_dirty.insert(to);
         match self.attachments.unread.entry(to) {
             std::collections::hash_map::Entry::Occupied(mut existing) => {
                 existing.get_mut().extend(moved);
@@ -508,12 +545,6 @@ impl State {
                 });
             }
         }
-        if let Some(store) = &self.store
-            && let Some(unread) = self.attachments.unread.get(&to)
-        {
-            keep_unread(store, CarriedKey::Card(to), ATTACHMENTS, unread, None);
-        }
-        self.set::<()>(CarriedKey::Window, QUICK_CHAT, None);
     }
 
     /// Takes what the process before this one left, of open panes, closed ones
@@ -535,11 +566,13 @@ impl Cagents {
             return;
         };
         let mut before = std::mem::take(&mut self.carried.attachments.known);
+        let mut dirty = std::mem::take(&mut self.carried.attachments.unread_dirty);
         let mut known: HashMap<CardId, Known> = HashMap::new();
         for (card, owed) in self.owed_to_devices() {
             if known.contains_key(&card) {
                 continue;
             }
+            dirty.remove(&card);
             let closed_at = (self.durable.kept_chat_drafts.get(&card))
                 .filter(|draft| draft.unsent_attachments)
                 .map(|draft| draft.closed_at_unix_ms);
@@ -559,18 +592,13 @@ impl Cagents {
             });
             known.insert(card, now);
         }
-        for card in before.into_keys() {
+        dirty.extend(before.into_keys());
+        for card in dirty {
+            if known.contains_key(&card) {
+                continue;
+            }
             if let Some(unread) = self.carried.attachments.unread.get_mut(&card) {
-                let closed_at = (self.durable.kept_chat_drafts.get(&card))
-                    .map(|draft| draft.closed_at_unix_ms)
-                    .or_else(|| {
-                        let open = self
-                            .durable
-                            .cards
-                            .iter()
-                            .any(|known| known.id == card && known.existence.is_open());
-                        (!open).then(|| *unread.closed_at_unix_ms.get_or_insert_with(unix_millis))
-                    });
+                let closed_at = unread_closed_at(&self.durable, card, unread);
                 keep_unread(
                     &store,
                     CarriedKey::Card(card),
@@ -582,9 +610,29 @@ impl Cagents {
                 store.forget(CarriedKey::Card(card), ATTACHMENTS);
             }
         }
+        for (&card, unread) in &mut self.carried.attachments.unread {
+            if known.contains_key(&card) {
+                continue;
+            }
+            let open = is_open_chat(&self.durable, card);
+            if open && unread.closed_at_unix_ms.is_some() {
+                unread.closed_at_unix_ms = None;
+                keep_unread(&store, CarriedKey::Card(card), ATTACHMENTS, unread, None);
+            } else if !open && unread.closed_at_unix_ms.is_none() {
+                let closed_at = unread_closed_at(&self.durable, card, unread);
+                keep_unread(
+                    &store,
+                    CarriedKey::Card(card),
+                    ATTACHMENTS,
+                    unread,
+                    closed_at,
+                );
+            }
+        }
         self.carried.attachments.known = known;
 
         let quick_before = self.carried.attachments.quick_chat_known.take();
+        let quick_dirty = std::mem::take(&mut self.carried.attachments.quick_chat_unread_dirty);
         let quick_known = match self.quick_chat_owed_to_device() {
             Some(owed) => Some(
                 quick_before
@@ -601,7 +649,7 @@ impl Cagents {
                     }),
             ),
             None => {
-                if quick_before.is_some() {
+                if quick_before.is_some() || quick_dirty {
                     if let Some(unread) = self.carried.attachments.quick_chat_unread.as_ref() {
                         keep_unread(&store, CarriedKey::Window, QUICK_CHAT, unread, None);
                     } else {

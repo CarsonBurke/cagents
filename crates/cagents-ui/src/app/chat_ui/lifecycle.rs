@@ -3455,8 +3455,10 @@ impl Cagents {
                 }
             })
             .or_else(|| {
-                // An open chat between runtimes holds them for its next one.
-                self.chat_ui
+                // An open chat between runtimes holds them for its next one,
+                // and a restarted quick chat holds them until the box opens.
+                let open_without_runtime = self
+                    .chat_ui
                     .unsent_attachments
                     .iter()
                     .filter(|(_, unsent)| !carries(&unsent.owed()))
@@ -3465,7 +3467,12 @@ impl Cagents {
                             && self.card_state(*card).is_some_and(|state| {
                                 state.existence.is_open() && matches!(state.kind, CardKind::Chat(_))
                             })
-                    })
+                    });
+                let quick_chat_unopened = self
+                    .quick_chat
+                    .unsent_attachments_owed()
+                    .is_some_and(|owed| !carries(&owed));
+                (open_without_runtime || quick_chat_unopened)
                     .then_some(UNCONNECTED_ATTACHMENT_BLOCKER)
             })
     }

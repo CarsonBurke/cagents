@@ -307,7 +307,22 @@ fn what_the_quick_chat_owes_a_device_is_offered_after_a_kill() {
     app = open_with_quick_chat(&window, true);
     assert!(!app.quick_chat.is_shown());
     assert_eq!(quick_chat_offered(&app), shown);
+    assert!(
+        app.window_close_transient_blocker().is_some(),
+        "closing waits for unopened quick-chat attachments"
+    );
+    assert_eq!(
+        app.parked_chat_update_blocker(),
+        None,
+        "an update need not wait once unopened quick-chat attachments are carried"
+    );
     window = window.killed(&mut app);
+
+    // Without a carried store on disk, an update still waits for unopened
+    // quick-chat attachments.
+    let mut uncarried = open_with_quick_chat(&window, true);
+    uncarried.carried.store = None;
+    assert!(uncarried.parked_chat_update_blocker().is_some());
 
     app = open_with_quick_chat(&window, true);
     assert!(!app.quick_chat.is_shown());
@@ -551,6 +566,217 @@ fn editing_an_open_chat_keeps_unreadable_entries_from_a_newer_version() {
     let quick_remaining = quick_after["things"].as_array().unwrap();
     assert_eq!(quick_remaining.len(), 1);
     assert_eq!(quick_remaining[0]["recording"], "voice.ogg");
+}
+
+/// Moving a card or quick chat that holds both a readable picture and an
+/// unreadable foreign entry defers carried-store updates until
+/// `carry_changes`, keeping both entries atomically on the destination.
+#[test]
+fn moving_a_draft_with_readable_and_unread_entries_writes_atomically_on_carry() {
+    let mut window = Window::new();
+    let mut app = window.open();
+    let from = live_chat(&mut app, Some("a thread"));
+    let pic = picture(&app, "a picture");
+    let pic_name = match &pic {
+        Source::Image(picture) => picture.file().unwrap().name().to_owned(),
+        Source::Files(_) => unreachable!(),
+    };
+    let mixed = serde_json::json!({
+        "draft": true,
+        "things": [
+            { "picture": pic_name, "mime": "image/png", "files": [] },
+            { "recording": "a.ogg" }
+        ],
+        "reason": "Stopped."
+    });
+    window.save(&mut app);
+    app.carried
+        .store
+        .as_ref()
+        .unwrap()
+        .keep(CarriedKey::Card(from), ATTACHMENTS, &mixed);
+    window = window.killed(&mut app);
+
+    // Moving the unread entry alone must not touch carried.sqlite3 before
+    // `carry_changes` runs, so a mid-update kill cannot drop the picture.
+    let mut app = window.open();
+    assert_eq!(offered(&app, from), ["a picture"]);
+    replaced(&mut app, from);
+    let [to] = open_panes(&app)[..] else {
+        panic!("{:?}", open_panes(&app));
+    };
+    assert_ne!(to, from);
+    assert!(app.carried.flush());
+    let before_carry = window
+        .carried_json(CarriedKey::Card(from), ATTACHMENTS)
+        .expect("source record stays intact until carry_changes");
+    assert_eq!(before_carry["things"].as_array().unwrap().len(), 2);
+    assert!(
+        window
+            .carried_json(CarriedKey::Card(to), ATTACHMENTS)
+            .is_none()
+    );
+
+    // Once `carry_changes` runs, `to` holds both the picture and the foreign
+    // entry, and `from` is forgotten.
+    window = window.killed(&mut app);
+    assert_eq!(window.carried_cards(ATTACHMENTS), [to]);
+    let moved = window
+        .carried_json(CarriedKey::Card(to), ATTACHMENTS)
+        .unwrap();
+    let moved_things = moved["things"].as_array().unwrap();
+    assert_eq!(moved_things.len(), 2);
+    assert!(
+        moved_things
+            .iter()
+            .any(|entry| entry["recording"] == "a.ogg")
+    );
+    assert_eq!(window.pictures().len(), 1);
+    let reopened = window.open();
+    assert_eq!(offered(&reopened, to), ["a picture"]);
+}
+
+/// Unreadable foreign entries follow a chat when it becomes a terminal (onto
+/// the closed kept card with `closed_at_unix_ms` stamped), and closing a
+/// foreign-only chat stamps `closed_at_unix_ms` immediately on carry.
+#[test]
+fn unread_entries_follow_terminal_return_and_stamp_close_time() {
+    // 1. Chat with readable picture + foreign entry becomes a terminal.
+    let mut window = Window::new();
+    let mut app = window.open();
+    let card = live_chat_for_provider(&mut app, Provider::Claude, Some(THREAD));
+    let pic = picture(&app, "a picture");
+    let pic_name = match &pic {
+        Source::Image(picture) => picture.file().unwrap().name().to_owned(),
+        Source::Files(_) => unreachable!(),
+    };
+    let mixed = serde_json::json!({
+        "draft": true,
+        "things": [
+            { "picture": pic_name, "mime": "image/png", "files": [] },
+            { "recording": "a.ogg" }
+        ],
+        "reason": "Stopped."
+    });
+    window.save(&mut app);
+    app.carried
+        .store
+        .as_ref()
+        .unwrap()
+        .keep(CarriedKey::Card(card), ATTACHMENTS, &mixed);
+    window = window.killed(&mut app);
+
+    let mut app = window.open();
+    attach_start(&mut app, card, Some(THREAD));
+    let (_, terminal) = switch_to_terminal(&mut app, card);
+    let origin = app.terminal_return_draft(terminal.id, None).unwrap();
+    assert_ne!(origin, card);
+    window = window.killed(&mut app);
+    assert_eq!(window.carried_cards(ATTACHMENTS), [origin]);
+    let kept = window
+        .carried_json(CarriedKey::Card(origin), ATTACHMENTS)
+        .unwrap();
+    assert!(kept["closed_at_unix_ms"].is_i64());
+    let kept_things = kept["things"].as_array().unwrap();
+    assert_eq!(kept_things.len(), 2);
+    assert!(
+        kept_things
+            .iter()
+            .any(|entry| entry["recording"] == "a.ogg")
+    );
+
+    // 2. Foreign-only chat becoming a terminal stamps `closed_at_unix_ms`
+    // because the card is no longer an open chat.
+    let mut window = Window::new();
+    let mut app = window.open();
+    let card = live_chat_for_provider(&mut app, Provider::Claude, Some(THREAD));
+    window.save(&mut app);
+    let foreign = serde_json::json!({ "draft": true, "things": [{ "recording": "b.ogg" }] });
+    app.carried
+        .store
+        .as_ref()
+        .unwrap()
+        .keep(CarriedKey::Card(card), ATTACHMENTS, &foreign);
+    window = window.killed(&mut app);
+
+    let mut app = window.open();
+    attach_start(&mut app, card, Some(THREAD));
+    let _ = switch_to_terminal(&mut app, card);
+    window = window.killed(&mut app);
+    let stamped_terminal = window
+        .carried_json(CarriedKey::Card(card), ATTACHMENTS)
+        .unwrap();
+    assert_eq!(stamped_terminal["things"][0]["recording"], "b.ogg");
+    assert!(stamped_terminal["closed_at_unix_ms"].is_i64());
+
+    // 3. Closing a foreign-only chat stamps `closed_at_unix_ms` on carry
+    // without waiting for a restart.
+    let mut window = Window::new();
+    let mut app = window.open();
+    let card = live_chat(&mut app, Some("a thread"));
+    window.save(&mut app);
+    app.carried
+        .store
+        .as_ref()
+        .unwrap()
+        .keep(CarriedKey::Card(card), ATTACHMENTS, &foreign);
+    window = window.killed(&mut app);
+
+    let mut app = window.open();
+    drop(app.begin_chat_close(card));
+    window = window.killed(&mut app);
+    let stamped_closed = window
+        .carried_json(CarriedKey::Card(card), ATTACHMENTS)
+        .unwrap();
+    assert_eq!(stamped_closed["things"][0]["recording"], "b.ogg");
+    assert!(stamped_closed["closed_at_unix_ms"].is_i64());
+}
+
+/// An open chat whose carried foreign record still carries an expired
+/// `closed_at_unix_ms` keeps its unreadable entries in both memory and
+/// `carried.sqlite3` and clears the stale close timestamp.
+#[test]
+fn open_chat_with_expired_close_time_keeps_unread_entries() {
+    let mut window = Window::new();
+    let mut app = window.open();
+    let card = live_chat(&mut app, Some("a thread"));
+    window.save(&mut app);
+    let stale = serde_json::json!({
+        "draft": true,
+        "things": [{ "recording": "a.ogg" }],
+        "closed_at_unix_ms": unix_millis() - KeptChatDraft::RETENTION_MS - 1
+    });
+    app.carried
+        .store
+        .as_ref()
+        .unwrap()
+        .keep(CarriedKey::Card(card), ATTACHMENTS, &stale);
+    window = window.killed(&mut app);
+
+    let mut app = window.open();
+    window = window.killed(&mut app);
+    assert_eq!(window.carried_cards(ATTACHMENTS), [card]);
+    let kept = window
+        .carried_json(CarriedKey::Card(card), ATTACHMENTS)
+        .unwrap();
+    assert_eq!(kept["things"][0]["recording"], "a.ogg");
+    assert!(kept.get("closed_at_unix_ms").is_none());
+
+    // Adding a readable picture later still merges with the preserved entry.
+    let mut app = window.open();
+    let on_disk = picture(&app, "a picture");
+    app.owe_device_for_test(card, vec![on_disk], false);
+    window = window.killed(&mut app);
+    let merged = window
+        .carried_json(CarriedKey::Card(card), ATTACHMENTS)
+        .unwrap();
+    let merged_things = merged["things"].as_array().unwrap();
+    assert_eq!(merged_things.len(), 2);
+    assert!(
+        merged_things
+            .iter()
+            .any(|entry| entry["recording"] == "a.ogg")
+    );
 }
 
 /// Whether the window's store knows the chat, and that it was closed, or not.
