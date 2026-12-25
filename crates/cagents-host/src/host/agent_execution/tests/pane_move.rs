@@ -297,7 +297,21 @@ fn an_agent_moves_only_the_panes_it_controls_and_makes_a_channel_only_by_moving_
     .unwrap();
     assert!(created.created);
     assert_eq!(created.channel.title, "Split out");
+    assert_eq!(
+        created.channel.title_source,
+        crate::model::ChannelTitleSource::Agent
+    );
+    assert_eq!(created.channel.agent_title.as_deref(), Some("Split out"));
     assert_eq!(created.channel.repository, project);
+    assert_eq!(
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .channel_creator(made)
+            .unwrap(),
+        Some(crate::agent_execution::Lineage(agent.id))
+    );
     assert_eq!(placed(own.id), Some(Scope::Channel(made)));
     assert_eq!(model().channels.len(), channels + 1);
     for (client, target, title) in [(PEER, Some(own.id), "Taken"), (AGENT, None, "   ")] {
@@ -374,6 +388,20 @@ fn an_agent_moves_only_the_panes_it_controls_and_makes_a_channel_only_by_moving_
     )
     .unwrap();
     assert!(created.created);
+    assert_eq!(
+        created.channel.title_source,
+        crate::model::ChannelTitleSource::Manual
+    );
+    assert!(created.channel.agent_title.is_none());
+    assert_eq!(
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .channel_creator(there)
+            .unwrap(),
+        None
+    );
     assert_eq!(created.channel.repository, elsewhere);
     assert_eq!(placed(page.id), Some(Scope::Channel(there)));
     let unopened = ChannelId::new();
@@ -424,14 +452,14 @@ fn an_agent_moves_only_the_panes_it_controls_and_makes_a_channel_only_by_moving_
     assert_eq!(transfers.get(), 2, "the conflict was retried once");
     assert_eq!(placed(child.id), Some(Scope::Channel(home)));
 
-    // A move that keeps conflicting fails, and the channel it made goes
-    // with it only while that channel is still the empty one it made.
+    // A move that keeps conflicting fails atomically: channel creation rolls
+    // back with the transfer so no provisional empty channel is ever visible.
     let (crowded, quiet) = (ChannelId::new(), ChannelId::new());
-    for (made, filled) in [(crowded, true), (quiet, false)] {
+    for (made, try_fill) in [(crowded, true), (quiet, false)] {
         let shared = host.clone();
         crate::host::workspace::before_transfer(Some(Box::new(move || {
             crowd(&shared, USER, Scope::Channel(home));
-            if filled {
+            if try_fill {
                 crowd(&shared, USER, Scope::Channel(made));
             }
         })));
@@ -445,10 +473,9 @@ fn an_agent_moves_only_the_panes_it_controls_and_makes_a_channel_only_by_moving_
         );
         refused(failed, ProtocolErrorCode::ViewConflict);
         assert_eq!(placed(child.id), Some(Scope::Channel(home)));
-        assert_eq!(
-            model().channel(made).is_some(),
-            filled,
-            "a channel a window filled stays; an empty one is retired"
+        assert!(
+            model().channel(made).is_none(),
+            "a failed move leaves no channel behind"
         );
     }
     crate::host::workspace::before_transfer(None);
@@ -725,10 +752,11 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
         });
     }
 
-    // A window saves the same conversation first. Cleanup may retire the
-    // empty destination only if the window has left its metadata alone.
+    // A window saves the same conversation first. Channel creation and pane
+    // insertion are fused in one transaction, so the skipped insert rolls back
+    // the entire transaction and leaves no destination channel behind.
     const INITIAL_TITLE: &str = "Lost race";
-    let renames: [&[&str]; 3] = [&[], &["Keep for later"], &["Temporary", INITIAL_TITLE]];
+    let renames: [&[&str]; 2] = [&[], &["Keep for later"]];
     for renames in renames {
         let destination = ChannelId::new();
         let winner = pane(CardKind::Chat(
@@ -768,12 +796,9 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
         assert!(error.message.contains("A window showed this session"));
         assert_eq!(showing(plain), vec![(scope.clone(), winner.clone())]);
         let after = model();
-        assert_eq!(
-            after
-                .channel(destination)
-                .map(|channel| channel.title.as_str()),
-            renames.last().copied(),
-            "cleanup must preserve a renamed destination and retire an untouched one"
+        assert!(
+            after.channel(destination).is_none(),
+            "rolled-back insert must leave no destination channel"
         );
         edit(ModelEdit::ChangeView {
             expected_revision: after
@@ -932,6 +957,7 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
         }
     ));
     assert!(effects.closed.is_empty());
+    assert_eq!(effects.channels, vec![moved.channel.clone()]);
     assert_eq!(effects.chat_transfer_source.as_ref().unwrap().previous, old);
     let mut mirror = crate::workspace_model::delta::Mirror::for_model(&before.take().unwrap());
     assert!(mirror.apply(&transfer, &effects).unresolved.is_empty());
