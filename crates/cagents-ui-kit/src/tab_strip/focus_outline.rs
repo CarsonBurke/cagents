@@ -215,17 +215,22 @@ impl<Message> Widget<Message, Theme, Renderer> for FocusOutline<'_, Message> {
             viewport,
         );
         if tree.state.downcast_ref::<State>().outlined {
+            let hc = theme.cosmic().is_high_contrast;
             renderer.fill_quad(
                 renderer::Quad {
                     bounds: layout.bounds(),
                     border: cosmic::iced::Border {
-                        color: design::accent_color(theme),
-                        width: design::BORDER_WIDTH,
+                        color: if hc {
+                            design::focus_edge(theme)
+                        } else {
+                            cosmic::iced::Color::TRANSPARENT
+                        },
+                        width: if hc { design::BORDER_WIDTH } else { 0.0 },
                         radius: theme.cosmic().corner_radii.radius_s.into(),
                     },
                     ..Default::default()
                 },
-                cosmic::iced::Color::TRANSPARENT,
+                design::focus_fill(theme),
             );
         }
     }

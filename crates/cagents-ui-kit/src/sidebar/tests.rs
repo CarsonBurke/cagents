@@ -5650,18 +5650,15 @@ fn project_drag_label_stays_plain_and_inset_navigation_states_are_rounded() {
     assert!(active(false, &theme).background.is_none());
     assert!(hovered(false, &theme).background.is_none());
     assert!(pressed(false, &theme).background.is_none());
-    // Keyboard focus is an accent ring, never a fill: a fill would read as
-    // hover or as a second selection.
+    // Keyboard focus on an unselected row uses the soft neutral focus fill
+    // with no accent outline.
     let focused = hovered(true, &theme);
-    assert!(
-        focused.background.is_none(),
-        "keyboard focus does not fill the row"
+    assert_eq!(
+        focused.background,
+        Some(cosmic::iced::Background::Color(design::focus_fill(&theme))),
+        "keyboard focus fills an unselected row with the neutral focus fill"
     );
-    assert!(
-        focused.outline_width > 0.0,
-        "keyboard focus remains visible"
-    );
-    assert_eq!(focused.outline_color, design::accent_color(&theme));
+    assert_eq!(focused.outline_width, 0.0);
     assert_eq!(
         focused.border_radius,
         theme.cosmic().corner_radii.radius_s.into()
@@ -5697,10 +5694,14 @@ fn project_drag_label_stays_plain_and_inset_navigation_states_are_rounded() {
 #[test]
 fn a_row_of_a_list_whose_headers_pin_is_ringed_inside_itself() {
     let theme = cosmic::Theme::dark();
-    for style in [
-        row_button_style::<false, false, PINNING_FILL>(false),
-        pinning_row_style(false),
-        pinning_row_style(true),
+    let hc = cosmic::Theme::dark_hc();
+    // Selected pinning rows draw a neutral focus edge inside themselves;
+    // unselected ones use the neutral focus fill (plus an inner neutral edge
+    // in high contrast). Never an outer outline or accent color.
+    for (style, selected) in [
+        (row_button_style::<false, false, PINNING_FILL>(false), false),
+        (pinning_row_style(false), false),
+        (pinning_row_style(true), true),
     ] {
         let theme::Button::Custom {
             active,
@@ -5715,8 +5716,15 @@ fn a_row_of_a_list_whose_headers_pin_is_ringed_inside_itself() {
             assert_eq!(state(false, &theme).border_width, 0.0);
             let focused = state(true, &theme);
             assert_eq!(focused.outline_width, 0.0);
-            assert!(focused.border_width > 0.0);
-            assert_eq!(focused.border_color, design::accent_color(&theme));
+            assert!(focused.background.is_some());
+            if selected {
+                assert!(focused.border_width > 0.0);
+                assert_eq!(focused.border_color, design::focus_edge(&theme));
+            }
+            let hc_focused = state(true, &hc);
+            assert_eq!(hc_focused.outline_width, 0.0);
+            assert!(hc_focused.border_width > 0.0);
+            assert_eq!(hc_focused.border_color, design::focus_edge(&hc));
         }
     }
 }

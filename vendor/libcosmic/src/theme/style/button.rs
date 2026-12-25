@@ -104,8 +104,16 @@ pub fn appearance(
             appearance.border_radius = (*corner_radii).into();
 
             if focused || selected {
+                let on: Color = theme.current_container().on.into();
                 appearance.border_width = 2.0;
-                appearance.border_color = cosmic.accent.base.into();
+                appearance.border_color = if hc {
+                    on
+                } else {
+                    Color {
+                        a: on.a * 0.36,
+                        ..on
+                    }
+                };
             } else if hc {
                 appearance.border_color = theme.current_container().component.divider.into();
                 appearance.border_width = 1.;
@@ -179,10 +187,32 @@ pub fn appearance(
     appearance.border_radius = (*corner_radii).into();
 
     if focused {
-        appearance.outline_width = 1.0;
-        appearance.outline_color = cosmic.accent.base.into();
-        appearance.border_width = 2.0;
-        appearance.border_color = Color::TRANSPARENT;
+        let on: Color = theme.current_container().on.into();
+        let transparent_bg = match appearance.background {
+            None => true,
+            Some(Background::Color(color)) => color.a == 0.0,
+            Some(Background::Gradient(_)) => false,
+        };
+        if transparent_bg {
+            appearance.background = Some(Background::Color(Color {
+                a: on.a * 0.18,
+                ..on
+            }));
+            if hc {
+                appearance.outline_width = 1.0;
+                appearance.outline_color = on;
+            }
+        } else {
+            appearance.outline_width = 1.0;
+            appearance.outline_color = if hc {
+                on
+            } else {
+                Color {
+                    a: on.a * 0.36,
+                    ..on
+                }
+            };
+        }
     }
 
     appearance

@@ -586,13 +586,9 @@ pub(super) fn slot_frame_view<'a>(
     let target_bar = widget::container(iced::widget::Space::new())
         .width(Length::Fill)
         .height(Length::Fixed(SLOT_TARGET_BAR_HEIGHT))
-        .class(cosmic::theme::Container::custom(move |theme| {
+        .class(cosmic::theme::Container::custom(move |_| {
             widget::container::Style {
-                background: Some(iced::Background::Color(if target {
-                    design::accent_color(theme)
-                } else {
-                    iced::Color::TRANSPARENT
-                })),
+                background: Some(iced::Background::Color(iced::Color::TRANSPARENT)),
                 ..Default::default()
             }
         }));

@@ -191,13 +191,17 @@ pub(super) fn row_button_style<const HOVER: bool, const MENU: bool, const FILL: 
             // In a menu the pointer over the keyboard's row adds nothing:
             // the two are one row, and stacking the fills would make a row
             // the pointer moved the keyboard to stronger than one it stepped
-            // to.
+            // to. On an unselected navigation row, keyboard focus already
+            // supplies the stronger neutral fill, so hover does not stack
+            // underneath it.
             hovered: Box::new(|focused, theme| {
+                let keyboard_fill =
+                    !SELECTED && !MENU && focused && !crate::interaction::pointer_pressed_last();
                 appearance(
                     theme,
                     focused,
                     SELECTED,
-                    if HOVER && !(MENU && focused) {
+                    if HOVER && !(MENU && focused) && !keyboard_fill {
                         HOVERED_ROW_ALPHA
                     } else {
                         0.0

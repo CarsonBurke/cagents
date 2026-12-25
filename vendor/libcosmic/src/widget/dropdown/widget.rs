@@ -1025,8 +1025,17 @@ pub fn draw<'a, S>(
     };
 
     if state.focused && state.focus_visible {
-        style.border.width = style.border.width.max(2.0);
-        style.border.color = theme.cosmic().accent_color().into();
+        let hc = theme.cosmic().is_high_contrast;
+        let on: Color = theme.current_container().on.into();
+        style.border.width = style.border.width.max(if hc { 2.0 } else { 1.0 });
+        style.border.color = if hc {
+            on
+        } else {
+            Color {
+                a: on.a * 0.36,
+                ..on
+            }
+        };
     }
 
     iced_core::Renderer::fill_quad(

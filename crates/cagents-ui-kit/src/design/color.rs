@@ -316,6 +316,20 @@ pub fn field_edge_hovered(theme: &Theme) -> Color {
     }
 }
 
+/// [`field_edge`] while the field holds keyboard focus: a slightly stronger
+/// neutral edge rather than an accent outline; the caret already says where
+/// the user is writing.
+pub fn field_edge_focused(theme: &Theme) -> Color {
+    let on: Color = theme.current_container().on.into();
+    if theme.cosmic().is_high_contrast {
+        return on;
+    }
+    match control_edge(theme) {
+        Some(edge) => mix(edge, on, 0.42),
+        None => mix(base(theme), on, 0.30),
+    }
+}
+
 /// The edge of a checkbox's empty tile, on a theme whose surfaces are too
 /// light for the tile's soft fill to show where it is. The tile has no
 /// outline by design (#8851), but on white its fill alone is at 1.3:1, and an
@@ -444,11 +458,34 @@ fn softened(surface: Color, divider: Color, strength: f32) -> Color {
 }
 
 /// How strongly the selected control in a group is tinted with its surface's
-/// ink. A hovered peer takes half of it and a pressed control more, so the
-/// selected control stays the strongest resting surface in its group.
+/// ink. A hovered peer takes half of it, keyboard focus on a quiet control
+/// takes a step beyond selection, and a pressed control takes more, so each
+/// state reads distinctly at a glance without an accent outline.
 pub const SELECTED_TINT: f32 = 0.12;
 pub const HOVERED_TINT: f32 = SELECTED_TINT / 2.0;
+pub const FOCUS_FILL_TINT: f32 = 0.18;
 pub const PRESSED_TINT: f32 = 0.2;
+
+/// The soft neutral fill that shows keyboard focus on a quiet control: clearly
+/// distinct from both hover and selection, with no accent outline.
+pub fn focus_fill(theme: &Theme) -> Color {
+    ink_tint(theme, FOCUS_FILL_TINT)
+}
+
+/// The neutral edge that shows keyboard focus where a soft fill alone cannot
+/// (already-selected controls, filled buttons, cards, checkboxes) or whenever
+/// the system requests high contrast. Never uses the theme's accent color.
+pub fn focus_edge(theme: &Theme) -> Color {
+    let on: Color = theme.current_container().on.into();
+    if theme.cosmic().is_high_contrast {
+        return on;
+    }
+    if strengths(theme).control_edge.is_some() {
+        mix(base(theme), on, 0.68)
+    } else {
+        mix(base(theme), on, 0.36)
+    }
+}
 
 /// The surface's ink at `share` of its strength, translucent, so it darkens a
 /// light surface and lightens a dark one by the same share whichever surface

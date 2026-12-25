@@ -399,8 +399,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Tile<'_, Message> {
             viewport,
         );
         let revealed = self.revealed(state);
-        let ring = if state.focused {
-            Some(crate::design::accent_color(theme))
+        let ring = if state.focused && !crate::interaction::pointer_pressed_last() {
+            Some(crate::design::focus_edge(theme))
         } else if self.inline {
             None
         } else if state.hovered || self.marked {

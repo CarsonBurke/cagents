@@ -144,6 +144,7 @@ fn overlay_card_uses_elevated_floating_surface_across_themes() {
 #[test]
 fn a_focused_row_draws_the_focus_ring_apart_from_its_selection_fill() {
     let theme = cosmic::Theme::dark();
+    let focus_bg = Some(iced::Background::Color(design::focus_fill(&theme)));
     for selected in [false, true] {
         let cosmic::theme::Button::Custom {
             active, hovered, ..
@@ -154,12 +155,16 @@ fn a_focused_row_draws_the_focus_ring_apart_from_its_selection_fill() {
         let resting = active(false, &theme);
         let focused = active(true, &theme);
         assert_eq!(resting.outline_width, 0.0, "selected: {selected}");
-        assert!(focused.outline_width > 0.0, "selected: {selected}");
-        assert!(hovered(true, &theme).outline_width > 0.0);
-        assert_eq!(
-            focused.background, resting.background,
-            "focus is a ring, not the selection's fill"
-        );
+        if selected {
+            assert!(focused.outline_width > 0.0, "selected: {selected}");
+            assert_eq!(focused.outline_color, design::focus_edge(&theme));
+            assert!(hovered(true, &theme).outline_width > 0.0);
+            assert_eq!(focused.background, resting.background);
+        } else {
+            assert_eq!(focused.background, focus_bg);
+            assert_eq!(focused.outline_width, 0.0);
+            assert_eq!(hovered(true, &theme).background, focus_bg);
+        }
     }
 }
 

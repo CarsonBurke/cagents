@@ -2367,7 +2367,7 @@ impl Gallery {
                 widget::container::Style {
                     border: iced::Border {
                         color: if ringed {
-                            design::accent_color(theme)
+                            design::focus_edge(theme)
                         } else {
                             iced::Color::TRANSPARENT
                         },
