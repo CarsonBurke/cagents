@@ -239,6 +239,7 @@ pub fn title(request: &chat::Request) -> String {
 /// the prompt was answered: "Approved by Permission reviewer: reason", after
 /// the automation `by`.
 pub fn note(decision: &Decision, by: &str) -> chat::Item {
+    let by = crate::hidden_text::shown_line(by);
     let mut reason = one_line(&decision.reason);
     crate::agent_execution::truncate(&mut reason, MAX_REASON_BYTES);
     let mut summary = match decision.outcome {

@@ -435,9 +435,10 @@ fn read_pending(db: &Connection, limit: usize) -> Result<Vec<PendingAutomationAt
 /// automation has a run for each of many items, that item first: a long title is
 /// cut at its end.
 fn name_run(firing: &Firing) -> Option<Content> {
+    let name = crate::hidden_text::shown_line(&firing.name);
     let name = match &firing.trigger {
-        Trigger::StewardQueue { work, .. } => format!("{work} · {}", firing.name),
-        _ => firing.name.clone(),
+        Trigger::StewardQueue { work, .. } => format!("{work} · {name}").into(),
+        _ => name,
     };
     let conversation = presentation::title(&name);
     (!conversation.is_empty()).then(|| Content {

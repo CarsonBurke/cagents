@@ -93,7 +93,10 @@ impl Registry {
                         (
                             created,
                             asks.id,
-                            format!("Run “{}” on a schedule", asks.name),
+                            format!(
+                                "Run “{}” on a schedule",
+                                crate::hidden_text::shown_line(&asks.name)
+                            ),
                         )
                     })
                     .map_err(|error| error.to_string())

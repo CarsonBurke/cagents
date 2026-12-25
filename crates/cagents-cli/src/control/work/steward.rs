@@ -170,8 +170,14 @@ fn human(queue: &Queue, now_ms: u64) -> String {
             plain(&item_name(&entry.item)),
         );
         let taker = match (&entry.automation, entry.state) {
-            (Some(taker), State::Queued) => Some(format!("Waits for {}", taker.name)),
-            (Some(taker), _) => Some(format!("Taken by {}", taker.name)),
+            (Some(taker), State::Queued) => Some(format!(
+                "Waits for {}",
+                cagents::hidden_text::shown_line(&taker.name)
+            )),
+            (Some(taker), _) => Some(format!(
+                "Taken by {}",
+                cagents::hidden_text::shown_line(&taker.name)
+            )),
             (None, State::Queued) => {
                 Some("No automation that is on starts on the steward queue for it".into())
             }

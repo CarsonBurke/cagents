@@ -267,7 +267,7 @@ fn automation_human(automation: &Automation, unchanged: bool, hosted: bool, now_
             automation.revision,
             automation.execution_revision,
         ),
-        super::format::plain(&automation.definition.name),
+        cagents::hidden_text::shown_line(&automation.definition.name).into_owned(),
         format!("Starts: {}", when_human(&automation.definition.when)),
     ];
     let agent = &automation.definition.agent;
@@ -362,7 +362,7 @@ fn answering_human(status: &cagents::automations::prompts::Status) -> String {
         format!(
             "{}\t{}\t{}",
             coverage.session,
-            coverage.name,
+            cagents::hidden_text::shown_line(&coverage.name),
             if coverage.on { "on" } else { "off" }
         )
     }));
@@ -524,7 +524,7 @@ fn list_human(
             .map(|entry| {
                 [
                     entry.id.to_string(),
-                    entry.name.clone(),
+                    cagents::hidden_text::shown_line(&entry.name).into_owned(),
                     entry.provider.executable().into(),
                     status_human(entry, now_ms),
                     entry.directory.display().to_string(),
@@ -589,7 +589,7 @@ fn history_human(history: &cagents::automations::HistoryPage, again: &str, now_m
                 [
                     run.id.to_string(),
                     run.automation.to_string(),
-                    run.name.clone(),
+                    cagents::hidden_text::shown_line(&run.name).into_owned(),
                     run.state_label().into(),
                     super::format::relative_time(run.created_ms, now_ms),
                     detail,
@@ -675,7 +675,7 @@ fn detail_human(detail: &cagents::automations::RunDetail, now_ms: u64) -> String
     use cagents::automations::{FiringState, Trigger};
     let firing = &detail.firing;
     let result = detail.run.as_ref().map(|run| &run.result);
-    let name = super::format::plain(if !firing.name.is_empty() {
+    let name = cagents::hidden_text::shown_line(if !firing.name.is_empty() {
         firing.name.as_str()
     } else {
         detail.definition.name.as_str()
@@ -1219,6 +1219,12 @@ mod tests {
         assert!(human.contains("Morning check"));
         assert!(human.contains("Blocked: Missing account repair required"));
         assert!(human.ends_with("/repo"));
+        let hiding = cagents::automations::Summary {
+            name: "Morning\u{200b} check".into(),
+            ..entry.clone()
+        };
+        let human = list_human(&[hiding], "cagents automation list", 20, 120_000);
+        assert!(human.contains(r"Morning\u{200b} check"), "{human}");
         let status = |change: fn(&mut cagents::automations::Summary)| {
             let mut entry = entry.clone();
             entry.blocked = None;
@@ -2900,7 +2906,7 @@ mod tests {
         let shown_lines: Vec<&str> = shown.lines().collect();
         assert_eq!(shown_lines.len(), 6, "{shown}");
         assert_eq!(shown_lines[0].split('\t').count(), 4, "{shown}");
-        assert_eq!(shown_lines[1], "Bad   [31mname");
+        assert_eq!(shown_lines[1], r"Bad\u{a}\u{9}\u{1b}[31mname");
         // A cron with control characters is none the daemon keeps.
         assert_eq!(shown_lines[2], "Starts: Invalid schedule (UTC [0m)");
         assert_eq!(shown_lines[3], "Agent: claude · claude -opus [1m · high  ");
@@ -2956,7 +2962,7 @@ mod tests {
         assert_eq!(run_lines.len(), 2, "{run_shown}");
         assert_eq!(run_lines[0].split('\t').count(), 3, "{run_shown}");
         assert!(
-            run_lines[0].ends_with("\tNightly   [31mreview"),
+            run_lines[0].ends_with("\tNightly\\u{9}\\u{a}\\u{1b}[31mreview"),
             "{run_shown}"
         );
         assert!(
