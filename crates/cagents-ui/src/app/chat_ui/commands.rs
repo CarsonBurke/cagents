@@ -45,7 +45,7 @@ use std::collections::VecDeque;
 /// while the conversation still reports the one before it. A provider
 /// confirms a choice in a later report than its answer to the command; one
 /// that never does has not made the change.
-const CHOICE_PATIENCE: Duration = Duration::from_secs(5);
+pub(super) const CHOICE_PATIENCE: Duration = Duration::from_secs(5);
 
 /// How long a message the provider took may go without its turn beginning
 /// before what the conversation shows is taken as final: a conversation
@@ -1067,6 +1067,17 @@ impl Commands {
             && self.settling.iter().any(|settling| {
                 matches!(&settling.effect, Effect::Outgoing(outgoing)
                     if outgoing.in_transcript() && snapshot.turn_generation == outgoing.turns)
+            })
+    }
+
+    /// Whether a permission mode chosen here has yet to reach the provider,
+    /// or was taken so lately that its report may still be on its way.
+    pub(super) fn permission_mode_coming(&self) -> bool {
+        self.iter()
+            .any(|pending| matches!(pending.choice, Some(Choice::PermissionMode(_))))
+            || self.settling.iter().any(|settling| {
+                matches!(settling.effect, Effect::Choice(Choice::PermissionMode(_)))
+                    && settling.accepted.elapsed() < CHOICE_PATIENCE
             })
     }
 

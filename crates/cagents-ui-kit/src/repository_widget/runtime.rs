@@ -3574,6 +3574,17 @@ impl RepositoryRuntime {
             _ => &[],
         }
     }
+
+    /// The listed files, or why they couldn't be listed. `None` until a
+    /// first read answers.
+    pub fn file_list(&self) -> Option<Result<&[RepositoryFile], &str>> {
+        match &self.files {
+            FileListState::Loading => None,
+            FileListState::Ready(files) => Some(Ok(files.as_slice())),
+            FileListState::Failed(error) => Some(Err(error.as_str())),
+        }
+    }
+
     #[must_use]
     pub fn is_directory_only(&self) -> bool {
         self.directory_only
@@ -5021,18 +5032,32 @@ impl RepositoryRuntime {
     }
 
     /// Whether a comment that shows above every file shows above this one.
-    pub fn comment_room(&self) -> CommentRoom {
+    pub(crate) fn comment_room(&self) -> CommentRoom {
+        if self.selected.is_none() {
+            return CommentRoom::Elsewhere;
+        }
         if self.source_surface != SourceSurface::Diff {
-            CommentRoom::Covered
-        } else if self.working_diff_failure().is_some()
-            || matches!(
-                self.diff_state(&self.diff_basis),
-                Some(DiffState::Ready(RenderedDiff::Error(_), _))
-            )
-        {
-            CommentRoom::Failed
-        } else {
-            CommentRoom::Shown
+            return CommentRoom::Covered;
+        }
+        if self.working_diff_failure().is_some() {
+            return CommentRoom::Failed;
+        }
+        match &self.basis_resolution {
+            Some(BasisResolution::Resolving(_)) => return CommentRoom::Shown,
+            Some(
+                BasisResolution::NeedsBase(_)
+                | BasisResolution::NoCommits
+                | BasisResolution::Unavailable(_),
+            ) => return CommentRoom::Failed,
+            None => {}
+        }
+        match self.displayed_diff_state() {
+            Some(
+                DiffState::Loading { .. }
+                | DiffState::Ready(RenderedDiff::Text { .. } | RenderedDiff::NoText(_), _),
+            ) => CommentRoom::Shown,
+            // Nothing is left to compare, or nothing could be.
+            None | Some(DiffState::Ready(RenderedDiff::Error(_), _)) => CommentRoom::Failed,
         }
     }
 

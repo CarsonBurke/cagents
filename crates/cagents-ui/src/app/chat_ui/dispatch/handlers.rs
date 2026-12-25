@@ -139,9 +139,11 @@ impl Cagents {
                 // every other card still has a terminal to become.
                 let runtime = match self.cards.get(&card) {
                     Some(CardRuntime::Chat(runtime)) if runtime.connected_and_named() => runtime,
-                    Some(CardRuntime::Chat(runtime)) if runtime.transition_blocker().is_some() => {
+                    Some(CardRuntime::Chat(runtime))
+                        if runtime.local_return_blocker().is_some() =>
+                    {
                         self.status = runtime
-                            .transition_blocker()
+                            .local_return_blocker()
                             .map(|blocker| TransientNotice::error(Raised::Asked, blocker));
                         return Task::none();
                     }
