@@ -108,7 +108,12 @@ pub(super) fn answer(
         Request::Operations { settled } => creations.operations(settled).map(Reply::Operations),
         Request::PrepareSetup { operation, .. } => {
             if creations.take_setup(operation) {
-                carry_out(request, &CancellationToken::new())
+                let prepared = carry_out(request, &CancellationToken::new());
+                // Only the answer says which commands the window is to run.
+                if request_abandoned(stream, true) {
+                    creations.return_setup(operation);
+                }
+                prepared
             } else {
                 Ok(Reply::SetupPrepared(Box::new(SetupPreparation {
                     skipped: true,
