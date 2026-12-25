@@ -235,7 +235,11 @@ impl Search {
                 return Err(self.gone());
             }
             match reconnect(until) {
-                Ok(_) if self.deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
+                Ok(_)
+                    if self
+                        .deadline
+                        .is_some_and(|deadline| Instant::now() >= deadline) =>
+                {
                     return Err(self.gone());
                 }
                 Ok(connected) => return Ok(connected),

@@ -238,7 +238,7 @@ pub(super) fn execute(
 /// and repeating it under the ID it had, which `retry` names with its option,
 /// doesn't file the candidate or start an agent on the feedback twice.
 fn unanswered(error: ControlError, retry: Option<(&str, Uuid)>) -> AppError {
-    let lost = error.may_have_been_carried_out().then(|| error.to_string());
+    let lost = error.may_have_been_carried_out().then(|| error.told());
     let mut error = protocol_error(error);
     if let Some((option, id)) = retry
         && let Some(lost) = lost

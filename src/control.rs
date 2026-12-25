@@ -400,6 +400,30 @@ impl ControlError {
             other => other.to_string(),
         }
     }
+
+    /// [`Self::reason`] for a command. A window recognizes a lost connection by
+    /// the transport's words and explains it in its own; on a terminal they
+    /// would be all there is, and say nothing of what became of the request.
+    pub fn told(&self) -> String {
+        match self {
+            Self::NotSent(error) if error.is_connection_closed() => {
+                "The background service went away before it got this".into()
+            }
+            Self::NotSent(error) => error.told(),
+            Self::Connect(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                "The background service isn't running, or isn't ready to answer yet".into()
+            }
+            error if error.is_connection_closed() => {
+                "The background service went away before it answered".into()
+            }
+            error => error.reason(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3637,6 +3661,7 @@ impl ControlClient {
                             )
                     }));
                 }
+                ServerMessage::HostShuttingDown => return Err(ControlError::ConnectionClosed),
                 // A subscribed connection can be told about another client's
                 // terminal at any point, including mid-replay.
                 message => {

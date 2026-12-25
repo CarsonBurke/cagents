@@ -134,6 +134,11 @@ fn connect_by(socket: &Path, deadline: Option<Instant>) -> Result<ControlClient,
     ControlClient::connect_before(socket, deadline)
 }
 
+/// Whether the daemon that takes over may answer a later attempt.
+fn may_pass(error: &ControlError) -> bool {
+    error.is_daemon_changing() || is_timeout_error(error)
+}
+
 /// Whether a daemon may yet answer where this attempt failed.
 fn may_yet_answer(socket: &Path, error: &ControlError) -> bool {
     let ControlError::Connect(error) = error else {
@@ -193,7 +198,12 @@ impl ControlClient {
                 {
                     pauses.pause(until);
                 }
-                connected => return connected.map(|client| client.outlasting(socket)),
+                Ok(client) => return Ok(client.outlasting(socket)),
+                // It took the connection, but not what it was opened for.
+                Err(error) if error.is_connection_closed() => {
+                    return Err(ControlError::NotSent(Box::new(error)));
+                }
+                Err(error) => return Err(error),
             }
         }
     }
@@ -262,23 +272,33 @@ impl ControlClient {
             return send(self);
         }
         let mut search = None;
-        let mut lost = 0;
+        let mut losses = 0;
+        // What became of the request where a daemon had it and didn't answer.
+        let mut unanswered = None;
         loop {
             let written = self.requests_written;
             let error = match send(self) {
-                Err(error) if error.is_daemon_changing() => error,
+                Err(error) if !error.is_daemon_changing() => return Err(error),
+                Err(error) if self.requests_written == written => {
+                    ControlError::NotSent(Box::new(error))
+                }
+                Err(error) => error,
                 answered => return answered,
             };
-            // Of any other request nobody knows whether it was carried out.
-            if self.requests_written != written && !error.is_turned_away() {
-                lost += 1;
+            let lost = if error.is_turned_away() {
+                error
+            } else {
+                // Of any other request nobody knows whether it was carried out.
                 if asked == Asked::Once {
                     return Err(ControlError::Unacknowledged(Box::new(error)));
                 }
-                if lost == LOST_ANSWERS {
+                losses += 1;
+                if losses == LOST_ANSWERS {
                     return Err(error);
                 }
-            }
+                unanswered = Some(error);
+                ControlError::ConnectionClosed
+            };
             let (pauses, until) = search.get_or_insert_with(|| {
                 let until = Instant::now() + takeover_time();
                 (
@@ -286,7 +306,16 @@ impl ControlClient {
                     deadline.map_or(until, |deadline| deadline.min(until)),
                 )
             });
-            self.redial(pauses, *until, error)?;
+            if let Err(error) = self.redial(pauses, *until, lost) {
+                return Err(match unanswered {
+                    // Why no other was reached says nothing about it.
+                    Some(unanswered) if may_pass(&error) => unanswered,
+                    None if error.may_have_been_carried_out() => {
+                        ControlError::NotSent(Box::new(error))
+                    }
+                    _ => error,
+                });
+            }
         }
     }
 
@@ -315,9 +344,7 @@ impl ControlClient {
                     *self = client;
                     return Ok(());
                 }
-                Err(error) if error.is_daemon_changing() || is_timeout_error(&error) => {
-                    lost = error;
-                }
+                Err(error) if may_pass(&error) => lost = error,
                 // No later attempt could speak to it either.
                 Err(error) => return Err(error),
             }
@@ -472,6 +499,8 @@ mod tests {
         LastWord,
         /// It reads the request and goes away.
         Leave,
+        /// It goes away without having read one.
+        HangUp,
     }
 
     fn answer(message: ServerMessage) -> Then {
@@ -518,6 +547,9 @@ mod tests {
                     })
                 };
                 for (index, then) in std::iter::once(hello).chain(connection).enumerate() {
+                    if matches!(then, Then::HangUp) {
+                        break;
+                    }
                     let envelope: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
                     if index > 0 {
                         asked.push(envelope.request);
@@ -525,7 +557,7 @@ mod tests {
                     let (request_id, message) = match then {
                         Then::Answer(message) => (Some(envelope.request_id), *message),
                         Then::LastWord => (None, ServerMessage::HostShuttingDown),
-                        Then::Leave => break,
+                        Then::Leave | Then::HangUp => break,
                     };
                     let last = request_id.is_none();
                     write_frame(
@@ -595,6 +627,33 @@ mod tests {
             ),
             "{asked:?}"
         );
+    }
+
+    /// The connection had ended before the change could leave, so nobody needs
+    /// to hear of it.
+    #[test]
+    fn a_change_that_never_left_goes_to_the_next_daemon() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join(SOCKET_FILE_NAME);
+        let daemons = serve(&socket, vec![vec![Then::HangUp], vec![accepted()]]);
+        let mut client = connect(&socket);
+        client.stream.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(matches!(change(&mut client), Ok(ServerResponse::Accepted)));
+        drop(client);
+        assert_eq!(daemons.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_change_that_reaches_no_daemon_is_said_not_to_have_been_made() {
+        let _quick = takeover_time::quick();
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join(SOCKET_FILE_NAME);
+        let daemons = serve(&socket, vec![vec![Then::HangUp]]);
+        let mut client = connect(&socket);
+        assert!(daemons.join().unwrap().is_empty());
+        let unsent = change(&mut client).unwrap_err();
+        assert!(!unsent.may_have_been_carried_out(), "{unsent:?}");
+        assert!(!unsent.told().contains("os error"), "{unsent:?}");
     }
 
     #[test]
@@ -696,6 +755,19 @@ mod tests {
             ),
             "{asked:?}"
         );
+    }
+
+    /// Such as a message with a key: the first daemon may have kept it.
+    #[test]
+    fn a_request_whose_answer_was_lost_is_not_said_to_have_done_nothing() {
+        let _quick = takeover_time::quick();
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join(SOCKET_FILE_NAME);
+        let daemons = serve(&socket, vec![vec![Then::Leave]]);
+        let mut client = connect(&socket);
+        let lost = list(&mut client).unwrap_err();
+        assert!(lost.may_have_been_carried_out(), "{lost:?}");
+        assert_eq!(daemons.join().unwrap().len(), 1);
     }
 
     #[test]

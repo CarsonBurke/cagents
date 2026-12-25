@@ -488,6 +488,19 @@ impl HandshakeClient {
         {
             error.adapt_legacy_refusal(protocol);
         }
+        // Or say why, without having read what it was asked.
+        if envelope.request_id.is_none()
+            && let ServerMessage::Error(error) = &envelope.message
+        {
+            let refusal = ControlError::ConnectionRejected {
+                code: error.code,
+                message: error.message.clone(),
+                retryable: error.retryable,
+            };
+            if refusal.is_daemon_changing() {
+                return Err(refusal);
+            }
+        }
         // The accept loop can reject a client before reading Connect. Only
         // observers opt into handling this separate, uncorrelated reply.
         if matches!(self.policy, HandshakePolicy::ReportCapacity)

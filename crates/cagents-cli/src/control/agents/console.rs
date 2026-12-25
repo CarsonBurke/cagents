@@ -523,7 +523,7 @@ fn console_request(request: &cagents::chat::Request) -> String {
 fn console_refusal(error: &ControlError) -> String {
     match error {
         ControlError::Remote { message, .. } => daemon_diagnostic(message).into_owned(),
-        error => error.to_string(),
+        error => error.told(),
     }
 }
 

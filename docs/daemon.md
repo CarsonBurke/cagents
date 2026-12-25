@@ -332,9 +332,9 @@ ownership refuses recovery instead of selecting an incompatible host. Status,
 preflight and stop commands route to the old CLI without starting a stopped
 daemon. Unsaved windows are neither closed nor rewritten by this recovery.
 
-A window that receives an explicitly incompatible daemon protocol shows a
-persistent explanation with the required and observed versions. **Restart
-daemon** opens the same ownership-verified confirmation used for an unresponsive
+A window that receives an explicitly incompatible daemon protocol says so for
+as long as it lasts, and asks to be closed and opened again, which keeps the
+chats and terminals. **Restart background service** opens the same ownership-verified confirmation used for an unresponsive
 daemon; it never restarts automatically. Confirmation stops only the pinned
 daemon and starts this window's matched sibling executable. Active hosted work
 can stop, as the confirmation explains. Connection loss does not erase the
@@ -601,8 +601,10 @@ holds the daemon's lock or an update is under way. Otherwise none is on its way,
 and a command that starts none says so at once. What only reads is simply asked
 again. What changes something is sent again only where the daemon refused it
 because it was stopping, or recognizes it from the first time. Otherwise the
-command says that it may have been carried out. None of them starts a daemon
-while another process holds the daemon's lock.
+command says that it may have been carried out. A
+change that never left whole goes to the next daemon without a word, and is
+reported as not done if there is none. None of them starts a daemon while
+another process holds the daemon's lock.
 
 A daemon that leaves says so on each connection, `host_shutting_down`, also in
 place of the greeting on a new one. It says that first and then finishes what it

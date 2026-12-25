@@ -825,7 +825,8 @@ fn unanswered(error: ControlError, project: Option<&str>) -> AppError {
             AppError::new(
                 "work_removal_unanswered",
                 format!(
-                    "{error}. The removal may still finish. Check `{program} work list{project}` and look for saved changes in `{program} work snapshots{project}`."
+                    "{}. The removal may still finish. Check `{program} work list{project}` and look for saved changes in `{program} work snapshots{project}`.",
+                    error.told()
                 ),
             )
         }
@@ -1067,7 +1068,7 @@ fn list(
             Ok(None) => (Holders::default(), Some(holders_need_update())),
             Err(error) => {
                 reads_on = false;
-                (Holders::default(), Some(error.to_string()))
+                (Holders::default(), Some(error.told()))
             }
         }
     } else {

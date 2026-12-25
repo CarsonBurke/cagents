@@ -97,7 +97,7 @@ pub enum HostedTerminalStartError {
     #[error("Cagents couldn't connect to its background service. Try again in a moment. ({0})")]
     HostProtocol(#[source] crate::control::ControlError),
     #[error(
-        "Cagents and its background service are different versions. Close every Cagents window and open it again. If that doesn't help, restart the background service, which closes its chats and terminals. (the running daemon uses protocol {actual}; this program expects {PROTOCOL_VERSION})"
+        "This Cagents is another version than its background service, maybe because it is being updated. Try again in a moment. If that doesn't help, open the window again, or run the command in a new terminal. (the running daemon uses protocol {actual}; this program expects {PROTOCOL_VERSION})"
     )]
     HostIncompatible { actual: u16 },
     #[error(
