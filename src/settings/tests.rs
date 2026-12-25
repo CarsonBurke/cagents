@@ -4874,6 +4874,40 @@ fn candidates_open_on_pull_requests_and_remember_another_choice() {
     assert_eq!(loaded.work_pull_request_filter, PullRequestFilter::Any);
 }
 
+/// Candidates and Worktrees shared one filter before preference revision 5.
+/// Work without a pull request, chosen there, stays chosen in both; after the
+/// upgrade the Worktrees view's filter says nothing about Candidates.
+#[test]
+fn candidates_keep_the_filter_they_shared_with_worktrees() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let mut document = written(&AppSettings::default()).unwrap();
+    let table = document.as_table_mut().unwrap();
+    table.insert("preference_defaults_revision".into(), 4.into());
+    table.insert("work_pull_request_filter".into(), "without".into());
+    fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
+    let mut settings = load(&path).unwrap();
+    assert_eq!(
+        settings.candidates_pull_request_filter,
+        PullRequestFilter::Without
+    );
+    assert_eq!(
+        settings.work_pull_request_filter,
+        PullRequestFilter::Without
+    );
+
+    // Back to the default, which saving leaves out of the file.
+    settings.candidates_pull_request_filter = PullRequestFilter::With;
+    save(&path, &settings).unwrap();
+    assert!(!saved(&path).contains_key("candidates_pull_request_filter"));
+    let loaded = load(&path).unwrap();
+    assert_eq!(
+        loaded.candidates_pull_request_filter,
+        PullRequestFilter::With
+    );
+    assert_eq!(loaded.work_pull_request_filter, PullRequestFilter::Without);
+}
+
 /// Open candidates has a chord of its own on each platform that no other
 /// default, fixed or system chord holds. While candidates are off the
 /// window does not offer it and it yields that chord to any other action;
