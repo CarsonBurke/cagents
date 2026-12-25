@@ -1834,7 +1834,8 @@ impl Cagents {
     }
 
     /// Says how the Recreates the device didn't answer went, once it has
-    /// listed the project's worktrees again, `locked` those that are. The
+    /// listed the project's worktrees again, `locked` those that are. One
+    /// listing can answer several, each with a notice of its own. The
     /// device makes no worktree whose record was locked before, and Git
     /// leaves no lock on one it finished, so a lock soon afterwards means
     /// that Git is still making it, whatever language it says so in.
@@ -1931,7 +1932,7 @@ impl Cagents {
                 self.device_ui.unanswered_recreations.remove(&path);
                 let key = NoticeKey::DeviceRecreate(path);
                 match made {
-                    Some(made) => self.status = Some(made.with_key(key)),
+                    Some(made) => self.report_notice(made.with_key(key)),
                     // It takes back what the window said.
                     None => self.resolve_notice(key),
                 }
@@ -1939,7 +1940,7 @@ impl Cagents {
             }
         };
         if let Some(notice) = notice {
-            self.status = Some(
+            self.report_notice(
                 TransientNotice::warning(Raised::Asked, notice)
                     .with_key(NoticeKey::DeviceRecreate(path)),
             );

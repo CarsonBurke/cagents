@@ -3230,6 +3230,10 @@ fn device_recreate_and_open_folder_stay_on_the_device() {
     let mut both = whole();
     both.push(row(&other, "feat/billing"));
     read(&mut app, Ok(both));
+    assert_eq!(
+        said_of_other(&app).as_deref(),
+        Some("Recreated the billing worktree on feat/billing.")
+    );
     assert!(app.device_ui.unanswered_recreations.is_empty());
     read(&mut app, Ok(vec![row(&main, "main")]));
     assert_eq!(controls(&app), offered);
