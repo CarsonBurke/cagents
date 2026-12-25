@@ -78,6 +78,7 @@ impl MockHost {
             &proof,
             Trailer {
                 capabilities: speaks,
+                turn: Some(DaemonTurn::FIRST),
                 ..Trailer::default()
             },
         );
@@ -104,7 +105,7 @@ impl MockHost {
             session,
             attachment: attachment.request_id,
             speaks,
-            turn: None,
+            turn: Some(DaemonTurn::FIRST),
             wakes,
         };
         this.response(visibility.request_id, ServerResponse::Accepted);
@@ -143,6 +144,11 @@ impl MockHost {
             TerminalEvent::ResumeHintChanged(_)
         ));
         assert!(self.handle.events().try_iter().next().is_none());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while self.handle.current_attachment() != Ok(Some(self.proof.clone())) {
+            assert!(Instant::now() < deadline, "not attached to this daemon");
+            thread::sleep(Duration::from_millis(1));
+        }
         assert_eq!(self.handle.proof(), Some(self.proof.clone()));
     }
 
@@ -204,6 +210,13 @@ impl MockHost {
         write_frame(&mut self.stream, &leaving.wire()).unwrap();
         self.drop_connection();
     }
+    /// The connection just opened is to the next daemon, which has a proof of
+    /// its own.
+    pub(super) fn succeed(&mut self) {
+        let turn = self.turn.map_or(DaemonTurn::FIRST, DaemonTurn::next);
+        self.turn = Some(turn);
+        self.proof = proof(&format!("turn {turn}"));
+    }
     /// Takes the new connection as far as [`Self::begin`] does.
     pub(super) fn resume(&mut self) {
         let restored = self.resume_view();
@@ -212,7 +225,11 @@ impl MockHost {
     /// Takes the new connection up to the request for the terminal.
     pub(super) fn greet(&mut self) {
         let connect: ClientEnvelope = read_frame(&mut self.stream).unwrap().unwrap();
-        assert!(matches!(connect.request, ClientRequest::Connect { .. }));
+        let ClientRequest::Connect { expected_host, .. } = connect.request else {
+            panic!("not a greeting");
+        };
+        // A daemon refuses a view that insists on another one.
+        assert!(expected_host.is_none_or(|expected| expected == self.proof));
         connected(
             &mut self.stream,
             connect.request_id,
