@@ -3561,12 +3561,14 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             worktree.branch.as_deref() == Some(branch.full_ref().as_str())
                 && !missing_registration(worktree, &destination)
         }) {
-            return Err(ValidationError::BranchCheckedOut {
-                branch: branch.as_str().to_owned(),
-                path: worktree.path.clone(),
-                missing: !worktree.path.exists(),
-            }
-            .into());
+            return Err(self.branch_in_use(
+                &repository,
+                &common_dir,
+                &destination,
+                &branch,
+                worktree,
+                cancellation,
+            ));
         }
         // Said after it, as the folder in the way is often that worktree's.
         if inspect_destination(&destination) != DestinationResidualState::Absent {
@@ -3825,34 +3827,69 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let Some(record) = listed.iter().find(|record| record.path == destination) else {
             return Ok(None);
         };
-        // Git keeps a branch to the worktree that has it.
-        let elsewhere = if record.branch.as_deref() == Some(branch.full_ref().as_str()) {
-            "To leave it as it is, choose another branch name and another destination."
-        } else {
-            "To leave it as it is, choose another destination."
-        };
         MissingWorktree::check(
             self,
             repository,
             common_dir,
             record,
-            elsewhere,
+            &leave_missing(record, destination, branch),
             cancellation,
         )
         .map(Some)
-        .map_err(|refusal| {
-            if cancellation.is_cancelled() {
-                process_failure(
-                    &CommandSpec::new(&self.git),
-                    ProcessFailureKind::Cancelled,
-                    "termination requested before Git",
-                    false,
-                )
-                .into()
-            } else {
-                RepositoryError::ReplacesWork(refusal)
-            }
-        })
+        .map_err(|refusal| self.missing_refusal(refusal, cancellation))
+    }
+
+    /// Why `branch`, which `worktree` has checked out, can't be at
+    /// `destination` too. A `worktree` whose folder is gone lets go of it only
+    /// with Git's record, so the command for that is given once nothing would
+    /// go along.
+    pub(super) fn branch_in_use(
+        &self,
+        repository: &Path,
+        common_dir: &Path,
+        destination: &Path,
+        branch: &ValidatedBranchName,
+        worktree: &WorktreeRecord,
+        cancellation: &CancellationToken,
+    ) -> RepositoryError {
+        let missing = !worktree.path.exists();
+        if missing
+            && let Err(refusal) = MissingWorktree::check_unsaved(
+                self,
+                repository,
+                common_dir,
+                worktree,
+                &leave_missing(worktree, destination, branch),
+                cancellation,
+            )
+        {
+            return self.missing_refusal(refusal, cancellation);
+        }
+        ValidationError::BranchCheckedOut {
+            branch: branch.as_str().to_owned(),
+            path: worktree.path.clone(),
+            missing,
+        }
+        .into()
+    }
+
+    /// A `refusal` of [`MissingWorktree`], which a cancelled check gives too.
+    fn missing_refusal(
+        &self,
+        refusal: String,
+        cancellation: &CancellationToken,
+    ) -> RepositoryError {
+        if cancellation.is_cancelled() {
+            process_failure(
+                &CommandSpec::new(&self.git),
+                ProcessFailureKind::Cancelled,
+                "termination requested before Git",
+                false,
+            )
+            .into()
+        } else {
+            RepositoryError::ReplacesWork(refusal)
+        }
     }
 
     pub fn create_worktree_command(
@@ -4109,4 +4146,26 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         }
         command
     }
+}
+
+/// How to make a worktree on `branch` at `destination` some other way, which
+/// leaves the missing one of `record` as it is.
+fn leave_missing(
+    record: &WorktreeRecord,
+    destination: &Path,
+    branch: &ValidatedBranchName,
+) -> String {
+    let holds = record.branch.as_deref() == Some(branch.full_ref().as_str());
+    let other = match (holds, record.path == destination) {
+        (true, true) => "another branch name and another destination",
+        (true, false) => "another branch name",
+        (false, _) => "another destination",
+    };
+    // Git keeps a branch to the worktree that has it.
+    let held = if holds {
+        format!("{} is checked out there. ", branch.as_str())
+    } else {
+        String::new()
+    };
+    format!("{held}To leave it as it is, choose {other}.")
 }

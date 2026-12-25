@@ -190,10 +190,10 @@ pub struct MissingWorktree {
 }
 
 impl MissingWorktree {
-    /// Refuses while the `record` that a new worktree would replace holds what
-    /// no snapshot keeps, and says how to keep it. What can't be read refuses
-    /// too. The advice starts with `elsewhere`, how to make the new worktree
-    /// without replacing anything.
+    /// Refuses while the `record`, which has to go for a new worktree, holds
+    /// what no snapshot keeps, and says how to keep it. What can't be read
+    /// refuses too. The advice starts with `elsewhere`, how to make the new
+    /// worktree while the record stays.
     ///
     /// The worktree's branch stays, as neither Git nor cagents deletes it for
     /// that. `common` is the Git directory of `repository`.
@@ -221,6 +221,19 @@ impl MissingWorktree {
                 parent = parent.display()
             )
         })?;
+        // Until its deletion or restore ends, its files are only set aside, and
+        // the lock is what leads them back.
+        if record
+            .lock
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("cagents is "))
+        {
+            return Err(format!(
+                "cagents is still deleting or restoring the worktree at {place}. Try again in a \
+                 moment. {elsewhere}"
+            ));
+        }
         // The window may show a project of another computer.
         let elsewhere =
             format!("{elsewhere} If the project is on another device, run the commands there.");
@@ -252,8 +265,7 @@ impl MissingWorktree {
             };
             return Err(format!(
                 "The worktree that was at {place} has {count} commit{plural} on no branch or tag \
-                 here, pushed or not, which making a worktree there again could lose. \
-                 {elsewhere}\n\n\
+                 here, pushed or not, which could go with Git's record of it. {elsewhere}\n\n\
                  To keep {them}, run this in the project, then try again:\n\
                  git branch NAME {short}"
             ));
@@ -264,8 +276,10 @@ impl MissingWorktree {
             return Err(format!(
                 "{gone}, but {left} hasn't changed since the worktree was made, so it may \
                  not have been deleted. If it is on a disk that isn't connected, connect the \
-                 disk first. {elsewhere}\n\nTo discard Git's record of it, {discard}",
-                left = left.display()
+                 disk first. {elsewhere}\n\nIf you deleted the folder, run this, then try again:\n\
+                 touch {touched}",
+                left = left.display(),
+                touched = self::quoted(&left),
             ));
         }
         if let Some(work) = service
@@ -296,13 +310,22 @@ impl MissingWorktree {
             } else {
                 ""
             };
+            // What discards the work takes these along.
+            let commits = match abandoned(repository, common, &admin, true, cancellation) {
+                Ok(commits) if commits.is_empty() => String::new(),
+                Ok(commits) => format!(
+                    "\n\nCommits it moved away from would go too. {}",
+                    keep_commits(&commits)
+                ),
+                Err(error) => format!("\n\nAlso, {error}."),
+            };
             return Err(format!(
-                "Git still keeps {work} of the worktree that was at {place}, which making a \
-                 worktree there again would lose. {elsewhere}\n\n\
+                "Git still keeps {work} of the worktree that was at {place}, which would go with \
+                 Git's record of it. {elsewhere}\n\n\
                  To bring that worktree back, run:\n\
                  {bring_back}{conflicts}{submodules}\n\n\
                  If its folder was moved, run this in the folder instead:\n\
-                 git worktree repair\n\n\
+                 git worktree repair{commits}\n\n\
                  To do without {work}, {discard}",
                 bring_back = bring_back_command(&admin, path),
             ));
@@ -317,6 +340,36 @@ impl MissingWorktree {
             record: record.clone(),
             abandoned,
         })
+    }
+
+    /// As [`Self::check`], for a record that is to go with `git worktree
+    /// remove`, which saves nothing. So it also refuses while commits would go
+    /// that [`Self::save`] keeps.
+    pub fn check_unsaved(
+        service: &RepositoryService<impl ProcessExecutor>,
+        repository: &Path,
+        common: &Path,
+        record: &WorktreeRecord,
+        elsewhere: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<(), String> {
+        let missing = Self::check(service, repository, common, record, elsewhere, cancellation)?;
+        let commits = missing.abandoned.as_slice();
+        if commits.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "Commits that the worktree that was at {place} moved away from would go with Git's \
+             record of it. {elsewhere} If the project is on another device, run the commands \
+             there.\n\n\
+             {keep}\n\n\
+             To do without {them}, run this in the project, then try again:\n\
+             git worktree remove {quoted}",
+            place = record.path.display(),
+            keep = keep_commits(commits),
+            them = if commits.len() == 1 { "it" } else { "them" },
+            quoted = quoted(&record.path),
+        ))
     }
 
     /// Saves the commits that only its log still reaches, before the record
@@ -382,6 +435,21 @@ fn holds_submodules(admin: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+/// How to keep `commits`, which nothing but a worktree's own log leads to.
+fn keep_commits(commits: &[String]) -> String {
+    let (them, names) = if commits.len() == 1 {
+        ("it", "")
+    } else {
+        ("them", " with a NAME of its own for each")
+    };
+    let commands = commits
+        .iter()
+        .map(|commit| format!("git branch NAME {commit}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("To keep {them}, run this in the project{names}, then try again:\n{commands}")
 }
 
 fn quoted(path: &Path) -> String {

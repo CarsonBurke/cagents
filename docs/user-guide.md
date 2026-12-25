@@ -724,6 +724,12 @@ disk that isn't connected: the folder that held it is missing too and wasn't
 inside the project, or hasn't changed since the worktree was made. You can still
 delete such a worktree; the question says that its disk may not be connected.
 
+A worktree whose folder is gone also keeps its branch, so a new one on that
+branch can't be made elsewhere either. The message then gives the command that
+frees the branch only once nothing would be lost with the old worktree. Until
+then it has the same commands as above, and those that put commits only the old
+worktree still knew on a branch.
+
 ### Names and locations for new worktrees
 
 Enter a branch name, a Linear issue ID such as

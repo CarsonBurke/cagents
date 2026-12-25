@@ -639,6 +639,159 @@ fn a_creation_replaces_no_missing_worktree_with_staged_changes() {
     assert!(!fixture.request.replaces_missing);
 }
 
+/// The command that starts with `start` in what a refusal says to run.
+fn advised<'a>(refusal: &'a str, start: &str) -> &'a str {
+    refusal
+        .lines()
+        .find(|line| line.starts_with(start))
+        .unwrap_or_else(|| panic!("no {start}: {refusal}"))
+}
+
+/// Leaves a commit behind in `worktree`, which is on foo, that only its log
+/// still leads to.
+fn leave_commit(fixture: &Fixture, worktree: &str) -> String {
+    fixture.git(&["-C", worktree, "checkout", "--detach"]);
+    fixture.git(&["-C", worktree, "commit", "--allow-empty", "-m", "left"]);
+    let left = fixture.git(&["-C", worktree, "rev-parse", "HEAD"]);
+    fixture.git(&["-C", worktree, "checkout", "foo"]);
+    left
+}
+
+fn stage(fixture: &Fixture, worktree: &str) {
+    fs::write(Path::new(worktree).join("new.txt"), "only staged\n").unwrap();
+    fixture.git(&["-C", worktree, "add", "new.txt"]);
+}
+
+/// Git lets go of a branch only along with the record of the missing worktree
+/// that has it. Whoever does what the refusal says keeps what is staged there.
+#[test]
+fn a_branch_held_by_a_missing_worktree_with_staged_changes_brings_it_back() {
+    for (locked, same) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut fixture = Fixture::new();
+        let mut left = String::new();
+        let (missing, _) = missing_worktree(&mut fixture, |fixture, worktree| {
+            left = leave_commit(fixture, worktree);
+            stage(fixture, worktree);
+        });
+        let shown = missing.to_str().unwrap();
+        let destination = if same {
+            missing.clone()
+        } else {
+            missing.with_file_name("elsewhere")
+        };
+        if locked {
+            fixture.git(&["worktree", "lock", shown]);
+            let refusal = fixture.refusal("foo", &destination);
+            assert!(!refusal.contains("worktree remove"), "{refusal}");
+            fixture.shell(advised(&refusal, "git worktree unlock "));
+        }
+        let refusal = fixture.refusal("foo", &destination);
+        assert!(refusal.contains("still keeps staged changes"), "{refusal}");
+        let other = if same {
+            "foo is checked out there. To leave it as it is, choose another branch name and \
+             another destination."
+        } else {
+            "foo is checked out there. To leave it as it is, choose another branch name."
+        };
+        assert!(refusal.contains(other), "{refusal}");
+        // Discarding what is staged would take it along.
+        assert!(refusal.contains(&format!("git branch NAME {left}")));
+
+        fixture.shell(advised(&refusal, "mkdir -p "));
+        assert_eq!(
+            fs::read_to_string(missing.join("new.txt")).unwrap(),
+            "only staged\n"
+        );
+        assert_eq!(
+            fixture.git(&["-C", shown, "show", ":new.txt"]),
+            "only staged"
+        );
+    }
+}
+
+/// The creation looks again, as another worktree can take the branch and lose
+/// its folder once the form was read.
+#[test]
+fn a_branch_taken_since_by_a_missing_worktree_is_not_freed_with_its_staged_changes() {
+    let mut fixture = Fixture::new();
+    fixture.git(&["branch", "topic"]);
+    fixture.resolve(fixture.input("topic"));
+    let taken = fixture
+        .directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("taken");
+    let shown = taken.to_str().unwrap();
+    fixture.git(&["worktree", "add", shown, "topic"]);
+    stage(&fixture, shown);
+    fs::remove_dir_all(&taken).unwrap();
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(
+        report.state,
+        WorktreeOperationState::NotCreated,
+        "{report:?}"
+    );
+    assert!(
+        report.detail.contains("still keeps staged changes"),
+        "{report:?}"
+    );
+    fixture.shell(advised(&report.detail, "mkdir -p "));
+    assert_eq!(
+        fs::read_to_string(taken.join("new.txt")).unwrap(),
+        "only staged\n"
+    );
+}
+
+/// The command that frees the branch comes once nothing goes with the record.
+#[test]
+fn a_branch_held_by_a_missing_worktree_is_freed_after_its_commits_are_kept() {
+    for leaves in [false, true] {
+        let mut fixture = Fixture::new();
+        let mut left = None;
+        let (missing, _) = missing_worktree(&mut fixture, |fixture, worktree| {
+            left = leaves.then(|| leave_commit(fixture, worktree));
+        });
+        let destination = missing.with_file_name("elsewhere");
+        if let Some(left) = &left {
+            let refusal = fixture.refusal("foo", &destination);
+            assert!(!refusal.contains("already checked out"), "{refusal}");
+            let keep = advised(&refusal, "git branch NAME ").replace("NAME", "kept");
+            assert!(keep.ends_with(left), "{refusal}");
+            fixture.shell(&keep);
+        }
+        let refusal = fixture.refusal("foo", &destination);
+        assert!(
+            refusal.starts_with("foo is already checked out at "),
+            "{refusal}"
+        );
+        let free = refusal.split('`').nth(1).unwrap();
+        assert!(free.starts_with("git worktree remove "), "{refusal}");
+        fixture.shell(free);
+        fixture.resolve(input_at(&fixture, "foo", &destination));
+        if let Some(left) = left {
+            assert_eq!(fixture.git(&["rev-parse", "kept"]), left);
+        }
+    }
+}
+
+/// Its files are only set aside until then, and the lock leads them back.
+#[test]
+fn a_worktree_being_deleted_is_not_to_be_unlocked_for_its_branch() {
+    let mut fixture = Fixture::new();
+    let (missing, _) = missing_worktree(&mut fixture, |_, _| {});
+    fixture.git(&[
+        "worktree",
+        "lock",
+        "--reason",
+        "cagents is deleting this worktree (6f1c1f0e-3a53-4d0c-9d5e-0d6c3f1b2a47)",
+        missing.to_str().unwrap(),
+    ]);
+    let refusal = fixture.refusal("foo", &missing.with_file_name("elsewhere"));
+    assert!(refusal.contains("still deleting or restoring"), "{refusal}");
+    assert!(!refusal.contains("git worktree"), "{refusal}");
+}
+
 /// The record is looked at again right before Git drops it, by a retry too,
 /// and a refusal leaves the creation free to be asked for again.
 #[test]
@@ -765,7 +918,9 @@ fn a_creation_replaces_no_worktree_in_an_unchanged_mount_point() {
     folder.set_modified(std::time::UNIX_EPOCH).unwrap();
     let error = fixture.refusal("foo", &destination);
     assert!(error.contains("a disk that isn't connected"), "{error}");
-    folder.set_modified(std::time::SystemTime::now()).unwrap();
+    // Nothing was looked for in the record yet, so nothing may drop it.
+    assert!(!error.contains("worktree remove"), "{error}");
+    fixture.shell(advised(&error, "touch "));
     fixture.resolve(input_at(&fixture, "foo", &destination));
 }
 
