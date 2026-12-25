@@ -1346,8 +1346,8 @@ def _darwin_argmax():
     return _DARWIN_ARGMAX
 
 
-def parse_darwin_procargs2(raw):
-    """Parse XNU KERN_PROCARGS2 bytes into (argv_bytes, env_bytes) or None."""
+def parse_darwin_procargs2_full(raw):
+    """Parse XNU KERN_PROCARGS2 bytes into (exec_path, argv_bytes, env_bytes) or None."""
     if not raw or len(raw) < 4:
         return None
     argc = struct.unpack_from("i", raw, 0)[0]
@@ -1356,7 +1356,8 @@ def parse_darwin_procargs2(raw):
     rest = raw[4:]
     nul = rest.find(b"\0")
     if nul == -1:
-        return ([], []) if argc == 0 else None
+        return (os.fsdecode(rest), [], []) if argc == 0 else None
+    exec_path = os.fsdecode(rest[:nul])
     pos = nul
     length = len(rest)
     while pos < length and rest[pos] == 0:
@@ -1370,10 +1371,16 @@ def parse_darwin_procargs2(raw):
         if not entry:
             break
         env.append(entry)
-    return argv, env
+    return exec_path, argv, env
 
 
-def _darwin_procargs2(pid):
+def parse_darwin_procargs2(raw):
+    """Parse XNU KERN_PROCARGS2 bytes into (argv_bytes, env_bytes) or None."""
+    parsed = parse_darwin_procargs2_full(raw)
+    return (parsed[1], parsed[2]) if parsed is not None else None
+
+
+def _darwin_procargs2_full(pid):
     try:
         libc = _darwin_libc()
         limit = _darwin_argmax()
@@ -1382,9 +1389,14 @@ def _darwin_procargs2(pid):
         mib = (ctypes.c_int * 3)(_DARWIN_CTL_KERN, _DARWIN_KERN_PROCARGS2, int(pid))
         if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
             return None
-        return parse_darwin_procargs2(buf.raw[: size.value])
+        return parse_darwin_procargs2_full(buf.raw[: size.value])
     except OSError:
         return None
+
+
+def _darwin_procargs2(pid):
+    parsed = _darwin_procargs2_full(pid)
+    return (parsed[1], parsed[2]) if parsed is not None else None
 
 
 def _darwin_list_pids(selector, argument):
@@ -1505,7 +1517,10 @@ class ProcessPin:
     """
 
     def __init__(self, pid):
-        self.pid = int(pid)
+        pid_int = int(pid)
+        if pid_int <= 1:
+            raise ValueError(f"refusing to pin invalid or init pid {pid_int}")
+        self.pid = pid_int
         self.kq = select.kqueue()
         try:
             event = select.kevent(
@@ -1591,13 +1606,43 @@ def read_proc_cgroup_scope(pid):
     return None
 
 
+_DARWIN_CLONED_IMAGE_DIR_RE = re.compile(r"^[0-9]+-[0-9]+$")
+
+
+def is_daemon_program_process(proc, daemon_programs, runtime_dir=None):
+    """Return True if `proc` executes one of `daemon_programs`, including Darwin
+    `own_image()` clones unlinked under `<runtime_dir>/images/<pid>-<n>/<name>`."""
+    exe_text = proc.get("exe") or ""
+    if exe_text:
+        try:
+            if Path(exe_text).resolve() in daemon_programs:
+                return True
+        except OSError:
+            pass
+    if is_darwin() and runtime_dir is not None:
+        daemon_names = {path.name for path in daemon_programs}
+        images_dir = Path(os.path.realpath(runtime_dir)) / "images"
+        for candidate in (exe_text, proc.get("exec_path") or ""):
+            if not candidate:
+                continue
+            path = Path(os.path.normpath(candidate))
+            parent = path.parent
+            if (
+                path.name in daemon_names
+                and _DARWIN_CLONED_IMAGE_DIR_RE.fullmatch(parent.name)
+                and Path(os.path.realpath(parent.parent)) == images_dir
+            ):
+                return True
+    return False
+
+
 def discover_root_processes(root):
     """Find every process carrying our private HOME or XDG_RUNTIME_DIR, plus descendants."""
     home_marker = f"HOME={root}/home".encode()
     rt_marker = f"XDG_RUNTIME_DIR={root}/rt".encode()
     matched = {}
     all_ppids = {}
-    cached_argv = {}
+    cached_meta = {}
     for pid in list_candidate_pids():
         stat_info = read_proc_stat(pid)
         if stat_info is None:
@@ -1605,11 +1650,11 @@ def discover_root_processes(root):
         state, ppid, start_ticks = stat_info
         all_ppids[pid] = (state, ppid, start_ticks)
         if is_darwin():
-            parsed = _darwin_procargs2(pid)
+            parsed = _darwin_procargs2_full(pid)
             if parsed is None:
                 continue
-            argv_bytes, env_parts = parsed
-            cached_argv[pid] = argv_bytes
+            exec_path, argv_bytes, env_parts = parsed
+            cached_meta[pid] = (exec_path, argv_bytes)
         else:
             env_parts = proc_environ(pid)
             if env_parts is None:
@@ -1630,11 +1675,14 @@ def discover_root_processes(root):
     for pid, (state, ppid, start_ticks) in sorted(matched.items()):
         exe = proc_exe(pid)
         if is_darwin():
-            argv_bytes = cached_argv.get(pid)
-            if argv_bytes is None:
-                argv_bytes = proc_cmdline(pid)
+            meta = cached_meta.get(pid)
+            if meta is None:
+                parsed = _darwin_procargs2_full(pid)
+                meta = (parsed[0], parsed[1]) if parsed is not None else ("", [])
+            exec_path, argv_bytes = meta
             argv = [part.decode(errors="replace") for part in argv_bytes]
         else:
+            exec_path = exe
             try:
                 argv = Path(f"/proc/{pid}/cmdline").read_bytes().rstrip(b"\0").decode(errors="replace").split("\0")
             except OSError:
@@ -1649,6 +1697,7 @@ def discover_root_processes(root):
             "state": confirm[0],
             "start_ticks": start_ticks,
             "exe": exe,
+            "exec_path": exec_path,
             "argv": argv,
             "scope": read_proc_cgroup_scope(pid),
         })
@@ -1669,6 +1718,8 @@ def verify_owned_daemon(root, runtime_subdir, expected_daemon_exe):
         peer.settimeout(5.0)
         peer.connect(str(sock_path))
         pid, uid = peer_credentials(peer)
+    if pid <= 1:
+        raise RuntimeError(f"socket peer reported invalid pid {pid}")
     if uid != os.getuid():
         raise RuntimeError(f"socket peer uid {uid} != {os.getuid()}")
     pidfd = ProcessPin(pid) if is_darwin() else os.pidfd_open(pid)
@@ -1724,9 +1775,11 @@ def signal_owned_process(proc, sig, root):
 
     Returns whether the signal was sent."""
     pid = proc["pid"]
+    if pid <= 1:
+        return False
     try:
         pin = ProcessPin(pid) if is_darwin() else os.pidfd_open(pid)
-    except OSError:
+    except (OSError, ValueError):
         return False
     try:
         stat_info = read_proc_stat(pid)
@@ -3322,13 +3375,7 @@ class TortureRun:
             if proc["state"] in ("Z", "X"):
                 continue
             argv = proc["argv"]
-            exe_path = None
-            if proc["exe"]:
-                try:
-                    exe_path = Path(proc["exe"]).resolve()
-                except OSError:
-                    exe_path = None
-            if exe_path in daemon_programs:
+            if is_daemon_program_process(proc, daemon_programs, self.runtime):
                 if len(argv) >= 2 and argv[1] == "--supervise":
                     keepers.append(proc)
                 elif len(argv) >= 2 and argv[1] in ("--supervised", "--await-update-handoff"):
@@ -3393,8 +3440,7 @@ class TortureRun:
                 p["pid"]
                 for p in fresh_procs
                 if p["state"] not in ("Z", "X")
-                and p["exe"]
-                and Path(p["exe"]).resolve() in daemon_programs
+                and is_daemon_program_process(p, daemon_programs, self.runtime)
                 and len(p["argv"]) >= 2
                 and p["argv"][1] in ("--cagents-native-actor", "--cagents-native-holder")
             }

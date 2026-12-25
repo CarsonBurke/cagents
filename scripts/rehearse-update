@@ -7,7 +7,8 @@
 set -euo pipefail
 if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ]; then
     for _cagents_bash in /opt/homebrew/bin/bash /usr/local/bin/bash; do
-        if [ -x "$_cagents_bash" ]; then
+        if [ -x "$_cagents_bash" ] &&
+            [ "$("$_cagents_bash" -c 'printf %s "${BASH_VERSINFO[0]:-0}"' 2>/dev/null || echo 0)" -ge 4 ]; then
             exec "$_cagents_bash" "$0" "$@"
         fi
     done
@@ -282,12 +283,12 @@ user_env() {
 }
 
 user_env_timeout() {
-    local kill_after=$1 seconds=$2
+    local kill_after=$1 seconds=$2 timeout_bin=
     shift 2
-    if command -v timeout >/dev/null 2>&1; then
-        user_env timeout -k "$kill_after" "$seconds" "$@"
-    elif command -v gtimeout >/dev/null 2>&1; then
-        user_env gtimeout -k "$kill_after" "$seconds" "$@"
+    if timeout_bin=$(command -v timeout 2>/dev/null); then
+        user_env "$timeout_bin" -k "$kill_after" "$seconds" "$@"
+    elif timeout_bin=$(command -v gtimeout 2>/dev/null); then
+        user_env "$timeout_bin" -k "$kill_after" "$seconds" "$@"
     else
         user_env "$python_bin" -I -c '
 import subprocess, sys
@@ -424,7 +425,12 @@ cmd_feed() {
         die "$sums does not cover $platform_installer; package the release without --archive-only" 2
     require_fixture_home 'rehearsal feed' "$root/feed"
     require_fixture_home 'rehearsal curl' "$bin/curl"
-    printf '%s\n' "$feed" >"$root/feed"
+    local tmp_feed tmp_curl
+    tmp_feed=$(mktemp "$root/.feed.XXXXXX")
+    printf '%s\n' "$feed" >"$tmp_feed"
+    chmod 600 "$tmp_feed"
+    mv -f -- "$tmp_feed" "$root/feed"
+    tmp_curl=$(mktemp "$bin/.curl.XXXXXX")
     { printf '#!/bin/bash\nfeed=%s\n' "$feed"; cat <<'CURL'
 # Only this feed's file:// URLs, and github.com's release URLs it stands in for.
 github=https://github.com/CarsonBurke/cagents/releases/
@@ -453,8 +459,9 @@ status=$?
 [ "$remote" -eq 1 ] && [ "$status" -eq 37 ] && exit 22
 exit "$status"
 CURL
-    } >"$bin/curl"
-    chmod 755 "$bin/curl"
+    } >"$tmp_curl"
+    chmod 755 "$tmp_curl"
+    mv -f -- "$tmp_curl" "$bin/curl"
     printf 'updates now come from %s\n' "$feed"
 }
 

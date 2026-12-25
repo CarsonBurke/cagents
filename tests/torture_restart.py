@@ -1056,6 +1056,75 @@ class DarwinPlatformTests(unittest.TestCase):
             self.assertTrue(fake_kq.closed)
             # Closing a second time is safe.
             torture.close_process_pin(pin)
+            # Invalid or init PIDs are rejected before creating a kqueue pin.
+            for bad_pid in (-1, 0, 1):
+                with self.assertRaises(ValueError):
+                    torture.ProcessPin(bad_pid)
+
+    def test_darwin_verify_live_processes_matches_unlinked_cloned_images(self):
+        with tempfile.TemporaryDirectory(prefix="tdi", dir="/var/tmp") as directory:
+            root = Path(directory)
+            (root / "bin").mkdir()
+            for program in ("cagents", "cagentsd"):
+                (root / "bin" / program).write_text("#!/bin/sh\n")
+                (root / "bin" / program).chmod(0o755)
+            (root / "rt/images").mkdir(parents=True)
+            daemon_bin = (root / "bin/cagentsd").resolve()
+            options = torture.build_parser().parse_args(
+                ["run", "--binaries", str(root / "bin"), "--root", str(root), "--instance", "mac"]
+            )
+            with (
+                unittest.mock.patch.object(torture.sys, "platform", "darwin"),
+                unittest.mock.patch.object(torture.TortureRun, "root_is_prepared", True),
+                unittest.mock.patch.object(torture, "validate_root_path", return_value=root),
+            ):
+                run = torture.TortureRun(options)
+                cloned_term = str(root / "rt/images/200-0/cagentsd")
+                cloned_native = str(root / "rt/images/200-1/cagentsd")
+                # Also verify parse_darwin_procargs2_full extracts exec_path cleanly.
+                raw_clone = (
+                    torture.struct.pack("i", 2)
+                    + cloned_term.encode() + b"\0\0"
+                    + b"cagentsd\0--cagents-terminal-holder\0"
+                    + f"HOME={root}/home\0\0".encode()
+                )
+                exec_path, argv_b, _ = torture.parse_darwin_procargs2_full(raw_clone)
+                self.assertEqual(exec_path, cloned_term)
+                self.assertEqual(argv_b, [b"cagentsd", b"--cagents-terminal-holder"])
+
+                # Simulate Darwin unlinked own_image() holders (proc_exe -> "" or unlinked path)
+                # alongside an unrelated process and a path-traversal spoofing attempt.
+                fake_procs = [
+                    {
+                        "pid": 200, "ppid": 1, "state": "S", "start_ticks": 10,
+                        "exe": str(daemon_bin), "exec_path": str(daemon_bin),
+                        "argv": [str(daemon_bin), "--supervised"], "scope": None,
+                    },
+                    {
+                        "pid": 201, "ppid": 200, "state": "S", "start_ticks": 11,
+                        "exe": "", "exec_path": cloned_term,
+                        "argv": [cloned_term, "--cagents-terminal-holder"], "scope": None,
+                    },
+                    {
+                        "pid": 202, "ppid": 200, "state": "S", "start_ticks": 12,
+                        "exe": cloned_native, "exec_path": cloned_native,
+                        "argv": [cloned_native, "--cagents-native-actor"], "scope": None,
+                    },
+                    {
+                        "pid": 203, "ppid": 200, "state": "S", "start_ticks": 13,
+                        "exe": "", "exec_path": str(root / "rt/images/200-2/../../evil/cagentsd"),
+                        "argv": ["cagentsd", "--unexpected-flag"], "scope": None,
+                    },
+                ]
+                holder_recs = {"t1": {"holder": {"pid": 201, "start": 11}}}
+                native_recs = {"s1": {"holder": {"pid": 202, "start": 12}}}
+                with unittest.mock.patch.object(torture, "discover_root_processes", return_value=fake_procs):
+                    run.verify_live_processes(1, 200, holder_recs, native_recs)
+                self.assertEqual(run.failures, [])
+                # Verify traversal attempt is NOT treated as a daemon image.
+                self.assertFalse(
+                    torture.is_daemon_program_process(fake_procs[3], run.daemon_programs(), run.runtime)
+                )
 
 
 if __name__ == "__main__":
