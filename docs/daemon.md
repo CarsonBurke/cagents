@@ -593,14 +593,16 @@ lease.
 
 ### While the daemon is away
 
-A daemon that is replaced is back within a moment, so whoever finds it gone
-asks again for up to 15 seconds instead of failing: a command, an agent's tool
-call, a terminal's hook or a bridge whose connection is refused or ends, or that
-is told that the daemon is stopping. What only reads is simply asked again. What
-changes something is sent again only where the daemon refused it because it was
-stopping, or recognizes it from the first time. Otherwise the command says that
-it may have been carried out. None of them starts a daemon while another process
-holds the daemon's lock.
+A daemon that is replaced is back within a moment, so whoever loses it asks
+again for up to 15 seconds instead of failing: a command, an agent's tool call,
+a terminal's hook or a bridge whose connection ends, or that is told that the
+daemon is stopping. One that finds no daemon waits only while another process
+holds the daemon's lock or an update is under way. Otherwise none is on its way,
+and a command that starts none says so at once. What only reads is simply asked
+again. What changes something is sent again only where the daemon refused it
+because it was stopping, or recognizes it from the first time. Otherwise the
+command says that it may have been carried out. None of them starts a daemon
+while another process holds the daemon's lock.
 
 A daemon that leaves says so on each connection, `host_shutting_down`, also in
 place of the greeting on a new one. It says that first and then finishes what it

@@ -96,16 +96,6 @@ impl Pauses {
     }
 }
 
-/// What a socket that nobody listens at means to a client that starts no
-/// daemon itself, when nobody holds the daemon's lease either.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Unserved {
-    /// No daemon runs, which is the answer.
-    IsAbsent,
-    /// A daemon that left its socket behind crashed. A window starts the next.
-    MayReturn,
-}
-
 /// How a connection finds the daemon that takes over from its own.
 #[derive(Clone)]
 pub struct Redial {
@@ -145,7 +135,7 @@ fn connect_by(socket: &Path, deadline: Option<Instant>) -> Result<ControlClient,
 }
 
 /// Whether a daemon may yet answer where this attempt failed.
-fn may_yet_answer(socket: &Path, error: &ControlError, unserved: Unserved) -> bool {
+fn may_yet_answer(socket: &Path, error: &ControlError) -> bool {
     let ControlError::Connect(error) = error else {
         // It took the connection, and went away or is about to. Or nobody took
         // it, and it waits for the next daemon.
@@ -158,10 +148,10 @@ fn may_yet_answer(socket: &Path, error: &ControlError, unserved: Unserved) -> bo
         return false;
     }
     // The one that holds the lease doesn't answer yet, or no more. An update
-    // may hold only its own fence between the two.
+    // may hold only its own fence between the two. Where nobody holds either,
+    // none is on its way, whether or not the last one left its socket behind.
     crate::daemon::HostLease::is_held_at(socket).unwrap_or(false)
         || crate::instance::daemon_launch_is_updating(socket).unwrap_or(false)
-        || unserved == Unserved::MayReturn && error.kind() == io::ErrorKind::ConnectionRefused
 }
 
 /// Whether the daemon at `socket` ended unasked and its supervisor is about to
@@ -189,7 +179,6 @@ impl ControlClient {
     /// outlasts its daemon, as [`Self::outlasting`] has it.
     pub fn connect_through_takeover(
         socket: &Path,
-        unserved: Unserved,
         deadline: Option<Instant>,
     ) -> Result<Self, ControlError> {
         // A device's own bridge waits for its daemon.
@@ -200,9 +189,7 @@ impl ControlClient {
         loop {
             match connect_by(socket, deadline) {
                 Err(error)
-                    if !bridged
-                        && Instant::now() < until
-                        && may_yet_answer(socket, &error, unserved) =>
+                    if !bridged && Instant::now() < until && may_yet_answer(socket, &error) =>
                 {
                     pauses.pause(until);
                 }
@@ -561,7 +548,7 @@ mod tests {
     }
 
     fn connect(socket: &Path) -> ControlClient {
-        ControlClient::connect_through_takeover(socket, Unserved::IsAbsent, None).unwrap()
+        ControlClient::connect_through_takeover(socket, None).unwrap()
     }
 
     fn list(client: &mut ControlClient) -> Result<Reply, ControlError> {
@@ -759,18 +746,16 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join(SOCKET_FILE_NAME);
         let soon = || Some(Instant::now() + Duration::from_millis(200));
-        let waited = |unserved| {
+        let waited = || {
             let began = Instant::now();
-            let refused = ControlClient::connect_through_takeover(&socket, unserved, soon());
+            let refused = ControlClient::connect_through_takeover(&socket, soon());
             assert!(matches!(refused, Err(ControlError::Connect(_))));
             began.elapsed() >= Duration::from_millis(200)
         };
-        assert!(!waited(Unserved::IsAbsent));
-        assert!(!waited(Unserved::MayReturn));
-        // A crash leaves the socket behind.
+        assert!(!waited());
+        // One that was killed left its socket behind.
         drop(crate::descriptor::bind(&socket).unwrap());
-        assert!(!waited(Unserved::IsAbsent));
-        assert!(waited(Unserved::MayReturn));
+        assert!(!waited());
         fs::remove_file(&socket).unwrap();
 
         let paths = crate::daemon::RuntimePaths {
@@ -785,7 +770,7 @@ mod tests {
             .open(&paths.lock)
             .unwrap();
         let _lease = crate::daemon::HostLease::acquire_for_maintenance(&paths).unwrap();
-        assert!(waited(Unserved::IsAbsent));
+        assert!(waited());
         let binding = socket.clone();
         let starting = thread::spawn(move || {
             thread::sleep(Duration::from_millis(100));

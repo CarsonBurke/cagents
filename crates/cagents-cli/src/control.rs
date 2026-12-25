@@ -11,8 +11,7 @@ use std::{
 };
 
 use cagents::control::{
-    ControlClient, ControlError, StartPolicy, Unserved, connect_control_socket,
-    daemon_autostart_disabled,
+    ControlClient, ControlError, StartPolicy, connect_control_socket, daemon_autostart_disabled,
     grammar::{standard_input, *},
     io_timeout, is_timeout_error, remote_display, spawn_ui_process, takeover_time,
     unexpected_response,
@@ -403,7 +402,7 @@ fn connect_existing_daemon_client() -> Result<ControlClient, AppError> {
     let socket = daemon_socket_path().map_err(|error| AppError::new("socket_path", error))?;
     existing_daemon_client(
         &socket,
-        ControlClient::connect_through_takeover(&socket, Unserved::IsAbsent, None),
+        ControlClient::connect_through_takeover(&socket, None),
         daemon_connection_error,
     )
 }
@@ -3224,7 +3223,7 @@ fn local_daemon_for_hosted_caller() -> Option<ControlClient> {
     if !cagents::daemon::HostLease::is_held(&paths).unwrap_or(false) {
         return None;
     }
-    ControlClient::connect_through_takeover(&paths.socket, Unserved::IsAbsent, None).ok()
+    ControlClient::connect_through_takeover(&paths.socket, None).ok()
 }
 
 /// Asks the daemon whether the caller `client` connected as may change more
@@ -3288,7 +3287,7 @@ impl ServiceRequestContext {
             return control_daemon_client();
         }
         let socket = daemon_socket_path().map_err(|error| AppError::new("socket_path", error))?;
-        ControlClient::connect_through_takeover(&socket, Unserved::MayReturn, None)
+        ControlClient::connect_through_takeover(&socket, None)
             .map_err(|error| AppError::new("daemon_connection", error))
     }
 }
@@ -3308,16 +3307,11 @@ impl ProjectChannelContext {
     }
 
     fn connect(&self, mutation: bool) -> Result<ControlClient, AppError> {
-        let unserved = if self.authority.token().is_some() && mutation {
-            Unserved::MayReturn
-        } else {
-            Unserved::IsAbsent
-        };
         self.connect_with(
             mutation,
             || daemon_socket_path().map_err(|error| AppError::new("socket_path", error)),
             connect_ready_daemon_client,
-            |socket| ControlClient::connect_through_takeover(socket, unserved, None),
+            |socket| ControlClient::connect_through_takeover(socket, None),
         )
     }
 

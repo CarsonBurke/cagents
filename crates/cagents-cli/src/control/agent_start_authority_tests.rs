@@ -258,6 +258,9 @@ fn exercise(role: &str) {
         routing.push((business, staged.get()));
     }
     startup_route::run_absent(arguments(Business::List, no_start));
+    if scoped || no_start {
+        startup_route::run_unserved(arguments(Business::List, no_start));
+    }
     for (business, staged) in routing {
         assert_eq!(
             staged,
@@ -343,7 +346,9 @@ fn public_agent_list_and_exact_submit_retry_keep_scope_before_staged_owner_and_r
             role != "user" && role != "user-no-start",
             role == "user-no-start",
         );
-        startup_route::assert_absent_routes(&stderr, &[route, route]);
+        // A route that starts none is also run with nobody bringing one.
+        let absent = if role == "user" { 2 } else { 3 };
+        startup_route::assert_absent_routes(&stderr, &vec![route; absent]);
         let errors = errors
             .into_iter()
             .filter(|error| !startup_route::reports_absent_daemon(error))
