@@ -4677,6 +4677,8 @@ fn the_notice_of_a_run_that_paused_its_automation_says_so() {
     assert!(registry.automation(automation.id).unwrap().enabled);
     let told = run_notice(&registry);
     assert!(told.starts_with("Its automation is paused."), "{told}");
+    // The run's page and the automation ask for the same.
+    assert!(told.contains("end its chat, then enable"), "{told}");
     let firing = registry
         .reconcile_automation_run(accepted.run.id, 301)
         .unwrap()

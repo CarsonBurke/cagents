@@ -415,7 +415,7 @@ fn pause_of(db: &Connection, firing: &Firing, kind: Kind) -> Option<String> {
         Kind::Interrupted => {
             super::automations::interruption_pauses(db, firing)
                 .is_ok_and(|pauses| pauses)
-                .then_some("Open the run to see what it did and end its agent, then enable the automation again.")?
+                .then_some("Open the run to see what it did and end its chat, then enable the automation again.")?
         }
         Kind::Failed => LifecycleCause::StartPaused.why_paused(Some(firing.stopped_by?))?,
         _ => return None,
