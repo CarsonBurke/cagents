@@ -159,7 +159,15 @@ fn version_in(address: &str) -> Option<&str> {
     rest.split_once('/').map(|(version, _)| version)
 }
 
-fn text(response: &Response<Body>, name: header::HeaderName) -> Option<&str> {
+/// Whether an answer is the part of the file from `start` on, and not the
+/// whole file from its beginning.
+fn starts_at<T>(response: &Response<T>, start: u64) -> bool {
+    let begins = format!("bytes {start}-");
+    response.status() == StatusCode::PARTIAL_CONTENT
+        && text(response, header::CONTENT_RANGE).is_some_and(|it| it.starts_with(&begins))
+}
+
+fn text<T>(response: &Response<T>, name: header::HeaderName) -> Option<&str> {
     response.headers().get(name)?.to_str().ok()
 }
 
@@ -197,11 +205,7 @@ impl Fetch for Web {
 
     fn range(&self, path: &str, start: u64, end: u64) -> Result<Box<dyn Read + '_>> {
         let response = self.get(&self.url(path), Some((start, end)), true)?;
-        let begins = format!("bytes {start}-");
-        // Anything else is another file, or this one from its beginning.
-        if response.status() != StatusCode::PARTIAL_CONTENT
-            || !text(&response, header::CONTENT_RANGE).is_some_and(|it| it.starts_with(&begins))
-        {
+        if !starts_at(&response, start) {
             return Err(FetchError::Unexpected(
                 "the server did not send the part that was asked for".into(),
             ));
@@ -279,6 +283,22 @@ mod tests {
         let address = "https://example.com/o/r/releases/download/v0.2.21/release-metadata-2.json";
         assert_eq!(version_in(address), Some("0.2.21"));
         assert_eq!(version_in("https://example.com/sign-in"), None);
+    }
+
+    #[test]
+    fn a_whole_file_is_not_taken_for_a_part() {
+        let answer = |status: u16, range: Option<&str>| {
+            let mut answer = Response::builder().status(status);
+            if let Some(range) = range {
+                answer = answer.header(header::CONTENT_RANGE, range);
+            }
+            starts_at(&answer.body(()).unwrap(), 5)
+        };
+        assert!(answer(206, Some("bytes 5-9/20")));
+        assert!(!answer(200, None));
+        assert!(!answer(206, None));
+        assert!(!answer(206, Some("bytes 0-9/20")));
+        assert!(!answer(206, Some("bytes 50-59/200")));
     }
 
     #[test]

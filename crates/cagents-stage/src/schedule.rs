@@ -36,6 +36,8 @@ pub struct Schedule {
     answered: Option<Duration>,
     /// Looks in a row that got none.
     offline: u32,
+    /// The server wants to be left alone until then.
+    refused: Duration,
 }
 
 impl Schedule {
@@ -45,6 +47,7 @@ impl Schedule {
             asked: false,
             answered: None,
             offline: 0,
+            refused: Duration::ZERO,
         }
     }
 
@@ -59,7 +62,7 @@ impl Schedule {
         let recent = self
             .answered
             .is_some_and(|answered| now.saturating_sub(answered) < RECENT);
-        self.due = if recent { self.due.max(soon) } else { soon };
+        self.due = if recent { self.due.max(soon) } else { soon }.max(self.refused);
     }
 
     /// How long until the next look; nothing if it is time.
@@ -82,17 +85,22 @@ impl Schedule {
                 INTERVAL
             }
             Looked::Busy => WHILE_BUSY,
-            Looked::Offline => {
-                self.offline += 1;
-                (WHILE_OFFLINE * 2_u32.pow((self.offline - 1).min(8))).min(INTERVAL)
-            }
+            Looked::Offline => self.longer(),
             Looked::Refused(pause) => {
+                let pause = pause.min(LONGEST);
+                self.refused = now + pause;
                 // No sooner than asked, whatever `spread` takes away.
-                (pause.min(LONGEST) * 6 / 5).max(WHILE_OFFLINE)
+                (pause * 6 / 5).max(self.longer())
             }
         };
         // From five sixths to seven sixths of it.
         self.due = now + pause.mul_f64((5.0 + 2.0 * spread.clamp(0.0, 1.0)) / 6.0);
+    }
+
+    /// One more look without an answer: twice the pause of the last one.
+    fn longer(&mut self) -> Duration {
+        self.offline += 1;
+        (WHILE_OFFLINE * 2_u32.pow((self.offline - 1).min(8))).min(INTERVAL)
     }
 }
 
@@ -159,8 +167,18 @@ mod tests {
         for spread in [0.0, 1.0] {
             schedule.looked(now, Looked::Refused(3 * INTERVAL), spread);
             assert!(schedule.wait(now) >= 3 * INTERVAL);
+            // Another network does not make the server ready.
+            schedule.changed(now);
+            assert!(schedule.wait(now) >= 3 * INTERVAL);
             schedule.looked(now, Looked::Refused(Duration::MAX), spread);
             assert!(schedule.wait(now) < 2 * LONGEST);
         }
+        // One that always wants only a moment is not asked every minute.
+        let mut schedule = Schedule::new(now);
+        let mut wait = || {
+            schedule.looked(now, Looked::Refused(MINUTE / 2), 0.5);
+            schedule.wait(now)
+        };
+        assert_eq!([wait(), wait(), wait()], [MINUTE, 2 * MINUTE, 4 * MINUTE]);
     }
 }

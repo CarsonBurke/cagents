@@ -523,16 +523,31 @@ impl Handle {
     /// `evidence`, but returns once the conversation has the prompt, or at
     /// the latest after `wait`: a steer's answer can come later, from its
     /// provider, and any answer can come after `wait`.
+    ///
+    /// `names` are those of the messages in it. A conversation that outlives
+    /// the daemon takes nothing twice under one name, and refuses all of it
+    /// as [`ALREADY_TAKEN`](super::ALREADY_TAKEN).
     pub fn begin_courier_prompt(
         &self,
         text: String,
         entry: CourierEntry,
         evidence: Option<crate::agent_execution::mailbox::FrameEvidence>,
+        names: Vec<String>,
         wait: std::time::Duration,
     ) -> Result<super::CourierAnswer, Rejection> {
         match &self.0 {
             Owner::Local(local) => local.begin_courier_prompt(text, entry, wait),
-            Owner::Remote(remote) => remote.begin_courier_prompt(text, entry, evidence, wait),
+            Owner::Remote(remote) => {
+                remote.begin_courier_prompt(text, entry, evidence, names, wait)
+            }
+        }
+    }
+    /// Which of `names` the conversation took in an earlier input and has
+    /// not refused since. One it still decides about is not among them.
+    pub fn already_taken(&self, names: &[String]) -> Result<Vec<String>, String> {
+        match &self.0 {
+            Owner::Local(_) => Ok(Vec::new()),
+            Owner::Remote(remote) => remote.already_taken(names),
         }
     }
     pub fn accepts_mailbox_evidence(&self) -> bool {

@@ -370,11 +370,10 @@ struct SharedWindow {
     forward: Option<Cursor>,
     slide: Option<Slide>,
     paging: bool,
+    seeking: bool,
     reading: Reading,
     cached_earlier: bool,
     room: bool,
-    seeking: bool,
-    settles_until: Option<std::time::Instant>,
     window_rank: HistoryRank,
     changed: Option<HashSet<String>>,
     copy_projection: Vec<Option<crate::chat::TextCopySource>>,
@@ -395,6 +394,9 @@ enum Fill {
     /// The provider failed a history request. Nothing asks again until a
     /// page arrives, as with a page the reader asks for.
     Unanswered,
+    /// It takes far more reading than a page, which is only done for someone
+    /// who asks for it.
+    PutOff,
 }
 
 struct CacheDirectory {
@@ -468,8 +470,11 @@ pub struct Store {
     /// Whether the provider answers a request for a page later, as Codex
     /// does, rather than at once, as Claude's saved file does. The window
     /// holds much back while a page is on its way, so those are asked for one
-    /// at a time, each once a reader was shown the last.
+    /// at a time, each once a reader was shown the last. A Claude chat opened
+    /// on its end is read whole for its first page, and has the others at hand.
     answers_later: bool,
+    /// Whether a page the provider answers later is on its way.
+    page_awaited: bool,
     /// How many items the provider said it holds before its latest page,
     /// when it can tell.
     provider_unfetched: Option<u64>,
@@ -1003,6 +1008,7 @@ impl Store {
                 settles_until: None,
                 asked_provider: None,
                 answers_later: false,
+                page_awaited: false,
                 provider_unfetched: None,
                 provider_floor: None,
                 item_count: 0,
@@ -2155,7 +2161,15 @@ impl Store {
         {
             self.fill = Fill::Unanswered;
         }
-        self.answers_later |= matches!(&event, Event::HistoryLoading(true));
+        match &event {
+            Event::HistoryLoading(true) => {
+                self.answers_later = true;
+                self.page_awaited = true;
+            }
+            Event::HistoryLoading(false) => self.page_awaited = false,
+            Event::History { .. } => self.answers_later &= self.page_awaited,
+            _ => {}
+        }
         match event {
             Event::OutputDelta { id, offset, delta } => {
                 let cached: Option<(Vec<u8>, usize, usize)> = self
@@ -2814,6 +2828,17 @@ impl Store {
         self.pending_earlier = None;
         self.pending_pivot = None;
     }
+    /// The page takes more reading than a window with room for it is worth.
+    /// It waits until someone asks for it.
+    pub(super) fn history_put_off(&mut self) {
+        self.history_failed();
+        self.fill = Fill::PutOff;
+    }
+    /// Whether someone asks for the page [`Store::fill`] would, rather than
+    /// the window having room for it.
+    pub(super) fn fill_is_asked_for(&self) -> bool {
+        self.own_short || self.reading_on()
+    }
     /// Has the provider's earlier pages read one after another for the next
     /// `time`, whether or not anyone reads the window meanwhile.
     fn read_on(&mut self, time: std::time::Duration) {
@@ -2823,7 +2848,7 @@ impl Store {
     }
     /// Whether pages are read on now. They wait for a reader who has just
     /// moved the window to be shown where it went.
-    pub(super) fn reading_on(&self) -> bool {
+    fn reading_on(&self) -> bool {
         let now = std::time::Instant::now();
         !self.seeking
             && self.settles_until.is_none_or(|until| until <= now)
@@ -2831,11 +2856,12 @@ impl Store {
     }
     /// Whether [`Store::fill`] would ask for a page now.
     pub(super) fn wants_fill(&self) -> bool {
-        (self.own_short
-            || ((self.room || self.reading_on())
-                && (!self.dirty || (self.reading_on() && !self.answers_later))))
+        let wanted = self.own_short
+            || (self.room && !self.dirty)
+            || (self.reading_on() && (!self.dirty || !self.answers_later));
+        wanted
             && self.provider_earlier
-            && self.fill == Fill::Idle
+            && (self.fill == Fill::Idle || (self.fill == Fill::PutOff && self.fill_is_asked_for()))
             && self.pending_earlier.is_none()
     }
     /// End the next window at `pivot`, or at `first` when the window has no
@@ -3300,11 +3326,10 @@ impl Store {
             forward: self.forward.take(),
             slide: self.slide.take(),
             paging: std::mem::take(&mut self.paging),
+            seeking: std::mem::take(&mut self.seeking),
             reading: std::mem::replace(&mut self.reading, Reading::Newest),
             cached_earlier: std::mem::take(&mut self.cached_earlier),
             room: std::mem::take(&mut self.room),
-            seeking: std::mem::take(&mut self.seeking),
-            settles_until: self.settles_until.take(),
             window_rank: std::mem::take(&mut self.window_rank),
             changed: self.changed.take(),
             copy_projection: std::mem::take(&mut self.copy_projection),
@@ -3322,11 +3347,10 @@ impl Store {
             forward,
             slide,
             paging,
+            seeking,
             reading,
             cached_earlier,
             room,
-            seeking,
-            settles_until,
             window_rank,
             changed,
             copy_projection,
@@ -3341,11 +3365,10 @@ impl Store {
         self.forward = forward;
         self.slide = slide;
         self.paging = paging;
+        self.seeking = seeking;
         self.reading = reading;
         self.cached_earlier = cached_earlier;
         self.room = room;
-        self.seeking = seeking;
-        self.settles_until = settles_until;
         self.window_rank = window_rank;
         self.changed = changed;
         self.copy_projection = copy_projection;

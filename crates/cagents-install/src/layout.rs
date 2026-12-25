@@ -130,8 +130,8 @@ impl Install {
     /// The version to go back to from the one that runs: the selected one
     /// until `running` has proven itself, then the one before it. Never one
     /// that did not work here, nor one further back in its place while
-    /// `running` is new: they were not tried out together. One that was taken back worked
-    /// here, so it still is a way back.
+    /// `running` is new: they were not tried out together. One that was taken
+    /// back worked here, so it still is a way back.
     pub fn before(&self, running: &Tree) -> Result<Option<Tree>> {
         let before = match self.linked(CURRENT)? {
             Some(current) if current.name() == running.name() => self.previous()?,

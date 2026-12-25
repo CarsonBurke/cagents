@@ -28,6 +28,7 @@ use super::{
 use crate::{
     install::{self, Install},
     process::clock::{SleepWatch, since_boot},
+    settings::AppSettings,
     terminal_ipc::any_version::{Next, Preparing},
 };
 
@@ -39,7 +40,7 @@ const TICK: Duration = Duration::from_secs(30);
 /// A nap shorter than this leaves the network as it was.
 const NAP: Duration = Duration::from_secs(60);
 /// A line is one event, and what a broken program prints is none.
-const SAID_LIMIT: u64 = 1 << 20;
+const LINE_LIMIT: u64 = 1 << 20;
 
 /// Looks for a newer version once, gets it ready to run and says on standard
 /// output how that goes, one line of JSON for each event. `from` is a folder
@@ -51,12 +52,12 @@ pub fn prepare(from: Option<&Path>, base_only: bool, first: Option<&str>) -> Exi
     match prepare_from(from, base_only, first) {
         Ok(Event::Ready { .. } | Event::Current | Event::Busy) => ExitCode::SUCCESS,
         Ok(_) => ExitCode::FAILURE,
-        Err(reason) => {
+        Err(detail) => {
             cagents_stage::say(
                 &mut io::stdout(),
                 &Event::Failed {
-                    reason,
-                    detail: String::new(),
+                    reason: "the new version could not be prepared".into(),
+                    detail,
                 },
             );
             ExitCode::FAILURE
@@ -82,6 +83,7 @@ fn prepare_from(
         feed: &feed,
         base_only: base_only || running.base_only(),
         first,
+        early: early(),
     };
     Ok(cagents_stage::narrate(&stager, &mut io::stdout()))
 }
@@ -108,9 +110,9 @@ fn feed(from: Option<&Path>) -> Result<Feed, String> {
 }
 
 /// Why this version must not take over: its publisher took it back since it
-/// was offered. For a service that warms up. It asks the network once, so it
-/// belongs on a thread of its own, and an answer that is not there by the time
-/// the service is warm is as good as none.
+/// was offered, or offers an older one again. For a service that warms up. It
+/// asks the network once, so it belongs on a thread of its own, and an answer
+/// that is not there by the time the service is warm is as good as none.
 pub fn taken_back() -> Option<String> {
     let (install, running) = Install::of_running().ok()?;
     let feed = feed(None).ok()?;
@@ -119,13 +121,10 @@ pub fn taken_back() -> Option<String> {
         feed: &feed,
         base_only: running.base_only(),
         first: None,
+        early: early(),
     };
-    match stager.taken_back(crate::version()) {
-        Ok(Some(it)) => Some(format!(
-            "cagents {} was taken back: {}",
-            it.version, it.reason
-        )),
-        Ok(None) => None,
+    match stager.taken_back(&running) {
+        Ok(taken_back) => taken_back,
         Err(error) => {
             tracing::info!(%error, "could not ask whether this version was taken back");
             None
@@ -310,9 +309,18 @@ pub(super) fn start() -> io::Result<Option<Keeper>> {
 }
 
 fn enabled() -> bool {
-    crate::instance::settings_path()
-        .and_then(|path| crate::settings::load(path).ok())
-        .is_none_or(|settings| settings.check_for_updates)
+    setting(|settings| settings.check_for_updates).unwrap_or(true)
+}
+
+/// Whether this computer takes versions before everybody is offered them.
+fn early() -> bool {
+    setting(|settings| settings.early_updates).unwrap_or(false)
+}
+
+/// What the settings say, unless they cannot be read.
+fn setting(read: impl FnOnce(&AppSettings) -> bool) -> Option<bool> {
+    let settings = crate::settings::load(crate::instance::settings_path()?).ok()?;
+    Some(read(&settings))
 }
 
 fn keep(program: PathBuf, enabled: fn() -> bool) -> io::Result<Keeper> {
@@ -363,6 +371,9 @@ fn keep(program: PathBuf, enabled: fn() -> bool) -> io::Result<Keeper> {
 fn settle() -> bool {
     let renew = || -> install::Result<bool> {
         let (install, running) = Install::of_running()?;
+        if let Err(error) = cagents_stage::forget_copies(&install) {
+            tracing::warn!(%error, "could not delete copies of what is stored");
+        }
         if install.current()?.name() != running.name() {
             return Ok(false);
         }
@@ -426,13 +437,14 @@ fn look(shared: &Shared, program: &Path) -> Looked {
     }
     let mut last = None;
     if let Some(output) = child.stdout.take() {
-        for line in BufReader::new(output.take(SAID_LIMIT)).lines() {
-            let Ok(line) = line else { break };
-            let Ok(event) = serde_json::from_str::<Event>(&line) else {
-                continue;
-            };
-            last = Some(event.clone());
-            shared.say(event);
+        let mut output = BufReader::new(output);
+        let mut line = Vec::new();
+        while let Ok(1..) = (&mut output).take(LINE_LIMIT).read_until(b'\n', &mut line) {
+            if let Ok(event) = serde_json::from_slice::<Event>(&line) {
+                last = Some(event.clone());
+                shared.say(event);
+            }
+            line.clear();
         }
     }
     *shared.process() = None;
