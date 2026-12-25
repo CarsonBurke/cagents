@@ -4842,7 +4842,9 @@ impl State {
                                         )
                                         .into(),
                                         crate::design::caption(crate::ui_controls::display_path(
-                                            &proposal.repository,
+                                            crate::workspace_model::primary_checkout(
+                                                &proposal.repository,
+                                            ),
                                         ))
                                         .into(),
                                     ])

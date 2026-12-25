@@ -13,7 +13,7 @@ use super::*;
 pub const BRANCH_HEAD_BATCH: usize = 50;
 
 /// A pull request's identity and what a row shows of it.
-pub(super) const ROW_FIELDS: &str = "id number title state isDraft headRefName headRefOid baseRefName baseRefOid author{login} createdAt updatedAt mergedAt closedAt url reviewDecision mergeable additions deletions changedFiles headRepository{name owner{login}}";
+pub(super) const ROW_FIELDS: &str = "id number title state isDraft headRefName headRefOid baseRefName baseRefOid author{login} createdAt updatedAt mergedAt closedAt url reviewDecision mergeable additions deletions changedFiles headRepository{name owner{login}} baseRepository{isFork defaultBranchRef{name}}";
 /// Its aggregate check state, through the head branch, an object rather than
 /// a connection, so it costs nothing; a pull request whose branch is gone or
 /// has moved on shows its checks as unknown.
@@ -79,7 +79,8 @@ fn pull_request_ttl_secs(pr: &PullRequest) -> u64 {
 /// once (e.g. both `open` and `all` in `authored_pull_requests`), the first
 /// copy is kept. When two *distinct* PR numbers share the exact same
 /// `(head_repository, branch, head_oid)`, that key is treated as ambiguous and
-/// skipped so [`GitHubService::resolve_branch_heads`] resolves it directly.
+/// skipped so [`GitHubService::resolve_branch_heads`] resolves it directly, as
+/// it does a merged one read without the repository it merged into.
 pub(super) fn record_discovered_pull_requests<'a>(
     repository: &GitHubRepoKey,
     pull_requests: impl IntoIterator<Item = &'a PullRequest>,
@@ -126,7 +127,7 @@ pub(super) fn record_discovered_pull_requests<'a>(
     let updates: Vec<(String, repo_cache::CachedBranchHead)> = by_key
         .into_iter()
         .filter_map(|(key, pr)| {
-            let pr = pr?;
+            let pr = pr.filter(|pr| pr.state.0 != "MERGED" || pr.base_repository.is_some())?;
             let ttl = pull_request_ttl_secs(pr);
             Some((
                 key,
@@ -159,6 +160,19 @@ impl<E: ProcessExecutor> GitHubService<E> {
             .0
     }
 
+    /// As [`Self::resolve_branch_heads`], for someone who asks again. Of the
+    /// answers other processes left, only a merge at the very commit still
+    /// stands, which nothing undoes.
+    pub fn refresh_branch_heads(
+        &self,
+        repository: &GitHubRepoKey,
+        heads: &[BranchHead],
+        cancellation: &CancellationToken,
+    ) -> Vec<BranchPullRequest> {
+        self.ask_branch_heads(repository, heads, None, true, cancellation)
+            .0
+    }
+
     /// As [`Self::resolve_branch_heads`], with each request allowed
     /// `timeout`, and the failure that left the rest unasked.
     pub fn read_branch_heads(
@@ -166,6 +180,17 @@ impl<E: ProcessExecutor> GitHubService<E> {
         repository: &GitHubRepoKey,
         heads: &[BranchHead],
         timeout: Option<Duration>,
+        cancellation: &CancellationToken,
+    ) -> (Vec<BranchPullRequest>, Option<GitHubError>) {
+        self.ask_branch_heads(repository, heads, timeout, false, cancellation)
+    }
+
+    fn ask_branch_heads(
+        &self,
+        repository: &GitHubRepoKey,
+        heads: &[BranchHead],
+        timeout: Option<Duration>,
+        refresh: bool,
         cancellation: &CancellationToken,
     ) -> (Vec<BranchPullRequest>, Option<GitHubError>) {
         if heads.is_empty() {
@@ -200,8 +225,15 @@ impl<E: ProcessExecutor> GitHubService<E> {
         let mut answers: Vec<Option<BranchPullRequest>> = match (&shared_ctx, &disk_keys) {
             (Some((root, _)), Some(keys)) => repo_cache::lookup_branch_heads(root, keys, now_unix)
                 .into_iter()
-                .map(|hit| {
-                    hit.map(|cached| match cached.pull_request {
+                .zip(heads)
+                .map(|(hit, head)| {
+                    hit.filter(|cached| {
+                        !refresh
+                            || cached.pull_request.as_ref().is_some_and(|found| {
+                                found.state.0 == "MERGED" && found.head_ref_oid == head.head_oid
+                            })
+                    })
+                    .map(|cached| match cached.pull_request {
                         Some(pr) => BranchPullRequest::Found(Box::new(pr)),
                         None => BranchPullRequest::Missing,
                     })
@@ -519,6 +551,7 @@ mod tests {
         assert_eq!(queries.len(), 3);
         for query in queries.iter() {
             assert!(query.starts_with("query CagentsBranchPullRequests("));
+            assert!(query.contains("baseRepository{isFork defaultBranchRef{name}}"));
             // A nested connection would multiply the cost by the rows above
             // it, and branch names travel only as variables.
             for nested in ["labels", "commits", "contexts", "branch-"] {
@@ -713,6 +746,77 @@ mod tests {
     }
 
     #[test]
+    fn a_refresh_takes_only_what_merged_from_the_shared_cache() {
+        struct Restore(Option<PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = polling::set_test_shared_root(self.0.take());
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = Restore(polling::set_test_shared_root(Some(
+            dir.path().join("gh-shared"),
+        )));
+
+        let heads = [
+            head("merged-here", "a"),
+            head("merged-since", "b"),
+            head("opened-since", "c"),
+            // Its earlier pull request merged at another commit.
+            head("moved-on", "local"),
+        ];
+        let ask = |refresh: bool, pull_requests| {
+            let forge = Forge::new(pull_requests);
+            let service = GitHubService::new("gh", forge.clone());
+            let cancellation = CancellationToken::new();
+            let answers = if refresh {
+                service.refresh_branch_heads(&repository(), &heads, &cancellation)
+            } else {
+                service.resolve_branch_heads(&repository(), &heads, &cancellation)
+            };
+            let states = answers
+                .iter()
+                .map(|answer| match answer {
+                    BranchPullRequest::Found(pr) => Some((pr.number, pr.state.0.clone())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let queries = forge.queries.lock().unwrap().clone();
+            (states, queries)
+        };
+        let is = |number: u64, state: &str| Some((number, state.to_owned()));
+        let before = vec![
+            pull_request(1, "merged-here", "a", "MERGED"),
+            pull_request(2, "merged-since", "b", "OPEN"),
+            pull_request(4, "moved-on", "old", "MERGED"),
+        ];
+        let known = vec![is(1, "MERGED"), is(2, "OPEN"), None, is(4, "MERGED")];
+        assert_eq!(ask(false, before).0, known);
+
+        let since = || {
+            vec![
+                pull_request(2, "merged-since", "b", "MERGED"),
+                pull_request(3, "opened-since", "c", "OPEN"),
+                pull_request(4, "moved-on", "old", "MERGED"),
+                pull_request(5, "moved-on", "local", "OPEN"),
+            ]
+        };
+        assert_eq!(ask(false, since()), (known, vec![]));
+        let (states, queries) = ask(true, since());
+        assert_eq!(
+            states,
+            [
+                is(1, "MERGED"),
+                is(2, "MERGED"),
+                is(3, "OPEN"),
+                is(5, "OPEN")
+            ]
+        );
+        assert_eq!(queries.len(), 1);
+        assert_eq!(queries[0].matches(":pullRequests(").count(), 3);
+    }
+
+    #[test]
     fn discovered_pull_requests_warm_shared_branch_head_cache_and_skip_ambiguous_heads() {
         struct Restore(Option<PathBuf>);
         impl Drop for Restore {
@@ -741,11 +845,26 @@ mod tests {
         let ambig_two_val = pull_request(32, "shared-head", "sha-dup", "CLOSED");
         let ambig_one = decode_branch_pull_request(ambig_one_val.clone(), &repo).unwrap();
         let ambig_two = decode_branch_pull_request(ambig_two_val.clone(), &repo).unwrap();
-        let merged = open_pr(41, "done-b", "sha-b", "MERGED");
+        let merged = PullRequest {
+            base_repository: Some(crate::github::GitHubBaseRepository {
+                is_fork: false,
+                default_branch_ref: None,
+            }),
+            ..open_pr(41, "done-b", "sha-b", "MERGED")
+        };
+        // Whoever looks this one up may need to know where it merged.
+        let unplaced = open_pr(42, "done-c", "sha-c", "MERGED");
 
         record_discovered_pull_requests(
             &repo,
-            [&open_rich, &open_sparse, &ambig_one, &ambig_two, &merged],
+            [
+                &open_rich,
+                &open_sparse,
+                &ambig_one,
+                &ambig_two,
+                &merged,
+                &unplaced,
+            ],
             &CancellationToken::new(),
         );
 
@@ -779,5 +898,7 @@ mod tests {
         );
         assert_eq!(forge.queries.lock().unwrap().len(), 1);
         assert_eq!(ambig, vec![BranchPullRequest::Missing]);
+        service.resolve_branch_heads(&repo, &[head("done-c", "sha-c")], &CancellationToken::new());
+        assert_eq!(forge.queries.lock().unwrap().len(), 2);
     }
 }
