@@ -2,8 +2,9 @@
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use rusqlite::{
@@ -14,7 +15,7 @@ use uuid::Uuid;
 use crate::{
     model::TerminalId,
     notifications::{
-        Event, Notice, Target,
+        Event, Evidence, Notice, Target,
         review::{Census, ScanPoint},
     },
 };
@@ -24,6 +25,21 @@ pub(super) const QUERY_BATCH: usize = 512;
 const KEYS_PER_SESSION: i64 = 32;
 const HAS_PREVIEW: &str =
     "CASE WHEN json_valid(event) THEN json_type(event, '$.content') = 'object' ELSE 0 END";
+
+/// How long a notice that no desktop or phone showed is worth telling of after
+/// a restart. The list in the app keeps it either way.
+pub(super) const NEWS: Duration = Duration::from_secs(60 * 60);
+
+/// Whether the notice `id` was recorded recently enough to be [`NEWS`]. Those
+/// of earlier releases don't say when they were, and are not.
+pub(super) fn is_news(id: Uuid) -> bool {
+    id.get_timestamp().is_some_and(|recorded| {
+        let (seconds, nanos) = recorded.to_unix();
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .is_ok_and(|now| now.saturating_sub(Duration::new(seconds, nanos)) <= NEWS)
+    })
+}
 
 mod rollback;
 
@@ -93,8 +109,8 @@ impl From<String> for OpenError {
 }
 
 impl Journal {
-    /// As [`Self::open`] for the broker, which alone writes to it. A reader
-    /// that has the damaged file open goes on reading that one.
+    /// As [`Self::open`] for the broker, which alone writes to it. Who keeps it
+    /// open to read does so with a [`Reader`], which finds the repaired file.
     fn open_or_repair(path: &Path) -> Result<Self, OpenError> {
         crate::host::damaged::open_or_repair(path, |db, _| rollback::count_on(db), Self::open)
     }
@@ -149,6 +165,7 @@ impl Journal {
             CREATE TABLE IF NOT EXISTS owners (session TEXT PRIMARY KEY, window TEXT NOT NULL, ordinal INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS review_requests_seen (identity TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS portal_group_withdrawals (id TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS device_toasts (id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS review_watches (repository TEXT PRIMARY KEY, watched INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS review_notice_points (id TEXT PRIMARY KEY, point TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS review_censuses (repository TEXT NOT NULL, viewer TEXT NOT NULL,
@@ -378,6 +395,22 @@ impl Journal {
         )?;
         stmt.query_map(params![after, through, MAX_SESSIONS], |row| row.get(0))?
             .collect()
+    }
+
+    /// The latest unread notice after `after` that is no longer [`NEWS`], or
+    /// `after`. Only what came later is worth telling of after a restart.
+    pub(super) fn old_through(&mut self, after: i64) -> rusqlite::Result<i64> {
+        let mut stmt = self.0.prepare(
+            "SELECT ordinal, id FROM attention_notices \
+             WHERE acknowledged = 0 AND ordinal > ?1 ORDER BY ordinal DESC",
+        )?;
+        let mut rows = stmt.query([after])?;
+        while let Some(row) = rows.next()? {
+            if !row.get::<_, String>(1)?.parse::<Uuid>().is_ok_and(is_news) {
+                return row.get(0);
+            }
+        }
+        Ok(after)
     }
 
     /// Like [`Self::unread_events_since`], with each notice's ordinal.
@@ -759,7 +792,8 @@ impl Journal {
             remember_owner(&tx, &session, window).map_err(|error| error.to_string())?;
         }
         let notice = Notice {
-            id: Uuid::new_v4(),
+            // Which says when it was recorded.
+            id: Uuid::now_v7(),
             event,
             delivered: suppressed || acknowledged,
             acknowledged,
@@ -999,6 +1033,66 @@ impl Journal {
             .map_err(|error| error.to_string())
     }
 
+    /// Whether any of `sessions` has had a notice of `evidence`, read or not.
+    pub fn has_told(&self, sessions: &[TerminalId], evidence: &Evidence) -> Result<bool, String> {
+        let evidence = serde_json::to_string(evidence).map_err(|error| error.to_string())?;
+        for session in sessions {
+            let told: bool = self
+                .0
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM attention_evidence
+                     WHERE session = ?1 AND evidence = ?2)",
+                    params![session.to_string(), evidence],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            if told {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The toasts of devices' notices that may be on this desktop.
+    pub fn device_toasts(&self) -> Result<BTreeSet<Uuid>, String> {
+        let mut stmt = self
+            .0
+            .prepare("SELECT id FROM device_toasts")
+            .map_err(|error| error.to_string())?;
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .map_err(|error| error.to_string())?
+            .map(|id| {
+                id.map_err(|error| error.to_string())?
+                    .parse()
+                    .map_err(|error: uuid::Error| error.to_string())
+            })
+            .collect()
+    }
+
+    /// Notes the toasts of devices' notices about to be shown, so that a later
+    /// daemon can take them off the desktop.
+    pub fn remember_device_toasts(
+        &mut self,
+        ids: impl IntoIterator<Item = Uuid>,
+    ) -> Result<(), String> {
+        let tx = self.0.transaction().map_err(|error| error.to_string())?;
+        for id in ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO device_toasts(id) VALUES (?1)",
+                [id.to_string()],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        tx.commit().map_err(|error| error.to_string())
+    }
+
+    pub fn forget_device_toast(&mut self, id: Uuid) -> Result<(), String> {
+        self.0
+            .execute("DELETE FROM device_toasts WHERE id = ?1", [id.to_string()])
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
     pub fn acknowledge_sessions(
         &mut self,
         sessions: &std::collections::BTreeSet<crate::model::TerminalId>,
@@ -1207,6 +1301,27 @@ impl Journal {
         }
         prune_owners(&tx).map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())
+    }
+}
+
+/// The journal, kept open only to read it. A repair puts another file in its
+/// place, which is read from then on.
+#[derive(Default)]
+pub(super) struct Reader(Option<((u64, u64), Journal)>);
+
+impl Reader {
+    /// The journal at `path` as it is now.
+    pub(super) fn at(&mut self, path: &Path) -> Result<&mut Journal, String> {
+        // Looked at before the file is opened, so that one put there in
+        // between is opened again the next time.
+        let file = std::fs::metadata(path).map_err(|error| error.to_string())?;
+        let file = (file.dev(), file.ino());
+        // Closed before the next is opened: SQLite names its logs by the path.
+        let open = match self.0.take().filter(|(open, _)| *open == file) {
+            Some(open) => open,
+            None => (file, Journal::open_reader(path)?),
+        };
+        Ok(&mut self.0.insert(open).1)
     }
 }
 

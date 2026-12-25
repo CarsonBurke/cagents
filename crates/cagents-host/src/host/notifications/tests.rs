@@ -3583,3 +3583,143 @@ fn no_run_commit_privacy_and_exact_group_activation_survive_reopen() {
         );
     }
 }
+
+#[test]
+fn a_new_daemon_tells_once_of_what_the_last_one_put_on_no_desktop() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("attention.sqlite3");
+    let mut journal = Journal::open(&path).unwrap();
+    let mut record = |key: &str| {
+        journal
+            .record(attention_event(TerminalId::new(), key), false)
+            .unwrap()
+            .unwrap()
+    };
+    let untold = record("untold");
+    let read_meanwhile = record("read meanwhile");
+    let shown = record("shown");
+    let read = record("read");
+    journal.delivered(shown.id).unwrap();
+    journal.acknowledge(read.id).unwrap();
+    // The daemon is killed here.
+    drop(journal);
+
+    let mut journal = Journal::open(&path).unwrap();
+    let mut snapshot = Snapshot {
+        notices: journal.list().unwrap(),
+        ..Snapshot::default()
+    };
+    let (shared, _receiver) = shared();
+    let shared = Arc::downgrade(&shared);
+    let now = Instant::now();
+    let due = now + presenters::RETURN;
+    let mut catch_up = CatchUp::default();
+    assert_eq!(catch_up.deadline(), None);
+    catch_up.read(&journal, &shared, &mut snapshot, due);
+    assert_eq!(catch_up.deadline(), Some(due));
+    assert_eq!(catch_up.take_due(now), None, "its windows are coming back");
+
+    // One of them showed the person this one, and one is news of this daemon.
+    journal.acknowledge(read_meanwhile.id).unwrap();
+    journal
+        .record(attention_event(TerminalId::new(), "new"), false)
+        .unwrap();
+    snapshot.notices = journal.list().unwrap();
+    let found = catch_up.take_due(due).unwrap();
+    let mut delivery = BTreeMap::new();
+    let mut schedule = batching::Schedule::default();
+    queue_untold(&found, &snapshot, &mut delivery, &mut schedule, due);
+    assert_eq!(
+        delivery
+            .values()
+            .map(|notice| notice.id)
+            .collect::<Vec<_>>(),
+        [untold.id]
+    );
+    assert!(schedule.due(&untold.event.target).is_some());
+
+    // The journal opening again later finds nothing more.
+    catch_up.read(&journal, &shared, &mut snapshot, due);
+    assert_eq!(catch_up.deadline(), None);
+    assert_eq!(catch_up.take_due(due), None);
+}
+
+/// Otherwise the next daemon would tell of it.
+#[tokio::test]
+async fn a_notice_nobody_wants_on_the_desktop_any_more_counts_as_told() {
+    with_deaf_desktop(async |handle, _| {
+        handle.record(attention_event(TerminalId::new(), "finished"));
+        let delivered = || Some(handle.snapshot().notices.first()?.delivered);
+        assert!(!until(delivered).await, "the desktop doesn't answer");
+        handle.reload(Some(Preferences {
+            enabled: false,
+            ..Default::default()
+        }));
+        until(|| delivered().filter(|delivered| *delivered)).await;
+        assert!(!handle.snapshot().notices[0].acknowledged);
+    })
+    .await;
+}
+
+#[test]
+fn what_the_settings_no_longer_allow_leaves_the_desktop_and_stays_unread() {
+    let event = attention_event(TerminalId::new(), "finished");
+    let root = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(&root.path().join("attention.sqlite3")).unwrap();
+    let notice = journal.record(event, false).unwrap().unwrap();
+    journal.delivered(notice.id).unwrap();
+    let snapshot = Snapshot {
+        notices: journal.list().unwrap(),
+        ..Snapshot::default()
+    };
+    let mut policy = Preferences::default();
+    let mut withdrawals = Withdrawals::default();
+    retract_refused(&policy, &snapshot, &mut withdrawals, |_| false);
+    assert!(withdrawals.is_empty());
+    policy.success = false;
+    retract_refused(&policy, &snapshot, &mut withdrawals, |_| false);
+    assert!(withdrawals.contains(&batching::desktop_id(&notice.event.target)));
+    assert!(!journal.list().unwrap()[0].acknowledged);
+}
+
+/// The last daemon ended between the decision and the notice's settlement.
+#[test]
+fn a_request_decided_before_a_restart_leaves_no_unread_notice() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("attention.sqlite3");
+    let mut journal = Journal::open(&path).unwrap();
+    let mut ask = || {
+        let request = Uuid::new_v4();
+        let mut event = attention_event(TerminalId::new(), "");
+        event.evidence = saved_request_evidence(request);
+        (request, journal.record(event, false).unwrap().unwrap())
+    };
+    let (_, decided) = ask();
+    let (waiting, undecided) = ask();
+    drop(journal);
+
+    let mut journal = Journal::open(&path).unwrap();
+    let mut snapshot = Snapshot {
+        notices: journal.list().unwrap(),
+        ..Snapshot::default()
+    };
+    let mut withdrawals = Withdrawals::default();
+    settle_decided_requests(&mut journal, &mut snapshot, &mut withdrawals, |request| {
+        Ok(request == waiting)
+    })
+    .unwrap();
+    assert!(withdrawals.contains(&batching::desktop_id(&decided.event.target)));
+    assert!(!withdrawals.contains(&batching::desktop_id(&undecided.event.target)));
+    let unread = |notices: &[Notice]| {
+        let unread = notices.iter().filter(|notice| !notice.acknowledged);
+        unread.map(|notice| notice.id).collect::<Vec<_>>()
+    };
+    assert_eq!(unread(&snapshot.notices), [undecided.id]);
+    assert_eq!(unread(&journal.list().unwrap()), [undecided.id]);
+
+    // The conversation has gone on in another session since it was told of.
+    let sessions = [TerminalId::new(), undecided.event.source_session.unwrap()];
+    let told = |request| journal.has_told(&sessions, &saved_request_evidence(request));
+    assert_eq!(told(waiting), Ok(true));
+    assert_eq!(told(Uuid::new_v4()), Ok(false));
+}
