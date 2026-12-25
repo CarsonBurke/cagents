@@ -2588,3 +2588,154 @@ fn find_input_debounces_keystrokes_and_flushes_on_clear_or_enter() {
         "remembered"
     );
 }
+
+/// So many messages that hold "needle", more than 16 of which are searched off
+/// the UI thread.
+fn needles(handle: &ClientHandle, count: usize) -> Vec<Arc<chat::Item>> {
+    let snapshot = handle.snapshot();
+    (0..count)
+        .map(|index| {
+            let mut item = (*snapshot.items[0]).clone();
+            item.id = format!("item-{index}");
+            if let ItemContent::Text { text, .. } = &mut item.content {
+                *text = format!("needle {index}");
+            }
+            Arc::new(item)
+        })
+        .collect()
+}
+
+/// A chat with 20 matches for "needle", the newest in "item-19".
+fn searchable() -> (Cagents, Target, Arc<ClientHandle>) {
+    preparation::retirement_barrier();
+    let (mut app, target, handle) = runtime("unrelated");
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.items = needles(&handle, 20);
+    handle.publish_snapshot_for_test(snapshot);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.refresh();
+    preparation::drain_fixture(runtime);
+    (app, target, handle)
+}
+
+/// A wheel over the transcript, which only its widget hears.
+fn wheel_away(app: &mut Cagents, target: Target) {
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.find_navigation.guard().cancel();
+}
+
+/// Someone who scrolls before the search is done reads on where they are, and
+/// what they ask for next starts from there.
+#[test]
+fn a_search_moves_nobody_who_scrolled_since_they_asked() {
+    let (mut app, target, _handle) = searchable();
+    let typed = app.handle_chat_ui(Action::Find(target, "needle".into()));
+    wheel_away(&mut app, target);
+    drop(finish_raw_find_for_test(&mut app, target, typed));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(runtime.find_count(), "20 messages");
+    assert!(!runtime.find_navigation.pending());
+
+    drop(step_for_test(&mut app, target, false));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(runtime.find_count(), "message 1 of 20");
+    assert!(lands_on_for_test(runtime, "item-19"));
+
+    // Arrow keys also take back navigation after scrolling away.
+    wheel_away(&mut app, target);
+    drop(app.handle_chat_ui(Action::FindArrow(target, false)));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(lands_on_for_test(runtime, "item-18"));
+
+    // The next search starts from where they are, not from that match.
+    wheel_away(&mut app, target);
+    let typed = app.handle_chat_ui(Action::Find(target, "needle 1".into()));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(runtime.find_navigation.whole.needs_origin());
+    drop(finish_raw_find_for_test(&mut app, target, typed));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(lands_on_for_test(runtime, "item-19"));
+
+    // Neither does scrolling before Find is opened again hold it back.
+    wheel_away(&mut app, target);
+    drop(app.handle_chat_ui(Action::CloseFind(target)));
+    drop(open_for_test(&mut app, target));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(!runtime.find_navigation.pending());
+    drop(find_for_test(&mut app, target, "needle".into()));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(lands_on_for_test(runtime, "item-19"));
+}
+
+/// A chat hidden before the reader comes to their match brings them there once
+/// it is shown again, unless they had gone elsewhere.
+#[test]
+fn a_chat_shown_again_goes_on_to_the_match_it_was_going_to() {
+    for (resized, scrolled) in [(false, false), (true, false), (false, true)] {
+        let (mut app, target, _handle) = searchable();
+        drop(find_for_test(&mut app, target, "needle".into()));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert!(lands_on_for_test(runtime, "item-19"));
+        if resized {
+            runtime.find_navigation.guard().outdate();
+        }
+        if scrolled {
+            wheel_away(&mut app, target);
+        }
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.set_visible(false).unwrap();
+        assert!(!runtime.find_navigation.pending());
+        runtime.set_visible(true).unwrap();
+        preparation::drain_fixture(runtime);
+        drop(settle_current_find_for_test(&mut app, target));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert_eq!(runtime.find_count(), "message 1 of 20");
+        assert_eq!(lands_on_for_test(runtime, "item-19"), !scrolled);
+    }
+}
+
+/// If the match a scrolled reader left disappears and gives way to its
+/// neighbour, resuming Find still steps cleanly through the neighbour's
+/// matches instead of staying on the vanished row.
+#[test]
+fn a_vanished_match_while_scrolled_keeps_stepping_through_its_neighbour() {
+    let (mut app, target, handle) =
+        asked_before(&["Is a needle this needle?"], "A needle and a needle.");
+    drop(app.open_find(target));
+    drop(find_for_test(&mut app, target, "needle".into()));
+    assert_eq!(
+        come_to(&mut app, target),
+        place("source", 2, Some("1 of 2"))
+    );
+
+    wheel_away(&mut app, target);
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    for item in &mut snapshot.items {
+        if item.id == "source" {
+            let mut updated = (**item).clone();
+            if let ItemContent::Text { text, .. } = &mut updated.content {
+                *text = "No match here.".into();
+            }
+            *item = Arc::new(updated);
+        }
+    }
+    handle.publish_snapshot_for_test(snapshot);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.refresh();
+    preparation::drain_fixture(runtime);
+    drop(settle_current_find_for_test(&mut app, target));
+    assert!(!app.chat_runtime(target).unwrap().find_navigation.pending());
+
+    drop(app.handle_chat_ui(Action::FindEnter(target)));
+    assert_eq!(
+        come_to(&mut app, target),
+        place("question-0", 5, Some("1 of 2"))
+    );
+    press(&mut app, target, &[false]);
+    assert_eq!(
+        come_to(&mut app, target),
+        place("question-0", 17, Some("2 of 2"))
+    );
+}

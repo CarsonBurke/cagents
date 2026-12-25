@@ -526,6 +526,7 @@ fi
 case "$*" in
   # An installer goes on without asking where the command isn't known.
   'daemon settle-interrupted-update --help') exit 2 ;;
+  'update --help') exit 2 ;;
   'daemon inspect-pending-update-recovery --candidate-cli '*)
     [ "$CLI" = new ] && { [ "$#" -eq 4 ] || { [ "$#" -eq 6 ] && [ "$5" = --census ]; }; } || exit 98
     [ "$4" = "$FIXTURE_PREFIX/versions/9.9.9/bin/cagents" ] || exit 98
@@ -950,6 +951,7 @@ esac
             "getconf",
             "gh",
             "gtk-update-icon-cache",
+            "head",
             "id",
             "ln",
             "mkdir",
@@ -963,6 +965,7 @@ esac
             "shasum",
             "sleep",
             "tar",
+            "tr",
             "uname",
             "update-desktop-database",
         ] {

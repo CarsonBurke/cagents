@@ -93,6 +93,11 @@ impl Cagents {
             Action::Page(PageAction::Shown(_, Ok(_)))
                 | Action::Answer(_, PageAction::Shown(_, Ok(_)))
         );
+        let channel_ready = matches!(
+            &action,
+            Action::Page(PageAction::ChannelReady(_))
+                | Action::Answer(_, PageAction::ChannelReady(_))
+        );
         // A page colours its diffs in the window's syntax theme, whichever
         // it was when the page opened.
         let mut effects = self.candidates_ui.set_theme(self.settings.syntax_theme());
@@ -109,8 +114,16 @@ impl Cagents {
             // without a word from the chat.
             self.refresh_candidate_halts();
         }
+        // A late ChannelReady must not pull the person away if the Work pane
+        // is no longer visibly showing Candidates (for example, they switched
+        // layouts or moved to another pane that scrolled Work off-screen).
+        let open_channel_allowed =
+            !channel_ready || (self.work_ui.shows_candidates() && self.work_pane_visible());
         let mut tasks = effects
             .into_iter()
+            .filter(|effect| {
+                open_channel_allowed || !matches!(effect, Effect::Page(PageEffect::OpenChannel(_)))
+            })
             .map(|effect| self.candidates_effect(effect))
             .collect::<Vec<_>>();
         let needs_follow_up = (list_succeeded && self.candidates_ui.list_owed())
@@ -1760,5 +1773,128 @@ mod tests {
         );
 
         assert!(other.pull_requests_card(Path::new("/repo")).is_none());
+    }
+
+    #[test]
+    fn late_channel_ready_does_not_pull_focus_after_leaving_candidate_page() {
+        let setup = || {
+            let (mut app, first_channel, second_channel, _conversation) =
+                crate::app::channel_ui::tests::channel_with_a_conversation();
+            app.settings.candidates_enabled = true;
+            drop(app.select_channel(first_channel));
+            drop(app.open_candidates(None));
+            app.workspace.resize_viewport(1200.0);
+            assert!(app.work_pane_visible());
+            assert!(app.work_ui.shows_candidates());
+
+            let filed = wire::Candidate {
+                id: CandidateId::from(uuid::Uuid::from_u128(77)),
+                title: "Close the seam".into(),
+                description: String::new(),
+                project: "/repo/.git".into(),
+                worktree: "/repo".into(),
+                branch: "fix/seam".into(),
+                base_branch: "refs/heads/main".into(),
+                author: None,
+                created_ms: 100,
+                updated_ms: 100,
+                state: wire::State::Open,
+                channel: None,
+                last_viewed_ms: None,
+                worktree_gone: false,
+                session_ended: false,
+            };
+            let ticket = app.candidates_ui.reading_ticket().expect("a read");
+            drop(app.update_candidates_ui(Action::Listed(
+                ticket,
+                Ok(Some(Listed::new(vec![filed.clone()], Vec::new(), None))),
+            )));
+            drop(app.open_candidates(Some(filed.id)));
+            let visit = app.candidates_ui.page_visit().expect("a page is open");
+            assert_eq!(app.durable.active_channel, Some(first_channel));
+            (app, first_channel, second_channel, filed, visit)
+        };
+
+        // After Back, a late ChannelReady records the channel on the candidate
+        // without switching away from the active channel.
+        let (mut app, first_channel, second_channel, mut filed, visit) = setup();
+        let id = filed.id;
+        filed.channel = Some(second_channel);
+        drop(app.update_candidates_ui(Action::Back));
+        drop(app.update_candidates_ui(Action::Answer(
+            visit,
+            PageAction::ChannelReady(Ok(Box::new(filed))),
+        )));
+        assert_eq!(app.durable.active_channel, Some(first_channel));
+        assert_eq!(
+            app.candidates_ui
+                .candidates()
+                .iter()
+                .find(|c| c.id == id)
+                .and_then(|c| c.channel),
+            Some(second_channel)
+        );
+
+        // Switching the Work pane away from Candidates also suppresses opening
+        // the channel from a late ChannelReady while keeping candidate state fresh.
+        let (mut app, first_channel, second_channel, mut filed, visit) = setup();
+        let id = filed.id;
+        filed.channel = Some(second_channel);
+        drop(app.update_work_ui(crate::work_ui::Action::Layout(
+            crate::work_ui::Layout::Worktrees,
+        )));
+        drop(app.update_candidates_ui(Action::Answer(
+            visit,
+            PageAction::ChannelReady(Ok(Box::new(filed))),
+        )));
+        assert_eq!(app.durable.active_channel, Some(first_channel));
+        assert_eq!(
+            app.candidates_ui
+                .candidates()
+                .iter()
+                .find(|c| c.id == id)
+                .and_then(|c| c.channel),
+            Some(second_channel)
+        );
+
+        // Moving to another channel so the Work pane is off-screen suppresses
+        // pulling the user back when the late ChannelReady arrives.
+        let (mut app, first_channel, second_channel, mut filed, visit) = setup();
+        let id = filed.id;
+        filed.channel = Some(first_channel);
+        drop(app.select_channel(second_channel));
+        assert_eq!(app.durable.active_channel, Some(second_channel));
+        assert!(!app.work_pane_visible());
+        drop(app.update_candidates_ui(Action::Answer(
+            visit,
+            PageAction::ChannelReady(Ok(Box::new(filed))),
+        )));
+        assert_eq!(app.durable.active_channel, Some(second_channel));
+        assert_eq!(
+            app.candidates_ui
+                .candidates()
+                .iter()
+                .find(|c| c.id == id)
+                .and_then(|c| c.channel),
+            Some(first_channel)
+        );
+
+        // Staying on the visible candidate page still opens the channel as expected.
+        let (mut app, _first_channel, second_channel, mut filed, visit) = setup();
+        let id = filed.id;
+        filed.channel = Some(second_channel);
+        drop(app.update_candidates_ui(Action::Answer(
+            visit,
+            PageAction::ChannelReady(Ok(Box::new(filed))),
+        )));
+        assert_eq!(app.durable.active_channel, Some(second_channel));
+        assert_eq!(
+            app.candidates_ui
+                .candidates()
+                .iter()
+                .find(|c| c.id == id)
+                .and_then(|c| c.channel),
+            Some(second_channel)
+        );
     }
 }

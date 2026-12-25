@@ -3,6 +3,7 @@ use super::make_default::DefaultFooter;
 use super::*;
 use iced_accessibility::accesskit::Live;
 
+mod composer_surface;
 mod composer_view;
 mod default_footer;
 mod find_bar;
@@ -1755,6 +1756,8 @@ enum QueueTiming {
     ForSlot,
     /// Another's, held until the agent's account or model takes work again.
     ForAccess,
+    /// Another's, held until the version of cagents that took it is back.
+    ForNewer,
     /// Another's, which lets what the reader has queued go first.
     AfterReader,
     /// Held here until the conversation's provider, which stopped, runs
@@ -1837,6 +1840,10 @@ impl QueueTiming {
                 Some(Icon::Pending),
                 "The agent can't take work now. Sent once it can",
             ),
+            Self::ForNewer => (
+                Some(Icon::Pending),
+                "This, or a message ahead of it, needs a newer version of cagents. It's sent once you update.",
+            ),
             Self::AfterReader => (
                 Some(Icon::Pending),
                 "Sent once the messages you queued have gone",
@@ -1879,6 +1886,7 @@ impl QueueTiming {
             Self::WithUsage => "Waiting for usage",
             Self::ForSlot => "Waiting for an agent slot",
             Self::ForAccess => "Waiting",
+            Self::ForNewer => "Waiting for a cagents update",
             Self::AfterReader => "After your messages",
             Self::OnceRunning => "Once the agent runs again",
             Self::Held | Self::Check => "Waiting for you",
@@ -1906,6 +1914,7 @@ impl QueueTiming {
             | Self::WithUsage
             | Self::ForSlot
             | Self::ForAccess
+            | Self::ForNewer
             | Self::AfterReader
             | Self::OnceRunning
             | Self::Held
@@ -3616,6 +3625,11 @@ impl Cagents {
             // begun the first start: its draft is fixed until it goes, and
             // the message says what it waits on.
             ViewTransition::FirstStart
+        } else if self.chat_rejoins_quietly(card) {
+            ViewTransition::Idle
+        } else if self.waits_for_chat_return(card) {
+            // One thing to read, whether or not an attempt is out right now.
+            ViewTransition::Connecting
         } else {
             self.chat_view_transition(card)
         }
@@ -3721,8 +3735,18 @@ impl Cagents {
                 "A new chat is starting with your message. Send it once it is ready."
                     .into()
             }
-            ViewTransition::Closing => {
+            // Closing a chat that couldn't open discards what was written, as
+            // the reader confirmed, and one its provider never named can't be
+            // opened again.
+            ViewTransition::Closing
+                if self.blocked_draft_discard(card).is_some()
+                    || runtime.return_session().launch.session_id.is_none() =>
+            {
                 "This chat is closing, so it can't take messages.".into()
+            }
+            ViewTransition::Closing => {
+                "This chat is closing, so it can't take messages. Your message is kept for when you open it again."
+                    .into()
             }
             ViewTransition::SessionChange => {
                 "This chat is being updated. Try sending in a moment; your message is kept."

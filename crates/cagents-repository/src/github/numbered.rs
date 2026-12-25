@@ -242,9 +242,10 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 .iter()
                 .map(|&index| numbers[index])
                 .collect::<Vec<_>>();
+            // Before asking: a change made meanwhile may not be in the answer.
+            let recorded_at = polling::now();
             match self.numbered_batch(repository, &batch_numbers, checks, timeout, cancellation) {
                 Ok(found) => {
-                    let recorded_at = polling::now();
                     for (&index, answer) in batch.iter().zip(found) {
                         if let Some((_, credential)) = &shared_ctx {
                             let cached_entry = match &answer {

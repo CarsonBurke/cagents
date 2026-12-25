@@ -17,6 +17,7 @@ use crate::terminal_ipc::RemovedAccount;
 use crate::update::in_flight::ResumePoint;
 use base64::Engine as _;
 use cagents_ui_composer::{admission as draft_input, history::message_key};
+use cagents_window_store::CarriedBarrier;
 use cosmic::widget::text_editor;
 use std::collections::VecDeque;
 use std::sync::{
@@ -146,13 +147,14 @@ use draft_images::TrayPlace;
 mod ask_about_lines;
 mod ask_about_pull_request;
 mod asked_steps;
-mod attachment_inserts;
+pub(in crate::app) mod attachment_inserts;
 mod auth_recovery;
 mod background_close;
 pub(in crate::app) use background_close::shares_conversation;
 mod agents;
 #[cfg(test)]
 pub(in crate::app) mod blocked_recovery_tests;
+pub(in crate::app) mod carried_look;
 mod changes;
 pub(in crate::app) use changes::Follow as FollowChanges;
 mod close_refusal;
@@ -177,9 +179,15 @@ mod test_helpers;
 use configured_model::ConfiguredModel;
 pub use draft_permissions::DraftPermissionReading;
 use draft_permissions::*;
+#[cfg(test)]
+pub(super) use kept_draft::tests as kept_draft_tests;
+#[cfg(test)]
+pub(super) use new_chat_scope_tests::add_project;
 use pull_request_labels::LabelSources;
 #[cfg(test)]
 pub(super) use test_helpers::*;
+#[cfg(test)]
+pub(super) use unsent_answers::tests::begin as begin_answers;
 mod continue_on;
 mod cut_off;
 mod disclosure;
@@ -219,10 +227,11 @@ mod own_messages;
 pub(in crate::app) use own_messages::own_message_key;
 use own_messages::own_message_modifiers;
 mod page_previews;
+pub(in crate::app) mod pasted_picture;
 mod pending_admission;
 #[cfg(test)]
 pub(in crate::app) use pending_admission::RETAINED_COPY_TITLE;
-pub(in crate::app) use pending_admission::same_conversation;
+pub(in crate::app) use pending_admission::{DraftOffsets, same_conversation};
 mod permissions;
 mod plan_changes;
 mod preparation;
@@ -573,8 +582,10 @@ mod draft_start;
 mod lifecycle;
 mod runtime;
 mod unsent_answers;
+mod unsent_in_pane;
 use account_routing::MenuKey;
 pub use action::{Action, AnswerContext, AnswerSubmission, CapacityRouteOutcome};
+pub(in crate::app) use unsent_in_pane::UnsentInPane;
 
 /// Why the daemon does not host a pane's conversation yet; see
 /// [`Cagents::chat_unhosted`].
@@ -1235,8 +1246,8 @@ pub(super) struct State {
     drafts: HashMap<CardId, String>,
     draft_attachments: HashMap<CardId, Vec<Attachment>>,
     /// Attachments a device didn't receive, of cards whose chat runtime has
-    /// been dropped, until the next one opens. They last as long as the
-    /// window: what they were made from is on this computer.
+    /// been dropped, until the next one opens. What they were made from is on
+    /// this computer, so only this window can still send them.
     unsent_attachments: HashMap<CardId, attachment_inserts::Unsent>,
     /// Those of closed chats, for as long as `kept_chat_drafts` keeps a draft
     /// under the same card that says so.
@@ -1349,6 +1360,10 @@ pub(super) struct State {
     /// on it, so further quotes and questions for that pull request return to
     /// the same chat while it stays open and accepts messages.
     pull_request_chats: HashMap<ask_about_pull_request::PullRequestChatKey, CardId>,
+    /// Saved conversation to resume the ordinary way when an attach to an
+    /// open agent whose unconfirmed pane was closed finds that the same
+    /// background service no longer hosts that chat.
+    agent_attach_fallbacks: HashMap<Target, crate::persistence::SavedConversation>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -1435,6 +1450,7 @@ impl Default for State {
             filed_turn: filed_turn::State::default(),
             session_links_sought: HashSet::new(),
             pull_request_chats: HashMap::new(),
+            agent_attach_fallbacks: HashMap::new(),
         }
     }
 }
@@ -1514,6 +1530,7 @@ impl State {
             start_first,
             choosing_continue,
             pull_request_chats,
+            agent_attach_fallbacks,
             // Handled by `chat_forget`, `forget_saved_chat_draft`, and the
             // phase/abandonment transition in `chat_discard`:
             phases: _,
@@ -1605,6 +1622,7 @@ impl State {
         start_first.remove(&card);
         choosing_continue.remove(&card);
         pull_request_chats.retain(|_, remembered| *remembered != card);
+        agent_attach_fallbacks.retain(|target, _| target.card != card);
     }
 
     #[cfg(test)]
@@ -3636,18 +3654,24 @@ const HELD_NOT_SAVED: &str = "What was waiting couldn't be saved first, so it wa
 /// Said of a message that waited for the same save without carrying them.
 const MESSAGE_NOT_SAVED: &str = "Your message couldn't be saved first, so it wasn't sent. It's back in the composer. Send it again to send it anyway.";
 
+/// How long a command waits for what the window carries to say so. That takes
+/// a moment unless the disk hangs, and then the window's store has as little.
+const CARRIED_PATIENCE: Duration = Duration::from_millis(500);
+
 /// Sends `dispatch` to the conversation `handle` reaches, off the UI
 /// thread, and answers with its outcome. Without one, it is answered as not
 /// sent. A message goes under its key, so that the daemon can be asked what
 /// became of it. Commands reach the conversation in the order this is called:
 /// Stop goes ahead of a message's answer, never of the message. One with a
 /// save to wait for goes only once that has landed, and is otherwise answered
-/// as not sent.
+/// as not sent. Each goes once what is `carried` has it on its way, so that a
+/// window opened after a kill knows to ask for it.
 fn run_chat_command(
     target: Target,
     dispatch: commands::Dispatch,
     handle: Option<Arc<ClientHandle>>,
     saved: Option<GoingSave>,
+    carried: Option<CarriedBarrier>,
 ) -> Task<Message> {
     let commands::Dispatch {
         id,
@@ -3670,6 +3694,13 @@ fn run_chat_command(
                 tokio::task::spawn_blocking(move || {
                     if let Some(saved) = saved {
                         saved.landed()?;
+                    }
+                    // A Stop changes nothing that is written, and is urgent.
+                    if !matches!(command, Command::Interrupt)
+                        && let Some(carried) = carried
+                        && !carried.flush(CARRIED_PATIENCE)
+                    {
+                        tracing::warn!("sending without what the window carries on disk");
                     }
                     match saw {
                         Some(seen) => handle.stop_from(place, seen),
@@ -4531,8 +4562,10 @@ pub(super) struct Runtime {
     /// Whether each subagent status counts has a row in the transcript, for
     /// the snapshot and grouping it was read from.
     helper_rows: std::cell::RefCell<Option<(std::sync::Weak<Snapshot>, revised::Stamp, bool)>>,
-    /// The user action awaiting an exact idle resume of a silently parked chat.
-    idle_resume: Option<(Target, IdleResumeAction)>,
+    /// The user action awaiting an exact idle resume of a silently parked chat,
+    /// or this chat's next connection, with the start it waits for. `None` is
+    /// whichever start brings back a chat that reconnects quietly.
+    idle_resume: Option<(Option<Target>, IdleResumeAction)>,
     /// The first message of a draft, while its conversation starts.
     queued: Option<Queued>,
     /// Messages held here for the next turn, oldest first.
@@ -5083,7 +5116,7 @@ const FORK_BACK_CONTROL: &str = "chat-fork-back";
 /// The permission mode in which a provider plans before it changes anything.
 pub(super) const PLAN_MODE: &str = chat::permission_mode::PLAN;
 /// Closing the window, or installing an update, would lose what a chat's
-/// device never received, which nothing saves.
+/// device never received, where nothing carries it to the next process.
 const UNSENT_ATTACHMENT_BLOCKER: &str =
     "An attachment hasn't reached its chat's device. Retry or discard it in that chat first.";
 /// The same of a chat without a connection, whose pane offers neither.
