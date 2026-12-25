@@ -4,6 +4,7 @@
 //! `Update::AccountUsage`, `Update::AgentAddresses`, `Update::ActiveModel`,
 //! `Update::Schedule`, `Update::BackgroundCommands`, `Update::Latest`,
 //! `Update::SideAnswer`, `Update::RecordChanged`, `Update::TurnStarted`, `Update::PromptAvailable`, `Update::FailureChanged`, `Update::QueueEnded`,
+//! `Update::LeftToDo`, `Update::ForkMade`,
 //! `Update::ConversationNameChanged`, `Update::Attention`,
 //! `Update::AttentionContext`) and interactive chat RPCs (`ChatRead`,
 //! `ChatCommand`, `ChatDeliver`, `ChatVisibility`, `ChatAcknowledge`,
@@ -58,6 +59,13 @@ pub(in crate::host) struct ChatStream {
     /// Whether this attachment has already queued a `provider_ended` update
     /// for its confirmed provider exit or retirement.
     pub(in crate::host) provider_end_noted: bool,
+    /// Whether this daemon knows which permission mode the person last chose:
+    /// it opened the process, or has read the mode since. An earlier daemon
+    /// can have opened it and kept nothing of that.
+    pub(in crate::host) mode_known: bool,
+    /// Whether its process began the conversation, in a permission mode that
+    /// is still to be noted.
+    pub(in crate::host) starts_unnoted: bool,
 }
 
 impl ChatStream {
@@ -79,6 +87,8 @@ impl ChatStream {
             returning_terminal: false,
             returning_to: None,
             provider_end_noted: false,
+            mode_known: false,
+            starts_unnoted: false,
         }
     }
 

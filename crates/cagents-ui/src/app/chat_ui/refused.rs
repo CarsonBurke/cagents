@@ -185,11 +185,13 @@ impl Runtime {
     /// `error`, which leaves the chat set as it was.
     pub(super) fn choice_refused(&self, choice: &commands::Choice, error: &str) -> String {
         let what = match choice {
-            // Chosen while the chat rested, refused as a turn had begun.
-            commands::Choice::PermissionMode(_) if self.permission_change_waits_for_turn() => {
-                return self.permission_change_turn_refusal();
+            commands::Choice::PermissionMode(mode) => {
+                // Chosen while the chat rested, refused as a turn had begun.
+                if let Some(refusal) = self.permission_mode_refusal(mode) {
+                    return refusal;
+                }
+                "the permissions"
             }
-            commands::Choice::PermissionMode(_) => "the permissions",
             commands::Choice::Model { .. } => "the model",
         };
         let plain = chat::failure::internal_failure(self.session.launch.provider, error);
@@ -387,6 +389,8 @@ impl Cagents {
     /// Ends what waits for the start `attempted` to bring its chat's provider
     /// up, now that it won't, and says what that came to.
     pub(super) fn end_idle_resume(&mut self, attempted: Target) {
+        // Another start may be under way already, which the queue waits for.
+        let connecting = self.chat_opens_to_page(attempted.card);
         let runtime = match self.cards.get_mut(&attempted.card) {
             Some(CardRuntime::Chat(runtime)) => Some(runtime),
             _ => self.chat_ui.parked.get_mut(&attempted.card),
@@ -395,7 +399,14 @@ impl Cagents {
             return;
         };
         let target = runtime.target;
-        if let Some(pending) = runtime.take_idle_resume(attempted) {
+        let returned = !connecting && runtime.return_unconnected_followups();
+        let pending = runtime.take_idle_resume(attempted).or_else(|| {
+            returned.then_some(IdleResumeAction::Submit {
+                revision: runtime.revision,
+                mode: PromptMode::Send,
+            })
+        });
+        if let Some(pending) = pending {
             self.say_wake_refused(target, &pending);
         }
     }

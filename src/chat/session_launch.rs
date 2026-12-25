@@ -195,9 +195,7 @@ pub fn claude_configured_default_mode(recipe: &LaunchRecipe) -> Option<String> {
 /// [`claude_configured_default_mode`] leaves to Claude Code.
 #[cfg(feature = "host")]
 pub fn claude_own_default_mode(recipe: &LaunchRecipe) -> Option<String> {
-    if crate::device::is_remote()
-        || launch_variable(recipe, "CLAUDE_CODE_PERMISSION_MODE").is_some()
-    {
+    if crate::device::is_remote() || claude_environment_names_mode(recipe) {
         return None;
     }
     managed_permission::claude_configured_mode(recipe, || {
@@ -206,6 +204,13 @@ pub fn claude_own_default_mode(recipe: &LaunchRecipe) -> Option<String> {
         let (_, root) = claude_launch_homes(recipe)?;
         claude_account_default_mode(&root, homes.as_ref(), system_home.as_deref())
     })
+}
+
+/// Whether the environment of `recipe` names Claude Code's permission mode,
+/// which comes before the one of any settings file.
+#[cfg(feature = "host")]
+pub fn claude_environment_names_mode(recipe: &LaunchRecipe) -> bool {
+    launch_variable(recipe, "CLAUDE_CODE_PERMISSION_MODE").is_some()
 }
 
 /// The `permissions.defaultMode` a Claude CLI reads itself under `recipe`:

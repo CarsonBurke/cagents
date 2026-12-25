@@ -91,6 +91,27 @@ impl Cagents {
             .collect()
     }
 
+    /// Writes `card`'s current editor place to
+    /// [`WorkspaceState::repository_navigation`] when it moved, and schedules
+    /// a snapshot save so the next [`Self::carry_changes`] carries it at once.
+    pub(super) fn note_editor_place(&mut self, card: CardId) -> Task<Message> {
+        let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
+            return Task::none();
+        };
+        let navigation = runtime.navigation();
+        if self.durable.repository_navigation.get(&card) == navigation.as_ref() {
+            return Task::none();
+        }
+        let saved = &mut Arc::make_mut(&mut self.durable).repository_navigation;
+        if let Some(navigation) = navigation {
+            saved.insert(card, navigation);
+        } else {
+            saved.remove(&card);
+        }
+        // No view reads where an editor is.
+        self.save_snapshot_soon()
+    }
+
     pub(super) fn update_repository(&mut self, action: RepositoryAction) -> Handled {
         // An update takes the window with its unsaved text kept, and would
         // have to wait for a save. This one is due again after it, if the
@@ -218,6 +239,7 @@ impl Cagents {
             .as_ref()
             .map(|close| close.card);
         let holds_keyboard = self.card_holds_keyboard(card);
+        let measures = action.measures_comments();
         let task = match self.cards.get_mut(&card) {
             Some(CardRuntime::Repository(runtime)) => runtime
                 .update(action)
@@ -241,10 +263,10 @@ impl Cagents {
                     .map(cosmic::Action::App);
                 // Someone typing in another pane, a web page included, goes
                 // on there.
-                if holds_keyboard {
-                    Task::batch([updated, read])
-                } else {
-                    updated
+                match (holds_keyboard, measures) {
+                    (true, true) => updated.chain(read),
+                    (true, false) => Task::batch([updated, read]),
+                    (false, _) => updated,
                 }
             }
             _ => Task::none(),
@@ -344,23 +366,12 @@ impl Cagents {
             // the previous file back.
             self.persist();
         }
-        if let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) {
-            let settled = !runtime.blocks_navigation();
-            let navigation = runtime.navigation();
-            let stored = self.durable.repository_navigation.get(&card);
-            if stored != navigation.as_ref() {
-                let saved = &mut Arc::make_mut(&mut self.durable).repository_navigation;
-                if let Some(navigation) = navigation {
-                    saved.insert(card, navigation);
-                } else {
-                    saved.remove(&card);
-                }
-                // No view reads where an editor is.
-                tasks.push(self.save_snapshot_soon());
-            }
-            if settled {
-                tasks.push(self.reconcile_released_editor_placement(card));
-            }
+        tasks.push(self.note_editor_place(card));
+        if matches!(
+            self.cards.get(&card),
+            Some(CardRuntime::Repository(runtime)) if !runtime.blocks_navigation()
+        ) {
+            tasks.push(self.reconcile_released_editor_placement(card));
         }
         self.refresh_retained_editor_change(card);
         // A queued refresh discards this result and advances the list

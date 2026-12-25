@@ -15,10 +15,19 @@ fn open(
     turns: &[Value],
 ) {
     let initialize = replay.initialize();
-    let attach = replay.receive(reply(
+    let mut attach = replay.receive(reply(
         request(&initialize, "method", "initialize"),
         json!({"userAgent":"codex fixture", "codexHome":directory}),
     ));
+    if method == "thread/resume" {
+        for (asked, answer) in [
+            ("thread/goal/get", json!({"goal":null})),
+            ("config/read", json!({"config":{}, "layers":[]})),
+        ] {
+            let answered = replay.receive(reply(request(&attach, "method", asked), answer));
+            attach.extend(answered);
+        }
+    }
     let running = turns.iter().any(|turn| turn["status"] == "inProgress");
     let mut thread = json!({"id":SESSION, "canAcceptDirectInput":true,
         "status":{"type":if running { "active" } else { "idle" }}});

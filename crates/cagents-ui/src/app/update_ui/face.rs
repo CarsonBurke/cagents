@@ -1,8 +1,9 @@
 //! The one button, and the few words, of an update that the background service
 //! carries out by itself; see [`crate::update::face`].
 //!
-//! The window shows what this computer's service says and decides nothing: it
-//! neither looks for versions nor asks anybody anything.
+//! The window shows what this computer's service says and decides nothing. It
+//! looks for a version only when the person asks for that, having told cagents
+//! not to look by itself.
 
 use super::*;
 use crate::{
@@ -10,7 +11,7 @@ use crate::{
     terminal_ipc::named::StartUpdateRequest,
     update::{
         direct::Answer,
-        face::{Question, Status},
+        face::{Question, Status, precedes},
     },
 };
 
@@ -56,6 +57,13 @@ impl Face {
             });
         }
     }
+}
+
+/// Whether a service that belongs to this window's version gets new versions
+/// itself. A build from source and a system package have none to get, and on a
+/// Mac the person runs the installer.
+pub(super) fn service_gets_versions() -> bool {
+    cfg!(target_os = "linux") && crate::install::Install::of_running().is_ok()
 }
 
 /// Asks this computer's service for as long as the window is open, whichever
@@ -324,13 +332,49 @@ impl Cagents {
         Some(crate::interaction::tooltip(control, hint))
     }
 
+    /// Whether the service gets new versions and starts them, so that this
+    /// window has none to offer. One older than that doesn't say where updates
+    /// stand.
+    pub(super) fn service_updates(&self) -> bool {
+        self.update_ui.service_gets_versions && self.update_ui.face.status.is_some()
+    }
+
+    /// Whether this window looks for releases without being asked.
+    pub(super) fn checks_by_itself(&self) -> bool {
+        self.settings.check_for_updates && !self.service_updates()
+    }
+
     /// Where updates stand, for About, once the service has something to say.
-    pub(super) fn face_summary(&self) -> Option<UpdateFace> {
+    /// `looked` and `check` are what this window found when it was asked to
+    /// look, and the button that asks it.
+    pub(super) fn face_summary(
+        &self,
+        looked: &str,
+        check: Option<&'static str>,
+    ) -> Option<UpdateFace> {
         let status = self.update_ui.face.status.as_ref()?;
         let button = self.update_ui.face.button();
-        (status.speaks() || button.is_some()).then(|| UpdateFace {
+        let serves = self.service_updates();
+        if !(serves || status.speaks() || button.is_some()) {
+            return None;
+        }
+        // The service doesn't look by itself then, so the person does it here.
+        let by_hand = serves
+            && !self.settings.check_for_updates
+            && button.is_none()
+            && status.here.preparing.is_none()
+            && status.here.trouble.is_none();
+        let found = match &self.update_ui.result {
+            Some(UpdateState::Available { release }) if by_hand => Some(release),
+            _ => None,
+        };
+        // A window can stay open while the service goes on to what it found.
+        let runs = found.is_some_and(|it| !precedes(&status.here.running, &it.version));
+        let found = found.filter(|_| !runs);
+        Some(UpdateFace {
             stands: match &button {
                 Some(going @ (Button::Updating { .. } | Button::GoingBack { .. })) => going.label(),
+                None if by_hand && !runs => looked.to_owned(),
                 Some(Button::Update { .. }) | None => status.stands(),
             },
             back: match &button {
@@ -339,9 +383,13 @@ impl Cagents {
             },
             offer: match button {
                 Some(Button::Update { version }) => Some(version),
-                _ => None,
+                _ => found.map(|release| release.version.clone()),
             },
-            notes: status.offer.as_ref().and_then(|offer| offer.notes.clone()),
+            check: check.filter(|_| by_hand && found.is_none()),
+            notes: match found {
+                Some(release) => Some(release.url.clone()),
+                None => status.offer.as_ref().and_then(|offer| offer.notes.clone()),
+            },
             computers: status.exceptions(),
         })
     }

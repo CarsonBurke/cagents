@@ -91,6 +91,12 @@ pub fn save_facts_in_this_test() {
     saved::IN_THIS_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether a server that answered a request with `error` answers it the same
+/// however often it is asked. Any other error can hold only for now.
+fn refuses_for_good(error: &Value) -> bool {
+    matches!(error["code"].as_i64(), Some(-32602..=-32600))
+}
+
 /// The stops updates made, which their providers record as they would the
 /// person's own.
 fn turns_stopped_by_updates() -> HashSet<String> {
@@ -1029,6 +1035,7 @@ pub enum StoppedContinuity {
     None,
     Claude(claude::ResumeSettings),
     Antigravity(acp::antigravity::StartupPermissionPolicy),
+    Codex(codex::ThreadPolicy),
 }
 
 impl StoppedContinuity {
@@ -1042,6 +1049,13 @@ impl StoppedContinuity {
     pub fn antigravity_policy(&self) -> Option<acp::antigravity::StartupPermissionPolicy> {
         match self {
             Self::Antigravity(policy) => Some(policy.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn codex_policy(&self) -> Option<codex::ThreadPolicy> {
+        match self {
+            Self::Codex(policy) => Some(policy.clone()),
             _ => None,
         }
     }
@@ -1076,10 +1090,23 @@ pub trait Adapter: Send {
         ProviderMetadata::None
     }
 
+    /// Whether the provider runs the conversation, and doesn't only show what
+    /// is saved of it.
+    fn thread_loaded(&self) -> bool {
+        true
+    }
+
     /// Provider-specific continuity evidence captured when the local actor
     /// stops.
     fn stopped_continuity(&self) -> StoppedContinuity {
         StoppedContinuity::None
+    }
+
+    /// Whether the mode the provider last reported is the one the person last
+    /// chose. False while a choice waits or is unanswered: a provider that
+    /// stops then must not be started again in the mode it had before.
+    fn permission_mode_settled(&self) -> bool {
+        true
     }
 
     /// The permission mode the person last chose, where the provider hasn't
@@ -1157,6 +1184,35 @@ pub trait Adapter: Send {
     fn mode_pending(&self) -> bool {
         false
     }
+    /// The process is gone. What to show where a mode it had taken only waited
+    /// for a turn in the one before to end, or was still to follow that.
+    fn settle_mode_at_exit(&mut self) -> Vec<Event> {
+        Vec::new()
+    }
+    /// The conversation is to have `mode`, which this process is still to be
+    /// given. So nothing goes on there by itself before that. Said before the
+    /// adapter is initialized.
+    fn await_permission_mode(&mut self, _mode: &str) {}
+    /// An agent or an automation started the conversation, in `mode` where one
+    /// was named. That is no more than its starter had then. Said before the
+    /// adapter is initialized.
+    fn started_by_agent(&mut self, _mode: Option<&str>) {}
+    /// Nobody chose the mode just [awaited](Self::await_permission_mode): only
+    /// the provider's own record of the conversation names it. So nothing is
+    /// refused for want of it, unless the thread allows more than it was opened
+    /// with.
+    fn awaited_mode_is_recorded(&mut self) {}
+    /// The conversation is to have no more than the mode just
+    /// [awaited](Self::await_permission_mode). So nothing waits for it where the
+    /// thread opens with less.
+    fn awaited_mode_is_most(&mut self) {}
+    /// The conversation had `mode` under the account it leaves, and this
+    /// process isn't given it, since nobody is known to have chosen it. Said
+    /// before the adapter is initialized.
+    fn left_permission_mode(&mut self, _mode: &str) {}
+    /// The conversation's last process left this to finish, as its
+    /// [`Event::LeftToDo`] said. Also said before the adapter is initialized.
+    fn take_over(&mut self, _left: &str) {}
     /// What such a mode waits for, and what the person can do about it, where
     /// that can take long: a sentence that goes on with what it then allows.
     fn mode_wait(&self) -> Option<String> {
@@ -1287,6 +1343,12 @@ pub trait Adapter: Send {
     /// counts it delivered. Providers that hold a steer in the person's queue
     /// until they admit it keep the courier waiting for the turn to end.
     fn courier_steers(&self) -> bool {
+        false
+    }
+    /// Whether the provider takes the courier's messages into its running
+    /// turns at all, whatever stands in the way at this moment. While it
+    /// does, a message waits for the turn instead of for its end.
+    fn takes_courier_steers(&self) -> bool {
         false
     }
     /// Starts a turn with the courier's `command`, a [`Command::Prompt`]

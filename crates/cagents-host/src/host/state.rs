@@ -754,6 +754,32 @@ impl StartupCustody {
         self.ids.contains(id)
     }
 
+    /// Whether `id` is held individually after its own restore failed.
+    pub(super) fn holds_original(&self, id: &TerminalId) -> bool {
+        self.held.contains_key(id)
+    }
+
+    /// Whether `id` is the console or paired terminal of a held agent whose
+    /// provider still runs in its helper.
+    pub(super) fn holds_agent_terminal(&self, id: &TerminalId) -> bool {
+        self.agents.contains_key(id)
+            || self.agents.values().any(|held| {
+                held.sources.iter().any(|source| {
+                    source.id == *id
+                        || source
+                            .terminal
+                            .as_ref()
+                            .is_some_and(|terminal| terminal.id == *id)
+                })
+            })
+    }
+
+    /// Whether startup custody, an individual original hold, or a held agent
+    /// protects `id` from automatic retirement or pane deletion.
+    pub(super) fn protects_terminal(&self, id: &TerminalId) -> bool {
+        self.contains(id) || self.holds_original(id) || self.holds_agent_terminal(id)
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.ids.is_empty()
     }

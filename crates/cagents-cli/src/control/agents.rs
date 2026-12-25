@@ -777,9 +777,10 @@ trait WaitAgents {
 impl WaitAgents for ControlClient {
     /// Polls the targets until all of them, or with `any` the first, settle or ask
     /// for input, or `timeout` passes. With `messages`, a message left for the
-    /// caller also ends the wait, and is read: a session waiting here is busy,
-    /// so no message would otherwise reach it until its runs finish. The wait
-    /// goes on with the daemon that takes over when this one is replaced.
+    /// caller also ends the wait, and is read: a session waiting here is in the
+    /// middle of a step, so no message would otherwise reach it until the wait
+    /// is over. The wait goes on with the daemon that takes over when this one
+    /// is replaced.
     fn wait_agents(
         &mut self,
         authority: Authority,

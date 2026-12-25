@@ -197,7 +197,8 @@ fn serve_until(
             "initialize" => json!({"userAgent":"codex/0.166.0","codexHome":home}),
             "thread/resume" => json!({"thread":thread,"model":"fixture-model"}),
             // The adapter reads Codex's effective configuration for where it compacts.
-            "config/read" => json!({"config":{}}),
+            "config/read" => json!({"config":{},"layers":[]}),
+            "thread/goal/get" => json!({"goal":null}),
             "model/list" | "skills/list" => json!({"data":[]}),
             "thread/queue/list"
             | "thread/backgroundTerminals/list"

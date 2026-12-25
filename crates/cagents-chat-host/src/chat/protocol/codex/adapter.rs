@@ -2,8 +2,8 @@ use super::*;
 
 impl Adapter for Codex {
     fn trust_project(&mut self, trust: crate::project_trust::CodexTrust) {
-        // What the launch chose stands, except where it would let the chat do
-        // what the project forbids. A resumed thread keeps its own.
+        // What the launch names stands, except where the project's limits come
+        // first. A resumed thread keeps its own.
         for (setting, value) in &trust.modes {
             if self.start.get(*setting).is_none() {
                 self.start[*setting] = (*value).into();
@@ -37,6 +37,22 @@ impl Adapter for Codex {
         super::super::ProviderMetadata::Codex { idle_policy }
     }
 
+    fn thread_loaded(&self) -> bool {
+        !self.unloaded
+    }
+
+    fn stopped_continuity(&self) -> super::super::StoppedContinuity {
+        self.confirmed_policy
+            .stopped(self.goal_stop_unanswered())
+            // The next server isn't to be asked for settings that aren't the
+            // chat's.
+            .filter(|_| self.unconfirmed.is_none())
+            .map_or(
+                super::super::StoppedContinuity::None,
+                super::super::StoppedContinuity::Codex,
+            )
+    }
+
     fn unanswered_permission_mode(&self) -> Option<String> {
         let asked = self
             .pending
@@ -47,11 +63,17 @@ impl Adapter for Codex {
             })
             // The IDs count up.
             .max_by_key(|(id, _)| (id.len(), *id))
-            .map(|(_, mode)| mode);
-        asked
-            .or(self.mode_unreported.as_ref().map(|(mode, _)| mode))
-            .filter(|mode| self.permission_mode.as_ref() != Some(*mode))
-            .cloned()
+            .map(|(_, mode)| mode.as_str());
+        // The newest first, which can have yet to be asked for. One reported is
+        // shown only once no turn runs in the mode before.
+        self.switch
+            .as_ref()
+            .map(mode_switch::Switch::mode)
+            .or(asked)
+            .or(self.mode_unreported.as_ref().map(|(mode, _)| mode.as_str()))
+            .or(self.reported_mode())
+            .filter(|mode| self.permission_mode.as_deref() != Some(*mode))
+            .map(str::to_owned)
     }
 
     fn queue_pending(&self) -> bool {
@@ -73,6 +95,7 @@ impl Adapter for Codex {
     fn can_reopen_after_idle_retirement(&self) -> bool {
         self.idle_retirement.goal_finished
             && !self.idle_retirement.changed_settings
+            && self.unconfirmed.is_none()
             && self.idle_retirement.policy_confirmed()
             && !self.selection_dirty
             && self.queue_available
@@ -83,13 +106,37 @@ impl Adapter for Codex {
     }
 
     fn mode_pending(&self) -> bool {
-        self.pending
-            .values()
-            .any(|pending| matches!(pending, Pending::PermissionMode { .. }))
-            || self
-                .mode_unreported
-                .as_ref()
-                .is_some_and(|(_, taken)| taken.elapsed() < MODE_REPORT_WAIT)
+        self.switch.is_some() || self.earlier_mode_pending() || self.mode_settles()
+    }
+
+    fn settle_mode_at_exit(&mut self) -> Vec<Event> {
+        self.settle_at_exit()
+    }
+
+    fn await_permission_mode(&mut self, mode: &str) {
+        self.awaited_mode = Some(mode.to_owned());
+        self.awaited_is_most = false;
+    }
+
+    fn awaited_mode_is_recorded(&mut self) {
+        self.recorded = self.awaited_mode.clone().map(mode_switch::Recorded::new);
+    }
+
+    fn awaited_mode_is_most(&mut self) {
+        self.awaited_is_most = self.awaited_mode.is_some();
+    }
+
+    fn left_permission_mode(&mut self, mode: &str) {
+        self.mode_left = Some(mode.to_owned());
+    }
+
+    fn take_over(&mut self, left: &str) {
+        self.take_over_left(left);
+    }
+
+    fn started_by_agent(&mut self, mode: Option<&str>) {
+        self.by_agent = true;
+        self.launch_mode = resume_settings::narrower(self.launch_mode.as_deref(), mode);
     }
 
     fn inspect_idle_retirement(&mut self) -> Result<Option<Step>, String> {
@@ -290,11 +337,35 @@ impl Adapter for Codex {
     }
 
     fn outcome_deadline(&self) -> Option<std::time::Instant> {
-        self.goal_stop_deadline()
+        let stop = self.goal_stop_deadline();
+        self.switch_deadline()
+            .into_iter()
+            .chain(self.quiet_deadline())
+            .chain(self.fork_deadline())
+            .chain(self.left_goal_deadline())
+            .chain(stop)
+            .min()
     }
 
     fn expire_outcome(&mut self, now: std::time::Instant) -> Option<Step> {
-        self.give_up_goal_stop(now)
+        let settled = self
+            .give_up_goal_stop(now)
+            .or_else(|| self.give_up_left_goal(now))
+            .or_else(|| self.quiet_enough(now))
+            .or_else(|| self.fork_overdue(now));
+        let mut step = if let Some(mut step) = settled {
+            self.set_goal_going(&mut step);
+            self.keep_back(&mut step);
+            // A mode may have waited for that stop.
+            if self.switch.is_some() {
+                self.go_on_switching(&mut step);
+            }
+            step
+        } else {
+            self.switch_overdue(now)?
+        };
+        self.tell_next_mode(&mut step);
+        Some(step)
     }
 
     fn compacting(&self) -> bool {
@@ -324,9 +395,16 @@ impl Adapter for Codex {
         self.ready
             && self.direct_input
             && Some(turn) != self.courier_refused_turn.as_deref()
+            && !self.turn_missed_the_mode()
             && !self.courier_steer_pending()
             && self.courier_steer.is_none()
+            // Such a turn may run in another mode than the chat's.
+            && self.unconfirmed.is_none()
             && !self.compaction_admission_pending()
+    }
+
+    fn takes_courier_steers(&self) -> bool {
+        self.direct_input
     }
 
     fn courier_steer(&mut self, command: Command) -> Result<Step, String> {
@@ -381,7 +459,7 @@ impl Adapter for Codex {
                     pending,
                     Pending::Turn { .. }
                         | Pending::QueueAdd(_)
-                        | Pending::QueueStart(_)
+                        | Pending::QueueStart(..)
                         | Pending::QueueList(_)
                         | Pending::LoginRecovery { .. }
                 )
@@ -396,6 +474,7 @@ impl Adapter for Codex {
         run: crate::model::RunId,
         command: Command,
     ) -> Result<Step, String> {
+        self.has_mode_for(&command)?;
         let (
             None,
             Command::Prompt {
@@ -413,6 +492,7 @@ impl Adapter for Codex {
         // The run is the turn its prompt starts, so even one that begins with
         // `/goal` goes as text.
         let mut step = Step::default();
+        self.keeps_another()?;
         self.send_prompt(text, attachments, mode, &mut step)?;
         self.relinquish_compaction(&mut step);
         let request = sent_request(&step, "turn/start")?;
@@ -440,6 +520,7 @@ impl Adapter for Codex {
             }
             .event(run),
         );
+        self.keep_back(&mut step);
         Ok(step)
     }
     fn initialize(&mut self) -> Result<Step, String> {
@@ -461,6 +542,7 @@ impl Adapter for Codex {
         {
             return Err("Codex native connection is not ready".into());
         }
+        self.has_mode_for(&command)?;
         // Other submitted input can start or change work before Codex names
         // the compaction turn. Preserve that input and relinquish the claim.
         let competing_input = matches!(
@@ -470,11 +552,16 @@ impl Adapter for Codex {
                 | Command::StartQueued { .. }
                 | Command::ResumeAfterLogin { .. }
         );
+        if competing_input || matches!(command, Command::Compact | Command::Branch { .. }) {
+            self.takes_work(&command)?;
+        }
         match command {
             // What the composer sends while Codex works arrives as a message, and
             // one that waited out the turn as a prompt.
             Command::Prompt { text, attachments, .. }
                 if goal::arguments(&text).is_some() => self.goal_command(&text, &attachments, &mut step)?,
+            Command::Prompt { text, attachments, mode: PromptMode::Send }
+                if attachments.is_empty() && self.goes_on_with_goal(&text) => self.go_on_with_goal(text, &mut step)?,
             Command::Prompt { text, attachments, mode } => self.send_prompt(text, attachments, mode, &mut step)?,
             // Only the exact start reply names this request's turn, so a Stop
             // asked before a turn is known waits for that reply.
@@ -483,10 +570,12 @@ impl Adapter for Codex {
                 match self.turn().map(str::to_owned) {
                     Some(turn) => self.send_interrupt(turn, &mut step)?,
                     None if self.starting_turn() => self.held_stop = HeldStop::Waiting,
+                    // First, as it also keeps what it withholds from being sent.
+                    None if self.withhold_text_for_goal() => {}
                     // The turn has stopped, and what was written since is
                     // about to start the next.
                     None if self.stopped.as_ref().is_some_and(|stopped| !stopped.written.is_empty())
-                        && !self.pending.values().any(|pending| matches!(pending, Pending::QueueStart(_))) => {}
+                        && !self.pending.values().any(|pending| matches!(pending, Pending::QueueStart(..))) => {}
                     None => return Err("There is no known active Codex turn to interrupt".into()),
                 }
                 self.stop_queue();
@@ -527,7 +616,7 @@ impl Adapter for Codex {
                     Command::StartQueued { id } => (
                         "thread/queue/start",
                         id,
-                        Pending::QueueStart(now),
+                        Pending::QueueStart(now, None),
                     ),
                     _ => unreachable!(),
                 };
@@ -535,7 +624,13 @@ impl Adapter for Codex {
             }
             Command::SetInterruptMode { .. } => return Err("Codex uses explicit steer and queue operations".into()),
             Command::SendQueuedNow => return Err("Codex cannot hand its queue to the running turn".into()),
-            Command::SideQuestion(question) => self.side_question(question, &mut step)?,
+            Command::SideQuestion(question) => {
+                // Nothing keeps it back while the mode changes.
+                if self.unconfirmed.is_some() {
+                    return Err(mode_switch::NO_MODE.into());
+                }
+                self.side_question(question, &mut step)?;
+            }
             Command::RevisePlan { .. } => return Err(crate::chat::NO_PLAN.into()),
             Command::StopScheduled(_)
             | Command::RunMissed(_)
@@ -546,9 +641,8 @@ impl Adapter for Codex {
                 if self.activity.is_busy() || !self.direct_input { return Err("Fork requires an idle writable Codex conversation".into()); }
                 if id.as_ref().is_some_and(|id| !self.branch_points.iter().any(|point| &point.id == id)) { return Err("Choose a completed turn from this conversation".into()); }
                 let mut params = json!({"threadId":self.thread,"lastTurnId":id,"excludeTurns":true});
-                if let Some(trust) = &self.trust {
-                    params["config"] = trust.configuration().into();
-                }
+                // The branch has the modes of its source, as a resumed one has.
+                self.settle_project(&mut params, false);
                 self.call(&mut step, "thread/fork", params, Pending::Fork)?;
             }
             Command::Answer { request_id, action, answers } => self.answer(request_id, action, answers, &mut step)?,
@@ -564,7 +658,7 @@ impl Adapter for Codex {
                 if reasoning.as_ref().is_some_and(|r| !selected.reasoning.contains(r)) { return Err("The model does not advertise this reasoning effort".into()); }
                 self.selected = Some(model); self.reasoning = reasoning; self.selection_dirty = true;
                 self.model_events(&mut step);
-                if self.goal_goes_on() { self.change_goal_model(&mut step); } else { step.events.push(self.choice_waits()); }
+                if self.goal_has_turns_to_come() { self.change_goal_model(&mut step); } else { step.events.push(self.choice_waits()); }
                 self.change_running_model(&mut step);
             }
             Command::SetFastMode { enabled } => {
@@ -589,30 +683,7 @@ impl Adapter for Codex {
                 })?;
                 self.idle_retirement.changed_settings = true;
             }
-            Command::SetPermissionMode { mode } => {
-                if !self.direct_input || self.activity.is_busy() {
-                    return Err("Codex permissions can be changed only on an idle, writable thread".into());
-                }
-                let (approval, sandbox) = permission_settings(&mode)
-                    .ok_or("Unsupported Codex permission mode")?;
-                // Already in it. Setting it again would only reset the
-                // sandbox's network access and writable roots. While another
-                // choice is on its way, this one may undo it, so it is sent.
-                if self.permission_mode.as_deref() == Some(mode.as_str())
-                    && !self.mode_pending()
-                {
-                    return Ok(step);
-                }
-                let beyond_limits = self.trust.as_ref().is_some_and(|trust| {
-                    !beyond_limits(trust, &json!(approval), &json!(sandbox)).is_empty()
-                });
-                self.call(&mut step, "thread/settings/update", json!({
-                    "threadId": self.thread,
-                    "approvalPolicy": approval,
-                    "sandboxPolicy": {"type": sandbox},
-                }), Pending::PermissionMode { mode, beyond_limits })?;
-                self.idle_retirement.changed_settings = true;
-            }
+            Command::SetPermissionMode { mode } => self.choose_mode(mode, &mut step)?,
             Command::Compact => {
                 if self.stop_unconfirmed() { return Err(STILL_STOPPING.into()); }
                 if !self.capabilities().compact || self.activity.is_busy() || self.compaction_admission_pending() { return Err("Codex compaction requires an idle, writable thread".into()); }
@@ -655,6 +726,8 @@ impl Adapter for Codex {
         if competing_input {
             self.relinquish_compaction(&mut step);
         }
+        self.keep_back(&mut step);
+        self.tell_next_mode(&mut step);
         Ok(step)
     }
     fn tracked_compaction(&mut self) -> Result<Step, String> {
@@ -678,6 +751,14 @@ impl Adapter for Codex {
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
         let reply = frame.get("id").is_some() && frame.get("method").is_none();
         let mut step = self.receive_frame(frame)?;
+        self.settle_mode(&mut step);
+        self.put_left_profile_back();
+        self.set_goal_going(&mut step);
+        self.keep_back(&mut step);
+        if self.switch.is_some() {
+            self.go_on_switching(&mut step);
+        }
+        self.tell_next_mode(&mut step);
         // The root fills report rows: a subagent's events, nested ones'
         // included, all reach it, and its reads stay within its own budget,
         // which a subagent's relayed requests would bypass.
@@ -703,7 +784,7 @@ impl Adapter for Codex {
     }
 }
 
-const STILL_STOPPING: &str = "Codex is still stopping. Try again in a moment.";
+pub(super) const STILL_STOPPING: &str = "Codex is still stopping. Try again in a moment.";
 
 impl Codex {
     pub(super) fn queue_pending_at(&self, now: std::time::Instant) -> bool {
@@ -716,12 +797,118 @@ impl Codex {
     /// Whether an answer from Codex is still waited for. One to a stop that was
     /// given up may never come.
     fn awaits_answer(&self) -> bool {
-        self.pending
-            .values()
-            .any(|pending| !matches!(pending, Pending::GoalStop { until: None, .. }))
+        self.pending.values().any(|pending| {
+            !matches!(
+                pending,
+                Pending::GoalStop { until: None, .. } | Pending::ReportedMode
+            )
+        })
     }
 
-    fn send_prompt(
+    /// Whether a mode does more than the project's limits.
+    pub(super) fn is_beyond_limits(&self, approval: &str, sandbox: &str) -> bool {
+        self.trust.as_ref().is_some_and(|trust| {
+            beyond_sandbox(trust, &json!(sandbox))
+                || !beyond_limits(trust, &json!(approval), &json!(sandbox)).is_empty()
+        })
+    }
+
+    /// Changes the permission mode for what begins from here on.
+    fn choose_mode(&mut self, mode: String, step: &mut Step) -> Result<(), String> {
+        if !self.direct_input || self.activity.is_busy() && !self.changes_behind_turn(&mode) {
+            return Err("Codex permissions can be changed only on an idle, writable thread".into());
+        }
+        let (approval, sandbox) =
+            permission_settings(&mode).ok_or("Unsupported Codex permission mode")?;
+        // Someone chose one since.
+        self.launch_counts = None;
+        if self
+            .recorded
+            .as_ref()
+            .is_some_and(|recorded| recorded.is_overtaken_by(&mode))
+        {
+            self.recorded = None;
+        }
+        if self.unloaded {
+            let beyond = self.is_beyond_limits(approval, sandbox);
+            let before = std::mem::replace(&mut self.chose_permissions, beyond);
+            let settings = resume_settings::ResumeSettings::of_mode(approval, sandbox);
+            if let Err(why) = self.load_with(settings, step) {
+                self.chose_permissions = before;
+                return Err(why);
+            }
+        }
+        // The goal waits for the last one chosen.
+        if let Some(awaited) = &mut self.awaited_mode {
+            awaited.clone_from(&mode);
+            self.awaited_is_most = false;
+        }
+        if self.unloaded {
+            return Ok(());
+        }
+        // Already in it. Setting it again would only reset the
+        // sandbox's network access and writable roots. While another
+        // choice is on its way, this one may undo it, so it is sent.
+        if self.permission_mode.as_deref() == Some(mode.as_str())
+            && !self.mode_pending()
+            && self.unconfirmed.is_none()
+        {
+            if self.switches_at_once(sandbox) {
+                self.set_goal_going(step);
+                return Ok(());
+            }
+            // It is set without the person's own profile, which this
+            // tries again.
+            self.confirmed_policy.tell_without_again();
+        }
+        // Codex has it already, and it only waits to be in force. Asked
+        // for again, it would wait for longer.
+        if self.reported_mode() == Some(mode.as_str())
+            && self.mode_settles()
+            && self.switch.is_none()
+            && self.unconfirmed.is_none()
+            && !self.earlier_mode_pending()
+        {
+            return Ok(());
+        }
+        // One that was left without a mode starts nothing until this
+        // is there. Nor does anything before Codex has answered for one
+        // that allows less, which it can refuse: a message queued while
+        // a turn runs would then begin its own in the mode before.
+        if self.switch.is_some()
+            || self.unconfirmed.is_some()
+            || self.confirmed_policy.on_the_way()
+            || !self.switches_at_once(sandbox)
+            // What waits for it is to wait only for so long.
+            || self.recorded.is_some()
+            || self.goals.waits()
+            || !self.widens_to(&mode)
+        {
+            self.switch_mode(mode, step);
+            return Ok(());
+        }
+        let beyond_limits = self.is_beyond_limits(approval, sandbox);
+        self.call(
+            step,
+            "thread/settings/update",
+            json!({
+                "threadId": self.thread,
+                "approvalPolicy": approval,
+                "sandboxPolicy": {"type": sandbox},
+            }),
+            Pending::PermissionMode {
+                mode: mode.clone(),
+                beyond_limits,
+            },
+        )?;
+        self.settle_asked(&mode);
+        self.confirmed_policy.ask(approval, sandbox);
+        self.confirmed_policy.sent(sandbox);
+        self.idle_retirement.changed_settings = true;
+        Ok(())
+    }
+
+    pub(super) fn send_prompt(
         &mut self,
         text: String,
         attachments: Vec<Attachment>,
@@ -747,8 +934,9 @@ impl Codex {
             _ if self.stop_unconfirmed() => return Err(STILL_STOPPING.into()),
             // Written for a turn that has just ended, it starts the next one.
             PromptMode::Steer if !self.activity.is_busy() => PromptMode::Send,
-            // Codex has yet to name the turn a steered message must target.
-            PromptMode::Steer if self.turn().is_none() => {
+            // Codex has yet to name the turn a steered message must target, or
+            // that runs in another mode than the chat is to have.
+            PromptMode::Steer if self.turn().is_none() || self.unconfirmed.is_some() => {
                 if !self.queue_available {
                     return Err(
                         "Codex is still starting this turn; send the message again in a moment."

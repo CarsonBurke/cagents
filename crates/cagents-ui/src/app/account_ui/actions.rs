@@ -408,6 +408,22 @@ impl Cagents {
         self.locate_accounts_for(None)
     }
 
+    #[cfg(test)]
+    pub(in crate::app) fn fail_startup_registry_read_for_test(&mut self, provisional: bool) {
+        let generation = self.account_ui.discovery_generation;
+        drop(
+            self.update(Message::AccountUi(Action::Loaded(Box::new(Loaded {
+                generation,
+                registry: Err("registry unreadable".into()),
+                restored: Vec::new(),
+                catalogs: BTreeMap::new(),
+                account_catalogs: AccountCatalogs::new(),
+                installed: BTreeMap::new(),
+                provisional,
+            })))),
+        );
+    }
+
     pub(super) fn locate_accounts_for(
         &mut self,
         manual: Option<(AccountId, u64)>,
@@ -490,7 +506,7 @@ impl Cagents {
                 .await
                 .map_err(|error| error.to_string())
                 .and_then(|result| result.map_err(|error| error.to_string()));
-            Message::AccountUi(Action::RegistryLoaded(result))
+            Message::AccountUi(Action::RegistryLoaded(result.map(Box::new)))
         })
     }
 
@@ -1656,7 +1672,9 @@ impl Cagents {
                             "Couldn't read the device's accounts. Try again.",
                             error,
                         ));
-                        return Task::none();
+                        return self
+                            .settle_resume_unread_accounts()
+                            .unwrap_or_else(Task::none);
                     }
                 };
                 self.account_ui.homes = snapshot.homes;
@@ -1800,6 +1818,9 @@ impl Cagents {
                         };
                         self.status =
                             Some(TransientNotice::failure(Raised::Background, message, error));
+                        if let Some(settled) = self.settle_resume_unread_accounts() {
+                            recovery = settled;
+                        }
                     }
                     Err(_) => {}
                 }
@@ -2109,7 +2130,7 @@ impl Cagents {
                         .map(|state| state.account.clone())
                         .collect();
                     let was_ready = self.account_ui.registry_ready;
-                    self.account_ui.set_registry(registry);
+                    self.account_ui.set_registry(*registry);
                     for id in std::mem::take(&mut self.account_ui.login_changes_unconfirmed) {
                         self.report_login_change(&id);
                     }

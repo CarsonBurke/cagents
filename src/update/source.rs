@@ -1546,6 +1546,10 @@ pub(crate) const RETIRED_SOURCES: &[(u16, &str)] = &[
         330,
         "the intermediate protocol from #9607 has no release qualified for live update",
     ),
+    (
+        331,
+        "the intermediate protocol with returned drafts has no release qualified for live update",
+    ),
 ];
 
 #[cfg(any(test, feature = "test-support"))]
@@ -2350,6 +2354,9 @@ mod prepare_receipt_tests {
         assert_eq!(source.finish().len(), 5);
     }
 
+    /// Long beside what a busy computer adds to a sleep or a request.
+    const PAUSE: Duration = Duration::from_millis(100);
+
     #[test]
     fn a_terminal_that_stays_unavailable_ends_the_look_in_the_sources_own_words() {
         let mut source = leased_source(vec![closing_terminal(false)], None);
@@ -2363,14 +2370,15 @@ mod prepare_receipt_tests {
         let mut source = leased_source(vec![closing_terminal(true); 200], None);
         source.client = source
             .client
-            .with_busy_patience(BusyPatience::shared_for(Duration::from_millis(50)));
-        source.client.busy_pause = Duration::from_millis(10);
+            .with_busy_patience(BusyPatience::shared_for(5 * PAUSE));
+        source.client.busy_pause = PAUSE;
         let error = source.client.inventory_generation().unwrap_err();
         assert!(
             matches!(&error, UpdateError::Invalid(message) if message.contains("pending for Build")),
             "{error:?}"
         );
-        assert!((2..=6).contains(&source.finish().len()));
+        let fenced = source.finish().len();
+        assert!((2..=6).contains(&fenced), "{fenced} fences");
     }
 
     /// The same refusal of a stop is final: only reads are asked again.
@@ -2440,8 +2448,8 @@ mod prepare_receipt_tests {
         let mut source = leased_source(vec![busy(); 200], None);
         source.client = source
             .client
-            .with_busy_patience(BusyPatience::shared_for(Duration::from_millis(50)));
-        source.client.busy_pause = Duration::from_millis(10);
+            .with_busy_patience(BusyPatience::shared_for(5 * PAUSE));
+        source.client.busy_pause = PAUSE;
         let started = Instant::now();
         let error = source.client.inventory_generation().unwrap_err();
         assert!(
@@ -2451,9 +2459,8 @@ mod prepare_receipt_tests {
         );
         let fenced = source.asked.try_iter().count();
         assert!((2..=6).contains(&fenced), "{fenced} fences");
-        // The retry stops once a pause would cross the deadline, which may
-        // still be a few milliseconds ahead; be past it.
-        std::thread::sleep(Duration::from_millis(60));
+        // The retry stops once a pause would cross the deadline; be past it.
+        std::thread::sleep(PAUSE + Duration::from_millis(10));
         let error = source.client.shutdown_preflight().unwrap_err();
         assert!(
             matches!(&error, UpdateError::SourceBusy { message, .. } if message == STILL_BUSY_TO_STOP)

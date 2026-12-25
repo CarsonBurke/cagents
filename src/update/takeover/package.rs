@@ -194,7 +194,13 @@ impl Package {
             create_directory(&service.kept.directory)?;
             // Its stores have changed since an earlier try.
             service.kept.forget_stores()?;
-            service.kept.reserve().map_err(in_plain_words)?;
+            service.kept.reserve().map_err(|error| {
+                invalid(format!(
+                    "cagents {} is installed, but the version before still runs. {}",
+                    crate::version(),
+                    in_plain_words(error)
+                ))
+            })?;
             self.close_windows(guard)?;
             parked.check_running()?;
             service.end(running, false)?;

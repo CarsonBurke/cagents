@@ -1028,6 +1028,9 @@ impl Actor {
         while let Ok(request) = self.incoming.try_recv() {
             match request {
                 CommandRequest::Actor(command, reply) => {
+                    if command.chooses_mode() {
+                        self.mode_refused.store(true, Ordering::Release);
+                    }
                     let _effects = InputEffects(match &command {
                         ActorCommand::RetainedProvider { effects, .. } => Some(effects.clone()),
                         _ => None,
@@ -1179,6 +1182,9 @@ impl Actor {
             let effects = InputEffects(effects);
             let refuse = |error| reply.send(Err(Rejection::Refused(error)));
             if closing || self.stop.load(Ordering::Acquire) {
+                if command.chooses_mode() {
+                    self.mode_refused.store(true, Ordering::Release);
+                }
                 let _ = refuse("Chat is closing".into());
                 continue;
             }
@@ -1461,9 +1467,6 @@ impl Actor {
                         CourierEntry::Prompt => (!accepts_courier(&state)
                             || self.adapter.stop_unconfirmed())
                         .then_some(COURIER_BUSY),
-                        // Steered into a turn that answers a correlated run,
-                        // a message would change the reply its caller waits
-                        // for.
                         CourierEntry::Steer => {
                             (!self.courier_may_steer(&state)).then_some(COURIER_NOT_STEERABLE)
                         }
@@ -1722,6 +1725,11 @@ impl Actor {
             // composer, not the conversation's error.
             let side_question = matches!(command, Command::SideQuestion(_));
             let was_selecting_first_model = self.adapter.first_model_pending();
+            if matches!(command, Command::SetPermissionMode { .. }) {
+                // Whoever asks reads only the answer to this.
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                state.refused_permission_mode = None;
+            }
             let prepared = if scoped_interrupt {
                 self.adapter.interrupt_interactive_turn()
             } else if let Some(subagents) = owner_interrupt {
@@ -2251,7 +2259,10 @@ impl Actor {
                  resumes from disk without its running turn"
             );
         }
+        // The holder keeps one conversation for good. One that was never used
+        // gets its thread, and with it another ID, only once it starts.
         if let Some(Some(thread)) = &identity
+            && self.adapter.thread_loaded()
             && let Some(holder) = &mut self.native_holder
             && let Some(identity) = self.adapter.server_identity()
             && let Some(version) = super::super::native_holder::codex_version(&identity.user_agent)
@@ -3322,18 +3333,20 @@ impl Actor {
         Some((reply, outcome))
     }
     /// Whether the courier may steer messages into the running turn: the
-    /// snapshot allows it, the provider takes them into this turn, the turn
-    /// answers no correlated run, whose reply they would change, it is
+    /// snapshot allows it, the provider takes them into this turn, it is
     /// neither compacting nor being stopped, and no earlier steer awaits the
     /// provider's answer. What the courier is told and what the actor admits
     /// are this one judgement.
+    ///
+    /// A turn that answers a correlated run takes them too. The run stays
+    /// that turn's, which its provider names, and its reply is all the agent
+    /// says in it.
     pub(super) fn courier_may_steer(&self, state: &Snapshot) -> bool {
         accepts_courier_steer(state)
             && !self.adapter.compaction_pending()
             && !self.adapter.stop_unconfirmed()
             && !self.stop.load(Ordering::Acquire)
             && self.adapter.courier_steers()
-            && self.execution.active().is_none()
             && self.courier_reply.is_none()
     }
 
@@ -3401,10 +3414,14 @@ impl Actor {
         self.courier_available = courier_available;
         // A running turn can come to take messages with no change of
         // activity: what the person queued is taken, a question is
-        // answered, or a correlated run's reply is sent.
+        // answered, or the provider takes an earlier message.
         let courier_steers = self.courier_may_steer(&state);
-        self.courier_steerable
+        self.courier_steering
+            .now
             .store(courier_steers, Ordering::Release);
+        self.courier_steering
+            .turns
+            .store(self.adapter.takes_courier_steers(), Ordering::Release);
         let steer_released = courier_steers && !self.courier_steers;
         self.courier_steers = courier_steers;
         let schedule = (state.schedule != self.published_schedule).then(|| {
@@ -3416,6 +3433,16 @@ impl Actor {
                 .clone_from(&state.background_commands);
             state.background_commands.clone()
         });
+        let left_changed = state.left_to_do != self.published_left;
+        if left_changed {
+            self.published_left.clone_from(&state.left_to_do);
+        }
+        let fork = if state.fork_made == self.published_fork {
+            None
+        } else {
+            self.published_fork.clone_from(&state.fork_made);
+            state.fork_made.clone()
+        };
         let latest = state
             .observe_latest(observed_at())
             .then(|| state.latest.clone());
@@ -3451,6 +3478,12 @@ impl Actor {
         }
         if let Some(commands) = commands {
             (self.notify)(Update::BackgroundCommands(commands));
+        }
+        if left_changed {
+            (self.notify)(Update::LeftToDo);
+        }
+        if let Some(fork) = fork {
+            (self.notify)(Update::ForkMade(fork));
         }
         if let Some(latest) = latest {
             self.resident_dirty = true;

@@ -1739,6 +1739,44 @@ pub fn take_into_private(
     rename_between(directory, from, private, to)
 }
 
+/// Gives `from` a second name `to`, both directly inside `directory`, without
+/// replacing an existing entry at `to` or following a symbolic link at `from`.
+///
+/// # Errors
+///
+/// Returns the underlying [`io::Error`] when `linkat` fails (preserving
+/// `AlreadyExists` and hard-link refusal errnos), and an error when either name
+/// is not a single component.
+pub fn link_new_within(directory: &Root, from: &OsStr, to: &OsStr) -> io::Result<()> {
+    let source = c_component(from, &directory.path).map_err(io::Error::other)?;
+    let destination = c_component(to, &directory.path).map_err(io::Error::other)?;
+    link_components(directory, &source, directory, &destination)
+}
+
+fn link_components(
+    source_directory: &Root,
+    source: &CStr,
+    destination_directory: &Root,
+    destination: &CStr,
+) -> io::Result<()> {
+    // SAFETY: both names outlive the call and each descriptor is owned by its
+    // directory. Without flags a symbolic link is linked as itself, and
+    // `linkat` never replaces an existing entry.
+    let status = unsafe {
+        libc::linkat(
+            source_directory.descriptor(),
+            source.as_ptr(),
+            destination_directory.descriptor(),
+            destination.as_ptr(),
+            0,
+        )
+    };
+    if status < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Gives an entry a second name, never one that is taken. Fails with
 /// `unsupported` where the filesystem has no hard links.
 fn link_new_between(
@@ -1750,21 +1788,14 @@ fn link_new_between(
 ) -> Result<(), ResolveError> {
     let source = c_component(from, &source_directory.path)?;
     let destination = c_component(to, &destination_directory.path)?;
-    // SAFETY: both names outlive the call and each descriptor is owned by its
-    // directory. Without flags a symbolic link is linked as itself.
-    let status = unsafe {
-        libc::linkat(
-            source_directory.descriptor(),
-            source.as_ptr(),
-            destination_directory.descriptor(),
-            destination.as_ptr(),
-            0,
-        )
-    };
-    if status == 0 {
+    let Err(error) = link_components(
+        source_directory,
+        &source,
+        destination_directory,
+        &destination,
+    ) else {
         return Ok(());
-    }
-    let error = io::Error::last_os_error();
+    };
     let no_links = error.raw_os_error().is_some_and(|code| {
         [libc::EPERM, libc::ENOSYS, libc::ENOTSUP, libc::EOPNOTSUPP].contains(&code)
     });
@@ -3075,6 +3106,61 @@ pub(crate) mod tests {
         let (_second, second) = create_temporary_in(&root, 0o600).expect("second");
 
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn link_new_within_creates_a_second_name_without_replacing_or_following_symlinks() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let original = directory.path().join("original.txt");
+        let existing = directory.path().join("existing.txt");
+        let symlink = directory.path().join("symlink.txt");
+        fs::write(&original, b"first\n").expect("write");
+        fs::write(&existing, b"kept\n").expect("write");
+        std::os::unix::fs::symlink("original.txt", &symlink).expect("symlink");
+        let root = Root::open_local(directory.path()).expect("root");
+
+        let name = OsStr::new("original.txt");
+        let backup = OsStr::new("backup.txt");
+        let kept = OsStr::new("existing.txt");
+        let link_name = OsStr::new("symlink.txt");
+        let link_copy = OsStr::new("symlink-copy.txt");
+
+        link_new_within(&root, name, backup).expect("link");
+        let original_meta = fs::symlink_metadata(&original).expect("original");
+        let backup_meta = fs::symlink_metadata(directory.path().join(backup)).expect("backup");
+        assert_eq!(
+            (original_meta.dev(), original_meta.ino()),
+            (backup_meta.dev(), backup_meta.ino())
+        );
+        assert_eq!(original_meta.nlink(), 2);
+
+        let exists = link_new_within(&root, name, kept).expect_err("existing");
+        assert_eq!(exists.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&existing).expect("read"), b"kept\n");
+
+        link_new_within(&root, link_name, link_copy).expect("link symlink");
+        assert!(
+            fs::symlink_metadata(directory.path().join(link_copy))
+                .expect("symlink copy")
+                .file_type()
+                .is_symlink()
+        );
+
+        for (from, to) in [
+            ("../escape", "backup2.txt"),
+            ("original.txt", "sub/backup.txt"),
+            ("", "backup2.txt"),
+        ] {
+            let error =
+                link_new_within(&root, OsStr::new(from), OsStr::new(to)).expect_err("escape");
+            assert!(
+                error
+                    .get_ref()
+                    .and_then(|source| source.downcast_ref::<ResolveError>())
+                    .is_some_and(|cause| matches!(cause, ResolveError::Escaped { .. })),
+                "{from} -> {to}: {error}"
+            );
+        }
     }
 
     #[test]

@@ -857,6 +857,13 @@ fn missing_cli_controls_stay_visible_while_waiting_for_account_home_or_workspace
         &viewport,
         &mut messages,
     );
+    // A press anywhere else lets go of what is selected in the composer.
+    messages.retain(|message| {
+        !matches!(
+            message,
+            Message::ChatUi(Action::Composer(_, text_editor::Action::ClearSelection))
+        )
+    });
     assert!(
         matches!(
             messages.as_slice(),
@@ -8585,6 +8592,34 @@ fn a_draft_shows_one_send_in_place_of_stop() {
             .controls
             .contains_key("chat-submit-0")
     );
+}
+
+/// A mode that waits for the turn under way never reads as the one that turn
+/// runs in.
+#[test]
+fn a_permission_mode_for_the_next_turn_says_so_in_the_footer() {
+    let (mut runtime, _handle) = furnished_runtime();
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.next_permission_mode = Some("default".into());
+    // A narrow footer cuts off the end, so what it leaves says it too.
+    for width in [900.0, 320.0] {
+        let laid = lay_out(&runtime, width, None, &["chat-permission-picker"]);
+        let text = laid.footer_text.join(" | ");
+        assert!(text.contains("Next turn: Ask before edits"), "{text}");
+        let names = laid.footer_names.join(" | ");
+        assert!(
+            names.contains("Choose permissions, now Auto-accept edits, next turn Ask before edits"),
+            "{names}"
+        );
+    }
+
+    // With no turn left to wait for, it is the one that counts.
+    Arc::make_mut(&mut runtime.snapshot).busy = false;
+    let laid = lay_out(&runtime, 900.0, None, &["chat-permission-picker"]);
+    let text = laid.footer_text.join(" | ");
+    assert!(text.contains("Ask before edits"), "{text}");
+    assert!(!text.contains("Next turn"), "{text}");
 }
 
 #[test]

@@ -1119,6 +1119,31 @@ impl Runtime {
                 .any(|followup| followup.held_for_update || followup.resumes_work)
     }
 
+    /// Moves what is written in the composer to the end of what this window
+    /// holds, to go after the running turn or, `until_connected`, once the
+    /// chat's agent has connected.
+    pub(super) fn queue_written(&mut self, until_connected: bool) {
+        let id = self.next_written;
+        self.next_written += 1;
+        let text = self.composer.text().trim_end().to_owned();
+        let attachments = self.take_attachments();
+        self.finish_history_walk_after_send(&attachments);
+        let anchor = self.held_prompt_anchor();
+        let mut followup = Followup::new(id, text, attachments, anchor);
+        followup.until_connected = until_connected;
+        self.followups.push(followup);
+        // Written since any stop, it goes, and what waited for the reader
+        // goes with it.
+        if self.snapshot.busy && !self.snapshot.stopping() {
+            self.followups_stopped = false;
+        } else {
+            self.release_followups(self.snapshot.turn_generation);
+        }
+        self.error = None;
+        self.note_written();
+        let _ = self.present();
+    }
+
     /// Lets what this window holds go once `turn` has ended, however it does.
     pub(super) fn release_followups(&mut self, turn: u64) {
         self.followups_stopped = false;
@@ -1263,6 +1288,44 @@ impl Runtime {
         let (text, attachments) = self.combined_followups();
         self.followups.clear();
         self.take_back(&text, attachments, PromptMode::Queue);
+        true
+    }
+
+    /// Whether messages here wait for the chat's agent to connect.
+    pub(super) fn holds_until_connected(&self) -> bool {
+        self.disconnected
+            && self
+                .followups
+                .iter()
+                .any(|followup| followup.until_connected)
+    }
+
+    /// The agent has connected: what waited for that goes now, or after the
+    /// turn it is already in, whatever became of the turns before.
+    pub(super) fn followups_connected(&mut self) {
+        let mut waited = false;
+        for followup in &mut self.followups {
+            waited |= std::mem::take(&mut followup.until_connected);
+        }
+        if waited {
+            self.release_followups(self.latest_snapshot().turn_generation);
+            let _ = self.present();
+        }
+    }
+
+    /// The agent didn't connect: what waited for that is the reader's again,
+    /// in the composer. Whether there was any.
+    pub(super) fn return_unconnected_followups(&mut self) -> bool {
+        let (back, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut self.followups)
+            .into_iter()
+            .partition(|followup| followup.until_connected);
+        self.followups = stay;
+        if back.is_empty() {
+            return false;
+        }
+        let (text, attachments) = combine_followups(back.iter());
+        self.take_back(&text, attachments, PromptMode::Send);
+        let _ = self.present();
         true
     }
 
@@ -2339,7 +2402,9 @@ impl Runtime {
             next_command: 0,
             disconnected: false,
             saved_view: None,
+            saved_shown: None,
             connect: saved_view::Connect::default(),
+            page_wait: None,
             rejoin: reattach::Rejoin::Left,
             listed_models: 0,
             visible: AtomicBool::new(visible),
@@ -2383,6 +2448,7 @@ impl Runtime {
             history_estimate: Default::default(),
             sought: None,
             kept_place: None,
+            prepared_kept_rows: false,
             own_message: None,
             own_message_said: Default::default(),
             window_held: false,
@@ -2436,6 +2502,7 @@ impl Runtime {
         self.history_estimate.take();
         self.sought = None;
         self.kept_place = None;
+        self.saved_shown = None;
         self.own_message = None;
         self.window_held = false;
         self.deferred_hold = false;
@@ -2918,8 +2985,12 @@ impl Runtime {
     /// A history reader has no provider commands, but its local draft can
     /// still hold Claude attachments for an explicit, separately admitted
     /// resume. Do not turn this into a provider capability or send permission.
+    /// Nor does a chat that isn't connected know what its provider takes, and
+    /// its draft is kept however its connecting ends.
     pub(in crate::app) fn accepts_draft_attachments(&self) -> bool {
-        self.snapshot.capabilities.attachments || self.has_connected_saved_history(&self.snapshot)
+        self.snapshot.capabilities.attachments
+            || self.has_connected_saved_history(&self.snapshot)
+            || (self.disconnected && !self.is_draft())
     }
 
     /// A failed handoff can prove the provider stopped before its last
@@ -3056,7 +3127,7 @@ impl Runtime {
         let attach = !transitioning
             && (!self.provider_stopped() || parked || self.has_connected_saved_history(snapshot))
             && !self.closed_elsewhere
-            && !self.disconnected
+            && (!self.disconnected || self.sends_by_reconnecting())
             && self.queued.is_none();
         [
             (
@@ -3530,13 +3601,12 @@ impl Runtime {
         })
     }
 
-    pub(in crate::app) fn permission_change_waits_for_turn(&self) -> bool {
-        chat::permission_mode::changes_between_turns(self.session.launch.provider)
-            && self.turn_under_way()
-    }
-
-    pub(in crate::app) fn permission_change_turn_refusal(&self) -> String {
-        chat::permission_mode::between_turns_refusal(self.session.launch.provider)
+    /// Why the turn under way keeps `mode` from being chosen.
+    pub(in crate::app) fn permission_mode_refusal(&self, mode: &str) -> Option<String> {
+        let provider = self.session.launch.provider;
+        self.turn_under_way()
+            .then(|| chat::permission_mode::turn_refusal(provider, mode, &self.snapshot))
+            .flatten()
     }
 
     pub(in crate::app) fn draft_start_refusal(&self) -> Option<(SendRefusal, &'static str)> {
@@ -4684,26 +4754,62 @@ impl Runtime {
                     .collect(),
             );
         let aliases_changed = resume.is_none() && (had_aliases || !aliases.is_empty());
-        if (context_changed || aliases_changed) && !cache.is_empty() {
+        let mut read_anew = context_changed;
+        if is_parent && resume.is_none() {
+            if self.kept_place.is_some() {
+                self.prepared_kept_rows = true;
+            } else if self.prepared_kept_rows {
+                let current: HashSet<_> = items.iter().map(Arc::as_ptr).collect();
+                let replaced = cache
+                    .values()
+                    .filter_map(|cached| cached.item.as_ref())
+                    .any(|item| !current.contains(&Arc::as_ptr(item)));
+                self.prepared_kept_rows = !replaced && !cache.is_empty();
+                read_anew |= replaced;
+            }
+        }
+        let mut carried = HashSet::new();
+        if (read_anew || aliases_changed) && !cache.is_empty() {
             if is_parent {
                 dirty_parent_all = true;
             }
             entries_changed = true;
             // Reused rows must belong to the exact source in this context, at
             // their current key. A duplicate ID's alias may have disappeared.
+            // A new connection reads what was on screen again, and a message
+            // that says the same goes on as it was prepared.
             let current: HashSet<_> = items.iter().map(Arc::as_ptr).collect();
+            let read_again: HashMap<&str, &Arc<chat::Item>> = if read_anew {
+                items
+                    .iter()
+                    .map(|item| (row_cache_key(aliases, item), item))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
             cache.retain(|key, cached| {
-                let Some(item) = cached.item.as_ref() else {
-                    return false;
-                };
-                let listed = current.contains(&Arc::as_ptr(item));
-                if context_changed && (cached.reader_context != context || !listed) {
+                let listed = cached
+                    .item
+                    .as_ref()
+                    .is_some_and(|item| current.contains(&Arc::as_ptr(item)));
+                if !listed
+                    && cached.reader_context == context
+                    && let Some(&read) = read_again.get(key.as_str())
+                    && !failure::diagnostic_item(provider, read)
+                    && cached.take_up(read)
+                {
+                    carried.insert(key.clone());
+                    return true;
+                }
+                if read_anew && (cached.reader_context != context || !listed) {
                     return false;
                 }
-                key == row_cache_key(aliases, item) && (key == &item.id || listed)
+                cached.item.as_ref().is_some_and(|item| {
+                    key == row_cache_key(aliases, item) && (key == &item.id || listed)
+                })
             });
         }
-        presentation_changed |= context_changed;
+        presentation_changed |= read_anew;
         let newest = items.len().wrapping_sub(1);
         let start = resume.unwrap_or(0).min(items.len());
         let end = resume.map_or(items.len(), |_| start.saturating_add(128).min(items.len()));
@@ -4956,11 +5062,15 @@ impl Runtime {
                     // A presentation that reaches further into the same
                     // revision of a long message is not an append when its
                     // window starts elsewhere, but what is shown stays true
-                    // of it until the worker finishes.
+                    // of it until the worker finishes. So it is where only
+                    // the definitions of its links are read again.
                     let superseded = current
                         .filter(|cached| !cached.placeholder)
                         .and_then(|cached| cached.item.as_ref())
-                        .is_some_and(|previous| self.logical_prose.supersedes(previous, item));
+                        .is_some_and(|previous| self.logical_prose.supersedes(previous, item))
+                        || current.is_some_and(|cached| {
+                            carried.contains(key) && cached.prose_start == prose_start
+                        });
                     if replaced && !exact && !proven_from_cache && !superseded {
                         let replacement = CachedItem::preparing_replacement(
                             item,

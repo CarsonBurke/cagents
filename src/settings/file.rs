@@ -19,7 +19,6 @@ const WINDOW_SETTINGS: [&str; 8] = [
 ];
 
 /// The settings that say which projects chats trust.
-#[cfg(feature = "ui")]
 const TRUST_SETTINGS: [&str; 2] = ["trust_projects_in_chats", "project_trust"];
 
 /// What reading the settings file again found.
@@ -61,7 +60,6 @@ impl FileProblem {
     }
 
     /// Whether it is unknown which projects chats trust.
-    #[cfg(feature = "ui")]
     pub fn hides_trust(&self) -> bool {
         TRUST_SETTINGS.iter().any(|name| self.hides(name))
     }
