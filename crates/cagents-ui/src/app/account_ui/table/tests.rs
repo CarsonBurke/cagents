@@ -3378,7 +3378,7 @@ fn usage_history_shows_by_default_until_hidden() {
             .map(|provider| forecast::Input {
                 id: Account::system(provider).id(),
                 name: provider.label().into(),
-                cache_key: Some(format!("{}:test", provider.as_str())),
+                cache_key: Some(format!("{}:test", provider.executable())),
                 account: Account::system(provider),
                 snapshot: Some(snapshot.clone()),
                 listed: true,
@@ -3407,7 +3407,7 @@ fn usage_history_shows_by_default_until_hidden() {
             );
             history
                 .accounts
-                .insert(format!("{}:test", provider.as_str()), account_history);
+                .insert(format!("{}:test", provider.executable()), account_history);
         }
         history
     };
@@ -3429,10 +3429,13 @@ fn usage_history_shows_by_default_until_hidden() {
             .any(|text| text.contains("Nothing to chart from the last"))
     };
 
-    // A lone observation or an older reading outside the range produces no
-    // chart to draw, so the card stays closed until asked for.
+    // A lone observation (snapped onto the 3-day chart grid so it produces 1
+    // observed dot) or an older reading outside the range produces no chart to
+    // draw, so the card stays closed until asked for.
+    let step = (6 * 86_400 / cagents_ui_accounts::forecast::chart::SAMPLES).max(1);
+    let snapped_now = now_secs / step * step;
     for (from, until) in [
-        (now_secs, now_secs),
+        (snapped_now, snapped_now),
         (now_secs - 5 * 86_400, now_secs - 5 * 86_400),
     ] {
         app.account_ui.forecasts = Arc::new(forecast::compute_from_remote_result(

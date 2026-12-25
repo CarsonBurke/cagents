@@ -353,7 +353,10 @@ fn a_single_reading_does_not_count_as_chart_history() {
         covered: 0,
         needed: 12 * HOUR,
     };
-    let single = history(&[(T, T, 0.35, T + 3 * DAY)]);
+    // Align onto `plot.now`'s grid step so the plot genuinely holds 1 observed sample.
+    let step = (6 * DAY / SAMPLES).max(1);
+    let snapped = T / step * step;
+    let single = history(&[(snapped, snapped, 0.35, T + 3 * DAY)]);
     let member = forecast(0.65, T + 3 * DAY, pace);
     let one_dot = plot(
         &[Member {
@@ -364,6 +367,8 @@ fn a_single_reading_does_not_count_as_chart_history() {
         3 * DAY,
         3 * DAY,
     );
+    let observed_samples: usize = one_dot.observed().iter().map(Vec::len).sum();
+    assert_eq!(observed_samples, 1);
     assert!(!one_dot.has_history());
 
     let span = history(&[(T - HOUR, T, 0.35, T + 3 * DAY)]);
