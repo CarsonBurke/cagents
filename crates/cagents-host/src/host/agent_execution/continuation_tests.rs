@@ -533,6 +533,7 @@ impl Limited {
         });
         chat
     }
+
     /// The conversation waits for its own account, which someone chose.
     fn waiting() -> Self {
         let chat = Self::held("0", |_, _| {});
@@ -868,6 +869,7 @@ impl Limited {
         self.host.services().set_unfinished(Some(chats));
         self.picks = Some(writer);
     }
+
     /// The daemon ends, and the next one starts after the computer has.
     fn reboot(&mut self) {
         self.reboot_into("a-later-boot");

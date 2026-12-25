@@ -512,6 +512,7 @@ impl Continuations {
                 match self.at_the_stop(host, &mut wait, chat, turn, availability, &handle)? {
                     Some(true) if wait.phase != phase => {
                         // The windows still say that it goes on by itself.
+                        self.stops_giving_way(wait.lineage);
                         courier.plan_changed(sessions(host, &wait)?);
                     }
                     Some(true) => {}
