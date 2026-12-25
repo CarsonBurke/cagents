@@ -794,7 +794,8 @@ fn attends(action: &pull_request_review::Action) -> bool {
 }
 
 /// The picture a pull request's description shows, from the commit in the
-/// repository `checkout` is in. Called off the UI thread.
+/// repository `checkout` is in, on the device in a device window. Called off
+/// the UI thread.
 pub(super) fn read_picture(
     checkout: &Path,
     picture: &crate::chat_pictures::CommittedPicture,
@@ -807,12 +808,8 @@ pub(super) fn read_picture(
     /// Its own, so a description can't take the memory chats show pictures in.
     static BUDGET: std::sync::LazyLock<Budget> =
         std::sync::LazyLock::new(|| Budget::new(ENCODED, PIXELS));
-    // A device window's checkout is on the device.
-    if crate::device::is_remote() {
-        return None;
-    }
     let limit = crate::chat::MAX_INLINE_IMAGE_BYTES;
-    let bytes = picture.read(checkout, limit).ok()?;
+    let bytes = cagents_source_control::window_picture(checkout, picture, limit).ok()?;
     match decode_handle(&bytes, &BUDGET, Some(BOUND), limit, DecodeAdmission::Wait) {
         Loaded::Ready(handle) => Some(handle),
         Loaded::Unavailable | Loaded::Failed(_) | Loaded::Deferred(_) => None,
