@@ -1288,7 +1288,13 @@ fn every_answer_carries_a_mark_and_stays_one_control() {
         };
         for chosen in [None, Some("red")] {
             let answers: Answers = chosen
-                .map(|id| (("ask".to_owned(), "color".to_owned()), vec![id.to_owned()]))
+                .map(|id| {
+                    let answer = FieldValue {
+                        chosen: vec![id.to_owned()],
+                        typed: String::new(),
+                    };
+                    (("ask".to_owned(), "color".to_owned()), answer)
+                })
                 .into_iter()
                 .collect();
             let mut element = field_view(target, &context, &request, 0, &answers, true, true);
