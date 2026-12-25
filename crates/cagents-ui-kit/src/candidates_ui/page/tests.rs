@@ -584,6 +584,37 @@ fn what_was_read_against_another_base_says_it_is_from_before() {
     )));
 }
 
+/// What is shown matches the tips against the base it was read against, which
+/// doesn't make it current against the new one.
+#[test]
+fn tips_asked_for_before_the_base_changed_are_read_again() {
+    let mut page = page_showing(&["src/lib.rs"]);
+    show_commits(&mut page);
+    let effects = reread(&mut page, Vec::new());
+    assert!(matches!(effects[..], [Effect::Tips(_)]), "{effects:?}");
+
+    let onto_next = Candidate {
+        base_branch: "refs/heads/next".into(),
+        ..candidate(1, "Fix", 100)
+    };
+    let effects = reread_as(&mut page, onto_next, Vec::new());
+    assert!(reads_commits(&effects), "{effects:?}");
+    page.update(Action::Commits(Err("next is gone".into())), true);
+
+    let effects = page.update(Action::Tips(Ok(tips("a"))), true);
+    let [Effect::Tips(asked)] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(asked.base_branch, "refs/heads/next");
+    page.update(Action::Tips(Err("next is gone".into())), true);
+    assert!(says(&page, "Add a button"));
+    assert!(says(&page, FROM_BEFORE));
+    assert!(says(&page, "next is gone"));
+    assert!(reads_changes(
+        &page.update(Action::Tab(PageTab::Files), true)
+    ));
+}
+
 /// A comment is about the commit it was written on, whatever the branch has by
 /// then, and one on the same line of another commit is another comment.
 #[test]

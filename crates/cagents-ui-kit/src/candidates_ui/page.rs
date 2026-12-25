@@ -594,7 +594,8 @@ pub struct Page {
     /// tell: a branch set back to an older commit records no event. So the
     /// tips say whether the commits and changes shown are out of date.
     tips_due: bool,
-    tips_reading: bool,
+    /// The base the tips being read were asked for, while a read is in flight.
+    tips_reading: Option<String>,
     tips_retry: TabRetry,
     commits: Load<git::Log>,
     /// Whether a read of the commits is in flight. One starts only once the
@@ -661,7 +662,7 @@ impl Page {
             subjects: HashMap::new(),
             tab: PageTab::default(),
             tips_due: false,
-            tips_reading: false,
+            tips_reading: None,
             tips_retry: TabRetry::default(),
             commits: Load::Idle,
             commits_reading: false,
@@ -867,7 +868,14 @@ impl Page {
                 }
             }
             Action::Tips(result) => {
-                self.tips_reading = false;
+                let asked = self.tips_reading.take();
+                let base = self.candidate.as_ref().map(|known| &known.base_branch);
+                if asked.is_some() && asked.as_ref() != base {
+                    // It says nothing of what is shown against the base there
+                    // is now.
+                    self.tips_due = true;
+                    return self.load_tab(local, false);
+                }
                 match result {
                     Ok(tips) => {
                         self.tips_retry.reset();
@@ -1623,11 +1631,11 @@ impl Page {
         let shown = self.commits.ready().is_some() || self.comparison.ready().is_some();
         if self.tips_due
             && shown
-            && !(self.tips_reading || self.commits_reading || self.comparison_reading)
+            && !(self.tips_reading.is_some() || self.commits_reading || self.comparison_reading)
             && (eager || self.tips_retry.ready(now))
         {
             self.tips_due = false;
-            self.tips_reading = true;
+            self.tips_reading = Some(candidate.base_branch.clone());
             return vec![Effect::Tips(Box::new(candidate.clone()))];
         }
         Vec::new()
