@@ -686,6 +686,47 @@ fn a_whole_picture_waiting_for_memory_displaces_other_panes_previews_first() {
     );
 }
 
+/// Other viewers may keep the memory for as long as they are open, so the
+/// viewer says why the picture stays small instead of loading without end.
+#[test]
+fn a_whole_picture_other_viewers_leave_no_memory_for_says_so() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (_, target, images) = viewing(&mut app);
+    let host = ViewerHost::Pane(target);
+    let no_room = |app: &mut Cagents| {
+        let (serial, id) = app.image_viewer(host).unwrap().awaiting();
+        drop(app.update(Message::ChatUi(Action::ViewerLoaded(
+            host,
+            serial,
+            id,
+            images::Loaded::Deferred(images::Pressure::on_pixels(4)).into(),
+        ))));
+    };
+    no_room(&mut app);
+    assert_eq!(
+        app.image_viewer(host).unwrap().shown_error(),
+        None,
+        "previews made room, and the read waits for it"
+    );
+    no_room(&mut app);
+    let error = app.image_viewer(host).unwrap().shown_error();
+    assert!(
+        error.is_some_and(|error| error.contains("left no memory")),
+        "{error:?}"
+    );
+    assert_eq!(
+        shown(&app, target),
+        Some(images::ImageRef::Viewer(host, images[0].1)),
+        "the preview stays"
+    );
+    // Coming back to it tries again from the start.
+    step(&mut app, target, 1);
+    step(&mut app, target, 1);
+    assert_eq!(app.image_viewer(host).unwrap().shown_error(), None);
+    no_room(&mut app);
+    assert_eq!(app.image_viewer(host).unwrap().shown_error(), None);
+}
+
 /// The shown image keeps its pixels through memory pressure only while it is
 /// shown: stepping off it lets them go, so they don't hold the budget a
 /// newer image's decode waits on.

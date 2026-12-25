@@ -1494,6 +1494,10 @@ impl From<Loaded> for Viewed {
     }
 }
 
+/// How long the viewer waits for image memory that other viewers may hold,
+/// after the previews that gave way.
+const VIEWER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+
 fn next_viewer_serial() -> u64 {
     static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     SERIAL.fetch_add(1, Ordering::Relaxed)
@@ -1518,6 +1522,8 @@ pub(in crate::app) struct Gallery {
     serial: u64,
     /// The read of the shown entry's whole picture, stopped with the gallery.
     reading: Option<iced::task::Handle>,
+    /// Whether that read already waited for memory previews made room in.
+    waited: bool,
     reload: Option<ViewerSource>,
     suspended: bool,
     /// What in a pane's viewer has the keyboard, as it was last heard to.
@@ -1558,6 +1564,7 @@ impl Gallery {
             origin: None,
             serial: 0,
             reading: None,
+            waited: false,
             reload: None,
             suspended: false,
             keyboard: None,
@@ -1630,6 +1637,7 @@ impl Gallery {
             origin: None,
             serial: 0,
             reading: None,
+            waited: false,
             reload: Some(ViewerSource::Attachment(attachment)),
             suspended: false,
             keyboard: None,
@@ -1671,6 +1679,7 @@ impl Gallery {
             origin: Some(Origin::of(runtime)),
             serial: 0,
             reading: None,
+            waited: false,
             reload: None,
             suspended: false,
             keyboard: None,
@@ -1859,20 +1868,27 @@ impl Gallery {
         };
         let serial = next_viewer_serial();
         self.serial = serial;
+        self.waited = patient;
         let id = entry.id.clone();
         let (task, handle) = cosmic::task::future(async move {
+            let patience = tokio::time::Instant::now() + VIEWER_PATIENCE;
             let loaded = loop {
                 let source = source.clone();
-                match run_worker(move || source.read())
+                let loaded = run_worker(move || source.read())
                     .await
-                    .unwrap_or(Viewed::Loaded(Loaded::Unavailable))
+                    .unwrap_or(Viewed::Loaded(Loaded::Unavailable));
+                // Once previews have made what room they can, the reader
+                // asked for it, so it waits for the rest, which other viewers
+                // may hold for as long as they are open.
+                let pressure = match &loaded {
+                    Viewed::Loaded(Loaded::Deferred(pressure)) if patient => pressure.clone(),
+                    _ => break loaded,
+                };
+                if tokio::time::timeout_at(patience, pressure.available())
+                    .await
+                    .is_err()
                 {
-                    // Once previews have made what room they can, the reader
-                    // asked for it, so it waits for the rest.
-                    Viewed::Loaded(Loaded::Deferred(pressure)) if patient => {
-                        pressure.available().await;
-                    }
-                    loaded => break loaded,
+                    break loaded;
                 }
             };
             action(Action::ViewerLoaded(host, serial, id, loaded))
@@ -1904,6 +1920,10 @@ impl Gallery {
         let id = self.entries[self.selected].id.clone();
         self.loaded(self.serial, &id, viewed);
     }
+    #[cfg(test)]
+    pub(in crate::app) fn shown_error(&self) -> Option<&str> {
+        self.entries[self.selected].error.as_deref()
+    }
     /// The serial and entry a read for the shown picture reports with.
     #[cfg(test)]
     pub(in crate::app) fn awaiting(&self) -> (u64, String) {
@@ -1927,14 +1947,21 @@ impl Gallery {
             Viewed::Loaded(loaded) => {
                 // Its bytes were read, whether or not they could be drawn; a
                 // read that never finished says nothing of them.
-                if !matches!(loaded, Loaded::Unavailable) {
+                if !matches!(loaded, Loaded::Unavailable | Loaded::Deferred(_)) {
                     entry.unreadable = None;
                 }
                 match loaded {
                     Loaded::Ready(handle) => entry.set_full(Some(handle)),
                     Loaded::Failed(error) => entry.error = Some(error),
-                    Loaded::Unavailable | Loaded::Deferred(_) => {
+                    Loaded::Unavailable => {
                         entry.error = Some("This image could not be read at full size.".into());
+                    }
+                    Loaded::Deferred(_) => {
+                        entry.error = Some(
+                            "Other open images left no memory for its full size. Close them, \
+                             then open it again."
+                                .into(),
+                        );
                     }
                 }
             }
@@ -2671,13 +2698,10 @@ impl Cagents {
                 serial,
                 ref id,
                 Viewed::Loaded(Loaded::Deferred(ref pressure)),
-            ) => {
-                if !self
-                    .image_viewer(host)
-                    .is_some_and(|gallery| gallery.awaits(serial, id))
-                {
-                    return Some(Task::none());
-                }
+            ) if self
+                .image_viewer(host)
+                .is_some_and(|gallery| !gallery.waited && gallery.awaits(serial, id)) =>
+            {
                 if pressure.retained() {
                     let own = match host {
                         ViewerHost::Pane(target) => Some(target),
