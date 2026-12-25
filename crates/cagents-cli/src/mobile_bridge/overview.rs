@@ -3,7 +3,7 @@
 //! [`board`](super::board).
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::Path,
     sync::{
         Arc,
@@ -16,9 +16,10 @@ use cagents_mobile_api as api;
 
 use super::{Failure, Outbox, WatchSocket, daemon_lost, translate};
 use cagents::{
-    agent_execution::directory,
+    agent::standing::Standing,
+    agent_execution::{Authority, directory},
     control::{ControlClient, ControlError},
-    model::HostSessionProof,
+    model::{HostSessionProof, TerminalId},
     terminal::ipc::MobileWatch,
     workspace_model::WorkspaceModel,
 };
@@ -181,7 +182,11 @@ fn sessions(
     control: &mut ControlClient,
     model: &mut Option<WorkspaceModel>,
 ) -> Result<api::Event, ControlError> {
-    let members = read_sessions(control)?;
+    let mut members = read_sessions(control)?;
+    let standings = read_standings(control)?;
+    for member in &mut members {
+        member.standing = standings.get(&member.session.id).copied();
+    }
     // The daemon announces a sessions change for every model edit, so
     // a renamed, reordered or new channel reaches the phone too. The
     // sidebar's arrangement refines the list: without it the phone
@@ -227,6 +232,20 @@ fn read_sessions(control: &mut ControlClient) -> Result<Vec<directory::Member>, 
         }
     }
     Ok(members)
+}
+
+/// What the daemon says each agent is doing. The list stands without it, in
+/// the words of a daemon that can't say.
+fn read_standings(
+    control: &mut ControlClient,
+) -> Result<BTreeMap<TerminalId, Standing>, ControlError> {
+    match control.agent_standings(Authority::default()) {
+        Err(error @ ControlError::Remote { .. }) => {
+            tracing::debug!(%error, "cannot read what each agent is doing");
+            Ok(BTreeMap::new())
+        }
+        read => read,
+    }
 }
 
 /// The shared model as it is now: `held` while the daemon names it current,
@@ -279,7 +298,7 @@ mod tests {
     use super::*;
     use crate::mobile_bridge::Outgoing;
     use cagents::{
-        model::{BootId, HostIncarnation, HostSessionId, TerminalId},
+        model::{BootId, HostIncarnation, HostSessionId},
         notifications,
         terminal::ipc::{
             ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,

@@ -2804,7 +2804,10 @@ impl Cagents {
                     } else {
                         Task::none()
                     };
-                    Task::batch([promoted, self.open_link(url), reread])
+                    // Only the page waits for an open dialog: the form this
+                    // answers may itself be open again.
+                    let open = cosmic::task::message(Message::OpenCreatedPullRequest(url));
+                    Task::batch([promoted, open, reread])
                 }
                 Ok(PullRequestCreationOutcome::NotCreated { failure }) => {
                     self.status = Some(super::pull_request_cards::not_created_notice(&failure));
@@ -2828,6 +2831,7 @@ impl Cagents {
                 };
                 Task::batch([saved, answered])
             }
+            Message::OpenCreatedPullRequest(url) => self.open_link(url),
             Message::RestorePullRequestDialog { dialog, generation } => {
                 self.restore_pull_request_dialog(dialog, generation)
             }
