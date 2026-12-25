@@ -2211,6 +2211,8 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
             field: "report".into(),
             asked: "Which report?".into(),
             values: vec!["The second".into()],
+            typed: Some(0),
+            sent: true,
         }],
         automations: vec![crate::automations::UnsentAutomation {
             base: Some((uuid::Uuid::from_u128(5), 2)),

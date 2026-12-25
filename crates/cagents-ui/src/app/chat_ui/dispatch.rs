@@ -3098,6 +3098,15 @@ impl Cagents {
                     }
                     Ok(()) => None,
                 };
+                let answer_failed = match (&pending.request, &result) {
+                    // A connection that went took the reply with it.
+                    (Some(request), Err(error)) => Some((
+                        request.clone(),
+                        chat::failure::unacknowledged(error)
+                            || !runtime.handle().is_some_and(|handle| handle.is_connected()),
+                    )),
+                    _ => None,
+                };
                 let first_prompt = match (result, unconfirmed) {
                     (Ok(()), _) => {
                         if !pending.followups.is_empty() {
@@ -3121,8 +3130,15 @@ impl Cagents {
                         }
                         if let Some(request) = &pending.request {
                             runtime.answers.retain(|(id, _), _| id != request);
+                            runtime.doubtful_answers.remove(request);
+                            // One that was never sent belongs to another
+                            // question, which had this ID before a restart.
+                            runtime
+                                .saved_answers
+                                .retain(|answer| &answer.request != request || !answer.sent);
                         }
                         runtime.refresh();
+                        resave |= std::mem::take(&mut runtime.draft_echo_settled);
                         let snapshot = runtime.snapshot.clone();
                         runtime.commands.accept(&mut pending, &snapshot);
                         let items = runtime.presents();
@@ -3342,6 +3358,12 @@ impl Cagents {
                         None
                     }
                 };
+                if let Some((request, in_doubt)) = answer_failed
+                    && let Some(runtime) = self.chat_runtime_mut(target)
+                {
+                    runtime.answer_failed(&request, in_doubt);
+                    resave |= std::mem::take(&mut runtime.draft_echo_settled);
+                }
                 // Sent follow-ups were saved with the draft, so a restart
                 // before the next save would offer them to send again. So
                 // was one now in doubt, which is no longer to be offered.
@@ -4732,7 +4754,7 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                // Offered only into an empty composer, for a chat that was cut
+                // Sent only from an empty composer, for a chat that was cut
                 // off or whose turn is still without an outcome: a draft
                 // written since is the reader's, and a turn begun since has
                 // made the question moot.
@@ -4743,6 +4765,11 @@ impl Cagents {
                         || runtime.unanswered() == Some(unanswered::Unanswered::Unfinished))
                 {
                     chat::CHECK_AND_CONTINUE.into()
+                } else if let Some(request) = runtime.cut_off_request_beside_draft() {
+                    // Read together with what is there, and sent by the reader.
+                    runtime.prepend_to_draft(&request, Vec::new());
+                    self.persist();
+                    return self.key_goes_to_composer(target.card);
                 } else {
                     return Task::none();
                 };

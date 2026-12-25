@@ -446,6 +446,7 @@ impl Cagents {
                     runtime.commands.keep_accepted_before_restart(boot);
                     runtime.commands.ask_all_unconfirmed_again();
                     let after = runtime.commands.reconnecting_draft_position();
+                    runtime.doubt_sent_answers();
                     let unsent = runtime.commands.abandon();
                     if !unsent.is_empty() {
                         runtime.restore_outgoing(unsent);
