@@ -243,7 +243,6 @@ impl Cagents {
                 .is_some_and(|typed| typed.elapsed() < UNREAD);
         // After that the row they see highlighted stays the one Enter opens,
         // unless it only has the letters of what they typed.
-        let highlighted = state.selected_index();
         if searching
             && !unread
             && state.selected.is_none()
@@ -252,21 +251,12 @@ impl Cagents {
                 query.fit_told(&row.keys, told) != Some(Fit::Loose)
             })
         {
-            state.selected = Some(highlighted);
+            state.selected = Some(state.selected_index());
         }
         let selected = state.selection_to_keep();
         state.listening.take(&query, answer);
         let again = state.listening.again();
         self.resume_rows_changed(selected);
-        let state = &mut self.resume_ui;
-        if searching && let Some(now) = state.selected {
-            // It stays where it is as well, and the others rank around it, so
-            // the list neither scrolls nor moves under the pointer.
-            let row = state.visible.remove(now);
-            let at = highlighted.min(state.visible.len());
-            state.visible.insert(at, row);
-            state.selected = Some(at);
-        }
         match again.filter(|_| searching) {
             Some(after) => self.ask_what_was_said(&query, after),
             None => Task::none(),

@@ -2342,6 +2342,7 @@ impl Cagents {
     /// Orders and filters the rows again, restoring a choice made before the change.
     fn resume_rows_changed(&mut self, selected: Option<Selection>) {
         let state = &mut self.resume_ui;
+        let highlighted = state.selected_index();
         // Stable, so rows already listed keep their order among equals.
         state
             .rows
@@ -2361,6 +2362,17 @@ impl Cagents {
         state.selected = selected.and_then(|selection| {
             selection.position(state.visible.iter().map(|&index| &state.rows[index]))
         });
+        if !state.query.trim().is_empty()
+            && let Some(now) = state.selected
+        {
+            // The row stays where it is as well, and the others rank around
+            // it, so matches found later neither scroll it out of view nor
+            // move under the pointer.
+            let row = state.visible.remove(now);
+            let at = highlighted.min(state.visible.len());
+            state.visible.insert(at, row);
+            state.selected = Some(at);
+        }
     }
 
     /// The agents being asked for their conversations, named for the header.

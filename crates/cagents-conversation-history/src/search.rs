@@ -12,7 +12,7 @@ use crate::{
     model::TerminalId,
 };
 use memchr::memmem;
-use std::path::Path;
+use std::{cmp::Reverse, path::Path};
 #[cfg(feature = "host")]
 use std::{
     path::PathBuf,
@@ -202,7 +202,8 @@ impl Query {
     /// What one of the messages in `said` holds around what the title, the
     /// place and the messages `shown` beside it don't already show of the
     /// query, in one line: around the query as typed where that was said, else
-    /// around the first word they lack. About `lead` characters come before it.
+    /// from the message with the most of the words they lack. About `lead`
+    /// characters come before what it is around.
     pub fn passage(
         &self,
         keys: &Keys,
@@ -222,8 +223,9 @@ impl Query {
         shown: &[&str],
         lead: usize,
     ) -> Option<(usize, String)> {
-        let mut lacking = self.words.iter().filter(|word| !keys.name(word)).peekable();
-        lacking.peek()?;
+        if self.words.iter().all(|word| keys.name(word)) {
+            return None;
+        }
         let shown: Vec<_> = shown
             .iter()
             .map(|text| one_line(text).to_lowercase())
@@ -232,11 +234,35 @@ impl Query {
         if seen(&self.whole) {
             return None;
         }
-        let find = |text: &String| {
-            let mut said = said.iter().enumerate();
-            said.find_map(|(index, said)| Some((index, around(said, text, lead)?)))
+        let mut messages = said.iter().enumerate();
+        let whole =
+            messages.find_map(|(index, said)| Some((index, around(said, &self.whole, lead)?)));
+        if whole.is_some() {
+            return whole;
+        }
+        let lacking: Vec<_> = self
+            .words
+            .iter()
+            .filter(|word| !keys.name(word) && !seen(word))
+            .collect();
+        // How many of them `text` has, and the first it has before a later one.
+        let has = |text: &str| {
+            let text = text.to_lowercase();
+            let mut has = (0..lacking.len()).filter(|&word| text.contains(lacking[word].as_str()));
+            let first = has.next();
+            (usize::from(first.is_some()) + has.count(), Reverse(first))
         };
-        find(&self.whole).or_else(|| lacking.filter(|word| !seen(word)).find_map(find))
+        // The last of the greatest is taken, so the first of those alike.
+        let (index, said) = said
+            .iter()
+            .enumerate()
+            .rev()
+            .max_by_key(|(_, said)| has(said))?;
+        let passages = lacking
+            .iter()
+            .rev()
+            .filter_map(|word| around(said, word, lead));
+        Some((index, passages.max_by_key(|passage| has(passage))?))
     }
 }
 
@@ -741,6 +767,32 @@ mod tests {
         let said = "the invoice is late, and its rounding is off";
         let passage = query.passage(&keys("Tidy up", "", said), &[said], &["Invoice"], 5);
         assert_eq!(passage.as_deref(), Some("…its rounding is off"));
+    }
+
+    /// One word of several is in many messages, and says little of why the
+    /// conversation was found.
+    #[test]
+    fn a_passage_is_from_the_message_with_most_of_the_words() {
+        let query = Query::new("invoice rounding fails");
+        let passage = |said: &[&str], lead| {
+            let keys = keys("Tidy up", "", &said.join("\n"));
+            query.passage_of(&keys, said, &[], lead)
+        };
+        let some = |index, passage: &str| Some((index, passage.to_owned()));
+        let most = "rounding of an invoice fails";
+        assert_eq!(
+            passage(&["an invoice came", most, "an invoice that fails"], LEAD),
+            some(1, most)
+        );
+        // The first of those alike, and the earlier word.
+        assert_eq!(
+            passage(&["it fails", "an invoice", "one invoice"], LEAD),
+            some(1, "an invoice")
+        );
+        // Around the word near which most of the others are.
+        let far = format!("invoice {} rounding fails", "a ".repeat(200));
+        let (_, near) = passage(&[&far], 5).unwrap();
+        assert!(near.ends_with("rounding fails"), "{near}");
     }
 
     /// The row marks the match that starts a word, so its line is around that.

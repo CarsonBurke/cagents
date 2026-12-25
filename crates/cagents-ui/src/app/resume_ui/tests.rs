@@ -3781,7 +3781,7 @@ fn a_chosen_loose_match_stays_chosen_when_a_chat_with_the_word_arrives() {
     assert_eq!(app.resume_ui.counts, [0, 1, 1]);
 
     arrives(&mut app, row(here, "Open a prt file", 4));
-    assert_eq!(listed(&app), ["Open a prt file", "Part of the plan"]);
+    assert_eq!(listed(&app), ["Part of the plan", "Open a prt file"]);
     assert_eq!(chosen(&app), "Part of the plan");
     assert_eq!(app.resume_ui.counts, [0, 2, 2]);
 
@@ -3957,6 +3957,19 @@ fn an_answer_ranks_the_chats_around_the_one_highlighted() {
     app.resume_ui.listening.typed = None;
     hears(&mut app, vec![late], false);
     assert_eq!(listed(&app), [titles[1], titles[2], titles[0]]);
+    assert_eq!(chosen(&app), titles[1]);
+
+    // Nor does a better match move it that is read, or listed by an agent,
+    // after that.
+    let selected = app.resume_ui.selection_to_keep();
+    let found = found(directory.path(), "Claude's settings", 200);
+    let row = Row::found(found, Provider::Claude, String::new(), "project".into());
+    app.resume_ui.rows.push(row);
+    app.resume_rows_changed(selected);
+    assert_eq!(
+        listed(&app),
+        [titles[1], "Claude's settings", titles[2], titles[0]]
+    );
     assert_eq!(chosen(&app), titles[1]);
 }
 
