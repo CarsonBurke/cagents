@@ -738,12 +738,8 @@ mod tests {
             let mut asked = Vec::new();
             let mut focused = Focused::default();
             for events in batches.into_iter().chain([Vec::new()]) {
-                let mut ui = UserInterface::build(
-                    self.pane(),
-                    WINDOW,
-                    std::mem::take(&mut self.cache),
-                    &mut renderer,
-                );
+                let cache = std::mem::take(&mut self.cache);
+                let mut ui = UserInterface::build(self.pane(), WINDOW, cache, &mut renderer);
                 for task in tasks.drain(..) {
                     let Some(mut steps) = iced::runtime::task::into_stream(task) else {
                         continue;
