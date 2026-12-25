@@ -1168,6 +1168,7 @@ where
             }
         };
     }
+    let handles = device_handles::handles(&mut cli.command).to_vec();
     match execute_with_model_context(cli.command, project_channel_context, service_context) {
         Ok(output) => {
             let code = output.exit_code();
@@ -1175,7 +1176,7 @@ where
             code
         }
         Err(mut error) => {
-            device_handles::elsewhere(&mut error.message, &device_handles::others());
+            device_handles::elsewhere(&mut error.message, &handles);
             emit_error(cli.global.json, &error);
             ExitCode::from(if error.kind == "timeout" { 3 } else { 1 })
         }

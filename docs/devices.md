@@ -510,7 +510,20 @@ cagents agent close build-host:AGENT
 
 `build-host:AGENT` is short for `--device build-host` with `AGENT`, wherever
 `send`, `ask`, `transcript`, `compact`, `resume` or `agent` takes a session, agent
-or run. Without either, it is looked up on this computer only.
+or run. Without either, it is looked up on this computer only. If nothing here has
+that name or ID, the refusal gives the handle to use for each linked device that
+lists it, and a device is never chosen for you.
+
+Allowing agents on a device also gives this computer the list of its sessions:
+`cagents ls --all` shows them beside the ones here, each with its device and a
+handle such as `build-host:7c0fba49` that those commands take. The device
+decides what the list says: each session's ID, provider, state, title, project
+name, whether it is a terminal, and whether it is a person's, one of this
+computer's agents or somebody else's, but not where it works or whose agent
+another computer's is. A title can quote a chat's first prompt. The list leaves
+out the agents of automations that answer permission prompts, whose titles
+quote other sessions' requests. A plain shell on the device is listed by its
+full ID alone, as `cagents --device build-host terminal snapshot ID` takes it.
 
 Your own commands need no link. With `--device`, a command acts on the device
 as you when you run it in a system terminal outside cagents, or type it in an
@@ -542,6 +555,24 @@ there as you. An agent it starts on the device is a session of that device, so
 it may use the device's own links to further devices if a person there allowed
 them.
 
+A prompt it gives one of those agents later, with `agent send`, reaches the
+agent and its chat as that session's message, `sent from` this computer, never
+as something you wrote. The device calls this computer what the link does, and
+**another computer** once it has forgotten the link. A chat still run by a
+background process from an earlier version of cagents, which could not show
+that, does not get the prompt: the run fails and says so. `cagents send` still
+reaches it, and `agent send` does once the chat has been reopened. A device
+whose own cagents is from an earlier version would show the prompt as yours,
+so `agent send` from a session here is refused before anything is sent, until
+you update it with `cagents device update`. What you send yourself from a
+terminal outside cagents still goes. A shell you open inside cagents counts as
+its session here: the same refusal applies, and an updated device shows what
+you send from it as that session's message.
+
+A session here can start an agent on the device with a saved command, but can't
+run one on an agent that already exists there: a command's prompt doesn't say
+who sent it. `agent send` gives that agent a prompt instead.
+
 Mail comes back on its own. The replies a session gets from the device's
 agents and sessions, and the `send parent` messages its agents there send it,
 arrive in the session here as soon as they are sent, as messages from this
@@ -565,11 +596,25 @@ device stays out of reach, and at once when you link or allow it again. Denying 
 the connection; a computer the device forgets can no longer collect its mail
 there.
 
+The list of the device's sessions comes down the same connection as it changes,
+at most every two seconds, and only a connection the link's key proved is given
+it. This computer's daemon keeps it in memory, never on disk, and drops it as
+soon as agents are denied, the device is linked again or unlinked, or the
+connection fails; `ls --all` then says which device it could not list. A device
+that hangs or loses its network without closing the connection can stay listed
+as it last was for two to three minutes, until the connection times out. The
+daemon cuts and strips the titles and names it receives, whatever the device
+sent, and names the device as its link does. It gives the list to this
+computer's own sessions and people. A computer linked to this one can't ask for
+it, but an agent its sessions start here is a session of this computer and can,
+as it can use the links here. A device whose cagents predates the list still
+relays mail, and the listing says to update it.
+
 | Command | What it does |
 | --- | --- |
 | `cagents device list` | Saved devices, whether each is linked, whether agents here may use it, and each mail relay's link state (`connected`, `connecting`, `backing off (<reason>)`, or `waiting for update`). |
-| `cagents device link NAME [--allow-agents]` | Links a saved device. Linking again replaces its key; the agents sessions here started on the device stay theirs. |
-| `cagents device allow-agents NAME` | Lets sessions on this computer use a linked device. |
+| `cagents device link NAME [--allow-agents]` | Links a saved device; with `--allow-agents`, also does what `allow-agents` does. Linking again replaces its key; the agents sessions here started on the device stay theirs. |
+| `cagents device allow-agents NAME` | Lets sessions on this computer use a linked device and list the sessions running there, whose titles can quote a first prompt. |
 | `cagents device deny-agents NAME` | Stops them. Agents they already started there keep running. |
 | `cagents device unlink NAME` | Forgets the link here and on the device. |
 

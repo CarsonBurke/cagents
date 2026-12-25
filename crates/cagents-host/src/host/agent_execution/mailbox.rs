@@ -32,7 +32,9 @@ mod account_watch;
 mod compact;
 mod devices;
 pub(super) use compact::{compact, status as compaction_status};
-pub(in crate::host) use devices::{links_changed, reached as device_reached, relay_statuses};
+pub(in crate::host) use devices::{
+    elsewhere, links_changed, reached as device_reached, relay_statuses,
+};
 mod hook;
 pub(in crate::host) use hook::{Proof as TerminalHookProof, take as take_for_hook};
 pub(in crate::host) mod relay;
@@ -1104,6 +1106,20 @@ pub(super) fn owner_run_prompt(
         session: Some(session),
         title,
         device: None,
+    };
+    Some(seal.seal_owner_run(&from, body))
+}
+
+/// [`owner_run_prompt`] for a linked computer's session, of the peer lineage
+/// `linked`, named with its computer.
+pub(super) fn linked_run_prompt(host: &SharedHost, linked: Lineage, body: &str) -> Option<String> {
+    host.services().delivered_frames()?;
+    let seal = host.services().mailbox_seal()?;
+    let from = Party {
+        lineage: Some(linked),
+        session: None,
+        title: None,
+        device: Some(crate::host::device_trust::computer_of(host, linked)),
     };
     Some(seal.seal_owner_run(&from, body))
 }

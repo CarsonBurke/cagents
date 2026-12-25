@@ -99,6 +99,8 @@ pub enum Capability {
     SendOnce,
     ProjectTrust,
     ChatReopens,
+    LinkedPrompts,
+    DeviceSessions,
 }
 
 impl Capability {
@@ -187,6 +189,8 @@ impl Capability {
         Self::SendOnce,
         Self::ProjectTrust,
         Self::ChatReopens,
+        Self::LinkedPrompts,
+        Self::DeviceSessions,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -277,6 +281,10 @@ impl Capability {
             Self::SendOnce => "agent.send_once.v1",
             Self::ProjectTrust => "project.trust.v1",
             Self::ChatReopens => "chat.reopens.v1",
+            // No request: the daemon shows a prompt a linked computer's
+            // session gives an agent as that session's, or refuses it.
+            Self::LinkedPrompts => "agent.linked_prompts.v1",
+            Self::DeviceSessions => "device.sessions.v1",
         }
     }
 
