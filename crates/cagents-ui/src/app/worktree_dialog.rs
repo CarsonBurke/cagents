@@ -35,6 +35,12 @@ pub struct WorktreeDraft {
     pub(super) recreates: Option<String>,
     /// What Linear said about the issue `branch` names.
     pub(super) issue: Option<linear_issue::IssueLookup>,
+    /// Whether the project's setup is left out. Kept while there is no setup
+    /// to leave out, as a later try may find it again.
+    pub(super) skip_setup: bool,
+    /// Why the setup asked for can't be used. The dialog may close before
+    /// anyone reads it there, so it is said once there is a worktree.
+    pub(super) invalid_setup: Option<String>,
 }
 
 impl WorktreeDraft {
@@ -244,9 +250,6 @@ pub struct WorktreeDialog {
     resolving: Option<Resolution>,
     setup_probe: Option<CancellationToken>,
     setup: WorktreeSetupView,
-    /// The creation this dialog reopened left its setup out, so this one
-    /// starts that way once the setup is read.
-    skip_setup: bool,
     /// Stops reading the branches and comparing them.
     refs_probe: CancellationToken,
     /// Stops asking Linear about the issue the Branch field named.
@@ -300,7 +303,6 @@ impl WorktreeDialog {
             resolving: None,
             setup_probe: None,
             setup: WorktreeSetupView::Absent,
-            skip_setup: false,
             refs_probe: CancellationToken::new(),
             issue_probe: CancellationToken::new(),
             refs_settled: false,
@@ -417,6 +419,19 @@ impl WorktreeDialog {
             run_id: None,
             copy_done: false,
         })
+    }
+
+    /// The input a creation keeps, with what became of its setup.
+    fn submitted_draft(&self) -> WorktreeDraft {
+        let mut draft = self.draft.clone();
+        if let WorktreeSetupView::Ready { skip, .. } = &self.setup {
+            draft.skip_setup = *skip;
+        }
+        draft.invalid_setup = match &self.setup {
+            WorktreeSetupView::Invalid(error) if !draft.skip_setup => Some(error.clone()),
+            _ => None,
+        };
+        draft
     }
 
     /// What can be checked without Git: that there is a branch, and that it
@@ -723,7 +738,7 @@ impl Cagents {
                 primary: loaded.primary,
                 plan: loaded.plan,
                 trusted: loaded.trusted,
-                skip: dialog.skip_setup,
+                skip: dialog.draft.skip_setup,
                 trusting: false,
                 trust_error: None,
             },
@@ -1038,7 +1053,7 @@ impl Cagents {
                 dialog.refuse_missing(request.branch.as_str())
             }
             Ok(mut request) => {
-                let draft = dialog.draft.clone();
+                let draft = dialog.submitted_draft();
                 let replaces = dialog.replaces;
                 request.setup_intent = dialog.setup_intent();
                 dialog.refs_probe.cancel();
@@ -1079,7 +1094,7 @@ impl Cagents {
         if self.dialogs.worktree.is_some() {
             return Task::none();
         }
-        let Some((project_id, repository, draft, failure, skip_setup, existed)) =
+        let Some((project_id, repository, draft, failure, existed)) =
             self.worktree_operations.get(&id).and_then(|operation| {
                 operation.reopenable_draft().map(|draft| {
                     (
@@ -1087,7 +1102,6 @@ impl Cagents {
                         operation.repository().map(Path::to_path_buf),
                         draft.clone(),
                         operation.failure().map(WorktreeInputError::recorded),
-                        operation.skips_setup(),
                         operation.checks_out_existing(),
                     )
                 })
@@ -1108,7 +1122,6 @@ impl Cagents {
         let focus = self.open_worktree_dialog(project_id, repository, draft, error);
         if let Some(dialog) = &mut self.dialogs.worktree {
             dialog.replaces = Some(id);
-            dialog.skip_setup = skip_setup;
             dialog.existing = existed.then(|| dialog.draft.requested_branch().trim().to_owned());
         }
         if submit {
@@ -1334,7 +1347,9 @@ impl Cagents {
                 .into(),
             );
         }
-        let working = if dialog.busy() {
+        let working = if dialog.submit_when_loaded {
+            Some("Reading the project's setup…")
+        } else if dialog.busy() {
             Some("Checking the branch and destination…")
         } else {
             dialog
@@ -1571,8 +1586,8 @@ pub(super) fn worktree_setup_launch_recipe(
     }
 }
 
-/// Says which copy patterns found no file, by name for the first few. A link
-/// is none, however much it looks like one.
+/// Says which copy patterns found nothing, by name for the first few. Setup
+/// doesn't tell a missing file from a link or one it can't read.
 fn nothing_to_copy(patterns: &[String]) -> String {
     const NAMED: usize = 3;
     let mut named = patterns
@@ -1584,7 +1599,9 @@ fn nothing_to_copy(patterns: &[String]) -> String {
     if patterns.len() > NAMED {
         named.push_str(&format!(" and {} more", patterns.len() - NAMED));
     }
-    format!("Setup found no file to copy for {named} (links aren't copied).")
+    format!(
+        "Setup found nothing it can copy for {named}. It leaves out links and anything it can't read."
+    )
 }
 
 /// What setup did besides starting its terminal, when it did anything, found
@@ -1847,12 +1864,16 @@ mod tests {
 
     /// The project has `setup`, which Create waits to hear.
     fn setup_read(app: &mut Cagents, setup: Option<Setup>) {
+        setup_answered(app, Ok(setup));
+    }
+
+    fn setup_answered(app: &mut Cagents, setup: Result<Option<Setup>, String>) {
         let dialog = dialog(app).id;
         drop(app.update(Message::WorktreeProjectLoaded {
             dialog,
             result: Ok(Box::new(Project {
                 managed_directory: ".worktrees".into(),
-                setup: Ok(setup),
+                setup,
             })),
         }));
     }
@@ -2280,6 +2301,7 @@ mod tests {
         app.settings_ui.reset_confirm = false;
 
         let _ = app.update(Message::WorktreeBranchChanged("feature/one".into()));
+        setup_read(&mut app, None);
         let _ = app.update(Message::SubmitWorktree);
         let token = dialog(&app).resolving.as_ref().unwrap().token.clone();
         let _ = app.update(escape(true));
@@ -2450,7 +2472,82 @@ mod tests {
         assert!(!dialog(&app).setup_intent().unwrap().skip);
     }
 
-    /// Trying again leaves the setup out as the first try did.
+    /// Create may be pressed before the setup file turns out to be invalid,
+    /// and the dialog closes, so the finished worktree comes with a warning.
+    #[tokio::test]
+    async fn an_invalid_setup_is_told_once_the_worktree_is_made() {
+        use crate::repository::{WorktreeLock, WorktreeRecord};
+        use cosmic::iced::futures::StreamExt;
+        for skipped in [false, true] {
+            let Fixture {
+                mut app,
+                project,
+                _state,
+            } = fixture();
+            let _ = app.update(Message::WorktreeBranchChanged("feature/one".into()));
+            app.dialogs.worktree.as_mut().unwrap().draft.skip_setup = skipped;
+            let _ = app.update(Message::SubmitWorktree);
+            setup_answered(&mut app, Err("expected `=`".into()));
+            let id = resolution(&app);
+            let _ = app.update(Message::WorktreeInputResolved {
+                project_id: project,
+                operation_id: id,
+                result: Ok(Box::new(request(id))),
+            });
+            let created = app.finish_worktree_operation(
+                id,
+                1,
+                Ok(crate::repository::WorktreeOperationReport {
+                    operation_id: id,
+                    generation: 1,
+                    request: Some(request(id)),
+                    state: WorktreeOperationState::Created,
+                    outcome: Some(WorktreeCreationOutcome::Created {
+                        worktree: WorktreeRecord {
+                            id: crate::model::WorktreeId::new(),
+                            path: "/one".into(),
+                            created_at_unix_ms: None,
+                            head_oid: None,
+                            branch: Some("refs/heads/feature/one".into()),
+                            detached: false,
+                            bare: false,
+                            lock: WorktreeLock::default(),
+                            prunable_reason: None,
+                        },
+                        warnings: Vec::new(),
+                    }),
+                    detail: "created".into(),
+                    created_at_unix_ms: 0,
+                }),
+            );
+            let sent: Vec<_> = iced::runtime::task::into_stream(created)
+                .expect("the worktree is published")
+                .collect()
+                .await;
+            let setup = sent.into_iter().find_map(|action| match action {
+                iced::runtime::Action::Output(cosmic::Action::App(
+                    message @ Message::WorktreeSetupPrepared { .. },
+                )) => Some(message),
+                _ => None,
+            });
+            assert_eq!(setup.is_none(), skipped);
+            let Some(setup) = setup else {
+                continue;
+            };
+            drop(app.update(setup));
+            let notice = &app.notices.entries.back().expect("a notice").notice;
+            assert_eq!(notice.severity, NoticeSeverity::Warning);
+            assert!(notice.message.starts_with("Created the worktree, but"));
+            assert!(
+                notice.details.as_deref().is_some_and(
+                    |details| details.contains("worktree.toml can't be used: expected")
+                )
+            );
+        }
+    }
+
+    /// Trying again leaves the setup out as the first try did, also after a
+    /// try that found no setup to leave out.
     #[test]
     fn a_retry_keeps_the_setup_skipped() {
         let Fixture {
@@ -2460,13 +2557,23 @@ mod tests {
         setup_read(&mut app, Some(setup()));
         let _ = app.update(Message::ToggleWorktreeSetupSkip);
         let _ = app.update(Message::SubmitWorktree);
-        let id = resolution(&app);
+        let mut id = resolution(&app);
+        for setup in [Ok(None), Err("expected `=`".to_owned())] {
+            let _ = app.update(Message::WorktreeInputResolved {
+                project_id: project,
+                operation_id: id,
+                result: Ok(Box::new(request(id))),
+            });
+            not_created(&mut app, id, "network");
+            let _ = app.update(Message::Sidebar(SidebarAction::RetryWorktreeOperation(id)));
+            setup_answered(&mut app, setup);
+            id = resolution(&app);
+        }
         let _ = app.update(Message::WorktreeInputResolved {
             project_id: project,
             operation_id: id,
             result: Ok(Box::new(request(id))),
         });
-        assert!(app.worktree_operations[&id].skips_setup());
         not_created(&mut app, id, "network");
 
         let _ = app.update(Message::Sidebar(SidebarAction::RetryWorktreeOperation(id)));
@@ -3711,13 +3818,13 @@ mod tests {
         let only = notice(&[], &[".env"]).unwrap();
         assert_eq!(
             only.message,
-            "Setup found no file to copy for `.env` (links aren't copied)."
+            "Setup found nothing it can copy for `.env`. It leaves out links and anything it can't read."
         );
         assert_eq!(only.severity, NoticeSeverity::Success);
         let many = notice(&["a"], &[".env", "b", "c/*", "d", "e"]).unwrap();
         assert_eq!(
             many.message,
-            "Worktree setup copied 1 file. Setup found no file to copy for `.env`, `b`, `c/*` and 2 more (links aren't copied)."
+            "Worktree setup copied 1 file. Setup found nothing it can copy for `.env`, `b`, `c/*` and 2 more. It leaves out links and anything it can't read."
         );
         assert_eq!(many.severity, NoticeSeverity::Success);
     }
