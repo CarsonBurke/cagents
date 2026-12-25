@@ -6853,3 +6853,32 @@ fn a_localhost_link_in_a_device_window_opens_the_devices_port() {
         format!("Port {there} on links-test opens as port {here} on this computer.")
     );
 }
+
+/// Links and rows outside the dialog stay enabled while a device window opens
+/// or an operation runs, so a press that has to wait says so.
+#[test]
+fn a_folder_opened_during_a_device_operation_says_to_wait() {
+    let folder = PathBuf::from("/fixture/project");
+    for action in [
+        Action::Open,
+        Action::OpenAt(folder.clone()),
+        Action::OpenIn {
+            path: Some(folder.clone()),
+            panel: Panel::Files,
+        },
+        Action::OpenFile {
+            path: folder.join("notes.md"),
+            fragment: None,
+        },
+        Action::ChooseProject,
+    ] {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.device_ui.busy = true;
+        drop(app.update(Message::Device(action)));
+        assert!(noticed(
+            &app,
+            "Wait for the current device operation to finish, then try again."
+        ));
+        assert!(app.device_ui.busy && !app.device_ui.open);
+    }
+}
