@@ -730,6 +730,8 @@ mod tests {
                 target,
                 cache: Cache::new(),
             };
+            // Its first message was sent long ago.
+            chat.runtime().queue_key_rests.set(None);
             chat.asks(requests);
             chat
         }

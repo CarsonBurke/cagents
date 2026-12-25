@@ -2327,6 +2327,7 @@ impl Runtime {
             limit_wait: Default::default(),
             waiting_work: Default::default(),
             limit_ways: Default::default(),
+            model_catalogs: Default::default(),
             continuing: Default::default(),
             has_keyboard: Default::default(),
             cut_off: Default::default(),
