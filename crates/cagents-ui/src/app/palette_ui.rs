@@ -1254,6 +1254,12 @@ impl Cagents {
             };
             return self.open_palette_pane_in_slot(card, placement);
         }
+        if let Message::Palette(Action::FocusPane(card)) = &message
+            && self.refuse_palette_pane(*card)
+        {
+            self.refuse_in_palette();
+            return Task::none();
+        }
         if matches!(
             message,
             Message::RunCommand(Command::NextDecision | Command::PreviousDecision)

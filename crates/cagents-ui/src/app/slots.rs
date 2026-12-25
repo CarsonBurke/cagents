@@ -796,10 +796,7 @@ impl Cagents {
         // Going to the pane waits for the focused repository's save, as
         // any open does.
         if self.focused_repository_is_saving() {
-            self.status = Some(TransientNotice::warning(
-                Raised::Asked,
-                "The focused repository is saving. Choose again when the save finishes.",
-            ));
+            self.report_command_awaits_save();
             return true;
         }
         false

@@ -261,7 +261,11 @@ impl Cagents {
         direction: crate::workspace::FocusDirection,
         modifiers: keyboard::Modifiers,
     ) -> Task<Message> {
-        if self.workspace_inputs_blocked() || self.focused_repository_is_saving() {
+        if self.workspace_inputs_blocked() {
+            return Task::none();
+        }
+        if self.focused_repository_is_saving() {
+            self.report_command_awaits_save();
             return Task::none();
         }
         let Some(action) = self.next_workspace(direction) else {
