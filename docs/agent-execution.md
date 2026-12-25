@@ -300,8 +300,9 @@ cagents agent send AGENT --acknowledge-interrupted RUN 'Continue from the work a
 
 RUN is the interrupted run's ID, or at least four characters of it, as `agent
 list` shows it. Use a fresh idempotency key if you supply one, and the whole run
-ID to retry with that key. Acceptance transfers the reserved slot to the new run. `agent status` and
-`agent wait AGENT` then follow the new run, and `agent wait RUN_ID` still shows
+ID to retry with that key. The new run takes over the slot the interrupted run
+holds. If that slot was freed because its process is gone, the new run needs one
+of its own and may wait for it. `agent status` and `agent wait AGENT` then follow the new run, and `agent wait RUN_ID` still shows
 the original interrupted result. Prompts previously queued behind the
 interruption are marked unsent. Pending mailbox messages can follow the new run.
 

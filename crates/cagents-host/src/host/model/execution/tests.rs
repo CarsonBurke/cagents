@@ -6252,47 +6252,53 @@ fn agents_cut_off_before_a_restart_of_the_computer_hold_no_slot() {
 
 /// A run cut off since the computer started may still have its process. It
 /// keeps its slot until that process is proved to have stopped, and doesn't
-/// take one again when the conversation opens in another.
+/// take one again when the conversation runs again.
 #[test]
 fn a_cut_off_run_keeps_its_slot_until_its_process_is_gone() {
-    let (mut registry, _directory, mut request) = fixture();
-    registry.use_concurrency(concurrency::Setting::fixed(1));
-    let cut_off = cut_off_agents(&mut registry, &request, 1, source_since_boot);
-    let id = cut_off[0].agent.id;
-    request.idempotency_key = "another".into();
-    let AcceptanceError::LimitReached(refusal) = registry
-        .submit_agent(&Origin::User, &request, 10)
-        .unwrap_err()
-    else {
-        panic!("its process may still run");
-    };
-    assert_eq!(refusal.holders[0].run, cut_off[0].run.id);
+    for in_another in [true, false] {
+        let (mut registry, _directory, mut request) = fixture();
+        registry.use_concurrency(concurrency::Setting::fixed(1));
+        let cut_off = cut_off_agents(&mut registry, &request, 1, source_since_boot);
+        let id = cut_off[0].agent.id;
+        request.idempotency_key = "another".into();
+        let AcceptanceError::LimitReached(refusal) = registry
+            .submit_agent(&Origin::User, &request, 10)
+            .unwrap_err()
+        else {
+            panic!("its process may still run");
+        };
+        assert_eq!(refusal.holders[0].run, cut_off[0].run.id);
 
-    let previous = registry.agent(id).unwrap().session.unwrap();
-    assert!(registry.stop_agent_process(&previous, 11).unwrap());
-    let another = registry.submit_agent(&Origin::User, &request, 12).unwrap();
-    finish_capacity_run(&mut registry, &another);
+        let previous = registry.agent(id).unwrap().session.unwrap();
+        assert!(registry.stop_agent_process(&previous, 11).unwrap());
+        let another = registry.submit_agent(&Origin::User, &request, 12).unwrap();
+        finish_capacity_run(&mut registry, &another);
 
-    let HostedSession::Chat(previous) = previous else {
-        unreachable!()
-    };
-    let mut successor = previous.clone();
-    successor.proof.as_mut().unwrap().host_incarnation =
-        crate::model::HostIncarnation::new("reopened");
-    assert!(
-        registry
-            .adopt_successor(&previous, &successor, None)
-            .unwrap()
-    );
-    assert!(!registry.agent_process_ended(id).unwrap());
-    assert!(registry.agent_has_unverified_run(id).unwrap());
-    request.idempotency_key = "after-reopening".into();
-    assert!(
-        registry
-            .submit_agent(&Origin::User, &request, 40)
-            .unwrap()
-            .created
-    );
+        let HostedSession::Chat(previous) = previous else {
+            unreachable!()
+        };
+        if in_another {
+            let mut successor = previous.clone();
+            successor.proof.as_mut().unwrap().host_incarnation =
+                crate::model::HostIncarnation::new("reopened");
+            assert!(
+                registry
+                    .adopt_successor(&previous, &successor, None)
+                    .unwrap()
+            );
+        } else {
+            assert!(registry.agent_process_runs_again(id, &previous).unwrap());
+        }
+        assert!(!registry.agent_process_ended(id).unwrap());
+        assert!(registry.agent_has_unverified_run(id).unwrap());
+        request.idempotency_key = "after-reopening".into();
+        assert!(
+            registry
+                .submit_agent(&Origin::User, &request, 40)
+                .unwrap()
+                .created
+        );
+    }
 }
 
 #[test]

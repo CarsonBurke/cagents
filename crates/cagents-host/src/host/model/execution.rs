@@ -4188,6 +4188,7 @@ impl Registry {
         {
             return Ok(false);
         }
+        note_interrupted_process_gone_in(&tx, id)?;
         tx.execute(
             "UPDATE agents SET record = json_remove(record, '$.process_end') WHERE id = ?1",
             [id.to_string()],
@@ -5331,7 +5332,9 @@ pub(super) fn agent_is_interactive_in(db: &Connection, id: AgentId) -> Result<bo
 /// where the agent has neither a process nor a launch, where a stop recorded
 /// that its process ended, where all it has comes from before the computer
 /// last started, and where another process has taken over since. A process
-/// this can't tell about may still run.
+/// this can't tell about may still run. A stop is also recorded of a provider
+/// that outlived its daemon with nobody left to reach it: it may finish the
+/// step it was in, but gets no new work.
 fn interrupted_process_gone(db: &Connection, agent: AgentId, run: RunId) -> Result<bool, String> {
     let (record, launch, succeeded): (String, Option<String>, bool) = db
         .query_row(
@@ -5366,8 +5369,8 @@ fn interrupted_process_gone(db: &Connection, agent: AgentId, run: RunId) -> Resu
 
 /// Remembers, for an interruption of `agent` that nobody has acknowledged,
 /// that the process it was in is proved gone, before another takes its place
-/// in the agent's record. It is kept beside the request, which nothing
-/// rewrites and older builds ignore.
+/// in the agent's record. It is kept beside the request, where older
+/// builds ignore it.
 fn note_interrupted_process_gone_in(tx: &Transaction<'_>, agent: AgentId) -> Result<(), String> {
     tx.execute(
         &format!(
