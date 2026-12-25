@@ -1,9 +1,7 @@
 package dev.cagents.mobile.client
 
 import dev.cagents.mobile.protocol.Call
-import dev.cagents.mobile.protocol.NextStepGroup
 import dev.cagents.mobile.protocol.WorkDone
-import dev.cagents.mobile.protocol.WorkItem
 import dev.cagents.mobile.protocol.WorkNext
 import kotlinx.coroutines.CancellationException
 
@@ -66,11 +64,3 @@ suspend fun takeStep(
     show(WorkSteps(next, problem = problem))
     return done
 }
-
-/**
- * Work by what comes next for it, in the order a list shows it, as the
- * computer says it: what it says of none, or in a word this version doesn't
- * know, comes last.
- */
-fun <T> byNextStep(items: List<T>, work: (T) -> WorkItem): Map<NextStepGroup, List<T>> =
-    items.groupBy { work(it).nextStep?.group ?: NextStepGroup.Unknown }.toList().sortedBy { it.first }.toMap()

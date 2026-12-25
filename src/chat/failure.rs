@@ -1342,7 +1342,7 @@ delivery_outcomes! {
     refused send RETIRING_INPUT: "Claude is still finishing earlier requests, so this was not sent.",
         "Try again in a moment.";
     /// An input too large for one protocol frame.
-    refused send OVERSIZED_INPUT: "This is too large to send to Claude, so it was not sent.",
+    refused send OVERSIZED_INPUT: "This is too large, so it was not sent.",
         "Shorten it or split it into smaller messages.";
     /// A request from a window the conversation stopped serving, as when it
     /// restarted and the window has not reconnected to the new one yet.

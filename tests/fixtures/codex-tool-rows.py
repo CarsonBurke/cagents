@@ -28,6 +28,8 @@ An existing CODEX_HOME/fixture-turn-audit.json opts into a bounded record of
 accepted turn model/effort fields, without recording the prompt or other input.
 CODEX_HOME/fixture-account-email names the login that home's account check
 reports, so two linked homes read as two accounts. With
+CODEX_HOME/fixture-account-key present, that home uses an API key instead: its
+account has no name and no plan limits. With
 CODEX_HOME/fixture-rollouts present, starting the thread writes a minimal
 rollout for it under CODEX_HOME/sessions, as Codex keeps one; a peer asked to
 resume a thread it doesn't know adopts it when its own home has that rollout,
@@ -1137,6 +1139,8 @@ class Scenario:
             email = Path(codex_home) / "fixture-account-email"
             if signed_out(codex_home):
                 return [{"id": identifier, "result": {"account": None, "requiresOpenaiAuth": True}}]
+            if (Path(codex_home) / "fixture-account-key").is_file():
+                return [{"id": identifier, "result": {"account": {"type": "apiKey"}, "requiresOpenaiAuth": True}}]
             result = {"account": {"type": "chatgpt", "planType": "free",
                                   "email": email.read_text().strip() if email.is_file() else "fixture@invalid"}}
         elif method == "account/rateLimits/read":
@@ -1144,6 +1148,8 @@ class Scenario:
             # result, such as fixtures/accounts/codex-rate-limits-read.json's.
             if signed_out(codex_home):
                 return [{"id": identifier, "error": {"code": -32603, "message": SIGNED_OUT}}]
+            if (Path(codex_home) / "fixture-account-key").is_file():
+                return [{"id": identifier, "error": {"code": -32600, "message": "The fixture's API key has no plan limits"}}]
             limits = Path(codex_home) / "fixture-rate-limits.json"
             if not limits.is_file():
                 return [{"id": identifier, "error": {"code": -32601, "message": "The fixture reports no usage"}}]

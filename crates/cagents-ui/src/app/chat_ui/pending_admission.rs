@@ -1260,6 +1260,14 @@ impl Cagents {
             }
         }
         self.stash_unsent_chat(card);
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) {
+            // They follow the conversation to the session that goes on with it.
+            for answer in &mut self.chat_ui.unsent_answers {
+                if answer.chat == runtime.session.id {
+                    answer.chat = session.id;
+                }
+            }
+        }
         if let Some(CardRuntime::Chat(runtime)) = self.cards.remove(&card)
             && let Some(draft) = self.chat_ui.drafts.get(&card)
             && let Some(selection) = RecoveredDraftSelection::capture(&runtime, session, draft)

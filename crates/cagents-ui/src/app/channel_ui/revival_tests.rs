@@ -2306,7 +2306,7 @@ fn a_chat_opened_in_a_channel_showing_another_takes_the_keyboard() {
             app.run_workspace_command(Command::ReopenPane, keyboard::Modifiers::empty())
         }),
         ("its row, a link or a notification", |app, _, beside, _| {
-            app.update(Message::FocusCard(beside))
+            app.focus_attention_card(beside)
         }),
         ("its channel", |app, _, _, channel| {
             app.select_channel(channel)
@@ -2325,8 +2325,12 @@ fn a_chat_opened_in_a_channel_showing_another_takes_the_keyboard() {
         let mut window = Keyboard::new(&mut fixture.app);
         let task = go(window.app, saved, beside, channel);
         window.run(task);
-        let front = window.app.workspace.focused().unwrap();
         assert_eq!(window.app.durable.active_channel, Some(channel), "{route}");
+        let front = window
+            .app
+            .workspace
+            .focused()
+            .unwrap_or_else(|| panic!("{route}: no pane is in front"));
         let own = [
             window.app.card_keyboard_focus(front),
             window.app.card_header_widget_id(front),
