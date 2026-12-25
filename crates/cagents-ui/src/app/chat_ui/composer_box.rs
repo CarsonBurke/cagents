@@ -491,6 +491,7 @@ impl Cagents {
             return None;
         };
         let target = runtime.target;
+        let mode = runtime.picked_mode();
         let directory = runtime.session.launch.recipe.working_directory.clone();
         let session = self.redraft_in(target, directory).ok()?;
         // The sidebar loses its row.
@@ -506,6 +507,9 @@ impl Cagents {
         let card = CardId::new();
         self.move_chat_draft(source, card);
         let opened = self.open_quick_chat_draft(card, session);
+        if let Some(CardRuntime::Chat(moved)) = self.cards.get_mut(&card) {
+            moved.carry_picked_mode(mode);
+        }
         let closed = self.let_moved_chat_go(source);
         self.persist();
         self.say_in_chat(card, reason);

@@ -1199,7 +1199,8 @@ impl Cagents {
         beside: Option<CardId>,
         draft_from: Option<CardId>,
     ) -> Task<Message> {
-        self.insert_chat_card_with_lifetime(session, beside, false, draft_from, None)
+        self.insert_chat_card_as(session, beside, false, draft_from, None, None, false)
+            .1
     }
 
     /// Opens a saved conversation in a new card, restoring its manual pane
@@ -1225,20 +1226,6 @@ impl Cagents {
             reopening,
             read_history,
         )
-    }
-
-    pub(super) fn insert_chat_card_with_lifetime(
-        &mut self,
-        session: chat::Session,
-        beside: Option<CardId>,
-        ephemeral: bool,
-        draft_from: Option<CardId>,
-        user_title: Option<String>,
-    ) -> Task<Message> {
-        self.insert_chat_card_as(
-            session, beside, ephemeral, draft_from, user_title, None, false,
-        )
-        .1
     }
 
     pub(super) fn insert_chat_card_as(

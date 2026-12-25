@@ -268,6 +268,33 @@ fn a_key_that_chooses_a_device_or_keeps_the_chat_here_starts_no_chat() {
     }
 }
 
+/// A mode picked for the chat is still its own after a move, and leaving plan
+/// mode still returns to the one it replaced.
+#[test]
+fn choosing_a_project_keeps_the_permission_mode_picked_before() {
+    let Fixture {
+        mut app,
+        shop,
+        card,
+        target,
+        ..
+    } = new_chat();
+    for mode in ["acceptEdits", PLAN_MODE] {
+        drop(app.handle_chat_ui(Action::PermissionMode(target, mode.into())));
+    }
+    assert_eq!(chat_runtime(&app, card).plan_toggle(), Some("acceptEdits"));
+
+    drop(app.handle_chat_ui(Action::ChooseProject(target, shop)));
+
+    let drafts = drafts(&app);
+    assert_eq!(drafts.len(), 1);
+    let moved = drafts[0];
+    assert_ne!(moved.target.card, card);
+    assert_eq!(moved.chosen_permission_mode(), Some(PLAN_MODE));
+    assert_eq!(moved.plan_toggle(), Some("acceptEdits"));
+    assert!(moved.draft_mode_chosen);
+}
+
 /// Moves the only new chat to `project` and returns the account it is then on
 /// and what its launch says of it.
 fn account_after_moving(app: &mut Cagents, project: ProjectId) -> (AccountId, Option<Hold>) {

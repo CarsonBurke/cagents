@@ -632,7 +632,9 @@ impl Cagents {
         ephemeral: bool,
     ) -> Task<Message> {
         self.stash_unsent_chat(source);
+        let mut mode = None;
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&source) {
+            mode = Some(runtime.picked_mode());
             runtime.replace_draft(text_editor::Content::new());
             runtime.replace_attachments(Vec::new());
             runtime.attachment_inserts.unsent = None;
@@ -640,6 +642,11 @@ impl Cagents {
         let title = self.chrome_ui.user_titles.get(&source).cloned();
         let (card, opened) =
             self.insert_chat_card_as(session, None, ephemeral, Some(source), title, None, false);
+        if let Some(CardRuntime::Chat(moved)) = self.cards.get_mut(&card)
+            && let Some(mode) = mode
+        {
+            moved.carry_picked_mode(mode);
+        }
         // The key that chose the project, pressed twice, doesn't start it.
         self.rest_composer_of(card);
         let closed = self.let_moved_chat_go(source);
