@@ -43,8 +43,8 @@ mod model;
 mod network;
 pub mod next_version;
 mod notifications;
-mod parting;
 mod on_copies;
+mod parting;
 mod phone_access;
 mod private_store;
 #[cfg(all(test, target_os = "linux"))]
