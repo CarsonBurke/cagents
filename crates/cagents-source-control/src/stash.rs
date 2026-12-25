@@ -124,8 +124,19 @@ fn submodules(listed: &[u8]) -> impl Iterator<Item = RepoPath> {
         .filter_map(|(_, path)| RepoPath::from_bytes(path).ok())
 }
 
-fn repository_in_the_way(path: &RepoPath) -> String {
-    format!("Stashing could delete {path}, a Git repository of its own. Move it away first.")
+/// The submodules in what `ls-files --stage -z` or `ls-tree -z` lists.
+fn listed_submodules(listed: &[u8]) -> impl Iterator<Item = RepoPath> {
+    listed
+        .split(|byte| *byte == 0)
+        .filter_map(|entry| entry.strip_prefix(b"160000 "))
+        .filter_map(|entry| {
+            let name = entry.iter().position(|byte| *byte == b'\t')? + 1;
+            RepoPath::from_bytes(&entry[name..]).ok()
+        })
+}
+
+fn repository_in_the_way(doing: &str, path: &RepoPath) -> String {
+    format!("{doing} could delete {path}, a Git repository of its own. Move it away first.")
 }
 
 /// "WIP on <branch>: <commit> <subject>" when nobody gave a message, and
@@ -393,7 +404,7 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
                     // Git lists nothing of another repository, and deletes it.
                     let git = self.worktree.join(path.as_path()).join(".git");
                     if git.symlink_metadata().is_ok() {
-                        return Ok(Some(repository_in_the_way(&path)));
+                        return Ok(Some(repository_in_the_way("Stashing", &path)));
                     }
                     folders.insert(path);
                 }
@@ -409,7 +420,7 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
             // Git names a repository as a whole, and would stash no more of it
             // than which commit it is at.
             return Ok(Some(if self.worktree.join(path.as_path()).is_dir() {
-                repository_in_the_way(&path)
+                repository_in_the_way("Stashing", &path)
             } else {
                 format!(
                     "{path} is in a tracked file's place, and Git couldn't bring back what it doesn't track there. Stage it or move it away first."
@@ -417,15 +428,8 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
             }));
         }
         let staged = self.listing(&["ls-files", "--stage", "-z"], &folders, cancellation)?;
-        if let Some(path) = staged
-            .split(|byte| *byte == 0)
-            .filter_map(|entry| entry.strip_prefix(b"160000 "))
-            .find_map(|entry| {
-                let name = entry.iter().position(|byte| *byte == b'\t')? + 1;
-                RepoPath::from_bytes(&entry[name..]).ok()
-            })
-        {
-            return Ok(Some(repository_in_the_way(&path)));
+        if let Some(path) = listed_submodules(&staged).next() {
+            return Ok(Some(repository_in_the_way("Stashing", &path)));
         }
         // Git deletes this one for the folder that was there.
         let ignored = [
@@ -773,7 +777,66 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
         let commit = stash.as_str();
         let base = format!("{commit}^1");
         let mut changes = self.differing(&base, commit, cancellation)?;
-        changes.extend(self.differing(&base, &format!("{commit}^2"), cancellation)?);
+        let staged = format!("{commit}^2");
+        changes.extend(self.differing(&base, &staged, cancellation)?);
+        // A third parent, when there is one, holds the new files.
+        let parents = self.read(&["rev-parse", &format!("{commit}^@")], cancellation)?;
+        let parents = String::from_utf8_lossy(&parents);
+        let new_files = match parents.lines().nth(2) {
+            Some(commit) => paths(&self.read(
+                &["ls-tree", "-r", "-z", "--name-only", "--full-tree", commit],
+                cancellation,
+            )?)
+            .collect::<BTreeSet<_>>(),
+            None => BTreeSet::new(),
+        };
+
+        // Git leaves a submodule's folder as it is, both when it stashes and
+        // when it restores, but only where the stash has the submodule too.
+        // It deletes the folder for a file, and what only that has with it.
+        let submodules = |commit: &str| {
+            let tree = ["ls-tree", "-z", "--full-tree", commit];
+            let listed = self.listing(&tree, &changes, cancellation)?;
+            Ok::<_, RepositoryError>(listed_submodules(&listed).collect::<HashSet<_>>())
+        };
+        let mut left_alone = submodules(commit)?;
+        let staged = submodules(&staged)?;
+        left_alone.retain(|path| staged.contains(path));
+        let replaced = changes
+            .iter()
+            .chain(&new_files)
+            .filter(|path| !left_alone.contains(*path));
+        let at = replaced
+            .clone()
+            .flat_map(|path| path.as_path().ancestors())
+            .collect::<BTreeSet<_>>();
+        let folders = replaced
+            .filter(|path| matches!(self.obstacle(path), Some(Obstacle::Folder)))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let within = self.listing(&["ls-files", "--stage", "-z"], &folders, cancellation)?;
+        if let Some(path) = at
+            .into_iter()
+            .filter_map(|at| RepoPath::parse(at).ok())
+            .chain(listed_submodules(&within))
+            .find(|at| {
+                let git = self.worktree.join(at.as_path()).join(".git");
+                git.symlink_metadata().is_ok()
+            })
+        {
+            return Ok(Some(repository_in_the_way("Restoring", &path)));
+        }
+        // Git doesn't list what is in a submodule that isn't checked out.
+        if let Some(path) = listed_submodules(&within).find(|at| {
+            let folder = self.worktree.join(at.as_path());
+            folder
+                .read_dir()
+                .is_ok_and(|mut inside| inside.next().is_some())
+        }) {
+            return Ok(Some(format!(
+                "{path} is in the stash's way, and Git doesn't track what is in it. Move it away first."
+            )));
+        }
 
         // Whether they clash is for the person to sort out while each is
         // still whole.
@@ -790,15 +853,19 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
             arguments.push("HEAD");
             self.read(&arguments, cancellation)
         };
-        // Git leaves a submodule's folder at the commit it has, both when it
-        // stashes and when it restores. Only a staged one can clash.
-        let mut here = differing_here(&["--ignore-submodules=all"])?;
-        here.extend(differing_here(&["--cached", "--ignore-submodules=none"])?);
+        // A submodule that is left alone clashes only once it is staged.
+        let unstaged = differing_here(&["--ignore-submodules=none"])?;
+        let staged = differing_here(&["--cached", "--ignore-submodules=none"])?;
+        let mut here = paths(&unstaged)
+            .filter(|path| {
+                !left_alone.contains(path) || !matches!(self.obstacle(path), Some(Obstacle::Folder))
+            })
+            .chain(paths(&staged));
         let above = changes
             .iter()
             .flat_map(|change| change.as_path().ancestors())
             .collect::<HashSet<_>>();
-        if let Some(path) = paths(&here).find(|path| {
+        if let Some(path) = here.find(|path| {
             above.contains(path.as_path())
                 || path
                     .as_path()
@@ -810,18 +877,6 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
                 "You have changes to {path}, and so does the stash. Commit or stash yours first."
             )));
         }
-
-        // A third parent, when there is one, holds the new files.
-        let parents = self.read(&["rev-parse", &format!("{commit}^@")], cancellation)?;
-        let parents = String::from_utf8_lossy(&parents);
-        let new_files = match parents.lines().nth(2) {
-            Some(commit) => paths(&self.read(
-                &["ls-tree", "-r", "-z", "--name-only", "--full-tree", commit],
-                cancellation,
-            )?)
-            .collect::<BTreeSet<_>>(),
-            None => BTreeSet::new(),
-        };
 
         let mut files = BTreeSet::new();
         let mut folders = BTreeSet::new();
