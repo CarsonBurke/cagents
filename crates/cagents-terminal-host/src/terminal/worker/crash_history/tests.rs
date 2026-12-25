@@ -108,23 +108,25 @@ fn emit(
     pipe: &(File, io::PipeWriter),
     bytes: &[u8],
 ) {
-    (&pipe.1).write_all(bytes).unwrap();
-    let mut read = 0;
-    while read < bytes.len() {
-        let PtyMessage::Bytes(chunk) = recorder.history().read(&pipe.0, 4096).unwrap() else {
-            panic!("expected bytes");
-        };
-        parser.vt_write(&chunk);
-        recorder.parsed(&chunk);
-        recorder.checkpoint(
-            parser,
-            TerminalSize {
-                columns: parser.cols().unwrap(),
-                rows: parser.rows().unwrap(),
-                ..terminal_size()
-            },
-        );
-        read += chunk.len();
+    for piece in bytes.chunks(8 << 10) {
+        (&pipe.1).write_all(piece).unwrap();
+        let mut read = 0;
+        while read < piece.len() {
+            let PtyMessage::Bytes(chunk) = recorder.history().read(&pipe.0, 4096).unwrap() else {
+                panic!("expected bytes");
+            };
+            parser.vt_write(&chunk);
+            recorder.parsed(&chunk);
+            recorder.checkpoint(
+                parser,
+                TerminalSize {
+                    columns: parser.cols().unwrap(),
+                    rows: parser.rows().unwrap(),
+                    ..terminal_size()
+                },
+            );
+            read += chunk.len();
+        }
     }
 }
 

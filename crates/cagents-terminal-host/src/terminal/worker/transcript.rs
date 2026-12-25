@@ -486,7 +486,9 @@ mod tests {
         let path = temp.path().join("terminal.log");
         let file = open_private_read_write_file(&path).unwrap();
         let original_inode = file.metadata().unwrap().ino();
-        let old = b"old-line-1\nold-line-2\nold-line-3\nold-line-4\n";
+        let old = b"old-line-1-padding-to-exceed-truncated-marker-and-newest\n\
+            old-line-2-padding-to-exceed-truncated-marker-and-newest\n\
+            old-line-3-padding-to-exceed-truncated-marker-and-newest\n";
         file.write_all_at(old, 0).unwrap();
         file.sync_data().unwrap();
 

@@ -401,6 +401,7 @@ impl RepositoryRuntime {
                 // The link went down under the read, which says nothing of
                 // the file. The watch reads it once the device answers again.
                 let mut line = None;
+                let mut conflict_open = None;
                 if let Some(watch) = &self.document_watch {
                     match &result {
                         Ok(_) => watch.arrived(),
@@ -412,6 +413,7 @@ impl RepositoryRuntime {
                             // An open has nothing to show meanwhile and says
                             // so. Its line waits for the read that follows.
                             line = self.pending_line.clone();
+                            conflict_open = self.pending_conflict_open.clone();
                         }
                         Err(_) => {}
                     }
@@ -662,6 +664,7 @@ impl RepositoryRuntime {
                 let task = self.update_inner(RepositoryAction::FileLoaded { identity, result });
                 if matches!(self.document, DocumentState::Failed { .. }) {
                     self.pending_line = line;
+                    self.pending_conflict_open = conflict_open;
                 }
                 self.original_read_attested = attested;
                 if attested && let DocumentState::Editable(document) = &mut self.document {
@@ -730,6 +733,7 @@ impl RepositoryRuntime {
                     // move the retained buffer's original caret or selection.
                     self.pending_editor_navigation = None;
                     self.pending_line = None;
+                    self.pending_conflict_open = None;
                     self.pending_match = None;
                     // The accepted read can finish while another surface or
                     // dialog owns the keyboard. Let the shell restore focus
@@ -790,6 +794,10 @@ impl RepositoryRuntime {
                             .content
                             .restore_scroll_position(self.viewports.editor);
                     }
+                    let pending_conflict = self
+                        .pending_conflict_open
+                        .take()
+                        .filter(|path| *path == identity.path);
                     let line = match self.pending_line.take() {
                         Some((path, line, column)) if path == identity.path => {
                             self.set_surface_mode(SourceSurface::Editor, MarkdownMode::Edit);
@@ -797,7 +805,13 @@ impl RepositoryRuntime {
                         }
                         _ => None,
                     };
-                    let line = line.or_else(|| self.land_pending_match(identity.card));
+                    let line = line
+                        .or_else(|| self.land_pending_match(identity.card))
+                        .or_else(|| {
+                            (pending_conflict.is_some() && self.pending_fragment.is_none())
+                                .then(|| self.land_pending_conflict(identity.card))
+                                .flatten()
+                        });
                     let fragment = self
                         .pending_fragment
                         .take()
@@ -967,7 +981,13 @@ impl RepositoryRuntime {
                             .restore_scroll_position(self.viewports.editor);
                     }
                 }
+                let pending_conflict = self.pending_conflict_open.take().filter(|path| {
+                    self.selected
+                        .as_ref()
+                        .is_some_and(|file| file.path == *path)
+                });
                 let mut line_task = Task::none();
+                let mut landed_explicit = false;
                 if let Some((path, line, column)) = self.pending_line.take()
                     && self.selected.as_ref().is_some_and(|file| file.path == path)
                     && matches!(self.document, DocumentState::Editable(_))
@@ -981,8 +1001,17 @@ impl RepositoryRuntime {
                     line_task = self
                         .place_on_line(identity.card, line, column)
                         .unwrap_or_else(Task::none);
+                    landed_explicit = true;
                 }
                 if let Some(task) = self.land_pending_match(identity.card) {
+                    line_task = task;
+                    landed_explicit = true;
+                }
+                if !landed_explicit
+                    && pending_conflict.is_some()
+                    && self.pending_fragment.is_none()
+                    && let Some(task) = self.land_pending_conflict(identity.card)
+                {
                     line_task = task;
                 }
                 self.refresh_find_matches();
@@ -1901,6 +1930,7 @@ impl RepositoryRuntime {
                 {
                     return Task::none();
                 }
+                self.pending_conflict_open = None;
                 self.capture_native_viewport();
                 if surface == SourceSurface::Editor {
                     self.align_editor_to_diff();
@@ -1924,6 +1954,7 @@ impl RepositoryRuntime {
                     && self.markdown_mode == MarkdownMode::Edit;
                 let was_preview = self.source_surface == SourceSurface::Editor
                     && self.markdown_mode == MarkdownMode::Preview;
+                self.pending_conflict_open = None;
                 self.capture_native_viewport();
                 // Returning to Edit follows whichever surface was on screen:
                 // Diff aligns to the diff line, and a scrolled Preview aligns
@@ -2124,7 +2155,16 @@ impl RepositoryRuntime {
                 {
                     return Task::none();
                 }
-                self.open_comparison(card, file, basis, None)
+                let open_conflict = !self.trail.travelling
+                    && file.conflicted
+                    && basis == DiffBasis::IndexToWorktree
+                    && conflicts::is_text_conflict_status(file.status.as_deref());
+                let path = file.path.clone();
+                let task = self.open_comparison(card, file, basis, None);
+                if open_conflict && matches!(self.document, DocumentState::Loading { .. }) {
+                    self.pending_conflict_open = Some(path);
+                }
+                task
             }
             RepositoryAction::OpenCommittedFile {
                 card,
@@ -2279,6 +2319,7 @@ impl RepositoryRuntime {
                 if !self.can_select_diff_basis(&basis) {
                     return Task::none();
                 }
+                self.pending_conflict_open = None;
                 self.capture_native_viewport();
                 self.basis_resolution = None;
                 self.followed = None;

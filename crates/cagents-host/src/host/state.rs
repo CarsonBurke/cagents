@@ -43,7 +43,7 @@ mod retention;
 pub(super) mod services;
 pub(super) use retention::{Retirement, TerminalRetirements};
 mod setup_restore;
-mod side_by_side;
+pub(in crate::host) mod side_by_side;
 mod subscriptions;
 mod transcript;
 pub(in crate::host) mod watchers;
@@ -4072,6 +4072,11 @@ impl HostState {
         Ok(replay)
     }
 
+    /// Whether a chat or terminal is on its way that no listing shows yet.
+    pub(super) fn is_starting_sessions(&self) -> bool {
+        !self.spawning.is_empty() || !self.chat_spawning.is_empty()
+    }
+
     fn inventory_count(&mut self) -> u64 {
         self.settle_returning_chats();
         let mut count = (self.spawning.len() + self.chat_spawning.len()) as u64;
@@ -4213,7 +4218,7 @@ impl HostState {
         {
             return Err(INVENTORY_CHANGED.into());
         }
-        if !self.spawning.is_empty() || !self.chat_spawning.is_empty() {
+        if self.is_starting_sessions() {
             return Err(
                 "Sessions are still starting; wait for reservations to settle and retry".into(),
             );
@@ -4469,14 +4474,21 @@ impl HostState {
     }
 
     pub(super) fn startup_recovery(&self) -> Option<&str> {
+        self.failed_recovery().or_else(|| {
+            (self.startup_custody.awaiting() != 0)
+                .then_some("Original terminal ownership is awaiting its startup outcome")
+        })
+    }
+
+    /// Why this daemon's recovery failed as a whole. Unlike
+    /// [`Self::startup_recovery`], this leaves out originals that are only
+    /// being adopted, since each one's outcome is its own.
+    pub(super) fn failed_recovery(&self) -> Option<&str> {
         #[cfg(debug_assertions)]
         if let Some(held) = super::fixture_startup_recovery::held() {
             return Some(held.detail());
         }
-        self.startup_recovery.as_deref().or_else(|| {
-            (self.startup_custody.awaiting() != 0)
-                .then_some("Original terminal ownership is awaiting its startup outcome")
-        })
+        self.startup_recovery.as_deref()
     }
 
     /// Whether a terminal this daemon was asked to start runs, or may yet.

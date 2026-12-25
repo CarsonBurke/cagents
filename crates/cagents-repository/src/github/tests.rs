@@ -790,6 +790,67 @@ fn a_failure_to_connect_is_told_from_what_github_answered() {
 }
 
 #[test]
+fn device_transport_failures_are_classified_as_connection_losses_without_blaming_gh_auth() {
+    for reason in [
+        "I/O error while transferring IPC frame: Connection reset by peer (os error 104)",
+        "the daemon closed the connection before responding",
+        "the daemon did not answer within 30 s",
+        "could not be reached over SSH",
+        "build-host could not be reached over SSH: connect to host build-host port 22: Connection timed out. Check that `ssh build-host` connects without asking for a password, then try again.",
+        "could not connect to the daemon: Connection refused (os error 111)",
+        "build-host was reached over SSH, but its cagents daemon did not answer within 30 seconds.",
+        "the device did not answer before the read deadline",
+        "The background service is stopping. It's waiting for its chats and terminals to close.",
+        "The daemon is already shutting down. It is waiting for its session processes to exit.",
+        "Daemon upgrade/shutdown is committed; no further control mutations are accepted",
+        "The application update is still finishing",
+        "Cagents is updating. Try again in a moment.",
+        "device connection is closed",
+        "could not connect to device build-host (SSH host build-host): handshake refused",
+        "The selected device daemon is not running; omit --no-start to start it",
+    ] {
+        assert!(is_device_transport_failure(reason), "{reason}");
+        assert!(is_connection_failure(reason), "{reason}");
+        let availability = GitHubAvailability::Failed {
+            detail: reason.into(),
+        };
+        assert!(availability.is_out_of_reach(), "{reason}");
+        let label = availability.label();
+        let guidance = availability.guidance();
+        for text in [label, guidance.as_str()] {
+            assert!(!text.contains("gh auth status"), "{reason} -> {text}");
+            assert!(!text.contains("IPC frame"), "{reason} -> {text}");
+            assert!(text.contains("Check your connection"), "{reason} -> {text}");
+        }
+    }
+
+    let gh_network = "gh: dial tcp 192.0.2.1:443: connect: connection refused";
+    assert!(!is_device_transport_failure(gh_network));
+    assert!(is_connection_failure(gh_network));
+    let network_guidance = GitHubAvailability::Failed {
+        detail: gh_network.into(),
+    }
+    .guidance();
+    assert!(
+        network_guidance.contains("connection refused"),
+        "{network_guidance}"
+    );
+    assert!(
+        !network_guidance.contains("gh auth status"),
+        "{network_guidance}"
+    );
+
+    let gh_auth = "gh: Bad credentials (HTTP 401)";
+    assert!(!is_device_transport_failure(gh_auth));
+    assert!(!is_connection_failure(gh_auth));
+    let auth_guidance = GitHubAvailability::Failed {
+        detail: gh_auth.into(),
+    }
+    .guidance();
+    assert!(auth_guidance.contains("gh auth status"), "{auth_guidance}");
+}
+
+#[test]
 fn list_parser_accepts_unknown_remote_enum_values() {
     let output = br#"[{"number":7,"title":"Title","state":"FUTURE_STATE","isDraft":false,"headRefName":"feature","headRefOid":"abc","headRepository":{"name":"repo"},"headRepositoryOwner":{"login":"owner"},"baseRefName":"main","author":null,"updatedAt":"2026-01-01T00:00:00Z","url":"https://github.com/owner/repo/pull/7","mergeable":"FUTURE","mergeStateStatus":null,"reviewDecision":null,"labels":[]}]"#;
     let pull_requests = parse_pull_request_list(output, &repository()).unwrap();

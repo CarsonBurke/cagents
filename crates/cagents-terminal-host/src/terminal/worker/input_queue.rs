@@ -1187,7 +1187,7 @@ mod tests {
         assert!(paste.admit_paste(encoded, true, None));
         // Budget 4 would slice `\x1b[200~`.
         assert_eq!(paste.front_chunk(4, true), b"");
-        assert_eq!(paste.front_chunk(4, false), b"\x1b[200");
+        assert_eq!(paste.front_chunk(4, false), b"\x1b[20");
         // Budget 8 lands mid-`€`: stops cleanly after `a`.
         assert_eq!(paste.front_chunk(8, true), b"\x1b[200~a");
         paste.consume(7);

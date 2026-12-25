@@ -9,18 +9,19 @@ older-head applicability case to tolerate.
                     syntax, and suites whose source shows them loading a
                     script that they don't declare; every problem is reported
                     at once
-  plan [--base REV] [--job N]
+  plan [--base REV | --since-passed] [--outputs]
                     print what each CI job runs: the selected suites, a long
                     one split into shards, packed into at most MAX_JOBS jobs
                     that each run WORKERS units at once, by the durations
                     recorded in script-contracts-durations.json. The first job
-                    also makes the source checks, which every run makes. With
-                    --job, print only that job's units, as run --units takes
-                    them; every job of a run plans alike. --base
+                    also makes the source checks, which every run makes. --base
                     plans only the suites that declare a file changed by
                     HEAD's commits since it left REV, or every suite when they
                     change what runs them or a file that none declares. An
-                    edit here to suites' entries alone gets those suites
+                    edit here to suites' entries alone gets those suites.
+                    --since-passed takes the commit of main that last passed on
+                    GitHub for REV, and plans every suite when it learns none.
+                    --outputs prints the plan as the workflow's step outputs
   protocol-base     print the commit the protocol contract compares with
   run [--verbose] [--workers N] [--units JSON | GROUP]
                     run one group's suites, or the [SUITE, "I/N"] units a
@@ -82,7 +83,7 @@ class Suite:
     isolated: bool = True
     env: tuple[tuple[str, str], ...] = ()
     # Globs over more checked-out files the suite reads than it can list in
-    # `sources`, by which `plan --base` picks the suites a change affects.
+    # `sources`, by which `plan` picks the suites a change affects.
     reads: tuple[str, ...] = ()
     # Globs over the files that a check of the whole tree reads only as text.
     # They select the suite too, but do not show that no other suite needs one:
@@ -350,7 +351,8 @@ JOBS = (
                        "tests/fixtures/conversation-work/frames.jsonl", "tests/fixtures/fixture-gh.sh",
                        "crates/cagents-repository/src/github/review_refresh.rs",
                        "crates/cagents-repository/src/github/base_checks.rs",
-                       "crates/cagents-repository/src/github/issue_status.rs"),
+                       "crates/cagents-repository/src/github/issue_status.rs",
+                       "crates/cagents-repository/src/github/command_context.rs"),
               reads=("tests/fixtures/lib/*",),
               syntax=(("sh", "tests/fixtures/fixture-gh.sh"),)),
         Suite("Work board projects fixture", "tests/work_board_projects_fixture.py",
@@ -697,7 +699,7 @@ WORKERS = 5
 # workers busy, up to MAX_JOBS. A suite longer than SHARD_SECONDS is split into
 # shards so that it packs too. A suite with no recorded duration counts as
 # UNRECORDED_SECONDS until a run records one.
-MAX_JOBS = 6
+MAX_JOBS = 4
 JOB_SECONDS = 120
 SHARD_SECONDS = 75
 UNRECORDED_SECONDS = 15
@@ -845,8 +847,7 @@ def makespan(seconds, workers):
 def plan(jobs=JOBS, durations=None):
     """What each CI job runs: every suite of JOBS, or each of a long one's shards,
     packed into jobs by recorded duration, the longest first. The first makes the
-    source checks too, so there is always one. Same commit, same plan: each job
-    of a run works out its own part."""
+    source checks too, so there is always one."""
     durations = recorded_durations() if durations is None else durations
     units = []
     for suite in (suite for job in jobs for suite in job.suites):
@@ -887,10 +888,9 @@ UNTESTED = tuple(f"scripts/{name}" for name in (
 # The names above that only say what each suite is, or what the checks that
 # every run makes look at, with whatever they are written in terms of.
 DECLARATIONS = ("JOBS", "SOURCE_FIXTURES", "UNSCHEDULED", "SHELL_SYNTAX")
-# The plan's first job, which has the source checks too, and the rest.
-WORKFLOWS = (".github/workflows/script-contracts.yml", ".github/workflows/script-contracts-more.yml")
+WORKFLOW = ".github/workflows/script-contracts.yml"
 # What runs the suites, which changes them all.
-RUNNER = ("scripts/script-contracts", *WORKFLOWS, ".github/actions/script-contracts-setup/**")
+RUNNER = ("scripts/script-contracts", WORKFLOW, ".github/actions/script-contracts-setup/**")
 
 
 def glob_pattern(glob):
@@ -923,19 +923,35 @@ def merge_base(root, base, head="HEAD"):
     return found.stdout.strip() or None
 
 
-def changed_paths(root, base, merge_base=False, head="HEAD"):
-    """The paths that differ between BASE, or its merge base with HEAD, and
-    HEAD; None when Git cannot say."""
+def fetched(root, commit):
+    """Whether the checkout, which may be shallow, has COMMIT now."""
     def git(*arguments):
-        return subprocess.run(["git", "-C", str(root), *arguments], capture_output=True)
+        return subprocess.run(["git", "-C", str(root), *arguments], capture_output=True).returncode == 0
 
-    if merge_base:
-        found = git("merge-base", base, head)
-        if found.returncode:
-            return None
-        base = found.stdout.decode().strip()
+    return git("cat-file", "-e", f"{commit}^{{commit}}") or git("fetch", "--no-tags", "--depth=1", "origin", commit)
+
+
+def last_passed(root):
+    """The commit of main that the newest passing run of WORKFLOW tested, or None
+    when GitHub or Git can't give it. Such a run had what changed since the one
+    before it, so by then every suite has passed as that commit has it."""
+    # A fork's branch can be called main as well, but only this repository's are pushed to it.
+    asked = "branch=main&event=push&status=success&per_page=1"
+    runs = f"repos/{{owner}}/{{repo}}/actions/workflows/{Path(WORKFLOW).name}/runs?{asked}"
+    try:
+        found = subprocess.run(["gh", "api", runs, "--jq", ".workflow_runs[].head_sha"], cwd=root, capture_output=True,
+                               text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    commit = found.stdout.strip()
+    return commit if found.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", commit) and fetched(root, commit) else None
+
+
+def changed_paths(root, base, head="HEAD"):
+    """The paths that differ between BASE and HEAD; None when Git cannot say."""
     # Without rename detection a moved file is both of its paths.
-    result = git("diff", "--no-renames", "--no-ext-diff", "--name-only", "-z", base, head, "--")
+    result = subprocess.run(["git", "-C", str(root), "diff", "--no-renames", "--no-ext-diff", "--name-only", "-z",
+                             base, head, "--"], capture_output=True)
     if result.returncode:
         return None
     return sorted({os.fsdecode(path) for path in result.stdout.split(b"\0") if path})
@@ -1299,23 +1315,23 @@ def run_all(root, jobs=JOBS, source_fixtures=SOURCE_FIXTURES, verbose=None, work
     return failures[0][1] if failures else 0
 
 
-def protocol_base(root, event, before=None, fetch=True):
+def protocol_base(root, event, before=None):
     """The commit the protocol contract compares this revision with.
 
     A main push is compared with the commit it replaced, fetched if the
     checkout is shallow.
     """
-    def git(*arguments, **options):
-        return subprocess.run(["git", "-C", str(root), *arguments], capture_output=True, text=True, **options)
-
     if event != "push":
         raise ContractError(f"No protocol comparison base for a {event!r} event")
     if not re.fullmatch(r"[0-9a-f]{40}", before or "") or before == "0" * 40:
         raise ContractError("A trusted comparison base is required for the protocol contract")
-    if git("cat-file", "-e", f"{before}^{{commit}}").returncode:
-        if not fetch or git("fetch", "--no-tags", "--depth=1", "origin", before).returncode:
-            raise ContractError(f"Cannot fetch the comparison base {before}")
+    if not fetched(root, before):
+        raise ContractError(f"Cannot fetch the comparison base {before}")
     return before
+
+
+def compact(value):
+    return json.dumps(value, separators=(",", ":"))
 
 
 def worker_count(text):
@@ -1380,9 +1396,12 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("verify")
     plan_parser = commands.add_parser("plan")
-    plan_parser.add_argument("--base", help="plan only what HEAD's committed changes since its merge base with BASE affect")
-    plan_parser.add_argument("--job", type=int, choices=range(1, MAX_JOBS + 1),
-                             help="print only this job's units, none when the plan needs fewer jobs")
+    since = plan_parser.add_mutually_exclusive_group()
+    since.add_argument("--base", help="plan only what HEAD's committed changes since its merge base with BASE affect")
+    since.add_argument("--since-passed", action="store_true",
+                       help="plan only what changed since the commit of main that last passed on GitHub")
+    plan_parser.add_argument("--outputs", action="store_true",
+                             help="print the first job's units and a matrix of the other jobs, as a GitHub step's outputs")
     base_parser = commands.add_parser("protocol-base")
     base_parser.add_argument("--event", required=True)
     base_parser.add_argument("--before")
@@ -1412,14 +1431,18 @@ def main():
             print(protocol_base(root, args.event, args.before))
             return 0
         if args.command == "plan":
-            changed = changed_paths(root, args.base, merge_base=True) if args.base is not None else None
-            entries = redeclared(root, merge_base(root, args.base)) if RUNNER[0] in (changed or ()) else None
+            base = last_passed(root) if args.since_passed else merge_base(root, args.base) if args.base is not None else None
+            changed = changed_paths(root, base) if base else None
+            entries = redeclared(root, base) if RUNNER[0] in (changed or ()) else None
             jobs, reason = select(JOBS, changed, entries=entries)
-            print(f"Selected {sum(len(job.suites) for job in jobs)} suites: {reason}", file=sys.stderr)
+            print(f"Selected {sum(len(job.suites) for job in jobs)} suites{f' since {base}' if base else ''}: {reason}",
+                  file=sys.stderr)
             planned_jobs = plan(jobs)
-            if args.job is not None:
-                planned_jobs = [unit for job in planned_jobs[args.job - 1:args.job] for unit in job["units"]]
-            print(json.dumps(planned_jobs, separators=(",", ":")))
+            if args.outputs:
+                first, *others = (compact(job["units"]) for job in planned_jobs)
+                print(f"units={first}\nmore={compact([{'job': number, 'units': units} for number, units in enumerate(others, 2)])}")
+            else:
+                print(compact(planned_jobs))
             return 0
         if args.command == "durations":
             lines = [line for log in args.logs for line in log.read_text(errors="replace").splitlines()] \
