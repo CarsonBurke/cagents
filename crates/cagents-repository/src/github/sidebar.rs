@@ -125,11 +125,13 @@ impl<E: ProcessExecutor> GitHubService<E> {
     /// signed in to it and, when it is, its sidebar's pull requests with
     /// their checks. A `revalidate` read, which a refresh makes, reuses what
     /// the last one resolved, and keeps its listing when GitHub says, for
-    /// free, that nothing changed.
+    /// free, that nothing changed. Failing pull requests from `checked_out`
+    /// branches have their checks read before others.
     pub fn read_repository(
         &self,
         checkout: &Path,
         remotes: &[crate::git::RemoteRecord],
+        checked_out: &[&str],
         revalidate: bool,
         cancellation: &CancellationToken,
     ) -> RepositoryRead {
@@ -165,7 +167,13 @@ impl<E: ProcessExecutor> GitHubService<E> {
             }
             *authenticated = true;
             let listed = self
-                .sidebar_listing(&key, validator, SIDEBAR_PULL_REQUEST_LIMIT, cancellation)
+                .sidebar_listing(
+                    &key,
+                    validator,
+                    SIDEBAR_PULL_REQUEST_LIMIT,
+                    checked_out,
+                    cancellation,
+                )
                 .map_err(GitHubAvailability::from_error)?;
             Ok(GitHubAvailability::ready(key, listed))
         })()
@@ -558,12 +566,14 @@ impl<E: ProcessExecutor> GitHubService<E> {
         })
     }
 
-    /// The open page and recent history, kept with `validator`.
+    /// The open page and recent history, kept with `validator`. See
+    /// [`Self::read_repository`] for `checked_out`.
     pub fn sidebar_listing(
         &self,
         repository: &GitHubRepoKey,
         validator: SidebarValidator,
         limit: u16,
+        checked_out: &[&str],
         cancellation: &CancellationToken,
     ) -> Result<SidebarListing, GitHubError> {
         let at = Instant::now();
@@ -574,9 +584,10 @@ impl<E: ProcessExecutor> GitHubService<E> {
         let settling = checks_settling(&pull_requests);
         // An open row GitHub calls failing has its checks listed, in a short
         // read of their own, since that can be over one a later run replaced.
-        self.list_failing_checks(
+        self.list_failing_checks_first(
             repository,
             &mut pull_requests,
+            checked_out,
             REFRESH_CHECKS_WAIT,
             cancellation,
         );
@@ -634,7 +645,12 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 now_unix,
                 REPOSITORY_FOR.as_secs(),
             );
-            super::record_discovered_pull_requests(repository, pull_requests.iter(), cancellation);
+            super::record_discovered_pull_requests(
+                repository,
+                pull_requests.iter(),
+                at_unix_ms / 1000,
+                cancellation,
+            );
         }
         Ok(SidebarListing {
             pull_requests,
@@ -885,7 +901,7 @@ mod tests {
             let listed = match service.sidebar_probe(&repository, reuse, &cancellation) {
                 SidebarProbe::Unchanged(listed) => listed,
                 SidebarProbe::Read(validator) => service
-                    .sidebar_listing(&repository, validator, 50, &cancellation)
+                    .sidebar_listing(&repository, validator, 50, &[], &cancellation)
                     .unwrap(),
             };
             assert_eq!(listed.pull_requests.len(), 1);
@@ -941,7 +957,7 @@ mod tests {
             answered: true,
         };
         service
-            .sidebar_listing(&repository, validator, 50, &cancellation)
+            .sidebar_listing(&repository, validator, 50, &[], &cancellation)
             .unwrap();
         assert!(!lock(&LISTINGS).read.contains_key(&other));
     }
@@ -960,7 +976,7 @@ mod tests {
             let listed = match service.sidebar_probe(&repository, reuse, &cancellation) {
                 SidebarProbe::Unchanged(listed) => listed,
                 SidebarProbe::Read(validator) => service
-                    .sidebar_listing(&repository, validator, 50, &cancellation)
+                    .sidebar_listing(&repository, validator, 50, &[], &cancellation)
                     .unwrap(),
             };
             assert_eq!(
@@ -991,6 +1007,7 @@ mod tests {
             let read = service.read_repository(
                 Path::new("/sidebar-sign-in/checkout"),
                 &remotes,
+                &[],
                 false,
                 &cancellation,
             );
@@ -1256,7 +1273,7 @@ mod tests {
         }];
 
         // First window fetches resolution, probe, and GraphQL listing.
-        let first = service.read_repository(checkout, &remotes, false, &cancellation);
+        let first = service.read_repository(checkout, &remotes, &[], false, &cancellation);
         assert!(matches!(
             first.availability,
             GitHubAvailability::Ready { .. }
@@ -1274,7 +1291,7 @@ mod tests {
 
         // Second window reuses cached resolution and revalidates via free 304
         // Not Modified probe — zero GraphQL `resolve` or `listing` calls!
-        let second = service.read_repository(checkout, &remotes, true, &cancellation);
+        let second = service.read_repository(checkout, &remotes, &[], true, &cancellation);
         assert!(matches!(
             second.availability,
             GitHubAvailability::Ready { .. }

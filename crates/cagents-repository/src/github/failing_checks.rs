@@ -158,6 +158,27 @@ impl<E: ProcessExecutor> GitHubService<E> {
             }
         }
     }
+
+    /// As [`Self::list_failing_checks`], those from the `checked_out` branches
+    /// first: only so many are read, and their worktrees show them too.
+    pub(super) fn list_failing_checks_first(
+        &self,
+        repository: &GitHubRepoKey,
+        pull_requests: &mut [PullRequest],
+        checked_out: &[&str],
+        wait: Duration,
+        cancellation: &CancellationToken,
+    ) {
+        let (first, rest) = pull_requests
+            .iter_mut()
+            .partition::<Vec<_>, _>(|row| checked_out.contains(&row.head_ref_name.as_str()));
+        self.list_failing_checks(
+            repository,
+            first.into_iter().chain(rest),
+            wait,
+            cancellation,
+        );
+    }
 }
 
 impl PullRequest {
@@ -564,6 +585,42 @@ mod tests {
             .filter(|row| row.check_outcome() == Some(CheckOutcome::Passing))
             .count();
         assert_eq!(passing, 20);
+    }
+
+    #[test]
+    fn a_checked_out_branch_has_its_checks_read_among_many_failing() {
+        let repository = repository("checked-out-failing");
+        let head = "a".repeat(40);
+        let mut rows = (1..=25)
+            .map(|number| row(&repository, number, "FAILURE"))
+            .collect::<Vec<_>>();
+        rows[24].head_ref_name = "mine".into();
+        let forge = Arc::new(Forge {
+            asked: Mutex::default(),
+            head: String::new(),
+            answer: |number| {
+                Some(listed(
+                    &repository,
+                    number,
+                    &head,
+                    &[("CANCELLED", 1), ("SUCCESS", 5)],
+                ))
+            },
+        });
+        GitHubService::new("gh", forge.clone()).list_failing_checks_first(
+            &repository,
+            &mut rows,
+            &["mine", "unlisted"],
+            REFRESH_CHECKS_WAIT,
+            &CancellationToken::new(),
+        );
+        assert_eq!(
+            forge.asked.lock().unwrap().concat(),
+            std::iter::once(25).chain(1..=19).collect::<Vec<_>>()
+        );
+        assert_eq!(rows[24].check_outcome(), Some(CheckOutcome::Passing));
+        // The listing keeps its order.
+        assert!(rows.iter().map(|row| row.number).eq(1..=25));
     }
 
     /// A cache shared by the reads of one test, each as another window's.

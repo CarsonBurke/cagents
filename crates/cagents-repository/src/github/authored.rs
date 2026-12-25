@@ -84,6 +84,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             repository.owner, repository.name
         );
         let open_query = format!("{search} is:open");
+        let started_at = polling::now();
         let mut data = self.graphql(
             repository,
             &query,
@@ -118,6 +119,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         super::record_discovered_pull_requests(
             repository,
             open.iter().chain(all.iter()),
+            started_at,
             cancellation,
         );
         Ok(AuthoredPullRequests {

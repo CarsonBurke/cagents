@@ -122,13 +122,15 @@ impl Snapshot {
         }
     }
 
-    /// When and as whom one of these pull requests was read.
+    /// When and as whom one of these pull requests was read, and when its
+    /// checks were: another process's answer can have older ones.
     pub fn read_of(&self, pull_request: &PullRequest) -> Option<Read> {
-        if self.is_other(pull_request) {
+        let read = if self.is_other(pull_request) {
             self.others_read.get(&pull_request.head_ref_name).copied()
         } else {
             self.read
-        }
+        };
+        read.map(|read| pull_request.read_with_checks(read))
     }
 
     /// Whether one of these pull requests was looked up by its branch rather
@@ -1721,6 +1723,55 @@ mod tests {
         memory.others.insert("none-0".into(), found);
         let gone = look_up(&gh, &checkouts(["none-0".to_owned()]), &mut memory, vec![]);
         assert!(gone.others.is_empty() && gone.others_read.is_empty());
+    }
+
+    /// Another process's answer for a branch can have checks from an earlier
+    /// read of its own. They count as that old, and aren't asked for on every
+    /// poll because of it.
+    #[test]
+    fn a_shared_answers_checks_are_as_old_as_their_own_read() {
+        use crate::github::polling;
+        struct Restore(Option<PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                polling::set_test_shared_root(self.0.take());
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("gh-shared");
+        let _restore = Restore(polling::set_test_shared_root(Some(root.clone())));
+        let executor = Arc::new(Others::default());
+        let gh = GitHubService::new("gh", executor.clone());
+        let checked_out = checkouts(["open-2".to_owned()]);
+        look_up(&gh, &checked_out, &mut Memory::default(), vec![]);
+        // Another window's listing, a minute old, with checks it had read
+        // nine minutes before.
+        let answered = polling::now() - 60;
+        let checks_at = (answered - 9 * 60) * 1000;
+        let path = root.join("branch-heads.json");
+        let mut cache: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for entry in cache["entries"].as_object_mut().unwrap().values_mut() {
+            entry["recorded_at"] = answered.into();
+            let found = &mut entry["pull_request"];
+            found["statusCheckState"] = "FAILURE".into();
+            found["statusCheckRollup"] = serde_json::json!([
+                {"__typename": "StatusContext", "context": "b", "state": "FAILURE"},
+            ]);
+            found["checksReadAt"] = checks_at.into();
+        }
+        std::fs::write(&path, cache.to_string()).unwrap();
+        executor.requests.lock().unwrap().clear();
+
+        let mut memory = Memory::default();
+        for _ in 0..3 {
+            let snapshot = look_up(&gh, &checked_out, &mut memory, vec![]);
+            let shown = snapshot.to_work(&snapshot.others["open-2"], false);
+            let read = shown.read.unwrap();
+            assert_eq!(read.at_unix_ms, answered * 1000);
+            assert_eq!(read.checks_at_unix_ms, checks_at);
+        }
+        assert!(executor.requests.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -1002,7 +1002,7 @@ mod tests {
             // Fake auth failures must not pause other fixtures' GitHub polling.
             let (availability, binding) =
                 crate::github::polling::with_scope("review-binding-replacement-fixture", || {
-                    load_repository_github(&repository, &github, false, &cancellation)
+                    load_repository_github(&repository, &[], &github, false, &cancellation)
                 });
             assert!(availability.repository_key().is_none());
             match failure {

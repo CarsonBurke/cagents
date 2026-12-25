@@ -310,8 +310,12 @@ fn read_github<E: ProcessExecutor, G: ProcessExecutor>(
 ) -> GitHubRead {
     let mut availability = match service.remotes(worktree, cancellation) {
         Ok(remotes) => {
+            let checked_out = branches
+                .iter()
+                .map(|(_, branch)| branch.as_str())
+                .collect::<Vec<_>>();
             github
-                .read_repository(worktree, &remotes, revalidate, cancellation)
+                .read_repository(worktree, &remotes, &checked_out, revalidate, cancellation)
                 .availability
         }
         Err(error) => GitHubAvailability::Failed {
