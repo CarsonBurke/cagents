@@ -25,8 +25,9 @@ impl Adapter for Omp {
 
     fn interrupt_interactive_turn(&mut self) -> Result<Step, String> {
         // OMP's abort reaches whichever turn it runs when it reads it, and
-        // it starts what the person queued by itself.
-        if !self.follow_ups.is_empty() {
+        // it starts what the person queued by itself. It may also take back
+        // what they steered with.
+        if !self.steers.is_empty() || !self.follow_ups.is_empty() {
             return Err(crate::chat::protocol::PERSON_QUEUED.into());
         }
         if !self.activity.turn_started() {
@@ -288,8 +289,10 @@ impl Adapter for Omp {
                         sequence: self.sequence,
                         said: text(&request, "message").into(),
                         images: request["images"].is_array(),
-                        answered: false,
-                        overtaken: false,
+                        answered: None,
+                        stop: None,
+                        unclear: false,
+                        reading: false,
                         told: false,
                     });
                 }
@@ -298,11 +301,14 @@ impl Adapter for Omp {
                 step.writes.push(request);
             }
             Command::Interrupt => {
-                let takes_back = self.restores_queue && !self.steers.is_empty();
+                // A steer would start OMP again, and OMP drops what it is
+                // still taking in without saying so.
+                let takes_back = self.restores_queue
+                    && (!self.steers.is_empty() || self.follow_ups.iter().any(Handed::unsettled));
                 let request = self.request(if takes_back { "abort_and_restore_queue" } else { "abort" });
-                if takes_back {
-                    for message in self.steers.iter_mut().chain(&mut self.follow_ups) {
-                        message.overtaken |= !message.answered;
+                for message in self.steers.iter_mut().chain(&mut self.follow_ups) {
+                    if message.unsettled() {
+                        message.stop = Some(OvertakingStop { sequence: self.sequence, answered: None });
                     }
                 }
                 self.stop_requested = self.activity.turn_started();
@@ -485,6 +491,9 @@ impl Adapter for Omp {
                 } else {
                     None
                 };
+                let state_sequence = state_request
+                    .as_ref()
+                    .and_then(|request| self.request_sequence(&request.id));
                 let roster_finished = if command == "get_subagents" {
                     let Some(request) = self
                         .children_request
@@ -549,22 +558,19 @@ impl Adapter for Omp {
                         parent_abort,
                         &mut step,
                     );
-                    if success == Some(true) {
-                        if restored {
-                            self.give_back_unread(text(&frame, "id"), &frame["data"], &mut step);
-                        } else {
-                            self.tell_unread_steers(&mut step);
+                    if let Some(stop) = self.request_sequence(text(&frame, "id")) {
+                        if success == Some(true) && restored {
+                            self.give_back_unread(stop, &frame["data"], &mut step);
+                        } else if success == Some(true) {
+                            self.tell_unread_steers(stop, &mut step);
                         }
+                        self.answer_overtaking_stop(stop, &mut step);
                     }
                 }
                 if matches!(command, "steer" | "follow_up") {
                     let request = text(&frame, "id");
                     match success {
-                        Some(true) => {
-                            if !self.accept_handed(request, &mut step) {
-                                return Ok(step);
-                            }
-                        }
+                        Some(true) => self.accept_handed(request, &mut step),
                         Some(false) => {
                             self.steers.retain(|steer| steer.request != request);
                             self.follow_ups.retain(|queued| queued.request != request);
@@ -603,8 +609,13 @@ impl Adapter for Omp {
                             _ => return Ok(self.fail_history(page.cursor, error.into())),
                         }
                     }
+                    if let Some(requested) = state_sequence {
+                        self.settle_overtaken(requested, &Value::Null, &mut step);
+                    }
                     if command == "get_state" && self.history_recovery_deadline.is_some() {
-                        return Ok(self.fail_history(None, error.into()));
+                        let mut failed = self.fail_history(None, error.into());
+                        failed.prompt_acknowledgement = step.prompt_acknowledgement;
+                        return Ok(failed);
                     }
                     if tracked_compaction {
                         step.compaction = Some(if success == Some(false) {
@@ -768,8 +779,7 @@ impl Adapter for Omp {
                             self.configured_reasoning = None;
                             self.plan.clear();
                             self.usage = chat::Usage::default();
-                            self.follow_ups.clear();
-                            self.steers.clear();
+                            self.leave_handed(&mut step);
                             step.events.push(Event::Reset {
                                 reason: "OMP changed the current conversation.".into(),
                             });
@@ -779,16 +789,9 @@ impl Adapter for Omp {
                         // Every release that counts these has the Stop that
                         // gives the queue back; no release says so itself.
                         self.restores_queue = data["queuedMessages"]["liveSteered"].is_u64();
-                        let waiting = data["queuedMessages"]["steering"]
-                            .as_array()
-                            .map(Vec::len)
-                            .or_else(|| {
-                                data["queuedMessageCount"]
-                                    .as_u64()
-                                    .and_then(|count| usize::try_from(count).ok())
-                            });
-                        if let Some(waiting) = waiting {
-                            self.forget_read_steers(waiting);
+                        if let Some(requested) = state_sequence {
+                            self.settle_overtaken(requested, data, &mut step);
+                            self.forget_read(requested, data);
                         }
                         let streaming = data["isStreaming"].as_bool();
                         let compacting = data["isCompacting"].as_bool();
@@ -1170,27 +1173,14 @@ impl Adapter for Omp {
                 // A queued message OMP takes in begins an exchange of its own.
                 if text(message, "role") == "user" {
                     let said = content_text(&message["content"]);
-                    let steered = message["steering"] == true;
-                    if !steered
-                        && let Some(at) = self
-                            .follow_ups
-                            .iter()
-                            .position(|queued| queued.said == said)
-                    {
-                        // OMP takes its follow-ups in the order they were
-                        // queued, so none queued before this one is still
-                        // to come: a stop or a new conversation dropped it.
-                        self.follow_ups.drain(..at);
-                        if kind == "message_end" {
-                            self.follow_ups.pop_front();
+                    if message["steering"] == true {
+                        // Another agent's is none of the reader's.
+                        if kind == "message_start" && message["attribution"] != "agent" {
+                            self.read_steer(&said, &mut step);
                         }
+                    } else if self.read_follow_up(&said, kind == "message_end", &mut step) {
                         step.follow_ups
                             .extend(items.iter().map(|item| item.id.clone()));
-                    } else if kind == "message_start"
-                        && let Some(at) = self.steers.iter().position(|steer| steer.said == said)
-                    {
-                        // Read in the order they were sent, too.
-                        self.steers.drain(..=at);
                     }
                 }
                 step.events.extend(items.into_iter().map(Event::Item));

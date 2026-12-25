@@ -2303,8 +2303,7 @@ impl Cagents {
             }
             (QueuedStep::Prompt, Ok(())) => Some(None),
             (QueuedStep::Prompt, Err(error))
-                if provider == Provider::Omp
-                    && error.starts_with(chat::failure::OMP_PROMPT_REFUSED) =>
+                if provider == Provider::Omp && chat::failure::omp_prompt_returned(&error) =>
             {
                 let queued = runtime.queued.take().expect("first prompt still pending");
                 runtime.restore_refused_omp_prompt(queued.prompt, pending.prompt_source.take());

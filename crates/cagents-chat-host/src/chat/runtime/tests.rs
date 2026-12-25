@@ -11614,6 +11614,7 @@ fn repeated_failed_verifications_keep_only_bounded_latest_detail_and_history() {
 /// also behind another, while the conversation goes on taking commands.
 #[test]
 fn each_message_the_provider_answers_later_is_answered_by_itself() {
+    use crate::chat::failure::delivery::LOST_DELIVERY_OUTCOME;
     struct Answers(crossbeam_channel::Sender<()>);
     impl Adapter for Answers {
         fn initialize(&mut self) -> Result<Step, String> {
@@ -11638,18 +11639,19 @@ fn each_message_the_provider_answers_later_is_answered_by_itself() {
                         ..Step::default()
                     }
                 }
-                // The provider's answer to the message `model` names.
-                Command::SetModel { model, .. } => Step {
-                    prompt_acknowledgement: Some(PromptAcknowledgement::Settled {
-                        result: if model.starts_with("refused") {
-                            Err(format!("fixture refuses {model}"))
-                        } else {
-                            Ok(())
-                        },
-                        request: model,
-                    }),
-                    ..Step::default()
-                },
+                // The provider's answer to each message `model` names.
+                Command::SetModel { model, .. } => {
+                    let mut step = Step::default();
+                    for message in model.split('+') {
+                        let result = match message {
+                            "refused" => Err(format!("fixture refuses {message}")),
+                            "unconfirmed" => Err(LOST_DELIVERY_OUTCOME.into()),
+                            _ => Ok(()),
+                        };
+                        step.settle_prompt(message.into(), result);
+                    }
+                    step
+                }
                 _ => return Err("unsupported fixture command".into()),
             })
         }
@@ -11708,6 +11710,15 @@ fn each_message_the_provider_answers_later_is_answered_by_itself() {
         assert_eq!(
             refused.join().unwrap(),
             Err(Rejection::Refused("fixture refuses refused".into()))
+        );
+        // One frame can answer for several, and not know what became of one.
+        let unconfirmed = send("unconfirmed");
+        let kept = send("kept");
+        answer("unconfirmed+kept");
+        assert_eq!(kept.join().unwrap(), Ok(()));
+        assert_eq!(
+            unconfirmed.join().unwrap(),
+            Err(Rejection::Unacknowledged(LOST_DELIVERY_OUTCOME.into()))
         );
     }
     // One the provider never answers may have been taken.

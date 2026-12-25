@@ -186,6 +186,15 @@ pub const CONNECTION_LOST: &str = "The connection to this chat's agent was lost,
 /// The exact Oh My Pi request was refused before it accepted the prompt.
 pub const OMP_PROMPT_REFUSED: &str = "Oh My Pi refused the prompt.";
 
+/// A Stop made Oh My Pi drop the exact message before reading it.
+pub const OMP_PROMPT_STOPPED: &str = "The turn was stopped before Oh My Pi got this message.";
+
+/// Whether `reason` says Oh My Pi certainly doesn't have the message, so it
+/// goes back to whoever wrote it.
+pub fn omp_prompt_returned(reason: &str) -> bool {
+    reason.starts_with(OMP_PROMPT_REFUSED) || reason == OMP_PROMPT_STOPPED
+}
+
 /// Daemon refusals for cache reads when the requester's chat view changes.
 pub mod cache_read {
     pub const HIDDEN: &str = "Make the chat visible before reading its cached content";

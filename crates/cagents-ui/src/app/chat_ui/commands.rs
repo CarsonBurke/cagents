@@ -2284,6 +2284,22 @@ mod tests {
         }
 
         #[test]
+        fn a_message_a_stop_kept_from_oh_my_pi_returns_without_a_chat_error() {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card =
+                live_chat_for_provider(&mut app, crate::agent::Provider::Omp, Some(KNOWN_THREAD));
+            sending(&mut app, card, "Check the docs");
+            let stopped = chat::failure::OMP_PROMPT_STOPPED;
+            settle(&mut app, card, Err(stopped.into()));
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.composer.text(), "Check the docs");
+            assert!(runtime.commands.in_flight().is_none());
+            assert_eq!(runtime.composer_note(), Some(stopped));
+            assert_eq!(runtime.error, None);
+            assert!(runtime.failures.is_empty());
+        }
+
+        #[test]
         fn returning_the_provider_queue_keeps_edits_to_the_refused_prompt() {
             let mut app = crate::app::tests::context_inspector_test_app(false);
             let card =

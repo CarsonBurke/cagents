@@ -31,6 +31,44 @@ pub(super) fn refused_prompt(request: &str, reason: &str) -> PromptAcknowledgeme
     }
 }
 
+/// Which of the reader's messages in `handed` each of `entries` is, which the
+/// Stop `stop` took back from one queue. OMP held those `held` before the Stop,
+/// and `cut` entries are missing at the end.
+pub(super) fn match_returned(
+    entries: &[Value],
+    handed: &VecDeque<Handed>,
+    held: &[usize],
+    cut: bool,
+    stop: u64,
+) -> Vec<Option<usize>> {
+    // OMP reads them in order, so it returns the last ones it held, though
+    // perhaps in words of its own.
+    if !cut
+        && handed.iter().all(|message| message.stop.is_none())
+        && let Some(read) = held.len().checked_sub(entries.len())
+        && held[read..].iter().zip(entries).all(|(at, entry)| {
+            handed[*at].may_be_rewritten() || handed[*at].says(text(entry, "text"))
+        })
+    {
+        return held[read..].iter().copied().map(Some).collect();
+    }
+    let mut matched = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let said = text(entry, "text");
+        let free = |at: &usize| !matched.contains(&Some(*at)) && handed[*at].says(said);
+        let at = held.iter().copied().find(free).or_else(|| {
+            (0..handed.len())
+                .filter(|at| {
+                    let overtaken = handed[*at].stop.as_ref();
+                    overtaken.is_some_and(|overtaken| overtaken.sequence == stop)
+                })
+                .find(free)
+        });
+        matched.push(at);
+    }
+    matched
+}
+
 pub(super) fn prompt_failure_notice(reason: &str, refused: bool) -> Item {
     const REASON_PREVIEW_BYTES: usize = 160;
     let heading = if refused {
