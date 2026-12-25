@@ -2169,7 +2169,7 @@ impl Runtime {
 mod tests {
     use super::super::tests::{
         KNOWN_THREAD, chat_runtime, chat_runtime_mut, composer_key_messages, history_app_for,
-        live_chat, live_chat_for_provider, permission_key, publish, settle, texts, visible_text,
+        live_chat, live_chat_for_provider, permission_key, settle, texts, visible_text,
     };
     use super::*;
 
@@ -3296,7 +3296,7 @@ mod tests {
     fn a_message_that_settles_with_the_latest_page_is_saved_so() {
         for changed in [false, true] {
             let (mut app, card, target, handle) = history_app_for(Provider::Codex);
-            publish(&mut app, target, &handle, |snapshot| {
+            super::super::tests::publish(&mut app, target, &handle, |snapshot| {
                 snapshot.has_later = true;
             });
             drop(app.handle_chat_ui(Action::Latest(target)));
