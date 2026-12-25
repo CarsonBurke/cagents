@@ -31,7 +31,6 @@ fn stopped(state: &HostState, source: &Session) -> bool {
         || handle.is_read_only_history()
         || handle.is_close_only()
         || handle.actor_identity().is_some()
-        || handle.launch_account_scope().is_err()
         // Completion alone also covers a server that was only let go of.
         || current.native_continuity.retains_provider()
         // A failed sign-in reopens on its own terms.
@@ -54,6 +53,11 @@ pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectRes
     }
     let record = state.chats.get(&source.id)?;
     let handle = record.handle();
+    // An account folder that wasn't there when it started can't be told apart
+    // from another one now.
+    if handle.launch_account_scope().is_err() {
+        return None;
+    }
     // It would start in the mode it last confirmed, which can allow more than
     // one the person chose since, or one an account move still owes it.
     if !handle.stopped_mode_settled()

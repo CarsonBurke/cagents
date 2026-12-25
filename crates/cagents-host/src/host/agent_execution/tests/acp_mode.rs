@@ -896,6 +896,12 @@ fn prompts_with(state: &Path, text: &str) -> usize {
         .count()
 }
 
+/// Where Muse keeps its login, which its account is known by.
+fn install_muse_account() {
+    let config = std::env::var_os("XDG_CONFIG_HOME").unwrap();
+    std::fs::create_dir_all(Path::new(&config).join("muse")).unwrap();
+}
+
 fn loads(state: &Path) -> usize {
     frames(state)
         .iter()
@@ -912,6 +918,7 @@ fn a_crashed_acp_chat_resumes_in_place_without_repeating_its_message() {
     let root = path.parent().unwrap();
     install_fixture_scripts(root);
     std::fs::create_dir_all(root.join("home/.gemini/antigravity-cli")).unwrap();
+    install_muse_account();
     for (provider, program, mode) in [
         (Provider::Antigravity, "agy", "plan"),
         (Provider::Muse, "muse", "auto"),
@@ -1050,6 +1057,7 @@ fn a_crash_before_a_chosen_mode_is_confirmed_does_not_resume() {
     let root = path.parent().unwrap();
     install_fixture_scripts(root);
     std::fs::create_dir_all(root.join("home/.gemini/antigravity-cli")).unwrap();
+    install_muse_account();
     for (provider, program, had, chosen, sent) in [
         // Antigravity leaves this mode only in a new process, once its turn ends.
         (
@@ -1169,6 +1177,67 @@ fn a_crash_before_a_chosen_mode_is_confirmed_does_not_resume() {
         assert_eq!(loads(&state), loaded);
         request(ClientRequest::ChatClose { chat_id: id }).unwrap();
     }
+}
+
+/// Muse makes its account folder itself, so its first chat can start without.
+#[test]
+fn a_crashed_chat_from_before_its_account_folder_says_how_to_go_on() {
+    if isolated("host::agent_execution::tests::acp_mode::a_crashed_chat_from_before_its_account_folder_says_how_to_go_on").is_some() {
+        return;
+    }
+    let (host, _, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    let state = install_fixture_provider(root, "muse", "muse");
+    let session = chat::fresh_session(
+        Provider::Muse,
+        TerminalId::new(),
+        root.join("project"),
+        &crate::account::Account::system(Provider::Muse),
+    )
+    .unwrap();
+    let id = session.id;
+    let request = |request| crate::host::chat::process(&host, 17, request);
+    request(ClientRequest::ChatStart {
+        session,
+        source: None,
+        terminate_source: false,
+        execution_environment: Default::default(),
+    })
+    .unwrap();
+    let handle = host.lock().unwrap().chats[&id].handle();
+    eventually(|| handle.is_ready(), "the provider did not open");
+    assert!(handle.launch_account_scope().is_err());
+    request(ClientRequest::ChatCommand {
+        chat_id: id,
+        command: Command::Prompt {
+            text: "Record an opening turn".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        },
+    })
+    .unwrap();
+    eventually(
+        || handle.is_idle() && handle.finished_at().is_some(),
+        "the opening turn did not finish",
+    );
+    install_muse_account();
+    crash(&handle);
+
+    let loaded = loads(&state);
+    let source = host.lock().unwrap().chats[&id].current_session();
+    let refused = request(ClientRequest::ChatResumeDirect {
+        source,
+        execution_environment: Default::default(),
+    })
+    .err()
+    .unwrap();
+    assert_eq!(
+        refused.message,
+        "Muse stopped, and this chat can't start it again. Close the chat, then reopen it with Resume chat in the new tab (+) menu"
+    );
+    assert_eq!(loads(&state), loaded);
+    request(ClientRequest::ChatClose { chat_id: id }).unwrap();
 }
 
 #[test]
