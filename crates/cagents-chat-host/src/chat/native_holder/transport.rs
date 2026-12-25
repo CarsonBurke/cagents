@@ -1532,7 +1532,7 @@ impl Residence {
         self.provider_stopped = true;
         if let Some(temp) = self.temp.take() {
             let path = temp.path().to_path_buf();
-            if let Err(error) = temp.close_if_unused() {
+            if let Err(error) = temp.close() {
                 eprintln!(
                     "Could not remove Codex temporary directory {}: {error}",
                     path.display()
