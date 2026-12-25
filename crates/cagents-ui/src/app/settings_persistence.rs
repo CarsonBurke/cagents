@@ -379,25 +379,31 @@ impl Cagents {
         view
     }
 
-    pub(super) fn next_window_view_save(&self) -> WindowViewSave {
-        WindowViewSave {
+    /// The window's view as it is now, to be written off the event loop.
+    /// `None` when the window has no store to keep it in.
+    pub(super) fn capture_window_view_save(&self) -> Option<WindowViewSave> {
+        let view = self.capture_window_view();
+        Some(WindowViewSave {
+            store: self.session.as_ref()?.operation_store(),
+            view,
             revision: crate::revision::next_revision(),
             committed: Arc::clone(&self.settings_persistence.window_view_save_lane),
-        }
+        })
     }
 
     pub(super) fn checkpoint_window_view(&mut self) -> Task<Message> {
         if !self.settings_persistence.take_window_view_save_pending() {
             return Task::none();
         }
-        let Some(session) = &self.session else {
+        self.save_window_view_task()
+    }
+
+    fn save_window_view_task(&self) -> Task<Message> {
+        let Some(save) = self.capture_window_view_save() else {
             return Task::none();
         };
-        let store = session.operation_store();
-        let view = self.capture_window_view();
-        let save = self.next_window_view_save();
         cosmic::task::future(async move {
-            let result = tokio::task::spawn_blocking(move || save.write(&store, &view))
+            let result = tokio::task::spawn_blocking(move || save.write())
                 .await
                 .map_err(|error| error.to_string())
                 .and_then(|result| result);
@@ -405,18 +411,10 @@ impl Cagents {
         })
     }
 
-    pub(super) fn save_window_view_now(&self) -> Result<(), String> {
-        let Some(session) = &self.session else {
-            return Ok(());
-        };
-        let view = self.capture_window_view();
-        self.next_window_view_save()
-            .write(&session.operation_store(), &view)
-    }
-
     pub(super) fn capture_settings_save(&mut self) -> Result<SettingsSave, String> {
         #[cfg(test)]
         terminal_output_tests::record_settings_capture();
+        self.prune_pane_title_overrides();
         if self.settings_write_blocked {
             return Err(
                 "settings were not loaded successfully; use Reset all settings to replace them"
@@ -427,9 +425,6 @@ impl Cagents {
             Some(path) => path,
             None => settings::default_path().map_err(|error| error.to_string())?,
         };
-        self.prune_pane_title_overrides();
-        let view = self.capture_window_view();
-        let view_save = self.next_window_view_save();
         let generation = self.settings_persistence.advance_save_generation();
         // A save must not write the defaults of a reset that failed, nor
         // reset the file after all, before the window hears of the failure.
@@ -450,9 +445,6 @@ impl Cagents {
             path,
             base: Arc::clone(&self.settings_persistence.base),
             desired: undone.unwrap_or_else(|| self.settings.clone()),
-            view,
-            view_save,
-            store: self.session.as_ref().map(SessionRuntime::operation_store),
             lane: Arc::clone(&self.settings_persistence.save_lane),
             failed: Arc::clone(&self.settings_persistence.failed_generation),
             made_reset: Arc::clone(&self.settings_persistence.made_reset),
@@ -471,6 +463,16 @@ impl Cagents {
         }
         if let Some(path) = self.settings_persistence.acknowledge_save(saved) {
             self.settings_path = Some(path);
+        }
+    }
+
+    /// Takes in how a save of the settings beside the workspace's ended. The
+    /// workspace doesn't depend on it, and one that failed was told of by the
+    /// change it was for.
+    pub(super) fn settle_settings_save(&mut self, saved: Result<SettingsSaved, String>) {
+        match saved {
+            Ok(saved) => self.acknowledge_settings_save(saved),
+            Err(error) => tracing::warn!(%error, "saved the workspace without the settings"),
         }
     }
 
@@ -500,20 +502,15 @@ impl Cagents {
     }
 
     pub(super) fn save_settings_now(&mut self) -> Result<(), String> {
-        let mut settings = self.capture_settings_save();
+        let save = self.capture_settings_save();
         // The final SQLite view does not need a writable settings file or
-        // the settings writer's lock. Reuse the capture when both can save.
-        let view = match &mut settings {
-            Ok(save) => save
-                .store
-                .take()
-                .map_or(Ok(()), |store| save.view_save.write(&store, &save.view)),
-            Err(_) => self.save_window_view_now(),
-        };
-        if let Err(error) = view {
+        // the settings writer's lock.
+        if let Some(view) = self.capture_window_view_save()
+            && let Err(error) = view.write()
+        {
             tracing::error!(%error, "failed to persist the final window view");
         }
-        let saved = settings?.run()?;
+        let saved = save?.run()?;
         self.acknowledge_settings_save(saved);
         Ok(())
     }
@@ -524,13 +521,16 @@ impl Cagents {
         }
         let save = self.capture_settings_save();
         let generation = self.settings_persistence.save_generation;
-        cosmic::task::future(async move {
+        // Each is written, and reported, whatever becomes of the other.
+        let view = self.save_window_view_task();
+        let settings = cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || save?.run())
                 .await
                 .map_err(|error| error.to_string())
                 .and_then(|result| result);
             Message::SettingsSaved { generation, result }
-        })
+        });
+        Task::batch([view, settings])
     }
 
     pub(super) fn capture_workspace_save(&mut self) -> Result<WorkspaceSave, String> {
@@ -541,7 +541,8 @@ impl Cagents {
             .ok_or_else(|| "this window has nowhere to save".to_owned())?
             .request_flush()?;
         Ok(WorkspaceSave {
-            settings: self.capture_settings_save()?,
+            settings: self.capture_settings_save(),
+            view: self.capture_window_view_save(),
             flush,
         })
     }

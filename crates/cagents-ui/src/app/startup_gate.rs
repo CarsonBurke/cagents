@@ -1830,9 +1830,8 @@ impl Cagents {
         settings: Result<SettingsSaved, String>,
         saved: Result<(), String>,
     ) {
-        let result = settings
-            .map(|settings| self.acknowledge_settings_save(settings))
-            .and(saved)
+        self.settle_settings_save(settings);
+        let result = saved
             .map_err(bounded_report)
             .and_then(|()| self.current_startup_verdict());
         if result.is_ok()
@@ -1884,8 +1883,8 @@ impl Cagents {
         saved: Result<(), String>,
     ) -> Task<Message> {
         self.startup_gate.saving = false;
-        let settings = settings.map(|settings| self.acknowledge_settings_save(settings));
-        if let Err(error) = settings.and(saved) {
+        self.settle_settings_save(settings);
+        if let Err(error) = saved {
             return self.finish_startup_with_notice(StartupReport::Incomplete(format!(
                 "recovery-incomplete: saved panes reconnected, but what was recovered could not be saved: {error}. This window remains available; retry saving before updating again."
             )));

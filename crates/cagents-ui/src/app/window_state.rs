@@ -68,8 +68,8 @@ impl std::ops::Index<&ProjectId> for GitHubAvailabilityMap {
     }
 }
 
-/// A startup failure: what it means for the person, and the component's own
-/// report, which is what a strict launch hands back.
+/// A startup failure the window opened in spite of: what it means for the
+/// person, and the component's own report.
 pub(crate) struct StartupFailure {
     pub(super) headline: &'static str,
     pub(super) cause: String,
@@ -98,8 +98,7 @@ pub(crate) struct Bootstrap {
     pub(super) settings: AppSettings,
     pub(super) settings_path: Option<PathBuf>,
     pub(super) settings_write_blocked: bool,
-    /// Failures that are fatal under the launch handshake, so they stay
-    /// separate from the advisory warnings below.
+    /// What could not be read, which the window opened without.
     pub(super) status: Vec<StartupFailure>,
     pub(super) save_health: Option<SaveHealthState>,
     /// Cards that storage held but could not restore. Advisory, never fatal.
@@ -248,18 +247,17 @@ pub(super) struct WindowSidebarBinding {
     pub(super) worktree: Option<ActiveWorktreeKey>,
 }
 
-/// Orders view-only saves together with the view carried by a settings save.
+/// The window's view on its way to the window's own store, which takes only
+/// a newer one than it holds.
 pub(super) struct WindowViewSave {
+    pub(super) store: Arc<crate::persistence::StateStore>,
+    pub(super) view: WindowView,
     pub(super) revision: u64,
     pub(super) committed: Arc<std::sync::Mutex<u64>>,
 }
 
 impl WindowViewSave {
-    pub(super) fn write(
-        &self,
-        store: &crate::persistence::StateStore,
-        view: &WindowView,
-    ) -> Result<(), String> {
+    pub(super) fn write(&self) -> Result<(), String> {
         let mut committed = self
             .committed
             .lock()
@@ -267,8 +265,8 @@ impl WindowViewSave {
         if *committed >= self.revision {
             return Ok(());
         }
-        let value = serde_json::to_string(view).map_err(|error| error.to_string())?;
-        store
+        let value = serde_json::to_string(&self.view).map_err(|error| error.to_string())?;
+        self.store
             .save_window_view(&value)
             .map_err(|error| error.to_string())?;
         *committed = self.revision;
@@ -282,9 +280,6 @@ pub(super) struct SettingsSave {
     pub(super) path: PathBuf,
     pub(super) base: Arc<AppSettings>,
     pub(super) desired: AppSettings,
-    pub(super) view: WindowView,
-    pub(super) view_save: WindowViewSave,
-    pub(super) store: Option<Arc<crate::persistence::StateStore>>,
     pub(super) lane: Arc<std::sync::Mutex<Option<SettingsSaved>>>,
     /// Where a save that fails leaves its generation.
     pub(super) failed: Arc<AtomicU64>,
@@ -332,9 +327,6 @@ impl SettingsSave {
         {
             return Ok(saved.clone());
         }
-        if let Some(store) = self.store {
-            self.view_save.write(&store, &self.view)?;
-        }
         let already_saved = lane.as_ref().map_or(0, |saved| saved.generation);
         let reset = if let Some(generation) = self
             .reset_generation
@@ -370,10 +362,15 @@ impl SettingsSave {
 }
 
 pub(super) struct WorkspaceSave {
-    pub(super) settings: SettingsSave,
+    /// What settings.toml is to hold, or why this window can't write it. The
+    /// workspace is saved either way.
+    pub(super) settings: Result<SettingsSave, String>,
+    pub(super) view: Option<WindowViewSave>,
     pub(super) flush: std::sync::mpsc::Receiver<Result<(), String>>,
 }
 
+/// Saves the settings and the workspace, and says of each on its own whether
+/// it was: a settings file that can't be written holds back nothing else.
 pub(super) async fn flush_workspace(
     save: Result<WorkspaceSave, String>,
 ) -> (Result<SettingsSaved, String>, Result<(), String>) {
@@ -382,11 +379,10 @@ pub(super) async fn flush_workspace(
             Ok(save) => save,
             Err(error) => return (Err(error.clone()), Err(error)),
         };
-        let saved = save.settings.run();
-        let result = saved
-            .as_ref()
-            .map(|_| ())
-            .map_err(Clone::clone)
+        let saved = save.settings.and_then(SettingsSave::run);
+        let result = save
+            .view
+            .map_or(Ok(()), |view| view.write())
             .and_then(|()| {
                 save.flush
                     .recv_timeout(Duration::from_secs(20))

@@ -2920,7 +2920,7 @@ fn a_window_view_saves_each_open_inspector_and_reads_one_from_before_them() {
     writable_settings(&mut app, directory.path());
     let card = app.workspace.focused().unwrap();
     app.open_pane_inspector_now(card);
-    let view = app.capture_settings_save().unwrap().view;
+    let view = app.capture_window_view();
     assert_eq!(view.open_inspectors, Some(vec![card]));
     assert!(
         view.context_inspector_open,
@@ -12756,16 +12756,16 @@ fn saved_title_overrides_keep_durable_and_recent_panes_without_orphans() {
     for id in [durable, recent_id, orphan] {
         app.chrome_ui.user_titles.insert(id, "Custom title".into());
     }
-    let saved = app.capture_settings_save().unwrap();
-    assert_eq!(saved.view.user_titles.len(), 2);
-    assert!(saved.view.user_titles.contains_key(&durable));
-    assert!(saved.view.user_titles.contains_key(&recent_id));
+    drop(app.save_settings_task(false));
+    let saved = app.capture_window_view();
+    assert_eq!(saved.user_titles.len(), 2);
+    assert!(saved.user_titles.contains_key(&durable));
+    assert!(saved.user_titles.contains_key(&recent_id));
     assert!(!app.chrome_ui.user_titles.contains_key(&orphan));
     app.recently_closed.clear();
+    drop(app.save_settings_task(false));
     assert!(
-        !app.capture_settings_save()
-            .unwrap()
-            .view
+        !app.capture_window_view()
             .user_titles
             .contains_key(&recent_id)
     );

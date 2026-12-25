@@ -917,7 +917,7 @@ fn prepared_resume_transfers_a_manual_title_before_publication() {
         "Parser recovery"
     );
     assert_eq!(
-        app.capture_settings_save().unwrap().view.user_titles[&card.id],
+        app.capture_window_view().user_titles[&card.id],
         "Parser recovery"
     );
 

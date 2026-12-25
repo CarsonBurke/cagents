@@ -67,12 +67,7 @@ fn revealing_a_pane_saves_the_unfolded_sidebar_with_the_window_view() {
         app.settings_persistence.save_generation > generation,
         "the view is saved"
     );
-    assert!(
-        !app.capture_settings_save()
-            .unwrap()
-            .view
-            .projects_sidebar_collapsed
-    );
+    assert!(!app.capture_window_view().projects_sidebar_collapsed);
     assert_eq!(persists(), saved, "revealing a row changes no workspace");
 }
 
@@ -96,8 +91,8 @@ async fn sidebar_navigation_and_camera_checkpoint_without_saving_settings() {
     app.workspace = Cagents::rebuild_workspace(&app.durable);
     app.workspace.resize_viewport(450.0);
     app.session = Some(session);
-    let old_settings = app.capture_settings_save().unwrap();
-    let old_sidebar = serde_json::to_value(&old_settings.view.sidebar).unwrap();
+    let old_view = app.capture_window_view_save().unwrap();
+    let old_sidebar = serde_json::to_value(&old_view.view.sidebar).unwrap();
     let settings_generation = app.settings_persistence.save_generation;
     app.settings_write_blocked = true;
 
@@ -167,9 +162,9 @@ async fn sidebar_navigation_and_camera_checkpoint_without_saving_settings() {
     );
     assert_eq!(restored.worktree_offsets, expected.worktree_offsets);
 
-    // Older settings work can still commit the preferences it captured.
-    // Its older navigation must not replace the view the checkpoint wrote.
-    old_settings.run().unwrap();
+    // A save captured earlier and written later must not replace the view the
+    // checkpoint wrote.
+    old_view.write().unwrap();
     assert_eq!(
         store.load_window_view().unwrap().as_deref(),
         Some(saved.as_str())
@@ -430,4 +425,78 @@ fn dragging_the_projects_sidebar_shut_saves_it_when_the_drag_ends() {
     drop(app.update(Message::ChromeUi(chrome_ui::Action::ToggleProjects)));
     assert!(!app.chrome_ui.projects_collapsed);
     assert_eq!(app.settings.sidebar_width, 300.0);
+}
+
+/// The settings file and the window's store fail on their own: a store that
+/// refuses the layout costs the layout alone.
+#[test]
+fn a_setting_is_saved_while_the_windows_store_refuses_its_layout() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("window.sqlite3");
+    let (session, _) = SessionRuntime::open(
+        database.clone(),
+        crate::model::BootId::new("setting-without-layout"),
+    )
+    .unwrap();
+    let store = session.operation_store();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.session = Some(session);
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute_batch("CREATE TRIGGER refuse_layout BEFORE INSERT ON metadata WHEN NEW.key = 'window_view_v1' BEGIN SELECT RAISE(ABORT, 'fixture refused the layout'); END;")
+        .unwrap();
+
+    let task = app.apply_setting_input(SettingsField::TerminalFontSize, "18".into());
+    settle_settings_task(&mut app, task);
+
+    assert!(store.load_window_view().unwrap().is_none());
+    assert_eq!(settings::load(&path).unwrap().terminal_font_size, 18.0);
+    assert!(app.settings_ui.save_error.is_none());
+}
+
+/// Settings that can't be written keep neither an update nor a new window
+/// from having this window's panes on disk.
+#[tokio::test]
+async fn an_update_prepares_a_window_whose_settings_file_cannot_be_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let (session, _) = SessionRuntime::open(
+        directory.path().join("window.sqlite3"),
+        crate::model::BootId::new("update-without-settings"),
+    )
+    .unwrap();
+    let store = session.operation_store();
+    let mut app = context_inspector_test_app(true);
+    let path = writable_settings(&mut app, directory.path());
+    let unreadable = b"[unclosed";
+    std::fs::write(&path, unreadable).unwrap();
+    app.settings_write_blocked = true;
+    app.session = Some(session);
+
+    let (response, answer) = std::sync::mpsc::sync_channel(1);
+    let task = app.update(Message::UiUpdate(instance::UiUpdateRequest {
+        action: instance::UiUpdateAction::Prepare,
+        response,
+    }));
+    let mut messages = iced::runtime::task::into_stream(task).unwrap();
+    while let Some(action) = messages.next().await {
+        if let iced::runtime::Action::Output(cosmic::Action::App(
+            message @ Message::UiUpdateFlushed { .. },
+        )) = action
+        {
+            drop(app.update(message));
+            break;
+        }
+    }
+
+    assert_eq!(answer.try_recv().unwrap(), "ok");
+    assert!(app.window_exit.update_prepared);
+    assert!(
+        store
+            .load_workspace(app.durable.id, None)
+            .unwrap()
+            .is_some()
+    );
+    assert!(store.load_window_view().unwrap().is_some());
+    assert_eq!(std::fs::read(&path).unwrap(), unreadable);
 }

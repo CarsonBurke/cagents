@@ -1414,9 +1414,7 @@ impl Cagents {
                 Task::batch([drafts, open])
             }
             Message::NewWindowOpened { saved, result } => {
-                if let Ok(saved) = saved {
-                    self.acknowledge_settings_save(saved);
-                }
+                self.settle_settings_save(saved);
                 if let Err(error) = result {
                     self.status = Some(TransientNotice::failure(
                         Raised::Asked,
@@ -1593,9 +1591,7 @@ impl Cagents {
                 saved,
                 result,
             } => {
-                if let Ok(saved) = saved {
-                    self.acknowledge_settings_save(saved);
-                }
+                self.settle_settings_save(saved);
                 if !self.window_exit.matches_active_update(generation) {
                     let _ =
                         response.try_send("error: window update preparation was cancelled".into());

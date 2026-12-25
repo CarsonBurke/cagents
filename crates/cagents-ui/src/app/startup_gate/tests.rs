@@ -688,6 +688,132 @@ fn delayed_retained_cannot_override_current_readiness_or_save_completion() {
     }
 }
 
+/// The app menu starts every window with the launch handshake. One whose
+/// settings.toml can't be read opens all the same, says so, saves its panes
+/// and leaves the file as it is.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_launched_window_opens_and_saves_with_a_settings_file_it_cannot_read() {
+    const CHILD: &str = "CAGENTS_TEST_UNREADABLE_SETTINGS_LAUNCH";
+    let Ok(case) = std::env::var(CHILD) else {
+        for case in ["mistyped", "linked"] {
+            let root = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::startup_gate::tests::a_launched_window_opens_and_saves_with_a_settings_file_it_cannot_read",
+                    "--nocapture",
+                ])
+                .env(CHILD, case)
+                .env(instance::UI_LAUNCH_HANDSHAKE_ENV, "1")
+                .env("XDG_CONFIG_HOME", root.path().join("config"))
+                .env("XDG_DATA_HOME", root.path().join("data"))
+                .env("XDG_STATE_HOME", root.path().join("state"))
+                .env("XDG_RUNTIME_DIR", root.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{case}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    };
+
+    let path = settings::default_path().unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let kept = if case == "linked" {
+        let target = path.with_file_name("dotfiles.toml");
+        std::fs::write(&target, "schema_version = 3\n").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        "schema_version = 3\n"
+    } else {
+        std::fs::write(&path, "ui_scale =\n").unwrap();
+        "ui_scale =\n"
+    };
+
+    let bootstrap = Cagents::load_startup(false).unwrap().bootstrap;
+    assert_eq!(bootstrap.settings, AppSettings::default());
+    let [notice]: [TransientNotice; 1] = bootstrap
+        .status
+        .into_iter()
+        .map(StartupFailure::notice)
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    assert_eq!(notice.key, Some(NoticeKey::SettingsFile));
+    assert!(notice.message.contains("settings.toml"));
+
+    let (mut app, cards) = waiting(1);
+    app.session = bootstrap.session;
+    app.settings_path = bootstrap.settings_path;
+    app.settings_write_blocked = bootstrap.settings_write_blocked;
+    end_terminals(&mut app, &cards);
+    let save = save_on_ready(&mut app);
+    let Message::StartupPanesSaved(settings, workspace) = saved_message(save) else {
+        unreachable!()
+    };
+    drop(app.startup_panes_saved(settings, workspace));
+    assert!(app.startup_gate.reported);
+    assert_eq!(app.startup_gate.reported_notice(), None);
+    let store = app.session.as_ref().unwrap().operation_store();
+    let saved = store.load_workspace(app.durable.id, None).unwrap().unwrap();
+    assert!(saved.cards.iter().any(|card| card.id == cards[0]));
+    drop(app);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), kept);
+    assert_eq!(path.is_symlink(), case == "linked");
+}
+
+/// A saved layout this version can't use costs the layout, not the window.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_launched_window_opens_with_a_layout_it_cannot_use() {
+    const CHILD: &str = "CAGENTS_TEST_UNUSABLE_LAYOUT_LAUNCH";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::startup_gate::tests::a_launched_window_opens_with_a_layout_it_cannot_use",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env(instance::UI_LAUNCH_HANDSHAKE_ENV, "1")
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_STATE_HOME", root.path().join("state"))
+            .env("XDG_RUNTIME_DIR", root.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let (session, _) = SessionRuntime::open_default().unwrap();
+    session
+        .operation_store()
+        .save_window_view("{\"sidebar_width\":\"wide\"}")
+        .unwrap();
+    drop(session);
+    let startup = Cagents::load_startup(false).unwrap();
+    assert!(startup.window_view.is_none());
+    assert!(startup.bootstrap.session.is_some());
+    assert!(
+        startup
+            .bootstrap
+            .status
+            .iter()
+            .any(|failure| failure.headline.contains("layout"))
+    );
+}
+
 /// Answers the inspection the gate itself reserved, as its worker would.
 fn answer_reserved(app: &mut Cagents, state: Result<StartupState, String>) -> Task<Message> {
     let context = app

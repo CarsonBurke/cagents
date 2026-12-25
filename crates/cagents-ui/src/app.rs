@@ -909,8 +909,10 @@ impl Cagents {
                 }),
             ),
         };
-        if strict && let Some(failure) = &status {
-            return Err(failure.cause.clone());
+        // Never a reason not to open: settings hold no pane or draft, and the
+        // file is left as it is.
+        if let Some(failure) = &status {
+            tracing::warn!(cause = %failure.cause, "opening with the default settings");
         }
         let status = Vec::from_iter(status);
         if settings.experiment(settings::Experiment::MultiDeviceWindow) {
@@ -1011,24 +1013,26 @@ impl Cagents {
         }
         let strict = first_frame_probe || instance::ui_launch_handshake_requested();
         let mut bootstrap = Self::bootstrap(strict)?;
-        let view = bootstrap
-            .session
-            .as_ref()
-            .map(|session| {
-                session
-                    .operation_store()
-                    .load_window_view()
-                    .map_err(|error| error.to_string())?
-                    .map(|value| {
-                        serde_json::from_str::<WindowView>(&value)
-                            .map_err(|error| error.to_string())
-                    })
-                    .transpose()
-            })
-            .transpose();
-        let window_view = match view {
-            Ok(view) => view.flatten(),
+        let saved = bootstrap.session.as_ref().map_or(Ok(None), |session| {
+            session
+                .operation_store()
+                .load_window_view()
+                .map_err(|error| error.to_string())
+        });
+        let saved = match saved {
             Err(error) if strict => return Err(format!("could not restore window view: {error}")),
+            saved => saved,
+        };
+        // A layout this version can't use is no reason not to open: starting
+        // again would not mend it.
+        let view = saved.and_then(|value| {
+            value
+                .map(|value| serde_json::from_str::<WindowView>(&value))
+                .transpose()
+                .map_err(|error| error.to_string())
+        });
+        let window_view = match view {
+            Ok(view) => view,
             Err(error) => {
                 bootstrap.status.push(StartupFailure {
                     headline: "Couldn't restore this window's layout, so it opened with the default one.",

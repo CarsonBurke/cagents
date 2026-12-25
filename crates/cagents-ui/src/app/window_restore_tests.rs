@@ -672,7 +672,7 @@ fn a_saved_presentation_value_this_build_does_not_know_keeps_the_rest_of_the_vie
     let mut app = fixture(directory.path());
     app.settings_path = Some(directory.path().join("settings.toml"));
     app.settings_write_blocked = false;
-    let mut view = serde_json::to_value(app.capture_settings_save().unwrap().view).unwrap();
+    let mut view = serde_json::to_value(app.capture_window_view()).unwrap();
     view["settings_category"] = serde_json::json!("FromANewerBuild");
     view["settings_search"] = serde_json::json!("kept");
     let sidebar = &mut view["sidebar"];
