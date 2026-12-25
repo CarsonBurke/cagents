@@ -464,12 +464,6 @@ impl Runtime {
             );
             children.push(design::body(super::super::shared_views::FENCED_PANE_EXPLANATION).into());
             children.push(
-                design::body(
-                    "Once it is closed, Resume conversation opens that agent again, with any text left here.",
-                )
-                .into(),
-            );
-            children.push(
                 crate::ui_controls::button::primary("Close")
                     .id(card_control_id(card, "failed.close"))
                     .name("Close Agent")
