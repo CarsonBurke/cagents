@@ -56,6 +56,7 @@ impl RepositoryRuntime {
         }
         self.measuring_wrap = None;
         let anchor = self.current_diff_viewport();
+        let rests = self.rests_where_opened();
         let mut changed = false;
         let kept = self.stale_diff.as_mut().map(|kept| &mut kept.state);
         for state in self.diffs.iter_mut().map(|(_, state)| state).chain(kept) {
@@ -71,7 +72,7 @@ impl RepositoryRuntime {
         if !changed {
             return Task::none();
         }
-        self.apply_diff_viewport(anchor);
+        self.move_diff_viewport(anchor, rests);
         self.capture_diff_viewport();
         self.restore_visible_scroll()
     }
@@ -181,6 +182,7 @@ impl RepositoryRuntime {
             return self.unwrap_diffs();
         };
         let mode = key.mode;
+        let rests = self.rests_where_opened();
         // A change the pane opened on stays where the reader sees it, however
         // the lines above it wrap.
         let anchor = if self.rests_on_first_change() {
@@ -218,7 +220,7 @@ impl RepositoryRuntime {
         if mode != self.diff_mode {
             return Task::none();
         }
-        self.apply_diff_viewport(anchor);
+        self.move_diff_viewport(anchor, rests);
         self.capture_diff_viewport();
         self.restore_visible_scroll()
     }
