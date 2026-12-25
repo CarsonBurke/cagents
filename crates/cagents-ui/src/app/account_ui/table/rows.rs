@@ -960,7 +960,7 @@ pub(super) fn row<'a>(
         let words = crate::interaction::tooltip(
             design::caption(format!(
                 "{} has more to spare",
-                state.display_name(alternative)
+                state.short_name(alternative)
             ))
             .wrapping(cosmic::iced::widget::text::Wrapping::None),
             next.caption(state.forecasts.accounts.get(&next.account)),

@@ -599,7 +599,7 @@ fn a_missing_figure_says_why() {
         assert!(labels.iter().any(|label| label == reason), "{labels:?}");
     }
     assert!(
-        !labels.iter().any(|label| label.contains("session limit")),
+        !labels.iter().any(|label| label.contains("5-hour limit")),
         "{labels:?}"
     );
 }
@@ -2852,7 +2852,7 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
         (false, None)
     );
     let list = rendered_texts(app.account_popover_content(), 360.0);
-    assert!(list.contains(&"Default".to_owned()), "{list:?}");
+    assert!(list.contains(&"New chats".to_owned()), "{list:?}");
     assert!(!list.contains(&"Automatic".to_owned()), "{list:?}");
     let chosen = accessible(details(&app, &first), iced::Size::new(360.0, 900.0));
     assert!(
@@ -3079,7 +3079,7 @@ fn a_default_that_is_out_says_where_new_chats_start_meanwhile() {
     // With no other account to take it, new chats wait for the default.
     app.account_ui.set_session_usage_fixture(&other, Some(1.0));
     assert_eq!(choices(&app), [Choice::Chosen, Choice::Off]);
-    assert_eq!(tags(&app), ["Default"]);
+    assert_eq!(tags(&app), ["New chats"]);
 }
 
 /// A new chat's composer says why it starts on another account than the
@@ -3198,7 +3198,7 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
     };
     let account_name = |app: &Cagents| {
         let state = &app.account_ui;
-        state.name(state.account(&id).unwrap(), false)
+        state.short_name_with_dispute(state.account(&id).unwrap(), false)
     };
     // With no history to show, it takes no room until asked for.
     let shown = texts(&app, 1_400.0);

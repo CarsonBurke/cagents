@@ -863,6 +863,24 @@ fn popup_and_details_stay_clear_about_names_5h_labels_tags_and_bar_pinning() {
     assert!(app.account_details_origin(agy_acc).is_some_and(|origin| {
         origin.starts_with("Linked folder: ") && origin.contains("agy-account-1")
     }));
+    let checkboxes = |element: Element<'_, Message>| -> Vec<String> {
+        use iced::advanced::mouse;
+        use iced::runtime::{UserInterface, user_interface::Cache};
+        let mut renderer = crate::app::tests::headless_renderer();
+        let ui = UserInterface::build(
+            element,
+            iced::Size::new(360.0, 900.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        let tree = ui.a11y_nodes(mouse::Cursor::Unavailable);
+        tree.root()
+            .iter()
+            .chain(tree.children())
+            .filter(|node| node.node().role() == iced_accessibility::accesskit::Role::CheckBox)
+            .filter_map(|node| node.node().label().map(str::to_owned))
+            .collect()
+    };
     let collapsed = controls(
         app.account_popover_body(app.account_popover_details(agy_acc)),
         360.0,
@@ -873,28 +891,35 @@ fn popup_and_details_stay_clear_about_names_5h_labels_tags_and_bar_pinning() {
             .any(|l| l == "Choose which limits show in the status bar"),
         "{collapsed:?}"
     );
+    let collapsed_boxes =
+        checkboxes(app.account_popover_body(app.account_popover_details(agy_acc)));
     assert!(
-        collapsed
-            .iter()
-            .all(|l| !l.contains("Gemini Models · Weekly")),
-        "checkboxes stay tucked inside Status bar until expanded: {collapsed:?}"
+        collapsed_boxes.is_empty(),
+        "checkboxes stay tucked inside Status bar until expanded: {collapsed_boxes:?}"
     );
     let _ = app.update_account_ui(Action::ToggleBarChoices);
     let agy_acc = app.account_ui.account(&agy_linked).unwrap();
-    let expanded = controls(
+    let expanded_labels = controls(
         app.account_popover_body(app.account_popover_details(agy_acc)),
         360.0,
     );
     assert!(
-        expanded
+        expanded_labels
+            .iter()
+            .any(|l| l == "Hide status bar limit choices"),
+        "{expanded_labels:?}"
+    );
+    let expanded_boxes = checkboxes(app.account_popover_body(app.account_popover_details(agy_acc)));
+    assert!(
+        expanded_boxes
             .iter()
             .any(|l| l.contains("Gemini Models · Weekly")),
-        "{expanded:?}"
+        "{expanded_boxes:?}"
     );
     assert!(
-        expanded
+        expanded_boxes
             .iter()
             .any(|l| l.contains("Gemini Models · 5-hour")),
-        "{expanded:?}"
+        "{expanded_boxes:?}"
     );
 }

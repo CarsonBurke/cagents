@@ -2979,7 +2979,7 @@ mod tests {
         let claude_session = claude
             .shorter_window(claude.lead_window(0).unwrap(), 0)
             .unwrap();
-        assert_eq!(claude_session.label, "Session");
+        assert_eq!(claude_session.label, "session");
         assert_eq!(window_name(claude_session), "5-hour");
         assert_eq!(summary_label(claude_session), "5-hour");
         assert_eq!(display_window_label(claude_session), "5-hour");

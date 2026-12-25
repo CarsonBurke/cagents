@@ -511,7 +511,11 @@ mod tests {
             .map(
                 |&(label, used, resets_at, binding)| cagents::account::UsageWindow {
                     key: label.to_lowercase(),
-                    kind: cagents::account::WindowKind::Weekly,
+                    kind: if label.eq_ignore_ascii_case("session") {
+                        cagents::account::WindowKind::Session
+                    } else {
+                        cagents::account::WindowKind::Weekly
+                    },
                     label: label.into(),
                     used,
                     resets_at: Some(resets_at),

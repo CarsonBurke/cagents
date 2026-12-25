@@ -1147,7 +1147,7 @@ mod tests {
         };
         assert_eq!(
             session.caption(None),
-            "60% left with 43% of its session to go"
+            "60% left with 43% of its 5-hour window to go"
         );
         // Ahead of an even spend, but not of its recent pace: the caption
         // reconciles the advice with the account's own forecast.
@@ -1172,7 +1172,7 @@ mod tests {
         // The session's advice is not qualified by the weekly forecast.
         assert_eq!(
             session.caption(Some(&may)),
-            "60% left with 43% of its session to go"
+            "60% left with 43% of its 5-hour window to go"
         );
     }
 

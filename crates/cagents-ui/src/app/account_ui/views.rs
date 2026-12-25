@@ -279,7 +279,7 @@ impl Cagents {
             .into()
     }
 
-    fn account_details_origin(&self, account: &AccountState) -> Option<String> {
+    pub(super) fn account_details_origin(&self, account: &AccountState) -> Option<String> {
         if account.account.is_linked() {
             return Some(match account.account.resolved_home() {
                 Some(home) => format!(
@@ -327,6 +327,9 @@ impl Cagents {
             chosen_labels.push("Extra usage".to_owned());
         }
         let summary = match chosen_labels.as_slice() {
+            [] if selected.is_some_and(|rows| !rows.is_empty()) => {
+                format!("{} shown", selected.map_or(0, Vec::len))
+            }
             [] => "Only when low".to_owned(),
             [only] => only.clone(),
             many => format!("{} shown", many.len()),
@@ -348,12 +351,17 @@ impl Cagents {
                     .class(cosmic::theme::Text::Default)
                     .width(Length::Fill)
                     .into(),
-                design::caption(summary).into(),
+                design::caption(summary.clone()).into(),
             ])
             .spacing(space::XS)
             .align_y(Alignment::Center),
         )
-        .name("Choose which limits show in the status bar")
+        .name(if open {
+            "Hide status bar limit choices"
+        } else {
+            "Choose which limits show in the status bar"
+        })
+        .description(summary)
         .class(crate::ui_controls::control_style(false, None))
         .padding([space::XXS, 0.0])
         .width(Length::Fill)

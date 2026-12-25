@@ -3524,6 +3524,14 @@ fn chip_with_window(
             if let Some(as_of) = as_of.as_ref() {
                 tooltip = tooltip.note(format!("Figures {as_of}"));
             }
+            if account.account.provider == Provider::Claude
+                && snapshot
+                    .windows
+                    .iter()
+                    .any(|w| w.kind == account::WindowKind::Session)
+            {
+                tooltip = tooltip.note("Claude calls the 5-hour limit the session limit.");
+            }
             // The row greys these figures once a check fails; the status bar
             // says the same rather than presenting them as current.
             if let Some(failure) = &account.usage().failure {
@@ -3840,6 +3848,17 @@ fn account_gauge_for_focus(
     }
     if let Some(failure) = &account.usage().failure {
         notes.push((format!("Last check failed: {failure}"), TipTone::Error));
+    }
+    if account.account.provider == Provider::Claude
+        && snapshot
+            .windows
+            .iter()
+            .any(|w| w.kind == account::WindowKind::Session)
+    {
+        notes.push((
+            "Claude calls the 5-hour limit the session limit.".to_owned(),
+            TipTone::Secondary,
+        ));
     }
     // In the words the status bar and the pickers use.
     let out = || {

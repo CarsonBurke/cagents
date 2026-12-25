@@ -774,6 +774,7 @@ impl Cagents {
             }
         } else if self.account_ui.popover.is_some() {
             self.account_ui.popover = None;
+            self.account_ui.popover_bar_choices = false;
         }
     }
 
@@ -2963,6 +2964,7 @@ impl Cagents {
         if !present && self.account_ui.popover.as_ref() == Some(&id) {
             // Back to the list, which closes once it has nothing left.
             self.account_ui.popover = None;
+            self.account_ui.popover_bar_choices = false;
         }
         let remember = registry_key
             .zip(effects.learned_identity)

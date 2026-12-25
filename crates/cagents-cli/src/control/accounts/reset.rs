@@ -586,12 +586,12 @@ fn output(
         lines.push(message.clone());
     }
     // Windows the reset cleared whose refill the reading doesn't show yet.
-    let behind: Vec<&str> = outcome
+    let behind: Vec<String> = outcome
         .snapshot
         .iter()
         .filter(|_| outcome.status == ConsumeStatus::Reset)
         .flat_map(|snapshot| unrefilled(cleared, &snapshot.windows))
-        .map(|window| window.label.as_str())
+        .map(|window| cagents::account::display_window_label(window).into_owned())
         .collect();
     if let Some(snapshot) = &outcome.snapshot {
         if behind.is_empty() {
@@ -608,7 +608,7 @@ fn output(
         for window in &snapshot.windows {
             lines.push(format!(
                 "  {}: {}% remaining",
-                window.label,
+                cagents::account::display_window_label(window),
                 cagents::account::percent_left(window.used)
             ));
         }
