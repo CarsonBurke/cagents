@@ -297,6 +297,8 @@ struct Panes<'a> {
     /// them was marked as unverified.
     opened: HashMap<PaneId, bool>,
     titles: HashMap<PaneId, String>,
+    /// Those that load something still.
+    loading: HashSet<PaneId>,
 }
 
 impl<'a> Panes<'a> {
@@ -307,6 +309,7 @@ impl<'a> Panes<'a> {
             cut_off: HashSet::new(),
             opened: HashMap::new(),
             titles: HashMap::new(),
+            loading: HashSet::new(),
         }
     }
 
@@ -337,6 +340,13 @@ impl<'a> Panes<'a> {
                     self.titles.remove(pane);
                     let marked = self.opened.entry(*pane).or_insert(true);
                     *marked &= *unverified;
+                }
+                Event::Loading { pane, loading } => {
+                    if *loading {
+                        self.loading.insert(*pane);
+                    } else {
+                        self.loading.remove(pane);
+                    }
                 }
                 Event::Title {
                     pane,
@@ -384,12 +394,15 @@ impl<'a> Panes<'a> {
         assert_eq!(self.asked[&pane].kind, UNKNOWN);
     }
 
-    /// Waits until `pane` has opened the page titled `title`, marked as
-    /// unverified, with nothing asked.
+    /// Waits until `pane` has opened all of the page titled `title`, marked as
+    /// unverified, with nothing asked. A page that ends loading once another
+    /// goes to its server's name is told then that it is cut off, before the
+    /// other asks.
     fn opens(&mut self, pane: PaneId, title: &str) {
         self.until(|panes| {
             assert!(!panes.asked.contains_key(&pane), "{:?}", panes.asked);
-            panes.titles.get(&pane).is_some_and(|now| now == title)
+            !panes.loading.contains(&pane)
+                && panes.titles.get(&pane).is_some_and(|now| now == title)
         });
         assert_eq!(self.opened.get(&pane), Some(&true));
     }
