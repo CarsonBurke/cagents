@@ -21,9 +21,24 @@ pub(super) const DESCRIPTION: &str = "Ask a quick question that stays out of the
 /// for a provider that never says.
 const ANSWER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(12 * 60);
 
+/// Codex has no published `/btw` timeout, so stop waiting sooner than Claude's
+/// ten-minute limit.
+const CODEX_ANSWER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3 * 60);
+
+/// The tallest a question grows before it scrolls, so a long question never
+/// pushes the answer out of the card.
+const QUESTION_HEIGHT: f32 = 84.0;
+
 /// The tallest an answer grows before it scrolls, so a long one leaves the
 /// transcript in view.
 const ANSWER_HEIGHT: f32 = 280.0;
+
+fn answer_deadline(provider: Provider) -> std::time::Duration {
+    match provider {
+        Provider::Codex => CODEX_ANSWER_DEADLINE,
+        _ => ANSWER_DEADLINE,
+    }
+}
 
 /// The question a draft reading `/btw [question]` asks, which may be empty,
 /// or `None` for any other draft.
@@ -342,6 +357,7 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        let deadline = answer_deadline(runtime.session.launch.provider);
         let provider = runtime.session.launch.provider.label();
         if runtime.side_question.is_none() {
             return Task::none();
@@ -363,7 +379,7 @@ impl Cagents {
                 Task::none()
             }
             Ok(()) => cosmic::task::future(async move {
-                tokio::time::sleep(ANSWER_DEADLINE).await;
+                tokio::time::sleep(deadline).await;
                 Message::ChatUi(Action::SideQuestionExpired(target, id))
             }),
         }
@@ -407,10 +423,19 @@ impl Cagents {
     }
 
     pub(super) fn copy_side_answer(&mut self, target: Target) -> Task<Message> {
-        self.chat_runtime_mut(target)
-            .and_then(|runtime| runtime.side_question.as_ref())
-            .and_then(Thread::answer_text)
-            .map_or_else(Task::none, text_copy::write_shared_literal)
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        let Some((id, text)) = runtime.side_question.as_ref().and_then(|thread| {
+            thread
+                .answer_text()
+                .map(|text| (thread.current.id.clone(), text))
+        }) else {
+            return Task::none();
+        };
+        let write = text_copy::write_shared_literal(text);
+        let feedback = runtime.tell_copy(text_copy::CopyKey::SideAnswer(id), None);
+        Task::batch([write, feedback])
     }
 
     /// The focused pane's side question, which an Escape nothing else took
@@ -477,9 +502,13 @@ impl Runtime {
                 .into(),
         ];
         if thread.answer_text().is_some() {
+            let copied = self.copy_feedback.as_ref().is_some_and(|feedback| {
+                matches!(&feedback.key, text_copy::CopyKey::SideAnswer(id) if id == &thread.current.id)
+                    && feedback.refusal.is_none()
+            });
             header.push(small_icon(
-                Icon::Copy,
-                "Copy answer",
+                if copied { Icon::Check } else { Icon::Copy },
+                if copied { "Copied" } else { "Copy answer" },
                 Action::CopySideAnswer(target),
             ));
         }
@@ -533,14 +562,22 @@ impl Runtime {
                 .into()
             }
         };
+        let question: Element<'_, Message> = widget::container(
+            widget::scrollable(
+                design::transcript_name(thread.current.question.as_str())
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    .width(Length::Fill),
+            )
+            .width(Length::Fill),
+        )
+        .max_height(QUESTION_HEIGHT)
+        .into();
         let mut column: Vec<Element<'_, Message>> = vec![
             widget::row::with_children(header)
                 .spacing(step::GAP_XS)
                 .align_y(Alignment::Center)
                 .into(),
-            design::transcript_name(thread.current.question.as_str())
-                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                .into(),
+            question,
             body,
         ];
         if thread.is_unanswered() && self.history.waits_to_be_recalled(&thread.current.draft()) {
@@ -1070,5 +1107,82 @@ mod tests {
         runtime.recall(true);
         assert_eq!(runtime.composer.text(), "/btw why?");
         assert_eq!(runtime.unsent_text().trim(), "Then run the tests");
+    }
+
+    #[test]
+    fn copy_side_answer_confirms_copy_and_uses_shorter_codex_deadline() {
+        use iced::advanced::{Layout, layout, mouse, widget::Tree};
+
+        assert!(answer_deadline(Provider::Codex) < answer_deadline(Provider::Claude));
+
+        let (mut app, _, target, id) = asked("");
+        app.side_answered(
+            target,
+            chat::SideAnswer::answered(id.clone(), "answer text"),
+        );
+
+        let labels = |app: &Cagents| -> Vec<String> {
+            let runtime = app.chat_runtime(target).unwrap();
+            let mut card = runtime.side_question_view().expect("side question card");
+            let renderer = crate::app::tests::headless_renderer();
+            let mut tree = Tree::new(card.as_widget());
+            let node = card.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(480.0, 900.0)),
+            );
+            let a11y =
+                card.as_widget()
+                    .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+            a11y.root()
+                .iter()
+                .chain(a11y.children())
+                .filter_map(|entry| entry.node().label().map(str::to_owned))
+                .collect()
+        };
+
+        assert!(labels(&app).iter().any(|name| name == "Copy answer"));
+        drop(app.copy_side_answer(target));
+        let feedback = app
+            .chat_runtime(target)
+            .unwrap()
+            .copy_feedback
+            .as_ref()
+            .expect("copy feedback recorded");
+        assert_eq!(feedback.key, text_copy::CopyKey::SideAnswer(id));
+        assert!(feedback.refusal.is_none());
+        assert!(labels(&app).iter().any(|name| name == "Copied"));
+    }
+
+    #[test]
+    fn long_side_question_height_is_capped_above_the_answer() {
+        use iced::advanced::{layout, widget::Tree};
+
+        let (mut app, _, target, _) = asked("");
+        let long_question = (0..40)
+            .map(|line| format!("Question line {line} with plenty of context"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (mut thread, request) = Thread::ask(None, long_question);
+        answered(&mut thread, "Short answer.");
+        app.chat_runtime_mut(target).unwrap().side_question = Some(thread);
+        let _ = request;
+
+        let runtime = app.chat_runtime(target).unwrap();
+        let mut card = runtime.side_question_view().expect("side question card");
+        let renderer = crate::app::tests::headless_renderer();
+        let mut tree = Tree::new(card.as_widget());
+        let node = card.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(480.0, 2000.0)),
+        );
+        // 40 lines uncapped would exceed 800 px; capped at QUESTION_HEIGHT (84 px)
+        // plus header, short answer, and captions stays well below 300 px.
+        assert!(
+            node.size().height < 300.0,
+            "expected capped card height, got {}",
+            node.size().height
+        );
     }
 }

@@ -38,6 +38,8 @@ pub enum CopyKey {
     Row(RowTarget, CopyPart),
     /// A failure card's Copy details.
     Failure(String),
+    /// A `/btw` side question card's Copy answer.
+    SideAnswer(String),
 }
 
 impl CopyKey {
@@ -76,7 +78,7 @@ impl CopyKey {
             Self::Item(id) | Self::Block(id, _) => {
                 id == &item.id && !runtime.colliding_row_ids.contains(id)
             }
-            Self::Failure(_) => false,
+            Self::Failure(_) | Self::SideAnswer(_) => false,
         }
     }
 }
