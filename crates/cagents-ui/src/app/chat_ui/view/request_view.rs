@@ -1881,6 +1881,33 @@ mod tests {
         }
     }
 
+    /// What the tooltip says may come first in the description, but doesn't
+    /// take the place of what Escape does.
+    #[test]
+    fn a_control_with_a_tooltip_says_what_escape_does_too() {
+        let mut request = plan(1);
+        request.actions[1] = choice(
+            "approve:default",
+            "Allow once",
+            chat::ACP_ALLOW_ONCE_DESCRIPTION,
+        );
+        assert!(!lists_terms(&request, &request.actions[1]), "it is a tip");
+        let cards = cards(&request);
+        let answers = Answers::new();
+        let renderer = crate::app::tests::headless_renderer();
+        let mut element = on(&cards, &answers).view();
+        let (tree, node) = laid_out(&mut element, &renderer, PANE);
+        let nodes =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let allow = a11y_nodes(&nodes)
+            .find(|node| node.node().label() == Some("Allow once"))
+            .expect("the answer is there");
+        let said = allow.node().description().unwrap_or_default();
+        assert_eq!(said.lines().last(), Some("Escape: Keep planning"));
+    }
+
     /// The hints are read under the answers, so a control says for itself what
     /// Escape does from it.
     #[test]

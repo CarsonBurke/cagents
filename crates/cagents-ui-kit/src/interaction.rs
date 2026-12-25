@@ -250,7 +250,8 @@ pub fn control_unclaimed_key<'a, Message: 'a>(
 
 /// `content`, each of whose controls a screen reader describes as `words`: what
 /// a key does from there besides pressing it, which a sighted reader finds
-/// elsewhere. One that is off, or that has a description, keeps what it says.
+/// elsewhere. One that is off, or whose description names that key, keeps what
+/// it says, and any other description comes before `words`.
 /// Pass `None` rather than leave it out, which would start `content` afresh.
 pub fn describe_controls<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
@@ -4976,14 +4977,23 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         }
         if let Kind::DescribeControls(Some(words)) = &self.kind {
             use iced_accessibility::accesskit::Action;
+            let key = words
+                .split_once(": ")
+                .map_or(words.as_str(), |(key, _)| key);
             let describe = |node: &mut iced_accessibility::A11yNode| {
                 let control = node.node();
-                if control.supports_action(Action::Click)
-                    && !control.is_disabled()
-                    && control.description().is_none()
-                {
-                    node.node_mut().set_description(words.as_str());
+                if !control.supports_action(Action::Click) || control.is_disabled() {
+                    return;
                 }
+                // What it says of itself comes first. A description that names
+                // the key says what that does from there, and libcosmic gives
+                // its buttons an empty one.
+                let described = match control.description() {
+                    None | Some("") => words.clone(),
+                    Some(said) if said.lines().any(|line| line.starts_with(key)) => return,
+                    Some(said) => format!("{said}\n{words}"),
+                };
+                node.node_mut().set_description(described);
             };
             accessible.root_mut().iter_mut().for_each(describe);
             accessible.children_mut().iter_mut().for_each(describe);

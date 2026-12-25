@@ -4836,3 +4836,57 @@ fn a_dialog_is_named_by_its_title() {
         assert_eq!(first, next);
     }
 }
+
+/// What a key does from a control is heard after what the control says of
+/// itself, once, and not on one that is off.
+#[test]
+fn a_controls_own_description_comes_before_what_a_key_does() {
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use iced_accessibility::accesskit::Role;
+
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let button = |name: &'static str| crate::ui_controls::button::secondary(name).on_press(());
+    let controls: Element<'_, ()> = widget::column::with_children(vec![
+        button("Copy").into(),
+        button("Copy all").description("Copies every line").into(),
+        button("Close")
+            .description("Closes it\nEscape: Closes it")
+            .into(),
+        crate::ui_controls::button::secondary::<()>("Send")
+            .description("Nothing is written")
+            .into(),
+        // libcosmic's own describes itself with nothing.
+        widget::button::link("Open").on_press(()).into(),
+    ])
+    .into();
+    let ui = UserInterface::build(
+        describe_controls(controls, Some("Escape: Deny".into())),
+        Size::new(400.0, 400.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    let tree = ui.a11y_nodes(mouse::Cursor::Unavailable);
+    let said: Vec<_> = tree
+        .root()
+        .iter()
+        .chain(tree.children())
+        .filter(|node| node.node().role() == Role::Button)
+        .map(|node| {
+            let node = node.node();
+            (
+                node.label().unwrap_or_default(),
+                node.description().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        said,
+        [
+            ("Copy", "Escape: Deny"),
+            ("Copy all", "Copies every line\nEscape: Deny"),
+            ("Close", "Closes it\nEscape: Closes it"),
+            ("Send", "Nothing is written"),
+            ("Open", "Escape: Deny"),
+        ]
+    );
+}
