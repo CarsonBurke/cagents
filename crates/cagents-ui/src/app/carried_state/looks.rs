@@ -76,7 +76,7 @@ impl Cagents {
     }
 
     /// Takes over how the chats looked as the process before this one ended.
-    pub(in crate::app) fn restore_looks(&mut self) {
+    pub(super) fn restore_looks(&mut self) {
         let found = &self.carried.found;
         let chats: HashSet<_> = [PLACES, LOOK]
             .into_iter()

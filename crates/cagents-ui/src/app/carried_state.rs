@@ -17,6 +17,7 @@ use std::{rc::Rc, sync::Weak};
 
 mod editors;
 mod looks;
+mod places;
 mod typed;
 mod window;
 
@@ -28,6 +29,7 @@ const FACETS: &[&str] = &[
     editors::PLACE,
     window::VIEW,
     window::STRIP,
+    places::PLACES,
     looks::PLACES,
     looks::LOOK,
 ];
@@ -76,6 +78,8 @@ pub(super) struct State {
     /// handed over.
     view: Option<u64>,
     strip: Option<window::Strip>,
+    /// Where the lists and the keyboard were, until they are there again.
+    places: crate::interaction::OwedPlaces,
     #[cfg(test)]
     last_view: Option<serde_json::Value>,
 }
@@ -169,6 +173,13 @@ impl State {
 }
 
 impl Cagents {
+    /// Takes over what the process before this one left of how the window
+    /// looked, once the window's own store has been restored.
+    pub(super) fn restore_carried(&mut self) {
+        self.carried.restore_places();
+        self.restore_looks();
+    }
+
     /// Hands over what the update just made may have changed. Runs after every
     /// update, so it must cost nothing when nothing of it moved.
     pub(super) fn carry_changes(&mut self) {

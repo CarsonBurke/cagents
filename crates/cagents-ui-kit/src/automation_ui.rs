@@ -5367,6 +5367,7 @@ impl State {
                 widget::scrollable(content.padding(crate::design::with_vertical_rail(
                     cosmic::iced::Padding::from(space::L),
                 )))
+                .id(widget::Id::new("automations.page"))
                 .direction(vertical())
                 .height(Length::Fill)
                 .width(Length::Fill),
@@ -5400,6 +5401,7 @@ impl State {
                                 cosmic::iced::Padding::from([0.0, space::S, space::S, space::S]),
                             )),
                     )
+                    .id(widget::Id::new("automations.list"))
                     .direction(vertical())
                     .height(if side_by_side {
                         Length::Fill

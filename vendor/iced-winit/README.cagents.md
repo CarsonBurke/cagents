@@ -419,7 +419,6 @@ and keep handling input. The lost compositor stays until then, so that a window
 or popup opened in between has something to be created with; it is repaired
 with the rest. `graphics_recovery` in `crates/iced-contracts` covers the timing.
 Remove this when the pinned dependency replaces a lost device.
-
 ## A window opened hidden stays off the screen on Wayland
 
 `window::Settings::visible` had no effect on Wayland, which has no hidden
@@ -431,3 +430,16 @@ that making the graphics device is over before it is asked to appear. On X11 it
 asks to be maximized then, as window managers disregard that before. The
 `window_visibility` contract covers the rule. Remove this when the pinned
 dependency can hold back a window's first frame.
+
+## Sanitized AccessKit snapshots
+
+`a11y::tree_update` validates emitted node graphs on a single-`FxHashSet`
+fast path and, when an anomaly is present, sanitizes the graph from the window
+root before handing a `TreeUpdate` to AccessKit—keeping the first node for each
+`NodeId` and pruning duplicate children, cycles, dangling child IDs, and
+unreachable orphans (falling focus back to the window root if needed). Ordinary
+valid snapshots take the fast path with one pre-sized `FxHashSet` and no node
+copies or map rebuilds. This guards against
+`accesskit_consumer::tree::State::update` panicking on duplicate child IDs.
+Covered by `a11y::tests` in `vendor/iced-winit/src/a11y.rs`. Remove this
+backport when the pinned dependency guarantees valid AccessKit snapshots.

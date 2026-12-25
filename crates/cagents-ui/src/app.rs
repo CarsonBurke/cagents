@@ -2055,7 +2055,7 @@ impl Application for Cagents {
             return (app, Task::batch([chrome, protections]));
         }
         let scope = app.restore_window_view(window_view, scope_project);
-        app.restore_looks();
+        app.restore_carried();
         // Closed/exited replacements can still owe a lost durable acknowledgement.
         for card in &app.durable.cards {
             let terminal = match &card.kind {
@@ -2617,6 +2617,7 @@ impl Application for Cagents {
                 channel,
             },
         );
+        let surface = self.carried.keeping_places(surface);
         // Every press in the window, so that a popover dismissed by a press
         // its own surface never saw, such as on its toggle, still knows
         // whether the reader is on the keyboard: see `return_focus`.
