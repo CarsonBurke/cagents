@@ -132,6 +132,14 @@ class Classification(unittest.TestCase):
             (root / "crates/ui/Cargo.toml").write_text('[package]\nname = "cagents-ui"\n')
             (root / "crates/empty").mkdir()
             self.assertEqual(cargo_warnings.workspace_packages(root), {"cagents", "cagents-ui"})
+            # A vendored member is there for its tests; its warnings stay upstream's.
+            (root / "Cargo.toml").write_text('[workspace]\nmembers = [".", "crates/*", "vendor/renderer"]\n'
+                                             '[package]\nname = "cagents"\n')
+            (root / "vendor/renderer").mkdir(parents=True)
+            (root / "vendor/renderer/Cargo.toml").write_text('[package]\nname = "renderer"\n')
+            self.assertEqual(cargo_warnings.workspace_packages(root), {"cagents", "cagents-ui"})
+            self.assertEqual(cargo_warnings.workspace_packages(root, vendored=True),
+                             {"cagents", "cagents-ui", "renderer"})
             self.assertEqual(cargo_warnings.workspace_root(root / "crates/ui"), root.resolve())
             self.assertEqual(cargo_warnings.workspace_root(root / "crates/empty"), root.resolve())
             (root / "Cargo.toml").write_text("[workspace\n")

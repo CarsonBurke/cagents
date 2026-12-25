@@ -3064,7 +3064,8 @@ scripts/cargo-gate test --locked --no-default-features -p cagents --features ui 
 
 The vendored cosmic-text `wrapped_ellipsis` and `richtext_layout` regressions run
 through the workspace member package `cagents-cosmic-text-contracts` (`mise run test:contracts`). Cargo
-refuses to test a crate under the workspace that is not a member.
+refuses to test a crate under the workspace that is not a member. The vendored
+renderer, `iced_wgpu`, has unit tests of its own, so it is a member itself.
 
 ### Integration test binaries
 
