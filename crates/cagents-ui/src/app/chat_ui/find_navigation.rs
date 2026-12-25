@@ -98,6 +98,35 @@ pub(super) struct State {
     settling: Option<iced::task::Handle>,
     /// How far the wheel turned over the list towards its next row.
     wheel: f32,
+    /// What was last said of the search.
+    pub(super) spoken: std::cell::RefCell<Option<Spoken>>,
+}
+/// What a search came to, as it is said to someone who can't see the bar.
+pub(super) struct Spoken {
+    pub(super) query: String,
+    pub(super) at: Place,
+    pub(super) words: String,
+}
+/// What has a search said again once it changes. More matches that arrive
+/// while the reader stays at theirs do not.
+pub(super) struct Place {
+    /// The message or step the reader is at.
+    pub(super) item: Option<String>,
+    /// Which of its matches they are at, once that is known of one that holds
+    /// several.
+    pub(super) here: Option<usize>,
+    pub(super) found: bool,
+    pub(super) note: Option<String>,
+}
+impl Place {
+    /// Whether `now` is to be said after this. That a message they were told
+    /// of holds several matches is found out later, and is no other place.
+    pub(super) fn left_for(&self, now: &Self) -> bool {
+        self.item != now.item
+            || self.found != now.found
+            || self.note != now.note
+            || self.here.zip(now.here).is_some_and(|(from, to)| from != to)
+    }
 }
 /// The list of matches under the field.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

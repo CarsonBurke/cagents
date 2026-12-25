@@ -178,7 +178,8 @@ impl Cagents {
         {
             question.saving = Some(generation);
         }
-        save
+        // The pressed button is off from here, and gone once it is kept.
+        Task::batch([save, self.key_goes_to_composer(target.card)])
     }
 
     /// Sends the drafts whose answer a settings save of `generation` carried,
@@ -326,10 +327,22 @@ impl Cagents {
     /// The card that asks draft `runtime`'s question, where its agent's other
     /// requests are shown.
     pub(super) fn project_trust_card<'a>(&self, runtime: &Runtime) -> Option<Element<'a, Message>> {
-        let question = runtime.project_trust.as_ref().filter(|question| {
-            runtime.choosing() && question.asks_about(&runtime.session.launch)
-        })?;
-        Some(question.view(runtime.target, self.project_trust_name(&question.project)))
+        let question = runtime.trust_question()?;
+        let project = &question.project;
+        Some(match self.listed_project_name(project) {
+            Some(name) => question.view(runtime.target, name, name),
+            // The whole path tells it from another of the same name, and takes
+            // long to hear.
+            None => {
+                let checkout = crate::workspace_model::primary_checkout(project);
+                let folder = checkout.file_name().unwrap_or(checkout.as_os_str());
+                question.view(
+                    runtime.target,
+                    &checkout.to_string_lossy(),
+                    &folder.to_string_lossy(),
+                )
+            }
+        })
     }
 
     /// What the settings call the project recorded under `project`.
@@ -338,8 +351,34 @@ impl Cagents {
     }
 
     /// What the sidebar calls the project recorded under `project`.
-    fn project_trust_name(&self, project: &Path) -> String {
-        listed_name(&self.workspace_model.projects, project)
+    fn listed_project_name(&self, project: &Path) -> Option<&str> {
+        self.workspace_model
+            .projects
+            .iter()
+            .find(|listed| listed.repository == project)
+            .map(|listed| listed.name.as_str())
+    }
+}
+
+/// The answer that leaves the project's settings off.
+fn refusal_id(card: CardId) -> widget::Id {
+    card_control_id(card, "chat-trust-refusal")
+}
+
+impl Runtime {
+    /// The question the draft waits on, while it is still about where the
+    /// draft would start.
+    fn trust_question(&self) -> Option<&Question> {
+        self.project_trust
+            .as_ref()
+            .filter(|question| self.choosing() && question.asks_about(&self.session.launch))
+    }
+
+    /// Where the keyboard goes to answer it: never onto trusting the project.
+    pub(super) fn trust_refusal(&self) -> Option<widget::Id> {
+        self.trust_question()
+            .filter(|question| question.saving.is_none())
+            .map(|_| refusal_id(self.target.card))
     }
 }
 
@@ -444,19 +483,30 @@ impl Question {
         )
     }
 
-    fn view<'a>(&self, target: Target, project: String) -> Element<'a, Message> {
+    /// The card that asks about `project`, which is heard as `spoken`.
+    fn view<'a>(&self, target: Target, project: &str, spoken: &str) -> Element<'a, Message> {
         let answer = |trusted| {
             self.saving
                 .is_none()
                 .then_some(Message::ChatUi(Action::AnswerProjectTrust(target, trusted)))
         };
+        let title = format!("Trust {project}?");
+        // One region, so that what each answer does is heard after the
+        // question and never without it.
+        let said = crate::interaction::said(
+            card_control_id(target.card, "chat-trust-said"),
+            Some(format!(
+                "Trust {spoken}? {} {}",
+                self.asks(),
+                self.explains()
+            )),
+        );
         let heading = widget::row::with_children(vec![
             crate::sidebar::attention_mark(
                 crate::sidebar::AttentionState::Approval,
                 design::ROW_ICON_SIZE,
             ),
-            design::heading(format!("Trust {project}?"))
-                .live(iced_accessibility::accesskit::Live::Polite)
+            widget::column::with_children(vec![design::heading(title).into(), said])
                 .width(Length::Fill)
                 .into(),
         ])
@@ -467,6 +517,7 @@ impl Question {
                 .on_press_maybe(answer(true))
                 .into(),
             crate::ui_controls::button::secondary("Don’t trust")
+                .id(refusal_id(target.card))
                 .on_press_maybe(answer(false))
                 .into(),
         ])

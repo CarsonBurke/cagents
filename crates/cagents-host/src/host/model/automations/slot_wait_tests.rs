@@ -99,7 +99,7 @@ fn a_firing_refused_for_the_agent_limit_waits_and_starts_once_a_slot_frees() {
     assert_eq!(
         waiting.diagnostic.as_deref(),
         Some(
-            "Waiting for an agent slot: 1 of the 1 agent runs allowed at once are active or unconfirmed. This run starts once one finishes or its agent is closed; an interrupted run keeps its slot until its agent is closed."
+            "Waiting for an agent slot: 1 of the 1 agent runs allowed at once are active or unconfirmed. This run starts once one finishes or its agent is closed; an interrupted run whose process may still be running keeps its slot until its agent is closed."
         )
     );
     assert_eq!(waiting.state_label(), "Waiting for an agent slot");

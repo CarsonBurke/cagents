@@ -225,7 +225,7 @@ pub enum AgentCommand {
         )]
         #[arg(value_name = "AGENT")]
         agents: Vec<String>,
-        /// Close your open agents whose interrupted runs still hold a slot.
+        /// Close your open agents whose interrupted runs nobody has continued.
         #[arg(long)]
         interrupted: bool,
     },

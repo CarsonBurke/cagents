@@ -3834,7 +3834,14 @@ impl Cagents {
                 runtime
                     .continuing
                     .set(self.chat_ui.continuing_on.contains_key(&card));
-                runtime.has_keyboard.set(self.card_holds_keyboard(card));
+                let in_use = self.card_holds_keyboard(card);
+                runtime.has_keyboard.set(in_use);
+                runtime.called.replace(
+                    self.card_state(card)
+                        .filter(|_| !in_use)
+                        .map(|state| self.card_display_title(state).to_owned()),
+                );
+                runtime.unalerted.set(self.unalerted_ends(card));
                 runtime.left_unfinished(
                     self.left_unfinished(&runtime.session),
                     self.waits_after_cut(&runtime.session),
@@ -3872,6 +3879,7 @@ impl Cagents {
                     reset_controls,
                     self.chat_offers_fresh_conversation(card),
                     self.draft_provider_note(card),
+                    self.missing_cli_action(current),
                     self.antigravity_account_recovery_required(card),
                     self.workspace_holds_chat_start(card),
                     self.composer_send_refusal(runtime.target),
