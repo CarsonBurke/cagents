@@ -496,9 +496,11 @@ The Source control, Files and Search views:
   rebase until your changes are committed, and won't merge over a file you have
   changed. Pull also stops before replacing a file Git ignores here with one the
   remote has started tracking. If you amended or rebased commits that were already
-  pushed, pulling would bring the old ones back, so it isn't offered. While one Git
-  command runs in a worktree, another can't start there, but files you stage or
-  unstage during a push or fetch wait their turn. **Cancel** stops a commit, push,
+  pushed, pulling would bring the old ones back, so it isn't offered. The panel
+  gives a command to copy into a terminal instead, which keeps commits from
+  elsewhere or lists them. While one Git command runs in a worktree, another can't
+  start there, but files you stage or unstage during a push or fetch wait their
+  turn. **Cancel** stops a commit, push,
   pull or fetch, though not yet in a worktree on another device. A pull whose
   commits have arrived gets ten seconds to finish joining them. After that, a rebase
   or merge left half done is undone, unless tracked files changed during a rebase,
@@ -1480,7 +1482,8 @@ meanwhile are skipped, and only the automation's name can be edited. Cancel the 
 to stop waiting.
 
 A run whose account can't take its work waits as well, before it starts or
-wherever it was stopped, and says what for:
+wherever it was stopped. So does one whose agent lost its connection. It says
+what for:
 
 - **Waiting for usage**: the account is at its limit. The run continues once the
   limit resets, or sooner on another account that has room.
@@ -1491,7 +1494,12 @@ wherever it was stopped, and says what for:
   none does.
 - **Waiting for the model**: there is no capacity for the chosen model now. The
   run is tried again after a minute, then after longer waits. If there is still
-  none after several tries, the run fails and says so.
+  none after 24 tries, which take ten hours or more, the run fails and says so.
+- **Waiting for the network**: the agent lost its connection to its provider, as
+  on a laptop that is offline. The run continues where it stopped, within a
+  minute or so of the computer having a network again. If there is a network but
+  the provider still can't be reached, it is tried again after a minute, then
+  after longer waits, and fails after 24 tries, which takes ten hours or more.
 
 A run that could not start at all, with nothing sent to its agent, reads
 **Trying again** with the reason. It is tried again after 15 seconds, then after
@@ -1522,8 +1530,9 @@ stopped continues in the same chat with a short prompt saying what happened; its
 prompt is never sent twice.
 
 Pausing or resuming an automation, or closing its project, ends a run of it that is
-waiting. A run you start with **Run now…** while the automation is paused still goes
-on after its wait.
+waiting, and the run says so. One that is working goes on, but if something stops it
+before it is done, it ends there instead of waiting. A run you start with
+**Run now…** while the automation is paused still goes on after its wait.
 
 ### Keep one chat across runs
 

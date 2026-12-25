@@ -431,6 +431,11 @@ exec /bin/sleep 60
     let runtime = tempfile::tempdir_in("/tmp").unwrap();
     host.set_codex_listeners(CodexListenerRoots::in_runtime_directory(runtime.path()));
     let mut saved = reopened(root);
+    saved
+        .launch
+        .recipe
+        .arguments
+        .push("--dangerously-bypass-approvals-and-sandbox".into());
     let mut old_proof = host.lock().unwrap().proof().clone();
     if boot {
         old_proof.boot_id = BootId::new("earlier-boot");
@@ -683,10 +688,17 @@ exec /bin/sleep 60
     let arguments = crate::test_timing::wait_for("the paired CLI to record its arguments", || {
         std::fs::read_to_string(root.join("codex-view")).ok()
     });
+    // The CLI joins the thread in the mode it is in, whatever the launch
+    // recorded: Codex refuses permission options on another server's thread.
     assert_eq!(
         arguments.lines().collect::<Vec<_>>(),
-        current.launch.terminal_recipe().unwrap().arguments,
+        current
+            .launch
+            .terminal_recipe_with_permission_mode(None)
+            .unwrap()
+            .arguments,
     );
+    assert!(!arguments.contains("dangerously"), "{arguments}");
     let Reply::Resumed(again) = request(Operation::Resume(saved.id.to_string())).unwrap() else {
         panic!("expected already running");
     };
@@ -1584,13 +1596,47 @@ fn a_reopened_codex_thread_with_uninspectable_writer_evidence_refuses_retryably(
 
 #[test]
 fn reconnect_restarts_only_the_exact_managed_codex_chat() {
-    use crate::agent_execution::{Destination, HostedSession, Origin};
-
     const NAME: &str =
         "host::chat::unserved_resume_tests::reconnect_restarts_only_the_exact_managed_codex_chat";
     if isolated(NAME).is_some() {
         return;
     }
+    reconnect_managed_codex(Reconnected::Window);
+}
+
+#[test]
+fn a_resume_reconnects_a_managed_codex_chat_with_the_patience_of_any_other() {
+    const NAME: &str = "host::chat::unserved_resume_tests::a_resume_reconnects_a_managed_codex_chat_with_the_patience_of_any_other";
+    if isolated(NAME).is_some() {
+        return;
+    }
+    reconnect_managed_codex(Reconnected::Resume);
+}
+
+/// The update counts on this shorter wait for each of its conversations.
+#[test]
+fn an_update_reconnects_a_managed_codex_chat_within_its_allowance() {
+    const NAME: &str = "host::chat::unserved_resume_tests::an_update_reconnects_a_managed_codex_chat_within_its_allowance";
+    if isolated(NAME).is_some() {
+        return;
+    }
+    reconnect_managed_codex(Reconnected::Update);
+}
+
+/// Who has a managed Codex chat reopened after its daemon died.
+#[derive(Clone, Copy)]
+enum Reconnected {
+    Window,
+    Resume,
+    Update,
+}
+
+fn reconnect_managed_codex(by: Reconnected) {
+    use crate::{
+        agent_execution::{Destination, HostedSession, Origin},
+        upgrade::handoff::CODEX_RECONNECT_CONFIRMATION,
+    };
+
     let (host, mut request, path) = fixture();
     let root = path.parent().unwrap();
     install_codex(root);
@@ -1738,7 +1784,34 @@ fn reconnect_restarts_only_the_exact_managed_codex_chat() {
             );
         })
     };
-    let recovered = resolve(&source).unwrap();
+    let expected = match by {
+        Reconnected::Window | Reconnected::Resume => OPENING_SAVED,
+        Reconnected::Update => CODEX_RECONNECT_CONFIRMATION,
+    };
+    codex_reconnect::CONFIRMING.set(Some(Box::new(move |patience: Duration| {
+        assert_eq!(patience, expected);
+        patience
+    })));
+    let recovered = match by {
+        Reconnected::Window => resolve(&source).unwrap(),
+        Reconnected::Resume => {
+            assert!(
+                codex_reconnect::restore_under_start_gate(&host, &source, registry.clone(), agent)
+                    .unwrap()
+            );
+            resolve_upgrade(&host, &source).unwrap()
+        }
+        Reconnected::Update => {
+            assert!(
+                codex_reconnect::restore(&host, &source, CODEX_RECONNECT_CONFIRMATION).unwrap()
+            );
+            resolve_upgrade(&host, &source).unwrap()
+        }
+    };
+    assert!(
+        codex_reconnect::CONFIRMING.take().is_none(),
+        "the reconnect never waited for its provider"
+    );
     resumed(&received);
     assert_eq!(recovered.id, source.id);
     assert_eq!(recovered.launch, source.launch);
