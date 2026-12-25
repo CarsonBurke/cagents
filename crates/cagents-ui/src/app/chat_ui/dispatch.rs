@@ -3091,13 +3091,13 @@ impl Cagents {
             Action::CommandFinished(target, id, result) => {
                 let (result, not_taken) = match result {
                     Ok(()) => (Ok(()), false),
-                    Err(failure) => {
-                        if let Some(again) = self.put_off(target, id, &failure) {
-                            return again;
+                    Err(failure) => match self.put_off(target, id, failure) {
+                        Ok(again) => return again,
+                        Err(failure) => {
+                            let not_taken = failure.fate == chat::client::Fate::NotTaken;
+                            (Err(failure.failure.message), not_taken)
                         }
-                        let not_taken = failure.fate == chat::client::Fate::NotTaken;
-                        (Err(failure.failure.message), not_taken)
-                    }
+                    },
                 };
                 // It went, so the save it waited for has landed, or the
                 // person is told that it couldn't be saved. Waiting again
@@ -3193,9 +3193,12 @@ impl Cagents {
                     // A connection that went took the reply with it.
                     (Some(_), Err(error)) => Some((
                         pending.asked.clone(),
-                        !not_taken
-                            && (chat::failure::unacknowledged(error)
-                                || !runtime.handle().is_some_and(|handle| handle.is_connected())),
+                        pending.is_doubted()
+                            || !not_taken
+                                && (chat::failure::unacknowledged(error)
+                                    || !runtime
+                                        .handle()
+                                        .is_some_and(|handle| handle.is_connected())),
                     )),
                     _ => None,
                 };

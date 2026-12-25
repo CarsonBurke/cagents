@@ -485,6 +485,84 @@ fn a_chat_that_stays_away_gives_up_what_waited() {
     }
 }
 
+/// An attempt that comes to nothing says nothing of one before it, which may
+/// have arrived. Back in the composer, the message would go under another key.
+#[test]
+fn a_message_that_may_have_arrived_never_comes_back_to_be_sent_anew() {
+    for (first, refused) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut chat = Chat::starting(RETAINED);
+        if !first {
+            settle(&mut chat.app, chat.card, Ok(()));
+            chat.publish(|_| {});
+            chat.say("Run the tests");
+        }
+        let sent = chat.going();
+        chat.service_goes(Fate::Unknown, true);
+        chat.is_back(|_| {});
+        assert_eq!(chat.going(), sent);
+        chat.says_nothing();
+        if refused {
+            // It was turned down before anybody looked for its key.
+            let refusal = "fixture: the messages sent before can't be read";
+            settle(&mut chat.app, chat.card, Err(refusal.into()));
+        } else {
+            chat.service_goes(Fate::NotTaken, true);
+            end_the_wait(&mut chat.app);
+            if first {
+                nobody_is_there(&mut chat.app, chat.card);
+            }
+        }
+        let runtime = chat.runtime();
+        assert!(runtime.commands.is_idle() && runtime.queued.is_none());
+        assert_eq!(runtime.composer.text().trim(), "", "{first} {refused}");
+        let [unconfirmed] = runtime.commands.unconfirmed() else {
+            panic!("{first} {refused}: the message isn't kept as not confirmed");
+        };
+        assert_eq!(Some(unconfirmed.outgoing.delivery), sent[0].1);
+    }
+}
+
+/// An answer that went ahead of a message still waits behind it once both go
+/// again. Lost once more, it isn't told from one that arrived.
+#[test]
+fn an_answer_in_line_behind_its_message_is_let_go_of_with_its_question() {
+    let mut chat = Chat::open();
+    let question = chat::Request {
+        kind: Default::default(),
+        id: "1".into(),
+        title: "Delete it?".into(),
+        description: String::new(),
+        fields: Vec::new(),
+        actions: vec![chat::Choice {
+            id: "submit".into(),
+            label: "Submit".into(),
+            description: String::new(),
+        }],
+        subject: None,
+    };
+    chat.say("Run the tests");
+    let message = chat.going();
+    chat.publish(|snapshot| {
+        snapshot.turn_generation += 1;
+        snapshot.busy = true;
+        snapshot.requests = vec![question.clone()];
+    });
+    submit_answer(&mut chat.app, chat.card);
+    assert_eq!(chat.going().len(), 2);
+    chat.service_goes(Fate::Unknown, true);
+    chat.is_back(|snapshot| snapshot.busy = false);
+    assert_eq!(chat.going(), message, "one at a time");
+    assert!(chat.runtime().commands.answering("1"));
+
+    chat.service_goes(Fate::Unknown, true);
+    chat.is_back(|snapshot| {
+        snapshot.requests.clear();
+        snapshot.items.push(user_text("u-1", "Run the tests"));
+    });
+    assert!(chat.runtime().commands.is_idle());
+    chat.says_nothing();
+}
+
 /// A chat still connected can turn a command away for a moment. It goes again
 /// by itself, for as long as a service may take to replace.
 #[test]

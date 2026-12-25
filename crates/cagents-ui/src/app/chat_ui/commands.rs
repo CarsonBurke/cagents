@@ -1168,6 +1168,12 @@ impl Commands {
         [&mut self.in_flight, &mut self.ahead]
             .into_iter()
             .find_map(|sent| sent.take_if(|pending| pending.id == id))
+            .or_else(|| {
+                // The conversation answered for one in line to go again.
+                let mut waiting = self.waiting.iter();
+                let at = waiting.position(|(pending, _)| pending.id == id)?;
+                Some(self.waiting.remove(at)?.0)
+            })
     }
 
     /// The window could not anchor the dispatch `id` to the live transcript.
