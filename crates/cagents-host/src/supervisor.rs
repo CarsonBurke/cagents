@@ -1187,7 +1187,7 @@ pub enum Supervision {
     /// It starts a supervisor once it serves.
     Wanted,
     /// Its supervisor started it, in the place of one that ended.
-    After(Successor),
+    After(Box<Successor>),
 }
 
 /// The place of a daemon that ended, for the one that takes it.
@@ -1226,7 +1226,7 @@ impl Supervision {
         daemon::install_signal_handlers()?;
         // If this start fails, the next one goes on with the same.
         SERVICE.begin(channel.0.as_fd())?;
-        Ok(Self::After(Successor { channel, kept, go }))
+        Ok(Self::After(Box::new(Successor { channel, kept, go })))
     }
 
     pub(crate) fn successor(&self) -> Option<&Successor> {
