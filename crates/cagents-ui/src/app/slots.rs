@@ -448,6 +448,11 @@ const EMPTY_WORKSPACE_QUICK_PANES: usize = 5;
 pub(super) struct SlotFrameProps {
     pub(super) slot: usize,
     pub(super) target: bool,
+    /// Agent provider running in the slot, if any.
+    pub(super) provider: Option<crate::agent::Provider>,
+    /// Pane title shown ahead of `origin` when distinct from the channel/folder
+    /// name, so two agents from the same channel tell apart in adjacent slots.
+    pub(super) pane_title: Option<String>,
     /// Primary origin label (channel title, worktree branch, or folder name).
     pub(super) origin: String,
     /// Secondary project name, shown muted beside `origin` when distinct.
@@ -462,7 +467,31 @@ pub(super) struct SlotFrameProps {
 }
 
 fn slot_origin_label<'a>(props: &SlotFrameProps) -> Element<'a, Message> {
-    let text: Element<'a, Message> = if props.origin.is_empty() {
+    let text: Element<'a, Message> = if let Some(pane_title) = props.pane_title.as_deref() {
+        let mut combined = pane_title.to_owned();
+        let muted_start = combined.len();
+        if !props.origin.is_empty() {
+            combined.push_str(" \u{b7} ");
+            combined.push_str(&props.origin);
+        }
+        if let Some(project) = props.project.as_deref() {
+            combined.push_str(" \u{b7} ");
+            combined.push_str(project);
+        }
+        let end = combined.len();
+        let fade = crate::ui_controls::fade_text(combined)
+            .class(cosmic::theme::Text::Default)
+            .width(Length::Fill);
+        if end > muted_start {
+            fade.tint(
+                muted_start..end,
+                cosmic::theme::Text::Custom(design::secondary_text),
+            )
+            .into()
+        } else {
+            fade.into()
+        }
+    } else if props.origin.is_empty() {
         iced::widget::Space::new().width(Length::Fill).into()
     } else if let Some(project) = props.project.as_deref() {
         let combined = format!("{} \u{b7} {project}", props.origin);
@@ -531,18 +560,26 @@ pub(super) fn slot_frame_view<'a>(
             .into(),
     );
 
-    let band_row = widget::row::with_children(vec![
-        slot_number(slot, target),
-        slot_origin_label(props),
+    let mut band_children: Vec<Element<'a, Message>> = Vec::with_capacity(4);
+    band_children.push(slot_number(slot, target));
+    if let Some(provider) = props.provider {
+        band_children.push(crate::ui_controls::passive_icon(
+            crate::ui_controls::provider_icon(provider),
+            design::LEADING_ICON_SIZE,
+        ));
+    }
+    band_children.push(slot_origin_label(props));
+    band_children.push(
         widget::row::with_children(trailing)
             .spacing(space::XXS)
             .align_y(Alignment::Center)
             .into(),
-    ])
-    .spacing(space::S)
-    .align_y(Alignment::Center)
-    .padding([space::XXS, space::S])
-    .width(Length::Fill);
+    );
+    let band_row = widget::row::with_children(band_children)
+        .spacing(space::S)
+        .align_y(Alignment::Center)
+        .padding([space::XXS, space::S])
+        .width(Length::Fill);
 
     // Every slot keeps the exact same 2px top indicator band so moving the
     // target mark between slots never shifts pane content vertically.
@@ -1693,11 +1730,33 @@ impl Cagents {
     /// Owned props for [`slot_frame_view`].
     pub(super) fn slot_frame_props(&self, card: CardId) -> SlotFrameProps {
         let (slot, target) = self.slots_tab_slot(card).unwrap_or_default();
-        let (origin, project, place, home_label) = self.slot_frame_origin(card);
+        let (origin, project, mut place, home_label) = self.slot_frame_origin(card);
+        let provider = self.card_provider(card);
+        let pane_title = self
+            .card_state(card)
+            .map(|state| self.card_display_title(state).to_owned())
+            .filter(|title| !title.is_empty() && *title != origin);
+        if let Some(title) = &pane_title {
+            if place.is_empty() {
+                place = title.clone();
+            } else {
+                place = format!("{title} \u{b7} {place}");
+            }
+        }
+        if let Some(provider) = provider.map(crate::agent::Provider::label) {
+            if place.is_empty() {
+                place = provider.to_owned();
+            } else if !place.contains(provider) {
+                place.push_str(" \u{b7} ");
+                place.push_str(provider);
+            }
+        }
         let has_trailing_rule = slot + 1 < self.slots_ui.slots.cards().len();
         SlotFrameProps {
             slot,
             target,
+            provider,
+            pane_title,
             origin,
             project,
             place,

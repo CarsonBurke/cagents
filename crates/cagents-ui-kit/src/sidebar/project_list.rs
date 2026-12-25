@@ -4446,6 +4446,30 @@ fn unfinished_words(words: &str) -> Element<'static, SidebarAction> {
     )
 }
 
+/// Leading glyph for an unchanneled pane row: its provider mark where known,
+/// drawn with the same box and ink as a channel row, else its pane icon.
+fn pane_glyph(card: &SidebarCard, ink: RowInk, compact: bool) -> Element<'static, SidebarAction> {
+    if let Some(provider) = card.provider {
+        let mut members = members::Members::default();
+        members.add_lead(members::Member::Agent(
+            provider,
+            crate::agent::standing::Standing::Idle,
+        ));
+        if let Some(mark) = members::view(
+            &members,
+            if compact {
+                members::Ground::Rail
+            } else {
+                members::Ground::Row
+            },
+            ink,
+        ) {
+            return mark;
+        }
+    }
+    child_glyph(card.icon(), GlyphTone::Ink(ink), compact)
+}
+
 /// One pane the Attention list names on its own row: its kind, its title and
 /// the checkout it runs in, and its news in the indicator slot. Opening it
 /// goes to that checkout, focuses the pane and reads it.
@@ -4461,7 +4485,7 @@ pub(super) fn card_view(
     let listing = nav.card_listing(card);
     let ink = RowInk::Full.listed(listing);
     let checkout = card.checkout(project);
-    let glyph = child_glyph(card.icon(), GlyphTone::Ink(ink), compact);
+    let glyph = pane_glyph(card, ink, compact);
     let shown = nav.shown_attention(card.attention);
     let scheduled = nav.row_schedule(ChatRow::Card(card.id));
     let unfinished = nav.row_unfinished(ChatRow::Card(card.id));
@@ -4510,6 +4534,14 @@ pub(super) fn card_view(
         || card.title.clone(),
         |checkout| format!("{} · {checkout}", card.title),
     );
+    if let Some(provider) = card
+        .provider
+        .map(crate::agent::Provider::label)
+        .filter(|provider| !card.title.eq_ignore_ascii_case(provider))
+    {
+        tip.push_str(" · ");
+        tip.push_str(provider);
+    }
     if !told.is_empty() {
         tip.push('\n');
         tip.push_str(&told);
@@ -4746,27 +4778,67 @@ fn in_progress_row(
 ) -> Element<'static, SidebarAction> {
     let grid = RowGrid::child(compact);
     let place = row.place();
-    let (kind, title, icon, attention, selected, id, action) = match row.item {
-        InProgressItem::Channel(channel) => (
-            "channel",
-            &channel.title,
-            Icon::Channel,
-            channel.attention,
-            channel.selected,
-            channel.open_id.clone(),
-            row_open(navigation::Current::Channel(row.project, channel)),
-        ),
-        InProgressItem::Card(card) => (
-            "pane",
-            &card.title,
-            card.icon(),
-            card.attention,
-            drawn_followed_card == Some(card.id),
-            card.open_id.clone(),
-            row_open(navigation::Current::Card(row.project, card)),
-        ),
-    };
-    let glyph = child_glyph(icon, GlyphTone::Ink(RowInk::Full), compact);
+    let (kind, title, glyph, tip_header, members_tip, tip_news, attention, selected, id, action) =
+        match row.item {
+            InProgressItem::Channel(channel) => {
+                let glyph = members::view(
+                    &channel.members,
+                    if compact {
+                        members::Ground::Rail
+                    } else {
+                        members::Ground::Row
+                    },
+                    RowInk::Full,
+                )
+                .unwrap_or_else(|| {
+                    child_glyph(Icon::Channel, GlyphTone::Ink(RowInk::Full), compact)
+                });
+                let (members_tip, tip_news) = if channel.members.is_empty() {
+                    (None, channel.attention.description())
+                } else {
+                    let described = channel.members.summary();
+                    (
+                        Some(channel.members.description()),
+                        channel.attention.without(described).description(),
+                    )
+                };
+                (
+                    "channel",
+                    &channel.title,
+                    glyph,
+                    format!("{} · {place}", channel.title),
+                    members_tip,
+                    tip_news,
+                    channel.attention,
+                    channel.selected,
+                    channel.open_id.clone(),
+                    row_open(navigation::Current::Channel(row.project, channel)),
+                )
+            }
+            InProgressItem::Card(card) => {
+                let mut tip_header = format!("{} · {place}", card.title);
+                if let Some(provider) = card
+                    .provider
+                    .map(crate::agent::Provider::label)
+                    .filter(|provider| !card.title.eq_ignore_ascii_case(provider))
+                {
+                    tip_header.push_str(" · ");
+                    tip_header.push_str(provider);
+                }
+                (
+                    "pane",
+                    &card.title,
+                    pane_glyph(card, RowInk::Full, compact),
+                    tip_header,
+                    None,
+                    card.attention.description(),
+                    card.attention,
+                    drawn_followed_card == Some(card.id),
+                    card.open_id.clone(),
+                    row_open(navigation::Current::Card(row.project, card)),
+                )
+            }
+        };
     let content = if compact {
         grid.rail(glyph, rail::Badges::attention(attention))
     } else {
@@ -4789,7 +4861,15 @@ fn in_progress_row(
         .id(id)
         .name(format!("Open {kind} {title} in {place}, {news}"))
         .on_press_maybe(gated(action, modal_open));
-    let tip = format!("{title} · {place}\n{news}");
+    let mut tip = tip_header;
+    if let Some(members) = members_tip {
+        tip.push('\n');
+        tip.push_str(&members);
+    }
+    if !tip_news.is_empty() {
+        tip.push('\n');
+        tip.push_str(&tip_news);
+    }
     let tip = with_new_slot_hint(Cow::Owned(tip), nav.opens_in_new_slot(row.row())).into_owned();
     let control = grid.mount(crate::interaction::tooltip_described(control, tip, ""));
     let control = match row.item {

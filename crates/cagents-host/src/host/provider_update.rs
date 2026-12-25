@@ -26,6 +26,7 @@ use crate::{
         registry::Store,
     },
     agent::Provider,
+    process::clock::{SleepWatch, since_boot},
     terminal_ipc::{ClientRequest, ProtocolError, ProtocolErrorCode},
 };
 
@@ -33,6 +34,10 @@ use super::state::{HostLock, SharedHost};
 use semver::Version;
 
 const INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
+/// How often the wait compares boot time so sleep counts toward [`INTERVAL`].
+const WAIT_TICK: Duration = Duration::from_secs(30);
+/// A sleep at least this long is logged when the scheduler catches up on wake.
+const NAP: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy)]
 pub(super) enum Operation {
@@ -570,6 +575,69 @@ impl Scheduler {
     }
 }
 
+struct NextCheck {
+    due: Duration,
+}
+
+impl NextCheck {
+    fn after(now: Duration, interval: Duration) -> Self {
+        Self {
+            due: now.saturating_add(interval),
+        }
+    }
+
+    fn next_wait(&self, now: Duration, tick: Duration) -> Option<Duration> {
+        let remaining = self.due.saturating_sub(now);
+        (!remaining.is_zero()).then(|| remaining.min(tick))
+    }
+}
+
+async fn wait_for_next_check(interval: Duration) {
+    let mut sleeps = SleepWatch::new(NAP);
+    wait_for_interval(
+        interval,
+        WAIT_TICK,
+        || {
+            if let Some(slept) = sleeps.slept() {
+                tracing::debug!(?slept, "provider update scheduler noticed wake from sleep");
+            }
+            since_boot().ok()
+        },
+        tokio::time::sleep,
+    )
+    .await;
+}
+
+async fn wait_for_interval<F>(
+    interval: Duration,
+    tick: Duration,
+    mut read_boot: impl FnMut() -> Option<Duration>,
+    mut sleep: impl FnMut(Duration) -> F,
+) where
+    F: std::future::Future<Output = ()>,
+{
+    let Some(start) = read_boot() else {
+        sleep(interval).await;
+        return;
+    };
+    let schedule = NextCheck::after(start, interval);
+    let fallback_deadline = tokio::time::Instant::now() + interval;
+    loop {
+        let Some(now) = read_boot() else {
+            let remaining =
+                fallback_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if !remaining.is_zero() {
+                sleep(remaining).await;
+            }
+            return;
+        };
+        let Some(wait) = schedule.next_wait(now, tick) else {
+            return;
+        };
+        sleep(wait).await;
+    }
+}
+
 async fn periodically(host: &Weak<HostLock>) {
     loop {
         let Some(shared) = host.upgrade() else { return };
@@ -586,7 +654,84 @@ async fn periodically(host: &Weak<HostLock>) {
             }
         }
         drop(shared);
-        tokio::time::sleep(INTERVAL).await;
+        wait_for_next_check(INTERVAL).await;
+    }
+}
+
+#[cfg(test)]
+mod sleep_wait_tests {
+    use super::{INTERVAL, NextCheck, WAIT_TICK, wait_for_interval};
+    use std::{
+        cell::{Cell, RefCell},
+        collections::VecDeque,
+        time::Duration,
+    };
+
+    #[test]
+    fn next_check_counts_boot_time_across_sleep() {
+        let start = Duration::from_secs(1_000);
+        let schedule = NextCheck::after(start, INTERVAL);
+        assert_eq!(schedule.next_wait(start, WAIT_TICK), Some(WAIT_TICK));
+        assert_eq!(
+            schedule.next_wait(start + INTERVAL - Duration::from_secs(12), WAIT_TICK),
+            Some(Duration::from_secs(12))
+        );
+        assert_eq!(schedule.next_wait(start + INTERVAL, WAIT_TICK), None);
+        assert_eq!(
+            schedule.next_wait(start + INTERVAL + Duration::from_secs(3_600), WAIT_TICK),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_interval_wakes_promptly_after_sleep_past_interval() {
+        let start = Duration::from_secs(1_000);
+        // Simulate 30s awake, then a 5-hour computer sleep during the next tick.
+        let mut readings = VecDeque::from([
+            Some(start),
+            Some(start),
+            Some(start + WAIT_TICK),
+            Some(start + WAIT_TICK + Duration::from_secs(5 * 60 * 60)),
+        ]);
+        let slept = RefCell::new(Vec::new());
+        wait_for_interval(
+            INTERVAL,
+            WAIT_TICK,
+            || readings.pop_front().flatten(),
+            |duration| {
+                slept.borrow_mut().push(duration);
+                std::future::ready(())
+            },
+        )
+        .await;
+        assert_eq!(*slept.borrow(), vec![WAIT_TICK, WAIT_TICK]);
+    }
+
+    #[tokio::test]
+    async fn wait_for_interval_counts_partial_sleep_toward_remaining_interval() {
+        let start = Duration::from_secs(500);
+        let now = Cell::new(start);
+        let slept = RefCell::new(Vec::new());
+        let mut ticks = 0_u32;
+        wait_for_interval(
+            Duration::from_secs(120),
+            WAIT_TICK,
+            || Some(now.get()),
+            |duration| {
+                slept.borrow_mut().push(duration);
+                ticks += 1;
+                // First tick sees a 70s sleep in addition to the 30s tick (100s total).
+                let advance = if ticks == 1 {
+                    duration + Duration::from_secs(70)
+                } else {
+                    duration
+                };
+                now.set(now.get() + advance);
+                std::future::ready(())
+            },
+        )
+        .await;
+        assert_eq!(*slept.borrow(), vec![WAIT_TICK, Duration::from_secs(20)]);
     }
 }
 

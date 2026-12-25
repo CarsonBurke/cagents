@@ -1760,6 +1760,56 @@ impl Session {
         Ok(listing.caller.into_iter().chain(listing.sessions).collect())
     }
 
+    /// What every session visible here asked to save or schedule that waits for
+    /// the person, keyed by its agent ID (or chat session ID for a plain chat).
+    /// Best effort, as [`Self::members`] is.
+    fn saved_requests(&mut self) -> std::collections::HashMap<AgentId, String> {
+        let authority = self.context.authority.clone();
+        let Ok(mut agents) = self
+            .client()
+            .ok()
+            .and_then(|c| c.agents_doing(authority).ok())
+            .ok_or(())
+        else {
+            // Its reply may still come, and is no answer to what is asked next.
+            self.connection = None;
+            return std::collections::HashMap::new();
+        };
+        agents.retain(|agent| agent.saved_request.is_some());
+        if agents.is_empty() {
+            return std::collections::HashMap::new();
+        }
+        let by_session: std::collections::HashMap<cagents::model::TerminalId, AgentId> =
+            match self.call(Operation::Sessions(Scope::All)) {
+                Ok(Reply::Sessions(listing)) => listing
+                    .caller
+                    .iter()
+                    .chain(&listing.sessions)
+                    .map(|member| {
+                        let agent = member.session.delegation.as_ref().map_or_else(
+                            || AgentId::from_uuid(member.session.id.as_uuid()),
+                            |delegation| delegation.agent,
+                        );
+                        (member.session.id, agent)
+                    })
+                    .collect(),
+                _ => return std::collections::HashMap::new(),
+            };
+        agents
+            .into_iter()
+            .filter_map(|asking| {
+                let agent = by_session.get(&asking.session).copied()?;
+                Some((agent, asking.saved_request?))
+            })
+            .collect()
+    }
+
+    /// What `agent` asked to save or schedule that waits for the person, which
+    /// its provider knows nothing of. Best effort, as [`Self::members`] is.
+    fn saved_request(&mut self, agent: AgentId) -> Option<String> {
+        self.saved_requests().remove(&agent)
+    }
+
     /// Unix milliseconds when each currently pending request was first
     /// observed; empty if the daemon predates it or the read fails.
     fn request_times(&mut self) -> BTreeMap<(TerminalId, String), u64> {
@@ -2549,6 +2599,7 @@ fn wait_command(
             with_standing_once(
                 status.lines(timed_out && !status.state.wait_ready(), show, names, single),
                 member_of(&members, status.agent.id),
+                status.agent.spec.model.as_deref(),
                 now,
                 &mut named,
             )
@@ -2601,7 +2652,15 @@ fn requests_command(session: &mut Session, agent: &str) -> Result<CommandOutput,
     let named = session.any_agent(agent)?;
     let chat_id = session.chat_id_of(&named);
     let agent = named.id();
-    let requests = requests_reply(session.call(Operation::Requests(agent))?)?;
+    let requests = session
+        .call(Operation::Requests(agent))
+        .and_then(requests_reply);
+    let saved = session.saved_request(agent);
+    // A provider that is gone asks nothing, and the agent still waits.
+    let requests = match requests {
+        Err(_) if saved.is_some() => Vec::new(),
+        requests => requests?,
+    };
     let asked_at = if requests.is_empty() {
         BTreeMap::new()
     } else {
@@ -2609,16 +2668,15 @@ fn requests_command(session: &mut Session, agent: &str) -> Result<CommandOutput,
         request_asked_at_for(&requests, &times, chat_id)
     };
     let now = super::sessions::now_ms();
+    let handles = session.handles_about(agent, None);
+    let mut data = json!({"agent": agent, "requests": requests_json(&requests, &asked_at)});
+    if let Some(saved) = &saved {
+        data["saved_request"] = json!(saved);
+    }
     Ok(CommandOutput {
         command: "agent.requests",
-        human: requests_lines_at(
-            agent,
-            &requests,
-            session.handles_about(agent, None),
-            &asked_at,
-            now,
-        ),
-        data: json!({"agent": agent, "requests": requests_json(&requests, &asked_at)}),
+        human: asks_lines(agent, &requests, saved.as_deref(), handles, &asked_at, now),
+        data,
     })
 }
 
@@ -2753,7 +2811,12 @@ fn status(
     let members = session.members(&[status.agent.id]);
     let member = member_of(&members, status.agent.id);
     let now = super::sessions::now_ms();
-    let mut human = with_standing(status.lines(false, show, handles, true), member, now);
+    let mut human = with_standing(
+        status.lines(false, show, handles, true),
+        member,
+        status.agent.spec.model.as_deref(),
+        now,
+    );
     let mut data = status.data();
     data["timed_out"] = json!(false);
     standing_json(&mut data, member, now);
@@ -2794,7 +2857,15 @@ fn status(
 fn chat_status(session: &mut Session, member: &Member) -> Result<CommandOutput, AppError> {
     let chat = member.session.id;
     let agent = AgentId::from_uuid(chat.as_uuid());
-    let requests = requests_reply(session.call(Operation::Requests(agent))?)?;
+    let requests = session
+        .call(Operation::Requests(agent))
+        .and_then(requests_reply);
+    let saved = session.saved_request(agent);
+    // A provider that is gone asks nothing, and the chat still waits.
+    let requests = match requests {
+        Err(_) if saved.is_some() => Vec::new(),
+        requests => requests?,
+    };
     let mut member = member.clone();
     let needs_times = !requests.is_empty()
         || member
@@ -2816,11 +2887,12 @@ fn chat_status(session: &mut Session, member: &Member) -> Result<CommandOutput, 
     let asked_at = request_asked_at_for(&requests, &times, Some(chat));
     let now = super::sessions::now_ms();
     let mut human = super::sessions::format_member_line_at(&member, now);
-    if !requests.is_empty() {
+    if !requests.is_empty() || saved.is_some() {
         human.push_str("\n\n");
-        human.push_str(&requests_lines_at(
+        human.push_str(&asks_lines(
             agent,
             &requests,
+            saved.as_deref(),
             session.handles(&[chat.to_string()]),
             &asked_at,
             now,
@@ -2830,12 +2902,16 @@ fn chat_status(session: &mut Session, member: &Member) -> Result<CommandOutput, 
         "\nRead its conversation with `{} transcript {chat}`",
         super::format::program()
     ));
+    let mut data = json!({
+        "session": super::sessions::session_json(&member, now),
+        "requests": requests_json(&requests, &asked_at),
+    });
+    if let Some(saved) = &saved {
+        data["saved_request"] = json!(saved);
+    }
     Ok(CommandOutput {
         command: "agent.status",
-        data: json!({
-            "session": super::sessions::session_json(&member, now),
-            "requests": requests_json(&requests, &asked_at),
-        }),
+        data,
         human,
     })
 }
@@ -2914,13 +2990,14 @@ fn settings_line(name: &str, applied: &cagents::agent_execution::AppliedSettings
 /// every session's agent and chat. One whose requests can't be read here,
 /// such as a terminal's, says why and hides none of the others.
 fn all_requests(session: &mut Session, all: bool) -> Result<CommandOutput, AppError> {
+    let saved_requests = session.saved_requests();
     let now = super::sessions::now_ms();
     let waiting: Vec<(AgentId, Option<TerminalId>, String)> = if all {
         session
             .listing()?
             .iter()
             .filter(|member| member.session.relation != Relation::Myself && !member.exited)
-            .filter(|member| member.request.is_some() || member.session.state.waits_on_user())
+            .filter(|member| member.request.is_some() || member.waits_on_user())
             .map(|member| {
                 let agent = member.session.delegation.as_ref().map_or_else(
                     || AgentId::from_uuid(member.session.id.as_uuid()),
@@ -2937,7 +3014,9 @@ fn all_requests(session: &mut Session, all: bool) -> Result<CommandOutput, AppEr
         let waiting: Vec<_> = session
             .summaries()?
             .iter()
-            .filter(|summary| summary.state == State::Waiting)
+            .filter(|summary| {
+                summary.state == State::Waiting || saved_requests.contains_key(&summary.agent.id)
+            })
             .map(|summary| {
                 let chat = match summary.agent.session.as_ref() {
                     Some(HostedSession::Chat(chat)) => Some(chat.id),
@@ -2963,23 +3042,36 @@ fn all_requests(session: &mut Session, all: bool) -> Result<CommandOutput, AppEr
     let mut asked = Vec::with_capacity(waiting.len());
     let mut blocks = Vec::with_capacity(waiting.len());
     for (agent, chat_id, line) in waiting {
+        let saved = saved_requests.get(&agent).map(String::as_str);
         let read = session
             .call(Operation::Requests(agent))
             .and_then(requests_reply);
         match read {
             // Answered since the listing.
-            Ok(requests) if requests.is_empty() => {}
+            Ok(requests) if requests.is_empty() && saved.is_none() => {}
             Ok(requests) => {
                 let handles = session.handles_about(agent, None);
                 let asked_at = request_asked_at_for(&requests, &times, chat_id);
                 blocks.push(format!(
                     "{line}\n{}",
-                    requests_lines_at(agent, &requests, handles, &asked_at, now)
+                    asks_lines(agent, &requests, saved, handles, &asked_at, now)
                 ));
-                asked.push(json!({
+                let mut entry = json!({
                     "agent": agent,
                     "requests": requests_json(&requests, &asked_at),
-                }));
+                });
+                if let Some(saved) = saved {
+                    entry["saved_request"] = json!(saved);
+                }
+                asked.push(entry);
+            }
+            Err(_) if saved.is_some() => {
+                let handles = session.handles_about(agent, None);
+                blocks.push(format!(
+                    "{line}\n{}",
+                    asks_lines(agent, &[], saved, handles, &BTreeMap::new(), now)
+                ));
+                asked.push(json!({"agent": agent, "requests": [], "saved_request": saved}));
             }
             Err(error) => {
                 blocks.push(format!("{line}\nCan't be answered here: {}", error.message));
@@ -3562,7 +3654,7 @@ fn acceptance(
     let member = member_of(&members, accepted.agent.id);
     let now = super::sessions::now_ms();
     if wait.wait {
-        human = with_standing(human, member, now);
+        human = with_standing(human, member, accepted.agent.spec.model.as_deref(), now);
     }
     standing_json(&mut data, member, now);
     Ok(CommandOutput {
@@ -3598,8 +3690,8 @@ fn woke(after: Option<&Value>, before: &Value) -> bool {
 /// which readers of the output parse. Status and wait run in loops, so an
 /// account with ordinary allowance left goes unsaid; `--json` and `ls`
 /// still name it.
-fn with_standing(lines: String, member: Option<&Member>, now: u64) -> String {
-    with_standing_once(lines, member, now, &mut Vec::new())
+fn with_standing(lines: String, member: Option<&Member>, model: Option<&str>, now: u64) -> String {
+    with_standing_once(lines, member, model, now, &mut Vec::new())
 }
 
 /// [`with_standing`] for one of several runs printed together, naming each
@@ -3608,6 +3700,7 @@ fn with_standing(lines: String, member: Option<&Member>, now: u64) -> String {
 fn with_standing_once(
     lines: String,
     member: Option<&Member>,
+    model: Option<&str>,
     now: u64,
     named: &mut Vec<cagents::account::AccountId>,
 ) -> String {
@@ -3644,16 +3737,19 @@ fn with_standing_once(
             standing.push_str("\nThe run goes on by itself once there is usage again");
         }
     }
+    let provider = member.session.provider;
     if let Some(account) = member
         .account
         .as_ref()
-        .filter(|account| member.limit.is_some() || account_needs_attention(account))
+        .filter(|account| {
+            member.limit.is_some() || account_needs_attention(account, provider, model)
+        })
         .filter(|account| !named.contains(&account.id))
     {
         named.push(account.id.clone());
         standing.push_str(&format!(
             "\nAccount {}",
-            super::sessions::account_phrase(account, now)
+            super::sessions::account_phrase_for_model(account, provider, model, now)
         ));
     }
     if let Some(tokens) = member.cold_context(now) {
@@ -3678,6 +3774,15 @@ fn provider_line(member: &Member) -> Option<&'static str> {
     if member.standing == Some(Standing::NotConnected) && !member.exited {
         return Some("The provider can't be reached. It may still be working.");
     }
+    // Its provider knows nothing of what it asked to save or schedule.
+    if member.standing == Some(Standing::Approval)
+        && !member.session.state.waits_on_user()
+        && !member.exited
+    {
+        return Some(
+            "It asked to save or schedule something, which waits for the person's approval in the cagents window.",
+        );
+    }
     let run_failed = member
         .session
         .delegation
@@ -3695,29 +3800,20 @@ fn provider_line(member: &Member) -> Option<&'static str> {
 }
 
 /// Whether an account's standing is worth a line in a run's status: its
-/// allowance is past the warning mark, used up, or needs a new sign-in, or
-/// its provider still refuses it.
-/// Once one of the reading's windows has reset, its Warning or Limited
-/// counts only while a window that has not reset is still past the warning
-/// mark: the old status no longer says anything about the allowance. A
-/// reading that is merely old is still believed.
-fn account_needs_attention(account: &cagents::agent_execution::directory::SessionAccount) -> bool {
-    use cagents::account::UsageStatus;
-    let still_spent = || {
-        !account.remaining.iter().any(|window| window.reset_elapsed)
-            || account.remaining.iter().any(|window| {
-                !window.reset_elapsed
-                    && window.remaining_fraction < 1.0 - cagents::account::WARNING_FRACTION
-            })
-    };
-    if account.standing() == Some(UsageStatus::Limited) {
-        return true;
-    }
-    match account.status {
-        Some(UsageStatus::NeedsLogin) => true,
-        Some(UsageStatus::Warning | UsageStatus::Limited) => still_spent(),
-        _ => account.ordinary_usage_allowed == Some(false) && still_spent(),
-    }
+/// allowance for this agent's models is past the warning mark (or its shorter
+/// limit is next to its end), used up, or needs a new sign-in, or its
+/// provider still refuses it. A special allowance running out does not warn
+/// an agent on the main models, and a reading that is merely old is still
+/// believed.
+fn account_needs_attention(
+    account: &cagents::agent_execution::directory::SessionAccount,
+    provider: Option<cagents::agent::Provider>,
+    model: Option<&str>,
+) -> bool {
+    let focus = provider.map_or(cagents::account::AllowanceFocus::Main, |provider| {
+        cagents::account::AllowanceFocus::for_model(provider, model)
+    });
+    account.standing().is_some() && account.summary(focus).needs_attention
 }
 
 /// The agent's usage limit, account and what it left running, as
@@ -4033,6 +4129,32 @@ fn runs_steps(
             (template.replace(MARK, agent), does)
         })
         .collect()
+}
+
+/// Everything the agent waits for: its provider's `requests`, and the one it
+/// `saved`, which only the window can decide.
+fn asks_lines(
+    agent: AgentId,
+    requests: &[cagents::chat::Request],
+    saved: Option<&str>,
+    handles: Handles,
+    asked_at: &BTreeMap<String, u64>,
+    now_ms: u64,
+) -> String {
+    let Some(saved) = saved else {
+        return requests_lines_at(agent, requests, handles, asked_at, now_ms);
+    };
+    let saved = printable_lines(&format!(
+        "waits for the person's approval: {saved}\n  They decide it with Review request in its chat, in the cagents window on its computer"
+    ));
+    if requests.is_empty() {
+        saved
+    } else {
+        format!(
+            "{saved}\n{}",
+            requests_lines_at(agent, requests, handles, asked_at, now_ms)
+        )
+    }
 }
 
 /// Matches `requests` against daemon-reported request observation times,

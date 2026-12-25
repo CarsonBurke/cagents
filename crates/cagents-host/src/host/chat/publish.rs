@@ -2077,7 +2077,7 @@ fn start_publishing_inner(
             stream,
             completion_observed: false,
         };
-        record.set_mode_known(true);
+        record.set_start_mode(StartMode::Unseen);
         record.set_starts_unnoted(begins_codex_thread);
         let Some(reservation) = state.chat_spawning.get(&reservation_id).cloned() else {
             let retain = state.shutting_down() && remote && !state.has_committed_upgrade();

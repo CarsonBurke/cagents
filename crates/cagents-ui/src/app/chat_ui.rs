@@ -278,6 +278,7 @@ pub(super) use unanswered::{AfterSignIn, send_again_id};
 mod update_held;
 mod update_recovery;
 mod view;
+pub(in crate::app) use view::{ModelCatalogs, resolve_model_label};
 pub(in crate::app) mod waiting_work;
 mod wakes;
 mod warm;
@@ -4585,6 +4586,8 @@ pub(super) struct Runtime {
     /// Where the conversation can go on while its account is out, as it was
     /// when the pane was last drawn.
     limit_ways: std::cell::RefCell<limit_wait::Ways>,
+    /// Cached model catalogs across providers, as last supplied to the pane.
+    pub(in crate::app) model_catalogs: std::cell::RefCell<Arc<view::ModelCatalogs>>,
     /// Whether the person was having the conversation continue on another
     /// account when the pane was last drawn, which sends nothing again.
     continuing: std::cell::Cell<bool>,

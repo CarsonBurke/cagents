@@ -1655,6 +1655,54 @@ fn slot_headers_expose_swap_open_in_home_and_remove_controls_and_structured_orig
     assert_eq!(p3.home_label, None);
     assert!(!p3.has_trailing_rule);
 
+    // Two chat panes of different providers inside the same channel report
+    // their own providers and distinct titles in their slot headers.
+    let claude_session = crate::chat::fresh_session(
+        crate::agent::Provider::Claude,
+        crate::model::TerminalId::new(),
+        elsewhere_path.clone(),
+        &crate::account::Account::system(crate::agent::Provider::Claude),
+    )
+    .unwrap();
+    let codex_session = crate::chat::fresh_session(
+        crate::agent::Provider::Codex,
+        crate::model::TerminalId::new(),
+        elsewhere_path,
+        &crate::account::Account::system(crate::agent::Provider::Codex),
+    )
+    .unwrap();
+    let mut claude_card = CardState {
+        id: CardId::new(),
+        kind: CardKind::Chat(claude_session),
+        ..super::super::tests::terminal_card_state()
+    };
+    claude_card.title = "First".into();
+    let mut codex_card = CardState {
+        id: CardId::new(),
+        kind: CardKind::Chat(codex_session),
+        ..super::super::tests::terminal_card_state()
+    };
+    codex_card.title = "Regression test".into();
+    let claude_id = claude_card.id;
+    let codex_id = codex_card.id;
+    {
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.cards.push(claude_card);
+        durable.cards.push(codex_card);
+        durable.channels[0].cards.push(claude_id);
+        durable.channels[0].cards.push(codex_id);
+    }
+    let pc = app.slot_frame_props(claude_id);
+    assert_eq!(pc.provider, Some(crate::agent::Provider::Claude));
+    assert_eq!(
+        pc.pane_title, None,
+        "matching channel title is not repeated"
+    );
+    let px = app.slot_frame_props(codex_id);
+    assert_eq!(px.provider, Some(crate::agent::Provider::Codex));
+    assert_eq!(px.pane_title.as_deref(), Some("Regression test"));
+    assert!(px.place.contains("Codex"), "{}", px.place);
+
     // Slot 1 and Slot 2 (both in channels) expose Swap, Open in its channel,
     // and Remove from workspace in the accessibility tree.
     drop(app.update(Message::Slots(Action::Remove(elsewhere_id))));

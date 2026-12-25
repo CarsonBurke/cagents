@@ -42,6 +42,8 @@ use std::{
 };
 
 const WINDOW: u64 = 1;
+/// The connection of a window that was closed and is open again.
+const REOPENED: u64 = 2;
 /// A command that ran, and its result, as Claude keeps them.
 const TOOL_RAN: &str = concat!(
     r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"make release"}}]}}"#,
@@ -1133,6 +1135,43 @@ impl Limited {
         .unwrap();
     }
 
+    /// The window closes, with whatever it holds, and what it sent last has
+    /// long arrived.
+    fn close_window(&self) {
+        self.host.lock().unwrap().unregister_client(WINDOW);
+        std::thread::sleep(Duration::from_millis(1100));
+    }
+
+    /// It is open again and shows the conversation in `chat`.
+    fn open_window(&self, chat: TerminalId) {
+        self.host.lock().unwrap().register_client(REOPENED);
+        self.show_in(REOPENED, chat);
+    }
+
+    /// What the person lines up there, or lets go.
+    fn reopened_window_holds(&self, chat_id: TerminalId, held: bool) {
+        let request = ClientRequest::ChatHoldsFollowups { chat_id, held };
+        process_request(&self.host, REOPENED, request).unwrap();
+    }
+
+    /// What the person sends there.
+    fn reopened_window_sends(&self, chat_id: TerminalId, text: &str) {
+        let command = Command::Prompt {
+            text: text.into(),
+            attachments: Vec::new(),
+            mode: chat::PromptMode::Send,
+        };
+        let request = ClientRequest::ChatCommand { chat_id, command };
+        process_request(&self.host, REOPENED, request).unwrap();
+    }
+
+    fn assert_wait_ends(&self) {
+        eventually("the wait ending", || {
+            self.scan();
+            self.wait().is_none()
+        });
+    }
+
     /// The conversation waits for its own account, and a window holds what the
     /// person lined up before that ran out.
     fn waiting_behind_a_follow_up() -> Self {
@@ -1320,9 +1359,13 @@ impl Limited {
     /// does once that names it. A test can learn the name before the process
     /// is published, which the daemon refuses as something to ask again.
     fn show(&self, successor: TerminalId) {
+        self.show_in(WINDOW, successor);
+    }
+
+    fn show_in(&self, window: u64, successor: TerminalId) {
         eventually("the pane showing the conversation", || {
             let session = self.session(successor);
-            match process_request(&self.host, WINDOW, ClientRequest::ChatAttach { session }) {
+            match process_request(&self.host, window, ClientRequest::ChatAttach { session }) {
                 Ok(_) => true,
                 Err(error) => {
                     assert!(error.retryable, "{error:?}");
@@ -3721,6 +3764,201 @@ fn a_follow_up_a_window_never_sends_stops_holding_the_old_task_back() {
     chat.assert_goes_on_where_it_is();
 }
 
+/// A window that closed still has the message, and sends it once it is open
+/// again. Whatever it holds then comes instead of the old turn.
+#[test]
+fn a_message_lined_up_in_a_closed_window_goes_ahead_once_it_is_open_again() {
+    if isolated("host::agent_execution::continuation::tests::a_message_lined_up_in_a_closed_window_goes_ahead_once_it_is_open_again").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_behind_a_follow_up();
+    let id = chat.chat.id;
+    chat.close_window();
+    chat.account_is_back();
+    chat.assert_rests();
+    chat.open_window(id);
+    chat.reopened_window_holds(id, true);
+    chat.assert_wait_ends();
+    chat.assert_stays(1);
+    chat.reopened_window_holds(id, false);
+    chat.reopened_window_sends(id, "the lined up message");
+    let handle = chat.handle(id);
+    eventually("its turn ending", || {
+        chat.prompts().len() == 2 && handle.is_idle()
+    });
+    chat.assert_stays(2);
+    assert!(chat.prompts()[1].contains("the lined up message"));
+}
+
+/// What a window held as it closed can be an ordinary draft once it is open
+/// again. Sent by hand, it leaves nothing behind that a later message, written
+/// at the next limit, could be taken for.
+#[test]
+fn a_message_written_after_coming_back_goes_ahead_at_the_next_limit() {
+    if isolated("host::agent_execution::continuation::tests::a_message_written_after_coming_back_goes_ahead_at_the_next_limit").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_behind_a_follow_up();
+    let id = chat.chat.id;
+    let handle = chat.handle(id);
+    chat.close_window();
+    chat.open_window(id);
+    chat.reopened_window_sends(id, "the draft");
+    assert_eq!(chat.host.held_followups().lined_up(id), LinedUp::No);
+    chat.assert_wait_ends();
+    eventually("the draft's turn ending", || {
+        chat.prompts().len() == 2 && handle.is_idle()
+    });
+    chat.scan();
+
+    chat.reopened_window_sends(id, "USAGE_LIMIT");
+    eventually("the account running out again", || {
+        chat.prompts().len() == 3 && ran_out(&handle)
+    });
+    eventually("the conversation waiting again", || {
+        chat.scan();
+        chat.wait().is_some_and(|wait| wait.waits_for.is_some())
+    });
+    chat.reopened_window_holds(id, true);
+    chat.assert_wait_ends();
+    chat.account_is_back();
+    chat.assert_stays(3);
+}
+
+/// The time a window has to come back starts with the usage, also where the
+/// process shows no limit that would tell.
+#[test]
+fn a_window_has_its_time_only_once_usage_is_back() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_window_has_its_time_only_once_usage_is_back",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    chat.open_again();
+    let id = chat.chat.id;
+    // As one held it before the limit.
+    chat.host.held_followups().set_held(id, WINDOW, true);
+    chat.close_window();
+    let gives_way = || {
+        let courier = chat.continuations();
+        courier.continuations().giving_way(Lineage(id), now())
+    };
+    chat.assert_rests();
+    assert_eq!(gives_way(), None, "usage isn't back");
+    chat.account_is_back();
+    chat.assert_rests();
+    assert!(gives_way().is_some());
+    chat.continuations()
+        .continuations()
+        .gave_way_for(FOLLOW_UP_FIRST);
+    chat.look_now();
+    chat.assert_goes_on_where_it_is();
+}
+
+/// A window can send nothing without a network, so that takes none of the time
+/// it has.
+#[test]
+fn a_window_has_its_time_again_once_the_network_is_back() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_window_has_its_time_again_once_the_network_is_back",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::waiting_behind_a_follow_up();
+    let offline = |offline| network::OFFLINE.store(offline, std::sync::atomic::Ordering::Relaxed);
+    let its_time_passes = || {
+        chat.continuations()
+            .continuations()
+            .gave_way_for(FOLLOW_UP_FIRST);
+    };
+    chat.account_is_back();
+    chat.assert_rests();
+    offline(true);
+    its_time_passes();
+    chat.assert_rests();
+
+    offline(false);
+    chat.assert_rests();
+    its_time_passes();
+    chat.look_now();
+    chat.assert_goes_on_where_it_is();
+}
+
+/// Where no window comes back, the old turn is finished all the same.
+#[test]
+fn a_message_in_a_window_that_stays_closed_holds_the_old_task_back_only_so_long() {
+    if isolated("host::agent_execution::continuation::tests::a_message_in_a_window_that_stays_closed_holds_the_old_task_back_only_so_long").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_behind_a_follow_up();
+    chat.close_window();
+    chat.account_is_back();
+    chat.assert_rests();
+    let gave_way = |ago: Duration| {
+        chat.continuations().continuations().gave_way_for(ago);
+        chat.look_now();
+    };
+    gave_way(FOLLOW_UP_FIRST - Duration::from_secs(30));
+    chat.assert_rests();
+    gave_way(FOLLOW_UP_FIRST);
+    chat.assert_goes_on_where_it_is();
+}
+
+/// The same under another account, where the conversation has a new process.
+#[test]
+fn a_message_in_a_closed_window_goes_first_across_a_move() {
+    if isolated("host::agent_execution::continuation::tests::a_message_in_a_closed_window_goes_first_across_a_move").is_some() {
+        return;
+    }
+    let chat = Limited::new();
+    chat.keep_here(true);
+    chat.window_holds(true);
+    chat.run_out();
+    chat.close_window();
+    chat.keep_here(false);
+    let successor = chat.assert_moved();
+    chat.assert_rests();
+    chat.open_window(successor);
+    chat.reopened_window_holds(successor, true);
+    chat.assert_wait_ends();
+    assert_eq!(chat.prompts().len(), 1);
+    chat.reopened_window_holds(successor, false);
+    chat.reopened_window_sends(successor, "the lined up message");
+    let handle = chat.handle(successor);
+    eventually("its turn ending", || {
+        chat.prompts().len() == 2 && handle.is_idle()
+    });
+    for _ in 0..3 {
+        chat.scan();
+    }
+    let prompts = chat.prompts();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(prompts[1].contains("the lined up message"), "{prompts:?}");
+}
+
+/// Start, pressed after the window closed, doesn't wait for it.
+#[test]
+fn start_goes_ahead_of_what_a_closed_window_has() {
+    if isolated(
+        "host::agent_execution::continuation::tests::start_goes_ahead_of_what_a_closed_window_has",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::waiting_behind_a_follow_up();
+    chat.close_window();
+    chat.account_is_back();
+    chat.assert_rests();
+    chat.plan(Some(LimitWaitChange::Start));
+    chat.assert_goes_on_where_it_is();
+}
+
 /// The person's Start is their latest word, so it neither waits for what they
 /// had lined up nor for what they line up while it is carried out.
 #[test]
@@ -3970,17 +4208,7 @@ fn a_window_goes_first_only_where_it_would_send() {
     let id = chat.chat.id;
     chat.window_holds(true);
     let courier = chat.continuations();
-    let handle = chat.handle(id);
-    let wait = LimitWait::new(
-        Lineage(id),
-        chat.session(id),
-        None,
-        now(),
-        None,
-        Kept::default(),
-        None,
-    );
-    let ready = |summary: Option<&str>| {
+    let first = |summary: Option<&str>| {
         let limit = summary.map(|summary| UsageLimit {
             summary: summary.into(),
             reset: None,
@@ -3988,16 +4216,11 @@ fn a_window_goes_first_only_where_it_would_send() {
         });
         courier
             .continuations()
-            .ready(&chat.host, &wait, id, &handle, limit.as_ref(), now())
+            .window_first(&chat.host, Lineage(id), id, limit.as_ref(), now())
     };
-    eventually("the conversation being idle", || {
-        ready(Some("Claude weekly limit reached")).is_ok()
-    });
-    assert!(matches!(
-        ready(Some("Claude Opus limit reached")),
-        Err(Some(_))
-    ));
-    assert!(matches!(ready(None), Err(Some(_))));
+    assert_eq!(first(Some("Claude weekly limit reached")), None);
+    assert!(first(Some("Claude Opus limit reached")).is_some());
+    assert!(first(None).is_some());
 }
 
 /// The courier reads the limits before it looks at the turns they stopped. A
@@ -10125,7 +10348,7 @@ impl Limited {
         self.courier = None;
         let id = self.chat.id;
         owed_modes::owe(&self.host, &self.named(id), None).unwrap();
-        self.host.lock().unwrap().chats[&id].set_mode_known(false);
+        self.host.lock().unwrap().chats[&id].set_start_mode(StartMode::Unknown);
         id
     }
 
@@ -10251,7 +10474,6 @@ fn a_chat_launched_in_the_narrowest_mode_is_not_looked_at_for_another() {
     let mut chat = Limited::worked_as(&["--permission-mode", "plan"]);
     let id = chat.found_after_an_update();
     assert_eq!(Continuations::default().find_modes(&chat.host, now()), None);
-    assert!(chat.host.lock().unwrap().chats[&id].mode_known());
     assert_eq!(chat.mode_kept(&chat.named(id)), None);
 }
 
@@ -10330,23 +10552,192 @@ fn a_mode_nobody_chose_in_a_process_this_daemon_opened_is_not_kept() {
     if isolated("host::agent_execution::continuation::tests::a_mode_nobody_chose_in_a_process_this_daemon_opened_is_not_kept").is_some() {
         return;
     }
-    let mut chat = Limited::worked_as(&FULL_ACCESS);
+    let mut chat = Limited::launched(&FULL_ACCESS, "0", |accounts, root| {
+        accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
+        std::fs::write(root.join("starts-in-mode"), "plan").unwrap();
+    });
     chat.courier = None;
-    chat.takes_mode_unseen("plan");
+    let id = chat.chat.id;
+    let handle = chat.handle(id);
+    eventually("the provider becoming ready in another mode", || {
+        handle.is_ready() && handle.permission_mode().as_deref() == Some("plan")
+    });
     let next = Continuations::default().keep_modes(&chat.host, now());
     assert_eq!(next, None);
-    last_look(&chat.host, chat.chat.id);
-    assert_eq!(chat.mode_kept(&chat.named(chat.chat.id)), None);
+
+    chat.prompt(id, "Hello");
+    eventually("the turn ending", || {
+        handle.finished_at().is_some() && handle.is_idle()
+    });
+    last_look(&chat.host, id);
+    assert_eq!(chat.mode_kept(&chat.named(id)), None);
 }
 
-/// Nothing is kept of the mode its agent went to by itself, and what the person
-/// chooses then allows more than that. The launch allows more still.
+/// Its agent plans, and the computer goes down in the middle of the turn.
+#[test]
+fn a_mode_a_chat_went_to_by_itself_is_there_after_a_kill() {
+    if isolated("host::agent_execution::continuation::tests::a_mode_a_chat_went_to_by_itself_is_there_after_a_kill").is_some() {
+        return;
+    }
+    let mut chat = Limited::worked_as(&FULL_ACCESS);
+    chat.courier = None;
+    let id = chat.chat.id;
+    let conversation = chat.named(id);
+    let continuations = Continuations::default();
+    let begun = now();
+    assert_eq!(continuations.keep_modes(&chat.host, begun), None);
+    chat.prompt(id, "HOLD_UNTIL_INTERRUPT");
+    eventually("the turn beginning", || {
+        chat.root.join("turn-open").exists()
+    });
+    let later = after(begun, MODES);
+    assert_eq!(continuations.keep_modes(&chat.host, begun), Some(later));
+    chat.takes_mode_unseen("plan");
+    assert_eq!(chat.mode_kept(&conversation), None);
+    continuations.keep_modes(&chat.host, later);
+    // Whatever ends the daemon leaves that.
+    assert_eq!(chat.mode_kept(&conversation).as_deref(), Some("plan"));
+
+    let session = chat.session(id);
+    chat.save_pane(session.clone());
+    chat.reboot_into("the-second-boot");
+    let opened = resume::reopen(&chat.host, &session, resume::Basis::Prompt).unwrap();
+    assert_eq!(chat.goes_on_in(opened.session.id), "plan");
+}
+
+/// The person approves the plan, and the chat goes on as it was launched.
+#[test]
+fn a_mode_a_chat_went_to_by_itself_is_not_left_behind() {
+    if isolated("host::agent_execution::continuation::tests::a_mode_a_chat_went_to_by_itself_is_not_left_behind").is_some() {
+        return;
+    }
+    let mut chat = Limited::worked_as(&FULL_ACCESS);
+    let id = chat.chat.id;
+    let conversation = chat.named(id);
+    let handle = chat.handle(id);
+    // What it started in was seen before that.
+    chat.scan();
+    for (mode, kept) in [("plan", Some("plan")), ("bypassPermissions", None)] {
+        chat.takes_mode_unseen(mode);
+        let before = handle.finished_at();
+        chat.prompt(id, "Hello");
+        eventually("the turn ending", || {
+            handle.finished_at() > before && handle.is_idle()
+        });
+        // The turn alone has it looked at.
+        eventually("what is kept following it", || {
+            chat.mode_kept(&conversation).as_deref() == kept
+        });
+    }
+
+    let session = chat.session(id);
+    chat.save_pane(session.clone());
+    chat.reboot_into("the-second-boot");
+    let opened = resume::reopen(&chat.host, &session, resume::Basis::Prompt).unwrap();
+    assert_eq!(chat.goes_on_in(opened.session.id), "bypassPermissions");
+}
+
+/// The daemon ends before it hears that the agent plans. The next one finds the
+/// chat's process, which has less than what was saved before that.
+#[test]
+fn a_chat_that_went_to_plan_just_before_a_kill_goes_on_in_it() {
+    if isolated("host::agent_execution::continuation::tests::a_chat_that_went_to_plan_just_before_a_kill_goes_on_in_it").is_some() {
+        return;
+    }
+    let mut chat = Limited::worked_as(&FULL_ACCESS);
+    chat.courier = None;
+    let id = chat.chat.id;
+    let conversation = chat.named(id);
+    let modes = chat.host.services().owed_modes();
+    chat.takes_mode_unseen("plan");
+    let next_daemon = || {
+        owed_modes::owe(&chat.host, &conversation, Some("acceptEdits")).unwrap();
+        with_registry(&chat.host, |registry| {
+            modes.start_again(registry);
+            Ok(())
+        })
+        .unwrap();
+        chat.host.lock().unwrap().chats[&id].set_start_mode(StartMode::Unknown);
+    };
+    next_daemon();
+    Continuations::default().keep_modes(&chat.host, now());
+    // At once, since the same step can move the chat.
+    assert_eq!(modes.get(&conversation), None);
+    assert_eq!(chat.handle(id).permission_mode().as_deref(), Some("plan"));
+    assert_eq!(modes.kept(&conversation).as_deref(), Some("plan"));
+
+    // Also where the chat is closed before anything else looked.
+    next_daemon();
+    last_look(&chat.host, id);
+    assert_eq!(chat.mode_kept(&conversation).as_deref(), Some("plan"));
+}
+
+/// What is kept can be from before the chat went on to the mode it had at the
+/// update, or a choice that was still on its way to its process.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_chat_that_an_update_ended_opens_in_the_narrower_of_two_modes() {
+    if isolated("host::agent_execution::continuation::tests::a_chat_that_an_update_ended_opens_in_the_narrower_of_two_modes").is_some() {
+        return;
+    }
+    let mut chat = Limited::worked_as(&FULL_ACCESS);
+    chat.courier = None;
+    let id = chat.chat.id;
+    let conversation = chat.named(id);
+    let unnamed = id.to_string();
+    for (name, kept, had) in [
+        (&conversation, "acceptEdits", "plan"),
+        (&unnamed, "acceptEdits", "plan"),
+        (&conversation, "plan", "acceptEdits"),
+        (&conversation, "plan", "bypassPermissions"),
+    ] {
+        owed_modes::owe(&chat.host, &conversation, None).unwrap();
+        owed_modes::owe(&chat.host, name, Some(kept)).unwrap();
+        let ended = crate::update::EndedMode {
+            chat: id,
+            provider: Provider::Claude,
+            conversation: Some(conversation.clone()),
+            mode: had.into(),
+            as_launched: FULL_ACCESS.contains(&had),
+            known_until: None,
+        };
+        owe_modes_had(&chat.host, &[ended]).unwrap();
+        let saved = chat.mode_kept(&conversation);
+        assert_eq!(saved.as_deref(), Some("plan"), "{kept} kept, {had} had");
+        assert_eq!(chat.mode_kept(&unnamed), None);
+    }
+}
+
+/// The first message can be `/plan`. The chat then plans before anything looked
+/// at what its process started in.
+#[test]
+fn a_plan_begun_with_the_first_message_is_kept() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_plan_begun_with_the_first_message_is_kept",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let mut chat = Limited::worked_as(&FULL_ACCESS);
+    chat.courier = None;
+    let id = chat.chat.id;
+    chat.host.lock().unwrap().chats[&id].set_start_mode(StartMode::Unseen);
+    chat.takes_mode_unseen("plan");
+    last_look(&chat.host, id);
+    assert_eq!(chat.mode_kept(&chat.named(id)).as_deref(), Some("plan"));
+}
+
+/// Nothing looked at the chat since its agent went to another mode by itself,
+/// and what the person chooses then allows more than that. The launch allows
+/// more still.
 #[test]
 fn a_mode_chosen_after_the_agent_changed_it_is_there_when_the_chat_is_opened_again() {
     if isolated("host::agent_execution::continuation::tests::a_mode_chosen_after_the_agent_changed_it_is_there_when_the_chat_is_opened_again").is_some() {
         return;
     }
     let mut chat = Limited::worked_as(&FULL_ACCESS);
+    chat.courier = None;
     let id = chat.chat.id;
     let conversation = chat.named(id);
     chat.takes_mode_unseen("plan");
@@ -11158,6 +11549,44 @@ fn a_mode_changed_just_before_a_process_goes_is_there_in_the_next() {
     assert_eq!(chat.modes_given()[given..], ["acceptEdits"]);
 }
 
+/// So is one it changes to while the one chosen before is still being saved.
+#[test]
+fn a_mode_changed_while_the_one_before_is_saved_is_there_in_the_next() {
+    if isolated("host::agent_execution::continuation::tests::a_mode_changed_while_the_one_before_is_saved_is_there_in_the_next").is_some() {
+        return;
+    }
+    let mut chat = Limited::worked();
+    let id = chat.chat.id;
+    chat.choose_mode(id, "plan");
+    let handle = chat.handle(id);
+    let conversation = place(&chat.host, id).unwrap().name;
+    let modes = chat.host.services().owed_modes();
+    eventually("the mode being noted", || {
+        owed_mode(&chat.host, id, &handle).is_none() && modes.get(&conversation).is_none()
+    });
+    chat.courier = None;
+    // Its process goes on through an update, and ends when cagents stops.
+    for (mode, stops) in [("acceptEdits", false), ("plan", true)] {
+        let saving = modes.hold(&conversation, CONFIRM).unwrap();
+        chat.takes_mode_unseen(mode);
+        std::thread::scope(|scope| {
+            let ending = scope.spawn(|| {
+                if stops {
+                    crate::host::finish_chat_shutdown(&chat.host)
+                } else {
+                    last_looks(&chat.host, &[id], CONFIRM)
+                }
+            });
+            std::thread::sleep(POLL);
+            drop(saving);
+            ending.join().unwrap().unwrap();
+        });
+        let registry = Registry::at(&chat.root.join("registry.sqlite3")).unwrap();
+        let saved = registry.owed_modes().unwrap();
+        assert_eq!(saved.get(&conversation).map(String::as_str), Some(mode));
+    }
+}
+
 /// So is what is saved of an agent, which its next run starts in.
 #[test]
 fn an_agent_keeps_the_mode_its_process_changed_to_last() {
@@ -11455,7 +11884,7 @@ fn full_access_chosen_before_an_update_goes_along_to_another_account() {
     })
     .unwrap();
     assert_eq!(modes.kept(&conversation), None, "nobody is owed it");
-    chat.host.lock().unwrap().chats[&id].set_mode_known(false);
+    chat.host.lock().unwrap().chats[&id].set_start_mode(StartMode::Unknown);
     chat.courier = Some(Courier::start(&chat.host).unwrap());
 
     let home = chat.accounts.default.resolved_home().unwrap();
@@ -12781,7 +13210,7 @@ fn a_chat_launched_in_full_access_keeps_it_over_an_update_and_two_moves() {
         Ok(())
     })
     .unwrap();
-    chat.host.lock().unwrap().chats[&id].set_mode_known(false);
+    chat.host.lock().unwrap().chats[&id].set_start_mode(StartMode::Unknown);
     chat.courier = Some(Courier::start(&chat.host).unwrap());
 
     let second = chat.works_then_moves(id, &chat.accounts.other);
