@@ -3377,7 +3377,11 @@ class Offload:
                 pass
         return self.connection(master=arguments[0] == "lease") + [self.host] + remote_command(arguments)
 
-    def spawn(self, command, *, timeout, remote_long=False, local_sync_fd=None, **options):
+    def limit_reached(self, what, included=""):
+        return (f"{what} after {self.command_timeout} seconds{included}; "
+                "CAGENTS_BUILD_REMOTE_COMMAND_TIMEOUT_SECONDS sets the limit")
+
+    def spawn(self, command, *, timeout, timeout_message=None, remote_long=False, local_sync_fd=None, **options):
         # Own the whole transport tree, including ProxyCommand, even if ssh
         # exits first or this client is killed before it can cancel the child.
         supervisor = Path(__file__).resolve().with_name("cargo-gate-command.py")
@@ -3385,6 +3389,8 @@ class Offload:
                    "--parent", str(os.getpid())]
         if timeout is not None:
             wrapper += ["--timeout", str(timeout)]
+        if timeout_message is not None:
+            wrapper += ["--timeout-message", timeout_message]
         if not (self.loopback and remote_long):
             wrapper.append("--drain-on-exit")
         descriptors = tuple(fd for fd in (local_sync_fd, self.held_builds_fd) if fd is not None)
@@ -3512,8 +3518,11 @@ class Offload:
             say(str(error))
             return 2
         except LeaseLost:
+            if self.lease.returncode == EXPIRED:
+                say(self.limit_reached(f"the build slot lease on {self.host} ended"))
+                return EXPIRED
             say(f"lost the build slot lease on {self.host}")
-            return EXPIRED if self.lease.returncode == EXPIRED else 255
+            return 255
         finally:
             for number, handler in previous.items():
                 signal.signal(number, handler)
@@ -3947,7 +3956,9 @@ class Offload:
                 say("build admission timed out before starting Cargo")
                 return None, EXPIRED
             child = self.spawn(self.remote("run-client", slot, directory, "cargo", *arguments),
-                               timeout=self.command_timeout, remote_long=True,
+                               timeout=self.command_timeout, timeout_message=self.limit_reached(
+                                   f"stopped the command on {self.host}", ", its wait for memory there included"),
+                               remote_long=True,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             deadline = time.monotonic() + self.transfer_timeout
             if admission is not None:

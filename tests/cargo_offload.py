@@ -412,6 +412,20 @@ class Transport(unittest.TestCase):
                     self.assertEqual(build.run(), 124)
             say.assert_called_once_with("build admission timed out while waiting for another build in this hold")
 
+    def test_a_lease_that_ended_at_its_limit_is_not_called_lost(self):
+        for status, words in ((offload.EXPIRED, "the build slot lease on host ended after 5 seconds; "
+                               "CAGENTS_BUILD_REMOTE_COMMAND_TIMEOUT_SECONDS sets the limit"),
+                              (255, "lost the build slot lease on host")):
+            with self.subTest(status):
+                build = offload.Offload("host", offload.parse(["check"]),
+                                        {"CAGENTS_BUILD_REMOTE_COMMAND_TIMEOUT_SECONDS": "5"})
+                build.lease = subprocess.Popen(["sh", "-c", f"exit {status}"])
+                build.lease.wait()
+                with patch.object(build, "run_build", side_effect=lambda: build.transfer(["true"])), \
+                        patch.object(offload, "say") as say:
+                    self.assertEqual(build.run(), status)
+                say.assert_called_once_with(words)
+
     def test_bad_local_admission_configuration_has_a_diagnostic(self):
         build = offload.Offload("host", offload.parse(["check"]), {"CAGENTS_BUILD_LOCAL_SYNC_SLOTS": "0"})
         with patch.object(build, "run_build", side_effect=lambda: build.local(lambda: 0)), \
@@ -2469,6 +2483,15 @@ fn bounded_allocation() {
         stdout, stderr = client.communicate(timeout=120)
         self.assertEqual(client.returncode, 0, stdout + stderr)
         self.assertNotIn("timed out", stderr)
+
+    def test_a_command_stopped_at_its_limit_names_the_setting(self):
+        (self.crate / "build.rs").write_text(
+            f"fn main() {{ std::thread::sleep(std::time::Duration::from_secs({HANG_GUARD})); }}\n")
+        result = self.gate_run("check", env=self.remote_env() | {"CAGENTS_BUILD_REMOTE_COMMAND_TIMEOUT_SECONDS": "3"})
+        self.assertEqual(result.returncode, offload.EXPIRED, result.stderr)
+        self.assertIn("stopped the command on stand-in after 3 seconds, its wait for memory there included; "
+                      "CAGENTS_BUILD_REMOTE_COMMAND_TIMEOUT_SECONDS sets the limit", result.stderr)
+        self.assertNotIn("transport deadline", result.stderr)
 
     def test_cancelling_the_gate_ends_the_remote_command(self):
         marker = self.root / "running"
