@@ -345,7 +345,7 @@ pub enum TopCommand {
         after_help = "Shows its messages, tool calls and compactions."
     )]
     Transcript(TranscriptArgs),
-    /// Start, message, inspect, wait for, and close owned provider agents.
+    /// Start, message, inspect, wait for, and close provider agents.
     Agent {
         #[command(subcommand)]
         command: AgentCommand,
@@ -773,11 +773,18 @@ pub enum DaemonCommand {
         #[arg(long)]
         no_relaunch_agents: bool,
     },
-    /// Archive an interrupted upgrade checkpoint without resuming its processes.
+    /// Set an interrupted update aside, so that cagents starts without it.
+    ///
+    /// Its checkpoint is archived, and opening a chat continues it. Changes nothing
+    /// while an agent left running in a chat is found, and names it.
     AbandonUpgrade {
-        /// Require explicit manual recovery of chats in the archived checkpoint.
+        /// Confirm that the update's chats and terminals aren't reopened for you.
         #[arg(long)]
         yes: bool,
+        /// Go on while agents from before are still running. Two agents can then
+        /// work in one chat.
+        #[arg(long)]
+        ignore_running_agents: bool,
     },
     /// Print this executable's wire protocol version.
     #[command(after_help = "Contacts no background service.")]
@@ -938,7 +945,7 @@ pub enum ChannelCommand {
     /// pane.
     #[command(group(clap::ArgGroup::new("destination").required(true).args(["to", "new"])))]
     Move {
-        /// Full pane/session ID, agent ID or unique prefix, or unique agent
+        /// Full pane ID, session or agent ID or unique prefix, or unique agent
         /// name. A cagents terminal leaves it out to move its own pane.
         target: Option<String>,
         /// Destination channel, in any open project: its title, its ID or at
@@ -1050,7 +1057,7 @@ pub enum PaneCommand {
             value_parser = parse_given_name
         )]
         name: Option<String>,
-        /// Full pane/session ID, agent ID or unique prefix, or unique agent
+        /// Full pane ID, session or agent ID or unique prefix, or unique agent
         /// name. A cagents terminal leaves it out to name its own pane.
         #[arg(long)]
         pane: Option<String>,
@@ -1069,7 +1076,7 @@ pub enum PaneCommand {
     /// person's later drag replaces it.
     #[command(group(clap::ArgGroup::new("place").required(true).args(["before", "after", "first", "last"])))]
     Order {
-        /// Full pane/session ID, agent ID or unique prefix, or unique agent
+        /// Full pane ID, session or agent ID or unique prefix, or unique agent
         /// name. A cagents terminal leaves it out to move its own pane.
         #[arg(long)]
         pane: Option<String>,
@@ -1094,7 +1101,7 @@ pub enum PaneCommand {
         /// The share of the strip: `0.5`, `50%` or `1/2`.
         #[arg(value_parser = crate::workspace_model::arrange::parse_width)]
         width: f32,
-        /// Full pane/session ID, agent ID or unique prefix, or unique agent
+        /// Full pane ID, session or agent ID or unique prefix, or unique agent
         /// name. A cagents terminal leaves it out to size its own pane.
         #[arg(long)]
         pane: Option<String>,
@@ -1182,8 +1189,8 @@ pub enum BrowserCommand {
     /// terminals and agents you started. Says who controls each.
     #[command(visible_alias = "ls")]
     List,
-    /// Close a browser pane you control. Refused to an agent a sandbox may
-    /// confine.
+    /// Close a browser pane you control or, for an agent with Full approvals,
+    /// any pane, by its whole ID. Refused to an agent a sandbox may confine.
     Close {
         /// Browser ID or unique prefix, as `browser list` prints it.
         id: String,

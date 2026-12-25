@@ -180,6 +180,7 @@ pub(super) fn close_only_method(method: &str) -> bool {
             | "visible"
             | "observe"
             | "readiness"
+            | "mode_wait"
             | "outbox"
             | "outbox_unacked"
             | "ack_loss"

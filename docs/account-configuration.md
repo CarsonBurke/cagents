@@ -133,14 +133,24 @@ reaching a limit. A reset with no recognized limits reads "can't be used from
 cagents".
 If cagents couldn't read a reset, it reads "couldn't be checked", with the
 reason. It may still be usable: select **Check again** in the app, or run
-`cagents account info ACCOUNT --refresh`. cagents checks again
-before spending and never spends a reset it couldn't read.
+`cagents account info ACCOUNT --refresh`. A check that fails leaves a reset
+that the check before found usable as it was, with the time it was last read.
+
+A provider can refuse to be read again for a few minutes. A reading of the same
+login less than ten minutes old is therefore enough to spend a reset it shows
+as usable. Otherwise cagents checks first, and spends nothing if that fails. It
+also checks first when you used another reset on that login since the reading
+or shortly before it, when a limit the reset clears was due to refill since the
+reading, and always for Claude's recurring session reset. The provider decides
+either way whether the reset can be used.
+
 Spending a reset cannot be undone.
 A hosted agent may spend a reset when you ask it to, using the full account
 ID and `--yes`. It must select the scope if the available grants differ. The
 daemon records the authenticated agent lineage and, when local, its session
 with the reset attempt. A provider can take a few minutes to show a refill it
 has confirmed; the result then says so, with the command that reads the account
+again. The reset you used is no longer listed until the provider reports one
 again. Account linking, default changes, and removal require
 your own system terminal.
 

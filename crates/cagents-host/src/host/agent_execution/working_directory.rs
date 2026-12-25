@@ -13,7 +13,7 @@ use crate::{
     agent_execution::{Agent, DirectoryIdentity, HostedSession, Origin},
     host::automations::target::Identity as AutomationDirectoryIdentity,
     model::AgentId,
-    workspace_model::ModelProject,
+    workspace_model::{ModelProject, TARGET_PROJECT_NOT_OPEN},
 };
 use std::{
     fs::File,
@@ -108,7 +108,7 @@ pub(in crate::host) fn ensure_in_project(
         .any(|project| project.repository == repository)
     {
         return Err(format!(
-            "The target project is not open. `cagents project open {}` opens it",
+            "{TARGET_PROJECT_NOT_OPEN}. `cagents project open {}` opens it",
             crate::process::shell_quote(
                 &crate::workspace_model::primary_checkout(repository).to_string_lossy()
             )
@@ -507,7 +507,7 @@ mod tests {
         assert_eq!(
             ensure_in_project(&checkout, &closed, &as_git).unwrap_err(),
             format!(
-                "The target project is not open. `cagents project open {}` opens it",
+                "{TARGET_PROJECT_NOT_OPEN}. `cagents project open {}` opens it",
                 closed.display()
             )
         );

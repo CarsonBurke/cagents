@@ -398,7 +398,7 @@ impl Handle {
                     .map(|registry| registry.lock().unwrap_or_else(|p| p.into_inner()));
                 for event in &mut page.events {
                     if let Some(registry) = &registry {
-                        project_feedback(registry, event);
+                        project_feedback(registry, id, event);
                     }
                     if let EventKind::SessionLinked {
                         agent: Some(agent),
@@ -899,36 +899,40 @@ impl Handle {
                 delivery: FeedbackDelivery::Pending,
             },
         )?;
-        if let EventKind::Feedback {
+        let mut receipt = if let EventKind::Feedback {
             delivery:
                 delivery @ (FeedbackDelivery::Started { .. } | FeedbackDelivery::FailedToStart { .. }),
             ..
         } = &event.kind
         {
-            return Ok(FeedbackReceipt {
+            FeedbackReceipt {
                 delivery: delivery.clone(),
                 event,
-            });
-        }
-        let result = match destination {
-            FeedbackDestination::Author => candidate
-                .author
-                .as_ref()
-                .ok_or_else(|| "The candidate has no authoring session".to_owned())
-                .and_then(|author| {
-                    agent_execution::candidates::deliver_author(host, author, feedback_id, &text)
-                }),
-            FeedbackDestination::NewSession { provider, account } => {
-                self.deliver_new(host, &candidate, feedback_id, &text, provider, account)
             }
+        } else {
+            let result = match destination {
+                FeedbackDestination::Author => candidate
+                    .author
+                    .as_ref()
+                    .ok_or_else(|| "The candidate has no authoring session".to_owned())
+                    .and_then(|author| {
+                        agent_execution::candidates::deliver_author(
+                            host,
+                            author,
+                            feedback_id,
+                            &text,
+                        )
+                    }),
+                FeedbackDestination::NewSession { provider, account } => {
+                    self.deliver_new(host, &candidate, feedback_id, &text, provider, account)
+                }
+            };
+            let delivery = result.unwrap_or_else(FeedbackDelivery::Failed);
+            self.store().finish_feedback(id, event, delivery)?
         };
-        let delivery = result.unwrap_or_else(FeedbackDelivery::Failed);
-        let mut receipt = self.store().finish_feedback(id, event, delivery)?;
-        if matches!(receipt.delivery, FeedbackDelivery::Sent { .. })
-            && let Ok(registry) = agent_execution::registry(host)
-        {
+        if let Ok(registry) = agent_execution::registry(host) {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            project_feedback(&registry, &mut receipt.event);
+            project_feedback(&registry, id, &mut receipt.event);
             if let EventKind::Feedback { delivery, .. } = &receipt.event.kind {
                 receipt.delivery = delivery.clone();
             }
@@ -1369,22 +1373,34 @@ pub(super) fn feedback_text(
     Ok(FeedbackText { text, body })
 }
 
-fn project_feedback(registry: &Registry, event: &mut Event) {
-    let EventKind::Feedback { delivery, .. } = &mut event.kind else {
+/// Says what has become by now of feedback that was handed over: how far the
+/// author's mailbox has it, or whether its new agent started.
+fn project_feedback(registry: &Registry, candidate: CandidateId, event: &mut Event) {
+    let EventKind::Feedback {
+        id: feedback,
+        delivery,
+        ..
+    } = &mut event.kind
+    else {
         return;
     };
-    let FeedbackDelivery::Sent { message } = *delivery else {
-        return;
-    };
-    match registry.message(message) {
-        Ok(posted) => {
-            *delivery = FeedbackDelivery::AuthorMailbox {
+    let current = match *delivery {
+        FeedbackDelivery::Sent { message } => registry.message(message).map(|posted| {
+            Some(FeedbackDelivery::AuthorMailbox {
                 message,
                 state: posted.map(|posted| posted.state),
-            };
+            })
+        }),
+        FeedbackDelivery::Started { .. } => {
+            agent_execution::candidates::new_feedback(registry, candidate, *feedback)
         }
+        _ => return,
+    };
+    match current {
+        Ok(Some(current)) => *delivery = current,
+        Ok(None) => {}
         Err(error) => {
-            tracing::debug!(%message, %error, "could not read candidate feedback delivery");
+            tracing::debug!(%feedback, %error, "could not read candidate feedback delivery");
         }
     }
 }

@@ -85,12 +85,22 @@ pub(in crate::host) enum Cause {
     Connection,
 }
 
+/// Whether the daemon carries on a run of `provider` that its account, model or
+/// network stopped.
+fn carries_on(provider: Provider) -> bool {
+    matches!(provider, Provider::Claude | Provider::Codex)
+}
+
 impl Cause {
     fn of(provider: Provider, result: &ResultSummary) -> Option<Self> {
-        if !matches!(provider, Provider::Claude | Provider::Codex) {
+        Self::of_failure(provider, result.diagnostic.as_deref()?)
+    }
+
+    /// What of these made a provider end a turn with `diagnostic`, if any did.
+    pub(in crate::host) fn of_failure(provider: Provider, diagnostic: &str) -> Option<Self> {
+        if !carries_on(provider) {
             return None;
         }
-        let diagnostic = result.diagnostic.as_deref()?;
         match Failure::parse(provider, diagnostic)?.kind {
             FailureKind::AccountLimit => Some(Self::Usage),
             FailureKind::Authentication => Some(Self::SignIn),
@@ -112,6 +122,14 @@ impl Cause {
             Self::Usage | Self::SignIn => None,
             Self::Capacity | Self::Connection => Some(wait_ms(stops)),
         }
+    }
+
+    /// How long after the `stops`th such stop in a row its provider is asked
+    /// again, in milliseconds. `None` once that has been tried through a
+    /// night, or where what is known of the account says when.
+    pub(in crate::host) fn tried_again_after(self, stops: u32) -> Option<u64> {
+        self.asks_again_after(stops)
+            .filter(|_| stops <= self.most_stops())
     }
 
     /// Whether such a stop at `now_ms` is one trouble with the `last` one:
@@ -1078,6 +1096,12 @@ impl Registry {
         }
         let agent = read_agent(&self.db, super::read_agent_run(&self.db, run)?.agent)?;
         may_go_on(&self.db, &agent).map_err(Into::into)
+    }
+
+    /// Whether a run of `agent` that a usage limit refuses is
+    /// [held](Self::agent_run_is_held), to go on later, rather than failed.
+    pub(in crate::host) fn carries_on_past_limits(&self, agent: &Agent) -> Result<bool, String> {
+        Ok(carries_on(agent.spec.provider) && may_go_on(&self.db, agent)?)
     }
 
     /// Whether `agent` has a [held](Self::agent_run_is_held) run.

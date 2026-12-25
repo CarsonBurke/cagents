@@ -3736,6 +3736,7 @@ mod tests {
             unused_limit_hold: None,
             restriction: Some(ResetRestriction::Paused),
             claude_usage: None,
+            read_at: None,
         };
         let reply = AccountReportReply(Report {
             sampled_at: 1_800_000_000_000,

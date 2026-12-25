@@ -110,6 +110,7 @@ impl Runtime {
         source_clock: Option<chat::client::SourceClock>,
     ) -> TranscriptPass {
         let snapshot = self.over_saved_view(snapshot);
+        self.send_now_unanswered = self.leaves_send_now_unanswered(&snapshot);
         if self.outlived_error(&snapshot) {
             self.error = None;
         }

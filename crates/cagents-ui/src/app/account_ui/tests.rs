@@ -1415,10 +1415,22 @@ fn the_account_gauge_lists_available_limit_resets_and_needs_figures() {
         unused_limit_hold: None,
         restriction: None,
         claude_usage: None,
+        read_at: None,
     }];
+    let mut kept = usage.clone();
     let gauge = account_gauge(&state_with(Some(usage)), NOW, AccountUsageDisplay::Left).unwrap();
     assert!(
         gauge.text().lines().any(|line| line == "Weekly resets: 2"),
+        "{}",
+        gauge.text()
+    );
+    // Kept from an earlier check, it says when that was.
+    kept.resets[0].read_at = Some(NOW - 120_000);
+    let gauge = account_gauge(&state_with(Some(kept)), NOW, AccountUsageDisplay::Left).unwrap();
+    let read = account::format_local_moment(unix_seconds(NOW - 120_000), now);
+    let expected = format!("Weekly resets: 2, last checked {read}");
+    assert!(
+        gauge.text().lines().any(|line| line == expected),
         "{}",
         gauge.text()
     );
@@ -1451,6 +1463,7 @@ fn the_account_gauge_says_why_a_reset_cannot_be_spent_and_when_it_expires() {
         unused_limit_hold: None,
         restriction: Some(account::resets::ResetRestriction::Paused),
         claude_usage: None,
+        read_at: None,
     };
     let held = account::resets::UsageReset {
         id: "held".into(),

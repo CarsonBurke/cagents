@@ -1977,6 +1977,15 @@ impl Runtime {
                 }
             }
         }
+        // A side question given back is saved as the draft where there is no
+        // other. OMP's refused prompts are saved apart.
+        if text.trim().is_empty()
+            && attachments.is_empty()
+            && self.session.launch.provider != Provider::Omp
+            && let Some(question) = self.history.last_recoverable()
+        {
+            text.clone_from(&question.text);
+        }
         (text, attachments)
     }
 
@@ -2319,6 +2328,8 @@ impl Runtime {
             request_cards: request_card::Cards::default(),
             keyboard_card: None,
             composer_rests: std::cell::Cell::new(None),
+            queue_key_rests: std::cell::Cell::new(None),
+            send_now_unanswered: false,
             commands: commands::Commands::default(),
             next_command: 0,
             disconnected: false,

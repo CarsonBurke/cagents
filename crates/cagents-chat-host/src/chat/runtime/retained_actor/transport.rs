@@ -399,6 +399,10 @@ pub struct Resident {
     /// predates it reports none.
     #[serde(default)]
     pub scheduled_turn: Option<bool>,
+    /// See [`chat::Snapshot::turn_outcome`]. A helper that predates it
+    /// reports none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_outcome: Option<crate::notifications::Kind>,
     /// Whether the conversation's own turn is under way, which `busy` also
     /// says of a subagent waiting for a decision. A helper that predates it
     /// reports none.
@@ -1056,6 +1060,7 @@ impl RemoteActor {
             schedule: Default::default(),
             stops_schedule: false,
             scheduled_turn: Some(false),
+            turn_outcome: None,
             parent_turn: Some(false),
             stops_one_turn: true,
             ended_turn: None,

@@ -507,6 +507,7 @@ mod steward {
     #[test]
     fn a_finished_item_carries_what_its_agent_said_and_what_ended_with_its_chat() {
         use crate::agent_execution::{ResultSummary, State as RunState, Update};
+        let went_on = "It was cut off, and cagents had it go on by itself.";
         let mut queue = Queue::new(1);
         queue.mark(&["a", "b"], Mode::Merge);
         let claim = queue.take();
@@ -521,6 +522,7 @@ mod steward {
                 state: RunState::Succeeded,
                 result: ResultSummary {
                     text: "Waiting for the checks before I merge.".into(),
+                    diagnostic: Some(went_on.into()),
                     ..Default::default()
                 },
             },
@@ -572,6 +574,8 @@ mod steward {
             Some(format!("{stopped}gh pr checks. {said}")),
             "kept once the run is let go of"
         );
+        let run = queue.registry.agent_run(accepted.run.id).unwrap();
+        assert_eq!(run.result.diagnostic.as_deref(), Some(went_on));
         assert_eq!(queue.registry.stewards().unwrap()[0].holds_ended_ms, None);
     }
 

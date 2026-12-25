@@ -364,6 +364,48 @@ fn a_stretch_that_stops_at_the_end_is_the_last() {
     assert_eq!(heard(&store, "two").len(), 1);
 }
 
+/// A Codex rollout in which the person set `goal`, too long for the note
+/// about it, so that its words are in the record after.
+fn sets_long_goal(goal: &str) -> String {
+    lines(&[
+        json!({"type":"session_meta","payload":{"id":id(0),"cwd":"/work","source":"cli"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"<codex_internal_context source=\"user_goal\">\nUser set the goal: [objective omitted; exceeds the evidence limit].\n</codex_internal_context>"}]}}),
+        json!({"type":"event_msg","payload":{"type":"thread_goal_updated","goal":{
+            "objective":format!("{goal} {}", "and more ".repeat(100))}}}),
+    ])
+}
+
+#[test]
+fn a_long_goal_is_found_when_reading_stops_before_its_words() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("messages.sqlite3");
+    let (codex, folder) = account(&root.path().join("codex"), Provider::Codex);
+    std::fs::write(folder.join("a.jsonl"), sets_long_goal("Sort marmalade")).unwrap();
+    // Each record is a stretch of its own.
+    assert_eq!(read(&store, &[codex], 1), 1);
+    let [heard] = heard(&store, "marmalade").try_into().unwrap();
+    assert!(heard.passages[0].by_reader);
+}
+
+#[test]
+fn a_store_from_before_goals_were_read_is_made_again() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("messages.sqlite3");
+    let (codex, folder) = account(&root.path().join("codex"), Provider::Codex);
+    std::fs::write(folder.join("a.jsonl"), sets_long_goal("Sort marmalade")).unwrap();
+    let accounts = [codex];
+    read(&store, &accounts, STRETCH);
+    // It had read the transcript to its end and heard nothing.
+    rusqlite::Connection::open(&store)
+        .unwrap()
+        .execute_batch("DELETE FROM messages; PRAGMA user_version=1;")
+        .unwrap();
+    assert_eq!(read(&store, &accounts, STRETCH), 1);
+    assert_eq!(found(&store, "marmalade"), [id(0)]);
+    assert_eq!(read(&store, &accounts, STRETCH), 0);
+}
+
 /// A long history takes many minutes to read, and what is read of a transcript
 /// is what it says when its turn comes.
 #[test]

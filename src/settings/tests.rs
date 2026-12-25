@@ -1271,9 +1271,9 @@ fn saving_whether_to_resume_after_a_reboot_keeps_every_other_setting() {
 
     save_resume_sessions_after_reboot(&path, true).unwrap();
     assert_eq!(resume_sessions_after_reboot(&path), Ok(true));
-    let saved = load(&path).unwrap();
+    let kept = load(&path).unwrap();
     assert_eq!(
-        saved,
+        kept,
         AppSettings {
             resume_sessions_after_reboot: true,
             ..chosen.clone()
@@ -1287,6 +1287,14 @@ fn saving_whether_to_resume_after_a_reboot_keeps_every_other_setting() {
     assert_eq!(load(&path).unwrap(), chosen);
     let written: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(written.get("future_preference"), Some(&"kept".into()));
+
+    // Choosing its default over a value nothing here can read sets it too.
+    document.insert("resume_sessions_after_reboot".into(), "sometimes".into());
+    fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+    assert!(resume_sessions_after_reboot(&path).is_err());
+    save_resume_sessions_after_reboot(&path, false).unwrap();
+    assert_eq!(resume_sessions_after_reboot(&path), Ok(false));
+    assert_eq!(saved(&path)["future_preference"], "kept".into());
 
     // Without a file, it starts one this build reads whole.
     let fresh = directory.path().join("fresh").join("settings.toml");
@@ -3872,6 +3880,22 @@ fn a_value_this_build_cannot_read_falls_back_and_is_kept_until_changed() {
     let file = saved(&path);
     assert_eq!(file["terminal_theme"], "nord".into());
     assert_eq!(file["app_theme"], "future_scheme".into());
+
+    // So does the default, chosen while the file came to hold another value
+    // this build cannot read. A key it does not know is nobody's choice here.
+    newer_build_document(&path, |document| {
+        document.insert("terminal_theme".into(), "future_preset".into());
+        document.insert("app_theme".into(), "future_scheme".into());
+        document.insert("future_preference".into(), true.into());
+    });
+    save_merged(&path, &chosen, &desired).unwrap();
+    let file = saved(&path);
+    assert_eq!(
+        file["terminal_theme"],
+        toml::Value::try_from(desired.terminal_theme).unwrap()
+    );
+    assert_eq!(file["app_theme"], "future_scheme".into());
+    assert_eq!(file["future_preference"], true.into());
 }
 
 #[test]

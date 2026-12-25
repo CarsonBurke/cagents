@@ -417,8 +417,8 @@ impl RecoveredChats {
 
     /// Use the issued descriptor of the exact first selected claimant. The
     /// caller supplies the separately authenticated cutover census.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn reconnectable_codex(
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn reconnectable_codex(
         &self,
         originals: &[chat::Session],
         claimant: &HostSessionProof,

@@ -260,13 +260,44 @@ fn upgrade_is_never_handed_to_an_older_owner_cli() {
         "--interrupt"
     ]));
     assert!(routed(&["cagents", "daemon", "prepare-upgrade", "--yes"]));
-    assert!(routed(&["cagents", "daemon", "abandon-upgrade", "--yes"]));
+    // An older one would neither look for running agents nor know the option.
+    for options in [&[][..], &[cagents::upgrade::IGNORE_RUNNING_AGENTS]] {
+        let abandon = [
+            &["cagents", "daemon", "abandon-upgrade", "--yes"][..],
+            options,
+        ]
+        .concat();
+        assert!(!routed(&abandon));
+    }
     assert!(routed(&["cagents", "daemon", "start"]));
     // The installer asks the replacement it names, never a staged owner.
     assert!(!routed(&["cagents", "daemon", "store-schema"]));
     // A device's staged build is asked before it is the selected one.
     assert!(!routed(&["cagents", "daemon", "latest-update"]));
     assert!(!routed(&["cagents", "daemon", "downgrade-store", "22"]));
+}
+
+/// A script from before the check passes `--yes` alone.
+#[test]
+fn only_the_named_option_answers_for_agents_still_running() {
+    use clap::Parser;
+    let ignores = |options: &[&str]| {
+        let argv = ["cagents", "daemon", "abandon-upgrade"]
+            .into_iter()
+            .chain(options.iter().copied());
+        match super::Cli::try_parse_from(argv).unwrap().command {
+            super::TopCommand::Daemon {
+                command:
+                    super::DaemonCommand::AbandonUpgrade {
+                        yes: true,
+                        ignore_running_agents,
+                    },
+            } => ignore_running_agents,
+            _ => panic!("another command"),
+        }
+    };
+    assert!(!ignores(&["--yes"]));
+    assert!(ignores(&["--yes", cagents::upgrade::IGNORE_RUNNING_AGENTS]));
 }
 
 #[test]
@@ -2910,6 +2941,19 @@ fn launch_recipe_fields_identify_a_serialized_recipe() {
     assert_eq!(fields, expected.iter().collect::<Vec<_>>());
 }
 
+/// The JSON of the definition the help of `cagents COMMAND` shows.
+pub(super) fn definition_in_help(command: &[&str]) -> String {
+    use clap::Parser;
+    let arguments = ["cagents"].iter().chain(command).chain(&["--help"]);
+    let Err(help) = Cli::try_parse_from(arguments) else {
+        panic!("--help prints the help");
+    };
+    let help = help.to_string();
+    let (_, from) = help.split_once("\n{\n").expect("a definition");
+    let (fields, _) = from.split_once("\n}\n").expect("its end");
+    format!("{{\n{fields}\n}}")
+}
+
 #[test]
 fn a_definition_takes_the_names_listings_print() {
     use cagents::automations::{Definition, builtin};
@@ -2928,7 +2972,7 @@ fn a_definition_takes_the_names_listings_print() {
     written["agent"]["provider"] = json!("codex");
     written["agent"]["surface"] = json!("chat");
     let read = |written: &Value| {
-        super::parse_definition::<Definition>(&serde_json::to_vec(written).unwrap())
+        super::parse_definition::<Definition>(&serde_json::to_vec(written).unwrap(), |_| {})
     };
     assert_eq!(read(&written).unwrap(), saved);
     for name in ["agy", "antigravity", "Antigravity"] {
@@ -3068,4 +3112,44 @@ fn terminal_write_types_its_text_and_presses_enter_where_asked() {
 
     let id = cagents::model::TerminalId::new().to_string();
     assert!(super::Cli::try_parse_from(["cagents", "terminal", "write", &id]).is_err());
+}
+
+#[test]
+fn opening_cagents_waits_for_a_closed_window_as_long_as_the_person_knows_why() {
+    use std::cell::Cell;
+    let long_ago = || PredecessorWait {
+        since: Instant::now() - UI_PREDECESSOR_EXIT_TIMEOUT,
+        told: None,
+    };
+    let polls = |count: u32| {
+        let left = Cell::new(count);
+        move || left.replace(left.get().saturating_sub(1)) > 0
+    };
+
+    // Someone who sees why waits past the usual exit, and is told once.
+    let told = Cell::new(0);
+    let mut wait = long_ago();
+    let exit = wait.wait(
+        || Ok(false),
+        polls(2),
+        || {
+            told.set(told.get() + 1);
+            true
+        },
+    );
+    assert_eq!(exit.unwrap(), PredecessorExit::Released);
+    assert_eq!(told.get(), 1);
+    // A start then refused with nothing left to wait for is not repeated.
+    let exit = wait.wait(|| Ok(false), polls(0), || panic!("told of no wait"));
+    assert_eq!(exit.unwrap(), PredecessorExit::TimedOut);
+
+    // A program, which sees nothing, gets its answer after the usual exit.
+    let exit = long_ago().wait(|| Ok(false), || true, || false);
+    assert_eq!(exit.unwrap(), PredecessorExit::TimedOut);
+
+    // A quick exit needs no word, and a window opened meanwhile is raised.
+    let exit = PredecessorWait::new().wait(|| Ok(false), polls(0), || panic!("told at once"));
+    assert_eq!(exit.unwrap(), PredecessorExit::Released);
+    let exit = PredecessorWait::new().wait(|| Ok(true), || true, || panic!("told at once"));
+    assert_eq!(exit.unwrap(), PredecessorExit::Raised);
 }
