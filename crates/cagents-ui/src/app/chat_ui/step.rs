@@ -335,6 +335,7 @@ fn code_frame_with<'a>(
     let also = also.map(|(also, _)| also);
     let Some(caption) = caption else {
         return widget::container(body)
+            .padding(design::BORDER_WIDTH)
             .class(design::surface(
                 Some(design::sunken),
                 [design::RADIUS_S; 4],
@@ -366,8 +367,22 @@ fn code_frame_with<'a>(
         .height(28)
         .align_y(Alignment::Center);
     let framed = widget::container(
-        widget::column::with_children(vec![header_bar.into(), hairline_divider(), body])
-            .width(Length::Fill),
+        widget::column::with_children(vec![
+            header_bar.into(),
+            hairline_divider(),
+            // Keep body content and overflow fades inside the frame's 1px
+            // left/right/bottom hairline borders.
+            widget::container(body)
+                .padding(iced::Padding {
+                    top: 0.0,
+                    right: design::BORDER_WIDTH,
+                    bottom: design::BORDER_WIDTH,
+                    left: design::BORDER_WIDTH,
+                })
+                .width(Length::Fill)
+                .into(),
+        ])
+        .width(Length::Fill),
     )
     .class(design::surface(
         Some(design::sunken),
@@ -1982,11 +1997,12 @@ impl Runtime {
                 Some(Self::OUTPUT_HEIGHT),
             )),
             ItemContent::Text { .. } | ItemContent::Delivery { .. } => {
-                rows.push(prose::view(
+                rows.push(prose::view_on(
                     cached,
                     settings,
                     self.target,
                     self.find.as_deref(),
+                    design::raised,
                 ));
             }
             ItemContent::Command {

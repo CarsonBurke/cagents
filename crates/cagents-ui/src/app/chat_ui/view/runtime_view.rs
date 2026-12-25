@@ -1018,8 +1018,6 @@ impl Runtime {
             None,
             again.map(|words| self.closing_schedule_control(words)),
         );
-        let mut controls = Vec::new();
-        let mut telling = false;
         if let Some(item) = self.closing_answer().and_then(|answer_id| {
             self.snapshot
                 .items
@@ -1027,6 +1025,7 @@ impl Runtime {
                 .rev()
                 .find(|item| item.id == answer_id)
         }) {
+            let mut controls = Vec::new();
             let state = self.row_copy_state(item, None);
             let copy_action = if item.logical_copy_body().is_some()
                 && !self
@@ -1043,7 +1042,13 @@ impl Runtime {
             } else {
                 Action::Copy(self.target, self.row_target(item), CopyPart::Text)
             };
-            if let Some(said) = state.said() {
+            // The answer's own copy footer directly above already shows
+            // "Copied", so omit the duplicate "Copied" word here while keeping
+            // the check icon pinned and always surfacing refusal explanations
+            // in case the answer itself is scrolled out of view.
+            if matches!(state, super::super::text_copy::CopyState::Refused(_))
+                && let Some(said) = state.said()
+            {
                 controls.push(said);
             }
             controls.push(small_icon(
@@ -1051,22 +1056,20 @@ impl Runtime {
                 state.label("Copy this message"),
                 copy_action,
             ));
-            telling = state.is_telling();
+            let telling = state.is_telling();
+            let trailing = widget::container(
+                widget::row::with_children(controls)
+                    .spacing(step::GAP_XS)
+                    .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(iced::Padding::ZERO.right(step::TIMELINE_EDGE))
+            .align_x(Alignment::End)
+            .align_y(Alignment::Center);
+            return super::super::hover::over_pinned(base, trailing, telling);
         }
-        if controls.is_empty() {
-            return base;
-        }
-        let trailing = widget::container(
-            widget::row::with_children(controls)
-                .spacing(step::GAP_XS)
-                .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding(iced::Padding::ZERO.right(step::TIMELINE_EDGE))
-        .align_x(Alignment::End)
-        .align_y(Alignment::Center);
-        super::super::hover::over_pinned(base, trailing, telling)
+        base
     }
 
     /// Whether the queue docked on the composer says a message is on its way:
