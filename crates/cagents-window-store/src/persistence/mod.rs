@@ -3,6 +3,10 @@ mod chat_terminal_handoff;
 #[cfg(feature = "ui")]
 mod damaged;
 mod held_queue;
+#[cfg(feature = "ui")]
+mod lend;
+#[cfg(feature = "ui")]
+pub use lend::Lent;
 mod project_owners;
 #[cfg(feature = "ui")]
 mod pull_request_memory;
