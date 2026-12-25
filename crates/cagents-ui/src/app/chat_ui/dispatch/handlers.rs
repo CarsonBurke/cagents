@@ -1032,16 +1032,17 @@ impl Cagents {
             return Task::none();
         }
         let current_layout = scroll.history_layout() == Some(runtime.history_layout());
-        if runtime.kept_place.is_some() {
+        if let Some(reached_end) = runtime.kept_place.as_ref().map(|kept| kept.reached_end) {
             // Nothing is loaded beside rows kept over a reconnect. Moving
-            // among them is what the next step looks for, and their end leads
-            // to the newest messages.
+            // among them is what the next step looks for. Going on past their
+            // end leads to the newest messages only where they were those:
+            // what comes after any others loads with the reader's place.
             if direction.is_some() {
                 runtime.find_navigation.cancel();
             }
             if current_layout {
                 runtime.scroll = scroll;
-                if scroll.at_bottom() {
+                if reached_end && direction == Some(view::Page::Newer) && scroll.at_bottom() {
                     return self.handle_chat_action(Action::Latest(target));
                 }
             }

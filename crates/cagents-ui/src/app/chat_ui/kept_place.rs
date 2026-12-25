@@ -9,12 +9,18 @@
 //! fetch what comes before. Scrolling among the kept rows changes what is
 //! asked for. Going to the end, sending or going anywhere else lets go of
 //! them, and so does a place that can't be found: then the newest page shows.
+//! Going to a message of one's own that isn't among them waits for the place,
+//! and goes on from there.
+//!
+//! This is for Codex alone. An agent spoken to over ACP has its items counted
+//! anew when a conversation is read back, so another one could be taken for
+//! the reader's.
 //!
 //! Older Codex threads number a turn's items anew when they are read back,
 //! and what was cut off is gone, but the turn keeps its name. The place is
 //! then the same words in that turn, or else its first row.
 use super::*;
-use chat::find::{Earlier, Found, Request, Start};
+use chat::find::{Earlier, Found, Request, Side, Start};
 use find_navigation::canonical;
 
 /// How soon what isn't there yet is looked for again.
@@ -23,6 +29,9 @@ const PAUSE: Duration = Duration::from_millis(250);
 const OPENING: Duration = Duration::from_secs(30);
 /// How long the search may go without coming any further.
 const PATIENCE: Duration = Duration::from_secs(15);
+/// How long it may go on at all, beyond [`OPENING`]. Nothing tells a turn that
+/// has none of its words left from one that isn't loaded yet.
+const LIMIT: Duration = Duration::from_secs(60);
 /// How much of a line is looked for to find a turn by its words.
 const LINE_BYTES: usize = 200;
 
@@ -33,6 +42,8 @@ pub(super) type Answer = Result<Option<Box<Found>>, String>;
 pub(super) struct KeptPlace {
     /// As the daemon sent them, before a long message's parts are joined.
     page: Arc<Snapshot>,
+    /// Whether these were the conversation's newest when they were read.
+    pub(super) reached_end: bool,
     /// What the new connection read last, and that with these rows in it.
     shown: Option<(Arc<Snapshot>, Arc<Snapshot>)>,
     asked: Option<Sought>,
@@ -43,6 +54,15 @@ pub(super) struct KeptPlace {
     /// The window was sent there, so the daemon holds it.
     held: bool,
     until: Instant,
+    /// What `until` is never put off beyond.
+    limit: Instant,
+}
+
+impl KeptPlace {
+    /// The search has come further, and may go on for as long again.
+    fn has_come_further(&mut self, now: Instant) {
+        self.until = (now + PATIENCE).min(self.limit);
+    }
 }
 
 /// What a step looks for.
@@ -115,6 +135,11 @@ fn nearest(
         .min_by_key(|index| index.abs_diff(from))
 }
 
+/// The nearest item to `from` that belongs to a turn.
+fn nearest_of_a_turn(items: &[Arc<chat::Item>], from: usize) -> Option<usize> {
+    nearest(items, from, |_, item| turn_of(&item.id).is_some())
+}
+
 /// The longest line of a message, as it was written, cut to what is worth
 /// looking for.
 fn line_of(item: &chat::Item) -> Option<&str> {
@@ -149,20 +174,27 @@ impl Runtime {
             .logical_prose
             .raw()
             .unwrap_or_else(|| self.snapshot.clone());
-        let reads = self.session.id == session
+        let reads = self.session.launch.provider == Provider::Codex
+            && self.session.id == session
             && self.is_visible()
             && !self.presentation_evicted
             && !self.retains_source_body()
             && !page.items.is_empty()
             && !self.scroll_memory.follows_end();
+        // Rows kept once already are shown as if more came after them.
+        let reached_end =
+            (self.kept_place.as_ref()).map_or(!page.has_later, |kept| kept.reached_end);
+        let opens = Instant::now() + OPENING;
         reads.then(|| KeptPlace {
             page,
+            reached_end,
             shown: None,
             asked: None,
             from: Start::Newest,
             index: None,
             held: false,
-            until: Instant::now() + OPENING,
+            until: opens,
+            limit: opens + LIMIT,
         })
     }
 
@@ -205,6 +237,10 @@ impl Runtime {
             return (read, None);
         }
         if let Some(landing) = self.place_in(&read) {
+            if let Some(side) = self.own_message_side() {
+                let from = self.passed_in(&read, &landing, side);
+                self.look_for_own_message_from(&read.items[from].id);
+            }
             let sent = self.kept_place.take().is_some_and(|kept| kept.held);
             if !sent && !read.has_later {
                 // The new daemon follows the newest items, whatever the last
@@ -289,14 +325,6 @@ impl Runtime {
         seen
     }
 
-    /// The nearest kept item to `item` that belongs to a turn.
-    fn kept_turn_item(&self, page: &Snapshot, item: usize) -> Option<usize> {
-        if self.session.launch.provider != Provider::Codex {
-            return None;
-        }
-        nearest(&page.items, item, |_, item| turn_of(&item.id).is_some())
-    }
-
     /// Where `read` has the reader's place, once it does.
     fn place_in(&self, read: &Snapshot) -> Option<Landing> {
         let kept = self.kept_place.as_ref()?;
@@ -308,8 +336,6 @@ impl Runtime {
             places.entry(canonical(&item.id)).or_insert(index);
         }
         // Another item under the ID of a row further up would be taken for it.
-        // Only Codex numbers a turn's items anew.
-        let renumbers = self.session.launch.provider == Provider::Codex;
         let mut mistaken = false;
         for seen in &seen {
             let old = &page.items[seen.item];
@@ -319,7 +345,7 @@ impl Runtime {
             else {
                 continue;
             };
-            if !renumbers || same_item(old, &read.items[item]) {
+            if same_item(old, &read.items[item]) {
                 return Some(Landing {
                     item,
                     at: seen.at,
@@ -330,7 +356,7 @@ impl Runtime {
         }
 
         let first = seen.first()?;
-        let known = self.kept_turn_item(page, first.item)?;
+        let known = nearest_of_a_turn(&page.items, first.item)?;
         let old = &page.items[known];
         let turn = turn_of(&old.id)?;
         let of_turn = |item: &chat::Item| turn_of(&item.id) == Some(turn);
@@ -360,15 +386,32 @@ impl Runtime {
         })
     }
 
+    /// The item of `read` that a message of the reader's own is looked for
+    /// from on `side`. None is left there among the kept rows, so for a later
+    /// one that is the last row they see: the first can come before a message
+    /// they are at already.
+    fn passed_in(&self, read: &Snapshot, landing: &Landing, side: Side) -> usize {
+        let kept = self.kept_place.as_ref().filter(|_| side == Side::Later);
+        kept.and_then(|kept| {
+            let seen = self.seen_of_kept(&kept.page);
+            seen.iter().rev().find_map(|seen| {
+                let old = &kept.page.items[seen.item];
+                (read.items.iter()).rposition(|item| {
+                    canonical(&item.id) == canonical(&old.id) && same_item(old, item)
+                })
+            })
+        })
+        .unwrap_or(landing.item)
+    }
+
     /// What to look for, from where the reader is in the kept rows now.
     fn sought_place(&self) -> Option<Sought> {
         let page = &self.kept_place.as_ref()?.page;
         let seen = self.seen_of_kept(page);
         let first = seen.first()?.item;
         let item = canonical(&page.items[first].id).to_owned();
-        let turn = self
-            .kept_turn_item(page, first)
-            .and_then(|known| turn_of(&page.items[known].id));
+        let turn =
+            nearest_of_a_turn(&page.items, first).and_then(|known| turn_of(&page.items[known].id));
         let words = turn
             .and_then(|turn| turn_words(&page.items, first, turn))
             .unwrap_or(&item)
@@ -400,6 +443,7 @@ impl Runtime {
     /// newest messages, as nothing else is loaded.
     pub(super) fn kept_place_refused(&mut self) {
         self.let_go_of_kept_place();
+        self.stay_from_own_message();
         self.window_held = false;
         self.scroll_memory.request_edge(None, scroll::Edge::Latest);
     }
@@ -435,7 +479,10 @@ impl Cagents {
             // it goes on only for someone who does.
             let readable = kept.asked.is_some()
                 || read.is_some_and(|read| !read.items.is_empty() && !read.history_loading);
-            return if starting || !readable {
+            // Nor while the window is on its way there: each ask has the
+            // daemon load on.
+            let moving = kept.index.is_some() && !runtime.commands.is_idle();
+            return if starting || !readable || moving {
                 Self::await_kept_place(target)
             } else {
                 self.ask_for_kept_place(target)
@@ -463,7 +510,10 @@ impl Cagents {
             let on = Start::Before(found.next);
             if kept.from != on {
                 kept.from = on;
-                kept.until = now + PATIENCE;
+                kept.has_come_further(now);
+            }
+            if now >= kept.until {
+                return self.kept_place_is_gone(target);
             }
             return match found.earlier {
                 _ if !found.done => self.ask_for_kept_place(target),
@@ -473,7 +523,10 @@ impl Cagents {
                 }
             };
         };
-        kept.index = Some(index);
+        // Being told again where it is brings nobody closer.
+        if kept.index.replace(index).is_none() {
+            kept.has_come_further(now);
+        }
         if read.is_some_and(|read| Runtime::window_holds(&read, index)) {
             // The page there is may do, now that the place is known.
             kept.shown = None;
@@ -482,20 +535,11 @@ impl Cagents {
                 return self.resume_history_navigation(target);
             }
         }
-        if starting
-            || !runtime.commands.is_idle()
-            || runtime.queued.is_some()
-            || runtime.snapshot.history_loading
-        {
-            // Earlier messages that arrive move the place, so it is asked for
-            // again then. Waiting for its own seek gives it no more time.
-            if let Some(kept) = &mut runtime.kept_place
-                && !kept.held
-            {
-                kept.until = now + PATIENCE;
-            }
+        if starting || !runtime.commands.is_idle() || runtime.queued.is_some() {
             return Self::await_kept_place(target);
         }
+        // Earlier messages may still be loading, as asking has them do. Those
+        // that arrive first move the place, which is then asked for again.
         let sent = self.enqueue_chat_command(
             target,
             Command::Seek { index },
@@ -532,7 +576,7 @@ impl Cagents {
         };
         let first = kept.asked.is_none();
         if first {
-            kept.until = Instant::now() + PATIENCE;
+            kept.has_come_further(Instant::now());
         }
         if (kept.asked.as_ref()).is_none_or(|asked| asked.words != sought.words) {
             kept.from = Start::Newest;
@@ -579,9 +623,10 @@ impl Cagents {
 mod tests {
     use super::super::tests::{
         KNOWN_THREAD, answer_start, chat_runtime, chat_runtime_attempt, fixture_handle,
-        history_app_for, presentation_text, publish, republish, settle,
+        history_app_for, presentation_text, publish, republish, scrolled, settle,
     };
     use super::*;
+    use crate::workspace_widget::WorkspaceViewportEvent;
     use chat::find::Match;
 
     /// A line only this item has.
@@ -610,7 +655,20 @@ mod tests {
 
     /// An open chat holding items 200 to 327, read at 205 and 206.
     fn reading() -> (Cagents, CardId) {
-        let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+        reading_with(Provider::Codex)
+    }
+
+    fn reading_with(provider: Provider) -> (Cagents, CardId) {
+        let (mut app, card, target, handle) = history_app_for(provider);
+        // No pane is on screen until the window has a size.
+        drop(app.update(Message::Viewport {
+            generation: app.workspace_view_generation,
+            event: WorkspaceViewportEvent::Resized(1_600.0),
+        }));
+        assert_eq!(
+            app.workspace.visibility(card),
+            Some(VisibilityClass::Visible)
+        );
         publish(&mut app, target, &handle, |snapshot| {
             show(snapshot, 200, items(200..328));
         });
@@ -686,6 +744,11 @@ mod tests {
         Some(Ok(Some(Box::new(found(known, earlier)))))
     }
 
+    /// The rows scrolled down as far as they go.
+    fn at_the_end() -> view::Scroll {
+        view::Scroll::new(600.0, 1000.0, 400.0)
+    }
+
     fn seeks(app: &Cagents, card: CardId, index: u64) -> bool {
         (chat_runtime(app, card).commands).repeats(&Command::Seek { index })
     }
@@ -700,6 +763,11 @@ mod tests {
         let (mut app, card, target, handle) = reconnected();
         assert_eq!(first_row(&app, card), id(200));
         assert!(!chat_runtime(&app, card).can_page());
+        assert_eq!(
+            chat_runtime(&app, card).paging(),
+            Some(view::Page::Earlier),
+            "what comes before is on its way"
+        );
 
         step(&mut app, target, None);
         assert_eq!(asked(&app, card).unwrap().item, id(205));
@@ -720,6 +788,7 @@ mod tests {
         assert!(runtime.kept_place.is_none());
         assert_eq!(first_row(&app, card), id(150));
         assert!(runtime.window_held && runtime.can_page());
+        assert_eq!(runtime.paging(), None);
         assert_eq!(
             runtime.scroll_memory.reading_rows(None),
             std::collections::HashSet::from([id(205), id(206)]),
@@ -765,22 +834,120 @@ mod tests {
         assert!(chat_runtime(&app, card).commands.is_idle());
     }
 
+    /// Asking for the place is what has history load, so its loading is no
+    /// reason to wait. A command on its way is.
     #[test]
     fn a_kept_place_waits_for_a_busy_chat() {
         let (mut app, card, target, handle) = reconnected();
+        step(&mut app, target, None);
         publish(&mut app, target, &handle, |snapshot| {
             snapshot.history_loading = true;
         });
-        step(&mut app, target, answer(Some(205), Earlier::None));
-        let runtime = chat_runtime(&app, card);
-        assert!(runtime.commands.is_idle() && runtime.deferred_page.is_none());
-        assert!(keeps(&app, card));
+        step(&mut app, target, answer(Some(205), Earlier::Loading));
+        assert!(seeks(&app, card, 205));
 
+        read_at(&app, card, &[&id(225)]);
+        step(&mut app, target, None);
+        let sought = &asked(&app, card).unwrap().item;
+        assert_eq!(*sought, id(205), "the window is on its way");
+        step(&mut app, target, answer(Some(225), Earlier::Loading));
+        assert!(!seeks(&app, card, 225));
+        settle(&mut app, card, Ok(()));
+        step(&mut app, target, answer(Some(225), Earlier::Loading));
+        assert!(seeks(&app, card, 225), "it goes where they are now");
+    }
+
+    #[test]
+    fn scrolling_past_the_newest_kept_rows_goes_to_the_newest() {
+        let (mut app, card, target, _handle) = reconnected();
+        for direction in [None, Some(view::Page::Earlier)] {
+            scrolled(&mut app, target, at_the_end(), direction);
+            assert!(keeps(&app, card), "nobody went further down");
+        }
+        scrolled(&mut app, target, at_the_end(), Some(view::Page::Newer));
+        assert!(!keeps(&app, card));
+        assert_eq!(first_row(&app, card), id(500));
+    }
+
+    #[test]
+    fn scrolling_past_kept_rows_that_others_followed_stays_there() {
+        let (mut app, card) = reading();
+        let runtime = chat_runtime(&app, card);
+        let (target, handle) = (runtime.target, runtime.handle().unwrap().clone());
         publish(&mut app, target, &handle, |snapshot| {
-            snapshot.history_loading = false;
+            snapshot.has_later = true;
         });
-        step(&mut app, target, answer(Some(225), Earlier::None));
-        assert!(seeks(&app, card, 225), "it had moved meanwhile");
+        read_at(&app, card, &[&id(205), &id(206)]);
+        // Rows kept once more are still not the conversation's newest.
+        for newest in [500, 510] {
+            let (target, _handle) = reconnect(&mut app, card, |snapshot| {
+                show(snapshot, 0, items(newest..newest + 20));
+            });
+            for direction in [None, Some(view::Page::Newer)] {
+                scrolled(&mut app, target, at_the_end(), direction);
+                assert!(keeps(&app, card));
+                assert_eq!(first_row(&app, card), id(200));
+            }
+            step(&mut app, target, None);
+            assert!(asked(&app, card).is_some(), "the search goes on");
+        }
+    }
+
+    #[test]
+    fn rows_kept_twice_still_lead_to_the_newest() {
+        let (mut app, card, _, _handle) = reconnected();
+        let (target, _handle) = reconnect(&mut app, card, |snapshot| {
+            show(snapshot, 0, items(510..530));
+        });
+        assert!(keeps(&app, card));
+        scrolled(&mut app, target, at_the_end(), Some(view::Page::Newer));
+        assert!(!keeps(&app, card));
+        assert_eq!(first_row(&app, card), id(510));
+    }
+
+    /// None of the kept rows are the person's own.
+    #[test]
+    fn going_to_ones_own_message_waits_for_the_place() {
+        for (side, from) in [(Side::Earlier, 205), (Side::Later, 206)] {
+            let (mut app, card, target, handle) = reconnected();
+            drop(app.go_to_own_message(target, side));
+            assert!(keeps(&app, card));
+            assert_eq!(first_row(&app, card), id(200));
+            assert!(chat_runtime(&app, card).commands.is_idle());
+
+            step(&mut app, target, answer(Some(205), Earlier::None));
+            settle(&mut app, card, Ok(()));
+            publish(&mut app, target, &handle, |snapshot| {
+                show(snapshot, 180, items(180..308));
+                snapshot.has_later = true;
+            });
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.kept_place.is_none());
+            assert_eq!(runtime.own_message_side(), Some(side));
+            assert_eq!(runtime.own_message.as_ref().unwrap().known, id(from));
+        }
+    }
+
+    #[test]
+    fn going_elsewhere_ends_the_wait_for_ones_own_message() {
+        let (mut app, card, target, _handle) = reconnected();
+        drop(app.go_to_own_message(target, Side::Earlier));
+        step(&mut app, target, answer(None, Earlier::None));
+        assert!(!keeps(&app, card));
+        assert_eq!(chat_runtime(&app, card).own_message_side(), None);
+    }
+
+    /// Over ACP an item's ID can name another one after a restart.
+    #[test]
+    fn only_a_codex_chat_keeps_rows() {
+        for provider in [Provider::Antigravity, Provider::Muse, Provider::Claude] {
+            let (mut app, card) = reading_with(provider);
+            reconnect(&mut app, card, |snapshot| {
+                show(snapshot, 0, items(500..520));
+            });
+            assert!(!keeps(&app, card), "{provider:?}");
+            assert_eq!(first_row(&app, card), id(500), "{provider:?}");
+        }
     }
 
     #[test]
@@ -927,6 +1094,34 @@ mod tests {
         step(&mut app, target, answer(None, Earlier::Loading));
         step(&mut app, target, None);
         assert!(!keeps(&app, card));
+    }
+
+    /// Being told where the place is, time and again, brings nobody there.
+    #[test]
+    fn a_place_that_never_loads_is_given_up() {
+        let (mut app, card, target, _handle) = reconnected();
+        step(&mut app, target, answer(Some(205), Earlier::Loading));
+        settle(&mut app, card, Ok(()));
+        let late = Instant::now();
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.kept_place.as_mut().unwrap().until = late;
+        step(&mut app, target, answer(Some(225), Earlier::Loading));
+        settle(&mut app, card, Ok(()));
+        step(&mut app, target, None);
+        assert!(!keeps(&app, card));
+        assert_eq!(first_row(&app, card), id(500));
+    }
+
+    /// A turn that has none of its words left is never found.
+    #[test]
+    fn a_search_that_comes_further_ends_at_its_limit() {
+        let (mut app, card, target, _handle) = reconnected();
+        step(&mut app, target, None);
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.kept_place.as_mut().unwrap().limit = Instant::now();
+        step(&mut app, target, answer(None, Earlier::Loading));
+        assert!(!keeps(&app, card));
+        assert_eq!(first_row(&app, card), id(500));
     }
 
     /// Codex numbered the turn anew, so its words tell where it is.
