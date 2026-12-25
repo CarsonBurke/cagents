@@ -160,7 +160,10 @@ pub enum Action {
     ChatCloseOutcome(
         Target,
         uuid::Uuid,
-        Result<crate::terminal::ipc::ChatCloseOutcome, String>,
+        Result<
+            crate::terminal::ipc::ChatCloseOutcome,
+            crate::app::channel_ui::ChatCloseConnectError,
+        >,
     ),
     ChatCloseAcknowledgementsFinished {
         device: crate::device::DeviceKey,

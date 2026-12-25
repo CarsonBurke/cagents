@@ -72,6 +72,20 @@ pub enum ChatCloseOutcome {
     Finished(Result<(), String>),
 }
 
+impl ChatCloseOutcome {
+    /// The daemon went away before it recorded the outcome.
+    pub const INTERRUPTED: &str = "The daemon stopped before it recorded whether this chat closed.";
+    /// The record is there and can't be made out.
+    pub const UNREADABLE: &str =
+        "The record of this stop is damaged, so Cagents can't tell whether the chat stopped.";
+
+    /// Whether `reason`, why a close didn't finish well, is that nobody knows
+    /// how it ended, rather than that the chat wasn't stopped.
+    pub fn is_unknown(reason: &str) -> bool {
+        [Self::INTERRUPTED, Self::UNREADABLE].contains(&reason)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExitedQueuePage {
     pub receipt: uuid::Uuid,
