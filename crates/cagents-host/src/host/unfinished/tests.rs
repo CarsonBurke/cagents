@@ -1124,7 +1124,7 @@ fn a_picked_mode_outlives_the_daemon() {
         let (handle, writer) = Handle::at(&path).unwrap();
         handle.mode_seen(&chat, instance(), "bypassPermissions");
         assert!(!handle.has_pick(&chat));
-        handle.pick_mode(&chat.id.to_string(), "acceptEdits");
+        handle.pick_mode(chat.id, &chat.id.to_string(), "acceptEdits");
         assert!(handle.is_picked(&chat, "acceptEdits"));
         assert!(!handle.is_picked(&chat, "bypassPermissions"));
         assert_eq!(handle.picked_mode(&chat), None, "it isn't in it yet");
@@ -1167,8 +1167,8 @@ fn a_pick_that_can_not_be_read_is_left_alone() {
     let (known, unknown) = (session(Some("known")), session(Some("unknown")));
     {
         let (handle, writer) = Handle::at(&path).unwrap();
-        handle.pick_mode("known", "acceptEdits");
-        handle.pick_mode("unknown", "acceptEdits");
+        handle.pick_mode(known.id, "known", "acceptEdits");
+        handle.pick_mode(unknown.id, "unknown", "acceptEdits");
         drop(writer);
     }
     let database = rusqlite::Connection::open(&path).unwrap();
@@ -1199,7 +1199,7 @@ fn planning_neither_picks_nor_drops_a_mode() {
     let (handle, _writer) = Handle::at(&directory.path().join("chats.sqlite3")).unwrap();
     let chat = session(Some("conversation"));
     let process = uuid::Uuid::new_v4();
-    let pick = |mode| handle.pick_mode("conversation", mode);
+    let pick = |mode| handle.pick_mode(chat.id, "conversation", mode);
     pick("plan");
     handle.mode_seen(&chat, process, "plan");
     assert!(!handle.has_pick(&chat));
@@ -1224,7 +1224,7 @@ fn an_older_mode_noted_late_does_not_drop_the_picked_one() {
     let chat = session(Some("conversation"));
     let process = uuid::Uuid::new_v4();
     let looks = || handle.pick_of(&chat).unwrap();
-    handle.pick_mode("conversation", "acceptEdits");
+    handle.pick_mode(chat.id, "conversation", "acceptEdits");
     let before = looks();
     handle.mode_seen(&chat, process, "acceptEdits");
     handle.mode_read(&chat, process, "manual", &before);
@@ -1232,14 +1232,14 @@ fn an_older_mode_noted_late_does_not_drop_the_picked_one() {
 
     // Left for another one, and picked again.
     let before = looks();
-    handle.pick_mode("conversation", "acceptEdits");
+    handle.pick_mode(chat.id, "conversation", "acceptEdits");
     handle.mode_seen(&chat, process, "acceptEdits");
     handle.mode_read(&chat, process, "manual", &before);
     assert_eq!(handle.picked_mode(&chat).as_deref(), Some("acceptEdits"));
 
     // Two picked in a row: that the first one came can be noted last.
-    handle.pick_mode("conversation", "auto");
-    handle.pick_mode("conversation", "bypassPermissions");
+    handle.pick_mode(chat.id, "conversation", "auto");
+    handle.pick_mode(chat.id, "conversation", "bypassPermissions");
     for _ in 0..2 {
         handle.picked_mode_came(&chat, process, "auto");
     }
@@ -1256,6 +1256,52 @@ fn an_older_mode_noted_late_does_not_drop_the_picked_one() {
     assert!(!handle.has_pick(&chat));
 }
 
+/// A mode can be picked before a chat's provider has named its conversation,
+/// and another one right after.
+#[test]
+fn a_mode_picked_before_the_conversation_has_its_name_does_not_replace_a_later_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(FILE_NAME);
+    let (handle, writer) = Handle::at(&path).unwrap();
+    let mut chat = session(None);
+    let process = uuid::Uuid::new_v4();
+    handle.pick_mode(chat.id, &chat.id.to_string(), "acceptEdits");
+    handle.mode_seen(&chat, process, "acceptEdits");
+    chat.launch.session_id = Some("conversation".into());
+
+    // The first one stands again where the second is refused.
+    let before = handle.pick_mode(chat.id, "conversation", "auto");
+    assert!(handle.is_picked(&chat, "auto"));
+    handle.unpick_mode("conversation", before);
+    assert_eq!(handle.picked_mode(&chat).as_deref(), Some("acceptEdits"));
+
+    handle.pick_mode(chat.id, "conversation", "bypassPermissions");
+    for _ in 0..2 {
+        handle.mode_seen(&chat, process, "bypassPermissions");
+        assert_eq!(
+            handle.picked_mode(&chat).as_deref(),
+            Some("bypassPermissions")
+        );
+    }
+
+    // One still picked under the chat's ID as the name came is the later one.
+    handle.pick_mode(chat.id, &chat.id.to_string(), "auto");
+    handle.mode_seen(&chat, process, "auto");
+    assert_eq!(handle.picked_mode(&chat).as_deref(), Some("auto"));
+    handle.pick_mode(chat.id, "conversation", "bypassPermissions");
+    handle.mode_seen(&chat, process, "bypassPermissions");
+
+    // Nor does the first one come back with the next start.
+    drop(writer);
+    let (handle, _writer) = Handle::at(&path).unwrap();
+    assert_eq!(
+        handle.picked_mode(&chat).as_deref(),
+        Some("bypassPermissions")
+    );
+    chat.launch.session_id = None;
+    assert!(!handle.has_pick(&chat));
+}
+
 /// One its provider never takes doesn't stay picked, and leaves the one before.
 #[test]
 fn a_mode_a_chat_never_takes_falls_away() {
@@ -1263,9 +1309,9 @@ fn a_mode_a_chat_never_takes_falls_away() {
     let (handle, _writer) = Handle::at(&directory.path().join("chats.sqlite3")).unwrap();
     let mut chat = session(Some("conversation"));
     let process = uuid::Uuid::new_v4();
-    handle.pick_mode("conversation", "acceptEdits");
+    handle.pick_mode(chat.id, "conversation", "acceptEdits");
     handle.mode_seen(&chat, process, "acceptEdits");
-    let before = handle.pick_mode("conversation", "auto");
+    let before = handle.pick_mode(chat.id, "conversation", "auto");
     assert!(handle.is_picked(&chat, "auto"));
     assert_eq!(handle.picked_mode(&chat), None);
     // It says no.
@@ -1273,7 +1319,7 @@ fn a_mode_a_chat_never_takes_falls_away() {
     assert!(!handle.is_picked(&chat, "auto"));
     assert_eq!(handle.picked_mode(&chat).as_deref(), Some("acceptEdits"));
     // Or nothing: the first look can come before it answers.
-    handle.pick_mode("conversation", "auto");
+    handle.pick_mode(chat.id, "conversation", "auto");
     handle.mode_seen(&chat, process, "acceptEdits");
     assert!(handle.is_picked(&chat, "auto"));
     handle.mode_seen(&chat, process, "acceptEdits");
@@ -1288,7 +1334,7 @@ fn a_mode_a_chat_never_takes_falls_away() {
 
     // A Codex thread keeps its mode, so another process says as much.
     chat.launch.provider = Provider::Codex;
-    handle.pick_mode("conversation", "yolo");
+    handle.pick_mode(chat.id, "conversation", "yolo");
     handle.mode_seen(&chat, process, "yolo");
     handle.mode_seen(&chat, uuid::Uuid::new_v4(), "workspaceWrite");
     assert!(!handle.has_pick(&chat));
