@@ -1304,6 +1304,11 @@ pub const COMMAND_UNACKNOWLEDGED: &str =
 pub const REQUEST_UNACKNOWLEDGED: &str =
     "Chat request acknowledgement timed out; do not retry blindly";
 
+/// Why a conversation takes no settings while it is about to be given the ones
+/// it had. A window compares it, and asks again.
+pub const SETTINGS_ON_THE_WAY: &str =
+    "The conversation is starting again. Change its settings once it has.";
+
 /// Whether a command that failed with `reason` may have been carried out all
 /// the same: its answer was lost, rather than a refusal given.
 pub fn unacknowledged(reason: &str) -> bool {

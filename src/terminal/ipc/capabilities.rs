@@ -336,12 +336,9 @@ pub struct Capabilities(u128);
 const _: () = assert!(Capability::ALL.len() <= u128::BITS as usize);
 
 impl Capabilities {
-    /// The control connection does not handle streaming terminal replay, and
-    /// reads no word that answers no request of its own.
+    /// The control connection does not handle streaming terminal replay.
     pub fn for_control_client() -> Self {
-        Self::supported()
-            .without(Capability::AttachCheckedTerminal)
-            .without(Capability::DaemonLeaving)
+        Self::supported().without(Capability::AttachCheckedTerminal)
     }
 
     pub fn supported() -> Self {
