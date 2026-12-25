@@ -132,6 +132,7 @@ enum End {
 #[derive(PartialEq, Eq)]
 pub(super) struct AutomationRow {
     id: Uuid,
+    /// Its name as it shows, with anything hidden in it written out.
     name: String,
     end: Option<End>,
     /// What tells it apart at a glance, on one line: where, how its last run
@@ -251,7 +252,7 @@ impl State {
         };
         AutomationRow {
             id: row.id,
-            name: row.name.clone(),
+            name: crate::hidden_text::shown_line(&row.name).into_owned(),
             end,
             facts: facts(place),
             told: facts(&scope),
@@ -311,7 +312,7 @@ fn run_label(firing: &Firing, named: bool, calendar: &Calendar) -> String {
     format!(
         "{}{origin} · {}{}",
         if named {
-            format!("{} · ", firing.name)
+            format!("{} · ", crate::hidden_text::shown_line(&firing.name))
         } else {
             String::new()
         },
@@ -360,12 +361,13 @@ fn run_outcome(firing: &Firing) -> Option<String> {
         });
     }
     // One that finished may carry a note on how it started, which says nothing
-    // of what came of it. What was cut short as its chat closed does.
+    // of what came of it. What was cut short as its chat closed does, and that
+    // its subagents are still at work says why nothing is known yet.
     let why = firing
-        .diagnostic
-        .as_deref()
+        .note()
         .filter(|why| {
             firing.state != FiringState::Succeeded
+                || firing.awaits_subagents()
                 || why.starts_with(crate::automations::STOPPED_WITH_IT)
         })
         .map(|why| crate::notifications::presentation::line(why, 240))

@@ -107,10 +107,10 @@ impl Token {
             return;
         }
         let word = format!("{}{}", self.query, self.tail).to_lowercase();
-        if !rows
-            .iter()
-            .any(|row| row.names().any(|name| name.to_lowercase().contains(&word)))
-        {
+        if !rows.iter().any(|row| {
+            row.names().any(|name| name.to_lowercase().contains(&word))
+                || opens_any(row.also, &word)
+        }) {
             self.end -= self.tail.len();
             self.tail.clear();
         }
@@ -223,6 +223,7 @@ pub fn file_candidates<'a>(paths: &'a [String], indices: &[usize]) -> Vec<Candid
         .map(|&index| Candidate {
             kind: Kind::File,
             name: &paths[index],
+            also: &[],
             insertion: Cow::Borrowed(&paths[index]),
             description: "Worktree file",
         })
@@ -235,6 +236,8 @@ pub struct Candidate<'a> {
     pub kind: Kind,
     /// The name the row is matched by.
     pub name: &'a str,
+    /// What else people call what it leads to, as they would read it.
+    pub also: &'static [&'static str],
     /// What the row puts in the draft. A path-qualified Codex skill is shown
     /// by name in the picker while retaining its exact insertion text.
     pub insertion: Cow<'a, str>,
@@ -263,6 +266,27 @@ impl<'a> Candidate<'a> {
     }
 }
 
+/// How many letters it takes to find a row by another of its names, so that
+/// one or two do not list it beneath everything they already find.
+const OTHER_NAME_LETTERS: usize = 3;
+
+/// Whether `query` opens one of `also`, by its letters alone: a word after a
+/// slash can hold neither the spaces nor the apostrophe such a name may have.
+fn opens_any(also: &[&str], query: &str) -> bool {
+    let letters = |text: &str| -> String {
+        text.chars()
+            .filter(|character| character.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    if also.is_empty() {
+        return false;
+    }
+    let query = letters(query);
+    query.chars().count() >= OTHER_NAME_LETTERS
+        && also.iter().any(|name| letters(name).starts_with(&query))
+}
+
 /// The sigils that open a completion for this provider: the command slash,
 /// and whatever the provider spells its skills with.
 pub fn sigils(skills: &[Skill]) -> Vec<char> {
@@ -281,15 +305,18 @@ pub fn sigils(skills: &[Skill]) -> Vec<char> {
 ///
 /// A name the query spells out is ranked first, then one the query opens, then
 /// one that merely contains it, since that is the order a reader typing from
-/// memory means them in; within a rank the provider's own order is kept.
+/// memory means them in; within a rank the provider's own order is kept. A
+/// command found only by another of its names comes last.
 /// Matching ignores case, because a reader completing is not thinking about
 /// how the author capitalized a name.
 ///
 /// `commands` supplies the provider's and the application's commands in
 /// display order. It is only evaluated in a position that accepts a command.
+/// `also` answers what else the command of a name is found by.
 pub fn candidates<'a, Commands>(
     skills: &'a [Skill],
     token: &Token,
+    also: impl Fn(&str) -> &'static [&'static str],
     commands: impl FnOnce() -> Commands,
 ) -> Vec<Candidate<'a>>
 where
@@ -315,12 +342,15 @@ where
     if token.sigil == COMMAND_SIGIL && token.leading {
         for (name, description) in commands() {
             commanded.push(name);
-            if let Some(rank) = rank(name) {
+            let also = also(name);
+            let rank = rank(name).or_else(|| opens_any(also, &query).then_some(3));
+            if let Some(rank) = rank {
                 ranked.push((
                     rank,
                     Candidate {
                         kind: Kind::Command,
                         name,
+                        also,
                         insertion: Cow::Owned(format!("{COMMAND_SIGIL}{name}")),
                         description,
                     },
@@ -368,6 +398,7 @@ where
                 Candidate {
                     kind: Kind::Skill,
                     name: &skill.name,
+                    also: &[],
                     // Keep the exact linked path in the catalog for sending,
                     // while a unique skill can be selected by its short name.
                     insertion: if linked && unique {
@@ -481,9 +512,10 @@ impl State {
         !token.spells(highlighted, skills)
             && (self.browsed
                 || (!query.is_empty()
-                    && highlighted
+                    && (highlighted
                         .names()
-                        .any(|name| name.to_lowercase().starts_with(&query))))
+                        .any(|name| name.to_lowercase().starts_with(&query))
+                        || opens_any(highlighted.also, &query))))
     }
 
     /// Moves the highlight one row among `count`, wrapping at either end, and
@@ -581,6 +613,7 @@ mod tests {
             .map(|(_, path)| Candidate {
                 kind: Kind::File,
                 name: path,
+                also: &[],
                 insertion: Cow::Borrowed(path),
                 description: "Worktree file",
             })
@@ -692,12 +725,17 @@ mod tests {
     }
 
     fn candidates<'a>(snapshot: &'a Snapshot, token: &Token) -> Vec<Candidate<'a>> {
-        super::candidates(&snapshot.skills, token, || {
-            snapshot
-                .commands
-                .iter()
-                .map(|command| (command.name.as_str(), command.description.as_str()))
-        })
+        super::candidates(
+            &snapshot.skills,
+            token,
+            |_| &[],
+            || {
+                snapshot
+                    .commands
+                    .iter()
+                    .map(|command| (command.name.as_str(), command.description.as_str()))
+            },
+        )
     }
 
     fn insertions(snapshot: &Snapshot, draft: &str) -> Vec<String> {
@@ -1025,6 +1063,7 @@ mod tests {
         let row = |kind, name: &'static str, insertion: &'static str| Candidate {
             kind,
             name,
+            also: &[],
             insertion: Cow::Borrowed(insertion),
             description: "",
         };
@@ -1086,11 +1125,55 @@ mod tests {
         assert!(!state.enter_chooses(&at("/clear|"), &clear, &codex));
     }
 
+    /// A command is found by what else it is called, beneath any row whose
+    /// own name answers, and Enter chooses it as it does by its name.
+    #[test]
+    fn a_command_is_found_by_its_other_names() {
+        let skills = [Skill {
+            name: "donate".into(),
+            description: String::new(),
+            invocation: "/donate".into(),
+        }];
+        let rows = |draft: &str| {
+            let (draft, at) = marked(draft);
+            let mut token = token(&draft, at).expect("a token");
+            let rows = super::candidates(
+                &skills,
+                &token,
+                |name| match name {
+                    "permissions" => &["Don't ask"],
+                    _ => &[],
+                },
+                || [("clear", ""), ("permissions", "")],
+            );
+            token.fit(&rows);
+            let chosen = rows
+                .first()
+                .is_some_and(|row| State::default().enter_chooses(&token, row, &skills));
+            let names: Vec<_> = rows.iter().map(|row| row.name.to_owned()).collect();
+            (names, chosen, token.end)
+        };
+        let names = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        };
+        assert_eq!(rows("/dontAsk|"), (names(&["permissions"]), true, 8));
+        assert_eq!(rows("/dont-a|"), (names(&["permissions"]), true, 7));
+        // Back inside the name, choosing replaces all of it.
+        assert_eq!(rows("/dont|Ask"), (names(&["permissions"]), true, 8));
+        assert_eq!(rows("/don|"), (names(&["donate", "permissions"]), true, 4));
+        assert_eq!(rows("/do|"), (names(&["donate"]), true, 3));
+        // A name's middle is no name.
+        assert_eq!(rows("/ask|"), (names(&[]), false, 4));
+        // Past the head of a message there is no command to choose.
+        assert_eq!(rows("then /dontAsk|"), (names(&[]), false, 13));
+    }
+
     #[test]
     fn a_path_qualified_skill_has_a_short_picker_label() {
         let candidate = Candidate {
             kind: Kind::Skill,
             name: "review",
+            also: &[],
             insertion: Cow::Borrowed("[$review](/workspace/skills/review/SKILL.md)"),
             description: "Review changes",
         };

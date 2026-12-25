@@ -10,6 +10,7 @@ use crate::text;
 use cosmic_text::Edit as _;
 
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::fmt;
 use std::sync::{self, Arc, RwLock};
 
@@ -475,6 +476,15 @@ impl editor::Editor for Editor {
 
                 // Selection events
                 Action::Select(motion) => {
+                    // cagents: move from the edge a word or line selection
+                    // shows, not from the hidden point it was made at.
+                    if let Some((fixed, moving)) = shown_ends(editor, motion) {
+                        editor.set_selection(cosmic_text::Selection::Normal(
+                            fixed,
+                        ));
+                        editor.set_cursor(moving);
+                    }
+
                     let cursor = editor.cursor();
 
                     if editor.selection_bounds().is_none() {
@@ -1054,6 +1064,49 @@ fn to_motion(motion: Motion) -> cosmic_text::Motion {
         Motion::DocumentStart => cosmic_text::Motion::BufferStart,
         Motion::DocumentEnd => cosmic_text::Motion::BufferEnd,
     }
+}
+
+/// The bounds of a word or line selection, as the end `motion` leaves and the
+/// end it moves; `None` for any other selection.
+///
+/// The caret's side moves. Where the selection was made at one point, neither
+/// end is the caret's, and the one ahead of the motion moves.
+fn shown_ends<'b>(
+    editor: &impl cosmic_text::Edit<'b>,
+    motion: Motion,
+) -> Option<(cosmic_text::Cursor, cosmic_text::Cursor)> {
+    let (cosmic_text::Selection::Word(anchor)
+    | cosmic_text::Selection::Line(anchor)) = editor.selection()
+    else {
+        return None;
+    };
+    let (start, end) = editor.selection_bounds()?;
+    let caret = editor.cursor();
+
+    let forward =
+        match (caret.line, caret.index).cmp(&(anchor.line, anchor.index)) {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            Ordering::Equal => {
+                // Left and right are the screen's, so they swap in a
+                // right-to-left line; the other motions follow the text.
+                let mirrored = matches!(
+                    motion,
+                    Motion::Left
+                        | Motion::Right
+                        | Motion::WordLeft
+                        | Motion::WordRight
+                ) && buffer_from_editor(editor)
+                    .lines
+                    .get(caret.line)
+                    .and_then(cosmic_text::BufferLine::shape_opt)
+                    .is_some_and(|shape| shape.rtl);
+
+                (motion.direction() == Direction::Right) != mirrored
+            }
+        };
+
+    Some(if forward { (start, end) } else { (end, start) })
 }
 
 fn buffer_from_editor<'a, 'b>(

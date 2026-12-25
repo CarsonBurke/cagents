@@ -152,6 +152,45 @@ pub enum Selection {
     //TODO: Select block
 }
 
+/// Whether a word of `text` starts at `index`, and whether one ends there.
+fn word_edges(text: &str, index: usize) -> (bool, bool) {
+    text.unicode_word_indices()
+        .take_while(|&(start, _)| start <= index)
+        .fold((false, false), |(starts, ends), (start, word)| {
+            (
+                starts || start == index,
+                ends || start + word.len() == index,
+            )
+        })
+}
+
+/// Where a word selection made at `index` of the line `text` starts.
+///
+/// The index stays where a word starts there and none ends. Otherwise this is
+/// the start of the word it is in or after.
+pub fn word_selection_start(text: &str, index: usize) -> usize {
+    if word_edges(text, index) == (true, false) {
+        return index;
+    }
+    text.unicode_word_indices()
+        .rev()
+        .map(|(i, _)| i)
+        .find(|&i| i < index)
+        .unwrap_or(0)
+}
+
+/// Where a word selection made at `index` of the line `text` ends: see
+/// [`word_selection_start`].
+pub fn word_selection_end(text: &str, index: usize) -> usize {
+    if word_edges(text, index) == (false, true) {
+        return index;
+    }
+    text.unicode_word_indices()
+        .map(|(i, word)| i + word.len())
+        .find(|&i| i > index)
+        .unwrap_or(text.len())
+}
+
 /// A trait to allow easy replacements of [`Editor`], like `SyntaxEditor`
 pub trait Edit<'buffer> {
     /// Mutably borrows `self` together with an [`FontSystem`] for more convenient methods
@@ -255,28 +294,9 @@ pub trait Edit<'buffer> {
                         }
                     };
 
-                    // Move start to beginning of word
-                    {
-                        let line = &buffer.lines[start.line];
-                        start.index = line
-                            .text()
-                            .unicode_word_indices()
-                            .rev()
-                            .map(|(i, _)| i)
-                            .find(|&i| i < start.index)
-                            .unwrap_or(0);
-                    }
-
-                    // Move end to end of word
-                    {
-                        let line = &buffer.lines[end.line];
-                        end.index = line
-                            .text()
-                            .unicode_word_indices()
-                            .map(|(i, word)| i + word.len())
-                            .find(|&i| i > end.index)
-                            .unwrap_or_else(|| line.text().len());
-                    }
+                    start.index =
+                        word_selection_start(buffer.lines[start.line].text(), start.index);
+                    end.index = word_selection_end(buffer.lines[end.line].text(), end.index);
 
                     Some((start, end))
                 }

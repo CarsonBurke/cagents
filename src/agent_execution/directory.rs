@@ -3,7 +3,8 @@
 //! Every human chat, provider CLI in a terminal, delegated agent and
 //! automation appears here, whoever started it, so that sessions working on
 //! related things can find each other. Listing grants no control: closing,
-//! interrupting and answering remain restricted to an agent's owner.
+//! interrupting and answering an agent are for its owner, the person and
+//! agents with Full approvals.
 
 use std::path::PathBuf;
 
@@ -44,12 +45,13 @@ pub enum Relation {
     Myself,
     /// The session that owns the caller's agent.
     Parent,
-    /// An agent the caller owns and therefore may control.
+    /// An agent the caller owns.
     Child,
     Peer,
 }
 
-/// Who may control a delegated agent.
+/// Who a delegated agent works for, which may control it whatever its own
+/// approvals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Owner {
     /// A CLI caller outside any cagents session.
@@ -164,7 +166,8 @@ pub struct Member {
     pub exited: bool,
     /// The provider's last reported failure, such as a usage limit, in one line.
     pub failure: Option<String>,
-    /// Unix milliseconds of the conversation's last saved provider history.
+    /// Unix milliseconds of the session's last observed activity, or of its
+    /// last saved provider history.
     pub active_at: Option<u64>,
     /// The usage limit that stopped the conversation, until a later turn
     /// starts or the limit resets. Whatever its activity says, a limited
@@ -290,6 +293,29 @@ impl Shown {
             Self::Reported(activity) => activity.label(),
         }
     }
+
+    /// `known` where the reported activity says something false. The two are
+    /// read a moment apart, so where they can't both hold the activity is left
+    /// to speak for itself.
+    pub fn correcting(reported: ActivityState, known: Standing) -> Option<Self> {
+        let nothing_reported = matches!(reported, ActivityState::Idle | ActivityState::Unknown);
+        // The turn is over: what it started, or planned, goes on without it.
+        let turn_over = nothing_reported
+            || matches!(
+                reported,
+                ActivityState::LeftRunning | ActivityState::Scheduled
+            );
+        match known {
+            Standing::Limited => Some(Self::Limited),
+            Standing::Failed(failure) if turn_over => Some(Self::Failed(failure)),
+            Standing::Starting if nothing_reported => Some(Self::Starting),
+            Standing::Stopping if reported == ActivityState::Working => Some(Self::Stopping),
+            Standing::NotConnected if nothing_reported => {
+                Some(Self::Reported(ActivityState::Unknown))
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Member {
@@ -302,7 +328,10 @@ impl Member {
             Some(Shown::Exited)
         } else if self.limit.is_some() {
             Some(Shown::Limited)
-        } else if let Some(shown) = self.standing.and_then(|known| self.corrected(known)) {
+        } else if let Some(shown) = self
+            .standing
+            .and_then(|known| Shown::correcting(self.session.state, known))
+        {
             Some(shown)
         } else {
             self.session
@@ -315,28 +344,6 @@ impl Member {
     /// The word for [`Self::shown`].
     pub fn state_label(&self) -> Option<&'static str> {
         self.shown().map(Shown::word)
-    }
-
-    /// `known` where the reported activity says something false. The two are
-    /// read a moment apart, so where they can't both hold the activity is left
-    /// to speak for itself.
-    fn corrected(&self, known: Standing) -> Option<Shown> {
-        let nothing_reported = matches!(
-            self.session.state,
-            ActivityState::Idle | ActivityState::Unknown
-        );
-        match known {
-            Standing::Limited => Some(Shown::Limited),
-            Standing::Failed(failure) if nothing_reported => Some(Shown::Failed(failure)),
-            Standing::Starting if nothing_reported => Some(Shown::Starting),
-            Standing::Stopping if self.session.state == ActivityState::Working => {
-                Some(Shown::Stopping)
-            }
-            Standing::NotConnected if nothing_reported => {
-                Some(Shown::Reported(ActivityState::Unknown))
-            }
-            _ => None,
-        }
     }
 
     /// The context, in tokens, that a message would make the provider read
@@ -421,7 +428,23 @@ impl SessionAccount {
     /// The window that limits the account most; see
     /// [`RemainingWindow::tightest`](crate::account::info::RemainingWindow::tightest).
     pub fn tightest(&self) -> Option<&crate::account::info::RemainingWindow> {
-        crate::account::info::RemainingWindow::tightest(&self.remaining)
+        crate::account::info::RemainingWindow::tightest(&self.remaining, self.verdict())
+    }
+
+    /// How the account stands now that some of its windows may have reset;
+    /// see [`RemainingWindow::standing`](crate::account::info::RemainingWindow::standing).
+    pub fn standing(&self) -> Option<crate::account::UsageStatus> {
+        self.verdict().map(|verdict| {
+            crate::account::info::RemainingWindow::standing(&self.remaining, verdict)
+        })
+    }
+
+    fn verdict(&self) -> Option<crate::account::Verdict> {
+        self.status.map(|status| crate::account::Verdict {
+            status,
+            ordinary_usage_allowed: self.ordinary_usage_allowed,
+            observed_at: self.observed_at,
+        })
     }
 }
 

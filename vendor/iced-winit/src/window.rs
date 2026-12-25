@@ -100,7 +100,7 @@ where
                 keyboard_layout: None,
                 state,
                 exit_on_close_request,
-                surface,
+                surface: Some(surface),
                 surface_version,
                 renderer,
                 mouse_interaction: mouse::Interaction::None,
@@ -111,6 +111,8 @@ where
                 frame_at: None,
                 preedit: None,
                 ime_state: None,
+                #[cfg(target_os = "macos")]
+                option_is_alt: false,
                 prev_dnd_destination_rectangles_count: 0,
                 viewport_version: 0,
                 redraw_requested: false,
@@ -120,6 +122,8 @@ where
                 pointer_buttons: 0,
                 resize_enabled: false,
                 visibility: crate::visibility::Visibility::default(),
+                maximize_when_shown: false,
+                restored_fullscreen: crate::visibility::X11RestoredFullscreen::None,
                 on_resize_border: false,
                 cursor_stale: false,
             },
@@ -248,7 +252,8 @@ where
     pub prev_dnd_destination_rectangles_count: usize,
     pub exit_on_close_request: bool,
     pub mouse_interaction: mouse::Interaction,
-    pub surface: C::Surface,
+    /// `None` while its graphics device is being replaced.
+    pub surface: Option<C::Surface>,
     pub surface_version: u64,
     pub renderer: P::Renderer,
     pub redraw_at: Option<Instant>,
@@ -264,6 +269,9 @@ where
     frame_at: Option<Instant>,
     preedit: Option<Preedit<P::Renderer>>,
     ime_state: Option<(Rectangle, input_method::Purpose)>,
+    /// Whether winit takes Option for Alt, and not for a part of the text.
+    #[cfg(target_os = "macos")]
+    option_is_alt: bool,
     pub(crate) redraw_requested: bool,
     /// Whether the window received input that has not been handled yet, so
     /// that a frame requested meanwhile shows input.
@@ -280,6 +288,12 @@ where
     /// Whether the platform reports that the window can be seen, and whether
     /// it has presented, which together decide whether it draws a frame.
     pub visibility: crate::visibility::Visibility,
+    /// Whether a withheld window asks for being maximized again once it is
+    /// shown.
+    pub maximize_when_shown: bool,
+    /// Saved outer position of an X11 window that opened full screen, to
+    /// restore once its first full screen ends.
+    pub(crate) restored_fullscreen: crate::visibility::X11RestoredFullscreen,
 }
 
 impl<P, C> Window<P, C>
@@ -303,6 +317,24 @@ where
 
     pub fn logical_size(&self) -> Size {
         self.state.logical_size()
+    }
+
+    /// Goes on with `compositor`, which replaces one whose device was lost.
+    /// The next frame draws the window in full.
+    pub(crate) fn replace_graphics(&mut self, compositor: &mut C) {
+        crate::recovery::discard(self.surface.take());
+        crate::recovery::discard(std::mem::replace(
+            &mut self.renderer,
+            compositor.create_renderer(),
+        ));
+
+        let size = self.state.physical_size();
+        self.surface = Some(compositor.create_surface(
+            self.raw.clone(),
+            size.width,
+            size.height,
+        ));
+        self.needs_draw = true;
     }
 
     pub fn request_redraw(&mut self, redraw_request: RedrawRequest) {
@@ -646,6 +678,8 @@ where
             self.raw.set_ime_purpose(conversion::ime_purpose(purpose));
 
             self.ime_state = Some((cursor, purpose));
+            #[cfg(target_os = "macos")]
+            self.follow_option_key();
         }
     }
 
@@ -653,9 +687,34 @@ where
         if self.ime_state.is_some() {
             self.raw.set_ime_allowed(false);
             self.ime_state = None;
+            #[cfg(target_os = "macos")]
+            self.follow_option_key();
         }
 
         self.preedit = None;
+    }
+
+    /// Has winit take Option for Alt while a terminal has the keyboard and
+    /// the layout makes it Alt there. A key then reports the text it types
+    /// without Option, and Option+E starts no accent. Everywhere else in the
+    /// window Option types its character.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn follow_option_key(&mut self) {
+        use winit::platform::macos::{OptionAsAlt, WindowExtMacOS};
+
+        let is_alt = crate::option_key::is_alt()
+            && matches!(
+                self.ime_state,
+                Some((_, input_method::Purpose::Terminal))
+            );
+        if is_alt != self.option_is_alt {
+            self.option_is_alt = is_alt;
+            self.raw.set_option_as_alt(if is_alt {
+                OptionAsAlt::Both
+            } else {
+                OptionAsAlt::None
+            });
+        }
     }
 }
 

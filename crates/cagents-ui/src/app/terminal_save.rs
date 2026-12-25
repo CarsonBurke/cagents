@@ -140,9 +140,9 @@ pub(super) fn terminal_save_notice_view(
             widget::row::with_children(retry.into_iter().chain([copy]))
                 .spacing(space::XS)
                 .align_y(Alignment::Center)
+                .wrap()
                 .into(),
         ),
-        false,
     )
 }
 
@@ -159,7 +159,7 @@ pub(super) fn complete(
 ) -> Result<(TerminalDescriptor, Option<Failure>), String> {
     if endpoint.is_remote()
         && session.transcript_path.is_none()
-        && !crate::account::login::is_sign_in(&session.launch)
+        && crate::terminal::records_output(&session.launch)
     {
         client
             .prepare_terminal_transcript(session.id, Some(reservation.pane.id))
@@ -505,11 +505,11 @@ impl Cagents {
                 {
                     return Task::none();
                 }
-                chat_ui::invalidate_copy_intent();
-                iced::clipboard::write(format!(
+                let details = format!(
                     "Terminal save failed\nPane: {card}\nTerminal: {terminal}\n{}",
                     entry.failure.error.diagnostics
-                ))
+                );
+                chat_ui::copy_saying(details, "Copied details")
             }
             Action::Retry(card, terminal) => {
                 let Some(entry) = self.terminal_save.entries.get(&card) else {

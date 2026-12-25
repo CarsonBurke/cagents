@@ -4,6 +4,7 @@
 use alloc::{string::String, vec::Vec};
 use core::{mem, ops::Range};
 
+use crate::font::Trust;
 use crate::{
     Align, Attrs, AttrsList, Cached, Ellipsize, FontSystem, Hinting, LayoutLine, LayoutRunIter,
     LineEnding, ShapeLine, Shaping, Wrap,
@@ -262,13 +263,29 @@ impl BufferLine {
                 .shape_opt
                 .take_unused()
                 .unwrap_or_else(ShapeLine::empty);
-            line.build_in_buffer_line(
-                font_system,
-                &self.text,
-                &self.attrs_list,
-                self.shaping,
-                tab_width,
-            );
+            // cagents: text the shaper panics on is drawn plainly, and
+            // failing that left blank, rather than taking the window along.
+            let mut trust = font_system.trust_in(&self.text);
+            loop {
+                let shaping = match trust {
+                    Trust::Full => self.shaping,
+                    Trust::Plain => Shaping::PLAIN,
+                    Trust::None => {
+                        line = ShapeLine::empty();
+                        break;
+                    }
+                };
+                let text = &self.text;
+                let attrs_list = &self.attrs_list;
+                let shaped = font_system.contain(|font_system| {
+                    line.build_in_buffer_line(font_system, text, attrs_list, shaping, tab_width);
+                });
+                if shaped.is_some() {
+                    break;
+                }
+                line = ShapeLine::empty();
+                trust = font_system.distrust(&self.text);
+            }
             self.shape_opt.set_used(line);
             self.layout_opt.set_unused();
         }
@@ -303,18 +320,33 @@ impl BufferLine {
                 .layout_opt
                 .take_unused()
                 .unwrap_or_else(|| Vec::with_capacity(1));
-            let shape = self.shape(font_system, tab_width);
-            shape.layout_to_buffer(
-                &mut font_system.shape_buffer,
-                font_size,
-                width_opt,
-                wrap,
-                ellipsize,
-                align,
-                &mut layout,
-                match_mono_width,
-                hinting,
-            );
+            // cagents: as in `shape`, for a panic while laying out.
+            loop {
+                let shape = self.shape(font_system, tab_width);
+                let laid_out = font_system.contain(|font_system| {
+                    shape.layout_to_buffer(
+                        &mut font_system.shape_buffer,
+                        font_size,
+                        width_opt,
+                        wrap,
+                        ellipsize,
+                        align,
+                        &mut layout,
+                        match_mono_width,
+                        hinting,
+                    );
+                });
+                if laid_out.is_some() {
+                    break;
+                }
+                layout.clear();
+                if font_system.trust_in(&self.text) == Trust::None {
+                    layout.push(LayoutLine::blank());
+                    break;
+                }
+                font_system.distrust(&self.text);
+                self.shape_opt = Cached::Empty;
+            }
             self.layout_opt.set_used(layout);
         }
         self.layout_opt.get().expect("layout not found")

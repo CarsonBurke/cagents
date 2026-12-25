@@ -820,8 +820,13 @@ pub(super) fn filtered_projects<'a>(
                         || !channels.is_empty()
                         || !cards.is_empty()
                 }
+                // One that cannot be read needs attention itself, whatever
+                // its rows do.
                 SidebarFilter::Attention => {
-                    !channels.is_empty() || !cards.is_empty() || offers_request
+                    !channels.is_empty()
+                        || !cards.is_empty()
+                        || offers_request
+                        || (project_matches && project.read_failure().is_some())
                 }
             };
             (visible || !project.operations.is_empty()).then_some(FilteredProject {
@@ -1467,35 +1472,6 @@ pub(super) fn search_label_font(weight: TitleWeight) -> cosmic::iced::Font {
         },
         ..cosmic::font::default()
     }
-}
-
-pub(crate) fn is_check_failure(value: &str) -> bool {
-    matches!(
-        value,
-        "fail"
-            | "failure"
-            | "failed"
-            | "error"
-            | "cancel"
-            | "cancelled"
-            | "canceled"
-            | "timed_out"
-            | "action_required"
-    )
-}
-
-pub(crate) fn is_check_pending(value: &str) -> bool {
-    matches!(
-        value,
-        "pending" | "queued" | "in_progress" | "waiting" | "expected"
-    )
-}
-
-pub(crate) fn is_check_success(value: &str) -> bool {
-    matches!(
-        value,
-        "pass" | "success" | "successful" | "skipping" | "skipped" | "neutral"
-    )
 }
 
 pub(super) fn toggle_membership<T: Ord + Copy>(set: &mut BTreeSet<T>, value: T) {

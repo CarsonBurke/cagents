@@ -629,14 +629,34 @@ impl Renderer {
                 Some(self.logical_identity(0)),
                 Some(&self.flow_cache),
             ),
-            Item::Paragraph(text) => paragraph(
-                settings,
-                text,
-                self.target,
-                self.find.map(|_| ""),
-                Some(self.logical_identity(0)),
-                Some(&self.flow_cache),
-            ),
+            Item::Paragraph(text) => {
+                let logical = Some(self.logical_identity(0));
+                let find = self.find.map(|_| "");
+                if text.display_formula().is_some() {
+                    let identity = selection::logical_identity(&self.item, &self.path);
+                    display_math_block(
+                        settings,
+                        text,
+                        self.target,
+                        find,
+                        logical,
+                        Some((
+                            self.reader_memory.clone(),
+                            self.reader_context.clone(),
+                            identity,
+                        )),
+                    )
+                } else {
+                    paragraph(
+                        settings,
+                        text,
+                        self.target,
+                        find,
+                        logical,
+                        Some(&self.flow_cache),
+                    )
+                }
+            }
             Item::CodeBlock {
                 language,
                 code,
@@ -802,7 +822,13 @@ impl Renderer {
         } else {
             // Not expected; columns then want about the width they all had
             // before they were measured.
-            unmeasured = vec![table_layout::Measure { line: 30, word: 12 }; columns.len()];
+            unmeasured = vec![
+                table_layout::Measure {
+                    line: 1_800,
+                    word: 720
+                };
+                columns.len()
+            ];
             &unmeasured
         };
         let widths = table_layout::Columns::new(measures, settings.text_size.0, 2.0 * padding[1]);
@@ -1303,15 +1329,262 @@ pub(super) fn paragraph(
     logical: Option<selectable_prose::Logical>,
     flow_cache: Option<&flow_layout::Cache>,
 ) -> Element<'static, Message> {
-    let shown = paragraph_text(settings, text, target, find, logical, flow_cache);
-    // Display math is set apart and centered, as on a page.
+    // Display math is centered when it fits (down to `DISPLAY_MIN_SCALE`) and
+    // scrolls horizontally when wider than that floor.
     if text.display_formula().is_some() {
-        return widget::container(shown)
-            .width(Length::Fill)
-            .center_x(Length::Fill)
-            .into();
+        return display_math_block(settings, text, target, find, logical, None);
     }
-    shown
+    paragraph_text(settings, text, target, find, logical, flow_cache)
+}
+
+fn display_math_block(
+    settings: markdown::Settings,
+    text: &markdown::Text,
+    target: Target,
+    find: Option<&str>,
+    logical: Option<selectable_prose::Logical>,
+    remember: Option<(scroll::Memory, Option<String>, u64)>,
+) -> Element<'static, Message> {
+    let room = std::rc::Rc::new(std::cell::Cell::new(f32::INFINITY));
+    let shown = selectable_prose::display_math_text(
+        text.spans(settings.style),
+        text.inlines(),
+        settings.text_size,
+        settings.style.font,
+        target,
+        find,
+        logical,
+        room.clone(),
+    );
+    let inner: Element<'static, Message> = Element::new(DisplayMathBox {
+        content: shown,
+        room: room.clone(),
+        outer: false,
+    });
+    let mut scroller = iced::widget::scrollable(inner)
+        .direction(iced::widget::scrollable::Direction::Horizontal(
+            design::scrollbar(),
+        ))
+        .width(Length::Fill);
+    let content: Element<'static, Message> = match remember {
+        Some((memory, context, identity)) => {
+            scroller = scroller.id(scroll::block_id(target, context.as_deref(), identity));
+            scroll::block(scroller, memory, context, identity, false)
+        }
+        None => scroller.into(),
+    };
+    Element::new(DisplayMathBox {
+        content,
+        room,
+        outer: true,
+    })
+}
+
+/// Outer/inner pair around a display-math horizontal `scrollable`:
+/// - `outer == true` records the column's available width into `room` before
+///   the scrollable removes the horizontal bound for its child;
+/// - `outer == false` centers formulas that fit within `room` (zero scroll
+///   travel, no bottom gutter) and reserves [`design::SCROLLBAR_GUTTER`] below
+///   over-wide formulas so the horizontal scrollbar never overlaps the math.
+struct DisplayMathBox {
+    content: Element<'static, Message>,
+    room: std::rc::Rc<std::cell::Cell<f32>>,
+    outer: bool,
+}
+
+impl DisplayMathBox {
+    fn child_layout<'a>(&self, layout: iced::advanced::Layout<'a>) -> iced::advanced::Layout<'a> {
+        layout
+            .children()
+            .next()
+            .expect("DisplayMathBox has one child")
+            .with_virtual_offset(layout.virtual_offset())
+    }
+}
+
+impl iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer> for DisplayMathBox {
+    fn size(&self) -> iced::Size<Length> {
+        if self.outer {
+            iced::Size::new(Length::Fill, Length::Shrink)
+        } else {
+            iced::Size::new(Length::Shrink, Length::Shrink)
+        }
+    }
+
+    fn tag(&self) -> iced::advanced::widget::tree::Tag {
+        iced::advanced::widget::tree::Tag::stateless()
+    }
+
+    fn state(&self) -> iced::advanced::widget::tree::State {
+        iced::advanced::widget::tree::State::None
+    }
+
+    fn children(&self) -> Vec<iced::advanced::widget::Tree> {
+        vec![iced::advanced::widget::Tree::new(&self.content)]
+    }
+
+    fn diff(&mut self, tree: &mut iced::advanced::widget::Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        renderer: &cosmic::Renderer,
+        limits: &iced::advanced::layout::Limits,
+    ) -> iced::advanced::layout::Node {
+        if self.outer {
+            self.room.set(limits.max().width);
+            let child =
+                self.content
+                    .as_widget_mut()
+                    .layout(&mut tree.children[0], renderer, limits);
+            let size = limits.resolve(Length::Fill, Length::Shrink, child.size());
+            return iced::advanced::layout::Node::with_children(size, vec![child]);
+        }
+        let child =
+            self.content
+                .as_widget_mut()
+                .layout(&mut tree.children[0], renderer, &limits.loose());
+        let available = self.room.get();
+        let size = child.size();
+        if !available.is_finite() {
+            return iced::advanced::layout::Node::with_children(size, vec![child]);
+        }
+        if size.width <= available + 0.5 {
+            let x = ((available - size.width) / 2.0).max(0.0);
+            let moved = child.move_to(iced::Point::new(x, 0.0));
+            iced::advanced::layout::Node::with_children(
+                iced::Size::new(available, size.height),
+                vec![moved],
+            )
+        } else {
+            iced::advanced::layout::Node::with_children(
+                iced::Size::new(size.width, size.height + design::SCROLLBAR_GUTTER),
+                vec![child],
+            )
+        }
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn iced::advanced::widget::Operation,
+    ) {
+        let child = self.child_layout(layout);
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], child, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        event: &iced::Event,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, Message>,
+        viewport: &iced::Rectangle,
+    ) {
+        let child = self.child_layout(layout);
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            child,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn draw(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            self.child_layout(layout),
+            cursor,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> iced::mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            self.child_layout(layout),
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &iced::Rectangle,
+        translation: iced::Vector,
+    ) -> Option<iced::advanced::overlay::Element<'b, Message, cosmic::Theme, cosmic::Renderer>>
+    {
+        let child = self.child_layout(layout);
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            child,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+
+    fn a11y_nodes(
+        &self,
+        layout: iced::advanced::Layout<'_>,
+        tree: &iced::advanced::widget::Tree,
+        cursor: iced::mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        self.content
+            .as_widget()
+            .a11y_nodes(self.child_layout(layout), &tree.children[0], cursor)
+    }
+
+    fn drag_destinations(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &cosmic::Renderer,
+        destinations: &mut iced::advanced::clipboard::DndDestinationRectangles,
+    ) {
+        self.content.as_widget().drag_destinations(
+            &tree.children[0],
+            self.child_layout(layout),
+            renderer,
+            destinations,
+        );
+    }
 }
 
 fn paragraph_text(
@@ -1322,7 +1595,8 @@ fn paragraph_text(
     logical: Option<selectable_prose::Logical>,
     flow_cache: Option<&flow_layout::Cache>,
 ) -> Element<'static, Message> {
-    if text.len() > 2048
+    if text.display_formula().is_none()
+        && text.len() > 2048
         && let Some(cache) = flow_cache
         && let Some(logical) = logical.clone()
     {
@@ -2924,5 +3198,113 @@ mod tests {
             assert_eq!(style.font.family, settings.style.font.family);
             assert_eq!(style.link_color, settings.style.link_color);
         }
+    }
+
+    /// Display math fits centered when narrow enough, shrinks gently down to
+    /// `math::DISPLAY_MIN_SCALE`, and scrolls horizontally with a bottom
+    /// scrollbar rail when wider than that floor — while keeping whole-box
+    /// selection and Find logical byte bounds on the formula box.
+    #[test]
+    fn over_wide_display_math_scrolls_horizontally_and_keeps_whole_box_find_bounds() {
+        use iced::advanced::{layout, widget::Tree};
+
+        let settings = design::markdown_settings(&cosmic::Theme::dark(), design::TEXT_TRANSCRIPT);
+        let wide_tex = r"\sum_{i=1}^{n} a_i x^i + \sum_{j=1}^{m} b_j y^j + \sum_{k=1}^{p} c_k z^k = \int_0^\infty f(t)\,dt";
+        let md = format!("$$\n{wide_tex}\n$$");
+        let content = markdown::Content::parse(&md);
+        let markdown::Item::Paragraph(text) = &content.items()[0] else {
+            panic!("expected display math paragraph");
+        };
+        let formula = text.display_formula().expect("display formula").clone();
+        let natural = formula.advance() * settings.text_size.0;
+        let target = Target {
+            card: CardId::new(),
+            generation: 0,
+        };
+        let logical = selectable_prose::Logical::new(42, 0);
+        let renderer = crate::app::tests::headless_renderer();
+
+        // Helper laying out `paragraph(...)` at `column_width` and returning
+        // (outer_size, inner_content_size, formula_child_position_x, selectable_size, logical_bounds_mid_byte).
+        let probe = |column_width: f32| {
+            let mut element = paragraph(
+                settings,
+                text,
+                target,
+                Some("int_0"),
+                Some(logical.clone()),
+                None,
+            );
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(column_width, 400.0)),
+            );
+            // DisplayMathBox(outer) -> Scrollable -> DisplayMathBox(inner) -> Selectable
+            let scroller_node = &node.children()[0];
+            let inner_node = &scroller_node.children()[0];
+            let selectable_node = &inner_node.children()[0];
+            let selectable_tree = &tree.children[0].children[0].children[0];
+            let state = selectable_tree
+                .state
+                .downcast_ref::<selectable_prose::State>();
+            let mid_byte = (wide_tex.len() / 2).max(1);
+            let mid_bounds = state
+                .logical_byte_bounds(42, mid_byte)
+                .expect("logical byte bounds inside formula");
+            (
+                node.size(),
+                inner_node.size(),
+                selectable_node.bounds().x,
+                selectable_node.size(),
+                mid_bounds,
+            )
+        };
+
+        // Regime 1: wider than natural -> centered, zero scroll travel, no bottom gutter.
+        let wide_col = natural + 120.0;
+        let (outer_w, inner_w, x_w, sel_w, bounds_w) = probe(wide_col);
+        assert!((inner_w.width - wide_col).abs() <= 0.5);
+        assert!(x_w > 40.0, "expected centered formula, got x={x_w}");
+        assert!((outer_w.height - sel_w.height).abs() <= 0.5);
+        assert!(
+            bounds_w.width > 10.0 && bounds_w.x < 1.0,
+            "mid-byte Find bounds should cover the whole formula box: {bounds_w:?}"
+        );
+
+        // Regime 2: mild overflow (85% of natural) -> scaled to fit with zero scroll travel.
+        let mild_col = natural * 0.85;
+        let (outer_m, inner_m, _x_m, sel_m, _) = probe(mild_col);
+        assert!(inner_m.width <= mild_col + 0.5);
+        assert!(sel_m.width <= mild_col + 0.5);
+        assert!((outer_m.height - sel_m.height).abs() <= 0.5);
+
+        // Regime 3: severe overflow (40% of natural) -> clamped at DISPLAY_MIN_SCALE,
+        // inner content wider than column so Scrollable scrolls horizontally, and
+        // height reserves SCROLLBAR_GUTTER below the formula.
+        let narrow_col = natural * 0.4;
+        let (outer_n, inner_n, x_n, sel_n, bounds_n) = probe(narrow_col);
+        let expected_clamped = formula.fitted_width(narrow_col, settings.text_size.0);
+        assert!(
+            inner_n.width > narrow_col + 10.0,
+            "inner={inner_n:?}, col={narrow_col}"
+        );
+        assert!(
+            (sel_n.width - expected_clamped).abs() <= 2.0,
+            "sel_n={} vs expected_clamped={expected_clamped}",
+            sel_n.width
+        );
+        assert_eq!(x_n, 0.0);
+        assert!(
+            (outer_n.height - (sel_n.height + design::SCROLLBAR_GUTTER)).abs() <= 1.0,
+            "expected SCROLLBAR_GUTTER reserved: outer={} vs sel={}",
+            outer_n.height,
+            sel_n.height
+        );
+        assert!(
+            bounds_n.x < 1.0 && (bounds_n.width - expected_clamped).abs() <= 2.0,
+            "Find bounds on over-wide formula should span whole box from x=0: {bounds_n:?}"
+        );
     }
 }

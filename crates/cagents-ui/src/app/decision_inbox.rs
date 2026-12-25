@@ -27,7 +27,7 @@ pub(super) struct State {
     /// How many waiting agents the window title last counted.
     pub(super) titled: usize,
     /// How far a [`Way`] through the agents to look at has come, until the
-    /// person goes to another pane without it.
+    /// person goes elsewhere without it; see [`Cagents::walk_goes_on`].
     pass: Option<Pass>,
 }
 
@@ -49,12 +49,6 @@ struct Pass {
 }
 
 impl State {
-    /// The focus moved to `focused`. A walk ends where the person goes
-    /// elsewhere by themselves.
-    pub(super) fn note_focus_moved(&mut self, focused: Option<CardId>) {
-        self.pass.take_if(|pass| Some(pass.card) != focused);
-    }
-
     /// The person sent something to the agent in `card`. Having dealt with
     /// that, they are led to whatever waits for them, also what they passed.
     pub(super) fn note_acted(&mut self, card: CardId) {
@@ -149,8 +143,14 @@ pub(super) struct DecisionQueue {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct ToLookAt {
     queue: DecisionQueue,
+    /// A pane of each conversation stopped by a usage limit (unread, or not
+    /// continuing by itself) and not in `queue`.
+    limited: Vec<CardId>,
+    /// A pane of each conversation with an unread run of unknown outcome and
+    /// not in `queue` or `limited`.
+    unconfirmed: Vec<CardId>,
     /// A pane of each conversation at rest that has something unread and is
-    /// not in `queue`.
+    /// not in `queue`, `limited`, or `unconfirmed`.
     unread: Vec<CardId>,
 }
 
@@ -161,6 +161,10 @@ enum Need {
     /// It waited when its connection dropped.
     Refresh,
     Failed,
+    /// A provider usage limit stops the agent until it resets.
+    Limited,
+    /// Its run ended without its provider saying how.
+    Unconfirmed,
     Unread,
 }
 
@@ -213,16 +217,17 @@ impl ToLookAt {
         self.steps().count()
     }
 
+    fn waits(&self, card: CardId) -> bool {
+        self.queue.asking.contains(&card)
+            || self
+                .queue
+                .entries
+                .iter()
+                .any(|entry| entry.cards.contains(&card))
+    }
+
     /// Each agent to look at once, for the most pressing of what it needs.
     fn steps(&self) -> impl Iterator<Item = (Need, Step<'_>)> {
-        let waits = |card: &CardId| {
-            self.queue.asking.contains(card)
-                || self
-                    .queue
-                    .entries
-                    .iter()
-                    .any(|entry| entry.cards.contains(card))
-        };
         let chats = self.queue.entries.iter().map(|entry| {
             let need = match entry.status {
                 DecisionStatus::Pending => Need::Waiting,
@@ -237,15 +242,42 @@ impl ToLookAt {
                 self.queue
                     .failed
                     .iter()
-                    .filter(move |card| !waits(card))
+                    .filter(move |&&card| !self.waits(card))
                     .map(agents(Need::Failed)),
             )
-            .chain(self.unread.iter().map(agents(Need::Unread)))
+            .chain(
+                self.limited
+                    .iter()
+                    .filter(move |&&card| !self.waits(card) && !self.queue.failed.contains(&card))
+                    .map(agents(Need::Limited)),
+            )
+            .chain(
+                self.unconfirmed
+                    .iter()
+                    .filter(move |&&card| {
+                        !self.waits(card)
+                            && !self.queue.failed.contains(&card)
+                            && !self.limited.contains(&card)
+                    })
+                    .map(agents(Need::Unconfirmed)),
+            )
+            .chain(
+                self.unread
+                    .iter()
+                    .filter(move |&&card| {
+                        !self.waits(card)
+                            && !self.queue.failed.contains(&card)
+                            && !self.limited.contains(&card)
+                            && !self.unconfirmed.contains(&card)
+                    })
+                    .map(agents(Need::Unread)),
+            )
     }
 
     /// Every agent to look at, across all workspaces: those waiting for the
-    /// user, those that failed, then those with something unread, each in
-    /// `order`, the sidebar's.
+    /// user, those that failed, those out of usage, those with an unread run
+    /// of unknown outcome, then those with something unread, each in `order`,
+    /// the sidebar's.
     fn stops(&self, order: &[CardId]) -> Vec<Stop<'_>> {
         let mut stops: Vec<_> = self
             .steps()
@@ -431,7 +463,10 @@ pub(super) fn none_waiting_notice() -> TransientNotice {
 
 /// Answers the shortcuts while there is no agent to look at.
 pub(super) fn none_to_look_at_notice() -> TransientNotice {
-    TransientNotice::success(Raised::Asked, "No agent is waiting, failed or unread")
+    TransientNotice::success(
+        Raised::Asked,
+        "No agent is waiting, failed or out of usage, has an unknown outcome or is unread",
+    )
 }
 
 /// What the command palette says beside "Next failed chat".
@@ -583,7 +618,10 @@ impl Cagents {
                     .sidebar_state
                     .card_activity(card.id)
                     .is_some_and(|activity| is_structured_decision_state(activity.state));
+            // A web page's question has its tab's and its channel's mark, but
+            // these are the agents that wait.
             if attention.waits_on_user()
+                && attention.pages == 0
                 && !answerable
                 && conversation(card).is_none_or(|session| waiting.insert(session))
             {
@@ -602,25 +640,64 @@ impl Cagents {
         }
     }
 
-    /// Every agent to look at: those of [`Self::decision_queue`], and those
+    /// Every agent to look at: those of [`Self::decision_queue`], those
+    /// stopped by a usage limit that are unread or won't continue by
+    /// themselves, those with an unread run of unknown outcome, and those
     /// with something unread.
     pub(super) fn agents_to_look_at(&self) -> ToLookAt {
-        let queue = self.decision_queue();
+        let open = self.ordered_open_current_host_cards();
+        let queue = self.decision_queue_of(&open);
         let mut told: HashSet<TerminalId> = self.waiting_conversations(&queue).collect();
         told.extend(queue.failed.iter().filter_map(|&card| self.shown_in(card)));
-        let unread = self
-            .ordered_open_current_host_cards()
-            .into_iter()
-            .filter(|card| {
-                let attention = self.sidebar_state.card_attention(card.id);
-                // Work in progress has more to say once it ends.
-                attention.unread != 0
-                    && attention.working == 0
-                    && conversation(card).is_none_or(|session| told.insert(session))
-            })
-            .map(|card| card.id)
+        let mut seen_cards: HashSet<CardId> = queue
+            .entries
+            .iter()
+            .flat_map(|entry| entry.cards.iter().copied())
+            .chain(queue.asking.iter().copied())
+            .chain(queue.failed.iter().copied())
             .collect();
-        ToLookAt { queue, unread }
+        let attention: Vec<_> = open
+            .iter()
+            .map(|&card| (card, self.sidebar_state.card_attention(card.id)))
+            .collect();
+        let mut claim = |card: &CardState| {
+            if seen_cards.contains(&card.id) {
+                return false;
+            }
+            if conversation(card).is_some_and(|session| !told.insert(session)) {
+                return false;
+            }
+            seen_cards.insert(card.id);
+            true
+        };
+        let mut limited = Vec::new();
+        let mut unconfirmed = Vec::new();
+        let mut unread = Vec::new();
+        for &(card, summary) in &attention {
+            if summary.limited != 0
+                && (summary.unread != 0 || !self.card_goes_on_after_limit(card))
+                && claim(card)
+            {
+                limited.push(card.id);
+            }
+        }
+        for &(card, summary) in &attention {
+            if summary.unconfirmed != 0 && claim(card) {
+                unconfirmed.push(card.id);
+            }
+        }
+        for &(card, summary) in &attention {
+            // Work in progress has more to say once it ends.
+            if summary.unread != 0 && summary.working == 0 && claim(card) {
+                unread.push(card.id);
+            }
+        }
+        ToLookAt {
+            queue,
+            limited,
+            unconfirmed,
+            unread,
+        }
     }
 
     /// The conversations in `queue` that wait for the user, connected or not.
@@ -636,6 +713,19 @@ impl Cagents {
     /// The conversation the pane `card` shows.
     fn shown_in(&self, card: CardId) -> Option<TerminalId> {
         self.card_state(card).and_then(conversation)
+    }
+
+    /// Whether the daemon will continue `card`'s conversation by itself once
+    /// usage returns, so reading its limit leaves nothing for the person to do.
+    fn card_goes_on_after_limit(&self, card: &CardState) -> bool {
+        if matches!(
+            self.cards.get(&card.id),
+            Some(CardRuntime::Chat(runtime)) if runtime.goes_on_after_limit()
+        ) {
+            return true;
+        }
+        self.card_device(card.id) == crate::device::DeviceKey::Primary
+            && conversation(card).is_some_and(|session| self.daemon_continues_after_limit(session))
     }
 
     fn project_decision_entry(
@@ -737,12 +827,19 @@ impl Cagents {
             } else {
                 return None;
             }
-        } else if let Some((activity, count)) = disconnected_requests {
-            (DecisionStatus::NeedsRefresh, activity, count)
-        } else if let Some(activity) = self.decision_inbox.disconnected_activity(session) {
-            (DecisionStatus::NeedsRefresh, activity, 0)
         } else {
-            return None;
+            // It waits as it did while its connection is only a moment gone.
+            let status = if cards.iter().any(|card| self.chat_reconnects_quietly(*card)) {
+                DecisionStatus::Pending
+            } else {
+                DecisionStatus::NeedsRefresh
+            };
+            if let Some((activity, count)) = disconnected_requests {
+                (status, activity, count)
+            } else {
+                let activity = self.decision_inbox.disconnected_activity(session)?;
+                (status, activity, 0)
+            }
         };
 
         let card = self.representative_decision_card(&cards, focused, any_connected)?;
@@ -941,10 +1038,70 @@ impl Cagents {
         focus
     }
 
+    /// The person chose the pane `focused`, or none. A walk ends where they go
+    /// elsewhere by themselves.
+    pub(super) fn end_walk_away_from(&mut self, focused: Option<CardId>) {
+        let ends = self
+            .decision_inbox
+            .pass
+            .as_ref()
+            .is_some_and(|pass| !self.walk_goes_on(pass.card, focused));
+        if ends {
+            self.decision_inbox.pass = None;
+        }
+    }
+
+    /// Whether a walk that last opened `walked` goes on from there while the
+    /// person is in `focused`: in that pane, or in one beside it that shows no
+    /// conversation, such as a comparison, a file or a pull request. Beside it
+    /// is in its channel, where a pane opened from it is filed also while the
+    /// window shows its workspace. For an agent in no channel, it is on the
+    /// strip with it or filed in the same view, as one that took the agent's
+    /// slot in the workspace is.
+    fn walk_goes_on(&self, walked: CardId, focused: Option<CardId>) -> bool {
+        let Some(focused) = focused else {
+            return false;
+        };
+        let open = self
+            .card_state(walked)
+            .is_some_and(|card| card.existence.is_open())
+            && !self.closes_out_of_sight(walked)
+            && !self.put_away.holds(walked);
+        if !open {
+            return false;
+        }
+        if focused == walked {
+            return true;
+        }
+        let reads = self
+            .card_state(focused)
+            .is_some_and(|card| conversation(card).is_none());
+        if !reads {
+            return false;
+        }
+        let mut channels = channels_holding(&self.durable.channels, walked).peekable();
+        if channels.peek().is_some() {
+            channels.any(|channel| channel.cards.contains(&focused))
+        } else {
+            let on_strip = |card: CardId| self.workspace.card(card).is_some();
+            let view = |card: CardId| {
+                let state = self.card_state(card)?;
+                channels_holding(&self.durable.channels, card)
+                    .next()
+                    .is_none()
+                    .then(|| self.unchanneled_card_worktree(state))
+                    .flatten()
+            };
+            (on_strip(walked) && on_strip(focused))
+                || view(walked).is_some_and(|walked| view(focused) == Some(walked))
+        }
+    }
+
     /// Goes to the next agent to look at, or the one before, in any
     /// workspace: those waiting for the user first, then those that failed,
-    /// then those with something unread. The way on turns aside to an agent
-    /// that waits and was not come by yet, and goes on from where it was
+    /// then those out of usage, then those with an unread run of unknown
+    /// outcome, then those with something unread. The way on turns aside to an
+    /// agent that waits and was not come by yet, and goes on from where it was
     /// after it. Says so when there is none to look at.
     pub(super) fn open_agent_beside(&mut self, way: Way) -> Task<Message> {
         if !self.can_navigate_for_decision() {
@@ -953,11 +1110,25 @@ impl Cagents {
         let to_look_at = self.agents_to_look_at();
         let order = self.cards_in_sidebar_order();
         let stops = to_look_at.stops(&order);
-        let focused = self.workspace.focused();
-        let here = focused.and_then(|card| stops.iter().find(|stop| stop.shows(card)));
-        // Going elsewhere takes the focus along, which ends a walk.
-        let pass = self.decision_inbox.pass.take();
-        let (from, was_aside, mut seen) = match pass.filter(|pass| Some(pass.card) == focused) {
+        // Where the person is: a pane the pointer only passed over is not it.
+        // If the pane they chose closed while the pointer was over another,
+        // they have gone nowhere since, so they are where the walk was.
+        let on_strip = |card: &CardId| self.workspace.card(*card).is_some();
+        let chosen = self.placement_anchor().filter(on_strip).or_else(|| {
+            let pass = self.decision_inbox.pass.as_ref()?;
+            Some(pass.card).filter(on_strip)
+        });
+        // The agent the walk opened may have closed since, without the focus
+        // moving.
+        let pass = self
+            .decision_inbox
+            .pass
+            .take()
+            .filter(|pass| self.walk_goes_on(pass.card, chosen));
+        // From a pane beside that agent, the way goes on as from the agent.
+        let at = pass.as_ref().map(|pass| pass.card).or(chosen);
+        let here = at.and_then(|card| stops.iter().find(|stop| stop.shows(card)));
+        let (from, was_aside, mut seen) = match pass {
             Some(pass) => {
                 let (need, card) = pass.place;
                 let place = order.iter().position(|other| *other == card);
@@ -969,15 +1140,17 @@ impl Cagents {
             Step::Chat(entry) => Some(entry.session),
             Step::Agent(&card) => self.shown_in(card),
         };
+        // One that began to wait while the person read beside it was not come
+        // by yet.
         seen.extend(
-            here.filter(|stop| stop.need == Need::Waiting)
+            here.filter(|stop| at == chosen && stop.need == Need::Waiting)
                 .and_then(conversation_at),
         );
         let beside = if was_aside {
             // The agent turned aside to is not on the way, and the way back
             // from it is to where the walk was.
             let mut others = stops.clone();
-            others.retain(|stop| focused.is_none_or(|card| !stop.shows(card)));
+            others.retain(|stop| at.is_none_or(|card| !stop.shows(card)));
             let back = usize::from(way == Way::Previous);
             let from = from.map(|(need, place)| (need, place + back));
             stop_beside(&others, from, way).or(here.copied())
@@ -1169,7 +1342,9 @@ mod tests {
     use crate::app::chat_ui::{Action as ChatAction, AnswerSubmission, Target};
     use crate::chat::client::ClientHandle;
     use crate::chat::{Choice, Field, Item, ItemContent, Phase, Request, RequestKind, Snapshot};
-    use crate::model::{BootId, CardKind, HostIncarnation, HostSessionId};
+    use crate::model::{
+        BootId, CardKind, ChannelId, HostIncarnation, HostSessionId, ProjectChannel, ProjectId,
+    };
 
     /// The chat "Next decision" opens from the pane `focused`.
     fn next_chat(app: &Cagents, focused: Option<CardId>) -> Option<TerminalId> {
@@ -1858,11 +2033,10 @@ mod tests {
         drop(app.update(Message::RunCommand(GlobalShortcut::NextDecision)));
         assert_eq!(app.workspace.focused(), Some(idle));
         assert_eq!(app.decision_inbox.titled, 0, "the title drops the count");
-        assert!(
-            app.notices
-                .recent()
-                .any(|logged| logged.notice.message == "No agent is waiting, failed or unread")
-        );
+        assert!(app.notices.recent().any(|logged| {
+            logged.notice.message
+                == "No agent is waiting, failed or out of usage, has an unknown outcome or is unread"
+        }));
     }
 
     /// The shortcuts go through every agent to look at, whatever workspace
@@ -2041,6 +2215,296 @@ mod tests {
         assert_eq!(walk(&mut app, Way::Next), last);
     }
 
+    /// Files the panes in channels of one project, the oldest first.
+    fn file_in_channels<const N: usize>(
+        app: &mut Cagents,
+        channels: [(&str, Vec<CardId>); N],
+    ) -> [ChannelId; N] {
+        let project = ProjectId::new();
+        let ids = [(); N].map(|()| ChannelId::new());
+        Arc::make_mut(&mut app.durable).channels = ids
+            .into_iter()
+            .zip(channels)
+            .zip(0..)
+            .map(|((id, (title, cards)), ordinal)| ProjectChannel {
+                title_source: Default::default(),
+                id,
+                project_id: project,
+                title: title.into(),
+                ordinal,
+                shared: true,
+                focused: cards.first().copied(),
+                cards,
+                checkout: None,
+            })
+            .collect();
+        app.sidebar_model
+            .projects
+            .push(crate::sidebar::SidebarProject::new(
+                project,
+                crate::repository::RepositoryId::new(),
+                "project".into(),
+                "/project".into(),
+                vec![crate::sidebar::SidebarWorktree::from_durable(
+                    crate::model::WorktreeId::new(),
+                    "/project".into(),
+                    Some("main".into()),
+                )],
+                Vec::new(),
+            ));
+        app.refresh_sidebar_channels();
+        ids
+    }
+
+    /// Opens a file pane from the pane `opener`, as one of a chat's edits does.
+    fn read_beside(app: &mut Cagents, opener: CardId) -> CardId {
+        let folder = PathBuf::from("/project");
+        let (file, load) =
+            app.add_repository_card(ProjectId::new(), folder.clone(), folder, Some(opener));
+        drop(load);
+        assert_eq!(app.workspace.focused(), Some(file));
+        file
+    }
+
+    /// Reading what an agent made, in panes beside it, keeps the place in the
+    /// walk, either way.
+    #[test]
+    fn the_way_goes_on_from_a_pane_read_beside_the_agent() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let titles = ["asks", "first", "second", "third", "idle"];
+        let [asks, first, second, third, idle] =
+            titles.map(|title| add_live_chat(&mut app, title).0);
+        ask(&mut app, asks);
+        for card in [first, second, third] {
+            app.sidebar_state.observe_card_update(card);
+        }
+        drop(app.focus_workspace_card(idle));
+        assert_eq!(walk(&mut app, Way::Next), asks);
+        assert_eq!(walk(&mut app, Way::Next), first);
+
+        let file = read_beside(&mut app, first);
+        assert_eq!(walk(&mut app, Way::Next), second, "from a file just opened");
+
+        let (review, opened) = app.add_pull_requests_card("/project".into());
+        drop(opened);
+        assert_eq!(app.workspace.focused(), Some(review));
+        drop(app.focus_workspace_card(second));
+        drop(app.focus_workspace_card(file));
+        assert_eq!(walk(&mut app, Way::Next), third, "there and back again");
+
+        drop(app.focus_workspace_card(review));
+        for card in [second, idle] {
+            app.sidebar_state.observe_card_update(card);
+        }
+        assert_eq!(walk(&mut app, Way::Previous), second, "and the way back");
+        drop(app.focus_workspace_card(review));
+        assert_eq!(walk(&mut app, Way::Previous), asks);
+    }
+
+    /// Closing what was read beside an agent goes back to the agent, not on to
+    /// the chat after it, which stays unread, and the walk goes on from there.
+    #[test]
+    fn the_way_goes_on_once_a_pane_beside_the_agent_closes() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let titles = ["asks", "first", "second", "third", "idle"];
+        let [asks, first, second, third, idle] =
+            titles.map(|title| add_live_chat(&mut app, title).0);
+        ask(&mut app, asks);
+        for card in [first, second, third] {
+            app.sidebar_state.observe_card_update(card);
+        }
+        drop(app.focus_workspace_card(idle));
+        assert_eq!(walk(&mut app, Way::Next), asks);
+
+        let opens: [fn(&mut Cagents, CardId) -> CardId; 2] = [read_beside, |app, _| {
+            let (review, opened) = app.add_pull_requests_card("/project".into());
+            drop(opened);
+            review
+        }];
+        for ((agent, after), open) in [(first, second), (second, third)].into_iter().zip(opens) {
+            assert_eq!(walk(&mut app, Way::Next), agent);
+            let read = open(&mut app, agent);
+            let strip: Vec<_> = app.workspace.order().collect();
+            assert!(strip.windows(3).any(|panes| panes == [agent, read, after]));
+
+            drop(app.begin_card_close(read));
+            drop(app.update(Message::CommitClose(read)));
+            assert!(!app.card_state(read).unwrap().existence.is_open());
+            assert_eq!(app.workspace.focused(), Some(agent));
+            assert!(app.sidebar_state.has_card_update(after), "still unread");
+        }
+        assert_eq!(walk(&mut app, Way::Next), third);
+    }
+
+    /// The pointer resting on another chat, where focus follows it, is not
+    /// going there: the walk goes on from the pane last chosen, also once that
+    /// pane has closed.
+    #[test]
+    fn the_way_goes_on_while_the_pointer_is_over_another_chat() {
+        let hover = |app: &mut Cagents, card| {
+            drop(app.update(Message::Viewport {
+                generation: app.workspace_view_generation,
+                event: WorkspaceViewportEvent::PointerEntered(card),
+            }));
+            assert_eq!(app.workspace.focused(), Some(card));
+        };
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.settings.focus_follows_mouse = true;
+        let titles = [
+            "asks", "first", "second", "third", "fourth", "fifth", "sixth", "idle",
+        ];
+        let [asks, first, second, third, fourth, fifth, sixth, idle] =
+            titles.map(|title| add_live_chat(&mut app, title).0);
+        ask(&mut app, asks);
+        for card in [first, second, third, fourth, fifth, sixth] {
+            app.sidebar_state.observe_card_update(card);
+        }
+        drop(app.focus_workspace_card(idle));
+        assert_eq!(walk(&mut app, Way::Next), asks);
+        assert_eq!(walk(&mut app, Way::Next), first);
+
+        hover(&mut app, idle);
+        assert_eq!(walk(&mut app, Way::Next), second, "from the agent");
+        read_beside(&mut app, second);
+        hover(&mut app, idle);
+        assert_eq!(walk(&mut app, Way::Next), third, "from a file beside it");
+        for (agent, over, next) in [(third, idle, fourth), (fourth, fourth, fifth)] {
+            let file = read_beside(&mut app, agent);
+            hover(&mut app, over);
+            drop(app.begin_card_close(file));
+            drop(app.update(Message::CommitClose(file)));
+            assert!(!app.card_state(file).unwrap().existence.is_open());
+            assert_eq!(app.workspace.focused(), Some(over));
+            assert_eq!(walk(&mut app, Way::Next), next, "after the file closed");
+        }
+
+        // A press there is going there, with one more still to come.
+        hover(&mut app, idle);
+        drop(app.update(Message::Viewport {
+            generation: app.workspace_view_generation,
+            event: WorkspaceViewportEvent::PointerFocused {
+                card: idle,
+                primary: true,
+            },
+        }));
+        assert_eq!(walk(&mut app, Way::Next), asks);
+    }
+
+    /// In no channel, a pane that took the agent's place on the strip, as it
+    /// takes its slot in the workspace, is beside it by the view it is in.
+    #[test]
+    fn the_way_goes_on_from_a_pane_that_took_the_agents_place() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let titles = ["asks", "first", "second", "idle"];
+        let [asks, first, second, idle] = titles.map(|title| add_live_chat(&mut app, title).0);
+        ask(&mut app, asks);
+        for card in [first, second] {
+            app.sidebar_state.observe_card_update(card);
+        }
+        drop(app.focus_workspace_card(idle));
+        assert_eq!(walk(&mut app, Way::Next), asks);
+        assert_eq!(walk(&mut app, Way::Next), first);
+        let agent = app.card_state(first).unwrap();
+        let folder = app.unchanneled_card_worktree(agent).unwrap().to_path_buf();
+        let (file, load) =
+            app.add_repository_card(ProjectId::new(), folder.clone(), folder, Some(first));
+        drop(load);
+        let update = app.workspace.remove_cards(&HashSet::from([first]));
+        drop(app.apply_viewport(update, true, DurableChange::None));
+        assert_eq!(app.workspace.focused(), Some(file));
+        assert_eq!(walk(&mut app, Way::Next), second);
+    }
+
+    /// Whoever starts to wait while the person reads beside an agent is next,
+    /// also that agent itself, and the walk then goes on from its place.
+    #[test]
+    fn the_way_turns_aside_from_a_pane_read_beside_the_agent() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let titles = ["asks", "first", "second", "third", "idle"];
+        let [asks, first, second, third, idle] =
+            titles.map(|title| add_live_chat(&mut app, title).0);
+        for card in [first, second, third] {
+            app.sidebar_state.observe_card_update(card);
+        }
+        drop(app.focus_workspace_card(idle));
+        assert_eq!(walk(&mut app, Way::Next), first);
+        read_beside(&mut app, first);
+        ask(&mut app, asks);
+        assert_eq!(walk(&mut app, Way::Next), asks);
+        let file = read_beside(&mut app, asks);
+        assert_eq!(walk(&mut app, Way::Next), second, "on from where it was");
+
+        drop(app.focus_workspace_card(file));
+        ask(&mut app, second);
+        assert_eq!(walk(&mut app, Way::Next), second, "it asks by now");
+        drop(app.focus_workspace_card(file));
+        assert_eq!(walk(&mut app, Way::Next), third);
+    }
+
+    /// Going to another agent ends a walk, also one just started, and so does
+    /// closing the agent it had opened.
+    #[test]
+    fn the_way_starts_over_after_another_agent_or_a_closed_one() {
+        let leaves: [fn(&mut Cagents, CardId, CardId); 3] = [
+            |app, _, idle| drop(app.focus_workspace_card(idle)),
+            |app, _, _| {
+                add_live_chat(app, "new");
+            },
+            |app, walked, _| app.put_away.restore(vec![walked]),
+        ];
+        for (at, leave) in leaves.into_iter().enumerate() {
+            let mut app = super::super::tests::context_inspector_test_app(false);
+            let titles = ["asks", "first", "second", "idle"];
+            let [asks, first, second, idle] = titles.map(|title| add_live_chat(&mut app, title).0);
+            ask(&mut app, asks);
+            for card in [first, second] {
+                app.sidebar_state.observe_card_update(card);
+            }
+            drop(app.focus_workspace_card(idle));
+            assert_eq!(walk(&mut app, Way::Next), asks);
+            assert_eq!(walk(&mut app, Way::Next), first);
+            let file = read_beside(&mut app, first);
+            leave(&mut app, first, idle);
+            drop(app.focus_workspace_card(file));
+            assert_eq!(walk(&mut app, Way::Next), asks, "after {at}");
+        }
+    }
+
+    /// Only the panes of the agent's own channel go with it.
+    #[test]
+    fn the_way_goes_on_within_a_channel_and_ends_outside_it() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let titles = ["asks", "first", "second", "third", "elsewhere"];
+        let [asks, first, second, third, elsewhere] =
+            titles.map(|title| add_live_chat(&mut app, title).0);
+        // The sidebar shows the newest channel first.
+        let [there, too, home] = file_in_channels(
+            &mut app,
+            [
+                ("There", vec![elsewhere]),
+                ("Too", vec![second, third]),
+                ("Home", vec![asks, first]),
+            ],
+        );
+        ask(&mut app, asks);
+        for card in [first, second, third] {
+            app.sidebar_state.observe_card_update(card);
+        }
+        drop(app.navigate_to_channel(home));
+        drop(app.focus_workspace_card(asks));
+        assert_eq!(walk(&mut app, Way::Next), first);
+        read_beside(&mut app, first);
+        assert_eq!(walk(&mut app, Way::Next), second);
+        assert_eq!(app.durable.active_channel, Some(too));
+
+        let file = read_beside(&mut app, second);
+        drop(app.navigate_to_channel(there));
+        assert_eq!(app.workspace.focused(), Some(elsewhere));
+        drop(app.navigate_to_channel(too));
+        drop(app.focus_workspace_card(file));
+        assert_eq!(walk(&mut app, Way::Next), asks);
+    }
+
     /// The order alone: from outside it, a way starts at its own end.
     #[test]
     fn a_way_through_the_stops_goes_around_either_end() {
@@ -2052,6 +2516,7 @@ mod tests {
                 ..DecisionQueue::default()
             },
             unread: vec![cards[1], cards[0]],
+            ..ToLookAt::default()
         };
         let stops = to_look_at.stops(&cards);
         let opened = |stop: Option<Stop<'_>>| stop.map(|stop| stop.step.cards()[0]);
@@ -2069,6 +2534,312 @@ mod tests {
         }
         assert_eq!(stop_beside(&[], None, Way::Next), None);
         assert_eq!(stop_beside(&[], None, Way::Previous), None);
+    }
+
+    /// A chat stopped by a usage limit has no failure mark once the limit
+    /// replaces it, and still needs looking at after its update is read.
+    #[test]
+    fn a_read_out_of_usage_chat_is_visited_by_agents_to_look_at() {
+        use crate::chat::unfinished::{Chat, FAILED, Fact, Reply};
+        use crate::terminal_ipc::named::{LimitWaitState, LimitWaitView};
+        use crate::workspace_widget::GlobalShortcut::NextDecision;
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let (idle, _, _) = add_live_chat(&mut app, "idle");
+        let (limited, _, limited_session) = add_live_chat(&mut app, "out-of-usage");
+        let reply = Reply {
+            chats: vec![Chat {
+                session: limited_session,
+                provider: Provider::Claude,
+                conversation: None,
+                title: None,
+                fact: Fact {
+                    kind: FAILED.into(),
+                    words: "failed".into(),
+                    unfinished: true,
+                    at_ms: Some(1),
+                    detail: None,
+                    restarted_at_ms: None,
+                    pull_request: None,
+                },
+            }],
+            ..Reply::default()
+        };
+        drop(app.update(Message::NotificationUi(
+            super::super::notification_ui::Action::Unfinished(reply),
+        )));
+        app.sidebar_state.set_card_activity(
+            limited,
+            crate::agent::Activity::new(Provider::Claude, ActivityState::Idle),
+        );
+        app.sidebar_state.set_card_limited(limited, true);
+
+        let attention = app.sidebar_state.card_attention(limited);
+        assert_eq!(attention.unread, 0);
+        assert_eq!(attention.failure(), None);
+        assert_eq!(attention.limited, 1);
+        assert!(attention.needs_attention());
+
+        let to_look_at = app.agents_to_look_at();
+        assert_eq!(to_look_at.limited, [limited]);
+        assert_eq!(to_look_at.stop_count(), 1);
+
+        drop(app.focus_workspace_card(idle));
+        drop(app.update(Message::RunCommand(NextDecision)));
+        assert_eq!(app.workspace.focused(), Some(limited));
+        assert!(app.notices.is_empty());
+
+        // A read daemon usage wait that continues by itself is skipped, so it
+        // does not sit ahead of unread chats for hours; once unread it is
+        // visited and clears when read.
+        let (usage_wait, _, usage_wait_session) = add_live_chat(&mut app, "usage-wait");
+        app.limit_waits_told(vec![LimitWaitView {
+            chat: usage_wait_session,
+            state: LimitWaitState::Waiting,
+            until_ms: None,
+            back: false,
+            own: false,
+            account: None,
+        }]);
+        let wait_attention = app.sidebar_state.card_attention(usage_wait);
+        assert_eq!(wait_attention.unread, 0);
+        assert_eq!(wait_attention.limited, 1);
+        assert_eq!(app.agents_to_look_at().limited, [limited]);
+        assert_eq!(app.agents_to_look_at().stop_count(), 1);
+
+        // A read pane whose runtime says it goes on by itself is skipped too.
+        let (pane_wait, _, _) = add_live_chat(&mut app, "pane-wait");
+        app.sidebar_state.set_card_activity(
+            pane_wait,
+            crate::agent::Activity::new(Provider::Claude, ActivityState::Idle),
+        );
+        app.sidebar_state.set_card_limited(pane_wait, true);
+        if let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&pane_wait) {
+            runtime.wait_for_usage_for_test(super::super::chat_ui::limit_wait::SaidOut::Own);
+        }
+        assert_eq!(app.agents_to_look_at().limited, [limited]);
+        assert_eq!(app.agents_to_look_at().stop_count(), 1);
+
+        // An unread daemon-waiting chat is visited until read.
+        app.sidebar_state.observe_card_update(usage_wait);
+        assert_eq!(app.agents_to_look_at().limited, [limited, usage_wait]);
+        drop(app.focus_workspace_card(idle));
+        assert_eq!(walk(&mut app, Way::Next), limited);
+        assert_eq!(walk(&mut app, Way::Next), usage_wait);
+        assert_eq!(app.agents_to_look_at().limited, [limited]);
+
+        // A read chat whose limit wait ended or is unsure needs the person to
+        // act, so it stays in the walk.
+        let (ended, _, ended_session) = add_live_chat(&mut app, "limit-ended");
+        app.sidebar_state.set_card_activity(
+            ended,
+            crate::agent::Activity::new(Provider::Claude, ActivityState::Idle),
+        );
+        app.sidebar_state.set_card_limited(ended, true);
+        app.limit_wait_told(
+            ended_session,
+            Some(LimitWaitView {
+                chat: ended_session,
+                state: LimitWaitState::Ended,
+                until_ms: None,
+                back: false,
+                own: true,
+                account: None,
+            }),
+        );
+        let (unsure, _, unsure_session) = add_live_chat(&mut app, "limit-unsure");
+        app.sidebar_state.set_card_activity(
+            unsure,
+            crate::agent::Activity::new(Provider::Claude, ActivityState::Idle),
+        );
+        app.sidebar_state.set_card_limited(unsure, true);
+        app.limit_wait_told(
+            unsure_session,
+            Some(LimitWaitView {
+                chat: unsure_session,
+                state: LimitWaitState::Unsure,
+                until_ms: None,
+                back: false,
+                own: true,
+                account: None,
+            }),
+        );
+        assert_eq!(app.agents_to_look_at().limited, [limited, ended, unsure]);
+    }
+
+    /// An interrupted run whose outcome is unknown ranks ahead of routine
+    /// finished unread chats, and is still visited without an unread entry.
+    #[test]
+    fn an_unknown_outcome_chat_ranks_ahead_of_routine_unread() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let titles = ["routine-unread", "outcome-unknown", "idle"];
+        let [routine_unread, outcome_unknown, idle] =
+            titles.map(|title| add_live_chat(&mut app, title).0);
+        for card in [routine_unread, outcome_unknown] {
+            app.sidebar_state.observe_card_update(card);
+        }
+        app.sidebar_state.set_update_concerns(BTreeMap::from([(
+            outcome_unknown,
+            crate::sidebar::UpdateConcern::Unconfirmed,
+        )]));
+
+        assert!(
+            app.sidebar_state
+                .card_attention(outcome_unknown)
+                .needs_attention()
+        );
+        assert!(
+            !app.sidebar_state
+                .card_attention(routine_unread)
+                .needs_attention()
+        );
+        let to_look_at = app.agents_to_look_at();
+        assert_eq!(to_look_at.unconfirmed, [outcome_unknown]);
+        assert_eq!(to_look_at.unread, [routine_unread]);
+        assert_eq!(to_look_at.stop_count(), 2);
+
+        // Even though routine_unread sits first in sidebar order, the unknown
+        // outcome is visited first and cleared on read before moving on.
+        drop(app.focus_workspace_card(idle));
+        assert_eq!(walk(&mut app, Way::Next), outcome_unknown);
+        assert!(!app.sidebar_state.has_card_update(outcome_unknown));
+        assert_eq!(walk(&mut app, Way::Next), routine_unread);
+        assert!(!app.sidebar_state.has_card_update(routine_unread));
+        assert!(app.notices.is_empty());
+        assert_eq!(walk(&mut app, Way::Next), routine_unread);
+        assert!(app.notices.recent().any(|logged| {
+            logged.notice.message
+                == "No agent is waiting, failed or out of usage, has an unknown outcome or is unread"
+        }));
+
+        // An unconfirmed stop with no unread entry is still visited.
+        let unconfirmed_only = CardId::new();
+        let direct = ToLookAt {
+            unconfirmed: vec![unconfirmed_only],
+            ..ToLookAt::default()
+        };
+        assert_eq!(direct.stop_count(), 1);
+        let stops = direct.stops(&[unconfirmed_only]);
+        assert_eq!(stops.len(), 1);
+        assert_eq!(stops[0].need, Need::Unconfirmed);
+        assert_eq!(stops[0].step.cards(), [unconfirmed_only].as_slice());
+    }
+
+    /// Priority ordering visits Waiting, Refresh, Failed, Limited,
+    /// Unconfirmed, then Unread, deduplicating multi-flag and mirrored cards.
+    #[test]
+    fn priority_orders_waiting_failed_limited_unconfirmed_then_unread_without_duplicates() {
+        use crate::chat::unfinished::{Chat, FAILED, Fact, Reply};
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let titles = ["unread", "unconfirmed", "limited", "failed", "asks", "idle"];
+        let chats = titles.map(|title| add_live_chat(&mut app, title));
+        let failed_session = chats[3].2;
+        let [unread, unconfirmed, limited, failed, asks, idle] = chats.map(|(card, ..)| card);
+        // Place a mirrored pane of `limited` first in sidebar order with only
+        // an unread flag, while `limited` itself carries both `limited` and
+        // `unconfirmed`: the conversation must appear once as `Limited`.
+        let (limited_mirror, _) = add_mirrored_chat(&mut app, limited);
+        Arc::make_mut(&mut app.durable).cards.arrange_within(&[
+            limited_mirror,
+            unread,
+            unconfirmed,
+            limited,
+            failed,
+            asks,
+            idle,
+        ]);
+
+        ask(&mut app, asks);
+        let reply = Reply {
+            chats: vec![Chat {
+                session: failed_session,
+                provider: Provider::Claude,
+                conversation: None,
+                title: None,
+                fact: Fact {
+                    kind: FAILED.into(),
+                    words: "failed".into(),
+                    unfinished: true,
+                    at_ms: Some(1),
+                    detail: None,
+                    restarted_at_ms: None,
+                    pull_request: None,
+                },
+            }],
+            ..Reply::default()
+        };
+        drop(app.update(Message::NotificationUi(
+            super::super::notification_ui::Action::Unfinished(reply),
+        )));
+        app.sidebar_state.set_card_activity(
+            limited,
+            crate::agent::Activity::new(Provider::Claude, ActivityState::Idle),
+        );
+        app.sidebar_state.set_card_limited(limited, true);
+        for card in [limited_mirror, unread, unconfirmed, limited] {
+            app.sidebar_state.observe_card_update(card);
+        }
+        app.sidebar_state.set_update_concerns(BTreeMap::from([
+            (unconfirmed, crate::sidebar::UpdateConcern::Unconfirmed),
+            (limited, crate::sidebar::UpdateConcern::Unconfirmed),
+        ]));
+
+        let limited_attention = app.sidebar_state.card_attention(limited);
+        assert_eq!(
+            (limited_attention.limited, limited_attention.unconfirmed),
+            (1, 1)
+        );
+        let to_look_at = app.agents_to_look_at();
+        assert_eq!(to_look_at.limited, [limited]);
+        assert_eq!(to_look_at.unconfirmed, [unconfirmed]);
+        assert_eq!(to_look_at.unread, [unread]);
+        assert_eq!(to_look_at.stop_count(), 5);
+
+        drop(app.focus_workspace_card(idle));
+        for expected in [asks, failed, limited, unconfirmed, unread, asks] {
+            assert_eq!(walk(&mut app, Way::Next), expected);
+        }
+        // Unconfirmed and unread were read during the forward walk; waiting,
+        // failed, and limited stay reachable going backwards.
+        assert_eq!(app.agents_to_look_at().stop_count(), 3);
+        for expected in [limited, failed, asks] {
+            assert_eq!(walk(&mut app, Way::Previous), expected);
+        }
+
+        // Direct stop ordering across all six needs with overlapping cards.
+        let cards = [0; 6].map(|_| CardId::new());
+        let direct = ToLookAt {
+            queue: DecisionQueue {
+                entries: vec![DecisionEntry {
+                    session: TerminalId::new(),
+                    card: cards[4],
+                    cards: vec![cards[4]],
+                    activity: ActivityState::Approval,
+                    request_count: 0,
+                    status: DecisionStatus::NeedsRefresh,
+                }],
+                asking: vec![cards[5]],
+                failed: vec![cards[3], cards[5]],
+            },
+            limited: vec![cards[2], cards[3]],
+            unconfirmed: vec![cards[1], cards[2]],
+            unread: vec![cards[0], cards[1], cards[2], cards[4]],
+        };
+        let stops = direct.stops(&cards);
+        let needs_and_cards: Vec<_> = stops
+            .iter()
+            .map(|stop| (stop.need, stop.step.cards()[0]))
+            .collect();
+        assert_eq!(
+            needs_and_cards,
+            [
+                (Need::Waiting, cards[5]),
+                (Need::Refresh, cards[4]),
+                (Need::Failed, cards[3]),
+                (Need::Limited, cards[2]),
+                (Need::Unconfirmed, cards[1]),
+                (Need::Unread, cards[0]),
+            ]
+        );
     }
 
     #[test]
@@ -2236,6 +3007,29 @@ mod tests {
         );
     }
 
+    /// A daemon that is replaced takes its chats' connections with it for a
+    /// moment. A decision goes on waiting through it, and needs a look only
+    /// once the chat isn't back.
+    #[test]
+    fn a_decision_waits_on_while_its_daemon_is_replaced() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let (card, target, _) = add_live_chat(&mut app, "asking");
+        drop(app.focus_workspace_card(card));
+        let approval = sample_request(RequestKind::Approval, "appr", "Allow Bash", "Run build");
+        publish_requests(&mut app, card, vec![approval]);
+        let handle = app.chat_runtime(target).unwrap().handle().cloned().unwrap();
+        handle.disconnect_for_test();
+        drop(app.update(Message::ChatUi(ChatAction::Wake(
+            target,
+            crate::chat::client::Wake::Disconnected("fixture: replaced".into()),
+        ))));
+        let decisions = app.sidebar_state.decisions();
+        assert_eq!((decisions.pending, decisions.needs_refresh), (1, 0));
+        app.chat_loss_shows_for_test(card);
+        let decisions = app.sidebar_state.decisions();
+        assert_eq!((decisions.pending, decisions.needs_refresh), (0, 1));
+    }
+
     #[test]
     fn disconnect_retains_needs_refresh_until_the_chat_reconnects() {
         let mut app = super::super::tests::context_inspector_test_app(false);
@@ -2314,50 +3108,20 @@ mod tests {
     #[test]
     fn ctrl_tab_and_alt_tab_return_from_the_decisions_to_where_the_person_was() {
         use crate::app::tests::KeyPress;
-        use crate::model::{ChannelId, ProjectChannel, ProjectId};
         use crate::workspace_widget::GlobalShortcut::NextDecision;
         use keyboard::Modifiers;
         use keyboard::key::Named;
         let mut app = super::super::tests::context_inspector_test_app(false);
         let titles = ["beside", "origin", "asks here", "asks there", "asks too"];
         let [beside, origin, here, there, too] = titles.map(|title| add_live_chat(&mut app, title));
-        let project = ProjectId::new();
-        let home = ChannelId::new();
-        Arc::make_mut(&mut app.durable).channels = [
-            (home, vec![beside.0, origin.0, here.0]),
-            (ChannelId::new(), vec![there.0]),
-            (ChannelId::new(), vec![too.0]),
-        ]
-        .into_iter()
-        .zip(["Home", "There", "Too"])
-        .zip(0..)
-        .map(|(((id, cards), title), ordinal)| ProjectChannel {
-            title_source: Default::default(),
-            id,
-            project_id: project,
-            title: title.into(),
-            ordinal,
-            shared: true,
-            focused: cards.first().copied(),
-            cards,
-            checkout: None,
-        })
-        .collect();
-        app.sidebar_model
-            .projects
-            .push(crate::sidebar::SidebarProject::new(
-                project,
-                crate::repository::RepositoryId::new(),
-                "project".into(),
-                "/project".into(),
-                vec![crate::sidebar::SidebarWorktree::from_durable(
-                    crate::model::WorktreeId::new(),
-                    "/project".into(),
-                    Some("main".into()),
-                )],
-                Vec::new(),
-            ));
-        app.refresh_sidebar_channels();
+        let [home, ..] = file_in_channels(
+            &mut app,
+            [
+                ("Home", vec![beside.0, origin.0, here.0]),
+                ("There", vec![there.0]),
+                ("Too", vec![too.0]),
+            ],
+        );
         drop(app.navigate_to_channel(home));
         drop(app.update(Message::FocusCard(origin.0)));
         app.capture_workspace_history();

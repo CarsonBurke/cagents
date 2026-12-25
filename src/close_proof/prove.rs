@@ -1,6 +1,6 @@
 use std::{path::Path, time::Duration};
 
-use super::{CloseProofReply, CloseProofRequest, KeptPane};
+use super::{CloseProofReply, CloseProofRequest, KeptPane, named_process};
 use crate::{
     control::ControlClient,
     model::{HostSessionProof, TerminalSession},
@@ -217,6 +217,23 @@ pub fn prove_not_hosted_with<T>(
         witnessed.borrow_mut().push((pid, start));
         true
     };
+    let closed_receipt =
+        || match crate::terminal::holder::cleanup::has_verified_closed_receipt_for_socket(
+            socket,
+            session,
+            &current.boot_id,
+            completed,
+        ) {
+            Ok(verified) => verified,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    terminal = %session.id,
+                    "could not verify terminal cleanup receipt for Close"
+                );
+                false
+            }
+        };
     let survivor = crate::upgrade::surviving_process_of_terminal(
         session,
         hosted,
@@ -225,24 +242,83 @@ pub fn prove_not_hosted_with<T>(
         proc_root,
         leave,
     );
-    if let Some(survivor) = survivor
-        .map_err(|error| {
-            tracing::warn!(%error, terminal = %session.id, "could not finish the process check for Close");
-            match error {
-                ScanError::Unreadable(processes) => {
-                    // Close anyway passes over a process only while it is the
-                    // same one, which takes knowing when it started.
-                    let can_leave = processes.iter().all(UnreadableProcess::identified);
-                    KeptPane {
-                        reason: unreadable_close_refusal(&processes, can_leave),
-                        unreadable: if can_leave { processes } else { Vec::new() },
+    let kept = match survivor {
+        Ok(None) => None,
+        Ok(Some(survivor)) => {
+            if survivor.link != crate::upgrade::SurvivorLink::Conversation && closed_receipt() {
+                // The first scan stopped on a lineage or unit match, so still
+                // rule out any live process writing this exact conversation.
+                // Pass no `hosted_elsewhere` exclusions here: `probe` uses a
+                // fresh ID so `launched_in_another_terminal` cannot observe
+                // `session`'s markers, and passing an empty exclusion list
+                // fails closed whenever any non-native conversation writer is
+                // still running.
+                if let Some(resume) = session
+                    .agent_resume_recipe()
+                    .filter(|recipe| crate::upgrade::exact_conversation(recipe).is_some())
+                {
+                    let probe = TerminalSession {
+                        id: crate::model::TerminalId::new(),
+                        launch: resume,
+                        owned_codex_listener: None,
+                        recovery_origin: None,
+                        predecessor: None,
+                        transcript_path: None,
+                        resume_hint: None,
+                        continuity: session.continuity.clone(),
+                    };
+                    match crate::upgrade::surviving_process_of_terminal(
+                        &probe,
+                        std::iter::empty(),
+                        Some(&another_chat_hosts),
+                        owner,
+                        proc_root,
+                        leave,
+                    ) {
+                        Ok(Some(conv))
+                            if conv.link == crate::upgrade::SurvivorLink::Conversation =>
+                        {
+                            Some(survivor_refusal(&conv, PANE_KEPT, "close the pane again").into())
+                        }
+                        Err(ScanError::Incomplete(_)) => Some(cannot_confirm().into()),
+                        Ok(None | Some(_)) | Err(ScanError::Unreadable(_)) => None,
                     }
+                } else {
+                    None
                 }
-                ScanError::Incomplete(_) => cannot_confirm().into(),
+            } else {
+                Some(survivor_refusal(&survivor, PANE_KEPT, "close the pane again").into())
             }
-        })?
-    {
-        return Err(survivor_refusal(&survivor, PANE_KEPT, "close the pane again").into());
+        }
+        Err(ScanError::Unreadable(processes)) => {
+            if closed_receipt() {
+                None
+            } else {
+                tracing::warn!(
+                    terminal = %session.id,
+                    unreadable = processes.len(),
+                    "could not finish the process check for Close"
+                );
+                // Close anyway passes over a process only while it is the
+                // same one, which takes knowing when it started.
+                let can_leave = processes.iter().all(UnreadableProcess::identified);
+                Some(KeptPane {
+                    reason: unreadable_close_refusal(&processes, can_leave),
+                    unreadable: if can_leave { processes } else { Vec::new() },
+                })
+            }
+        }
+        Err(error @ ScanError::Incomplete(_)) => {
+            tracing::warn!(
+                %error,
+                terminal = %session.id,
+                "could not finish the process check for Close"
+            );
+            Some(cannot_confirm().into())
+        }
+    };
+    if let Some(kept) = kept {
+        return Err(kept);
     }
     if crate::daemon::replacement_owner(socket, &current).map_err(|_| UNREACHABLE)? != owner {
         return Err(UNREACHABLE.into());
@@ -262,14 +338,6 @@ pub fn prove_not_hosted_with<T>(
 
 pub const NOTHING_STARTED: &str = "so nothing was started";
 pub const PANE_KEPT: &str = "so the pane was kept";
-
-/// "ssh-agent (PID 4242)", or "A process (PID 4242)" once it has gone.
-pub fn named_process(name: Option<&str>, pid: u32) -> String {
-    match name {
-        Some(name) => format!("{name} (PID {pid})"),
-        None => format!("A process (PID {pid})"),
-    }
-}
 
 /// Retry cannot determine whether the unreadable processes belong to the
 /// terminal. Keep their identities in diagnostics and give the user a way
@@ -351,10 +419,12 @@ pub fn unreadable_list(processes: &[UnreadableProcess]) -> String {
 
 pub fn unfinished_check_refusal() -> String {
     format!(
-        "Cagents couldn't check every running process, {NOTHING_STARTED}: this terminal may still be running. Try Retry again in a moment. If this keeps happening, leave the pane in place."
+        "Cagents couldn't check every running process, {NOTHING_STARTED}: this terminal may still be running. Try Retry in a moment. If this keeps happening, leave the pane in place."
     )
 }
 
+/// Says what a finished check found. A pane goes on showing it, so it doesn't
+/// claim that the process still runs.
 pub fn survivor_refusal(
     survivor: &crate::upgrade::SurvivingProcess,
     outcome: &str,
@@ -364,13 +434,13 @@ pub fn survivor_refusal(
     let process = named_process(survivor.name.as_deref(), survivor.pid);
     match &survivor.link {
         SurvivorLink::Lineage => format!(
-            "{process}, started by this terminal, is still running, {outcome}. Stop it, then {next}."
+            "{process}, started by this terminal, was still running when Cagents checked, {outcome}. Stop it if it hasn't exited, then {next}."
         ),
         SurvivorLink::Conversation => format!(
-            "{process} is still running this terminal's conversation, {outcome}. Stop it, then {next}."
+            "{process} was still running this terminal's conversation when Cagents checked, {outcome}. Stop it if it hasn't exited, then {next}."
         ),
         SurvivorLink::Unit(unit) => format!(
-            "{process} is running in {unit}, the systemd unit this terminal was launched in, {outcome}. If it came from this terminal, stop it, then {next}. Otherwise the pane stays until that process exits."
+            "{process} was running in {unit}, the systemd unit this terminal was launched in, when Cagents checked, {outcome}. If it came from this terminal, stop it if it hasn't exited, then {next}. Otherwise the pane stays until that process exits."
         ),
     }
 }

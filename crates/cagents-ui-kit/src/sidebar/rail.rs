@@ -158,10 +158,16 @@ impl Badges {
 
     /// A problem with the row that needs the user.
     pub fn warning() -> Self {
-        Self {
-            news: Some(News::Warning),
-            activity: None,
+        Self::default().warned(true)
+    }
+
+    /// Puts a problem with the row itself, if there is one, before any news
+    /// its rows have. Work under way keeps its own corner.
+    pub fn warned(mut self, problem: bool) -> Self {
+        if problem {
+            self.news = Some(News::Warning);
         }
+        self
     }
 }
 
@@ -395,6 +401,7 @@ pub(super) fn control<'a>(
             (false, false) => tile_style::<false, false>(),
         })
         .selected(selected)
+        .current(selected)
         .padding(0)
         .width(Length::Fixed(CELL_WIDTH))
         .height(Length::Fixed(CELL_HEIGHT))

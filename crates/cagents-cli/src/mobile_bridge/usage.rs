@@ -14,8 +14,7 @@ use cagents_mobile_api as api;
 
 use cagents::{
     account::{
-        self, Account, UsageStatus, WindowKind, observations::Entry, preferences::DefaultSelection,
-        routing, schedule,
+        self, Account, UsageStatus, observations::Entry, preferences::DefaultSelection, schedule,
     },
     agent::Provider,
     control::{ControlClient, ControlError},
@@ -230,7 +229,8 @@ fn usage(provider: Provider, entry: Option<&Entry>, now: u64) -> api::AccountUsa
     };
     let read = api::AccountUsage {
         observed_at: Some(snapshot.observed_at),
-        stale: now.saturating_sub(snapshot.observed_at) > schedule::DISPLAY_STALE_AFTER,
+        stale: now.saturating_sub(snapshot.summary_observed_at(now))
+            > schedule::DISPLAY_STALE_AFTER,
         ..unread
     };
     let detail = snapshot
@@ -256,9 +256,7 @@ fn usage(provider: Provider, entry: Option<&Entry>, now: u64) -> api::AccountUsa
         UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited => {}
     }
     let lead = snapshot.lead_window(now);
-    let limited = snapshot.limited_beyond(lead, now)
-        || (snapshot.summary_status(now) == UsageStatus::Limited
-            && lead.is_some_and(|window| window.used >= 1.0));
+    let limited = snapshot.summary_status(now) == UsageStatus::Limited;
     let (state, detail) = if limited {
         // Only a limit without a window says why in its detail.
         (
@@ -270,16 +268,10 @@ fn usage(provider: Provider, entry: Option<&Entry>, now: u64) -> api::AccountUsa
     } else {
         (api::AccountState::Ok, None)
     };
-    let back_at = match lead {
-        // A limit of its own says when that resets; an account waits for
-        // every limit it has used up.
-        Some(window) if window.kind == WindowKind::Scoped => window.reset_ms(),
-        _ => routing::back_at(snapshot, now),
-    };
     api::AccountUsage {
         state,
         detail,
-        back_at: back_at.filter(|at| limited && *at > now),
+        back_at: snapshot.back_at(now),
         windows: snapshot
             .windows
             .iter()

@@ -3,35 +3,10 @@
 use super::*;
 use crate::chat::permission_mode;
 
-/// A schedule as a person reads it, in its own timezone.
-pub(super) fn schedule_phrase(pattern: &SchedulePattern) -> String {
-    match pattern {
-        SchedulePattern::Hourly { minute } => format!("Every hour at :{minute:02}"),
-        SchedulePattern::Daily { hour, minute } => format!("Every day at {hour:02}:{minute:02}"),
-        SchedulePattern::Weekdays { hour, minute } => {
-            format!("Weekdays at {hour:02}:{minute:02}")
-        }
-        SchedulePattern::Weekly {
-            weekday,
-            hour,
-            minute,
-        } => match WEEKDAYS.get(usize::from(*weekday).wrapping_sub(1)) {
-            Some(day) => format!("Every {day} at {hour:02}:{minute:02}"),
-            None => "Invalid schedule".into(),
-        },
-        // A cron in words where it has them; the expression is the editor's.
-        SchedulePattern::Cron { .. } => pattern.expression().map_or_else(
-            |_| "Invalid schedule".into(),
-            |cron| {
-                crate::automations::schedule::cadence(&cron)
-                    .unwrap_or_else(|| format!("Cron {cron}"))
-            },
-        ),
-    }
-}
-
+/// `checkout` is the main checkout of the project `automation` runs in.
 pub(super) fn launch_description<'a>(
     automation: &'a Automation,
+    checkout: &std::path::Path,
     mut accounts: impl Iterator<Item = &'a AccountChoice>,
     calendar: &Calendar,
     now: bool,
@@ -46,7 +21,6 @@ pub(super) fn launch_description<'a>(
             }),
     };
     let agent = &definition.agent;
-    let checkout = crate::workspace_model::primary_checkout(&agent.target.repository);
     let directory = crate::ui_controls::display_path(&agent.target.directory);
     let place = if checkout == agent.target.directory {
         directory
@@ -166,16 +140,7 @@ const FACT_NAME_WIDTH: f32 = 84.0;
 /// What an agent of `provider` started with permission `mode` is said to have.
 pub fn permission_label(provider: Provider, mode: Option<&str>) -> &str {
     mode.map_or("The agent's default", |mode| {
-        match (provider, mode) {
-            // An approval policy alone leaves the sandbox to Codex's settings.
-            (Provider::Codex, "never") => "Never ask",
-            (Provider::Codex, "on-request") => "Ask when the agent requests it",
-            (Provider::Codex, "on-failure") => "Ask on failure",
-            (Provider::Codex, "untrusted") => "Ask before unknown commands",
-            (Provider::Omp, "always-ask") => "Always ask",
-            (Provider::Omp, "write") => "Allow writes",
-            _ => permission_mode::label(provider, permission_mode::meaning(provider, mode)),
-        }
+        permission_mode::spec_label(provider, mode)
     })
 }
 
@@ -200,15 +165,7 @@ pub fn permission_allows(provider: Provider, mode: Option<&str>) -> String {
             "Reads files without changing them, unless Codex's own settings allow more".to_owned()
         }
         None => format!("What {}'s own settings allow", provider.label()),
-        Some(mode) => match (provider, mode) {
-            (Provider::Codex, "never" | "on-request" | "on-failure" | "untrusted") => {
-                "What Codex's own sandbox setting allows".to_owned()
-            }
-            (Provider::Omp, "always-ask") => "Review every tool request".to_owned(),
-            (Provider::Omp, "write") => "Allow file changes; review other tool requests".to_owned(),
-            _ => permission_mode::description(provider, permission_mode::meaning(provider, mode))
-                .to_owned(),
-        },
+        Some(mode) => permission_mode::spec_description(provider, mode).to_owned(),
     }
 }
 
@@ -230,7 +187,6 @@ pub(super) fn folder_name(path: &std::path::Path) -> String {
         .into_owned()
 }
 
-/// What the header's progress says a command in flight is doing.
 /// What was read of why the system paused an automation; see
 /// [`State::pause_cause`].
 #[derive(Clone, Copy, Debug)]
@@ -257,13 +213,17 @@ pub(super) fn last_system_pause(
     })
 }
 
+/// What the header's progress says a command in flight is doing.
 pub(super) fn progress_label(pending: Pending) -> &'static str {
     match pending {
         Pending::List { .. } => "Loading automations…",
         Pending::Show { .. } => "Loading automation…",
         Pending::Reload => "Loading automation…",
         Pending::Save | Pending::Resave => "Saving automation…",
-        Pending::Mutate => "Updating automation…",
+        Pending::Mutate
+        | Pending::CheckFolder(_)
+        | Pending::SaveFolder(_)
+        | Pending::ResumeFolder(_) => "Updating automation…",
         Pending::History { .. } => "Loading run history…",
         Pending::Lifecycle { .. } => "Loading lifecycle…",
         Pending::ViewRun | Pending::RefreshRun { background: false } => "Loading run…",
@@ -290,12 +250,11 @@ pub(super) fn progress_label(pending: Pending) -> &'static str {
 /// ellipsis with its full text in a tooltip, so the views and the current
 /// page around it always keep their whole labels.
 pub(super) fn breadcrumb<'a>(
-    parents: impl IntoIterator<Item = (&'a str, Option<Action>)>,
+    parents: impl IntoIterator<Item = (Cow<'a, str>, Option<Action>)>,
     current: &'a str,
     name: Option<usize>,
     busy: bool,
 ) -> Element<'a, Action> {
-    let label = |text: &'a str| crate::ui_controls::fade_text(text);
     let mut trail = widget::row::with_capacity(5)
         .spacing(space::XXS)
         .align_y(Alignment::Center);
@@ -305,7 +264,7 @@ pub(super) fn breadcrumb<'a>(
             Some(action) => {
                 let back = format!("Back to {text}");
                 crate::interaction::tooltip(
-                    widget::button::custom(label(text))
+                    widget::button::custom(crate::ui_controls::fade_text(text))
                         .name(back.clone())
                         .class(crumb_style())
                         .padding([space::XXS, space::XS])
@@ -315,7 +274,8 @@ pub(super) fn breadcrumb<'a>(
             }
             None => {
                 let crumb = widget::container(
-                    label(text).class(cosmic::theme::Text::Custom(crate::design::muted_text)),
+                    crate::ui_controls::fade_text(text.clone())
+                        .class(cosmic::theme::Text::Custom(crate::design::muted_text)),
                 )
                 .padding([space::XXS, space::XS]);
                 if named {
@@ -336,7 +296,7 @@ pub(super) fn breadcrumb<'a>(
                 crate::design::COMPACT_ICON_SIZE,
             ));
     }
-    trail.push(label(current)).into()
+    trail.push(crate::ui_controls::fade_text(current)).into()
 }
 
 /// A trail level that leads back: quiet until hovered, as a peer view tab
@@ -595,7 +555,7 @@ pub fn schedule_description(
     zone: Option<&jiff::tz::TimeZone>,
     calendar: &Calendar,
 ) -> String {
-    let phrase = schedule_phrase(&schedule.pattern);
+    let phrase = schedule.pattern.phrase();
     if zone.is_some_and(|zone| !calendar.differs_now(zone)) {
         phrase
     } else {

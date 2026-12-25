@@ -13,6 +13,8 @@ use cagents::*;
 pub mod catalog;
 #[cfg(feature = "host")]
 pub mod device;
+#[cfg(feature = "host")]
+mod messages;
 #[cfg(feature = "ui")]
 pub mod remote;
 pub mod scan;
@@ -148,10 +150,14 @@ impl Listing {
         (listing, missing)
     }
 
-    /// Keeps in the cache what it didn't find, for a cache other listings,
-    /// of other accounts' histories, share.
+    /// Keeps in the cache what it didn't find, unless it was deleted, for a
+    /// cache other listings, of other accounts' histories, share.
     pub fn shared(mut self) -> Self {
         self.prune = false;
+        if self.candidates.is_empty() {
+            // Nothing will be read, and the last ones may have been deleted.
+            self.save();
+        }
         self
     }
 
@@ -229,21 +235,30 @@ impl Listing {
         }
     }
 
-    /// Saves what was read for the next run, once, keeping only the
-    /// transcripts this listing found: only a reading of every one knows
-    /// which are gone.
+    /// Saves what was read for the next run, once, without the transcripts
+    /// that are gone: those this listing didn't find or, where others share
+    /// the cache, those of them that were deleted.
     fn save(&mut self) {
         let Some(store) = self.store.as_deref().filter(|_| !self.saved) else {
             return;
         };
         self.saved = true;
-        let live = self.prune.then(|| {
-            self.candidates
-                .iter()
-                .map(|candidate| candidate.path.as_path())
-                .collect::<HashSet<_>>()
-        });
-        if let Err(error) = self.cache.save(store, live.as_ref()) {
+        let found: HashSet<&Path> = self
+            .candidates
+            .iter()
+            .map(|candidate| candidate.path.as_path())
+            .collect();
+        let others = if self.prune {
+            Vec::new()
+        } else {
+            self.cache.existing_beside(&found)
+        };
+        let live = found
+            .iter()
+            .copied()
+            .chain(others.iter().map(PathBuf::as_path))
+            .collect();
+        if let Err(error) = self.cache.save(store, Some(&live)) {
             tracing::warn!(%error, path = %store.display(), "Could not save the conversation catalog");
         }
     }
@@ -256,6 +271,25 @@ impl Listing {
             tracing::warn!(%error, path = %store.display(), "Could not save the conversation catalog");
         }
         self.saved = true;
+    }
+}
+
+/// Lets everything else on the computer go before this thread, on the
+/// processor and the disk.
+#[cfg(feature = "host")]
+pub fn give_way() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: both calls take only numbers, and 0 names the calling thread.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+        // IOPRIO_WHO_PROCESS, and the idle class.
+        libc::syscall(libc::SYS_ioprio_set, 1, 0, 3 << 13);
+    }
+    #[cfg(target_os = "macos")]
+    // SAFETY: it takes only numbers and applies to the calling thread. The
+    // background class also gives way on the disk.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_BACKGROUND, 0);
     }
 }
 

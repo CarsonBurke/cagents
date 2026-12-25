@@ -33,12 +33,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.cagents.mobile.client.AttentionInbox
+import dev.cagents.mobile.client.atWork
+import dev.cagents.mobile.client.inBackground
 import dev.cagents.mobile.client.problemText
+import dev.cagents.mobile.client.standingText
 import dev.cagents.mobile.protocol.Activity
+import dev.cagents.mobile.protocol.AgentStanding
 import dev.cagents.mobile.protocol.Session
 import dev.cagents.mobile.protocol.Surface as SessionSurface
 
-private val Session.waiting: Boolean get() = activity == Activity.Waiting && !exited
+internal val Session.waiting: Boolean get() = activity == Activity.Waiting && !exited
 
 /**
  * A session's row: its state's mark, its name, and beneath it only what the
@@ -65,19 +69,21 @@ internal fun SessionRow(
     val context = LocalContext.current
     val ahead = LocalClockAhead.current
     val problem = remember(session, context, now, ahead) { problemText(session, localClock(context, now + ahead)) }
-    val failure = problem?.takeIf { !waiting && session.activity != Activity.Working }
+    val failure = problem?.takeIf { !waiting && !session.atWork }
     val provider = name.besideIt(session.providerLabel)
     val detail = listOfNotNull(
         when {
             waiting -> askText(session)
             failure != null -> failure
-            else -> null
+            session.exited -> null
+            else -> standingText(session.standing, session.background)
         },
         provider?.takeIf { showProvider },
     ).joinToString(" · ").ifBlank { null }
     val spoken = listOfNotNull(
         name.text,
-        stateText(session),
+        // A limit says so itself, and until when.
+        stateText(session).takeUnless { session.standing == AgentStanding.Limited && failure != null },
         session.request?.summary?.takeIf { waiting && it.isNotBlank() },
         provider,
         if (terminal) "in a terminal" else null,
@@ -158,8 +164,8 @@ internal fun SessionRow(
 
 /**
  * A session's state by shape as well as colour: what a waiting session asks
- * by its kind's mark, a ring while it works, a dot when idle, an empty ring
- * once it has exited.
+ * by its kind's mark, a ring while it works, an hourglass while only what it
+ * left running goes on, a dot when idle, an empty ring once it has exited.
  */
 @Composable
 private fun StateMark(session: Session) {
@@ -168,6 +174,9 @@ private fun StateMark(session: Session) {
         when {
             session.waiting -> Icon(askIcon(AttentionInbox.askOf(session)), null, Modifier.size(18.dp), tint = status.attention)
             session.exited -> Box(Modifier.size(10.dp).border(1.5.dp, MaterialTheme.colorScheme.outline, CircleShape))
+            inBackground(session.activity, session.standing, session.background) ->
+                Icon(DesktopMark.Background, null, Modifier.size(18.dp), tint = status.working)
+            session.standing == AgentStanding.Limited -> ActivityMark(Activity.Idle, exited = false)
             else -> ActivityMark(session.activity, exited = false)
         }
     }

@@ -2,53 +2,18 @@
 
 use super::*;
 
-/// How wide a plan step's marker is: the check, spinner or pointer before
-/// its text, and the empty room a pending step keeps so every step's text
-/// starts at one edge.
+/// How wide a plan step's marker is: the check, spinner, pointer or quiet
+/// ring before its text, so every step's text starts at one edge.
 pub(super) const PLAN_MARKER: f32 = design::LEADING_ICON_SIZE as f32;
+
+/// The hollow ring marking a pending step, sized to match the optical weight
+/// of the check glyph inside [`PLAN_MARKER`].
+pub(super) const PENDING_RING: f32 = 10.0;
+const PENDING_STROKE: f32 = 1.5;
 
 /// A step of a plan reads in at most this many lines; past them it ends in
 /// an ellipsis, so one long step does not push the rest out of the card.
 pub(super) const PLAN_STEP_LINES: usize = 2;
-
-/// Whether `snapshot`'s plan, last changed in `snapshot.plan_turn` (falling
-/// back to `fallback_plan_turn` for older daemons, as `turn_generation` counts
-/// turns), is pinned over the conversation, and if so whether the agent is at
-/// work on its step in hand.
-///
-/// The plan is pinned through the turn that last changed it. Only that turn
-/// is at work on its step in hand: a later one may be about anything else
-/// until it changes the plan again. A finished plan is put away once a later
-/// turn starts; an unfinished one stays while the next turn runs, which may
-/// take it up again, and is put away once a turn has ended without touching
-/// it.
-pub(in crate::app::chat_ui) fn pinned_plan(
-    snapshot: &chat::Snapshot,
-    fallback_plan_turn: u64,
-) -> Option<bool> {
-    let plan = snapshot.plan.as_slice();
-    if plan.is_empty() {
-        return None;
-    }
-    let plan_turn = snapshot.plan_turn.unwrap_or(fallback_plan_turn);
-    let current = plan_turn == snapshot.turn_generation;
-    let finished = plan.iter().all(|step| step.status == chat::PlanState::Done);
-    let resumable = !finished
-        && snapshot.turn_accepted()
-        && snapshot.turn_generation.checked_sub(plan_turn) == Some(1);
-    (current || resumable).then(|| current && works_on_plan(snapshot))
-}
-
-/// Whether the agent is at work on its plan's step in hand. A turn that
-/// ended, or one waiting on the reader, leaves the step pointed at instead:
-/// a spinner there would say work goes on that doesn't.
-/// A turn kept open only by background commands is not at work on it either.
-pub(super) fn works_on_plan(snapshot: &chat::Snapshot) -> bool {
-    snapshot.busy
-        && !snapshot.waiting
-        && snapshot.requests.is_empty()
-        && !snapshot.waits_on_background_work()
-}
 
 /// What stands before a plan step's text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,8 +25,8 @@ pub(super) enum PlanMarker {
     /// The step in hand while the agent is not at work: its turn ended, or
     /// it waits on the reader.
     Pointer,
-    /// A step not yet started, which keeps the marker's room empty.
-    None,
+    /// A step not yet started: a quiet hollow ring.
+    Ring,
 }
 
 impl PlanMarker {
@@ -70,7 +35,7 @@ impl PlanMarker {
             chat::PlanState::Done => Self::Check,
             chat::PlanState::Active if working => Self::Spinner,
             chat::PlanState::Active => Self::Pointer,
-            chat::PlanState::Pending => Self::None,
+            chat::PlanState::Pending => Self::Ring,
         }
     }
 }
@@ -78,7 +43,7 @@ impl PlanMarker {
 /// The pinned plan as a card: a heading with the plan glyph and how many of
 /// its steps are done, then each step, done ones checked in the success tone
 /// and struck through, the one in hand marked by a spinner while `working`
-/// and by a pointer otherwise, and pending ones plain.
+/// and by a pointer otherwise, and pending ones marked by a quiet hollow ring.
 pub(super) fn plan_card<'a>(plan: &'a [chat::PlanStep], working: bool) -> Element<'a, Message> {
     let done = plan
         .iter()
@@ -119,7 +84,20 @@ pub(super) fn plan_card<'a>(plan: &'a [chat::PlanStep], working: bool) -> Elemen
                 crate::ui_controls::activity_spinner(PLAN_MARKER, design::accent_color)
             }
             PlanMarker::Pointer => tinted(Icon::ChevronRight, design::accent_color),
-            PlanMarker::None => widget::Space::new().into(),
+            PlanMarker::Ring => widget::container(widget::Space::new())
+                .width(PENDING_RING)
+                .height(PENDING_RING)
+                .class(cosmic::theme::Container::custom(|theme| {
+                    widget::container::Style {
+                        border: iced::Border {
+                            color: design::faint_color(theme),
+                            width: PENDING_STROKE,
+                            radius: (PENDING_RING / 2.0).into(),
+                        },
+                        ..Default::default()
+                    }
+                }))
+                .into(),
         };
         let lines = iced::advanced::text::EllipsizeHeightLimit::Lines(PLAN_STEP_LINES);
         let text: Element<'a, Message> = if entry.status == chat::PlanState::Done {
@@ -159,8 +137,7 @@ pub(super) fn plan_card<'a>(plan: &'a [chat::PlanStep], working: bool) -> Elemen
         widget::row::with_children(vec![
             // The marker sits on the step's first line, not its middle.
             widget::container(marker)
-                .width(PLAN_MARKER)
-                .height(design::LINE_BODY)
+                .center_x(PLAN_MARKER)
                 .center_y(design::LINE_BODY)
                 .into(),
             text,

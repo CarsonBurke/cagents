@@ -6,8 +6,8 @@
 //! pull requests and branches were created, pushed, edited, checked out,
 //! updated or reviewed, and when. Subagents count as the conversation. Where
 //! reading stopped is saved with what it found, so a restarted daemon reads
-//! on from there. None of it asks GitHub, runs Git or holds the host's lock
-//! while it reads.
+//! on from there. None of it asks GitHub or holds the host's lock while it
+//! reads, and all it asks Git is which of the edited files a checkout ignores.
 
 use super::{
     super::{
@@ -180,8 +180,9 @@ impl Handle {
         else {
             return;
         };
-        let touches = touches::of(found, &recipe.working_directory);
-        let (false, Some(lineage)) = (touches.is_empty(), lineage(host, session)) else {
+        let touches = touches::of(found, &recipe.working_directory, &self.0.cancellation)
+            .filter(|touches| !touches.is_empty());
+        let (Some(touches), Some(lineage)) = (touches, lineage(host, session)) else {
             return;
         };
         let live = agent_execution::live_session(host, session);
@@ -195,8 +196,7 @@ impl Handle {
             written_at_unix_ms: now_unix_ms(),
         };
         let changed = self.store(|store| {
-            let (row, taken_over) = store.keep_conversation(&conversation, running)?;
-            Ok(store.save_work(row, &BTreeMap::new(), &touches)? || taken_over)
+            store.keep_conversation_with_work(&conversation, running, &BTreeMap::new(), &touches)
         });
         if changed == Some(true) {
             self.0.holders.changed.store(true, Ordering::Release);
@@ -443,7 +443,14 @@ impl Observer {
         if reading.positions.is_empty() {
             return reading.more;
         }
-        let touches = touches::of(&reading.found, &conversation.directory);
+        let Some(touches) = touches::of(
+            &reading.found,
+            &conversation.directory,
+            &work.0.cancellation,
+        ) else {
+            // The daemon is stopping. The next one reads this again.
+            return false;
+        };
         match work.store(|store| store.save_work(*row, &reading.positions, &touches)) {
             Some(changed) => {
                 if changed {
@@ -497,11 +504,8 @@ fn keep(
         home: conversation.home.clone(),
         directory: conversation.directory.clone(),
     };
-    let (row, taken_over) = work.store(|store| {
-        let kept = store.keep_conversation(&kept, running)?;
-        store.keep_source(kept.0, &source)?;
-        Ok(kept)
-    })?;
+    let (row, taken_over) =
+        work.store(|store| store.keep_conversation_with_source(&kept, running, &source))?;
     if taken_over {
         work.0.holders.changed.store(true, Ordering::Release);
     }

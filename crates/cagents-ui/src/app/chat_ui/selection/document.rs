@@ -12,9 +12,20 @@ pub(in crate::app::chat_ui) struct Bookmark {
     pub anchor_prefix: Option<[u8; 32]>,
     pub end_prefix: Option<[u8; 32]>,
     pub document: Option<find_navigation::DocumentEpoch>,
+    /// What is selected of a conversation that is still being read.
+    pub pending: Option<PendingSelection>,
 }
 
 impl Bookmark {
+    /// What a copy takes, where anything is selected.
+    pub(super) fn range(self) -> Option<CopyRange> {
+        match self.pending {
+            Some(PendingSelection::All) => Some(CopyRange::All),
+            Some(PendingSelection::FromStart) => Some(CopyRange::FromStart(self)),
+            None => (self.anchor != self.end).then_some(CopyRange::Between(self)),
+        }
+    }
+
     pub fn changed(&self, catalog: &Catalog) -> bool {
         [
             self.anchor.zip(self.anchor_prefix),
@@ -54,7 +65,7 @@ impl Drop for Catalog {
         }
     }
 }
-const PREFIX_STRIDE: usize = 4096;
+pub(super) const PREFIX_STRIDE: usize = 4096;
 
 fn prefix_fingerprint(prefix: &[u8; 32], tail: &[u8]) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
@@ -63,14 +74,14 @@ fn prefix_fingerprint(prefix: &[u8; 32], tail: &[u8]) -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
+/// What [`Catalog::fingerprint`] gives for `byte` of the block `text`, which
+/// is read up to there.
 pub(super) fn mounted_fingerprint(text: &str, byte: usize) -> Option<[u8; 32]> {
-    if byte >= PREFIX_STRIDE {
-        return None;
-    }
-    Some(prefix_fingerprint(
-        blake3::hash(&[]).as_bytes(),
-        text.get(..byte)?.as_bytes(),
-    ))
+    let (prefix, tail) = text
+        .get(..byte)?
+        .as_bytes()
+        .split_at(byte - byte % PREFIX_STRIDE);
+    Some(prefix_fingerprint(blake3::hash(prefix).as_bytes(), tail))
 }
 
 impl Catalog {

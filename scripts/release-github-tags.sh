@@ -28,6 +28,32 @@ check_published_tag_commit() {
         || fail "the published $tag points to ${remote#* }, but the local tag points to $local_commit; fetch the tag from GitHub"
 }
 
+# The name that builds of a trust generation read their metadata by
+# (src/update/feed.rs).
+metadata_name() {
+    if (($1 == 1)); then printf 'release-metadata.json\n'; else printf 'release-metadata-%s.json\n' "$1"; fi
+}
+
+# The version in metadata FILE, or nothing.
+metadata_version() {
+    jq -r '.version // empty' "$1" 2>/dev/null || :
+}
+
+# The first of the published release TAGs, oldest first, that carries its own
+# metadata as NAME, an older generation's: builds of that one update to it. The
+# others name another release there, whose signature those builds may not trust.
+# Leaves NAME and its signature in DIRECTORY.
+first_release_leading_on() {
+    local name=$1 directory=$2 tag
+    shift 2
+    for tag; do
+        GH_HOST=github.com GH_PROMPT_DISABLED=1 gh release download "$tag" --repo "$REPOSITORY" \
+            --dir "$directory" --pattern "$name" --pattern "$name.sig" --clobber >&2 \
+            || fail "cannot download $name from the published $tag"
+        [[ $(metadata_version "$directory/$name") != "${tag#v}" ]] || { printf '%s\n' "$tag"; return; }
+    done
+}
+
 # Release sources come from this checkout's own objects: a caller's Git
 # routing or replace refs must not substitute another commit's files.
 release_source_git() (

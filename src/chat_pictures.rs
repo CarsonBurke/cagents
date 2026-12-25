@@ -7,9 +7,12 @@
 use std::path::{Component, Path};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::repository::{CancellationToken, ProcessFailureKind, RepositoryService};
+use crate::repository::{
+    CancellationToken, ProcessExecutor, ProcessFailureKind, RepositoryService,
+};
 
 /// The most a failed read's explanation takes.
 const MAX_ERROR_BYTES: usize = 16 * 1024;
@@ -26,8 +29,9 @@ pub fn names_picture(path: &str) -> bool {
     })
 }
 
-/// A picture as it is at one commit.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A picture as it is at one commit. One a device window sent is checked with
+/// [`CommittedPicture::is_valid`] before it is read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommittedPicture {
     /// The commit's full hash.
     commit: String,
@@ -55,26 +59,20 @@ pub fn committed(url: &str) -> Option<CommittedPicture> {
         _ => return None,
     }
     let commit = segments.next()?;
-    if commit.len() != 40 || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
     // The URL path decoder, as document links use it.
     let mut decoder = Url::parse("file:///").ok()?;
     decoder.set_path(&segments.collect::<Vec<_>>().join("/"));
     let decoded = decoder.to_file_path().ok()?;
     let path = decoded.to_str()?.strip_prefix('/')?;
-    let plain = !path.contains('\0')
-        && Path::new(path)
-            .components()
-            .all(|component| matches!(component, Component::Normal(_)));
-    (plain && names_picture(path)).then(|| CommittedPicture {
+    let picture = CommittedPicture {
         commit: commit.to_ascii_lowercase(),
         path: path.to_owned(),
-    })
+    };
+    picture.is_valid().then_some(picture)
 }
 
 /// Why a [`CommittedPicture`] couldn't be read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Unread {
     /// The repository doesn't hold it, or there is no repository.
     Absent,
@@ -82,6 +80,18 @@ pub enum Unread {
 }
 
 impl CommittedPicture {
+    /// Whether it names a picture inside the repository at a full commit, as
+    /// every one from [`committed`] does.
+    pub fn is_valid(&self) -> bool {
+        self.commit.len() == 40
+            && self.commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && !self.path.contains('\0')
+            && Path::new(&self.path)
+                .components()
+                .all(|component| matches!(component, Component::Normal(_)))
+            && names_picture(&self.path)
+    }
+
     /// The picture's file name.
     pub fn name(&self) -> &str {
         self.path.rsplit('/').next().unwrap_or(&self.path)
@@ -90,10 +100,25 @@ impl CommittedPicture {
     /// The picture's bytes, at most `limit` of them, from the repository
     /// `checkout` is in. Never asks a remote for what the repository lacks.
     pub fn read(&self, checkout: &Path, limit: usize) -> Result<Vec<u8>, Unread> {
+        self.read_with(
+            &RepositoryService::system("git"),
+            checkout,
+            limit,
+            &CancellationToken::default(),
+        )
+    }
+
+    /// [`Self::read`] with the Git of `service`.
+    pub fn read_with<E: ProcessExecutor>(
+        &self,
+        service: &RepositoryService<E>,
+        checkout: &Path,
+        limit: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<u8>, Unread> {
         if !checkout.is_absolute() {
             return Err(Unread::Absent);
         }
-        let service = RepositoryService::system("git");
         let command = service
             .git_read(
                 checkout,
@@ -109,7 +134,7 @@ impl CommittedPicture {
             .timeout(READ_TIMEOUT)
             .output_limits(limit, MAX_ERROR_BYTES);
         // Most addresses are of other repositories, so a failure is ordinary.
-        match service.run(&command, &CancellationToken::default()) {
+        match service.run(&command, cancellation) {
             Ok(output) if output.success => Ok(output.stdout),
             Err(failure) if failure.kind == ProcessFailureKind::OutputLimit => {
                 Err(Unread::TooLarge)

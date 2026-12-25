@@ -165,13 +165,15 @@ fn whole_application_popover_exports_current_discard_controls_and_cancel_reduces
             vec!["Cancel", "Discard"],
             "modal must not expose background controls"
         );
+        let question = format!(
+            "2 tracked paths will be restored from the index: modified-{round}, deleted-{round}"
+        );
         assert!(
             modal
                 .root()
                 .iter()
                 .chain(modal.children())
-                .any(|node| node.node().label()
-                    == Some("2 tracked paths will be restored from the index"))
+                .any(|node| node.node().label() == Some(question.as_str()))
         );
         assert_eq!(messages.len(), 1);
         let Message::Sidebar(SidebarAction::ConfirmDiscard {
@@ -1142,30 +1144,24 @@ fn pointer_and_keyboard_close_preserve_live_card_until_confirmation() {
     }
 }
 
-/// Escape keeps the terminal, even when the terminal the question opened over
-/// still has focus and captured the key.
+/// Escape keeps the terminal, whether the question drawn answers it or the
+/// window does before the question's first frame.
 #[test]
 fn escape_consumes_terminal_confirmation_without_closing_context() {
-    for captured in [false, true] {
+    for drawn in [false, true] {
         let (mut app, card, _, _) = live_app();
         request_active_close(&mut app, card);
-        let key = keyboard::Key::Named(keyboard::key::Named::Escape);
-        let _ = app.update(Message::KeyEvent {
-            event: keyboard::Event::KeyPressed {
-                key: key.clone(),
-                modified_key: key,
-                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
-                location: keyboard::Location::Standard,
-                modifiers: keyboard::Modifiers::empty(),
-                text: None,
-                repeat: false,
-            },
-            captured,
-        });
-        assert!(
-            app.terminal_close_state.intent.is_none(),
-            "captured={captured}"
-        );
+        let event = dialog_ui::tests::key_press(keyboard::key::Named::Escape);
+        if drawn {
+            let focus = app.terminal_close_focus().unwrap();
+            drop(dialog_ui::tests::press(&mut app, focus, event));
+        } else {
+            drop(app.update(Message::KeyEvent {
+                event,
+                captured: false,
+            }));
+        }
+        assert!(app.terminal_close_state.intent.is_none(), "drawn={drawn}");
         assert!(app.card_state(card).unwrap().existence.is_open());
         assert!(app.terminal_close_state.attempts.is_empty());
         assert_eq!(app.workspace.focused(), Some(card));
@@ -1325,6 +1321,7 @@ fn every_completed_degraded_github_refresh_revokes_prior_dialog_authority() {
         GitHubAvailability::UnsupportedCli,
         GitHubAvailability::Unauthenticated,
         GitHubAvailability::NotAssociated,
+        // With nothing else naming the project's repository.
         GitHubAvailability::Failed {
             detail: "offline".into(),
         },

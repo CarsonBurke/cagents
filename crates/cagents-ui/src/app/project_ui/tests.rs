@@ -186,6 +186,58 @@ fn avatar_lifetime_follows_the_last_project_and_rejects_abandoned_loads() {
     });
 }
 
+/// A device's project shows its owner's picture once the device has said whose
+/// repository it is, and keeps it when a later read fails.
+#[test]
+fn a_device_projects_owner_picture_follows_the_devices_github_read() {
+    removal_callback_test(|| {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let project = add_avatar_project(&mut app, "first");
+        let read = |app: &mut Cagents, result| {
+            drop(app.read_device_github(project, false));
+            drop(app.device_github_read(project, result));
+        };
+        let ready = || {
+            Ok(crate::repository::GitHubRead {
+                availability: avatar_availability("octocat", "first"),
+                head_repositories: vec![],
+            })
+        };
+        read(
+            &mut app,
+            Err(crate::device_service::ReaderError::TransportDrop(
+                "The device stopped answering".into(),
+            )),
+        );
+        assert!(app.project_ui.avatar_projects.is_empty());
+
+        read(&mut app, ready());
+        let owner = app.project_ui.avatar_projects[&project].clone();
+        let loaded = Action::AvatarLoaded {
+            request: avatar_request(&app, &owner).id,
+            owner,
+            image: Some(iced::advanced::image::Handle::from_rgba(
+                1,
+                1,
+                vec![0, 0, 0, 255],
+            )),
+        };
+        assert!(runs_in_device_window(&loaded));
+        drop(app.handle_project_action(loaded));
+        let shown = |app: &Cagents| app.sidebar_model.project(project).unwrap().avatar.is_some();
+        assert!(shown(&app));
+        read(&mut app, ready());
+        assert!(shown(&app));
+        read(
+            &mut app,
+            Err(crate::device_service::ReaderError::TransportDrop(
+                "The device stopped answering".into(),
+            )),
+        );
+        assert!(shown(&app));
+    });
+}
+
 #[test]
 fn avatar_failure_retries_once_per_owner_after_backoff_on_ready_refresh() {
     removal_callback_test(|| {
@@ -1214,6 +1266,658 @@ fn deleting_a_worktree_leaves_a_window_on_no_worktree_where_it_is() {
     assert!(app.work_ui.shows_candidates());
 }
 
+/// A chat with a draft in each of `directories`, all in one channel of
+/// `project`, which the window shows with the first of them in front.
+fn channel_of_chats(
+    app: &mut Cagents,
+    project: ProjectId,
+    directories: &[&Path],
+) -> (crate::model::ChannelId, CardId) {
+    let cards = directories
+        .iter()
+        .map(|directory| {
+            drop(app.new_native_chat(
+                crate::agent::Provider::Claude,
+                Some(directory.to_path_buf()),
+            ));
+            let chat = app.workspace.focused().unwrap();
+            super::super::chat_ui::tests::write(app, chat, "Draft");
+            chat
+        })
+        .collect::<Vec<_>>();
+    let id = crate::model::ChannelId::new();
+    let front = cards[0];
+    Arc::make_mut(&mut app.durable)
+        .channels
+        .push(crate::model::ProjectChannel {
+            title_source: Default::default(),
+            id,
+            project_id: project,
+            title: "Channel".into(),
+            ordinal: 0,
+            shared: false,
+            cards,
+            focused: Some(front),
+            checkout: None,
+        });
+    drop(app.select_channel(id));
+    drop(app.workspace.resize_viewport(1600.0));
+    assert_eq!(app.durable.active_channel, Some(id));
+    assert_eq!(app.workspace.focused(), Some(front));
+    (id, front)
+}
+
+/// `finished` arrives while someone types in the sidebar's search, and what
+/// they type goes on there. Going to `channel` themselves still gives the
+/// keyboard to its chat.
+fn finishes_beside_the_search(
+    app: &mut Cagents,
+    (channel, chat): (crate::model::ChannelId, CardId),
+    finished: Message,
+) {
+    let mut window = super::super::tests::Keyboard::new(app);
+    window.update(Message::FocusProjectSearch);
+    assert_eq!(window.focused(), Some(sidebar::search_focus_id()));
+    window.update(finished);
+    assert_eq!(window.app.workspace.focused(), Some(chat));
+    assert_eq!(window.focused(), Some(sidebar::search_focus_id()));
+
+    let chosen = window.app.select_channel(channel);
+    window.run(chosen);
+    assert_eq!(
+        window.focused(),
+        Some(window.app.card_keyboard_focus(chat)),
+        "the channel was chosen"
+    );
+}
+
+/// The channel in front is settled again once a worktree is gone, with the
+/// worktree's own panes taken out of it. Neither is a choice of its chat.
+#[test]
+fn a_finished_deletion_leaves_the_keyboard_where_it_is() {
+    for loses_a_pane in [false, true] {
+        let (mut app, _root, target) = removal_lsp_app();
+        let directories: &[&Path] = if loses_a_pane {
+            &[&target.repository, &target.path]
+        } else {
+            &[&target.repository]
+        };
+        let shown = channel_of_chats(&mut app, target.project, directories);
+        let capture = Box::new(app.capture_worktree_removal(&target));
+        std::fs::remove_dir(&target.path).unwrap();
+        let finished = Message::ProjectUi(Action::Deleted {
+            target,
+            capture,
+            result: Ok(Box::default()),
+        });
+        finishes_beside_the_search(&mut app, shown, finished);
+        assert_eq!(app.workspace.order().count(), 1);
+    }
+}
+
+/// A chat in front whose worktree has been deleted, the chat beside it, which
+/// takes its place, and what the window hears of the deletion.
+fn front_chat_going(app: &mut Cagents, target: Target) -> (CardId, CardId, Message) {
+    let (_, gone) = channel_of_chats(app, target.project, &[&target.path, &target.repository]);
+    let (next, deleted) = pane_going(app, target, gone);
+    (gone, next, deleted)
+}
+
+/// The pane beside `gone`, whose worktree has been deleted, and what the window
+/// hears of the deletion.
+fn pane_going(app: &mut Cagents, target: Target, gone: CardId) -> (CardId, Message) {
+    let next = app.workspace.order().find(|card| *card != gone).unwrap();
+    let capture = Box::new(app.capture_worktree_removal(&target));
+    std::fs::remove_dir(&target.path).unwrap();
+    let deleted = Message::ProjectUi(Action::Deleted {
+        target,
+        capture,
+        result: Ok(Box::default()),
+    });
+    (next, deleted)
+}
+
+/// Makes a terminal in `directory` of the chat `card`.
+fn become_terminal(app: &mut Cagents, card: CardId, directory: &Path, root: &Path) {
+    let session = fresh_terminal_session(LaunchRecipe::shell(directory.to_path_buf()).unwrap());
+    let surface = super::super::tests::unconnected_surface(root, session.id);
+    app.card_state_mut(card).unwrap().kind = CardKind::Terminal(session);
+    app.cards.insert(card, CardRuntime::Terminal(surface));
+}
+
+fn type_x(window: &mut super::super::tests::Keyboard<'_>) {
+    let (messages, heard) = window.deliver_letter("x");
+    for message in messages.into_iter().chain([heard]) {
+        window.update(message);
+    }
+}
+
+/// How often the window said that the pane being typed in is gone.
+fn told_of_lost_pane(app: &Cagents) -> usize {
+    app.notices
+        .recent()
+        .filter(|entry| {
+            entry
+                .notice
+                .message
+                .as_str()
+                .starts_with("The pane you were typing in is gone.")
+        })
+        .count()
+}
+
+/// The chat being typed in goes with its worktree. The next letters and Enter
+/// were meant for it, so they do nothing in the pane that takes its place, a
+/// chat or a terminal, until they pause. The window says so once.
+#[test]
+fn typing_ends_with_the_chat_it_was_for() {
+    use super::super::keyboard_focus::LandingEvent;
+    use super::super::tests::{KeyPress, Keyboard};
+    use keyboard::key::Named;
+
+    for terminal in [false, true] {
+        let (mut app, root, target) = removal_lsp_app();
+        // Or no terminal takes keys.
+        app.refresh_ui.focused = true;
+        let repository = target.repository.clone();
+        let (gone, next, deleted) = front_chat_going(&mut app, target);
+        let composer = app.card_keyboard_focus(gone);
+        let mut window = Keyboard::new(&mut app);
+        window.press(Named::Shift);
+        window.focus(&composer);
+        window.update(deleted);
+        assert_eq!(window.app.workspace.focused(), Some(next));
+        if terminal {
+            become_terminal(window.app, next, &repository, root.path());
+        }
+
+        let tab = window.app.card_header_widget_id(next);
+        let draft = (!terminal).then(|| window.app.chat_composer_text(next));
+        if terminal {
+            window.focus(&tab);
+        }
+        assert_eq!(window.focused(), Some(tab.clone()));
+        assert_eq!(told_of_lost_pane(window.app), 0, "nothing was typed yet");
+        // The tab has the first letter.
+        let (messages, heard) = window.deliver_letter("x");
+        assert!(matches!(heard, Message::KeyEvent { captured: true, .. }));
+        assert!(
+            messages.iter().any(|message| matches!(
+                message,
+                Message::Landing(LandingEvent::Typed(card)) if *card == next
+            )),
+            "terminal: {terminal}"
+        );
+        for message in messages.into_iter().chain([heard]) {
+            window.update(message);
+        }
+        assert_eq!(told_of_lost_pane(window.app), 1, "said before any Enter");
+        // Every key goes on with the typing, the ones that delete and paste
+        // and one held down too.
+        let control = keyboard::Modifiers::CTRL;
+        for key in [
+            KeyPress::named(Named::Enter),
+            KeyPress::named(Named::ArrowDown),
+            KeyPress::named(Named::Backspace),
+            KeyPress::named(Named::Backspace).repeat(true),
+            KeyPress::named(Named::Delete),
+            KeyPress::named(Named::Backspace).modifiers(control),
+            KeyPress::character("v").modifiers(control),
+            KeyPress::character("c").modifiers(control),
+            KeyPress::named(Named::Tab),
+            KeyPress::character(" "),
+        ] {
+            let before = window.app.landing_ends().expect("a wait");
+            window.press_key(key);
+            assert!(window.app.landing_ends().expect("a wait") > before);
+            assert_eq!(window.focused().as_ref(), Some(&tab));
+        }
+        type_x(&mut window);
+        if let Some(draft) = &draft {
+            assert_eq!(draft.as_deref(), Some("Draft"));
+            assert_eq!(&window.app.chat_composer_text(next), draft);
+        }
+        assert_eq!(window.focused(), Some(tab));
+        assert_eq!(told_of_lost_pane(window.app), 1);
+        let told = window
+            .app
+            .notices
+            .recent()
+            .find(|entry| entry.notice.message.starts_with("The pane you were typing"))
+            .expect("the window said so");
+        assert_eq!(
+            told.notice.severity,
+            crate::app::notices::NoticeSeverity::Warning
+        );
+        assert_eq!(told.expires_at, None, "it stays until it is dismissed");
+
+        let paused = window.app.pause_typing();
+        window.update(paused);
+        assert_eq!(
+            window.focused(),
+            Some(window.app.card_keyboard_focus(next)),
+            "after a pause the pane in front has the keyboard, terminal: {terminal}"
+        );
+        if let Some(draft) = draft {
+            type_x(&mut window);
+            assert_ne!(window.app.chat_composer_text(next), draft);
+        }
+    }
+}
+
+/// Going to the pane that took the place of a lost one, as from the palette,
+/// needs no pause: the pane has the keyboard at once.
+#[test]
+fn choosing_the_pane_that_replaced_a_lost_one_ends_the_wait() {
+    use super::super::tests::Keyboard;
+    use keyboard::key::Named;
+
+    let (mut app, _root, target) = removal_lsp_app();
+    let (gone, next, deleted) = front_chat_going(&mut app, target);
+    let composer = app.card_keyboard_focus(gone);
+    let mut window = Keyboard::new(&mut app);
+    window.press(Named::Shift);
+    window.focus(&composer);
+    window.update(deleted);
+    type_x(&mut window);
+    assert!(window.app.landed_on(next));
+
+    window.update(Message::FocusCard(next));
+    assert!(!window.app.landed_on(next));
+    assert_eq!(window.focused(), Some(window.app.card_keyboard_focus(next)));
+}
+
+/// A key is meant for the lost pane also where nothing has the keyboard, as
+/// after its dialog went with it. A chat takes such a key into its draft, and a
+/// terminal, which takes keys without native focus, into its shell.
+#[test]
+fn typing_for_a_lost_pane_goes_nowhere_with_the_keyboard_on_nothing() {
+    use super::super::tests::Keyboard;
+    use keyboard::key::Named;
+
+    for terminal in [false, true] {
+        let (mut app, root, target) = removal_lsp_app();
+        // Or no terminal takes keys.
+        app.refresh_ui.focused = true;
+        let repository = target.repository.clone();
+        let (_, next, deleted) = front_chat_going(&mut app, target);
+        let mut window = Keyboard::new(&mut app);
+        window.press(Named::Shift);
+        window.update(deleted);
+        if terminal {
+            become_terminal(window.app, next, &repository, root.path());
+        }
+        assert!(window.app.landed_on(next));
+        let draft = (!terminal).then(|| window.app.chat_composer_text(next));
+        // Focus on a control that isn't there leaves it on none.
+        window.run(iced::widget::operation::focus(widget::Id::unique()));
+        assert_eq!(window.focused(), None);
+        let (messages, heard) = window.deliver_letter("x");
+        assert!(
+            matches!(
+                heard,
+                Message::KeyEvent {
+                    captured: false,
+                    ..
+                }
+            ),
+            "the pane left it alone, terminal: {terminal}"
+        );
+        for message in messages.into_iter().chain([heard]) {
+            window.update(message);
+        }
+        window.press(Named::Enter);
+        if let Some(draft) = draft {
+            assert_eq!(window.app.chat_composer_text(next), draft);
+        }
+        assert!(window.app.landed_on(next));
+        assert_eq!(told_of_lost_pane(window.app), 1);
+    }
+}
+
+/// The terminal being typed in goes. A chord its shell would have had acts on
+/// the window over the chat in its place, where Ctrl+W closes a pane and Ctrl+P
+/// opens the saved commands for the Enter that follows to run. It was typed
+/// for the shell, so it does nothing here, and what follows it neither.
+#[test]
+fn a_chord_typed_for_a_lost_terminal_does_nothing_to_the_window() {
+    use super::super::tests::{KeyPress, Keyboard};
+    use keyboard::{Modifiers, key::Named};
+
+    for chord in ["w", "p", "c"] {
+        let (mut app, root, target) = removal_lsp_app();
+        let (_, gone) = channel_of_chats(
+            &mut app,
+            target.project,
+            &[&target.path, &target.repository],
+        );
+        become_terminal(&mut app, gone, &target.path, root.path());
+        let (next, deleted) = pane_going(&mut app, target, gone);
+        let draft = app.chat_composer_text(next);
+        let mut window = Keyboard::new(&mut app);
+        window.press(Named::Shift);
+        window.update(deleted);
+        assert!(window.app.landed_on(next));
+
+        window.press_key(KeyPress::character(chord).modifiers(Modifiers::CTRL));
+        assert_eq!(told_of_lost_pane(window.app), 1, "Ctrl+{chord} was typing");
+        type_x(&mut window);
+        window.press(Named::Enter);
+        assert!(window.app.landed_on(next), "Ctrl+{chord} ended no wait");
+        assert_eq!(window.app.workspace.focused(), Some(next));
+        assert!(window.app.workspace.pending_close().is_none());
+        assert!(!window.app.palette.is_open());
+        assert_eq!(window.app.chat_composer_text(next), draft);
+    }
+}
+
+/// A dialog that goes with its pane gives the keyboard back. The typing hasn't
+/// paused, so it goes to the next pane's tab and not to its draft.
+#[test]
+fn a_dialog_closing_over_a_lost_pane_leaves_the_keyboard_on_the_next_tab() {
+    use super::super::tests::Keyboard;
+    use keyboard::key::Named;
+
+    let (mut app, _root, target) = removal_lsp_app();
+    let (_, next, deleted) = front_chat_going(&mut app, target);
+    let mut window = Keyboard::new(&mut app);
+    window.press(Named::Shift);
+    window.update(Message::ResetSettings);
+    assert!(window.app.modal_is_open());
+    window.update(deleted);
+    assert_eq!(window.app.workspace.focused(), Some(next));
+    assert!(window.app.landed_on(next), "a dialog hides no loss");
+    window.press(Named::Escape);
+    assert!(!window.app.modal_is_open());
+    assert_eq!(
+        window.focused(),
+        Some(window.app.card_header_widget_id(next))
+    );
+    let draft = window.app.chat_composer_text(next);
+    type_x(&mut window);
+    assert_eq!(window.app.chat_composer_text(next), draft);
+    assert_eq!(told_of_lost_pane(window.app), 1);
+}
+
+/// A command that leads somewhere works at once and ends the wait. One for the
+/// pane was for the pane that went, and a modifier alone is no typing.
+#[test]
+fn a_command_that_leads_elsewhere_ends_the_wait() {
+    use super::super::tests::{KeyPress, Keyboard};
+    use keyboard::{Modifiers, key::Named};
+
+    let (mut app, _root, target) = removal_lsp_app();
+    let (gone, next, deleted) = front_chat_going(&mut app, target);
+    let composer = app.card_keyboard_focus(gone);
+    let mut window = Keyboard::new(&mut app);
+    window.press(Named::Shift);
+    window.focus(&composer);
+    window.update(deleted);
+    let before = window.app.landing_ends().expect("a wait");
+    window.press(Named::Control);
+    assert_eq!(window.app.landing_ends(), Some(before));
+    assert_eq!(told_of_lost_pane(window.app), 0);
+
+    let inspector = window.app.pane_inspectors.is_open(next);
+    window.press_key(KeyPress::character("i").modifiers(Modifiers::ALT));
+    assert_eq!(window.app.pane_inspectors.is_open(next), inspector);
+    assert!(window.app.landed_on(next));
+    assert_eq!(told_of_lost_pane(window.app), 1);
+
+    window.press_key(KeyPress::character("w").modifiers(Modifiers::CTRL));
+    assert!(
+        window.app.landed_on(next),
+        "it closes the lost pane or none"
+    );
+    assert!(window.app.workspace.pending_close().is_none());
+
+    window.press_key(
+        KeyPress::character("p")
+            .modified("P")
+            .modifiers(Modifiers::CTRL | Modifiers::SHIFT),
+    );
+    assert!(window.app.palette.is_open());
+    assert!(!window.app.landed_on(next));
+
+    // The tab only had the keyboard for the wait.
+    window.press(Named::Escape);
+    assert!(!window.app.palette.is_open());
+    let composer = card_control_id(next, "chat-composer");
+    assert_eq!(window.focused(), Some(composer));
+}
+
+/// A press in the pane that took a lost one's place says that the typing is
+/// for it now.
+#[test]
+fn a_press_in_the_pane_that_replaced_a_lost_one_ends_the_wait() {
+    use super::super::tests::Keyboard;
+    use keyboard::key::Named;
+
+    let (mut app, _root, target) = removal_lsp_app();
+    let (_, next, deleted) = front_chat_going(&mut app, target);
+    let mut window = Keyboard::new(&mut app);
+    window.press(Named::Shift);
+    window.update(deleted);
+    assert!(window.app.landed_on(next));
+    let composer = card_control_id(next, "chat-composer");
+    window.click(&composer);
+    assert!(!window.app.landed_on(next));
+    assert_eq!(window.focused(), Some(composer));
+}
+
+/// So does a press anywhere else. The keyboard goes where the press put it, or
+/// else to the pane in front at once.
+#[test]
+fn a_press_elsewhere_ends_the_wait_for_a_lost_pane() {
+    use super::super::keyboard_focus::LandingEvent;
+    use super::super::tests::Keyboard;
+    use keyboard::key::Named;
+
+    for on_search in [true, false] {
+        let (mut app, _root, target) = removal_lsp_app();
+        let (gone, next, deleted) = front_chat_going(&mut app, target);
+        let composer = app.card_keyboard_focus(gone);
+        let mut window = Keyboard::new(&mut app);
+        window.update(Message::FocusProjectSearch);
+        window.focus(&composer);
+        window.press(Named::Shift);
+        window.update(deleted);
+        assert!(window.app.landed_on(next));
+        let expected = if on_search {
+            window.click(&sidebar::search_focus_id());
+            sidebar::search_focus_id()
+        } else {
+            window.update(Message::Landing(LandingEvent::Pressed));
+            window.app.card_keyboard_focus(next)
+        };
+        assert!(!window.app.has_landing(), "on the search: {on_search}");
+        assert_eq!(window.focused(), Some(expected));
+        type_x(&mut window);
+        assert_eq!(told_of_lost_pane(window.app), 0);
+    }
+}
+
+/// Nothing typed in the sidebar was for the pane that went, so there is
+/// nothing to wait for.
+#[test]
+fn a_pane_lost_while_the_sidebar_has_the_keyboard_starts_no_wait() {
+    let (mut app, _root, target) = removal_lsp_app();
+    let (_, next, deleted) = front_chat_going(&mut app, target);
+    let mut window = super::super::tests::Keyboard::new(&mut app);
+    window.update(Message::FocusProjectSearch);
+    window.update(deleted);
+    assert_eq!(window.app.workspace.focused(), Some(next));
+    assert_eq!(window.focused(), Some(sidebar::search_focus_id()));
+    assert!(!window.app.landed_on(next));
+    type_x(&mut window);
+    assert_eq!(told_of_lost_pane(window.app), 0);
+}
+
+/// Retry sharing goes with its notice once sharing works, and the pane in
+/// front has the keyboard then.
+#[test]
+fn sharing_that_works_again_hands_the_keyboard_to_the_pane() {
+    use super::super::shared_views::CheckoutRefusal;
+    let (mut app, _root, target) = removal_lsp_app();
+    let (id, chat) = channel_of_chats(&mut app, target.project, &[&target.path]);
+    for channel in &mut Arc::make_mut(&mut app.durable).channels {
+        channel.checkout = (channel.id == id).then(|| target.path.clone());
+    }
+    let scope = crate::workspace_model::views::Scope::Channel(id);
+    app.shared_views.refuse_saved_checkout(
+        scope.clone(),
+        false,
+        CheckoutRefusal::Failed {
+            error: "the daemon didn't answer".into(),
+            present: true,
+        },
+    );
+    let mut window = super::super::tests::Keyboard::new(&mut app);
+    window.focus(&widget::Id::new("missing-checkout.retry-sharing"));
+    window
+        .app
+        .shared_views
+        .refused_saved_checkouts
+        .remove(&scope);
+    assert_eq!(window.app.missing_checkout(id), None);
+    assert_eq!(window.focused(), Some(window.app.card_keyboard_focus(chat)));
+}
+
+/// Each way another window or the daemon takes away the channel in front.
+#[test]
+fn a_channel_removed_elsewhere_leaves_the_keyboard_where_it_is() {
+    use super::super::channel_ui::Removal;
+    type Change = fn(&mut Cagents, crate::model::ChannelId) -> Task<Message>;
+
+    let ways: [(&str, Change); 3] = [
+        ("its project was closed", |app, channel| {
+            app.delete_project_channels(vec![channel])
+        }),
+        ("it was empty in another window", |app, channel| {
+            app.retire_peer_channel(channel, Vec::new(), Removal::Unused)
+        }),
+        ("it became internal", |app, id| {
+            app.workspace_model
+                .channels
+                .push(crate::workspace_model::ModelChannel {
+                    id,
+                    repository: "/repo".into(),
+                    title: "Channel".into(),
+                    title_source: Default::default(),
+                    ordinal: 0,
+                    checkout: None,
+                    internal: true,
+                    agent_title: None,
+                });
+            app.leave_internal_channel()
+        }),
+    ];
+    for (way, change) in ways {
+        let (mut app, _root, target) = removal_lsp_app();
+        let directories: &[&Path] = &[&target.repository];
+        channel_of_chats(&mut app, target.project, directories);
+        let (shown, chat) = channel_of_chats(&mut app, target.project, directories);
+        // Started in the first channel, it is only in the second.
+        for channel in &mut Arc::make_mut(&mut app.durable).channels {
+            channel
+                .cards
+                .retain(|card| channel.id == shown || *card != chat);
+        }
+        let mut window = super::super::tests::Keyboard::new(&mut app);
+        window.update(Message::FocusProjectSearch);
+        let changed = change(window.app, shown);
+        window.run_operations(changed);
+        assert_ne!(window.app.durable.active_channel, Some(shown), "{way}");
+        assert_eq!(window.focused(), Some(sidebar::search_focus_id()), "{way}");
+    }
+}
+
+/// Nobody asked for the pane in front, and it is out of view. Scrolled to, it
+/// takes the keyboard if nothing else has it by then.
+#[test]
+fn a_pane_out_of_view_takes_only_a_keyboard_that_is_free() {
+    for held in [true, false] {
+        let (mut app, _root, target) = removal_lsp_app();
+        let directories: [&Path; 8] = [&target.repository; 8];
+        let (channel, _) = channel_of_chats(&mut app, target.project, &directories);
+        let far = app.workspace.order().next().unwrap();
+        let last = app.workspace.order().last().unwrap();
+        drop(app.focus_workspace_card(last));
+        let scrolled = app.workspace.camera().target();
+        assert!(scrolled > 0.0);
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.active_channel = None;
+        durable.channels[0].focused = Some(far);
+        app.channel_offsets.insert(channel, scrolled);
+        let shown = app.unasked(|app| app.select_channel(channel));
+        assert_eq!(app.workspace.focused(), Some(far));
+        let in_view = |app: &Cagents| {
+            app.workspace
+                .visibility(far)
+                .is_some_and(VisibilityClass::is_mounted)
+        };
+        assert!(!in_view(&app));
+
+        let mut window = super::super::tests::Keyboard::new(&mut app);
+        window.run(shown);
+        if held {
+            window.update(Message::FocusProjectSearch);
+        }
+        let place = window.app.workspace.card_geometry(far).unwrap();
+        let scrolled = window.app.workspace.native_scroll(place.start, 1600.0);
+        let scrolled = window
+            .app
+            .apply_viewport(scrolled, false, DurableChange::None);
+        assert!(in_view(window.app));
+        window.run(scrolled);
+        let expected = if held {
+            sidebar::search_focus_id()
+        } else {
+            window.app.card_header_widget_id(far)
+        };
+        assert_eq!(window.focused(), Some(expected), "held: {held}");
+    }
+}
+
+/// Settling the channel in front again changes nothing on screen, and gives
+/// its chat a keyboard that nothing has.
+#[test]
+fn a_channel_settled_again_takes_a_keyboard_that_is_free() {
+    let (mut app, _root, target) = removal_lsp_app();
+    let (channel, chat) = channel_of_chats(&mut app, target.project, &[&target.repository]);
+    let mut window = super::super::tests::Keyboard::new(&mut app);
+    assert_eq!(window.focused(), None);
+    let settled = window.app.unasked(|app| app.select_channel(channel));
+    window.run(settled);
+    assert_eq!(window.focused(), Some(window.app.card_keyboard_focus(chat)));
+}
+
+#[test]
+fn a_project_read_in_the_background_leaves_the_keyboard_where_it_is() {
+    let directory = tempfile::tempdir().unwrap();
+    let checkout = directory.path().canonicalize().unwrap();
+    git(&checkout, &["init", "-b", "main"]);
+    git(&checkout, &["commit", "--allow-empty", "-m", "initial"]);
+    let loaded =
+        super::super::load_repository(&checkout, None, CancellationToken::default()).unwrap();
+    let project = loaded.project.id;
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let read = |app: &mut Cagents, generation| {
+        app.repository_load.generations.insert(project, generation);
+        Message::RepositoryLoaded {
+            open_cards: false,
+            project_id: project,
+            generation,
+            result: Ok(Box::new(loaded.clone())),
+        }
+    };
+    let first = read(&mut app, 0);
+    drop(app.update(first));
+    let shown = channel_of_chats(&mut app, project, &[&checkout]);
+    let again = read(&mut app, 1);
+    finishes_beside_the_search(&mut app, shown, again);
+}
+
 #[test]
 fn deleting_a_worktree_recovers_its_unsent_chat_in_the_surviving_checkout() {
     let (mut app, _root, target) = removal_lsp_app();
@@ -1360,9 +2064,10 @@ fn worktree_removal_callback_retires_only_original_documents_and_preserves_same_
         assert!(!app.cards.contains_key(&empty));
         assert_eq!(app.lsp_document(original), None);
         assert!(
-            app.card_state(original).unwrap().existence.is_open(),
-            "the original loaded buffer remains recoverable"
+            !app.card_state(original).unwrap().existence.is_open(),
+            "unchanged clean captured editor is retired"
         );
+        assert!(!app.cards.contains_key(&original));
         assert_eq!(app.lsp_ui.manager.status(new_doc), LspStatus::Starting);
         assert_eq!(app.lsp_document(successor), Some(new_doc));
         let current = app.card_state(successor).unwrap();
@@ -1399,6 +2104,86 @@ fn worktree_removal_callback_retains_dirty_buffer_but_clears_original_language_s
         assert!(runtime.is_dirty());
         assert_eq!(runtime.editor_text().as_deref(), Some("unsaved\n"));
         assert_eq!(runtime.lsp_document(), None);
+    });
+}
+
+/// The question says what becomes of an editor's unsaved work, and deleting the
+/// worktree does that.
+#[test]
+fn a_worktree_deletion_says_where_unsaved_work_stays() {
+    use crate::repository_widget::RepositoryRuntime;
+
+    removal_callback_test(|| {
+        for (in_channel, unfinished_save, said) in [
+            (
+                true,
+                false,
+                "Unsaved edits stay in their open editors, but their files are deleted.",
+            ),
+            (
+                true,
+                true,
+                "An editor whose save didn't finish stays open, but its file is deleted.",
+            ),
+            (
+                false,
+                false,
+                "An editor outside any channel has unsaved work, which may be hard to find afterwards. Save it first.",
+            ),
+        ] {
+            let (mut app, _root, target) = removal_lsp_app();
+            let card = removal_pane(&mut app, &target, true, "main.rs");
+            if unfinished_save {
+                let Some(CardRuntime::Repository(runtime)) = app.cards.get_mut(&card) else {
+                    unreachable!("the fixture's editor")
+                };
+                let descriptor = runtime.descriptor.clone();
+                **runtime = RepositoryRuntime::clean_post_persist_warning_fixture(card);
+                runtime.descriptor = descriptor;
+            }
+            let channel = ChannelId::new();
+            if in_channel {
+                let durable = Arc::make_mut(&mut app.durable);
+                durable.card_scopes.remove(&card);
+                durable.channels.push(crate::model::ProjectChannel {
+                    title_source: Default::default(),
+                    id: channel,
+                    project_id: target.project,
+                    title: "Feature".into(),
+                    ordinal: 0,
+                    shared: false,
+                    cards: vec![card],
+                    focused: Some(card),
+                    checkout: None,
+                });
+            }
+            let worktree = target.worktree.unwrap();
+            app.project_ui
+                .answer_deletion_check(worktree, Answer::clean());
+            let costs = app
+                .worktree_deletion_costs(
+                    &[(worktree, target.path.as_path())],
+                    worktree_deletion::Telling::Listed,
+                )
+                .unwrap();
+            assert_eq!(costs.lost, [said]);
+
+            let capture = app.capture_worktree_removal(&target);
+            drop(app.update(Message::ProjectUi(Action::Deleted {
+                target,
+                capture: Box::new(capture),
+                result: Ok(Box::default()),
+            })));
+            assert!(app.card_state(card).unwrap().existence.is_open(), "{said}");
+            assert!(app.editor_holds_unsaved_work(card), "{said}");
+            assert_eq!(
+                app.durable
+                    .channels
+                    .iter()
+                    .any(|row| row.id == channel && row.cards.contains(&card)),
+                in_channel
+            );
+        }
     });
 }
 
@@ -1564,6 +2349,51 @@ pub(in crate::app) fn deletable_app(
     (app, directory, project)
 }
 
+/// A chat that has yet to start would otherwise hold its worktree's deletion
+/// until its turn came, and then run in the folder being emptied.
+#[tokio::test]
+async fn deleting_a_worktree_gives_up_a_chat_that_has_yet_to_start_in_it() {
+    let _busy = super::super::chat_ui::take_every_slot_for_test();
+    let repository = PathBuf::from("/repo/.git");
+    let primary = SidebarWorktree::from_durable(WorktreeId::new(), "/repo".into(), None);
+    let linked = SidebarWorktree::from_durable(WorktreeId::new(), "/repo/linked".into(), None);
+    let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
+    let target = app.project_target(project, Some(linked.id)).unwrap();
+    let session = crate::chat::fresh_session(
+        crate::agent::Provider::Claude,
+        TerminalId::new(),
+        "/repo/linked".into(),
+        &crate::account::Account::system(crate::agent::Provider::Claude),
+    )
+    .unwrap();
+    let mut card = crate::app::tests::terminal_card_state();
+    card.kind = CardKind::Chat(session.clone());
+    let chat = card.id;
+    Arc::make_mut(&mut app.durable).cards.push(card);
+    app.cards.insert(chat, CardRuntime::Loading);
+    let start = app.start_chat(chat, session, crate::chat::Intent::Restore, None, false);
+    assert!(app.chat_start_in_flight(chat));
+
+    let capture = app.capture_worktree_removal(&target);
+    app.project_ui.deletions.insert(
+        linked.id,
+        Deletion {
+            started_at: Instant::now(),
+            target: target.clone(),
+            consent: Answer::clean().consent(false).unwrap(),
+            cause: Cause::Chosen,
+            failure: None,
+        },
+    );
+    drop(app.handle_project_action(Action::AwaitSessions(target, Box::new(capture))));
+    let answer = super::super::chat_ui::answer_for_test(start).await;
+    drop(app.update(answer));
+    assert!(
+        !app.chat_start_in_flight(chat),
+        "the deletion no longer waits for it"
+    );
+}
+
 #[test]
 fn shared_project_removal_wait_leaves_the_confirmation_intact() {
     let repository = PathBuf::from("/repo/.git");
@@ -1594,6 +2424,7 @@ fn worktree_deletion_transport_failure_stays_visible_and_retryable() {
             target: target.clone(),
             started_at: Instant::now(),
             consent: Answer::clean().consent(false).unwrap(),
+            cause: Cause::Chosen,
             failure: None,
         },
     );
@@ -1628,6 +2459,7 @@ fn a_worktree_delete_waiting_on_sessions_releases_only_its_original_attempt() {
                 started_at,
                 target: target.clone(),
                 consent: Answer::clean().consent(false).unwrap(),
+                cause: Cause::Chosen,
                 failure: None,
             },
         );
@@ -1677,6 +2509,7 @@ fn a_held_worktree_delete_refused_for_a_changed_workspace_asks_again() {
             started_at: Instant::now(),
             target: target.clone(),
             consent: Answer::clean().consent(false).unwrap(),
+            cause: Cause::Chosen,
             failure: None,
         },
     );
@@ -1708,7 +2541,11 @@ fn a_new_pane_requires_confirmation_even_if_a_held_deletion_was_also_blocked() {
     let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
     app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
     let target = app.project_target(project, Some(linked.id)).unwrap();
-    drop(app.start_worktree_deletion(target, Answer::clean().consent(false).unwrap()));
+    drop(app.start_worktree_deletion(
+        target,
+        Answer::clean().consent(false).unwrap(),
+        Cause::Chosen,
+    ));
 
     let pane = CardId::new();
     let url = "https://example.test".parse::<url::Url>().unwrap();
@@ -1834,7 +2671,7 @@ fn project_and_worktree_deletion_start_on_the_deletion_and_cancel_keeps_them() {
     }
 }
 
-/// Enter deletes what nobody would miss, does nothing until the review is in,
+/// Enter deletes what nobody would miss, deletes nothing until the review is in,
 /// and keeps the worktree once the review shows a loss or refuses.
 #[test]
 fn enter_keeps_a_worktree_whose_review_shows_a_loss() {
@@ -1869,9 +2706,10 @@ fn enter_keeps_a_worktree_whose_review_shows_a_loss() {
                 check,
                 worktree,
                 answer: answer.clone(),
+                candidates: None,
             })
         };
-        // The disabled Delete holds the keyboard, so Enter waits with it.
+        // Delete holds the keyboard while the check runs.
         assert_eq!(
             held(&app, delete_confirm_id(), Task::none()),
             Some(delete_confirm_id())
@@ -1901,6 +2739,338 @@ fn enter_keeps_a_worktree_whose_review_shows_a_loss() {
             Some(delete_cancel_id())
         );
     }
+}
+
+/// Asks to delete `worktree` and presses Delete before the check is answered.
+/// Returns the check's number.
+fn press_delete_early(app: &mut Cagents, project: ProjectId, worktree: WorktreeId) -> u64 {
+    drop(app.handle_project_action(Action::Command {
+        project_id: project,
+        worktree_id: Some(worktree),
+        command: ProjectCommand::Delete,
+    }));
+    let check = app.project_ui.deletion_checks.pending(worktree).unwrap();
+    app.project_ui.let_deletion_question_be_read();
+    drop(app.handle_project_action(Action::ConfirmDelete));
+    assert!(
+        !app.project_ui.is_deleting(worktree),
+        "nothing is deleted before the answer"
+    );
+    assert!(app.project_ui.dialog.is_some());
+    check
+}
+
+fn answer_to(app: &mut Cagents, worktree: WorktreeId, check: u64, answer: Answer) -> Task<Message> {
+    app.handle_project_action(Action::DeletionChecked {
+        check,
+        worktree,
+        answer,
+        candidates: None,
+    })
+}
+
+/// A clean answer, changed.
+fn reviewed(
+    change: impl FnOnce(&mut crate::worktree_deletion::Review, &mut crate::worktree_content::Inspection),
+) -> Answer {
+    use crate::worktree_deletion::Content;
+    let Answer::Reviewed(review) = Answer::clean() else {
+        unreachable!()
+    };
+    let mut review = Arc::unwrap_or_clone(review);
+    let Content::Inspected(mut inspection) = review.content.clone() else {
+        unreachable!()
+    };
+    change(&mut review, &mut inspection);
+    review.content = Content::Inspected(inspection);
+    Answer::Reviewed(Arc::new(review))
+}
+
+/// Delete pressed while the check runs goes ahead once the check finds
+/// nothing, with the branch kept.
+#[test]
+fn a_delete_pressed_during_the_check_goes_ahead_when_nothing_would_be_lost() {
+    let idle_chat = |review: &mut crate::worktree_deletion::Review| {
+        review.sessions = vec![crate::worktree_deletion::Session {
+            id: crate::model::TerminalId::new(),
+            kind: crate::worktree_deletion::SessionKind::Chat,
+            working: false,
+        }];
+    };
+    for answer in [
+        Answer::clean(),
+        // The question would say nothing of these either.
+        reviewed(|review, _| idle_chat(review)),
+        reviewed(|review, _| review.unpushed = Some(2)),
+        reviewed(|_, inspection| {
+            inspection.ignored = vec![crate::worktree_content::IgnoredEntry {
+                path: "node_modules/".into(),
+                directory: true,
+            }];
+            inspection.ignored_total = 1;
+        }),
+    ] {
+        let (mut app, _directory, project, [first, _]) = two_worktrees();
+        let check = press_delete_early(&mut app, project, first.id);
+        drop(answer_to(&mut app, first.id, check, answer.clone()));
+        assert!(app.project_ui.dialog.is_none(), "{answer:?}");
+        assert!(app.project_ui.is_deleting(first.id), "{answer:?}");
+        assert_eq!(
+            Some(&app.project_ui.deletions[&first.id].consent),
+            answer.consent(false).as_ref()
+        );
+    }
+}
+
+/// The second half of the double click, or of the two quick Enters, that opened
+/// the question deletes nothing, whether the check has been answered or not.
+#[test]
+fn a_delete_pressed_as_the_question_opens_is_not_taken_for_an_answer() {
+    for answered_first in [false, true] {
+        let (mut app, _directory, project, [first, _]) = two_worktrees();
+        drop(app.handle_project_action(Action::Command {
+            project_id: project,
+            worktree_id: Some(first.id),
+            command: ProjectCommand::Delete,
+        }));
+        // Ahead of the clock, so that however slowly this runs it is new.
+        app.project_ui.dialog.as_mut().unwrap().opened = Instant::now() + Duration::from_secs(3600);
+        let check = app.project_ui.deletion_checks.pending(first.id).unwrap();
+        if answered_first {
+            drop(answer_to(&mut app, first.id, check, Answer::clean()));
+            drop(app.handle_project_action(Action::ConfirmDelete));
+        } else {
+            drop(app.handle_project_action(Action::ConfirmDelete));
+            drop(answer_to(&mut app, first.id, check, Answer::clean()));
+        }
+        assert!(!app.project_ui.is_deleting(first.id));
+
+        // Read, it is answered as ever.
+        let dialog = app.project_ui.dialog.as_mut().unwrap();
+        assert_eq!(dialog.delete_when_answered, None);
+        dialog.opened = Instant::now();
+        app.project_ui.let_deletion_question_be_read();
+        drop(app.handle_project_action(Action::ConfirmDelete));
+        assert!(app.project_ui.is_deleting(first.id));
+    }
+}
+
+/// Whatever the person hasn't been shown stops it: the question then says it,
+/// and only another press deletes. The keyboard goes to Cancel for a loss, a
+/// refusal or a failed check, and stays on Delete for what is kept.
+#[test]
+fn a_delete_pressed_during_the_check_stops_at_anything_to_show() {
+    use crate::worktree_content::{Blocker, IgnoredEntry, Verdict};
+    use crate::worktree_deletion::{Content, Session, SessionKind};
+    let unsaved = Verdict::Unsaved {
+        uncommitted: true,
+        unreachable: false,
+        beyond_snapshot: false,
+    };
+    let session = |kind, working| {
+        vec![Session {
+            id: crate::model::TerminalId::new(),
+            kind,
+            working,
+        }]
+    };
+    let Answer::Reviewed(missing) = Answer::clean() else {
+        unreachable!()
+    };
+    let mut missing = Arc::unwrap_or_clone(missing);
+    missing.content = Content::Missing {
+        branch: Some("feature".into()),
+        token: "token".into(),
+    };
+    for (what, focused, answer) in [
+        (
+            "changed files",
+            delete_confirm_id(),
+            reviewed(|_, inspection| {
+                inspection.modified = 1;
+                inspection.verdict = unsaved.clone();
+            }),
+        ),
+        (
+            "changes, whatever the verdict",
+            delete_confirm_id(),
+            reviewed(|_, inspection| inspection.untracked = 1),
+        ),
+        (
+            "commits on no branch",
+            delete_confirm_id(),
+            reviewed(|_, inspection| {
+                inspection.verdict = Verdict::Unsaved {
+                    uncommitted: false,
+                    unreachable: true,
+                    beyond_snapshot: false,
+                };
+            }),
+        ),
+        (
+            "a nested repository",
+            delete_cancel_id(),
+            losing_a_nested_repository(),
+        ),
+        (
+            "ignored files",
+            delete_cancel_id(),
+            reviewed(|_, inspection| {
+                inspection.ignored = vec![IgnoredEntry {
+                    path: ".env".into(),
+                    directory: false,
+                }];
+                inspection.ignored_total = 1;
+            }),
+        ),
+        (
+            "a branch that could go too",
+            delete_confirm_id(),
+            reviewed(|_, inspection| inspection.verdict = Verdict::Landed),
+        ),
+        (
+            "a branch that goes by default",
+            delete_confirm_id(),
+            reviewed(|review, inspection| {
+                inspection.verdict = Verdict::Landed;
+                review.merged_pull_request = Some(12);
+            }),
+        ),
+        (
+            "an agent at work",
+            delete_cancel_id(),
+            reviewed(|review, _| review.sessions = session(SessionKind::Chat, true)),
+        ),
+        (
+            "a terminal",
+            delete_confirm_id(),
+            reviewed(|review, _| review.sessions = session(SessionKind::Terminal, false)),
+        ),
+        (
+            "a folder that isn't there",
+            delete_cancel_id(),
+            Answer::Reviewed(Arc::new(missing)),
+        ),
+        (
+            "a device that doesn't say",
+            delete_cancel_id(),
+            Answer::DeviceRemovable(None),
+        ),
+        (
+            "a refusal",
+            delete_cancel_id(),
+            reviewed(|_, inspection| inspection.verdict = Verdict::Blocked(Blocker::Locked)),
+        ),
+        (
+            "a failed check",
+            delete_cancel_id(),
+            Answer::unknown("connection lost"),
+        ),
+    ] {
+        let (mut app, _directory, project, [first, _]) = two_worktrees();
+        list_pull_request_into(
+            &mut app,
+            "main",
+            crate::sidebar::WorktreePullRequestState::Open,
+        );
+        let check = press_delete_early(&mut app, project, first.id);
+        let opened = app.project_ui.dialog.as_ref().unwrap().opened;
+        let task = answer_to(&mut app, first.id, check, answer.clone());
+        assert!(!app.project_ui.is_deleting(first.id), "{what}");
+        assert!(
+            app.project_ui.dialog.as_ref().unwrap().opened > opened,
+            "{what}: a second press can come before it is read"
+        );
+        assert_eq!(
+            enter_lands_on(
+                app.project_dialog_view().unwrap(),
+                delete_confirm_id(),
+                task
+            ),
+            Some(focused),
+            "{what}"
+        );
+        // The same press never counts for a later answer either.
+        drop(answer_to(&mut app, first.id, check, Answer::clean()));
+        assert!(!app.project_ui.is_deleting(first.id), "{what}");
+        app.project_ui
+            .answer_deletion_check(first.id, answer.clone());
+        drop(app.handle_project_action(Action::ConfirmDelete));
+        assert_eq!(
+            app.project_ui.is_deleting(first.id),
+            answer.consent(false).is_some(),
+            "{what}: a new press"
+        );
+    }
+}
+
+/// What only this window knows stops it too.
+#[test]
+fn a_delete_pressed_during_the_check_stops_at_unsaved_edits_and_changes() {
+    let (mut app, _directory, project, [first, _]) = two_worktrees();
+    let target = app.project_target(project, Some(first.id)).unwrap();
+    removal_pane(&mut app, &target, true, "main.rs");
+    let check = press_delete_early(&mut app, project, first.id);
+    drop(answer_to(&mut app, first.id, check, Answer::clean()));
+    assert!(!app.project_ui.is_deleting(first.id));
+    assert!(app.project_ui.dialog.is_some());
+
+    // A second look at a worktree that changed isn't answered ahead of time.
+    let (mut app, _directory, project, [first, _]) = two_worktrees();
+    drop(app.handle_project_action(Action::Command {
+        project_id: project,
+        worktree_id: Some(first.id),
+        command: ProjectCommand::Delete,
+    }));
+    app.project_ui.dialog.as_mut().unwrap().changed = true;
+    let check = app.project_ui.deletion_checks.pending(first.id).unwrap();
+    app.project_ui.let_deletion_question_be_read();
+    drop(app.handle_project_action(Action::ConfirmDelete));
+    drop(answer_to(&mut app, first.id, check, Answer::clean()));
+    assert!(!app.project_ui.is_deleting(first.id));
+    assert!(app.project_ui.dialog.is_some());
+}
+
+/// A press belongs to the one check it was made during.
+#[test]
+fn a_delete_pressed_during_the_check_is_forgotten_with_that_check() {
+    // Nothing is deleted without a press.
+    let (mut app, _directory, project, [first, second]) = two_worktrees();
+    let ask = |app: &mut Cagents, id| {
+        drop(app.handle_project_action(Action::Command {
+            project_id: project,
+            worktree_id: Some(id),
+            command: ProjectCommand::Delete,
+        }));
+        app.project_ui.deletion_checks.pending(id).unwrap()
+    };
+    let check = ask(&mut app, first.id);
+    drop(answer_to(&mut app, first.id, check, Answer::clean()));
+    assert!(!app.project_ui.is_deleting(first.id));
+
+    // Cancelled, and asked again.
+    let cancelled = press_delete_early(&mut app, project, first.id);
+    drop(app.handle_project_action(Action::Dismiss));
+    drop(answer_to(&mut app, first.id, cancelled, Answer::clean()));
+    assert!(!app.project_ui.is_deleting(first.id));
+    let check = ask(&mut app, first.id);
+    drop(answer_to(&mut app, first.id, cancelled, Answer::clean()));
+    drop(answer_to(&mut app, first.id, check, Answer::clean()));
+    assert!(!app.project_ui.is_deleting(first.id));
+
+    // Checked again.
+    press_delete_early(&mut app, project, first.id);
+    drop(app.handle_project_action(Action::CheckDeletionAgain));
+    let check = app.project_ui.deletion_checks.pending(first.id).unwrap();
+    drop(answer_to(&mut app, first.id, check, Answer::clean()));
+    assert!(!app.project_ui.is_deleting(first.id));
+
+    // Another worktree's answer.
+    press_delete_early(&mut app, project, first.id);
+    let other = app.project_ui.deletion_checks.ask(second.id);
+    drop(answer_to(&mut app, second.id, other, Answer::clean()));
+    assert!(!app.project_ui.is_deleting(first.id));
+    assert!(!app.project_ui.is_deleting(second.id));
 }
 
 /// The list above the totals already says what each worktree loses, so they are
@@ -1962,6 +3132,7 @@ fn checking_again_lifts_a_blocker_that_ended() {
     app.session = session;
     drop(app.handle_project_action(Action::CheckDeletionAgain));
     assert_eq!(blocker(&app), None);
+    app.project_ui.let_deletion_question_be_read();
     drop(app.handle_project_action(Action::ConfirmDelete));
     assert!(!app.project_ui.is_deleting(first.id), "not reviewed yet");
     app.project_ui
@@ -2489,6 +3660,7 @@ fn stalled_worktree_deletion_becomes_retryable() {
             target: target.clone(),
             started_at: Instant::now() - Duration::from_secs(46),
             consent: Answer::clean().consent(false).unwrap(),
+            cause: Cause::Chosen,
             failure: None,
         },
     );
@@ -2790,6 +3962,131 @@ fn retry_after_a_worktree_identity_refusal_requires_confirmation() {
     drop(app.handle_project_action(Action::ConfirmDelete));
     assert!(app.project_ui.is_deleting(linked.id));
     assert!(!said(&app), "the refusal outlived the second try");
+}
+
+/// The row beside it takes the keyboard from the row of a worktree that goes,
+/// and nothing takes it from someone who has left that row.
+#[test]
+fn a_deleted_worktree_hands_the_keyboard_to_the_row_beside_it() {
+    use super::super::tests::Keyboard;
+    use crate::sidebar::SelectionRow;
+    let repository = PathBuf::from("/repo");
+    let linked = SidebarWorktree::from_durable(
+        WorktreeId::new(),
+        repository.join("worktrees/feature"),
+        None,
+    );
+    let primary = SidebarWorktree::from_durable(WorktreeId::new(), repository.clone(), None);
+    for left in [false, true] {
+        let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
+        app.sidebar_state
+            .set_sidebar_worktrees(settings::SidebarWorktrees::Expanded);
+        let row = SelectionRow::Worktree(project, linked.id);
+        let beside = app.sidebar_row_beside(&[row]).expect("the project stays");
+        let target = app.project_target(project, Some(linked.id)).unwrap();
+        let mut window = Keyboard::new(&mut app);
+        window.press(keyboard::key::Named::Shift);
+        window.focus(&sidebar::selection_row_focus_id(row));
+        if left {
+            window.update(Message::FocusProjectSearch);
+        }
+        let consent = Answer::clean().consent(false).unwrap();
+        let (deletion, next) =
+            window
+                .app
+                .delete_worktree_from_its_row(target, consent, Cause::Chosen);
+        drop(deletion);
+        window.run(next);
+        let expected = if left {
+            sidebar::search_focus_id()
+        } else {
+            sidebar::selection_row_focus_id(beside)
+        };
+        assert_eq!(window.focused(), Some(expected), "left: {left}");
+    }
+}
+
+/// Retry goes with the failure it is beside. Pressed in the sidebar, it leaves
+/// the keyboard on the row beside; pressed in the Worktrees pane, in that pane.
+#[test]
+fn retrying_a_deletion_keeps_the_keyboard_where_it_was_pressed() {
+    use super::super::tests::Keyboard;
+    use crate::{sidebar::SelectionRow, worktrees_ui::Menu};
+    let repository = PathBuf::from("/repo");
+    let linked = SidebarWorktree::from_durable(
+        WorktreeId::new(),
+        repository.join("worktrees/feature"),
+        None,
+    );
+    let primary = SidebarWorktree::from_durable(WorktreeId::new(), repository.clone(), None);
+    for in_pane in [false, true] {
+        let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
+        app.sidebar_state
+            .set_sidebar_worktrees(settings::SidebarWorktrees::Expanded);
+        drop(app.open_worktrees());
+        app.project_ui
+            .fail_deleting(project, linked.id, linked.path.clone());
+        app.sync_worktree_operation_rows();
+        drop(app.project_workspace(false));
+        let beside = app
+            .sidebar_row_beside(&[SelectionRow::Worktree(project, linked.id)])
+            .expect("the project stays");
+        let mut window = Keyboard::new(&mut app);
+        window.press(keyboard::key::Named::Shift);
+        let (deletion, next) = if in_pane {
+            window.app.retry_deletion_in_pane(project, linked.id)
+        } else {
+            window.app.retry_deletion_from_its_row(project, linked.id)
+        };
+        drop(deletion);
+        assert!(window.app.project_ui.is_deleting(linked.id));
+        // The pressed button has gone, and the keyboard with it.
+        assert_eq!(window.focused(), None);
+        window.run(next);
+        let expected = if in_pane {
+            Menu::Project(project).actions_id()
+        } else {
+            sidebar::selection_row_focus_id(beside)
+        };
+        assert_eq!(window.focused(), Some(expected), "in the pane: {in_pane}");
+    }
+}
+
+/// A removed project's heading is there until its sessions have closed. Then
+/// the next project's has the keyboard, or with none left the toolbar.
+#[test]
+fn a_removed_project_hands_the_keyboard_to_the_next() {
+    use super::super::tests::Keyboard;
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let [first, second] =
+        ["octocat", "hubot"].map(|repository| add_avatar_project(&mut app, repository));
+    let heading =
+        |project| sidebar::selection_row_focus_id(crate::sidebar::SelectionRow::Project(project));
+    let mut window = Keyboard::new(&mut app);
+    window.press(keyboard::key::Named::Shift);
+    window.focus(&heading(first));
+    for (removed, expected) in [
+        (first, heading(second)),
+        (second, widget::Id::new(TOOLBAR_FOCUS_ID)),
+    ] {
+        let repository = window
+            .app
+            .sidebar_model
+            .project(removed)
+            .unwrap()
+            .repository
+            .clone();
+        window
+            .app
+            .project_ui
+            .closing
+            .insert(removed, repository.clone());
+        window.app.project_ui.close_requested_here.insert(removed);
+        let closure = ProjectSessionClosure::for_roots(vec![repository]);
+        let finished = window.app.finish_closed_project(removed, closure);
+        window.run(finished);
+        assert_eq!(window.focused(), Some(expected));
+    }
 }
 
 /// The refusal may be all that says where the unsaved work went, which another
@@ -3142,7 +4439,52 @@ fn shared_removal_scope_preserves_nested_folders_and_linked_git_worktrees() {
         "removing a child still owns its scope beneath another project's root"
     );
     let mut missing = model;
-    missing.projects[1].repository = root.join("missing.git");
+    let gone = folder.join("gone");
+    missing.projects[1].repository = gone.join(".git");
+    let scope = shared_project_session_scope(
+        std::slice::from_ref(&folder),
+        &folder,
+        &missing.projects,
+        list_worktree_paths,
+    )
+    .expect("a project whose folder is gone doesn't stop another's removal");
+    assert!(scope.contains(&folder.join("owned")));
+    assert!(!scope.contains(&gone.join("work")));
+    assert!(!scope.contains(&child.join("work")));
+
+    // Its worktrees elsewhere say which repository they belong to.
+    let away = root.join("away");
+    std::fs::rename(&git_root, &away).unwrap();
+    missing.projects[1].repository = git_root.join(".git");
+    let scope = |folder: &Path| {
+        shared_project_session_scope(
+            &[folder.to_path_buf()],
+            folder,
+            &missing.projects,
+            list_worktree_paths,
+        )
+        .unwrap()
+    };
+    std::fs::create_dir(linked.join("work")).unwrap();
+    assert!(!scope(&folder).contains(&linked));
+    assert!(!scope(&folder).contains(&linked.join("work")));
+    assert!(scope(&folder).contains(&folder.join("owned")));
+    let mut told = scope(&folder);
+    let silent = std::fs::read(linked.join(".git")).unwrap();
+    told.protect_worktrees_of_missing([linked.join("work").as_path()]);
+    std::fs::remove_file(linked.join(".git")).unwrap();
+    assert!(
+        !told.contains(&linked.join("work")),
+        "a window that can't read the worktree is told of it"
+    );
+    std::fs::write(linked.join(".git"), silent).unwrap();
+    std::fs::rename(&away, &git_root).unwrap();
+
+    // One that is there but can't be read may own any worktree.
+    git(&root, &["init", "-b", "main", "unreadable"]);
+    let unreadable = root.join("unreadable/.git");
+    std::fs::write(unreadable.join("HEAD"), "broken\n").unwrap();
+    missing.projects[1].repository = unreadable;
     assert!(
         shared_project_session_scope(
             std::slice::from_ref(&folder),
@@ -3781,8 +5123,8 @@ fn deletion_keeps_commits_only_a_detached_head_holds() {
         .unwrap_err();
     assert!(
         failure.starts_with(
-            "Could not check whether detached HEAD 0123456789ab has commits on no branch, \
-                 tag or remote, so the worktree was kept:"
+            "Could not check whether detached HEAD 0123456789ab has commits on no branch \
+                 or tag, so the worktree was kept:"
         ),
         "{failure}"
     );
@@ -3790,15 +5132,33 @@ fn deletion_keeps_commits_only_a_detached_head_holds() {
     let refusal = service
         .refuse_losing_detached_commits(&repository, record(&detached), &cancellation)
         .unwrap_err();
-    assert_eq!(
-        refusal,
-        format!(
-            "Detached HEAD {short} has 2 commits on no branch, tag or remote, which deleting \
-                 the worktree would lose. Keep them on a branch first, for example with \
-                 `git branch NAME {short}`."
-        )
+    let expected = format!(
+        "Detached HEAD {short} has 2 commits on no branch or tag here, which deleting the \
+         worktree could lose, pushed or not. Keep them on a branch first, for example with \
+         `git branch NAME {short}`."
     );
+    assert_eq!(refusal, expected);
     assert!(detached.is_dir());
+
+    // A pruning fetch drops a remote-tracking branch, unless it is the
+    // default one.
+    let refused = || {
+        service
+            .refuse_losing_detached_commits(&repository, record(&detached), &cancellation)
+            .err()
+    };
+    let topic = "refs/remotes/origin/topic";
+    git(&repository, &["update-ref", topic, &head]);
+    assert_eq!(refused(), Some(expected));
+    git(
+        &repository,
+        &["symbolic-ref", "refs/remotes/origin/HEAD", topic],
+    );
+    assert_eq!(refused(), None);
+    git(
+        &repository,
+        &["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"],
+    );
 
     // A tag holds them as well as a branch would.
     git(&repository, &["tag", "kept", &head]);
@@ -3939,6 +5299,7 @@ fn a_confirmation_waits_for_the_review_and_carries_it() {
         worktree_id: Some(id),
         command: ProjectCommand::Delete,
     }));
+    app.project_ui.let_deletion_question_be_read();
     drop(app.handle_project_action(Action::ConfirmDelete));
     assert!(!app.project_ui.is_deleting(id), "the review is still due");
 
@@ -3957,6 +5318,7 @@ fn a_confirmation_waits_for_the_review_and_carries_it() {
         check: 0,
         worktree: id,
         answer: Answer::Refused("late".into()),
+        candidates: None,
     }));
     drop(app.handle_project_action(Action::ConfirmDelete));
     assert!(app.project_ui.is_deleting(id));
@@ -3984,6 +5346,7 @@ fn a_confirmation_waits_for_the_review_and_carries_it() {
 /// confirmed goes with the deletion.
 #[test]
 fn a_merged_branch_goes_with_its_worktree_unless_unticked() {
+    use crate::sidebar::WorktreePullRequestState as State;
     use crate::worktree_content::Verdict;
     let repository = PathBuf::from("/repo/.git");
     let primary =
@@ -4004,26 +5367,20 @@ fn a_merged_branch_goes_with_its_worktree_unless_unticked() {
     };
     inspection.verdict = Verdict::Landed;
     let merged = Answer::Reviewed(Arc::new(merged));
-    // A branch that an open pull request merges into isn't ticked either.
-    for (untick, base, deletes) in [
-        (false, "main", true),
-        (true, "main", false),
-        (false, "feature", false),
+    // Nor is a branch ticked that pull requests merge into, though none is
+    // open now, or one nobody can say that of before the list is read.
+    for (untick, listed, deletes) in [
+        (false, Some(("main", State::Open)), true),
+        (true, Some(("main", State::Open)), false),
+        (false, Some(("feature", State::Open)), false),
+        (false, Some(("feature", State::Merged)), false),
+        (false, Some(("feature", State::Closed)), true),
+        (false, None, false),
     ] {
         let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
-        let mut open = crate::sidebar::SidebarPullRequest::new(
-            project,
-            13,
-            "Part two".into(),
-            "https://github.com/example/repo/pull/13".parse().unwrap(),
-            "feature-part-two".into(),
-            None,
-            false,
-            crate::sidebar::CheckStatus::Unknown,
-        );
-        open.base_ref = base.into();
-        open.state = Some(crate::sidebar::WorktreePullRequestState::Open);
-        app.sidebar_model.projects[0].pull_requests = vec![open];
+        if let Some((base, state)) = listed {
+            list_pull_request_into(&mut app, base, state);
+        }
         // As after every reload, until GitHub answers again.
         app.sidebar_model.projects[0].revoke_github();
         drop(app.handle_project_action(Action::Command {
@@ -4076,6 +5433,11 @@ fn a_branch_choice_is_about_that_branch() {
     };
     for (merged, other) in [(Some(12), None), (None, Some(12))] {
         let (mut app, _directory, project, [first, _]) = two_worktrees();
+        list_pull_request_into(
+            &mut app,
+            "main",
+            crate::sidebar::WorktreePullRequestState::Open,
+        );
         drop(app.handle_project_action(Action::Command {
             project_id: project,
             worktree_id: Some(first.id),
@@ -4121,7 +5483,7 @@ fn the_notice_keeps_naming_the_snapshots_of_a_groups_earlier_deletions() {
     app.sidebar_model.projects[0].worktrees.push(second.clone());
     let consent = || Answer::clean().consent(false).unwrap();
     for id in [first.id, second.id] {
-        drop(app.delete_selected_worktree(project, id, consent()));
+        drop(app.delete_selected_worktree(project, id, consent(), Cause::Chosen));
     }
     let review = |untracked| {
         let Answer::Reviewed(review) = Answer::clean() else {
@@ -4166,6 +5528,51 @@ fn the_notice_keeps_naming_the_snapshots_of_a_groups_earlier_deletions() {
     }
 }
 
+/// Worktrees deleted together are reported by name in one notice, however
+/// many finish one after another.
+#[test]
+fn worktrees_deleted_together_are_named_in_one_notice() {
+    let (mut app, _directory, project, [first, second]) = two_worktrees();
+    let delete = |app: &mut Cagents, ids: &[WorktreeId]| {
+        for id in ids {
+            let consent = Answer::clean().consent(false).unwrap();
+            drop(app.delete_selected_worktree(project, *id, consent, Cause::Chosen));
+        }
+        let mut said = Vec::new();
+        for id in ids {
+            let target = app.project_ui.deletions[id].target.clone();
+            let _ = app.update(Message::ProjectUi(Action::Deleted {
+                capture: Box::new(app.capture_worktree_removal(&target)),
+                target,
+                result: Ok(Box::default()),
+            }));
+            let mut standing = app
+                .notices
+                .recent()
+                .filter(|entry| entry.notice.key == Some(NoticeKey::WorktreesDeleted));
+            said.push(standing.next().unwrap().notice.message.clone());
+            assert!(
+                standing.next().is_none(),
+                "one report takes the other's place"
+            );
+        }
+        said
+    };
+    assert_eq!(
+        delete(&mut app, &[first.id, second.id]),
+        [
+            "Deleted worktree first; branch kept.",
+            "Deleted 2 worktrees: first and second; branches kept."
+        ]
+    );
+    // What was reported before is no part of the next one.
+    app.sidebar_model.projects[0].worktrees.push(first.clone());
+    assert_eq!(
+        delete(&mut app, &[first.id]),
+        ["Deleted worktree first; branch kept."]
+    );
+}
+
 /// What pressing Enter would press: the keyboard is on `held` when an answer
 /// arrives and `task` runs in `dialog`.
 fn enter_lands_on(
@@ -4183,6 +5590,7 @@ fn answer_check(app: &mut Cagents, worktree: WorktreeId, answer: Answer) -> Task
         check,
         worktree,
         answer,
+        candidates: None,
     })
 }
 
@@ -4216,6 +5624,28 @@ fn enter_keeps_a_group_that_loses_something(
             "{said}"
         );
     }
+}
+
+/// Gives the only project a list read from GitHub, of one pull request.
+fn list_pull_request_into(
+    app: &mut Cagents,
+    base: &str,
+    state: crate::sidebar::WorktreePullRequestState,
+) {
+    let project = &mut app.sidebar_model.projects[0];
+    let mut listed = crate::sidebar::SidebarPullRequest::new(
+        project.id,
+        13,
+        "Part two".into(),
+        "https://github.com/example/repo/pull/13".parse().unwrap(),
+        "feature-part-two".into(),
+        None,
+        false,
+        crate::sidebar::CheckStatus::Unknown,
+    );
+    listed.base_ref = base.into();
+    listed.state = Some(state);
+    project.pull_requests = vec![listed];
 }
 
 fn two_worktrees() -> (Cagents, tempfile::TempDir, ProjectId, [SidebarWorktree; 2]) {
@@ -4357,12 +5787,9 @@ fn selected_worktrees_go_only_on_their_reviews() {
     consented(&app);
 }
 
-#[test]
-fn dismissed_worktrees_go_only_on_their_reviews() {
+fn candidates_in(worktrees: &[SidebarWorktree; 2]) -> [crate::candidates::Candidate; 2] {
     use crate::candidates::{Candidate, CandidateId, State};
-    use candidates_selection_ui::Action as Group;
-    let (mut app, _directory, _, worktrees) = two_worktrees();
-    let candidates = worktrees.each_ref().map(|worktree| Candidate {
+    worktrees.each_ref().map(|worktree| Candidate {
         id: CandidateId::new_v4(),
         title: "Fix".into(),
         description: String::new(),
@@ -4378,7 +5805,76 @@ fn dismissed_worktrees_go_only_on_their_reviews() {
         last_viewed_ms: None,
         worktree_gone: false,
         session_ended: false,
-    });
+    })
+}
+
+/// A deletion's check, as the runtime runs it.
+type RunningCheck =
+    iced::futures::stream::BoxStream<'static, iced::runtime::Action<cosmic::Action<Message>>>;
+
+fn running(check: Task<Message>) -> RunningCheck {
+    iced::runtime::task::into_stream(check).expect("a check starts")
+}
+
+/// Whether `check`, which has no turn, still runs once it has nothing more
+/// to say.
+async fn still_runs(check: &mut RunningCheck) -> bool {
+    use cosmic::iced::futures::StreamExt;
+    loop {
+        match tokio::time::timeout(Duration::from_millis(100), check.next()).await {
+            Ok(Some(iced::runtime::Action::Output(cosmic::Action::App(Message::ProjectUi(
+                Action::DeletionChecked { .. },
+            ))))) => panic!("a check without a turn answered"),
+            Ok(Some(_)) => {}
+            Ok(None) => return false,
+            Err(_) => return true,
+        }
+    }
+}
+
+/// A check runs for as long as the question that asked is open. Closing the
+/// question ends it, also while it still waits for its turn, and so does
+/// asking again.
+#[tokio::test]
+async fn a_check_ends_with_its_question() {
+    use candidates_selection_ui::Action as Dismissal;
+    // No check gets a turn, so none ends by itself or asks a daemon.
+    let _turns = worktree_deletion::every_review_turn().await;
+    let (mut app, _directory, project, worktrees) = two_worktrees();
+    let mut first = running(app.handle_project_action(Action::Command {
+        project_id: project,
+        worktree_id: Some(worktrees[0].id),
+        command: ProjectCommand::Delete,
+    }));
+    assert!(still_runs(&mut first).await);
+    let mut again = running(app.handle_project_action(Action::CheckDeletionAgain));
+    assert!(!still_runs(&mut first).await);
+    assert!(still_runs(&mut again).await);
+    drop(app.handle_project_action(Action::Dismiss));
+    assert!(!still_runs(&mut again).await);
+
+    drop(app.ask_candidates_dismissal(candidates_in(&worktrees).into()));
+    let mut dismissal = running(app.update_candidates_selection(Dismissal::DeleteWorktrees(true)));
+    assert!(still_runs(&mut dismissal).await);
+    drop(app.update_candidates_selection(Dismissal::Dismiss));
+    assert!(!still_runs(&mut dismissal).await);
+}
+
+#[tokio::test]
+async fn a_groups_checks_end_with_its_question() {
+    let _turns = worktree_deletion::every_review_turn().await;
+    let (mut app, _directory) = sidebar_selection_ui::tests::select_worktrees();
+    let mut group = running(app.begin_sidebar_group_delete());
+    assert!(still_runs(&mut group).await);
+    drop(app.update_sidebar_selection(sidebar_selection_ui::Action::Dismiss));
+    assert!(!still_runs(&mut group).await);
+}
+
+#[test]
+fn dismissed_worktrees_go_only_on_their_reviews() {
+    use candidates_selection_ui::Action as Group;
+    let (mut app, _directory, _, worktrees) = two_worktrees();
+    let candidates = candidates_in(&worktrees);
     let ids = candidates.each_ref().map(|candidate| candidate.id);
     drop(app.ask_candidates_dismissal(candidates.into()));
     drop(app.update_candidates_selection(Group::DeleteWorktrees(true)));
@@ -4408,13 +5904,131 @@ fn dismissed_worktrees_go_only_on_their_reviews() {
     }
 }
 
+/// A worktree that a candidate outside the selection also uses stays, without
+/// holding up the rest of the group, and the person reads which one it is.
+#[test]
+fn a_worktree_another_open_candidate_uses_stays_when_its_group_goes() {
+    use crate::candidates::{Candidate, CandidateId, State};
+    use candidates_selection_ui::Action as Group;
+    let (mut app, _directory, _, worktrees) = two_worktrees();
+    let [shared, own] = worktrees.each_ref();
+    let candidates = [shared, own].map(|worktree| Candidate {
+        id: CandidateId::new_v4(),
+        title: "Fix".into(),
+        description: String::new(),
+        project: "/repo/.git".into(),
+        worktree: worktree.path.clone(),
+        branch: "feature".into(),
+        base_branch: "refs/heads/main".into(),
+        author: None,
+        created_ms: 100,
+        updated_ms: 100,
+        state: State::Open,
+        channel: None,
+        last_viewed_ms: None,
+        worktree_gone: false,
+        session_ended: false,
+    });
+    let ids = candidates.each_ref().map(|candidate| candidate.id);
+    drop(app.ask_candidates_dismissal(candidates.into()));
+    drop(app.update_candidates_selection(Group::DeleteWorktrees(true)));
+    let kept = Answer::Kept(crate::candidates::keeping(&["Drop the cache".into()]).unwrap());
+    app.project_ui.answer_deletion_check(shared.id, kept);
+    app.project_ui
+        .answer_deletion_check(own.id, Answer::clean());
+    let said = super::super::chat_ui::tests::texts(
+        app.candidates_selection_dialog().unwrap(),
+        iced::Size::new(1200.0, 800.0),
+    );
+    // The other candidate may be dismissed while this is open.
+    assert!(said.iter().any(|text| text == "Check again"), "{said:?}");
+
+    drop(app.update_candidates_selection(Group::Confirm));
+    assert!(app.candidates_selection_ui.dialog.is_none());
+    let confirmed = &app.candidates_selection_ui.confirmed;
+    assert!(!confirmed.contains_key(&ids[0]) && confirmed.contains_key(&ids[1]));
+
+    drop(app.delete_dismissed_worktrees(ids.into(), "Dismissed 2 candidates".into(), None, false));
+    assert!(!app.project_ui.is_deleting(shared.id) && app.project_ui.is_deleting(own.id));
+    let said = &app.status.as_ref().unwrap().message;
+    assert!(
+        said.contains("Kept 1 worktree. The candidate “Drop the cache” is still open"),
+        "{said}"
+    );
+    // Its deletion, and any retry, looks once more for such a candidate.
+    let caused = |app: &Cagents| app.project_ui.deletions[&own.id].cause.clone();
+    assert_eq!(caused(&app), Cause::Dismissal(Vec::new()));
+    let target = app.project_ui.deletions[&own.id].target.clone();
+    let reason = crate::candidates::keeping(&["Late".into()]).unwrap();
+    drop(app.handle_project_action(Action::Deleted {
+        capture: Box::new(app.capture_worktree_removal(&target)),
+        target,
+        result: Err(Failure::retry(reason)),
+    }));
+    drop(app.handle_project_action(Action::RetryDelete(own.id)));
+    assert!(app.project_ui.is_deleting(own.id));
+    assert_eq!(caused(&app), Cause::Dismissal(Vec::new()));
+}
+
+/// The page's own dismissal asks as the worktree's row does, but another open
+/// candidate keeps the worktree from it, and not from the person's own choice.
+#[test]
+fn a_candidate_keeps_its_worktree_from_a_dismissal_and_not_from_its_row() {
+    let (mut app, _directory, project, [shared, _]) = two_worktrees();
+    let open = ["Drop the cache".to_owned()];
+    drop(app.ask_dismissed_worktree_deletion(project, shared.id));
+    let kept = Answer::Kept(crate::candidates::keeping(&open).unwrap());
+    app.project_ui.answer_deletion_check(shared.id, kept);
+    app.project_ui.let_deletion_question_be_read();
+    drop(app.handle_project_action(Action::ConfirmDelete));
+    assert!(!app.project_ui.is_deleting(shared.id));
+    drop(app.handle_project_action(Action::CheckDeletionAgain));
+    let dialog = app.project_ui.dialog.as_ref().unwrap();
+    assert_eq!(dialog.cause, Cause::Dismissal(Vec::new()));
+    drop(app.handle_project_action(Action::Dismiss));
+
+    drop(app.handle_project_action(Action::Command {
+        project_id: project,
+        worktree_id: Some(shared.id),
+        command: ProjectCommand::Delete,
+    }));
+    let told = crate::candidates::losing_checkout(&open);
+    let check = app.project_ui.deletion_checks.ask(shared.id);
+    drop(app.handle_project_action(Action::DeletionChecked {
+        check,
+        worktree: shared.id,
+        answer: Answer::clean(),
+        candidates: told.clone(),
+    }));
+    let worktree = (shared.id, shared.path.as_path());
+    let telling = worktree_deletion::Telling::Alone {
+        branch_offered: false,
+    };
+    let costs = app.worktree_deletion_costs(&[worktree], telling).unwrap();
+    assert_eq!(costs.reviewed.lost, Vec::from_iter(told.clone()));
+    let listed = app.group_member_consequences(shared.id);
+    assert_eq!(listed.lost, Vec::from_iter(told));
+    // It is something to read first, so Enter doesn't delete.
+    assert_eq!(app.project_dialog_focus(), delete_cancel_id());
+
+    app.project_ui.let_deletion_question_be_read();
+    drop(app.handle_project_action(Action::ConfirmDelete));
+    assert!(app.project_ui.is_deleting(shared.id));
+    assert_eq!(app.project_ui.deletions[&shared.id].cause, Cause::Chosen);
+}
+
 /// The daemon can fail after it saved work and dropped Git's record, when the
 /// row's own reason would otherwise be all the person reads.
 #[test]
 fn a_blocker_never_hides_where_a_failed_deletion_saved_work() {
     let (mut app, _directory, _, [first, _]) = two_worktrees();
     let project = app.sidebar_model.projects[0].id;
-    drop(app.delete_selected_worktree(project, first.id, Answer::clean().consent(false).unwrap()));
+    drop(app.delete_selected_worktree(
+        project,
+        first.id,
+        Answer::clean().consent(false).unwrap(),
+        Cause::Chosen,
+    ));
     let target = app.project_ui.deletions[&first.id].target.clone();
     let capture = Box::new(app.capture_worktree_removal(&target));
     app.sidebar_model.projects[0]
@@ -4484,4 +6098,809 @@ fn a_deletion_says_which_agents_it_stops() {
         )
     );
     assert!(!sessions.terminals, "no terminal's program stops with them");
+}
+
+#[test]
+fn deleting_a_worktree_retires_clean_diff_and_file_panes_but_keeps_unsaved_editors() {
+    use crate::workspace_model::{
+        ChannelIncarnation, ModelChannel, ModelEdit, WorkspaceModel,
+        views::{Scope, View},
+    };
+    removal_callback_test(|| {
+        let (mut app, _root, target) = removal_lsp_app();
+        let (publish, queued) = super::super::workspace_model_sync::test_model_channel();
+        app.workspace_model_tx = publish;
+
+        let diff_card = CardId::new();
+        let mut diff_runtime = repository_widget::RepositoryRuntime::shown_diff_fixture(diff_card);
+        let diff_selected = diff_runtime.selected_path().unwrap().to_owned();
+        let diff_view = RepositoryView {
+            project: target.project,
+            repository: target.repository.clone(),
+            worktree: target.path.clone(),
+            selected_file: Some(diff_selected),
+            reveal: None,
+        };
+        diff_runtime.descriptor = diff_view.clone();
+        assert!(diff_runtime.shows_diff() && !diff_runtime.blocks_navigation());
+        app.cards
+            .insert(diff_card, CardRuntime::Repository(Box::new(diff_runtime)));
+        let generation = app.durable.generation;
+        Arc::make_mut(&mut app.durable).cards.push(CardState {
+            id: diff_card,
+            generation,
+            title: "Diff".into(),
+            width_fraction: 0.7,
+            existence: Existence::Open,
+            kind: CardKind::Repository(diff_view),
+        });
+
+        let (clean_file, clean_doc) = removal_editor(&mut app, &target, false);
+        let dirty_card = removal_pane(&mut app, &target, true, "dirty.rs");
+        let clean_channel = ChannelId::new();
+        let dirty_channel = ChannelId::new();
+        let registry = uuid::Uuid::new_v4();
+        {
+            let durable = Arc::make_mut(&mut app.durable);
+            durable.card_scopes.remove(&clean_file);
+            durable.card_scopes.remove(&dirty_card);
+            durable.channels.push(crate::model::ProjectChannel {
+                title_source: crate::model::ChannelTitleSource::Manual,
+                id: clean_channel,
+                project_id: target.project,
+                title: "feature".into(),
+                ordinal: 1,
+                shared: true,
+                cards: vec![diff_card, clean_file],
+                focused: Some(diff_card),
+                checkout: Some(target.path.clone()),
+            });
+            durable.channels.push(crate::model::ProjectChannel {
+                title_source: crate::model::ChannelTitleSource::Manual,
+                id: dirty_channel,
+                project_id: target.project,
+                title: "feature-dirty".into(),
+                ordinal: 2,
+                shared: true,
+                cards: vec![dirty_card],
+                focused: Some(dirty_card),
+                checkout: Some(target.path.clone()),
+            });
+        }
+        app.workspace_model = WorkspaceModel {
+            identity: registry,
+            channels: vec![
+                ModelChannel {
+                    id: clean_channel,
+                    repository: target.repository.clone(),
+                    title: "feature".into(),
+                    title_source: crate::model::ChannelTitleSource::Manual,
+                    ordinal: 1,
+                    checkout: Some(target.path.clone()),
+                    internal: false,
+                    agent_title: None,
+                },
+                ModelChannel {
+                    id: dirty_channel,
+                    repository: target.repository.clone(),
+                    title: "feature-dirty".into(),
+                    title_source: crate::model::ChannelTitleSource::Manual,
+                    ordinal: 2,
+                    checkout: Some(target.path.clone()),
+                    internal: false,
+                    agent_title: None,
+                },
+            ],
+            views: vec![
+                View::empty(Scope::Channel(clean_channel)),
+                View::empty(Scope::Channel(dirty_channel)),
+            ],
+            ..Default::default()
+        }
+        .into();
+
+        let capture = app.capture_worktree_removal(&target);
+        // Mirror `run_worktree_deletion`, which closes the worktree's language
+        // servers before Git removes the directory.
+        let closed = app
+            .lsp_ui
+            .manager
+            .remove_captured_worktree(capture.lsp.clone());
+        app.clear_removed_lsp_documents(&closed);
+        assert_eq!(app.lsp_ui.manager.status(clean_doc), LspStatus::Disabled);
+        assert_eq!(app.lsp_document(clean_file), None);
+
+        drop(app.handle_project_action(Action::Deleted {
+            target,
+            capture: Box::new(capture),
+            result: Ok(Box::default()),
+        }));
+        assert!(
+            !app.card_state(diff_card).unwrap().existence.is_open(),
+            "clean diff pane must be retired on worktree deletion"
+        );
+        assert!(!app.cards.contains_key(&diff_card));
+        assert!(
+            !app.card_state(clean_file).unwrap().existence.is_open(),
+            "clean file pane must be retired even after pre-closing its LSP document"
+        );
+        assert!(!app.cards.contains_key(&clean_file));
+        assert!(
+            app.card_state(dirty_card).unwrap().existence.is_open(),
+            "dirty editor must remain open for recovery"
+        );
+        assert!(app.cards.contains_key(&dirty_card));
+
+        app.retire_settled_empty_channels();
+        let retired: Vec<_> = std::iter::from_fn(|| queued.try_recv().ok())
+            .filter_map(|edit| match edit {
+                ModelEdit::RetireEmptyChannel { home, .. } => Some(home),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            retired,
+            vec![ChannelIncarnation {
+                registry,
+                channel: clean_channel,
+                creation_ordinal: 1,
+            }]
+        );
+    });
+}
+
+#[test]
+fn deleting_a_worktree_retires_empty_and_unused_default_chat_worktree_channels() {
+    use crate::workspace_model::{
+        ChannelIncarnation, ModelChannel, ModelEdit, WorkspaceModel,
+        views::{Scope, View},
+    };
+
+    let repository = PathBuf::from("/repo/.git");
+    let primary =
+        SidebarWorktree::from_durable(WorktreeId::new(), "/repo".into(), Some("main".into()));
+    let linked = SidebarWorktree::from_durable(
+        WorktreeId::new(),
+        "/repo/.worktrees/feature".into(),
+        Some("feature".into()),
+    );
+    let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
+    app.settings.default_channel_pane = settings::DefaultPane::NativeChat;
+    let (publish, queued) = super::super::workspace_model_sync::test_model_channel();
+    app.workspace_model_tx = publish;
+
+    let main_channel = ChannelId::new();
+    let unused_chat_channel = ChannelId::new();
+    let empty_worktree_channel = ChannelId::new();
+    let registry = uuid::Uuid::new_v4();
+    {
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.channels.extend([
+            crate::model::ProjectChannel {
+                title_source: crate::model::ChannelTitleSource::Manual,
+                id: main_channel,
+                project_id: project,
+                title: "Main".into(),
+                ordinal: 1,
+                shared: true,
+                cards: Vec::new(),
+                focused: None,
+                checkout: None,
+            },
+            crate::model::ProjectChannel {
+                title_source: crate::model::ChannelTitleSource::Manual,
+                id: unused_chat_channel,
+                project_id: project,
+                title: "feature".into(),
+                ordinal: 2,
+                shared: true,
+                cards: Vec::new(),
+                focused: None,
+                checkout: Some(linked.path.clone()),
+            },
+            crate::model::ProjectChannel {
+                title_source: crate::model::ChannelTitleSource::Manual,
+                id: empty_worktree_channel,
+                project_id: project,
+                title: "feature-empty".into(),
+                ordinal: 3,
+                shared: true,
+                cards: Vec::new(),
+                focused: None,
+                checkout: Some(linked.path.clone()),
+            },
+        ]);
+    }
+    app.workspace_model = WorkspaceModel {
+        identity: registry,
+        channels: vec![
+            ModelChannel {
+                id: main_channel,
+                repository: repository.clone(),
+                title: "Main".into(),
+                title_source: crate::model::ChannelTitleSource::Manual,
+                ordinal: 1,
+                checkout: None,
+                internal: false,
+                agent_title: None,
+            },
+            ModelChannel {
+                id: unused_chat_channel,
+                repository: repository.clone(),
+                title: "feature".into(),
+                title_source: crate::model::ChannelTitleSource::Manual,
+                ordinal: 2,
+                checkout: Some(linked.path.clone()),
+                internal: false,
+                agent_title: None,
+            },
+            ModelChannel {
+                id: empty_worktree_channel,
+                repository: repository.clone(),
+                title: "feature-empty".into(),
+                title_source: crate::model::ChannelTitleSource::Manual,
+                ordinal: 3,
+                checkout: Some(linked.path.clone()),
+                internal: false,
+                agent_title: None,
+            },
+        ],
+        views: vec![
+            View::empty(Scope::Channel(main_channel)),
+            View::empty(Scope::Channel(unused_chat_channel)),
+            View::empty(Scope::Channel(empty_worktree_channel)),
+        ],
+        ..Default::default()
+    }
+    .into();
+
+    drop(app.select_channel(unused_chat_channel));
+    drop(app.ensure_new_channel_default_pane(TerminalStartIntent::Background));
+    let default_chat = app.workspace.focused().expect("unused default chat");
+    assert!(app.chat_is_unused_default(default_chat));
+
+    let target = app.project_target(project, Some(linked.id)).unwrap();
+    let capture = app.capture_worktree_removal(&target);
+    drop(app.start_worktree_deletion(
+        target.clone(),
+        Answer::clean().consent(false).unwrap(),
+        Cause::Chosen,
+    ));
+    assert_eq!(app.durable.active_channel, Some(main_channel));
+    assert_eq!(
+        app.active_workspace.as_deref(),
+        Some(primary.path.as_path())
+    );
+    assert!(!app.durable.cards.iter().any(|card| card.id == default_chat));
+    // Leaving a named worktree channel before deletion completes keeps it alive.
+    assert!(
+        std::iter::from_fn(|| queued.try_recv().ok()).all(|edit| !matches!(
+            edit,
+            ModelEdit::RetireEmptyChannel { .. } | ModelEdit::RetireUnnamedChannel { .. }
+        ))
+    );
+
+    drop(app.handle_project_action(Action::Deleted {
+        target,
+        capture: Box::new(capture),
+        result: Ok(Box::default()),
+    }));
+    app.retire_settled_empty_channels();
+    let mut retired: Vec<_> = std::iter::from_fn(|| queued.try_recv().ok())
+        .filter_map(|edit| match edit {
+            ModelEdit::RetireEmptyChannel { home, .. } => Some(home),
+            _ => None,
+        })
+        .collect();
+    retired.sort_by_key(|home| home.creation_ordinal);
+    assert_eq!(
+        retired,
+        vec![
+            ChannelIncarnation {
+                registry,
+                channel: unused_chat_channel,
+                creation_ordinal: 2,
+            },
+            ChannelIncarnation {
+                registry,
+                channel: empty_worktree_channel,
+                creation_ordinal: 3,
+            },
+        ]
+    );
+}
+
+#[test]
+fn deleting_active_worktree_lands_in_main_checkout_channel_not_unchanneled_strip() {
+    // Ordinary `.git` repository with no existing main-checkout channel creates
+    // a main-checkout channel instead of dropping into an unchanneled `.git` strip.
+    {
+        let repository = PathBuf::from("/repo/.git");
+        let primary =
+            SidebarWorktree::from_durable(WorktreeId::new(), "/repo".into(), Some("main".into()));
+        let linked = SidebarWorktree::from_durable(
+            WorktreeId::new(),
+            "/repo/.worktrees/feature".into(),
+            Some("feature".into()),
+        );
+        let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
+        let feature_channel = ChannelId::new();
+        Arc::make_mut(&mut app.durable)
+            .channels
+            .push(crate::model::ProjectChannel {
+                title_source: crate::model::ChannelTitleSource::Manual,
+                id: feature_channel,
+                project_id: project,
+                title: "feature".into(),
+                ordinal: 1,
+                shared: true,
+                cards: Vec::new(),
+                focused: None,
+                checkout: Some(linked.path.clone()),
+            });
+        drop(app.select_channel(feature_channel));
+        assert_eq!(app.durable.active_channel, Some(feature_channel));
+        assert_eq!(app.active_workspace.as_deref(), Some(linked.path.as_path()));
+
+        let target = app.project_target(project, Some(linked.id)).unwrap();
+        drop(app.start_worktree_deletion(
+            target.clone(),
+            Answer::clean().consent(false).unwrap(),
+            Cause::Chosen,
+        ));
+        let landed = app
+            .durable
+            .active_channel
+            .expect("must stay in a channel on the main checkout");
+        assert_ne!(landed, feature_channel);
+        assert_eq!(
+            app.durable
+                .channels
+                .iter()
+                .find(|channel| channel.id == landed)
+                .and_then(|channel| channel.checkout.as_deref()),
+            None
+        );
+        assert_eq!(
+            app.active_workspace.as_deref(),
+            Some(primary.path.as_path())
+        );
+
+        let capture = app.capture_worktree_removal(&target);
+        drop(app.handle_project_action(Action::Deleted {
+            target,
+            capture: Box::new(capture),
+            result: Ok(Box::default()),
+        }));
+        assert_eq!(app.durable.active_channel, Some(landed));
+        assert_eq!(
+            app.active_workspace.as_deref(),
+            Some(primary.path.as_path())
+        );
+    }
+
+    // Relocated gitdir repository with an existing main-checkout channel lands
+    // in that channel on the main checkout, both on start and on completion.
+    {
+        let repository = PathBuf::from("/store/git");
+        let primary =
+            SidebarWorktree::from_durable(WorktreeId::new(), "/repo".into(), Some("main".into()));
+        let linked = SidebarWorktree::from_durable(
+            WorktreeId::new(),
+            "/repo/.worktrees/feature".into(),
+            Some("feature".into()),
+        );
+        let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
+        let main_channel = ChannelId::new();
+        let feature_channel = ChannelId::new();
+        Arc::make_mut(&mut app.durable).channels.extend([
+            crate::model::ProjectChannel {
+                title_source: crate::model::ChannelTitleSource::Manual,
+                id: main_channel,
+                project_id: project,
+                title: "Main".into(),
+                ordinal: 1,
+                shared: true,
+                cards: Vec::new(),
+                focused: None,
+                checkout: None,
+            },
+            crate::model::ProjectChannel {
+                title_source: crate::model::ChannelTitleSource::Manual,
+                id: feature_channel,
+                project_id: project,
+                title: "feature".into(),
+                ordinal: 2,
+                shared: true,
+                cards: Vec::new(),
+                focused: None,
+                checkout: Some(linked.path.clone()),
+            },
+        ]);
+        drop(app.select_channel(feature_channel));
+
+        let target = app.project_target(project, Some(linked.id)).unwrap();
+        drop(app.start_worktree_deletion(
+            target.clone(),
+            Answer::clean().consent(false).unwrap(),
+            Cause::Chosen,
+        ));
+        assert_eq!(app.durable.active_channel, Some(main_channel));
+        assert_eq!(
+            app.active_workspace.as_deref(),
+            Some(primary.path.as_path())
+        );
+
+        // Even if the window was somehow still on the deleted worktree's strip
+        // when `Action::Deleted` arrives, it lands in `main_channel` on `/repo`.
+        drop(app.select_worktree(linked.path.clone(), false));
+        assert_eq!(app.durable.active_channel, None);
+        assert_eq!(app.active_workspace.as_deref(), Some(linked.path.as_path()));
+        let capture = app.capture_worktree_removal(&target);
+        drop(app.handle_project_action(Action::Deleted {
+            target,
+            capture: Box::new(capture),
+            result: Ok(Box::default()),
+        }));
+        assert_eq!(app.durable.active_channel, Some(main_channel));
+        assert_eq!(
+            app.active_workspace.as_deref(),
+            Some(primary.path.as_path())
+        );
+    }
+
+    // Relocated gitdir repository with no existing main-checkout channel
+    // creates an unnamed main-checkout channel (`checkout: None`) on `/repo`.
+    {
+        let repository = PathBuf::from("/store/git");
+        let primary =
+            SidebarWorktree::from_durable(WorktreeId::new(), "/repo".into(), Some("main".into()));
+        let linked = SidebarWorktree::from_durable(
+            WorktreeId::new(),
+            "/repo/.worktrees/feature".into(),
+            Some("feature".into()),
+        );
+        let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
+        let feature_channel = ChannelId::new();
+        Arc::make_mut(&mut app.durable)
+            .channels
+            .push(crate::model::ProjectChannel {
+                title_source: crate::model::ChannelTitleSource::Manual,
+                id: feature_channel,
+                project_id: project,
+                title: "feature".into(),
+                ordinal: 1,
+                shared: true,
+                cards: Vec::new(),
+                focused: None,
+                checkout: Some(linked.path.clone()),
+            });
+        drop(app.select_channel(feature_channel));
+
+        let target = app.project_target(project, Some(linked.id)).unwrap();
+        drop(app.start_worktree_deletion(
+            target.clone(),
+            Answer::clean().consent(false).unwrap(),
+            Cause::Chosen,
+        ));
+        let landed = app
+            .durable
+            .active_channel
+            .expect("must create a channel on the main checkout");
+        assert_ne!(landed, feature_channel);
+        let created = app
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.id == landed)
+            .unwrap();
+        assert_eq!(created.checkout, None);
+        assert!(created.title.is_empty());
+        assert_eq!(
+            created.title_source,
+            crate::model::ChannelTitleSource::Manual
+        );
+        assert_eq!(
+            app.active_workspace.as_deref(),
+            Some(primary.path.as_path())
+        );
+
+        let capture = app.capture_worktree_removal(&target);
+        drop(app.handle_project_action(Action::Deleted {
+            target,
+            capture: Box::new(capture),
+            result: Ok(Box::default()),
+        }));
+        assert_eq!(app.durable.active_channel, Some(landed));
+        assert_eq!(
+            app.active_workspace.as_deref(),
+            Some(primary.path.as_path())
+        );
+    }
+}
+
+#[test]
+fn deleting_a_worktree_keeps_channel_with_live_shared_view_pane() {
+    use crate::workspace_model::{
+        ChannelIncarnation, ModelChannel, ModelEdit, WorkspaceModel,
+        views::{Pane, Scope, View},
+    };
+
+    let repository = PathBuf::from("/repo/.git");
+    let primary =
+        SidebarWorktree::from_durable(WorktreeId::new(), "/repo".into(), Some("main".into()));
+    let linked = SidebarWorktree::from_durable(
+        WorktreeId::new(),
+        "/repo/.worktrees/feature".into(),
+        Some("feature".into()),
+    );
+    let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
+    let (publish, queued) = super::super::workspace_model_sync::test_model_channel();
+    app.workspace_model_tx = publish;
+
+    let peer_channel = ChannelId::new();
+    let registry = uuid::Uuid::new_v4();
+    let peer_card = super::super::tests::terminal_card_state();
+    let peer_pane = Pane::from_card(&peer_card, None).unwrap();
+    Arc::make_mut(&mut app.durable)
+        .channels
+        .push(crate::model::ProjectChannel {
+            title_source: crate::model::ChannelTitleSource::Manual,
+            id: peer_channel,
+            project_id: project,
+            title: "feature".into(),
+            ordinal: 1,
+            shared: true,
+            cards: Vec::new(),
+            focused: None,
+            checkout: Some(linked.path.clone()),
+        });
+    app.workspace_model = WorkspaceModel {
+        identity: registry,
+        channels: vec![ModelChannel {
+            id: peer_channel,
+            repository: repository.clone(),
+            title: "feature".into(),
+            title_source: crate::model::ChannelTitleSource::Manual,
+            ordinal: 1,
+            checkout: Some(linked.path.clone()),
+            internal: false,
+            agent_title: None,
+        }],
+        views: vec![View {
+            scope: Scope::Channel(peer_channel),
+            revision: 3,
+            panes: vec![peer_pane],
+            retired: Vec::new(),
+            chat_pane_successions: Vec::new(),
+        }],
+        ..Default::default()
+    }
+    .into();
+
+    let target = app.project_target(project, Some(linked.id)).unwrap();
+    let capture = app.capture_worktree_removal(&target);
+    drop(app.handle_project_action(Action::Deleted {
+        target,
+        capture: Box::new(capture),
+        result: Ok(Box::default()),
+    }));
+
+    let home = ChannelIncarnation {
+        registry,
+        channel: peer_channel,
+        creation_ordinal: 1,
+    };
+    assert!(
+        !app.channel_ui.retire_candidates.contains_key(&home),
+        "channel holding a live shared pane in another window must not be armed for retirement"
+    );
+    app.retire_settled_empty_channels();
+    assert!(
+        std::iter::from_fn(|| queued.try_recv().ok()).all(|edit| !matches!(
+            edit,
+            ModelEdit::RetireEmptyChannel { .. } | ModelEdit::RetireUnnamedChannel { .. }
+        ))
+    );
+}
+
+#[test]
+fn project_close_dialog_lists_agents_working_in_it_from_other_projects_channels() {
+    use crate::workspace_model::{ModelChannel, ModelProject, WorkspaceModel};
+
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let repo_x = PathBuf::from("/code/project-x/.git");
+    let repo_y = PathBuf::from("/code/project-y/.git");
+    let proj_x = ProjectId::new();
+    let proj_y = ProjectId::new();
+    let chan_x = ChannelId::new();
+    let chan_y = ChannelId::new();
+    let registry = uuid::Uuid::new_v4();
+
+    *app.sidebar_model.projects = vec![
+        SidebarProject::new(
+            proj_x,
+            RepositoryId::new(),
+            "project-x".into(),
+            repo_x.clone(),
+            vec![SidebarWorktree::new(
+                crate::model::WorktreeId::new(),
+                "/code/project-x".into(),
+                Some("main".into()),
+                false,
+                false,
+                None,
+                None,
+                None,
+            )],
+            Vec::new(),
+        ),
+        SidebarProject::new(
+            proj_y,
+            RepositoryId::new(),
+            "project-y".into(),
+            repo_y.clone(),
+            vec![SidebarWorktree::new(
+                crate::model::WorktreeId::new(),
+                "/code/project-y".into(),
+                Some("main".into()),
+                false,
+                false,
+                None,
+                None,
+                None,
+            )],
+            Vec::new(),
+        ),
+    ];
+
+    let make_agent = |name: &str, channel: ChannelId, closed: bool| crate::agent_execution::Agent {
+        name: Some(name.into()),
+        id: crate::model::AgentId::new(),
+        origin: crate::agent_execution::Origin::User,
+        spec: crate::agent_execution::Spec {
+            provider: crate::agent::Provider::Claude,
+            account: None,
+            model: None,
+            permission_mode: None,
+            reasoning_effort: None,
+            surface: crate::agent_execution::Surface::Chat,
+            target: crate::agent_execution::Target {
+                repository: repo_x.clone(),
+                directory: PathBuf::from("/code/project-x"),
+                placement: None,
+            },
+        },
+        placement: crate::agent_execution::Placement::Channel(channel),
+        session: None,
+        console: None,
+        created_ms: 0,
+        closed,
+    };
+
+    app.workspace_model = WorkspaceModel {
+        identity: registry,
+        projects: vec![
+            ModelProject {
+                repository: repo_x.clone(),
+                name: "project-x".into(),
+                kind: ProjectKind::Git,
+                ordinal: 1,
+            },
+            ModelProject {
+                repository: repo_y.clone(),
+                name: "project-y".into(),
+                kind: ProjectKind::Git,
+                ordinal: 2,
+            },
+        ],
+        channels: vec![
+            ModelChannel {
+                id: chan_x,
+                repository: repo_x.clone(),
+                title: "X Main".into(),
+                title_source: crate::model::ChannelTitleSource::Manual,
+                ordinal: 1,
+                checkout: None,
+                internal: false,
+                agent_title: None,
+            },
+            ModelChannel {
+                id: chan_y,
+                repository: repo_y.clone(),
+                title: "Integration".into(),
+                title_source: crate::model::ChannelTitleSource::Manual,
+                ordinal: 1,
+                checkout: None,
+                internal: false,
+                agent_title: None,
+            },
+        ],
+        agents: vec![
+            // Shown in project-y: MUST be listed.
+            make_agent("reviewer", chan_y, false),
+            // Shown in project-x itself: MUST NOT be listed.
+            make_agent("local-worker", chan_x, false),
+            // Closed agent in project-y: MUST NOT be listed.
+            make_agent("old-worker", chan_y, true),
+        ],
+        ..Default::default()
+    }
+    .into();
+
+    // Closing only project-x lists `reviewer` in `project-y · Integration`.
+    let kept = app.agents_kept_in_other_projects(&[repo_x.as_path()]);
+    assert_eq!(
+        kept,
+        vec![KeptElsewhereAgent {
+            agent: "reviewer".into(),
+            project: "project-y".into(),
+            channel: "Integration".into(),
+        }]
+    );
+
+    // Closing both project-x and project-y together omits `reviewer` since
+    // project-y is also being closed.
+    assert!(
+        app.agents_kept_in_other_projects(&[repo_x.as_path(), repo_y.as_path()])
+            .is_empty()
+    );
+
+    // Open the single-project removal dialog and check the rendered text.
+    app.project_ui.remove_dialog = Some(ProjectRemoval {
+        project: Some(proj_x),
+        repository: repo_x,
+        kind: ProjectKind::Git,
+        name: "project-x".into(),
+        channels: BTreeSet::from([chan_x]),
+        local_channels: BTreeSet::new(),
+        registry,
+        changed: false,
+    });
+    let mut dialog = app.project_dialog_view().expect("remove project dialog");
+    let renderer = crate::app::tests::headless_renderer();
+    let mut tree = iced::advanced::widget::Tree::new(dialog.as_widget());
+    let node = dialog.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &iced::advanced::layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 900.0)),
+    );
+    #[derive(Default)]
+    struct CollectText(Vec<String>);
+    impl iced::advanced::widget::Operation for CollectText {
+        fn container(&mut self, _: Option<&widget::Id>, _: iced::Rectangle) {}
+        fn traverse(
+            &mut self,
+            operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation),
+        ) {
+            operate(self);
+        }
+        fn text(&mut self, _: Option<&widget::Id>, _: iced::Rectangle, text: &str) {
+            self.0.push(text.to_owned());
+        }
+    }
+    let mut texts = CollectText::default();
+    dialog.as_widget_mut().operate(
+        &mut tree,
+        iced::advanced::Layout::new(&node),
+        &renderer,
+        &mut texts,
+    );
+    assert!(
+        texts
+            .0
+            .iter()
+            .any(|line| line.contains("1 agent works in project-x")
+                && line.contains("will keep running there")),
+        "{:?}",
+        texts.0
+    );
+    assert!(
+        texts
+            .0
+            .iter()
+            .any(|line| line.contains("reviewer") && line.contains("project-y · Integration")),
+        "{:?}",
+        texts.0
+    );
 }

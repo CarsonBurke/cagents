@@ -32,7 +32,7 @@ impl Runtime {
             new_scope.clone(),
         );
         // Queued actions and Find navigation still name the old scope.
-        self.find_navigation.cancel();
+        self.find_navigation.stand_down();
         self.row_owners.clear();
         self.selected_subagent = new_scope;
     }

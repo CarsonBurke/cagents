@@ -10,7 +10,7 @@ use crate::{
     github_identity::GitHubRepoKey,
     host::{
         agent_execution,
-        model::{AuthorityError, Registry, command_runs},
+        model::{AuthorityError, Led, Registry, command_runs},
         state::SharedHost,
     },
     terminal_ipc::ServerMessage,
@@ -220,6 +220,7 @@ pub(super) struct Prepared {
     origin: Origin,
     definition: Definition,
     target: context::Target,
+    launch: execution::Target,
     name: Option<String>,
     prompt: String,
     remembered: Option<GitHubRepoKey>,
@@ -257,6 +258,13 @@ pub(super) fn prepare(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(outcome) = store.replay_command_run(&origin, request)? {
             return Ok(Preparation::Done(Response::Run(Box::new(outcome))));
+        }
+        // An agent gets a command's prompt with no sender, so what a linked
+        // computer's session puts in it would read as the person's.
+        if request.agent.is_some() && super::device_trust::is_peer_capability(authority) {
+            return Err(RunError::PermissionDenied(
+                crate::commands::NOT_ON_A_DEVICES_AGENT.into(),
+            ));
         }
         let command = store.command(request.command)?;
         if command.revision != request.revision {
@@ -311,7 +319,20 @@ pub(super) fn prepare(
     {
         target.follow_branch(branch);
     }
-    let launch = launch_target(&target);
+    let mut launch = launch_target(&target);
+    match crate::project_location::start_directory(
+        launch.directory.clone(),
+        &crate::project_location::ProjectLocation {
+            key: launch.repository.clone(),
+            kind: target.project.kind,
+        },
+        request.project.as_deref().unwrap_or(&launch.repository),
+    ) {
+        Ok(directory) => launch.directory = directory,
+        // An existing agent goes on where it already works.
+        Err(_) if request.agent.is_some() => {}
+        Err(error) => return Err(RunError::InvalidRequest(error)),
+    }
     let prompt = definition
         .render_prompt(
             target.subject.as_ref(),
@@ -338,6 +359,7 @@ pub(super) fn prepare(
         origin,
         definition,
         target,
+        launch,
         name,
         prompt,
         remembered,
@@ -424,6 +446,7 @@ pub(super) fn accept(
         origin,
         definition,
         target,
+        launch: place,
         name,
         prompt,
         remembered,
@@ -461,6 +484,7 @@ pub(super) fn accept(
         agent_execution::caller_ceiling(host, authority).map_err(RunError::PermissionDenied)?;
     let mut existing_ceilings = Vec::new();
     let mut launch = None;
+    let mut led = Led::default();
     let (destination, routing) = if let Some(id) = request.agent {
         let agent = existing(
             &registry
@@ -477,7 +501,7 @@ pub(super) fn accept(
         let (spec, route, reserved) = accounts::select(
             host,
             &definition,
-            &launch_target(&target),
+            &place,
             ceiling.as_ref(),
             request.account.as_ref(),
         )?;
@@ -490,6 +514,8 @@ pub(super) fn accept(
             ..spec.clone()
         };
         launch = Some((spec, reserved));
+        led = agent_execution::sandbox::asked(host, authority, &origin, ceiling.as_ref())
+            .map_err(RunError::Unavailable)?;
         (Destination::New(asked), Some(route))
     };
     let foreground = host
@@ -519,6 +545,7 @@ pub(super) fn accept(
         },
         &run,
         launch,
+        led,
     )?;
     if matches!(
         outcome,

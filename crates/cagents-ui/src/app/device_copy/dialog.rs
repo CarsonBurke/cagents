@@ -388,15 +388,14 @@ impl Cagents {
                 .row_spacing(space::S as u16)
                 .into()
         };
-        let mut content = self.device_copies_also_waiting(comparison.id);
-        content.extend([
+        // The title first, which also names the dialog to a screen reader.
+        let mut content = vec![
             widget::column::with_children(header)
                 .spacing(space::XXS)
                 .into(),
-            key.into(),
-            explanation.into(),
-            body,
-        ]);
+        ];
+        content.extend(self.device_copies_also_waiting(comparison.id));
+        content.extend([key.into(), explanation.into(), body]);
         // However short the window, the choices stay in reach and the rest
         // scrolls.
         Some(dialog_ui::scrolling_surface_with_actions(
@@ -512,7 +511,6 @@ impl Cagents {
                             .spacing(space::XS)
                             .into(),
                     ),
-                    false,
                 ))
             })
             .collect();
@@ -523,7 +521,6 @@ impl Cagents {
                     notice.severity,
                     crate::app::notice_body(notice.message.as_str()),
                     None,
-                    false,
                 )
             })
         }));
@@ -750,19 +747,19 @@ mod tests {
             app.device_dialog_dismissal(),
             Some(Message::DeviceCopy(Event::CloseComparison))
         ));
-        drop(app.cancel_form_dialog());
+        drop(app.dismiss_top_modal());
         assert!(app.device_ui.comparison.is_none());
         assert!(app.device_ui.open, "back to the tools");
         assert!(matches!(
             app.device_dialog_dismissal(),
             Some(Message::Device(device_ui::Action::Close))
         ));
-        drop(app.cancel_form_dialog());
+        drop(app.dismiss_top_modal());
         assert!(!app.device_ui.open);
 
         round(&mut app, Message::DeviceCopy(Event::Compare(id))).await;
         assert!(app.device_ui.open);
-        drop(app.cancel_form_dialog());
+        drop(app.dismiss_top_modal());
         assert!(app.device_ui.comparison.is_none());
         assert!(!app.device_ui.open, "closed, as it was");
     }

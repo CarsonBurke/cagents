@@ -60,11 +60,10 @@ impl Cagents {
                 .width(Length::Fill)
                 .into(),
             action,
-            false,
         )
     }
 
-    fn recovery_checkout_census(&self) -> Result<Vec<PathBuf>, String> {
+    fn recovery_checkout_census(&self) -> Vec<PathBuf> {
         let mut census = operation_recovery::CheckoutCensus::default();
         census.add_projects(&self.sidebar_model.projects);
         for runtime in self.cards.values() {
@@ -75,7 +74,7 @@ impl Cagents {
             };
             census.add_repository(runtime);
         }
-        census.finish()
+        census.into_paths()
     }
 
     /// Readies a pane's save. A device pane's save is held to the file by
@@ -88,20 +87,13 @@ impl Cagents {
         ) {
             return true;
         }
-        let paths = match self.recovery_checkout_census() {
-            Ok(paths) => paths,
-            Err(error) => {
-                self.status = Some(TransientNotice::error(Raised::Asked, error));
-                return false;
-            }
-        };
+        let paths = self.recovery_checkout_census();
         match self.cards.get_mut(&card) {
             Some(CardRuntime::Repository(runtime)) => operation_recovery::prepare_repository_save(
                 &self.operation_recovery,
                 runtime,
-                || Ok(paths),
-            )
-            .unwrap_or(false),
+                paths,
+            ),
             _ => false,
         }
     }

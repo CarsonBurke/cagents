@@ -61,7 +61,7 @@ pub(crate) struct Passing {
     pub(crate) scope: u64,
     /// The rows to go to, the best first, which may be listed only a while
     /// after the control has gone. With none of them there, or none named, the
-    /// row that had the keyboard before the control takes it.
+    /// row of `scope` that had the keyboard before the control takes it.
     pub(crate) wanted: Vec<RowMark>,
 }
 
@@ -79,6 +79,43 @@ pub(crate) fn passing_control<'a, Message: 'a>(
         on_focused_key: None,
     }
     .into()
+}
+
+/// Names `control`, such as a checkbox in a row, for [`retain_row_focus`].
+pub(crate) fn marked_control<'a, Message: 'a>(
+    control: impl Into<Element<'a, Message>>,
+    mark: RowMark,
+) -> Element<'a, Message> {
+    super::Effect {
+        content: control.into(),
+        kind: super::Kind::Marked(mark),
+        tip: None,
+        on_focused_key: None,
+    }
+    .into()
+}
+
+/// Wraps the content of a row's button, so that the button is the row's stop
+/// in a [`keyboard_list`](super::keyboard_list) and is the control `mark`
+/// names. An operation visits the controls inside a button before the button,
+/// so marking the button itself would name the first of those.
+pub(crate) fn row_content<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    mark: RowMark,
+) -> Element<'a, Message> {
+    super::Effect {
+        content: content.into(),
+        kind: super::Kind::RowContent(mark),
+        tip: None,
+        on_focused_key: None,
+    }
+    .into()
+}
+
+/// What a [`RowMark`] or a [`Passing`] control keeps of a value to know it by.
+pub(crate) fn mark_hash(value: impl std::hash::Hash) -> u64 {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(value)
 }
 
 /// Wraps the scrollable around rows that report a [`RowMark`], and any
@@ -320,10 +357,10 @@ impl Operation for ScrollTo {
 }
 
 /// Moves the keyboard to the first of `wanted` that is drawn in the
-/// scrollable named `within`, and scrolls it into view. With none of them
-/// there the keyboard stays where it is.
+/// scrollable named `within`, or without a name anywhere, and scrolls it into
+/// view. With none of them there the keyboard stays where it is.
 pub(crate) fn focus_row<T: Send + 'static>(
-    within: Id,
+    within: Option<Id>,
     wanted: Vec<RowMark>,
 ) -> cosmic::iced::Task<T> {
     cosmic::iced::advanced::widget::operate(FindRow {
@@ -333,24 +370,25 @@ pub(crate) fn focus_row<T: Send + 'static>(
     })
 }
 
-/// Whether a walk is inside the scrollable of one name.
+/// Whether a walk is inside the scrollable of one name, as it always is
+/// without one.
 struct Within {
-    id: Id,
+    id: Option<Id>,
     entering: bool,
     inside: bool,
 }
 
 impl Within {
-    fn new(id: Id) -> Self {
+    fn new(id: Option<Id>) -> Self {
         Self {
+            inside: id.is_none(),
             id,
             entering: false,
-            inside: false,
         }
     }
 
     fn scrollable(&mut self, id: Option<&Id>) {
-        self.entering = id == Some(&self.id);
+        self.entering = self.id.is_some() && id == self.id.as_ref();
     }
 
     /// Enters what was just visited; returns what to leave it as.
@@ -406,6 +444,7 @@ impl<T: 'static> Operation<T> for FindRow {
                     within: Within::new(self.within.id.clone()),
                     target: *target,
                     next: false,
+                    found: false,
                 }))
             })
     }
@@ -417,6 +456,8 @@ struct FocusRow {
     target: RowMark,
     /// The next control is the row's.
     next: bool,
+    /// The same row may be drawn in two panels, and only one has the keyboard.
+    found: bool,
 }
 
 impl<T: 'static> Operation<T> for FocusRow {
@@ -439,7 +480,8 @@ impl<T: 'static> Operation<T> for FocusRow {
 
     fn custom(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn std::any::Any) {
         if let Some(mark) = state.downcast_ref::<RowMark>() {
-            self.next = self.within.inside && *mark == self.target;
+            self.next = !self.found && self.within.inside && *mark == self.target;
+            self.found |= self.next;
         }
     }
 
@@ -458,6 +500,42 @@ impl<T: 'static> Operation<T> for FocusRow {
 
     fn finish(&self) -> operation::Outcome<T> {
         operation::Outcome::Chain(Box::new(super::revealing_focused::<T>()))
+    }
+}
+
+/// Whether `event` is Shift with an arrow key, which picks a range of files,
+/// and if so whether downward.
+fn extends_down(event: &Event) -> Option<bool> {
+    let Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Named(key),
+        modifiers,
+        ..
+    }) = event
+    else {
+        return None;
+    };
+    match key {
+        _ if *modifiers != keyboard::Modifiers::SHIFT => None,
+        keyboard::key::Named::ArrowDown => Some(true),
+        keyboard::key::Named::ArrowUp => Some(false),
+        _ => None,
+    }
+}
+
+/// The item after `held`, or before it, among those the same key acts on, over
+/// the folders and headings between them.
+fn next_in_group(rows: &[RowMark], held: RowMark, down: bool) -> Option<RowMark> {
+    let at = rows.iter().position(|mark| *mark == held)?;
+    let wanted = |mark: &&RowMark| {
+        mark.scope == held.scope
+            && mark.group == held.group
+            && mark.kind == RowKind::Item
+            && mark.control == 0
+    };
+    if down {
+        rows[at + 1..].iter().find(wanted).copied()
+    } else {
+        rows[..at].iter().rev().find(wanted).copied()
     }
 }
 
@@ -534,7 +612,10 @@ fn from_passing(
         .filter(item)
         .find(|mark| now.contains(mark))
         .copied()
-        .or_else(|| last.and_then(|(held, before)| successor(before, *held, now)))
+        .or_else(|| {
+            last.filter(|(held, _)| held.scope == scope)
+                .and_then(|(held, before)| successor(before, *held, now))
+        })
         .or_else(|| own().find(item).or_else(|| own().next()).copied())
 }
 
@@ -676,6 +757,10 @@ impl<Message> RetainRowFocus<'_, Message> {
         };
         self.walk(tree, layout, renderer, Some(target));
         let state = tree.state.downcast_mut::<State>();
+        // Returned to the control it was on, it is where the reader left it.
+        if row.is_none() || state.held.map(|held| held.at) != row {
+            super::KEYBOARD_HANDED_ON.set(row.is_some());
+        }
         state.rows = rows;
         state.held = row.map(|at| Held {
             at,
@@ -802,6 +887,18 @@ impl<Message> Widget<Message, Theme, Renderer> for RetainRowFocus<'_, Message> {
             shell,
             viewport,
         );
+        // A row that took Shift with an arrow picks the next file too, which
+        // the keyboard goes on to.
+        if self.enabled
+            && !captured
+            && shell.is_event_captured()
+            && let Some(down) = extends_down(event)
+            && let Some(held) = before
+            && let Some(next) = next_in_group(&tree.state.downcast_ref::<State>().rows, held, down)
+        {
+            self.walk(tree, layout, renderer, Some(Target::Row(next)));
+            shell.request_redraw();
+        }
         let state = tree.state.downcast_mut::<State>();
         let note = match event {
             Event::Keyboard(keyboard::Event::KeyPressed { .. }) => {

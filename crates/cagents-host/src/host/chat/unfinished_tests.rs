@@ -35,6 +35,12 @@ fn wait_until(mut ready: impl FnMut() -> bool) {
 
 impl Fixture {
     fn at_work() -> Self {
+        Self::at_work_noticing(|| {})
+    }
+
+    /// As [`Self::at_work`], doing `noticed` before the daemon hears of anything
+    /// its provider does.
+    fn at_work_noticing(noticed: impl Fn() + Send + Sync + 'static) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let host = completion_wake_host();
         let (unfinished, writer) = Unfinished::at(&directory.path().join("chats.sqlite3")).unwrap();
@@ -42,6 +48,7 @@ impl Fixture {
         let id = TerminalId::new();
         let weak = Arc::downgrade(&host);
         let (handle, launch) = direct_completion_actor(AT_WORK, directory.path(), move |update| {
+            noticed();
             changed(&weak, id, update);
         });
         completion_wake_record(&host, id, uuid::Uuid::new_v4(), handle.clone(), launch);
@@ -150,7 +157,7 @@ impl Helped {
             owned_codex_listener: None,
             native_continuity: chat::NativeContinuity::RetainedClaudeActor { protocol: 2 },
         };
-        Self::attached(host, source, tempfile::tempdir().unwrap(), |_| {})
+        Self::attached(host, source, tempfile::tempdir().unwrap(), false, |_| {})
     }
 
     /// What `host` knows of the chat once it is attached to a helper that
@@ -159,6 +166,7 @@ impl Helped {
         host: SharedHost,
         source: Session,
         directory: tempfile::TempDir,
+        reattached: bool,
         already: impl FnOnce(&mut Script),
     ) -> Self {
         let (weak, id) = (Arc::downgrade(&host), source.id);
@@ -173,7 +181,11 @@ impl Helped {
         host.services().set_unfinished(Some(unfinished.clone()));
         let instance = handle.actor_identity().unwrap().instance;
         completion_wake_record(&host, id, instance, handle.clone(), source.launch.clone());
-        host.lock().unwrap().chat_added(id);
+        if reattached {
+            host.lock().unwrap().chat_reattached(id);
+        } else {
+            host.lock().unwrap().chat_added(id);
+        }
         Self {
             host,
             source,
@@ -203,7 +215,7 @@ impl Helped {
         self.unfinished.exiting();
         drop(self.writer.take());
         self.source.proof = Some(host.lock().unwrap().proof().clone());
-        let next = Self::attached(host, self.source, self.directory, already);
+        let next = Self::attached(host, self.source, self.directory, true, already);
         crate::host::unfinished::restored(&next.host);
         next
     }
@@ -362,6 +374,39 @@ fn an_agent_is_stopping_only_while_its_stopped_turn_runs() {
     assert_eq!(chat.standing(), Standing::Working);
 }
 
+/// A phone reads the list again only when told to, and a subagent that works
+/// on keeps the activity as it was.
+#[test]
+fn a_phone_is_told_when_a_stop_is_asked_and_when_the_stopped_turn_ends() {
+    use crate::terminal_ipc::MobileWatch;
+    let chat = Helped::new();
+    chat.reports(|script| {
+        script.activity = Some(ActivityState::Working);
+        script.busy = true;
+        script.turn = 4;
+    });
+    let _phone = chat.host.lock().unwrap().register_client(1);
+    chat.host.watch_mobile(1, MobileWatch::Sessions).unwrap();
+    let read = || {
+        chat.host
+            .watchers()
+            .mobile_snapshot_started(1, MobileWatch::Sessions)
+    };
+    let told = || chat.host.watchers().mobile_pending(1);
+    read();
+    assert!(!told());
+    crate::host::unfinished::stopping(&chat.host, Some(chat.source.id), &chat.handle, || Ok(()))
+        .unwrap();
+    assert!(told());
+    read();
+    chat.reports(|script| {
+        script.busy = false;
+        script.prompts += 1;
+    });
+    assert!(told());
+    assert_eq!(chat.standing(), Standing::Working);
+}
+
 /// A confirmation to stop the daemon can name what would be lost.
 #[test]
 fn the_daemon_names_the_commands_its_chats_have_running() {
@@ -459,6 +504,228 @@ fn a_run_that_ended_between_daemons_is_told_by_its_helper() {
     );
 }
 
+/// A chat stopped before a daemon restart stays stopping for that exact turn
+/// while its helper winds down or after it exited, without swallowing failures
+/// from refused stops or later unstopped turns on a halted chat.
+#[test]
+fn a_stopped_chat_stays_stopping_and_unfailed_across_a_daemon_restart() {
+    use crate::host::unfinished::{self, Who, tests::on_disk};
+
+    let stopped_before_restart = |commands: &[&str]| {
+        let chat = Helped::new();
+        chat.reports(|script| {
+            script.activity = Some(ActivityState::Working);
+            script.busy = true;
+            script.turn = 4;
+            script.background_commands = commands.iter().map(|&c| c.to_owned()).collect();
+        });
+        unfinished::interrupted(&chat.host, chat.source.id, Who::Person);
+        unfinished::stopping(&chat.host, Some(chat.source.id), &chat.handle, || Ok(())).unwrap();
+        assert_eq!(chat.standing(), Standing::Stopping);
+        chat
+    };
+
+    // Still winding down on reattach: initialized as stopping, nothing on disk,
+    // turn failure suppressed, and exit leaves nothing crashed.
+    let chat = stopped_before_restart(&[]).restarts(|script| {
+        script.activity = Some(ActivityState::Working);
+        script.busy = true;
+        script.turn = 4;
+    });
+    assert_eq!(chat.standing(), Standing::Stopping);
+    assert_eq!(chat.left(), []);
+    chat.unfinished.keep();
+    assert_eq!(
+        on_disk(&chat.directory.path().join("chats.sqlite3"), "unfinished"),
+        0
+    );
+    unfinished::failed(&chat.host, &chat.source);
+    assert_eq!(chat.left(), []);
+    chat.reports(|script| {
+        script.worked_at_exit = Some(true);
+        script.exited = true;
+    });
+    assert_eq!(chat.left(), []);
+
+    // Already idle on reattach: late turn failure of turn 4 is suppressed, a
+    // next turn starting `Working` before `turn_started(5)` is not marked
+    // stopping, and turn 5 can fail.
+    let chat = stopped_before_restart(&[]).restarts(|script| {
+        script.activity = Some(ActivityState::Idle);
+        script.turn = 4;
+    });
+    unfinished::failed(&chat.host, &chat.source);
+    assert_eq!(chat.left(), []);
+    unfinished::turn_started(&chat.host, chat.source.id, 5);
+    unfinished::failed(&chat.host, &chat.source);
+    assert_eq!(chat.left(), [("failed".to_owned(), None)]);
+
+    let chat = stopped_before_restart(&[]).restarts(|script| {
+        script.activity = Some(ActivityState::Idle);
+        script.turn = 4;
+    });
+    chat.reports(|script| {
+        script.activity = Some(ActivityState::Working);
+        script.busy = true;
+    });
+    chat.reports(|script| {
+        script.worked_at_exit = Some(true);
+        script.exited = true;
+    });
+    assert_eq!(chat.left(), crashed(None));
+
+    // Exited before reattach with a background command still running: marked
+    // cut off for the command, not crashed for the stopped turn.
+    let chat = stopped_before_restart(&["Run host tests"]).restarts(|script| {
+        script.turn = 4;
+        script.worked_at_exit = Some(true);
+        script.background_commands = vec!["Run host tests".into()];
+        script.exited = true;
+    });
+    assert_eq!(
+        chat.left(),
+        [(
+            "cut off".to_owned(),
+            Some("1 command was still running: Run host tests".to_owned()),
+        )]
+    );
+
+    // Exited before reattach after its background command finished: nothing lost.
+    let chat = stopped_before_restart(&["Run host tests"]).restarts(|script| {
+        script.turn = 4;
+        script.worked_at_exit = Some(true);
+        script.exited = true;
+    });
+    assert_eq!(chat.left(), []);
+
+    // A later unstopped turn already running on reattach clears `stopped` even
+    // while `halted` stands, so its crash still reports.
+    let chat = stopped_before_restart(&[]).restarts(|script| {
+        script.activity = Some(ActivityState::Working);
+        script.busy = true;
+        script.turn = 5;
+    });
+    assert_eq!(chat.standing(), Standing::Working);
+    chat.reports(|script| {
+        script.worked_at_exit = Some(true);
+        script.exited = true;
+    });
+    assert_eq!(chat.left(), crashed(None));
+
+    // A refused Stop rolls back `stopped` even while `halted` stands, so a
+    // failure after restart still shows.
+    let chat = Helped::new();
+    chat.reports(|script| {
+        script.activity = Some(ActivityState::Working);
+        script.busy = true;
+        script.turn = 4;
+    });
+    unfinished::interrupted(&chat.host, chat.source.id, Who::Person);
+    let refused = Err(chat::runtime::Rejection::Refused("unavailable".into()));
+    assert_eq!(
+        unfinished::stopping(&chat.host, Some(chat.source.id), &chat.handle, || {
+            refused.clone()
+        }),
+        refused
+    );
+    let chat = chat.restarts(|script| {
+        script.activity = Some(ActivityState::Working);
+        script.busy = true;
+        script.turn = 4;
+    });
+    assert_eq!(chat.standing(), Standing::Working);
+    unfinished::failed(&chat.host, &chat.source);
+    assert_eq!(chat.left(), [("failed".to_owned(), None)]);
+
+    // Live upgrade confirms exit and removes chat records during shutdown:
+    // `stopped` survives and keeps the reattached turn stopping.
+    let chat = stopped_before_restart(&[]);
+    chat.unfinished.exit_confirmed();
+    chat.host.lock().unwrap().remove_chat(chat.source.id);
+    let chat = chat.restarts(|script| {
+        script.activity = Some(ActivityState::Working);
+        script.busy = true;
+        script.turn = 4;
+    });
+    assert_eq!(chat.standing(), Standing::Stopping);
+    unfinished::failed(&chat.host, &chat.source);
+    assert_eq!(chat.left(), []);
+
+    // Reattached while activity is still Unknown: a later Working update keeps
+    // `stopping = true`, so exiting while winding down is not marked crashed.
+    let chat = stopped_before_restart(&[]).restarts(|script| {
+        script.activity = Some(ActivityState::Unknown);
+        script.turn = 4;
+    });
+    assert_eq!(chat.left(), []);
+    chat.reports(|script| {
+        script.activity = Some(ActivityState::Working);
+        script.busy = true;
+    });
+    assert_eq!(chat.standing(), Standing::Stopping);
+    chat.reports(|script| {
+        script.worked_at_exit = Some(true);
+        script.exited = true;
+    });
+    assert_eq!(chat.left(), []);
+
+    // Fresh replacement at turn 0 clears a prior turn-0 stop instead of
+    // colliding with it.
+    let fixture = Fixture::at_work();
+    unfinished::stopping(&fixture.host, Some(fixture.id), &fixture.handle, || Ok(())).unwrap();
+    fixture.host.lock().unwrap().chat_added(fixture.id);
+    let session = fixture.host.lock().unwrap().chats[&fixture.id].session();
+    unfinished::failed(&fixture.host, &session);
+    assert_eq!(fixture.left(), [(fixture.id, "failed".to_owned())]);
+    fixture.handle.close().unwrap();
+
+    // Adopted local provider (such as Codex) resets turns on reconnect;
+    // `chat_reattached` rebases the stored stopped turn onto the new handle.
+    let fixture = Fixture::at_work();
+    let session = fixture.host.lock().unwrap().chats[&fixture.id].session();
+    assert!(fixture.unfinished.stop(fixture.id, 3));
+    fixture.host.lock().unwrap().chat_reattached(fixture.id);
+    assert_eq!(
+        fixture.unfinished.known()[&fixture.id].stopped,
+        Some(fixture.handle.turn_generation())
+    );
+    unfinished::failed(&fixture.host, &session);
+    assert_eq!(fixture.left(), []);
+    unfinished::turn_started(
+        &fixture.host,
+        fixture.id,
+        fixture.handle.turn_generation() + 1,
+    );
+    unfinished::failed(&fixture.host, &session);
+    assert_eq!(fixture.left(), [(fixture.id, "failed".to_owned())]);
+    fixture.handle.close().unwrap();
+
+    // Adopted local provider reattached while already Idle clears `stopped`,
+    // so a subsequent failure without `turn_started` is reported.
+    let directory = tempfile::tempdir().unwrap();
+    let host = completion_wake_host();
+    let (unfinished, _writer) = Unfinished::at(&directory.path().join("chats.sqlite3")).unwrap();
+    host.services().set_unfinished(Some(unfinished.clone()));
+    let id = TerminalId::new();
+    let (handle, launch) = direct_completion_actor("exec /bin/cat", directory.path(), |_| {});
+    let session = completion_wake_record(&host, id, uuid::Uuid::new_v4(), handle.clone(), launch);
+    assert_eq!(handle.activity(), ActivityState::Idle);
+    unfinished::activity(&host, &session, ActivityState::Working);
+    assert!(unfinished.stop(id, 3));
+    host.lock().unwrap().chat_reattached(id);
+    assert!(!unfinished.known().contains_key(&id));
+    unfinished::failed(&host, &session);
+    assert_eq!(
+        unfinished
+            .chats(&host)
+            .into_iter()
+            .map(|chat| (chat.session, chat.fact.words))
+            .collect::<Vec<_>>(),
+        [(id, "failed".to_owned())]
+    );
+    handle.close().unwrap();
+}
+
 /// A new conversation is named after it starts, and is known by that name
 /// when another chat carries it on.
 #[test]
@@ -496,26 +763,20 @@ fn a_stop_that_was_refused_was_none() {
     );
 }
 
-/// What becomes of a helper is its coordinator's to say, until that one stops.
-#[test]
-fn a_crashed_helper_shows_once_the_chat_that_started_it_is_at_rest() {
+/// A registry in which the chat of `fixture` is that of an agent `parent`
+/// started, and the run it was started for.
+fn started_by(
+    fixture: &Fixture,
+    parent: TerminalId,
+) -> (crate::host::model::Registry, crate::model::RunId) {
     use crate::{
         agent_execution::{
             Destination, HostedSession, Lineage, Origin, Spec, Submit, Surface, Target,
         },
-        host::{
-            model::Registry,
-            unfinished::{activity, commands},
-        },
+        host::model::Registry,
         workspace_model::ModelEdit,
     };
 
-    let fixture = Fixture::at_work();
-    let helper = fixture.host.lock().unwrap().chats[&fixture.id].session();
-    let coordinator = Session {
-        id: TerminalId::new(),
-        ..helper.clone()
-    };
     let directory = fixture.directory.path().to_owned();
     let mut registry = Registry::at(&directory.join("registry.sqlite3")).unwrap();
     registry
@@ -528,7 +789,7 @@ fn a_crashed_helper_shows_once_the_chat_that_started_it_is_at_rest() {
     let started = registry
         .submit_agent(
             &Origin::Child {
-                parent: Lineage(coordinator.id),
+                parent: Lineage(parent),
             },
             &Submit {
                 name: None,
@@ -551,10 +812,26 @@ fn a_crashed_helper_shows_once_the_chat_that_started_it_is_at_rest() {
             1,
         )
         .unwrap();
+    let helper = fixture.host.lock().unwrap().chats[&fixture.id].session();
     assert!(registry.claim_agent_dispatch(&started, 1).unwrap());
     registry
         .bind_agent(started.agent.id, None, HostedSession::Chat(helper))
         .unwrap();
+    (registry, started.run.id)
+}
+
+/// What becomes of a helper is its coordinator's to say, until that one stops.
+#[test]
+fn a_crashed_helper_shows_once_the_chat_that_started_it_is_at_rest() {
+    use crate::host::unfinished::{activity, commands};
+
+    let fixture = Fixture::at_work();
+    let helper = fixture.host.lock().unwrap().chats[&fixture.id].session();
+    let coordinator = Session {
+        id: TerminalId::new(),
+        ..helper
+    };
+    let (registry, _) = started_by(&fixture, coordinator.id);
     fixture
         .host
         .services()
@@ -619,6 +896,126 @@ fn closing_a_chat_at_work_leaves_nothing() {
     close_captured(&fixture.host, target).unwrap();
     assert!(!fixture.host.lock().unwrap().chats.contains_key(&fixture.id));
     assert_eq!(fixture.left(), []);
+}
+
+/// The daemon can be killed as soon as the provider has ended, and the next one
+/// doesn't take the chat for one that was cut off, nor sets it to work.
+#[test]
+fn a_stop_or_a_close_is_on_disk_before_the_provider_ends_by_it() {
+    use crate::host::unfinished::tests::{on_a_busy_disk, on_disk};
+
+    // The chats stopped and at work on disk, each time the daemon heard of the
+    // provider while `act` ended it.
+    let seen_from = |act: fn(&Fixture)| {
+        let watched = Arc::new(Mutex::new((
+            None::<(std::path::PathBuf, Handle)>,
+            Vec::new(),
+        )));
+        let fixture = {
+            let watched = Arc::clone(&watched);
+            Fixture::at_work_noticing(move || {
+                let (ending, seen) = &mut *watched.lock().unwrap();
+                if let Some((path, handle)) = ending
+                    && handle.is_ending()
+                {
+                    seen.push((on_disk(path, "halted"), on_disk(path, "unfinished")));
+                }
+            })
+        };
+        fixture.unfinished.keep();
+        let path = fixture.directory.path().join("chats.sqlite3");
+        assert_eq!(on_disk(&path, "unfinished"), 1);
+        on_a_busy_disk(&path, || {
+            watched.lock().unwrap().0 = Some((path.clone(), fixture.handle.clone()));
+            act(&fixture);
+        });
+        wait_until(|| fixture.handle.is_completed());
+        fixture.handle.close().unwrap();
+        let mut watched = watched.lock().unwrap();
+        watched.0 = None;
+        std::mem::take(&mut watched.1)
+    };
+    let stopped = seen_from(|fixture: &Fixture| {
+        attached_command(&fixture.host, 1, fixture.id, Command::Interrupt).unwrap();
+    });
+    assert!(!stopped.is_empty());
+    assert!(stopped.iter().all(|seen| *seen == (1, 0)), "{stopped:?}");
+    let closed = seen_from(|fixture: &Fixture| {
+        let target = {
+            let state = fixture.host.lock().unwrap();
+            CloseTarget::from_record(&state.chats[&fixture.id])
+        };
+        close_captured(&fixture.host, target).unwrap();
+    });
+    assert!(!closed.is_empty());
+    assert!(closed.iter().all(|seen| *seen == (0, 0)), "{closed:?}");
+}
+
+/// An agent whose pane was closed doesn't go on in a daemon that starts before
+/// the close is through: that it was asked to stop is saved before its run ends.
+#[test]
+fn an_agent_closed_at_work_was_asked_to_stop_before_its_run_ended() {
+    use crate::agent_execution::Update;
+
+    let asked_at_the_end = |close: fn(&SharedHost, CloseTarget)| -> Vec<bool> {
+        let fixture = Fixture::at_work();
+        let (mut registry, run) = started_by(&fixture, TerminalId::new());
+        let revision = registry.agent_run(run).unwrap().revision;
+        let provider_key = "turn".into();
+        registry
+            .update_agent_run(run, revision, Update::Started { provider_key }, 2)
+            .unwrap();
+        let services = fixture.host.services();
+        services.set_execution_registry(Some(Arc::new(Mutex::new(registry))));
+        let other =
+            rusqlite::Connection::open(fixture.directory.path().join("registry.sqlite3")).unwrap();
+        other
+            .execute_batch(
+                "CREATE TABLE ended(stop_asked INTEGER);
+                 CREATE TRIGGER ends AFTER UPDATE OF state ON agent_runs
+                 WHEN OLD.state = 'running' AND NEW.state != 'running' BEGIN
+                     INSERT INTO ended VALUES (OLD.stop_asked);
+                 END;",
+            )
+            .unwrap();
+        let target = {
+            let state = fixture.host.lock().unwrap();
+            CloseTarget::from_record(&state.chats[&fixture.id])
+        };
+        close(&fixture.host, target);
+        other
+            .prepare("SELECT stop_asked FROM ended")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let pane = |host: &SharedHost, target: CloseTarget| {
+        let source = target.source.clone();
+        background_close::stop(host, &source, Some(target)).unwrap();
+    };
+    assert_eq!(asked_at_the_end(pane), [true]);
+    // One that cagents closes for itself is nobody's word.
+    let itself = |host: &SharedHost, target: CloseTarget| {
+        close_captured(host, target).unwrap();
+    };
+    assert_eq!(asked_at_the_end(itself), [false]);
+}
+
+/// A close can fail once the provider has ended, and the chat be resumed where
+/// it was. A daemon lost after that cuts it off like any other.
+#[test]
+fn a_chat_resumed_after_its_close_failed_can_be_cut_off() {
+    use crate::host::unfinished::{closing, tests::on_disk};
+
+    let fixture = Fixture::at_work();
+    let path = fixture.directory.path().join("chats.sqlite3");
+    closing(&fixture.host, fixture.id, true);
+    assert_eq!(on_disk(&path, "unfinished"), 0);
+    fixture.host.lock().unwrap().chat_added(fixture.id);
+    fixture.unfinished.keep();
+    assert_eq!(on_disk(&path, "unfinished"), 1);
 }
 
 /// What the next daemon finds after this one exits by `exit`.

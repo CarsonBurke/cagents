@@ -36,6 +36,27 @@ installed() {
         && [ ! -L "$prefix/.previous" ] && [ -f "$prefix/.previous" ] \
         && [ -x "$prefix/current/bin/cagents-ui" ]
 }
+# The version in a folder of versions/, as install-macos.sh reads it.
+tree_version() {
+    name=${1##*/} version=
+    if [ -f "$1/.cagents-files.json" ] && [ ! -L "$1/.cagents-files.json" ]; then
+        version=$(head -c 4096 "$1/.cagents-files.json" | LC_ALL=C tr ',{}' '\n\n\n' |
+            LC_ALL=C sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([0-9][0-9A-Za-z.+~-]*\)"[[:space:]]*$/\1/p' |
+            sed 1q)
+    fi
+    case $version in
+        '' | *..*)
+            version=${name%-base}
+            case $version in
+                *-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+                    version=${version%-*}
+                    ;;
+                *) version=$name ;;
+            esac
+            ;;
+    esac
+    printf '%s\n' "$version"
+}
 valid_version() {
     case $1 in ''|[!0-9]*|*..*|*[!0-9A-Za-z.+~-]*) return 1 ;; esac
 }
@@ -219,14 +240,15 @@ update() {
         printf 'fi\n'
         # An update can select the new release and still report a failure,
         # such as windows it could not confirm reopening.
-        printf 'selected=$(readlink %s) || selected=\n' "$(quote "$prefix/current")"
-        printf 'if [ "$selected" = %s ]; then\n' "$(quote "versions/$current")"
-        printf '    printf "\\n%%s\\n" %s\n' "$(quote "The update did not finish, and cagents $current is still installed. $retry")"
-        printf 'elif [ "$selected" = %s ]; then\n' "$(quote "versions/$bundled")"
-        printf '    printf "\\n%%s\\n" %s\n' "$(quote "cagents $bundled is installed, but the update reported a problem above. Open Cagents to continue.")"
-        printf 'else\n'
-        printf '    printf "\\n%%s\\n" %s\n' "$(quote "The update did not finish. The messages above say what happened.")"
-        printf 'fi\n'
+        printf 'case $(readlink %s) in\n' "$(quote "$prefix/current")"
+        printf '    %s)\n' "$(quote "$selected")"
+        printf '        printf "\\n%%s\\n" %s ;;\n' "$(quote "The update did not finish, and cagents $current is still installed. $retry")"
+        # A version that Cagents prepared itself has more in its folder's name.
+        printf '    %s|%s-*)\n' "$(quote "versions/$bundled")" "$(quote "versions/$bundled")"
+        printf '        printf "\\n%%s\\n" %s ;;\n' "$(quote "cagents $bundled is installed, but the update reported a problem above. Open Cagents to continue.")"
+        printf '    *)\n'
+        printf '        printf "\\n%%s\\n" %s ;;\n' "$(quote "The update did not finish. The messages above say what happened.")"
+        printf 'esac\n'
         printf 'exit 1\n'
     } > "$script" || ! chmod 0700 "$script"; then
         rm -rf "$directory"
@@ -294,11 +316,11 @@ $how" "Open $current" "Update to $bundled")
 # An installed release is never replaced from here: replacing it means
 # stopping the daemon, which only the update flow does safely.
 choose() {
-    if ! current=$(readlink "$prefix/current" 2>/dev/null); then
+    if ! selected=$(readlink "$prefix/current" 2>/dev/null); then
         say "cannot read the installed release; opening it"
         exit 0
     fi
-    current=${current#versions/}
+    current=$(tree_version "$prefix/$selected")
     if ! valid_version "$current" || ! valid_version "$bundled" \
         || ! order=$(precedence "$bundled" "$current"); then
         say "cannot compare this app's cagents '$bundled' with the installed '$current'; opening the installed release"

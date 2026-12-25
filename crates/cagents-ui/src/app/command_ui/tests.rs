@@ -114,15 +114,12 @@ fn the_commands_view_shows_until_the_pane_goes_back_to_automations() {
     assert!(!app.automation_ui.shows_commands());
 }
 
-/// Its chat is found by the session it had, wherever the window keeps it.
+/// Its pane is found wherever the window keeps it.
 #[test]
-fn a_past_run_finds_the_chat_of_an_agent_closed_since() {
+fn a_past_run_finds_the_pane_of_an_agent_closed_since() {
     let mut app = crate::app::tests::context_inspector_test_app(true);
     let state = app.durable.cards[0].clone();
-    let session = notification_ui::card_session(&state);
-    assert!(session.is_some());
-    let agent = AgentId::from_uuid(state.id.as_uuid());
-    assert_eq!(app.closed_agent_session(agent), None, "it is still open");
+    assert!(app.closed_pane(state.id).is_none(), "it is still open");
 
     app.card_state_mut(state.id).unwrap().existence = Existence::Closed {
         tombstone: crate::model::Tombstone {
@@ -131,14 +128,13 @@ fn a_past_run_finds_the_chat_of_an_agent_closed_since() {
             reason: None,
         },
     };
-    assert_eq!(app.closed_agent_session(agent), session);
+    assert_eq!(app.closed_pane(state.id), app.card_state(state.id));
 
     let mut other = state.clone();
     other.id = CardId::new();
-    let agent = AgentId::from_uuid(other.id.as_uuid());
-    assert_eq!(app.closed_agent_session(agent), None);
-    app.recently_closed.push((other, None));
-    assert_eq!(app.closed_agent_session(agent), session);
+    assert!(app.closed_pane(other.id).is_none());
+    app.recently_closed.push((other.clone(), None));
+    assert_eq!(app.closed_pane(other.id), Some(&other));
 }
 
 #[test]

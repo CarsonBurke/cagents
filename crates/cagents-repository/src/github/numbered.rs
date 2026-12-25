@@ -94,10 +94,12 @@ fn issue_ttl_secs(issue: &Issue) -> u64 {
 /// hits the disk cache without an extra `gh` query.
 ///
 /// Entries are ordered richest-first: repeated sightings of the same PR number
-/// keep the first copy.
+/// keep the first copy. `asked_at` is when they were asked for, in Unix
+/// seconds.
 pub(super) fn record_discovered_pull_requests<'a>(
     repository: &GitHubRepoKey,
     pull_requests: impl IntoIterator<Item = &'a PullRequest>,
+    asked_at: u64,
     cancellation: &CancellationToken,
 ) {
     if cancellation.is_cancelled() {
@@ -110,7 +112,6 @@ pub(super) fn record_discovered_pull_requests<'a>(
         return;
     };
     let mut seen = HashSet::new();
-    let recorded_at = polling::now();
     let mut updates = Vec::new();
     for pr in pull_requests {
         if !askable(pr.number) || !seen.insert(pr.number) {
@@ -121,14 +122,15 @@ pub(super) fn record_discovered_pull_requests<'a>(
         updates.push((
             key,
             repo_cache::CachedNumbered {
-                recorded_at,
-                expires_at: recorded_at.saturating_add(ttl),
+                recorded_at: asked_at,
+                expires_at: asked_at.saturating_add(ttl),
                 value: repo_cache::CachedNumberedValue::PullRequest(Box::new(pr.clone())),
+                missed: None,
             },
         ));
     }
     if !updates.is_empty() {
-        let _ = repo_cache::record_numbered_batch(&root, updates, recorded_at);
+        let _ = repo_cache::record_numbered_batch(&root, updates, polling::now());
     }
 }
 
@@ -225,6 +227,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         } else {
             asked.extend(askable_indices.iter().copied());
         }
+        let started_at = polling::now();
         let mut failure = None;
         let mut updates = Vec::new();
         let mut discovered_prs = Vec::new();
@@ -241,9 +244,10 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 .iter()
                 .map(|&index| numbers[index])
                 .collect::<Vec<_>>();
+            // Before asking: a change made meanwhile may not be in the answer.
+            let recorded_at = polling::now();
             match self.numbered_batch(repository, &batch_numbers, checks, timeout, cancellation) {
                 Ok(found) => {
-                    let recorded_at = polling::now();
                     for (&index, answer) in batch.iter().zip(found) {
                         if let Some((_, credential)) = &shared_ctx {
                             let cached_entry = match &answer {
@@ -272,6 +276,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                                         recorded_at,
                                         expires_at: recorded_at.saturating_add(ttl),
                                         value,
+                                        missed: None,
                                     },
                                 ));
                             }
@@ -297,6 +302,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             super::branch_heads::record_discovered_pull_requests(
                 repository,
                 discovered_prs.iter(),
+                started_at,
                 cancellation,
             );
         }
@@ -340,6 +346,16 @@ impl<E: ProcessExecutor> GitHubService<E> {
         let Some(found) = data.get_mut("repository").filter(|found| !found.is_null()) else {
             return Ok(numbers.iter().map(|_| Numbered::Missing).collect());
         };
+        // GitHub also answers under a renamed repository's old name, with
+        // addresses under its new one.
+        let current = found
+            .get("nameWithOwner")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|name| name.split_once('/'))
+            .and_then(|(owner, name)| {
+                GitHubRepoKey::new(repository.host.as_str(), repository.port, owner, name).ok()
+            })
+            .unwrap_or_else(|| repository.clone());
         Ok(names
             .iter()
             .zip(numbers)
@@ -360,7 +376,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                         {
                             tracing::debug!(target: "cagents::github::numbered", %error, number, "further checks could not be read");
                         }
-                        decode_numbered(node, repository, number, checks)
+                        decode_numbered(node, &current, number, checks)
                     }
                     None => Numbered::Unanswered,
                 }
@@ -423,7 +439,7 @@ fn numbered_query(numbers: usize, checks: bool) -> String {
         ));
     }
     format!(
-        "query CagentsNumbered($owner:String!,$name:String!{parameters}){{rateLimit{{cost}} repository(owner:$owner,name:$name){{{objects}}}}}"
+        "query CagentsNumbered($owner:String!,$name:String!{parameters}){{rateLimit{{cost}} repository(owner:$owner,name:$name){{nameWithOwner{objects}}}}}"
     )
 }
 
@@ -597,6 +613,52 @@ mod tests {
             }
         }
         assert_eq!(queries[2].matches(":issueOrPullRequest(").count(), 20);
+    }
+
+    /// A link written before a repository was renamed still names its pull
+    /// request, whose address GitHub gives under the new name.
+    #[test]
+    fn a_number_under_a_renamed_repositorys_old_name_is_read() {
+        struct Renamed;
+        impl ProcessExecutor for Renamed {
+            fn execute(
+                &self,
+                _: &CommandSpec,
+                _: &CancellationToken,
+            ) -> Result<ProcessOutput, ProcessFailure> {
+                let at = |number, repository: &str| {
+                    let mut pull = pull_request(number, "OPEN");
+                    pull["url"] = format!("https://github.com/{repository}/pull/{number}").into();
+                    pull
+                };
+                let body = serde_json::json!({"data": {"repository": {
+                    "nameWithOwner": "new-owner/new-repo",
+                    "p0": at(1, "new-owner/new-repo"),
+                    "p1": at(2, "someone/else"),
+                }}});
+                Ok(ProcessOutput {
+                    success: true,
+                    exit_code: Some(0),
+                    signal: None,
+                    stdout: body.to_string().into_bytes(),
+                    stderr: vec![],
+                })
+            }
+        }
+        let service = GitHubService::new("gh", Arc::new(Renamed));
+        for checks in [false, true] {
+            let (answers, failure) = service.read_numbered(
+                &repository(),
+                &[1, 2],
+                checks,
+                TIMEOUT,
+                &CancellationToken::new(),
+            );
+            assert!(failure.is_none(), "{failure:?}");
+            assert_eq!(number(&answers[0]), Some(1), "{:?}", answers[0]);
+            // Another repository's answer is still no answer.
+            assert_eq!(answers[1], Numbered::Unanswered);
+        }
     }
 
     #[test]
@@ -907,7 +969,12 @@ mod tests {
         // Cross-populate #14 from another listing (e.g. authored_pull_requests or sidebar_listing).
         let discovered =
             super::decode_branch_pull_request(pull_request(14, "MERGED"), &repo).unwrap();
-        record_discovered_pull_requests(&repo, [&discovered], &CancellationToken::new());
+        record_discovered_pull_requests(
+            &repo,
+            [&discovered],
+            polling::now(),
+            &CancellationToken::new(),
+        );
 
         // A second process asking for #11, #12, #13, #14 (all cached) plus #15 (miss)
         // must query GitHub ONLY for #15 ($p0, no $p1).

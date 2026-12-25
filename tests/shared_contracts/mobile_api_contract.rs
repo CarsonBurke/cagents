@@ -91,6 +91,7 @@ fn state() -> ConversationState {
         error: Some("Usage limit reached".into()),
         read_only: Some("Saved history".into()),
         has_earlier: true,
+        has_later: false,
         loading_earlier: false,
         model: Some("opus".into()),
         requests: vec![PendingRequest {
@@ -135,6 +136,7 @@ fn state() -> ConversationState {
         fast_mode: None,
         finished: None,
         background: None,
+        standing: None,
     }
 }
 
@@ -215,7 +217,23 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         ),
         (
             "conversation.watch",
-            request(7, Call::WatchConversation { session: session() }),
+            request(
+                7,
+                Call::WatchConversation {
+                    session: session(),
+                    returning: None,
+                },
+            ),
+        ),
+        (
+            "conversation.watch returning",
+            request(
+                7,
+                Call::WatchConversation {
+                    session: session(),
+                    returning: Some(true),
+                },
+            ),
         ),
         (
             "conversation.unwatch",
@@ -246,6 +264,26 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "conversation.load_earlier",
             request(9, Call::LoadEarlier { session: session() }),
+        ),
+        (
+            "conversation.latest",
+            request(
+                9,
+                Call::ShowLatest {
+                    session: session(),
+                    following: None,
+                },
+            ),
+        ),
+        (
+            "conversation.latest following",
+            request(
+                9,
+                Call::ShowLatest {
+                    session: session(),
+                    following: Some(true),
+                },
+            ),
         ),
         (
             "conversation.send",
@@ -968,6 +1006,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     activity: Activity::Working,
                     waiting_for: None,
                     background: None,
+                    standing: None,
                     request: None,
                     exited: false,
                     failure: Some("Usage limit reached".into()),
@@ -1481,6 +1520,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     activity: Activity::Working,
                     waiting_for: None,
                     background: None,
+                    standing: None,
                     request: None,
                     exited: false,
                     failure: None,
@@ -1511,6 +1551,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     activity: Activity::Working,
                     waiting_for: None,
                     background: Some("Waiting for a background command: cargo build".into()),
+                    standing: None,
                     request: None,
                     exited: false,
                     failure: None,
@@ -1522,6 +1563,70 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 }],
                 projects: None,
             })),
+        ),
+        (
+            "event sessions with an agent out of usage",
+            event(Event::Sessions(Sessions {
+                sessions: vec![Session {
+                    id: session(),
+                    lineage: session(),
+                    surface: Surface::Chat,
+                    provider: Some("claude".into()),
+                    provider_label: Some("Claude Code".into()),
+                    title: Some("Fix the build".into()),
+                    project: None,
+                    project_id: None,
+                    channel: None,
+                    worktree: None,
+                    directory: None,
+                    activity: Activity::Working,
+                    waiting_for: None,
+                    background: None,
+                    standing: Some(Standing::Limited),
+                    request: None,
+                    exited: false,
+                    failure: Some("Usage limit reached".into()),
+                    limit: None,
+                    active_at: None,
+                    agent: None,
+                    watchable: true,
+                    terminal_watchable: false,
+                }],
+                projects: None,
+            })),
+        ),
+        (
+            "event conversation stopping",
+            event(Event::Conversation(Box::new(ConversationUpdate {
+                catalog: None,
+                session: session(),
+                reset: false,
+                read_checkpoint: None,
+                state: ConversationState {
+                    activity: Activity::Working,
+                    standing: Some(Standing::Stopping),
+                    ..state()
+                },
+                order: None,
+                items: Vec::new(),
+                appends: Vec::new(),
+            }))),
+        ),
+        (
+            "event conversation has later",
+            event(Event::Conversation(Box::new(ConversationUpdate {
+                catalog: None,
+                session: session(),
+                reset: false,
+                read_checkpoint: None,
+                state: ConversationState {
+                    has_later: true,
+                    ..state()
+                },
+                order: None,
+                items: Vec::new(),
+                appends: Vec::new(),
+            }))),
         ),
         (
             "event sessions in channels",
@@ -1541,6 +1646,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     activity: Activity::Waiting,
                     waiting_for: Some(WaitingFor::Approval),
                     background: None,
+                    standing: None,
                     request: None,
                     exited: false,
                     failure: None,
@@ -1587,6 +1693,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         activity: Activity::Waiting,
                         waiting_for: Some(WaitingFor::Approval),
                         background: None,
+                        standing: None,
                         request: Some(RequestSummary {
                             kind: RequestKind::Approval,
                             summary: "Bash: rm -rf target/snapshots && cargo test".into(),
@@ -1617,6 +1724,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         activity: Activity::Waiting,
                         waiting_for: Some(WaitingFor::Question),
                         background: None,
+                        standing: None,
                         request: Some(RequestSummary {
                             kind: RequestKind::Question,
                             summary: "Which registry should I publish to? (+1 more)".into(),
@@ -1673,6 +1781,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     activity: Activity::Waiting,
                     waiting_for: Some(WaitingFor::Approval),
                     background: None,
+                    standing: None,
                     request: Some(RequestSummary {
                         kind: RequestKind::Approval,
                         summary: "Bash: cargo test -p shop".into(),
@@ -3185,6 +3294,20 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         ],
                         more: true,
                         reading: true,
+                        unsearched: None,
+                    })),
+                    ..Reply::default()
+                },
+            }),
+        ),
+        (
+            "ok saved conversations while what was said is read",
+            server(ServerLine::Ok {
+                id: 69,
+                reply: Reply {
+                    saved: Some(Box::new(SavedConversations {
+                        unsearched: Some(Unsearched::Reading),
+                        ..SavedConversations::default()
                     })),
                     ..Reply::default()
                 },
@@ -3553,6 +3676,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     activity: Activity::Idle,
                     waiting_for: None,
                     background: None,
+                    standing: None,
                     request: None,
                     exited: false,
                     failure: Some("Claude session limit reached".into()),
@@ -3769,6 +3893,10 @@ fn a_reader_tolerates_what_a_later_version_adds() {
         welcome.features,
         [Feature::ConversationDetails, Feature::Unknown]
     );
+
+    let saved: SavedConversations =
+        serde_json::from_value(json!({"conversations": [], "unsearched": "asleep"})).unwrap();
+    assert_eq!(saved.unsearched, Some(Unsearched::Unknown));
 
     let item: Item = serde_json::from_value(json!({
         "id": "x", "role": "narrator", "kind": "hologram", "colour": "blue"

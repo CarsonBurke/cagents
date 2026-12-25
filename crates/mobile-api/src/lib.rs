@@ -191,7 +191,15 @@ pub enum Call {
     /// Send a [`Event::Conversation`] with `reset` now, then one for each
     /// change. Only sessions with `watchable` set can be watched.
     #[serde(rename = "conversation.watch")]
-    WatchConversation { session: String },
+    WatchConversation {
+        session: String,
+        /// Whether the person comes back to the conversation they had open,
+        /// whose loaded items and place in it are kept for as long as the
+        /// connection lasts, rather than opening it. Without it, the loaded
+        /// items are kept if they go up to the newest one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        returning: Option<bool>,
+    },
     #[serde(rename = "conversation.unwatch")]
     UnwatchConversation { session: String },
     /// Follow one listed terminal agent's read-only screen.
@@ -220,6 +228,16 @@ pub enum Call {
     /// state says `has_earlier`.
     #[serde(rename = "conversation.load_earlier")]
     LoadEarlier { session: String },
+    /// Show a watched conversation's newest items again, when its state says
+    /// `has_later`.
+    #[serde(rename = "conversation.latest")]
+    ShowLatest {
+        session: String,
+        /// The app asks by itself, since the person was at the end when they
+        /// were left out. Then a window that others read stays where it is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        following: Option<bool>,
+    },
     /// Read the saved output of an item in the watched transcript.
     #[serde(rename = "conversation.output")]
     ReadOutput {
@@ -711,6 +729,7 @@ impl Call {
         "conversation.read_checkpoint",
         "conversation.read",
         "conversation.load_earlier",
+        "conversation.latest",
         "conversation.output",
         "conversation.diff",
         "conversation.image",
@@ -774,6 +793,7 @@ impl Call {
             | Self::UnwatchTerminal { .. }
             | Self::RefreshReadCheckpoint { .. }
             | Self::LoadEarlier { .. }
+            | Self::ShowLatest { .. }
             | Self::ReadOutput { .. }
             | Self::ReadDiff { .. }
             | Self::ReadImage { .. }
@@ -1643,6 +1663,10 @@ pub struct Session {
     /// once it finished otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
+    /// What the agent is doing where `activity` alone would mislead. Show it
+    /// in place of `activity`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing: Option<Standing>,
     /// What a `waiting` session's request asks, when the computer can say
     /// in a line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1687,6 +1711,36 @@ pub enum Activity {
     /// It needs the person: an approval, a question, or its turn ended
     /// waiting for an answer.
     Waiting,
+    #[serde(other)]
+    Unknown,
+}
+
+/// What an agent is doing that [`Activity`] has no word for. `activity` keeps
+/// saying the nearest it has, for apps from before this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Standing {
+    /// Its provider is coming up.
+    Starting,
+    /// At work still, on a turn it was asked to stop.
+    Stopping,
+    /// Its work waits for something it runs in the background.
+    Background,
+    /// It finished and left something running.
+    LeftRunning,
+    /// It finished and runs again by itself.
+    Scheduled,
+    /// A usage limit stops it.
+    Limited,
+    /// Its last run went wrong, and it was not tried again since.
+    Failed,
+    /// Its provider ended by itself.
+    Crashed,
+    /// The computer or cagents went down while it was at work.
+    CutOff,
+    /// The computer lost touch with it. It may be at work all the same.
+    NotConnected,
+    /// `activity` says all this app can know.
     #[serde(other)]
     Unknown,
 }
@@ -1829,6 +1883,29 @@ pub struct SavedConversations {
     /// again may find more, or a better match.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reading: bool,
+    /// Why the search didn't look through everything that was said, so that
+    /// what matches may be missing. Absent when it did, for a search of no
+    /// words, and from a computer from before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsearched: Option<Unsearched>,
+}
+
+/// Why a `history.search` didn't look through everything that was said. Each
+/// passes: asked again after a pause, it may find more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unsearched {
+    /// Much of it is still to be read for the first time, which can take the
+    /// computer many minutes.
+    Reading,
+    /// Only the latest is still to be read, which takes a moment.
+    Latest,
+    /// Some of it couldn't be read, or not in the time a search has.
+    Partly,
+    /// None of it could be searched.
+    Failed,
+    #[serde(other)]
+    Unknown,
 }
 
 /// A conversation a provider keeps in its history on the computer.
@@ -1962,6 +2039,10 @@ pub struct ConversationState {
     /// [`Session::background`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
+    /// As [`Session::standing`], of what the conversation itself shows:
+    /// `starting`, `stopping`, or what goes on in the background.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing: Option<Standing>,
     /// A turn is running.
     pub busy: bool,
     /// The provider takes messages now.
@@ -1977,6 +2058,10 @@ pub struct ConversationState {
     /// Older items exist beyond the window; `conversation.load_earlier`
     /// fetches them.
     pub has_earlier: bool,
+    /// Newer items exist beyond the window, whose last item says so. A
+    /// computer that sends this takes `conversation.latest`, which shows them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_later: bool,
     pub loading_earlier: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -1986,7 +2071,8 @@ pub struct ConversationState {
     /// Messages held until the running turn can take them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued: Vec<QueuedMessage>,
-    /// The plan the conversation is working to, newest only.
+    /// The plan the conversation is working to, newest only. Empty once a
+    /// later turn has put it away, as the desktop does.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plan: Vec<PlanStep>,
     /// Agents this conversation started.

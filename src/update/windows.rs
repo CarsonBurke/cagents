@@ -273,6 +273,27 @@ pub(super) fn has_restore_failure(state: &Path, id: &str) -> bool {
     }
 }
 
+/// The windows this installation's last update closed and may still open
+/// again, now or when somebody retries it.
+pub(crate) fn slots_to_reopen() -> Result<Vec<String>, UpdateError> {
+    match locate(&crate::process::current_executable()?) {
+        Ok(layout) => slots_to_reopen_in(&state_dir(&layout.prefix)?),
+        // Such a build has no updates.
+        Err(UpdateError::UnsupportedInstallation) => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn slots_to_reopen_in(state: &Path) -> Result<Vec<String>, UpdateError> {
+    let Some(job) = read_job(state)?.filter(|job| job.phase != UpdatePhase::Complete) else {
+        return Ok(Vec::new());
+    };
+    if !state.join(artifact(&job.id)).try_exists()? {
+        return Ok(Vec::new());
+    }
+    Ok(load(state, &job.id)?.slots)
+}
+
 fn load(state: &Path, id: &str) -> Result<SavedWindows, UpdateError> {
     if uuid::Uuid::parse_str(id)
         .ok()
@@ -340,7 +361,7 @@ pub(super) fn reopen_failure(
         prefix
             .join("current")
             .canonicalize()
-            .is_ok_and(|root| root == prefix.join("versions").join(&job.version))
+            .is_ok_and(|root| version_named(prefix, &root) == Some(job.version.as_str()))
     });
     if selected
         && let Ok(mut saved) = load(state, &job.id)
@@ -561,7 +582,7 @@ pub fn reopen(id: &str) -> Result<Option<String>, UpdateError> {
     let mut guard = crate::instance::UiUpdateGuard::acquire_waiting(UPDATE_GUARD_WAIT)?;
     let selected = served_version_root(&layout)?;
     if saved.version != job.version
-        || selected.file_name().and_then(|name| name.to_str()) != Some(saved.version.as_str())
+        || locate(&selected.join("bin/cagents"))?.version != saved.version
     {
         return Err(invalid("The update's version is no longer selected"));
     }
@@ -623,8 +644,8 @@ pub fn reopen(id: &str) -> Result<Option<String>, UpdateError> {
     receipt.save(&outcome)?;
     job.phase = UpdatePhase::Complete;
     job.message = match &notes {
-        Some(notes) => format!("Update installed; saved windows reopened after retry\n\n{notes}"),
-        None => "Update installed; saved windows reopened after retry".into(),
+        Some(notes) => format!("{}\n\n{notes}", updated(&job)),
+        None => updated(&job),
     };
     write_job(&state, &job)?;
     retention::remember_success(&state, id, &job.phase);
