@@ -22369,6 +22369,11 @@ fn the_first_message_is_edited_with_a_mode_the_chat_still_wakes_to_take() {
     let runtime = chat_runtime(&app, card);
     assert!(runtime.idle_resume.is_some());
     assert_ne!(runtime.snapshot.permission_mode.as_deref(), Some("plan"));
+    // It has started, but Claude is not ready to take the mode.
+    let _live = finish_parked_resume(&mut app, card, false);
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.idle_resume.is_some());
+    let target = runtime.target;
     drop(app.handle_chat_ui(Action::EditInNewChat(
         target,
         "aaaaaaaa-0000-4000-8000-000000000001:0".into(),
@@ -22382,6 +22387,22 @@ fn the_first_message_is_edited_with_a_mode_the_chat_still_wakes_to_take() {
         .expect("a new chat opens");
     let arguments = &chat_runtime(&app, draft).session.launch.recipe.arguments;
     assert!(arguments.ends_with(&["--permission-mode".into(), "plan".into()]));
+}
+
+/// A second press while the chat wakes for the first leaves that one's words
+/// for the new chat.
+#[test]
+fn a_second_press_while_the_chat_wakes_keeps_the_edited_message() {
+    let (mut app, card, target) = editable_claude_chat();
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, EDITED_MESSAGE.into())));
+    let _live = finish_parked_resume(&mut app, card, false);
+    assert!(!app.chat_start_pending(card));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.wakes_to_edit());
+    let target = runtime.target;
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, EDITED_MESSAGE.into())));
+    assert_eq!(app.chat_ui.editing[&card].text, "Make it blue");
+    assert!(chat_runtime(&app, card).wakes_to_edit());
 }
 
 /// The chat woken for the copy has work of its own first, and says so.

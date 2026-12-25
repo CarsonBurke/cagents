@@ -190,7 +190,7 @@ impl Cagents {
             return Task::none();
         }
         // It is asked for once the chat has woken.
-        if self.chat_start_pending(card) && runtime.wakes_to_edit() {
+        if runtime.wakes_to_edit() {
             self.say_in_chat(card, STARTING);
             return Task::none();
         }
