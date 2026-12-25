@@ -780,6 +780,8 @@ pub enum Message {
     PullRequestBodyCursor(iced::widget::text_editor::Cursor),
     PullRequestDraftChanged(bool),
     PullRequestRetryConfirmed(bool),
+    /// Reads GitHub again for the open dialog, which can't create without it.
+    PullRequestReadAgain,
     PullRequestDictate,
     PullRequestDictationStop,
     PullRequestDictationDiscard,
@@ -830,7 +832,7 @@ pub enum Message {
     /// The search of files in this pane's inspector.
     FileSearch(CardId, crate::project_search_ui::Action),
     ContextInspector(InspectorAction),
-    /// A quick action from the top of a pane's inspector.
+    /// The menu at the top of a pane's inspector.
     InspectorToolbar(inspector_toolbar::Action),
     SelectSettingsCategory(SettingsCategory),
     SettingsSearchChanged(String),

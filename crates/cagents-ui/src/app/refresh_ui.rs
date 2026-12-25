@@ -1132,8 +1132,15 @@ impl Cagents {
         }
         if regained_watching {
             tasks.push(self.catch_up_watching());
-        } else if agents_listed {
-            tasks.push(self.accounts_watching_regained());
+        } else {
+            if agents_listed {
+                tasks.push(self.accounts_watching_regained());
+            }
+            // So may GitHub, which an open pull request form waits on. A
+            // window still out of view reads it once it is seen again.
+            if regained_focus && now_watching && !self.window_exit.update_prepared {
+                tasks.push(self.read_pull_request_project());
+            }
         }
         Task::batch(tasks)
     }
@@ -1311,8 +1318,17 @@ impl Cagents {
     fn refresh(&mut self, regained_focus: bool) -> Task<Message> {
         // Device windows refresh their navigation catalog through the daemon.
         // Git, editor and filesystem refreshes below remain local-only.
-        if !self.refresh_ui.watching() || self.modal_is_open() || self.window_exit.update_prepared {
+        if !self.refresh_ui.watching() || self.window_exit.update_prepared {
             return Task::none();
+        }
+        if self.modal_is_open() {
+            // Someone back from signing in to GitHub finds that their pull
+            // request can be created.
+            return if regained_focus {
+                self.read_pull_request_project()
+            } else {
+                Task::none()
+            };
         }
         // Focus return may race a deadline which became due while unfocused.
         // This refresh performs the same reconciliation, so consume it rather
