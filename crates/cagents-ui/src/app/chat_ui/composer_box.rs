@@ -974,14 +974,29 @@ impl Cagents {
     /// The box, as it stands over the window.
     pub(in crate::app) fn quick_chat_surface(&self) -> Option<Element<'_, Message>> {
         let card = self.quick_chat.shown_card()?;
-        Some(
-            widget::container(self.chat_view(card))
-                .padding(iced::Padding::ZERO.top(space::S))
-                .width(self.quick_chat_width())
-                .max_height(self.quick_chat_height())
-                .class(palette_ui::overlay_card())
-                .into(),
-        )
+        let surface = widget::container(self.chat_view(card))
+            .padding(iced::Padding::ZERO.top(space::S))
+            .width(self.quick_chat_width())
+            .max_height(self.quick_chat_height())
+            .class(palette_ui::overlay_card());
+        // Tab keeps to the box's controls rather than walking into the window
+        // behind it while it stays open. An open picker or menu whose own
+        // overlay holds focus keeps Tab for its own controls.
+        let popup_owns_tab = self.chat_picker_owns_keyboard()
+            || matches!(
+                self.cards.get(&card),
+                Some(CardRuntime::Chat(runtime))
+                    if runtime.model_picker.is_some()
+                        || runtime.composer_actions
+                        || runtime.branch_picker
+                        || (runtime.permission_picker
+                            && runtime.permissions_form.page != permissions::Page::Blocked)
+            );
+        Some(if popup_owns_tab {
+            surface.into()
+        } else {
+            crate::interaction::form_focus_scope(surface)
+        })
     }
 
     pub(super) fn quick_chat_width(&self) -> f32 {
