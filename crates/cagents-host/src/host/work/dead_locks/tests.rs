@@ -71,6 +71,15 @@ impl Fixture {
     }
 }
 
+/// Projects are saved by their common directory, not by a checkout.
+#[test]
+fn a_project_is_found_by_its_common_directory() {
+    let mut fixture = Fixture::new();
+    fixture.root = fixture.common.clone();
+    let head = fixture.lock(fixture.common.join("HEAD.lock"));
+    assert_eq!(fixture.clear(), Outcome::Removed(vec![head]));
+}
+
 #[test]
 fn locks_from_before_the_start_go_and_git_works_again() {
     let fixture = Fixture::new();

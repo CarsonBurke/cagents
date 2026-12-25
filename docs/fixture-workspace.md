@@ -36,7 +36,8 @@ memory: `realistic` is about 170 MB and `huge` about 1.1 GB.
 | `huge` | Stress: 24 projects, 150 channels, 3538 cards, 10,000 Claude and 2,000 Codex conversations, every edge case `all` adds, and `large-record`. | 21 s, 1.1 GB |
 | `sidebar` | The sidebar's resting states: 10 projects with avatars and initials, dirty worktrees, and unread counts of 1, 3, 9, 12 and 120: one and two figures and the `99+` cap. | 0.3 s, 6 MB |
 | `busy-checkout` | The `small` profile, plus a project of 256 checkouts whose main checkout holds 84 open chats in 72 channels: most hold one chat titled by its first prompt, some cut short with `…`; every seventh chat shares the channel before it under its provider's default title, and every ninth channel is named only `Conversation`, as when a first prompt gives nothing to title it with. For the Worktrees view at scale. | 2 s, 17 MB |
-| `website` | The `sidebar` profile with its projects in the fixture's HOME, under `home/projects`, so the app shows every path from `~` as it would a person's own. | 0.3 s, 6 MB |
+| `website` | The website's screenshots: 10 projects whose worktrees, 11 channels and conversations are written out by hand in [`scenes.py`](../scripts/fixture_workspace/scenes.py), each a task of its own project. `--seed` changes only identifiers and `--scale` nothing. | 0.2 s, 4 MB |
+| `build-server` | The computer the website's device menu lists: finished conversations of its own on the same projects, and nothing open. | 0.1 s, 3 MB |
 
 Every seeded channel that holds no card is named, so the app keeps all of them
 on its first start, as a long-lived installation already has; a first start
