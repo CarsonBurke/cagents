@@ -2378,7 +2378,8 @@ impl Cagents {
 
     /// Gives up `card`'s start under way and leaves the card what the reader
     /// has not sent, for its close to keep, or for them if it stays after
-    /// all. A message held for that start no longer goes by itself.
+    /// all. A message sent before the start no longer goes by itself, but one
+    /// that waits for its channel still goes if the channel stays.
     pub(in crate::app) fn chat_abandon_start(&mut self, card: CardId) {
         // What it leaves running is given up on its device after it has
         // left its channel.

@@ -3187,7 +3187,13 @@ impl Cagents {
                 || self.chat_start_pending(card)
                 || unattached_chat
             {
+                let reopening = self.reopen_pending(card);
                 self.chat_abandon_start(card);
+                // A conversation still reopening had its draft kept for its
+                // start to bring back. Now it goes back to the pane.
+                if reopening && self.durable.kept_chat_drafts.contains_key(&card) {
+                    self.reclaim_kept_draft_for_actor(card);
+                }
             }
         }
     }
