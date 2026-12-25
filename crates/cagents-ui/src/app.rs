@@ -645,7 +645,7 @@ pub struct Cagents {
     terminal_recovery: terminal_rejoin::RecoveryState,
     worktree_operations:
         HashMap<crate::model::OperationId, worktree_operations::ActiveWorktreeOperation>,
-    preparing_pr_checkouts: HashMap<CardId, crate::model::OperationId>,
+    preparing_pr_checkouts: HashMap<CardId, pr_checkout_ui::PreparingPrCheckout>,
     /// Tab moves focus out of the file editors rather than indenting, for
     /// this session, as the reader chose.
     tab_moves_focus: bool,
@@ -2570,7 +2570,7 @@ impl Application for Cagents {
         let settled_projection = Task::none();
         let notice_control = self.notice_control_severity();
         self.reconcile_terminal_review_owner();
-        self.cancel_stale_pr_creations();
+        self.cancel_stale_pr_checkouts();
         if let Some(notice) = crate::diagnostics::take_notice() {
             self.notices
                 .record(TransientNotice::warning(Raised::Background, notice));

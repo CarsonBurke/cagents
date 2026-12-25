@@ -2658,7 +2658,7 @@ fn a_device_window_reviews_pull_requests_in_its_pane() {
         card,
         action: pull_request_review::Action::Checkout,
     }));
-    let preparation = app.preparing_pr_checkouts[&card];
+    let preparation = app.preparing_pr_checkouts[&card].id;
     assert!(app.notices.has(super::super::NoticeKey::PrCheckout(card)));
     drop(app.update(Message::PullRequestCheckoutReady {
         card,
