@@ -32,7 +32,7 @@ mod consoles;
 pub(super) mod continuation;
 pub(super) use commands::{command_recipient_mode, submit_command};
 mod directory;
-pub(super) use directory::{Live, live_session, live_sessions, named, tally};
+pub(super) use directory::{Live, live_session, live_sessions, named, standings_of, tally};
 pub(super) mod mailbox;
 pub(super) mod observations;
 pub(super) mod owed_modes;
