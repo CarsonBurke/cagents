@@ -57,6 +57,24 @@ pub(in crate::app) fn a11y_nodes(
     tree.root().iter().chain(tree.children())
 }
 
+/// What the chat in `card` has for a screen reader to say, beyond what it
+/// draws.
+pub(super) fn announced(app: &Cagents, card: CardId) -> Vec<String> {
+    let mut chat = app.chat_view(card);
+    let renderer = crate::app::tests::headless_renderer();
+    let (tree, node) = laid_out(&mut chat, &renderer, iced::Size::new(900.0, 980.0));
+    let nodes = chat.as_widget().a11y_nodes(
+        iced::advanced::Layout::new(&node),
+        &tree,
+        iced::mouse::Cursor::Unavailable,
+    );
+    a11y_nodes(&nodes)
+        .map(iced_accessibility::A11yNode::node)
+        .filter(|node| node.role() == iced_accessibility::accesskit::Role::Status)
+        .filter_map(|node| node.label().map(str::to_owned))
+        .collect()
+}
+
 /// Where the button labelled `label` in `tree` is.
 pub(in crate::app) fn button_bounds(
     tree: &iced_accessibility::A11yTree,

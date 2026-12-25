@@ -103,12 +103,29 @@ impl Runtime {
         cagents_ui_composer::history::last_sent(self.session.launch.provider, &self.snapshot.items)
     }
 
+    /// Whether the sign-in that ended the last turn was mended here since.
+    pub(super) fn signed_in(&self) -> bool {
+        self.signed_in_turn == Some(self.snapshot.turn_generation)
+    }
+
+    pub(super) fn unanswered_heading(&self, unanswered: Unanswered) -> String {
+        let heading = match unanswered {
+            Unanswered::Untouched => "Your last message wasn't answered.",
+            Unanswered::Unfinished => "The agent stopped partway through your last message.",
+        };
+        if self.signed_in() {
+            format!("Signed in. {heading}")
+        } else {
+            heading.to_owned()
+        }
+    }
+
     /// Says that the message waits for the reader, with what sends it on.
     /// The control is offered only while there is no draft it would set
     /// aside; sending that draft is the other way on.
     pub(super) fn unanswered_notice(&self) -> Option<Element<'static, Message>> {
-        let signed_in = self.signed_in_turn == Some(self.snapshot.turn_generation);
-        let mark = if signed_in {
+        let unanswered = self.unanswered()?;
+        let mark = if self.signed_in() {
             crate::ui_controls::tinted_icon(
                 Icon::Check,
                 design::LEADING_ICON_SIZE,
@@ -121,11 +138,10 @@ impl Runtime {
                 design::warning_color,
             )
         };
-        let (heading, guidance, label, explanation, message) = match self.unanswered()? {
+        let (guidance, label, explanation, message) = match unanswered {
             Unanswered::Untouched => {
                 let whole = self.last_message().is_some();
                 (
-                    "Your last message wasn't answered.",
                     (!whole).then_some("Write it again to continue; its attachments aren't kept."),
                     "Send again",
                     "Send your last message again",
@@ -133,17 +149,11 @@ impl Runtime {
                 )
             }
             Unanswered::Unfinished => (
-                "The agent stopped partway through your last message.",
                 None,
                 view::CHECK_AND_CONTINUE_LABEL,
                 "Ask the agent to check its work, then carry on",
                 Some(Action::CheckAndContinue(self.target)),
             ),
-        };
-        let heading = if signed_in {
-            format!("Signed in. {heading}")
-        } else {
-            heading.to_owned()
         };
         let control = message
             .filter(|_| self.can_repeat_unanswered())
@@ -157,7 +167,7 @@ impl Runtime {
         Some(
             self.failure_card(
                 mark,
-                heading,
+                self.unanswered_heading(unanswered),
                 guidance
                     .into_iter()
                     .map(|text| failure::card_text(text.to_owned()))

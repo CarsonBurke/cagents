@@ -8,6 +8,8 @@ use crate::chat::find::{Author, Earlier, Found, Request, Side, Start};
 const REST: f32 = crate::interaction::OVERFLOW_FADE;
 /// How far off that place a message can be and still be the one gone to.
 const SLACK: f32 = 1.0;
+/// How much of a message is said to someone who came to it.
+const SAID_CHARS: usize = 120;
 /// What is said where the previous, or the next, message can't be looked for.
 const NOT_FOUND: [&str; 2] = [
     "Couldn't look for your previous message, which isn't loaded.",
@@ -147,8 +149,35 @@ impl Runtime {
         for note in NOT_FOUND.into_iter().chain([NEEDS_RESUME]) {
             self.withdraw_attempt(note);
         }
+        self.own_message_said = (self.own_message_said.0 + 1, self.own_message_start(id));
         self.open_fold_holding(id);
         self.scroll_memory.go_to(id, REST);
+    }
+
+    /// How the message that begins with loaded row `id` starts, to say where
+    /// the reader came to.
+    fn own_message_start(&self, id: &str) -> Option<String> {
+        let provider = self.session.launch.provider;
+        let key = |item: &chat::Item| {
+            cagents_ui_composer::history::message_key(provider, &item.id).map(str::to_owned)
+        };
+        let mut items = self.snapshot.items.iter().skip_while(|item| item.id != id);
+        let first = items.next()?;
+        let message = key(first);
+        // Its images can come before its words.
+        std::iter::once(first)
+            .chain(items.take_while(|item| message.is_some() && key(item) == message))
+            .find_map(|item| match &item.content {
+                ItemContent::Text { text, .. } => Some(chat::unfinished::one_line(
+                    &prompt::queue_preview(text),
+                    SAID_CHARS,
+                ))
+                .filter(|start| !start.is_empty()),
+                _ => None,
+            })
+            .or_else(|| {
+                matches!(first.content, ItemContent::Image { .. }).then(|| "Image".to_owned())
+            })
     }
 
     /// The loaded row the conversation's `item` starts with.
@@ -225,6 +254,7 @@ impl Cagents {
     fn past_own_messages(&mut self, target: Target, side: Side) -> Task<Message> {
         if let Some(runtime) = self.chat_runtime_mut(target) {
             runtime.own_message = None;
+            runtime.own_message_said.1 = None;
         }
         match side {
             Side::Earlier => self.go_to_edge(target, scroll::Edge::Start),
@@ -426,6 +456,7 @@ impl Runtime {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::announced;
     use super::super::tests::{chat_runtime, history_app_for, presentation_text, publish, settle};
     use super::*;
 
@@ -496,6 +527,7 @@ mod tests {
         runtime.sought = None;
         // The keys pressed again on the way ask for nothing more.
         drop(app.go_to_own_message(target, Side::Earlier));
+        assert_eq!(chat_runtime(&app, card).own_message_said.1, None);
         settle(&mut app, card, Ok(()));
         assert!(chat_runtime(&app, card).commands.is_idle());
         assert!(chat_runtime(&app, card).goes_to_own_message());
@@ -505,6 +537,21 @@ mod tests {
         let runtime = chat_runtime(&app, card);
         assert!(runtime.own_message.is_none(), "they are at it");
         assert!(runtime.commands.is_idle());
+
+        // Which one it is is said, and said again on coming back to it.
+        let said = |app: &Cagents| {
+            announced(app, card)
+                .iter()
+                .any(|said| said == "Why is it slow?")
+        };
+        assert!(said(&app));
+        let (arrivals, _) = chat_runtime(&app, card).own_message_said;
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.arrive_at_own_message("asked");
+        assert_eq!(runtime.own_message_said.0, arrivals + 1);
+        assert!(said(&app));
+        drop(app.past_own_messages(target, Side::Later));
+        assert!(!said(&app), "past the newest is no message");
     }
 
     #[test]

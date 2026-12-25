@@ -63,6 +63,15 @@ impl Runtime {
             .min_by_key(|(card, _)| card.request.kind == chat::RequestKind::Question)
     }
 
+    /// Where Shift+Tab takes the keyboard from the composer: to the request
+    /// [`Self::waiting_for_keys`], or to the question whether to trust the
+    /// project, which a draft waits on.
+    pub(super) fn control_for_keys(&self) -> Option<widget::Id> {
+        self.waiting_for_keys()
+            .map(|(_, control)| control)
+            .or_else(|| self.trust_refusal())
+    }
+
     /// Forgets the card that had the keyboard once it is gone. If it left by
     /// itself, a key already on its way to it must not send what the composer
     /// holds, which has the keyboard next.
@@ -138,9 +147,9 @@ impl Runtime {
 impl Cagents {
     /// Moves the keyboard from the composer to the first request that waits.
     pub(super) fn focus_request(&self, target: Target) -> Task<Message> {
-        let Some((_, control)) = self
+        let Some(control) = self
             .chat_runtime(target)
-            .and_then(Runtime::waiting_for_keys)
+            .and_then(Runtime::control_for_keys)
         else {
             return Task::none();
         };
@@ -1141,6 +1150,45 @@ mod tests {
             let (asked, _) = chat.plays(Task::none(), [keys([key])]);
             assert_eq!(asked, [then]);
         }
+    }
+
+    /// The second press is held until the composer takes every key again.
+    #[test]
+    fn a_key_held_past_the_rest_sends_nothing_and_stops_nothing() {
+        for (key, answers, then) in [
+            (
+                escape as fn(bool) -> keyboard::Event,
+                "RefuseRequest",
+                "Interrupt",
+            ),
+            (enter as fn(bool) -> keyboard::Event, "Answer", "Submit"),
+        ] {
+            let mut chat = Chat::asked(&[approval("one")]);
+            chat.types("My next message");
+            let first = chat.app.focus_request(chat.target);
+            let (asked, _) = chat.plays(first, [keys([key(false)]), keys([key(false)])]);
+            assert_eq!(asked, [answers, "RequestKeyIgnored"]);
+
+            chat.runtime().composer_rests.set(None);
+            let (asked, _) = chat.plays(Task::none(), [keys([key(true)]), keys([key(true)])]);
+            assert_eq!(asked, ["RequestKeyIgnored"; 2]);
+            assert_eq!(chat.written(), "My next message");
+
+            let (asked, _) = chat.plays(Task::none(), [keys([key(false)])]);
+            assert_eq!(asked, [then], "a press of its own");
+        }
+    }
+
+    #[test]
+    fn a_held_enter_still_breaks_lines_where_it_sends_nothing() {
+        let mut chat = Chat::asked(&[]);
+        chat.app.settings.chat_enter_sends = false;
+        chat.types("One");
+        let composer = chat.composer();
+        let held = [keys([enter(false)]), keys([enter(true)])];
+        let (asked, _) = chat.plays(focus(composer), held);
+        assert_eq!(asked, ["Composer"; 2]);
+        assert_eq!(chat.runtime().composer.line_count(), 3);
     }
 
     #[test]

@@ -218,7 +218,10 @@ fn escape_keeps_the_message_for_the_next_time() {
     let target = shown(window.app).target;
     window.update(Message::ChatUi(Action::ChooseProject(target, api)));
     assert_eq!(text(window.app), "Fix the checkout");
+    // The Escape is a press of its own, not the one that chose, again.
+    shown(window.app).composer_rests.set(None);
     press(&mut window, [named(Named::Escape)]);
+    assert!(!window.app.quick_chat.is_shown());
 
     press(&mut window, [shortcut()]);
     assert_eq!(text(window.app), "Fix the checkout");

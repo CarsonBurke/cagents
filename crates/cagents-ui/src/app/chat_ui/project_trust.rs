@@ -157,7 +157,8 @@ impl Cagents {
         {
             question.saving = Some(generation);
         }
-        save
+        // The pressed button is off from here, and gone once it is kept.
+        Task::batch([save, self.key_goes_to_composer(target.card)])
     }
 
     /// Sends the drafts whose answer a settings save of `generation` carried,
@@ -264,9 +265,7 @@ impl Cagents {
     /// The card that asks draft `runtime`'s question, where its agent's other
     /// requests are shown.
     pub(super) fn project_trust_card<'a>(&self, runtime: &Runtime) -> Option<Element<'a, Message>> {
-        let question = runtime.project_trust.as_ref().filter(|question| {
-            runtime.choosing() && question.asks_about(&runtime.session.launch)
-        })?;
+        let question = runtime.trust_question()?;
         Some(question.view(runtime.target, self.project_trust_name(&question.project)))
     }
 
@@ -283,6 +282,28 @@ impl Cagents {
                 .display()
                 .to_string()
         })
+    }
+}
+
+/// The answer that leaves the project's settings off.
+fn refusal_id(card: CardId) -> widget::Id {
+    card_control_id(card, "chat-trust-refusal")
+}
+
+impl Runtime {
+    /// The question the draft waits on, while it is still about where the
+    /// draft would start.
+    fn trust_question(&self) -> Option<&Question> {
+        self.project_trust
+            .as_ref()
+            .filter(|question| self.choosing() && question.asks_about(&self.session.launch))
+    }
+
+    /// Where the keyboard goes to answer it: never onto trusting the project.
+    pub(super) fn trust_refusal(&self) -> Option<widget::Id> {
+        self.trust_question()
+            .filter(|question| question.saving.is_none())
+            .map(|_| refusal_id(self.target.card))
     }
 }
 
@@ -310,6 +331,7 @@ impl Question {
                 .on_press_maybe(answer(true))
                 .into(),
             crate::ui_controls::button::secondary("Don’t trust")
+                .id(refusal_id(target.card))
                 .on_press_maybe(answer(false))
                 .into(),
         ])
@@ -322,6 +344,8 @@ impl Question {
                     listed(&self.brings),
                     self.provider.label()
                 ))
+                // What it would allow is heard with the question.
+                .live(iced_accessibility::accesskit::Live::Polite)
                 .into(),
                 design::caption(format!(
                     "Without trust, {} starts and leaves them off. You can change your answer in Settings, under Projects.",

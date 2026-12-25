@@ -153,7 +153,7 @@ impl Runtime {
 
     /// Whether `incident`'s notice is how the transcript ends, so that a
     /// caption saying the turn finished with an error would say it twice.
-    fn ends_with(&self, incident: &failure::Incident) -> bool {
+    pub(super) fn ends_with(&self, incident: &failure::Incident) -> bool {
         incident.child_scope.is_none()
             // The line above the composer says the limit, at the same end.
             && (!incident.active_recovery || incident.limits())
@@ -249,14 +249,16 @@ impl Runtime {
         self.failed_reply()
     }
 
+    pub(super) fn unexplained_heading(&self) -> String {
+        let provider = self.session.launch.provider.label();
+        format!("{provider} stopped without saying why")
+    }
+
     pub(super) fn unexplained_failure_card(&self) -> Option<Element<'static, Message>> {
         let failed = self.unexplained_failure()?;
         Some(self.failure_card(
             crate::ui_controls::passive_icon(Icon::Warning, design::LEADING_ICON_SIZE),
-            format!(
-                "{} stopped without saying why",
-                self.session.launch.provider.label()
-            ),
+            self.unexplained_heading(),
             vec![failure::card_text(self.failed_reply_text(failed, ""))],
             self.try_again_button(failed).into_iter().collect(),
             None,

@@ -482,6 +482,9 @@ pub enum Action {
     CopySharedCode(Target, Arc<str>),
     CopyQueued(Target, QueueCopy),
     Latest(Target),
+    /// The same from the button that says there is something new, which goes
+    /// with its press.
+    JumpToLatest(Target),
     /// Takes a waiting message back into the composer to be revised: the one
     /// named, or the newest that can be taken back.
     TakeBackQueued(Target, Option<QueueEntry>),
@@ -1169,6 +1172,7 @@ impl Action {
             Self::CopySharedCode(..) => "CopySharedCode",
             Self::CopyQueued(..) => "CopyQueued",
             Self::Latest(..) => "Latest",
+            Self::JumpToLatest(..) => "JumpToLatest",
             Self::TakeBackQueued(..) => "TakeBackQueued",
             Self::TakeBackAllQueued(..) => "TakeBackAllQueued",
             Self::ToggleQueue(..) => "ToggleQueue",

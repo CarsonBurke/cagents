@@ -383,7 +383,7 @@ impl Whole {
         }
     }
     /// Whether the reader is at no match yet, and may still come to one.
-    pub(super) fn awaits_first(&self) -> bool {
+    pub(in crate::app::chat_ui) fn awaits_first(&self) -> bool {
         self.current.is_none() && (self.want.is_some() || !self.settled())
     }
     /// Has the current match brought in view where the list or a smaller pane

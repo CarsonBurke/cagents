@@ -235,6 +235,68 @@ fn a_key_that_chooses_in_a_footer_picker_twice_sends_no_draft() {
     }
 }
 
+/// An effort leaves the picker open, unless the model it was for has changed:
+/// the picker then closes, and its keyboard goes to the message.
+#[test]
+fn an_effort_chosen_by_key_twice_sends_no_draft() {
+    let (mut app, card) = draft(Provider::Codex);
+    let runtime = super::tests::chat_runtime_mut(&mut app, card);
+    runtime.replace_draft(text_editor::Content::with_text("Half a message"));
+    let target = runtime.target;
+    let mut window = Keyboard::new(&mut app);
+    window.press(Named::Shift);
+    window.update(Message::ChatUi(Action::ModelPicker(target, true)));
+    window.update(Message::ChatUi(Action::Reasoning(
+        target,
+        "a-model-that-went".into(),
+        Some("high".into()),
+    )));
+    assert!(chat_runtime(window.app, card).model_picker.is_none());
+    let composer = card_control_id(card, "chat-composer");
+    assert_eq!(window.focused(), Some(composer));
+    assert!(chat_runtime(window.app, card).composer_keys_rest());
+
+    window.press(Named::Enter);
+    let runtime = chat_runtime(window.app, card);
+    assert_eq!(runtime.composer.text().trim_end(), "Half a message");
+    assert!(runtime.queued.is_none() && !window.app.chat_start_pending(card));
+}
+
+/// Its own transcript opens over the same message box, and going back from it
+/// is a key's work too.
+#[test]
+fn a_key_that_chooses_a_subagent_or_goes_back_twice_sends_nothing() {
+    let (mut app, card, target) =
+        super::tests::live_app_for(Provider::Codex, Some("subagent-keys"));
+    drop(app.workspace.resize_viewport(1600.0));
+    let mut window = Keyboard::new(&mut app);
+    window.press(Named::Shift);
+    let runtime = super::tests::chat_runtime_mut(window.app, card);
+    runtime.replace_draft(text_editor::Content::with_text("Half a message"));
+    Arc::make_mut(&mut runtime.snapshot).subagents = vec![super::tests::subagent(
+        "child",
+        chat::ToolStatus::Running,
+        Vec::new(),
+    )];
+    runtime.picker_keyboard = true;
+    let composer = card_control_id(card, "chat-composer");
+    for chosen in [Some("child".to_owned()), None] {
+        window.update(Message::ChatUi(Action::SelectSubagent(
+            target,
+            chosen.clone(),
+        )));
+        window.focus(&composer);
+        assert_eq!(chat_runtime(window.app, card).selected_subagent, chosen);
+        assert!(chat_runtime(window.app, card).composer_keys_rest());
+
+        window.press(Named::Enter);
+        let runtime = chat_runtime(window.app, card);
+        assert_eq!(runtime.composer.text().trim_end(), "Half a message");
+        assert!(runtime.commands.is_idle() && runtime.queued.is_none());
+        runtime.composer_rests.set(None);
+    }
+}
+
 /// The list of projects takes the keyboard only from someone on it.
 #[test]
 fn a_project_list_opened_with_a_click_rings_no_choice() {

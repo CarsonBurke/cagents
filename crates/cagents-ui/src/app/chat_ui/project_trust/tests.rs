@@ -275,3 +275,59 @@ fn what_a_project_brings_reads_as_a_list() {
         "hooks, rules and skills"
     );
 }
+
+/// From the message box the keyboard goes to the answer that allows nothing,
+/// and is back there once that is pressed.
+#[test]
+fn the_keyboard_goes_to_the_refusal_and_back_to_the_message() {
+    use crate::app::tests::{current_thread_runtime, task_focuses};
+    let mut fixture = current_thread_runtime().block_on(async {
+        let mut fixture = Fixture::new(true).await;
+        assert_eq!(fixture.runtime().control_for_keys(), None);
+        fixture.send().await;
+        fixture
+    });
+    let (card, target) = (fixture.card, fixture.target);
+    drop(fixture.app.workspace.resize_viewport(1600.0));
+    let asked = fixture.app.handle_chat_ui(Action::FocusRequest(target));
+    assert!(task_focuses(asked, &refusal_id(card)).0);
+
+    let answered = fixture
+        .app
+        .handle_chat_ui(Action::AnswerProjectTrust(target, false));
+    assert_eq!(
+        fixture.runtime().control_for_keys(),
+        None,
+        "nothing to press while it is kept"
+    );
+    assert!(fixture.runtime().composer_keys_rest());
+    assert!(task_focuses(answered, &card_control_id(card, "chat-composer")).0);
+}
+
+#[test]
+fn what_trust_would_allow_is_heard_with_the_question() {
+    use crate::app::tests::current_thread_runtime;
+    use iced_accessibility::accesskit::Live;
+    let fixture = current_thread_runtime().block_on(async {
+        let mut fixture = Fixture::new(true).await;
+        fixture.send().await;
+        fixture
+    });
+    let mut question = fixture.app.project_trust_card(fixture.runtime()).unwrap();
+    let renderer = crate::app::tests::headless_renderer();
+    let (tree, node) =
+        test_support::laid_out(&mut question, &renderer, iced::Size::new(640.0, 400.0));
+    let nodes = question.as_widget().a11y_nodes(
+        iced::advanced::Layout::new(&node),
+        &tree,
+        iced::mouse::Cursor::Unavailable,
+    );
+    let live = test_support::a11y_nodes(&nodes)
+        .map(iced_accessibility::A11yNode::node)
+        .filter(|node| node.live() == Some(Live::Polite))
+        .filter_map(|node| node.label().or(node.value()).map(str::to_owned))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(live.contains("Trust example?"), "{live}");
+    assert!(live.contains("run commands without asking you"), "{live}");
+}

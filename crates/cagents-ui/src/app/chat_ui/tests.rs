@@ -4930,6 +4930,44 @@ fn found_by_the_daemon(
     ))
 }
 
+/// What the search came to is said, and nothing of it on the way: neither
+/// for each letter typed nor for the output that arrives meanwhile.
+#[test]
+fn find_says_what_it_came_to_once() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    let said = |app: &Cagents| chat_runtime(app, card).find_said().unwrap_or_default();
+    drop(app.handle_chat_ui(Action::Find(target, "need".into())));
+    assert_eq!(said(&app), "", "it goes on");
+    search_needles(&mut app, target);
+    assert!(said(&app).starts_with("No matches"), "{}", said(&app));
+    assert!(
+        test_support::announced(&app, card)
+            .iter()
+            .any(|said| said.starts_with("No matches"))
+    );
+
+    drop(found_before_the_window(&mut app, target));
+    assert!(said(&app).starts_with("1 match"), "{}", said(&app));
+    drop(find_navigation::step_for_test(&mut app, target, true));
+    let at = said(&app);
+    assert!(at.starts_with("1 of 1"), "{at}");
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot
+            .items
+            .push(presentation_text("more", "Another needle"));
+    });
+    assert_eq!(said(&app), at, "while it is searched");
+    drop(find_navigation::settle_current_find_for_test(
+        &mut app, target,
+    ));
+    assert_eq!(chat_runtime(&app, card).find_count(), "2 of 2");
+    assert_eq!(said(&app), at, "the reader is where they were");
+
+    drop(app.handle_chat_ui(Action::Find(target, String::new())));
+    assert_eq!(said(&app), "");
+}
+
 #[test]
 fn find_brings_in_a_match_outside_the_loaded_part_and_lands_on_it() {
     let (mut app, card, target, handle) = history_app();
@@ -5514,6 +5552,54 @@ fn escape_goes_back_with_the_list_of_matches_open_or_closed() {
         assert_eq!((&runtime.find, runtime.find_list()), (&None, None));
         assert_eq!(runtime.scroll_memory.ticks(), (0, None));
         assert_eq!(runtime.scroll_memory.returning(), Some((230, 0.0)));
+    }
+}
+
+/// Closed by key, Find gives the keyboard to the message, where the key
+/// pressed twice stops no turn and sends no draft.
+#[test]
+fn a_key_that_closes_find_twice_stops_nothing_and_sends_nothing() {
+    use crate::app::tests::Keyboard;
+    use keyboard::key::Named;
+    for (close, clicked) in [
+        (Action::LeaveFind as fn(Target) -> Action, false),
+        (Action::CloseFind as fn(Target) -> Action, false),
+        (Action::CloseFind as fn(Target) -> Action, true),
+    ] {
+        let (mut app, card, target, handle) = history_app();
+        publish_live_history(&mut app, target, &handle);
+        publish(&mut app, target, &handle, |snapshot| snapshot.busy = true);
+        drop(app.workspace.resize_viewport(1600.0));
+        chat_runtime_mut(&mut app, card)
+            .replace_draft(text_editor::Content::with_text("Half a message"));
+        let composer = card_control_id(card, "chat-composer");
+        let mut window = Keyboard::new(&mut app);
+        if clicked {
+            window.click(&composer);
+        } else {
+            window.press(Named::Shift);
+        }
+        window.update(Message::ChatUi(Action::Find(target, String::new())));
+        window.update(Message::ChatUi(close(target)));
+        assert_eq!(window.focused(), Some(composer));
+        let runtime = chat_runtime(window.app, card);
+        assert_eq!(runtime.find, None);
+        assert_eq!(runtime.composer_keys_rest(), !clicked);
+        if clicked {
+            continue;
+        }
+
+        window.press(Named::Escape);
+        window.press(Named::Enter);
+        let runtime = chat_runtime(window.app, card);
+        assert!(runtime.commands.is_idle(), "the turn goes on");
+        assert!(runtime.queued.is_none() && runtime.followups.is_empty());
+        assert_eq!(runtime.composer.text().trim_end(), "Half a message");
+
+        // Once it is a press of its own, Escape stops the turn.
+        runtime.composer_rests.set(None);
+        window.press(Named::Escape);
+        assert!(!chat_runtime(window.app, card).commands.is_idle());
     }
 }
 
@@ -6923,6 +7009,29 @@ fn moving_the_window_through_an_idle_chat_is_not_new_activity() {
         chat_runtime(&app, card).unseen_activity,
         "an item arriving after a window that stays put is new"
     );
+}
+
+/// The button goes with its press, so a key that pressed it has the keyboard
+/// in the message box, where the key pressed twice sends nothing.
+#[test]
+fn a_key_that_jumps_to_new_activity_leaves_the_keyboard_in_the_message_box() {
+    for clicked in [false, true] {
+        let (mut app, card, target, _handle) = history_app();
+        drop(app.workspace.resize_viewport(1600.0));
+        let composer = card_control_id(card, "chat-composer");
+        let mut window = crate::app::tests::Keyboard::new(&mut app);
+        if clicked {
+            window.click(&composer);
+        } else {
+            window.press(keyboard::key::Named::Shift);
+        }
+        let jumped = app.handle_chat_ui(Action::JumpToLatest(target));
+        assert_eq!(chat_runtime(&app, card).composer_keys_rest(), !clicked);
+        assert_eq!(
+            crate::app::tests::task_focuses(jumped, &composer).0,
+            !clicked
+        );
+    }
 }
 
 #[test]

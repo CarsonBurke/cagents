@@ -3975,6 +3975,7 @@ fn history_chords_act_only_in_the_focused_editor() {
         } else {
             Status::Active
         },
+        repeat: false,
     };
     let ctrl = keyboard::Modifiers::COMMAND;
     let ctrl_shift = keyboard::Modifiers::COMMAND | keyboard::Modifiers::SHIFT;
@@ -4024,6 +4025,7 @@ fn tab_indents_only_in_the_focused_editor_and_leaves_chords_alone() {
         } else {
             Status::Active
         },
+        repeat: false,
     };
     assert_eq!(
         indentation_edit(&press(Modifiers::empty(), true)),

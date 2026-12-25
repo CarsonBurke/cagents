@@ -1,3 +1,4 @@
+use super::super::test_support::announced;
 use super::super::tests::{
     chat_runtime, chat_runtime_mut, history_app_for, item, presentation_text, publish, text,
     visible_text,
@@ -232,4 +233,30 @@ fn a_crashed_chat_with_a_schedule_keeps_it_in_view() {
     assert!(has("Claude Code stopped unexpectedly"), "{shown:?}");
     assert!(has("This chat runs again at "), "{shown:?}");
     assert!(shown.iter().any(|text| text == "Scheduled"), "{shown:?}");
+}
+
+/// A chat opened on one that was cut off says nothing of it aloud; one cut
+/// off while its reader is there does.
+#[test]
+fn a_cut_off_is_said_to_a_reader_who_was_there() {
+    for watched in [false, true] {
+        let (mut app, card, target, handle) = answered();
+        let said = |app: &Cagents| {
+            announced(app, card)
+                .iter()
+                .any(|said| said == "Claude Code was cut off")
+        };
+        if watched {
+            publish(&mut app, target, &handle, |snapshot| snapshot.busy = true);
+            assert!(!said(&app));
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.busy = false;
+                snapshot.finished_at = chat::now_ms();
+            });
+        }
+        assert!(!said(&app));
+        told(&mut app, card, Some(CUT_OFF), Some(COMMANDS));
+        assert!(offers(&app, card));
+        assert_eq!(said(&app), watched);
+    }
 }

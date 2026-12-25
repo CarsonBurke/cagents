@@ -112,7 +112,8 @@ as a wheel turn does. Wheel and drag handling are unchanged.
 `TextEditor` captures and ignores a repeated key whose press it did not see
 while focused (`keyboard::Held`, see vendor/iced-core/README.cagents.md). A
 held Enter on a control that gave the composer focus used to send its draft
-or break its lines. Its own held keys still repeat.
+or break its lines. Its own held keys still repeat, and `KeyPress::repeat` tells
+a key binding of them, so that one held sends or stops nothing.
 
 ## Accessibility through stacks (cagents #7897)
 

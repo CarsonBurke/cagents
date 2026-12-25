@@ -681,7 +681,10 @@ impl Runtime {
                 .height(LATEST_JUMP_HEIGHT)
                 .padding([0.0, space::M])
                 .class(crate::ui_controls::floating_control_style())
-                .on_press_maybe(self.can_page().then(|| action(Action::Latest(target)))),
+                .on_press_maybe(
+                    self.can_page()
+                        .then(|| action(Action::JumpToLatest(target))),
+                ),
             )
             .width(Length::Fill)
             .height(Length::Fill)
@@ -690,6 +693,25 @@ impl Runtime {
             .align_y(iced::alignment::Vertical::Bottom)
             .into(),
         )
+    }
+
+    /// What a screen reader is told of the transcript as it changes. It has a
+    /// place of its own: a row of the transcript would say it again each time
+    /// it came back in view.
+    fn said_of_transcript<'a>(&self) -> Element<'a, Message> {
+        let card = self.target.card;
+        let (arrivals, message) = &self.own_message_said;
+        let said = [
+            ("chat-find-said".to_owned(), self.find_said()),
+            ("chat-ending-said".to_owned(), self.said_ending()),
+            // One of its own for each, as two can begin the same way.
+            (format!("chat-own-message-said-{arrivals}"), message.clone()),
+        ];
+        widget::column::with_children(
+            said.into_iter()
+                .map(|(id, words)| crate::interaction::said(card_control_id(card, &id), words)),
+        )
+        .into()
     }
 
     /// The row that closes the transcript above the composer: what
@@ -3346,7 +3368,8 @@ impl Runtime {
             widget::column![
                 above_slot,
                 widget::container(transcript_slot).id(transcript_slot_id.clone()),
-                below_slot
+                below_slot,
+                self.said_of_transcript()
             ]
             .align_x(Alignment::Center)
             .height(body_height)
@@ -3538,7 +3561,7 @@ impl Runtime {
             let take_back_all = self.take_back_all_answers();
             let viewing = self.image_viewer.is_some();
             let side_question = self.side_question.is_some();
-            let answers_requests = available && self.waiting_for_keys().is_some();
+            let answers_requests = available && self.control_for_keys().is_some();
             let subagent_shown = self.selected_subagent.is_some();
             // Finishing counts too: an Escape pressed again while the last
             // words arrive must not fall through and interrupt the turn.
@@ -3607,6 +3630,24 @@ impl Runtime {
                     )
                     .is_some())
                         && self.composer_keys_rest()
+                    {
+                        return Some(text_editor::Binding::Custom(action(
+                            Action::RequestKeyIgnored,
+                        )));
+                    }
+                    // Held here, neither does more than its press did: an
+                    // Enter that was ignored or chose from a list sends
+                    // nothing after it, and an Escape that closed something
+                    // stops no turn. A held key still breaks lines.
+                    if press.repeat
+                        && (matches!(completion_key(&press), Some(CompletionKey::Dismiss))
+                            || submit_chord(
+                                &press,
+                                Some(PromptMode::Send),
+                                Some(PromptMode::Send),
+                                enter_sends,
+                            )
+                            .is_some())
                     {
                         return Some(text_editor::Binding::Custom(action(
                             Action::RequestKeyIgnored,
