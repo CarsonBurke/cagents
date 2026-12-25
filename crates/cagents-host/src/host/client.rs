@@ -1,4 +1,5 @@
 use std::{
+    cell::LazyCell,
     io::{self, Read},
     net::Shutdown,
     os::{
@@ -19,7 +20,8 @@ use crate::{
         ServerEnvelope, ServerEnvelopeRef, ServerMessage, ServerResponse, ShutdownOperation,
         ShutdownOutcome, TerminalDescriptor, TerminalScroll, TerminalSnapshot, TerminalVisibility,
         WireTerminalEvent,
-        capabilities::{Capabilities, Capability, Hello, read_hello},
+        any_version::{First, read_first},
+        capabilities::{Capabilities, Capability, Hello},
         named::Frame as RequestFrame,
         validate_proof,
     },
@@ -38,6 +40,7 @@ pub(super) mod older_clients;
 use older_clients::{is_cli_peer, older_client};
 
 mod abandonment;
+mod any_version;
 mod device_files;
 mod dispatch;
 use dispatch::process_admitted_request;
@@ -72,25 +75,27 @@ mod workspace_progress_tests;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 struct HandshakeReader<'a> {
-    stream: &'a mut UnixStream,
+    stream: &'a UnixStream,
     deadline: Instant,
 }
 
 impl Read for HandshakeReader<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let timeout = remaining_handshake_timeout(self.deadline, Instant::now())?;
-        self.stream.set_read_timeout(Some(timeout))?;
-        self.stream.read(buffer)
+        let mut stream = self.stream;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.read(buffer)
     }
 }
 
 fn read_handshake_frame(
-    stream: &mut UnixStream,
+    stream: &UnixStream,
     deadline: Instant,
-) -> Result<Option<Hello<ClientEnvelope>>, FrameError> {
-    read_hello(
+) -> Result<Option<First<Hello<ClientEnvelope>>>, FrameError> {
+    read_first(
         &mut HandshakeReader { stream, deadline },
         MAX_CLIENT_FRAME_BYTES,
+        Hello::decode,
     )
 }
 
@@ -291,8 +296,18 @@ fn may_release_retention(request: &ClientRequest) -> bool {
     )
 }
 
+/// A frame in another protocol than its connection's, or one never served.
+fn unsupported(version: u16, protocol: Option<u16>) -> ProtocolError {
+    let expected = protocol.unwrap_or(PROTOCOL_VERSION);
+    ProtocolError::new(
+        ProtocolErrorCode::UnsupportedVersion,
+        format!("protocol version {version} is unsupported; expected {expected}"),
+        false,
+    )
+}
+
 /// Whether the peer process runs the `cagents` CLI, the only client this
-/// daemon serves at an older protocol.
+/// daemon serves from before `OLDEST_PROTOCOL`.
 fn peer_runs_cli(pid: u32) -> bool {
     crate::process::program_of(pid)
         .is_ok_and(|(executable, command_line)| is_cli_peer(&executable, &command_line))
@@ -359,6 +374,79 @@ pub(super) fn serve_with_fixture_user(
     );
 }
 
+/// Who is at the other end of a connection.
+struct Peer {
+    pid: Option<u32>,
+    /// The person, typing in a shell they opened in one of this daemon's
+    /// terminals.
+    person_shell: bool,
+    /// Whether it is a hosted session's process, which may do only what that
+    /// session's authority allows.
+    requires_session_authority: bool,
+}
+
+/// Finds out who a connection is and keeps that for all its requests.
+fn record_peer(
+    host: &SharedHost,
+    client_id: ClientId,
+    reader: &UnixStream,
+    #[cfg(test)] fixture_user: &impl Fn(crate::daemon::PeerCredentials) -> bool,
+) -> Peer {
+    // After the first frame, Darwin's peer PID names the process that
+    // actually used the socket. Keep the connection's restriction
+    // through every subsequent request, even if its peer reparents.
+    let peer = crate::daemon::peer_credentials(reader)
+        .ok()
+        .filter(|peer| peer.uid == crate::daemon::current_uid() && peer.pid > 0);
+    let mut requires_session_authority = peer.is_none_or(|peer| {
+        #[cfg(test)]
+        if fixture_user(peer) {
+            return false;
+        }
+        crate::daemon::peer_requires_session_authority(reader, peer)
+    });
+    let process = peer
+        .filter(|_| requires_session_authority)
+        .and_then(|peer| crate::daemon::peer_process(reader, peer).ok());
+    // A process in one of the daemon's terminals is the person's
+    // when they typed it in a shell they opened, with no agent CLI
+    // between: it acts for them, as in a terminal outside cagents.
+    let presenter = peer
+        .filter(|_| requires_session_authority)
+        .and_then(|peer| super::agent_execution::presenter::observe(host, reader, peer));
+    let person_shell = presenter.as_ref().is_some_and(|presenter| presenter.person);
+    if person_shell {
+        requires_session_authority = false;
+    }
+    let pid = peer.map(|peer| peer.pid);
+    let confinement = peer.map(|peer| crate::daemon::socket_peer_confinement(reader, peer));
+    let unconfined = match confinement {
+        Some(crate::daemon::Confinement::Unconfined) => true,
+        Some(crate::daemon::Confinement::Confined(reason)) => {
+            if requires_session_authority {
+                tracing::debug!(client_id, pid, ?reason, "peer classified as confined");
+            }
+            false
+        }
+        None => false,
+    };
+    if host.watchers().contains_client(client_id) {
+        host.client_standing().record_peer(
+            client_id,
+            pid,
+            process,
+            requires_session_authority,
+            unconfined,
+            presenter,
+        );
+    }
+    Peer {
+        pid,
+        person_shell,
+        requires_session_authority,
+    }
+}
+
 fn serve_connection_inner<R: Into<Answer>>(
     stream: UnixStream,
     client_id: ClientId,
@@ -400,8 +488,7 @@ fn serve_connection_inner<R: Into<Answer>>(
     let mut codec = FrameCodec::new(MAX_CLIENT_FRAME_BYTES);
     let mut connected = false;
     // The first frame's version is the connection's: this protocol's, or an
-    // older one this daemon still serves to the CLI of a chat carried across
-    // an update. Any other older client is refused as before.
+    // older one this daemon still serves (see `older_clients`).
     let mut protocol = None;
     let mut older = None;
     let mut negotiated = Capabilities::default();
@@ -420,6 +507,11 @@ fn serve_connection_inner<R: Into<Answer>>(
             match frame {
                 Ok(Some(RequestFrame::Baseline(envelope))) => (envelope, Ok(None), None),
                 Ok(Some(RequestFrame::Named(frame))) => {
+                    if protocol != Some(frame.version) {
+                        let error = unsupported(frame.version, protocol);
+                        let _ = push_error(&delivery, &host, frame.request_id, error);
+                        break;
+                    }
                     if !named::serve(
                         &host,
                         client_id,
@@ -436,71 +528,45 @@ fn serve_connection_inner<R: Into<Answer>>(
                 _ => break,
             }
         } else {
-            let Ok(Some(Hello {
+            let Hello {
                 envelope,
                 capabilities,
                 device_id,
-            })) = read_handshake_frame(&mut reader, handshake_deadline)
-            else {
-                break;
+            } = match read_handshake_frame(&reader, handshake_deadline) {
+                Ok(Some(First::Ordinary(hello))) => hello,
+                Ok(Some(First::Ask(ask))) => {
+                    delivery.mute();
+                    let peer = LazyCell::new(|| {
+                        record_peer(
+                            &host,
+                            client_id,
+                            &reader,
+                            #[cfg(test)]
+                            &fixture_user,
+                        )
+                    });
+                    any_version::serve(&host, client_id, &reader, ask, &peer);
+                    break;
+                }
+                _ => break,
             };
             (envelope, capabilities, device_id)
         };
         if protocol.is_none() {
-            // After the first frame, Darwin's peer PID names the process that
-            // actually used the socket. Keep the connection's restriction
-            // through every subsequent request, even if its peer reparents.
-            let peer = crate::daemon::peer_credentials(&reader)
-                .ok()
-                .filter(|peer| peer.uid == crate::daemon::current_uid() && peer.pid > 0);
-            let mut requires_session_authority = peer.is_none_or(|peer| {
+            let peer = record_peer(
+                &host,
+                client_id,
+                &reader,
                 #[cfg(test)]
-                if fixture_user(peer) {
-                    return false;
-                }
-                crate::daemon::peer_requires_session_authority(&reader, peer)
-            });
-            let process = peer
-                .filter(|_| requires_session_authority)
-                .and_then(|peer| crate::daemon::peer_process(&reader, peer).ok());
-            // A process in one of the daemon's terminals is the person's
-            // when they typed it in a shell they opened, with no agent CLI
-            // between: it acts for them, as in a terminal outside cagents.
-            let presenter = peer
-                .filter(|_| requires_session_authority)
-                .and_then(|peer| super::agent_execution::presenter::observe(&host, &reader, peer));
-            person_shell = presenter.as_ref().is_some_and(|presenter| presenter.person);
-            if person_shell {
-                requires_session_authority = false;
-            }
-            let pid = peer.map(|peer| peer.pid);
-            let confinement =
-                peer.map(|peer| crate::daemon::socket_peer_confinement(&reader, peer));
-            let unconfined = match confinement {
-                Some(crate::daemon::Confinement::Unconfined) => true,
-                Some(crate::daemon::Confinement::Confined(reason)) => {
-                    if requires_session_authority {
-                        tracing::debug!(client_id, pid, ?reason, "peer classified as confined");
-                    }
-                    false
-                }
-                None => false,
-            };
+                &fixture_user,
+            );
+            person_shell = peer.person_shell;
             #[cfg(feature = "development")]
             {
-                fixture_peer = pid;
+                fixture_peer = peer.pid;
             }
-            if host.watchers().contains_client(client_id) {
-                host.client_standing().record_peer(
-                    client_id,
-                    pid,
-                    process,
-                    requires_session_authority,
-                    unconfined,
-                    presenter,
-                );
-            }
-            older = older_client(envelope.version).filter(|_| pid.is_some_and(peer_runs_cli));
+            older = older_client(envelope.version)
+                .filter(|client| !client.only_cli() || peer.pid.is_some_and(peer_runs_cli));
             if let Some(client) = older {
                 delivery.speak_older(client);
             }
@@ -509,15 +575,7 @@ fn serve_connection_inner<R: Into<Answer>>(
             }
         }
         if protocol != Some(envelope.version) {
-            let expected = protocol.unwrap_or(PROTOCOL_VERSION);
-            let error = ProtocolError::new(
-                ProtocolErrorCode::UnsupportedVersion,
-                format!(
-                    "protocol version {} is unsupported; expected {expected}",
-                    envelope.version
-                ),
-                false,
-            );
+            let error = unsupported(envelope.version, protocol);
             let _ = push_error(&delivery, &host, envelope.request_id, error);
             break;
         }
@@ -555,7 +613,7 @@ fn serve_connection_inner<R: Into<Answer>>(
             }
             // Resume continues to negotiate only identity, when explicitly offered.
             let identity = Capabilities::only(Capability::DeviceIdentity);
-            let capabilities = if older.is_none() && resume.is_empty() {
+            let capabilities = if resume.is_empty() {
                 let Ok(offer) = offer else {
                     let _ = push_error(
                         &delivery,
@@ -570,14 +628,12 @@ fn serve_connection_inner<R: Into<Answer>>(
                     break;
                 };
                 offer.map(|offer| Capabilities::supported().intersect(offer))
-            } else if older.is_none() {
+            } else {
                 offer
                     .ok()
                     .flatten()
                     .filter(|offer| offer.contains(Capability::DeviceIdentity))
                     .map(|_| identity)
-            } else {
-                None
             };
             let device_id = capabilities
                 .filter(|capabilities| capabilities.contains(Capability::DeviceIdentity))

@@ -11,9 +11,10 @@ const MAGIC: [u8; 4] = *b"CAC1";
 /// How much of a list of names is read. Names past it are ignored, as unknown
 /// ones are.
 const MAX_READ_NAMES_BYTES: usize = 16 * 1024;
-/// The longest list a hello may carry. Lists are read only between equal
-/// protocol versions, and a daemon of protocol 330 built before
-/// [`MAX_READ_NAMES_BYTES`] refuses a client that sends more than 2048 bytes.
+/// The longest list a hello may carry. Every daemon from `OLDEST_PROTOCOL` on
+/// reads [`MAX_READ_NAMES_BYTES`]; one of protocol 330 built before it refuses
+/// a client that sends more than 2048 bytes. An answer names only what was
+/// offered, so an older client reads it whatever this daemon knows.
 #[cfg(test)]
 const MAX_SENT_NAMES_BYTES: usize = if crate::terminal_ipc::PROTOCOL_VERSION > 330 {
     MAX_READ_NAMES_BYTES
@@ -118,7 +119,7 @@ pub enum Capability {
 }
 
 impl Capability {
-    const ALL: &[Self] = &[
+    pub(super) const ALL: &[Self] = &[
         Self::WorkspaceSequence,
         Self::WorkspaceSequenceNamed,
         Self::ChatOpenHistory,
