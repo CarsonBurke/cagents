@@ -1701,7 +1701,7 @@ impl Cagents {
             // No pane to step to: only the history's cycle changed.
             return (Task::none(), Projection::Unchanged);
         }
-        if let Some(answer) = self.chrome_key_event(&event) {
+        if let Some(answer) = self.chrome_key_event_captured(&event, captured) {
             return answer;
         }
         if is_escape_press(&event)

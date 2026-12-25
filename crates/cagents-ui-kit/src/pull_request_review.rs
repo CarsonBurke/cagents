@@ -1855,6 +1855,10 @@ impl State {
                 Effect::Refused(said) => applied.refused = Some(said),
             }
         }
+        let composer_anchor = self
+            .line_composer_anchor()
+            .filter(|_| self.is_current(runtime.selected_diff_basis()));
+        runtime.sync_review_line_anchor(card, composer_anchor);
         applied
     }
 

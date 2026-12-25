@@ -348,6 +348,12 @@ impl SourceControlModel {
         self.files_built
     }
 
+    /// True when the snapshot that built this model skipped listing untracked
+    /// files (because `Untracked` was collapsed or overflowed).
+    pub fn untracked_omitted(&self) -> bool {
+        self.totals.untracked_omitted
+    }
+
     /// The expanded ignored folders whose listing failed, with the reason.
     pub fn ignored_directory_errors(&self) -> &BTreeMap<RepoPath, String> {
         &self.ignored_directory_errors
