@@ -23,7 +23,6 @@ const AVATAR_RETRY_DELAY: Duration = Duration::from_secs(30);
 pub struct WorktreeRemovalCapture {
     lsp: crate::lsp::LspWorktreeRemoval,
     cards: Vec<RemovalCard>,
-    inventory: Option<u64>,
     device: Option<(String, String, String)>,
     /// Whether this deletion has closed the worktree's language servers, so
     /// that it waits for them once.
@@ -33,14 +32,13 @@ pub struct WorktreeRemovalCapture {
 #[derive(Debug, Clone)]
 struct RemovalCard {
     state: CardState,
-    document: Option<LspDocumentId>,
     scope: Option<PathBuf>,
     channels: Vec<ChannelId>,
 }
 
 /// Terminal status and authenticated host evidence evolve while deletion waits
 /// for sessions to close. The terminal ID identifies that source incarnation;
-/// the card generation, document, scope and channel fences are checked separately.
+/// the card generation, scope and channel fences are checked separately.
 /// A model another window chooses for a draft meanwhile is not a new source.
 /// Other descriptor contracts remain exact until they define a stable identity.
 fn same_removal_source(captured: &CardKind, current: &CardKind) -> bool {
@@ -52,7 +50,8 @@ fn same_removal_source(captured: &CardKind, current: &CardKind) -> bool {
 
 /// Whether `current` is a pane that `captured` already recorded, rather than
 /// one opened since. Its project being read again, its chat going on or
-/// another file shown in it make no new pane of it; other work in it does.
+/// another file of its worktree shown in it make no new pane of it; other work
+/// in it does, and so does another worktree.
 fn same_removal_pane(captured: &CardState, current: &CardState) -> bool {
     captured.id == current.id
         && captured.generation == current.generation
@@ -61,6 +60,9 @@ fn same_removal_pane(captured: &CardState, current: &CardState) -> bool {
                 captured.id == current.id
             }
             (CardKind::Chat(captured), CardKind::Chat(current)) => captured.id == current.id,
+            (CardKind::Repository(captured), CardKind::Repository(current)) => {
+                captured.worktree == current.worktree
+            }
             (captured, current) => {
                 std::mem::discriminant(captured) == std::mem::discriminant(current)
             }
@@ -173,6 +175,9 @@ pub struct State {
     /// failed one stays so its row can say why and offer to run it again.
     deletions: HashMap<WorktreeId, Deletion>,
     held_worktree_deletions: HashMap<WorktreeId, HeldDeletion>,
+    /// Where worktrees deleted by this window were, until one is there again.
+    /// An editor kept from one says so in place of language help.
+    deleted_worktrees: HashSet<PathBuf>,
     pub(super) acknowledged_merged_worktree_notices: BTreeMap<WorktreeId, String>,
     /// What the daemon says deleting each worktree would lose.
     deletion_checks: Checks,
@@ -439,6 +444,13 @@ impl State {
             .any(|target| directory.starts_with(&target.path))
     }
 
+    /// Whether `worktree` is, or was in, one this window deleted.
+    pub(super) fn in_deleted_worktree(&self, worktree: &Path) -> bool {
+        self.deleted_worktrees
+            .iter()
+            .any(|deleted| worktree.starts_with(deleted))
+    }
+
     /// Whether `card` works inside a worktree whose deletion is running.
     pub(super) fn deleting_card(&self, card: &CardState) -> bool {
         self.running()
@@ -655,7 +667,6 @@ impl Cagents {
             })
             .map(|card| RemovalCard {
                 state: card.clone(),
-                document: self.lsp_document(card.id),
                 scope: self.durable.card_scopes.get(&card.id).cloned(),
                 channels: channels.get(&card.id).cloned().unwrap_or_default(),
             })
@@ -663,11 +674,6 @@ impl Cagents {
         WorktreeRemovalCapture {
             lsp: self.lsp_ui.manager.capture_worktree_removal(&target.path),
             cards,
-            inventory: self
-                .repository_load
-                .generations
-                .get(&target.project)
-                .copied(),
             device: removal_device_key(),
             servers_stopped: false,
         }
@@ -683,6 +689,13 @@ impl Cagents {
         channels
     }
 
+    /// The panes of `capture` that are still the ones it recorded, whose
+    /// worktree is now gone.
+    ///
+    /// A repository pane stays that through whatever is read or opened in it
+    /// meanwhile, as its worktree is gone all the same; what it holds decides
+    /// whether it closes. Only a worktree created since at the same path could
+    /// be what it shows now.
     fn original_removal_cards(
         &self,
         target: &Target,
@@ -692,18 +705,81 @@ impl Cagents {
             return Vec::new();
         }
         let channels = self.removal_card_channels();
-        capture.cards.iter().filter(|owner| {
-            self.card_state(owner.state.id).is_some_and(|current| {
-                current.existence.is_open() && current.generation == owner.state.generation
-                    && same_removal_source(&owner.state.kind, &current.kind)
+        let recreated = self
+            .sidebar_model
+            .project(target.project)
+            .is_some_and(|project| {
+                project.worktrees.iter().any(|worktree| {
+                    worktree.path == target.path && Some(worktree.id) != target.worktree
+                })
+            });
+        capture
+            .cards
+            .iter()
+            .filter(|owner| {
+                let id = owner.state.id;
+                self.card_state(id).is_some_and(|current| {
+                    current.existence.is_open()
+                        && current.generation == owner.state.generation
+                        && self.durable.card_scopes.get(&id) == owner.scope.as_ref()
+                        && match (&owner.state.kind, &current.kind) {
+                            (CardKind::Repository(_), CardKind::Repository(_)) => !recreated,
+                            (captured, current) => {
+                                same_removal_source(captured, current)
+                                    && channels.get(&id).map(Vec::as_slice).unwrap_or_default()
+                                        == owner.channels.as_slice()
+                            }
+                        }
+                })
             })
-                && self.lsp_document(owner.state.id) == owner.document
-                && self.durable.card_scopes.get(&owner.state.id) == owner.scope.as_ref()
-                && channels.get(&owner.state.id).map(Vec::as_slice).unwrap_or_default() == owner.channels.as_slice()
-                // A path-only empty repository descriptor is not a physical owner.
-                && (!matches!(owner.state.kind, CardKind::Repository(_))
-                    || self.repository_load.generations.get(&target.project).copied() == capture.inventory)
-        }).map(|owner| owner.state.id).collect()
+            .map(|owner| owner.state.id)
+            .collect()
+    }
+
+    /// Whether the deletion of the worktree at `path` closes `owner`, one of
+    /// its original panes. An editor with a chosen file or unsaved text stays
+    /// open for recovery, one that isn't loaded included.
+    fn deletion_closes(&self, owner: &CardState, path: &Path) -> bool {
+        let Some(CardKind::Repository(view)) = self.card_state(owner.id).map(|card| &card.kind)
+        else {
+            return card_belongs_to(owner, path);
+        };
+        view.worktree.starts_with(path)
+            && view.selected_file.is_none()
+            && ![
+                &self.durable.repository_navigation,
+                &self.released_repository_navigation,
+            ]
+            .into_iter()
+            .filter_map(|navigation| navigation.get(&owner.id))
+            .any(|navigation| navigation.selected_file.is_some())
+            && !matches!(self.cards.get(&owner.id), Some(CardRuntime::Repository(runtime))
+                if runtime.selected_path().is_some() || runtime.blocks_navigation())
+    }
+
+    /// The editors among `current` that the deletion of the worktree at `path`
+    /// keeps, `closed` being the panes it closes, and that nothing but their
+    /// directory there places in a strip: no channel, and no filing.
+    fn unfiled_editors(
+        &self,
+        current: &HashSet<CardId>,
+        closed: &[CardId],
+        path: &Path,
+    ) -> Vec<CardId> {
+        let channels = self.removal_card_channels();
+        self.durable
+            .cards
+            .iter()
+            .filter(|card| {
+                current.contains(&card.id)
+                    && !closed.contains(&card.id)
+                    && !channels.contains_key(&card.id)
+                    && !self.durable.card_scopes.contains_key(&card.id)
+                    && matches!(&card.kind, CardKind::Repository(view)
+                        if view.worktree.starts_with(path))
+            })
+            .map(|card| card.id)
+            .collect()
     }
 
     fn worktree_protection_paths(&self) -> BTreeSet<PathBuf> {
@@ -2361,13 +2437,21 @@ impl Cagents {
                             .original_removal_cards(&target, &capture)
                             .into_iter()
                             .collect::<HashSet<_>>();
-                        let ids = capture.cards.iter().filter(|owner| {
-                        current.contains(&owner.state.id) && card_belongs_to(&owner.state, &target.path)
-                            // Loaded and dirty buffers remain available for recovery.
-                            && !matches!(self.cards.get(&owner.state.id), Some(CardRuntime::Repository(runtime))
-                                if runtime.selected_path().is_some() || runtime.blocks_navigation())
-                    }).map(|owner| owner.state.id).collect::<Vec<_>>();
-                        if capture.device == removal_device_key() {
+                        let ids = capture
+                            .cards
+                            .iter()
+                            .map(|owner| &owner.state)
+                            .filter(|owner| {
+                                current.contains(&owner.id)
+                                    && self.deletion_closes(owner, &target.path)
+                            })
+                            .map(|owner| owner.id)
+                            .collect::<Vec<_>>();
+                        let on_this_device = capture.device == removal_device_key();
+                        if on_this_device {
+                            self.project_ui
+                                .deleted_worktrees
+                                .insert(target.path.clone());
                             let closed = self.lsp_ui.manager.remove_captured_worktree(capture.lsp);
                             self.clear_removed_lsp_documents(&closed);
                             // What it was to commit went with it.
@@ -2391,13 +2475,21 @@ impl Cagents {
                         }
                         // A card filed under the worktree without running in it -
                         // an adopted terminal or a provider sign-in, whose
-                        // directories no worktree owns - outlives the deletion,
+                        // directories no worktree owns, or an editor kept for
+                        // what it holds - outlives the deletion,
                         // so it moves to the repository rather than stay filed
                         // under a row that no longer exists, where no strip would
                         // show it again.
+                        let unfiled = self.unfiled_editors(&current, &ids, &target.path);
                         let durable = Arc::make_mut(&mut self.durable);
                         for id in &ids {
                             durable.card_scopes.remove(id);
+                        }
+                        // An editor opened in the worktree's own strip was shown
+                        // there by its directory alone.
+                        for id in unfiled {
+                            durable.card_scopes.insert(id, target.repository.clone());
+                            self.worktree_owners.insert(id, target.repository.clone());
                         }
                         for owner in &capture.cards {
                             if current.contains(&owner.state.id)
@@ -2406,6 +2498,8 @@ impl Cagents {
                                 && scope.starts_with(&target.path)
                             {
                                 *scope = target.repository.clone();
+                                self.worktree_owners
+                                    .insert(owner.state.id, target.repository.clone());
                             }
                         }
                         let emptied = self.close_emptied_channels(&ids);
@@ -2488,6 +2582,13 @@ impl Cagents {
                         }
                         self.status = Some(self.offer_worktree_restore(notice, saved));
                         self.report_kept_chat_work(kept);
+                        // The editors that stay say why they have no language
+                        // help any more.
+                        let explained = if on_this_device {
+                            self.reopen_worktree_documents(&target.path)
+                        } else {
+                            Task::none()
+                        };
                         let refresh = self.repository_load_task(
                             target.repository,
                             Some(target.project),
@@ -2496,6 +2597,7 @@ impl Cagents {
                         return Task::batch([
                             select,
                             emptied,
+                            explained,
                             refresh,
                             self.lifecycle_sweep(),
                             self.sync_chrome(),
@@ -2668,12 +2770,6 @@ impl Cagents {
                     .manager
                     .remove_captured_worktree(capture.lsp.clone());
                 self.clear_removed_lsp_documents(&closed);
-                // Its editors are still the ones captured.
-                for owner in &mut capture.cards {
-                    if owner.document.is_some_and(|doc| closed.contains(&doc)) {
-                        owner.document = None;
-                    }
-                }
             }
             let mut stopped = Box::pin(self.lsp_ui.manager.retired_servers_stopped());
             if stopped.as_mut().now_or_never().is_none() {
@@ -2743,8 +2839,34 @@ impl Cagents {
         }
     }
 
-    /// Gives the editors in `worktree`, which wasn't deleted, their language
-    /// servers back: they closed for the deletion, and none opened during it.
+    /// Gives the editors kept from a deleted worktree their language servers
+    /// back once a worktree is at its path again, restored or created anew.
+    pub(super) fn reconcile_deleted_worktrees(&mut self) -> Option<Task<Message>> {
+        if self.project_ui.deleted_worktrees.is_empty() {
+            return None;
+        }
+        let projects = &self.sidebar_model.projects;
+        let back: Vec<_> = self
+            .project_ui
+            .deleted_worktrees
+            .extract_if(|deleted| {
+                projects
+                    .iter()
+                    .flat_map(|project| &project.worktrees)
+                    .any(|worktree| worktree.path == *deleted)
+            })
+            .collect();
+        (!back.is_empty()).then(|| {
+            Task::batch(
+                back.iter()
+                    .map(|worktree| self.reopen_worktree_documents(worktree)),
+            )
+        })
+    }
+
+    /// Opens the documents of the editors in `worktree` again: they closed
+    /// for its deletion, and none opened during it. One that wasn't deleted
+    /// gives them their language servers back.
     fn reopen_worktree_documents(&mut self, worktree: &Path) -> Task<Message> {
         let editors: Vec<_> = self
             .durable

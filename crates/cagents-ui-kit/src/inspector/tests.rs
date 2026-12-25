@@ -586,6 +586,21 @@ fn an_unusable_server_line_leads_with_its_first_sentence() {
     );
 }
 
+/// A Retry would do nothing, so there is none.
+#[test]
+fn a_deleted_worktree_is_said_without_offering_a_retry() {
+    let card = CardId::new();
+    let lsp = with_status(LspStatus::WorktreeDeleted);
+    assert!(has_problems(&lsp));
+    let lines = status_lines(card, &lsp);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].tone, StatusTone::Warning);
+    assert_eq!(lines[0].summary, "This file's worktree was deleted");
+    assert_eq!(lines[0].reason, "This file's worktree was deleted.");
+    assert_eq!(lines[0].action, None);
+    assert!(!lines[0].unfolds());
+}
+
 #[test]
 fn an_abbreviation_does_not_end_the_first_sentence() {
     let summary = |reason: &str| {

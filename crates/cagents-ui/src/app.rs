@@ -2632,6 +2632,14 @@ impl Application for Cagents {
             Some(refresh) => Task::batch([task, refresh]),
             None => task,
         };
+        // Once the worktrees are listed as the update left them.
+        let task = match (self.dispatching == 0 && !moves_only_camera)
+            .then(|| self.reconcile_deleted_worktrees())
+            .flatten()
+        {
+            Some(reopened) => Task::batch([task, reopened]),
+            None => task,
+        };
         // A scroll too brings a dialog into view, or takes it out.
         #[cfg(target_os = "linux")]
         self.reconcile_browser_dialogs();
