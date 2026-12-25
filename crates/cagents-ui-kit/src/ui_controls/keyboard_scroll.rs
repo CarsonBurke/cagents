@@ -13,15 +13,18 @@
 //!
 //! It is not a Tab stop: nothing draws its focus, so Tab moving onto it
 //! would look like Tab doing nothing. Applications focus it by its id where
-//! the reader arrives at the document.
+//! the reader arrives at the document. A page the reader arrives beside,
+//! with the keyboard left elsewhere, is a [`keyboard_page`]: Tab stops on it
+//! where nothing in it could scroll it instead, and it outlines itself then.
 
 use cosmic::iced::advanced::{
-    Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
+    Clipboard, Layout, Renderer as _, Shell, Widget, layout, overlay, renderer,
     widget::{Id, Operation, Tree, operation, tree},
 };
-use cosmic::iced::{Event, Length, Rectangle, Size, Vector, keyboard, mouse};
+use cosmic::iced::{Border, Color, Event, Length, Rectangle, Size, Vector, keyboard, mouse};
 use cosmic::{Element, Renderer, Theme};
 
+use crate::design;
 use crate::input_trace::EditorMarker;
 
 /// How far an arrow key scrolls, in logical pixels: about two lines of body
@@ -39,17 +42,37 @@ pub fn keyboard_scroll<'a, Message: 'a>(
     Element::new(KeyboardScroll {
         content: scrollable.into(),
         id,
+        page: None,
+    })
+}
+
+/// [`keyboard_scroll`], where Tab stops on the page itself while there is more
+/// of it than shows and nothing in it takes the keyboard. `label` names it to
+/// a screen reader.
+pub fn keyboard_page<'a, Message: 'a>(
+    scrollable: impl Into<Element<'a, Message>>,
+    id: Id,
+    label: &'static str,
+) -> Element<'a, Message> {
+    Element::new(KeyboardScroll {
+        content: scrollable.into(),
+        id,
+        page: Some(label),
     })
 }
 
 struct KeyboardScroll<'a, Message> {
     content: Element<'a, Message>,
     id: Id,
+    /// The name of one that Tab can stop on.
+    page: Option<&'static str>,
 }
 
 #[derive(Default)]
 struct State {
     focused: bool,
+    /// Whether Tab stops here, as last laid out.
+    tab_stop: bool,
 }
 
 impl operation::Focusable for State {
@@ -66,7 +89,46 @@ impl operation::Focusable for State {
     }
 
     fn is_focus_stop(&self) -> bool {
-        false
+        self.tab_stop
+    }
+}
+
+/// Finds whether the first scrollable has more than it shows and nothing in
+/// it for Tab to stop on.
+#[derive(Default)]
+struct FindReach {
+    overflows: Option<bool>,
+    control: bool,
+}
+
+impl Operation for FindReach {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        if self.overflows != Some(false) && !self.control {
+            operate(self);
+        }
+    }
+
+    fn scrollable(
+        &mut self,
+        _id: Option<&Id>,
+        bounds: Rectangle,
+        content: Rectangle,
+        _translation: Vector,
+        _state: &mut dyn operation::Scrollable,
+    ) {
+        // Give or take a rounded pixel.
+        self.overflows
+            .get_or_insert(content.height > bounds.height + 0.5);
+    }
+
+    fn focusable(
+        &mut self,
+        id: Option<&Id>,
+        _bounds: Rectangle,
+        state: &mut dyn operation::Focusable,
+    ) {
+        // Text to select registers without an id.
+        self.control |= id.is_some() && state.is_focus_stop();
     }
 }
 
@@ -266,9 +328,22 @@ impl<Message> Widget<Message, Theme, Renderer> for KeyboardScroll<'_, Message> {
         renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        self.content
+        let node = self
+            .content
             .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, limits)
+            .layout(&mut tree.children[0], renderer, limits);
+        if self.page.is_some() {
+            let mut reach = FindReach::default();
+            self.content.as_widget_mut().operate(
+                &mut tree.children[0],
+                Layout::new(&node),
+                renderer,
+                &mut reach,
+            );
+            tree.state.downcast_mut::<State>().tab_stop =
+                reach.overflows == Some(true) && !reach.control;
+        }
+        node
     }
 
     fn operate(
@@ -305,7 +380,12 @@ impl<Message> Widget<Message, Theme, Renderer> for KeyboardScroll<'_, Message> {
             let inside = cursor
                 .position()
                 .is_some_and(|at| layout.bounds().contains(at) && viewport.contains(at));
-            tree.state.downcast_mut::<State>().focused = inside;
+            let state = tree.state.downcast_mut::<State>();
+            if state.focused != inside && state.tab_stop {
+                // For its outline.
+                shell.request_redraw();
+            }
+            state.focused = inside;
         }
         self.content.as_widget_mut().update(
             &mut tree.children[0],
@@ -389,6 +469,24 @@ impl<Message> Widget<Message, Theme, Renderer> for KeyboardScroll<'_, Message> {
             cursor,
             viewport,
         );
+        let state = tree.state.downcast_ref::<State>();
+        if state.focused && state.tab_stop && !crate::interaction::pointer_pressed_last() {
+            // Over the page, whose own backgrounds would cover it.
+            renderer.with_layer(*viewport, |renderer| {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: layout.bounds(),
+                        border: Border {
+                            color: design::accent_color(theme),
+                            width: design::BORDER_WIDTH,
+                            radius: design::RADIUS_XS.into(),
+                        },
+                        ..Default::default()
+                    },
+                    Color::TRANSPARENT,
+                );
+            });
+        }
     }
 
     fn overlay<'b>(
@@ -414,9 +512,30 @@ impl<Message> Widget<Message, Theme, Renderer> for KeyboardScroll<'_, Message> {
         tree: &Tree,
         cursor: mouse::Cursor,
     ) -> iced_accessibility::A11yTree {
-        self.content
+        use iced_accessibility::accesskit::{Action, Node, Rect, Role};
+        use iced_accessibility::{A11yNode, A11yTree};
+
+        let content = self
+            .content
             .as_widget()
-            .a11y_nodes(layout, &tree.children[0], cursor)
+            .a11y_nodes(layout, &tree.children[0], cursor);
+        let Some(label) = self.page else {
+            return content;
+        };
+        let bounds = layout.bounds() - layout.virtual_offset();
+        let mut node = Node::new(Role::Document);
+        node.set_label(label);
+        node.set_read_only();
+        if tree.state.downcast_ref::<State>().tab_stop {
+            node.add_action(Action::Focus);
+        }
+        node.set_bounds(Rect::new(
+            f64::from(bounds.x),
+            f64::from(bounds.y),
+            f64::from(bounds.x + bounds.width),
+            f64::from(bounds.y + bounds.height),
+        ));
+        A11yTree::node_with_child_tree(A11yNode::new(node, self.id.clone()), content)
     }
 
     fn drag_destinations(

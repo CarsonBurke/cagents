@@ -587,6 +587,10 @@ fn page_rows<D: Document + ?Sized>(
     rows
 }
 
+/// Handed to an operation by a document that has the keyboard, under its
+/// identity, while some of it is selected.
+pub(crate) struct FocusedSelection;
+
 struct BodyState {
     identity: u64,
     focused: bool,
@@ -1240,6 +1244,13 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Body<'a, Message> {
         state.tab_stop = self.document.has_caret();
         operation.focusable(Some(&self.id), layout.bounds(), state);
         if tree.state.downcast_ref::<BodyState>().focused {
+            if self
+                .document
+                .selection()
+                .is_some_and(|selection| !selection.is_empty())
+            {
+                operation.custom(Some(&self.id), layout.bounds(), &mut FocusedSelection);
+            }
             let mut menu = crate::interaction::MenuPlace::default();
             operation.custom(Some(&self.id), layout.bounds(), &mut menu);
             if menu.wanted {

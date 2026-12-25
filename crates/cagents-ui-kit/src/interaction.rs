@@ -248,17 +248,17 @@ pub fn control_unclaimed_key<'a, Message: 'a>(
     .into()
 }
 
-/// `content`, each of whose links a screen reader describes as `words`: what a
-/// key does from there besides opening it, which a sighted reader finds
-/// elsewhere. Pass `None` rather than leave it out, which would start
-/// `content` afresh.
-pub fn describe_links<'a, Message: 'a>(
+/// `content`, each of whose controls a screen reader describes as `words`: what
+/// a key does from there besides pressing it, which a sighted reader finds
+/// elsewhere. One that is off, or that has a description, keeps what it says.
+/// Pass `None` rather than leave it out, which would start `content` afresh.
+pub fn describe_controls<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     words: Option<String>,
 ) -> Element<'a, Message> {
     Effect {
         content: content.into(),
-        kind: Kind::DescribeLinks(words),
+        kind: Kind::DescribeControls(words),
         tip: None,
         on_focused_key: None,
     }
@@ -3116,8 +3116,9 @@ enum Kind {
         pressed: bool,
         radio: bool,
     },
-    /// What a screen reader is told of the links: see [`describe_links`].
-    DescribeLinks(Option<String>),
+    /// What a screen reader is told of the controls: see
+    /// [`describe_controls`].
+    DescribeControls(Option<String>),
     KeyboardModal,
     /// A dialog to a screen reader: see [`dialog`].
     Dialog,
@@ -3354,7 +3355,7 @@ pub(crate) fn open_tooltips(tree: &tree::Tree) -> usize {
 struct AnimationDriverTag;
 struct OpaqueTag;
 struct PressedTag;
-struct DescribeLinksTag;
+struct DescribeControlsTag;
 struct DialogTag;
 
 /// A dialog's node, the same for as long as one is shown, and the title it
@@ -3867,7 +3868,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             Kind::DriveAnimation(_) => tree::Tag::of::<AnimationDriverTag>(),
             Kind::Opaque => tree::Tag::of::<OpaqueTag>(),
             Kind::Pressed { .. } => tree::Tag::of::<PressedTag>(),
-            Kind::DescribeLinks(_) => tree::Tag::of::<DescribeLinksTag>(),
+            Kind::DescribeControls(_) => tree::Tag::of::<DescribeControlsTag>(),
             Kind::KeyboardModal => tree::Tag::of::<KeyboardModalTag>(),
             Kind::Dialog => tree::Tag::of::<DialogTag>(),
             Kind::FocusScope { .. } => tree::Tag::of::<FocusScopeTag>(),
@@ -4973,10 +4974,14 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 });
             }
         }
-        if let Kind::DescribeLinks(Some(words)) = &self.kind {
-            use iced_accessibility::accesskit::Role;
+        if let Kind::DescribeControls(Some(words)) = &self.kind {
+            use iced_accessibility::accesskit::Action;
             let describe = |node: &mut iced_accessibility::A11yNode| {
-                if node.node().role() == Role::Link {
+                let control = node.node();
+                if control.supports_action(Action::Click)
+                    && !control.is_disabled()
+                    && control.description().is_none()
+                {
                     node.node_mut().set_description(words.as_str());
                 }
             };

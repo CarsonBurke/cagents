@@ -3021,7 +3021,8 @@ and path so the producer can supply a concrete supported image.
   and moves to the card's buttons; **Escape** closes it and returns to the link.
   **Space** opens any other link. In a previewed file and in a pull request's
   description, the arrow keys, **Page Up**, **Page Down**, **Home** and **End**
-  still scroll while a link has the keyboard.
+  still scroll while a link has the keyboard. Tab stops on a description itself
+  when it is longer than its pane and has nothing else to stop on.
 - Drop files anywhere on a chat, or choose them from the composer's **+** menu,
   to attach them. In a device window, files from this computer are sent to the
   device first. A folder can't be sent there, so the composer names it as left out.

@@ -12,7 +12,7 @@ use cosmic::iced::advanced::{
 use cosmic::iced::{Event, Length, Rectangle, Size, Vector, keyboard, mouse, touch, window};
 use cosmic::{Element, Renderer, Theme};
 
-use crate::text_selection::links::FocusedLink;
+use crate::text_selection::{document::FocusedSelection, links::FocusedLink};
 
 /// The control with keyboard focus in a [`focus_reported`] region.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,6 +20,7 @@ pub struct FocusedControl {
     id: Option<Id>,
     link: bool,
     stop: bool,
+    selection: bool,
 }
 
 impl FocusedControl {
@@ -44,6 +45,12 @@ impl FocusedControl {
         self.stop
     }
 
+    /// Whether it is text with some of it selected, which the first Escape
+    /// clears and does nothing else.
+    pub fn has_selection(&self) -> bool {
+        self.selection
+    }
+
     /// The control's id, of one that has any.
     pub(super) fn into_id(self) -> Option<Id> {
         self.id
@@ -52,8 +59,9 @@ impl FocusedControl {
 
 /// `content`, whose owner `report` tells which control inside has keyboard
 /// focus, or that none has. It is asked after every event that can move
-/// focus and before every frame, which follows an operation that did, so it
-/// answers with a message only where the owner believes otherwise.
+/// focus and in the frame after an operation that did, and in every frame
+/// while a control has it, so it answers with a message only where the owner
+/// believes otherwise.
 pub fn focus_reported<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     report: impl Fn(Option<FocusedControl>) -> Option<Message> + 'a,
@@ -69,14 +77,29 @@ struct FocusReported<'a, Message> {
     report: Box<dyn Fn(Option<FocusedControl>) -> Option<Message> + 'a>,
 }
 
-struct ReportTag;
+#[derive(Default)]
+struct State {
+    /// Nothing inside had the keyboard when last looked, the owner knows, and
+    /// nothing since can have brought it there. Looking walks every widget
+    /// inside, which for a long diff is thousands, so frames that only
+    /// animate leave it.
+    settled: bool,
+}
 
+/// Finds the focused control: the first that Tab stops on, or else the last
+/// thing that has focus. Text around a control, or a page, can have it too.
 #[derive(Default)]
 pub(super) struct FindFocused(pub(super) Option<FocusedControl>);
 
 impl Operation for FindFocused {
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
-        operate(self);
+        let found = self
+            .0
+            .as_ref()
+            .is_some_and(|found| found.id.is_some() && found.stop);
+        if !found {
+            operate(self);
+        }
     }
     fn focusable(
         &mut self,
@@ -89,16 +112,72 @@ impl Operation for FindFocused {
                 id: id.cloned(),
                 link: false,
                 stop: state.is_focus_stop(),
+                selection: false,
             });
         }
     }
     fn custom(&mut self, id: Option<&Id>, _bounds: Rectangle, state: &mut dyn std::any::Any) {
-        if state.is::<FocusedLink>()
-            && let Some(found) = &mut self.0
-            && found.id.as_ref() == id
-        {
-            found.link = true;
+        if let Some(found) = self.0.as_mut().filter(|found| found.id.as_ref() == id) {
+            found.link |= state.is::<FocusedLink>();
+            found.selection |= state.is::<FocusedSelection>();
         }
+    }
+}
+
+/// Passes an operation on, noting whether it gave a control focus or took it
+/// away. Most only look, and some do in every frame.
+struct WatchFocus<'a> {
+    operation: &'a mut dyn Operation,
+    moved: &'a mut bool,
+}
+
+impl Operation for WatchFocus<'_> {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        let moved = &mut *self.moved;
+        self.operation.traverse(&mut |operation| {
+            operate(&mut WatchFocus {
+                operation,
+                moved: &mut *moved,
+            });
+        });
+    }
+    fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        self.operation.container(id, bounds);
+    }
+    fn scrollable(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+        translation: Vector,
+        state: &mut dyn operation::Scrollable,
+    ) {
+        self.operation
+            .scrollable(id, bounds, content_bounds, translation, state);
+    }
+    fn focusable(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        state: &mut dyn operation::Focusable,
+    ) {
+        let before = state.is_focused();
+        self.operation.focusable(id, bounds, state);
+        *self.moved |= state.is_focused() != before;
+    }
+    fn text_input(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        state: &mut dyn operation::TextInput,
+    ) {
+        self.operation.text_input(id, bounds, state);
+    }
+    fn text(&mut self, id: Option<&Id>, bounds: Rectangle, text: &str) {
+        self.operation.text(id, bounds, text);
+    }
+    fn custom(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
+        self.operation.custom(id, bounds, state);
     }
 }
 
@@ -115,12 +194,16 @@ fn may_move_focus(event: &Event) -> bool {
 
 impl<Message> Widget<Message, Theme, Renderer> for FocusReported<'_, Message> {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<ReportTag>()
+        tree::Tag::of::<State>()
+    }
+    fn state(&self) -> tree::State {
+        tree::State::new(State::default())
     }
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.content)]
     }
     fn diff(&mut self, tree: &mut Tree) {
+        tree.state.downcast_mut::<State>().settled = false;
         tree.diff_children(std::slice::from_mut(&mut self.content));
     }
     fn size(&self) -> Size<Length> {
@@ -146,9 +229,19 @@ impl<Message> Widget<Message, Theme, Renderer> for FocusReported<'_, Message> {
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
-        self.content
-            .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, operation);
+        let mut moved = false;
+        self.content.as_widget_mut().operate(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            &mut WatchFocus {
+                operation,
+                moved: &mut moved,
+            },
+        );
+        if moved {
+            tree.state.downcast_mut::<State>().settled = false;
+        }
     }
     fn update(
         &mut self,
@@ -171,12 +264,27 @@ impl<Message> Widget<Message, Theme, Renderer> for FocusReported<'_, Message> {
             shell,
             viewport,
         );
+        let state = tree.state.downcast_mut::<State>();
         if !may_move_focus(event) {
+            // Any other event but the pointer passing over may move it too,
+            // as an assistive technology's does, which the next frame finds.
+            state.settled &= matches!(
+                event,
+                Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::WheelScrolled { .. })
+            );
+            return;
+        }
+        if state.settled && matches!(event, Event::Window(_)) {
             return;
         }
         let mut found = FindFocused::default();
-        self.operate(tree, layout, renderer, &mut found);
-        if let Some(message) = (self.report)(found.0) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, &mut found);
+        let nothing = found.0.is_none();
+        let told = (self.report)(found.0);
+        tree.state.downcast_mut::<State>().settled = nothing && told.is_none();
+        if let Some(message) = told {
             shell.publish(message);
         }
     }
@@ -271,6 +379,7 @@ mod tests {
             id: Some(id.clone()),
             link: false,
             stop: true,
+            selection: false,
         };
         let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         // What the owner is told when it believes `believed` and `focused`
@@ -338,5 +447,84 @@ mod tests {
         assert!(control.is(&id) && !control.is_link() && !control.is_text());
         let text = find(None, false);
         assert!(text.is_text() && !text.is_link());
+    }
+
+    /// Counts the times an operation comes to it.
+    struct Visited<'a>(&'a std::cell::Cell<usize>);
+
+    impl<Message> Widget<Message, Theme, Renderer> for Visited<'_> {
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Shrink, Length::Shrink)
+        }
+        fn layout(&mut self, _: &mut Tree, _: &Renderer, _: &layout::Limits) -> layout::Node {
+            layout::Node::new(Size::ZERO)
+        }
+        fn draw(
+            &self,
+            _: &Tree,
+            _: &mut Renderer,
+            _: &Theme,
+            _: &renderer::Style,
+            _: Layout<'_>,
+            _: mouse::Cursor,
+            _: &Rectangle,
+        ) {
+        }
+        fn operate(&mut self, _: &mut Tree, _: Layout<'_>, _: &Renderer, _: &mut dyn Operation) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    /// A long diff is thousands of widgets, and an agent at work draws frame
+    /// after frame beside it.
+    #[test]
+    fn a_region_is_searched_only_when_focus_may_have_come_and_no_further_than_it() {
+        fn held(visits: &std::cell::Cell<usize>) -> Element<'_, Option<FocusedControl>> {
+            cosmic::widget::container(Element::new(Visited(visits))).into()
+        }
+        let (before, after) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let id = Id::new("inside");
+        let region: Element<'_, Option<FocusedControl>> = cosmic::widget::row::with_children(vec![
+            held(&before),
+            cosmic::widget::button::text("")
+                .id(id.clone())
+                .on_press(None)
+                .into(),
+            held(&after),
+        ])
+        .into();
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut ui = UserInterface::build(
+            focus_reported(region, |found| found.is_some().then_some(found)),
+            Size::new(200.0, 40.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        // How often a frame comes to what is before the control and after it,
+        // once `operation` is done, and what the owner is told.
+        let mut frame = |operation: Option<&mut dyn Operation>| {
+            if let Some(operation) = operation {
+                ui.operate(&renderer, operation);
+            }
+            let was = (before.get(), after.get());
+            let mut told = Vec::new();
+            let _ = ui.update(
+                &[Event::Window(window::Event::RedrawRequested(
+                    std::time::Instant::now(),
+                ))],
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut told,
+            );
+            (before.get() - was.0, after.get() - was.1, told.len())
+        };
+        assert_eq!(frame(None), (1, 1, 0));
+        assert_eq!(frame(None), (0, 0, 0), "nothing happened since");
+        assert_eq!(frame(Some(&mut FindFocused::default())), (0, 0, 0));
+        assert_eq!(frame(Some(&mut focusable::focus::<()>(id))), (1, 0, 1));
+        assert_eq!(frame(None), (1, 0, 1), "the owner hasn't taken it in");
+        assert_eq!(frame(Some(&mut focusable::unfocus::<()>())), (1, 1, 0));
+        assert_eq!(frame(None), (0, 0, 0));
     }
 }

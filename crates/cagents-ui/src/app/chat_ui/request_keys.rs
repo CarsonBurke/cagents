@@ -20,7 +20,8 @@ pub(super) const SECOND_PRESS: Duration = Duration::from_millis(500);
 #[cfg(test)]
 pub(super) const SECOND_PRESS: Duration = Duration::from_secs(60);
 
-/// What on a card has the keyboard. Selected text is none of these.
+/// What on a card has the keyboard. Text selected outside a diff is none of
+/// these.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CardFocus {
     /// The answer with this ID.
@@ -33,6 +34,8 @@ pub enum CardFocus {
     Control,
     /// Something Enter does nothing on, such as a diff pressed to select in it.
     Unpressable,
+    /// Such a diff with some of it selected, which Escape clears first.
+    Selection,
 }
 
 impl Runtime {
