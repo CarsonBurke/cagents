@@ -7,7 +7,7 @@ use cagents::instance::{
     STARTUP_ERROR_MODE as STARTUP_ERROR, STARTUP_UPDATE_MODE as STARTUP_UPDATE,
     STARTUP_WAIT_MODE as STARTUP_WAIT,
 };
-use cagents::window_words::{Inherited, Program, Word};
+use cagents::window_words::{Facts, Inherited, Program, Word};
 use cagents_ui::take_over::{self, Hold, Succession, Words};
 use cagents_ui_kit::design::space;
 use cosmic::{Core, app::cosmic::Cosmic, iced};
@@ -792,20 +792,23 @@ fn run(
         words,
         tried,
     } = inherited;
+    // A keeper speaks with every program of its window, also with one that
+    // takes nothing over.
+    let keeper = wayland.is_some();
     let words = match words {
-        Some(words) if options.take_over => {
+        Some(words) if options.take_over || keeper => {
             let (speaker, listener) = cagents::window_words::on(words)?;
             Some(Words {
                 speaker,
                 listener,
-                keeper: wayland.is_some(),
+                keeper,
             })
         }
-        None if options.take_over => return Err("there is no window to take over".into()),
+        _ if options.take_over => return Err("there is no window to take over".into()),
         _ => None,
     };
     let host = words.as_ref().map(|words| words.speaker.clone());
-    let result = if wayland.is_some() {
+    let result = if keeper {
         Err("this version can't draw a window that is kept for it".into())
     } else {
         open(options, words, tried, first_frame_probe)
@@ -816,12 +819,12 @@ fn run(
     result
 }
 
-/// Opens the window, or takes it over from the program at the other end of
-/// `words`, and runs until it closes. `tried` is what
-/// [`cagents::window_words::TRIED`] said.
+/// Opens the window, or takes it over from another program, and runs until it
+/// closes. `words` are with the window's host, if it has one yet, and `tried`
+/// is what [`cagents::window_words::TRIED`] said.
 fn open(
     options: Options<'_>,
-    words: Option<Words>,
+    mut words: Option<Words>,
     tried: Option<u32>,
     first_frame_probe: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -898,19 +901,18 @@ fn open(
             tracing::debug!(%error, "Could not read the fonts ahead");
         }
     };
-    let took = match words {
-        Some(mut words) => {
+    let facts = match &mut words {
+        Some(words) if takes_over => {
             // The window stands still for whatever is only done once it is
             // this program's.
             prepare_renderer();
             let own = take_over::own_tree().ok_or("this program belongs to no version")?;
-            let facts = words.take(&own)?;
-            Some((words, facts))
+            words.take(&own)?
         }
-        None => None,
+        _ => Facts::new(),
     };
     let startup = (|| -> Result<_, Box<dyn std::error::Error>> {
-        let lease = if let (Some(_), Some(slot)) = (&took, slot) {
+        let lease = if let (true, Some(slot)) = (takes_over, slot) {
             take_over::lease(slot)?
         } else {
             let mut notice_shown = false;
@@ -926,7 +928,7 @@ fn open(
             cagents_ui_kit::editor::unsaved::keep_in(dirs.data_dir().join("unsaved-edits"));
         }
         // Otherwise only the process that owns the window starts this.
-        if took.is_none() {
+        if !takes_over {
             prepare_renderer();
         }
         let device_source = if device_window_scoped && source.is_some() {
@@ -972,7 +974,7 @@ fn open(
         // update is undone, or where another program can still go on with
         // them, its files stay as they are.
         let repair = !first_frame_probe
-            && took.is_none()
+            && !takes_over
             && restore_policy != cagents::instance::WindowRestorePolicy::ExistingOnly;
         let opening = (!first_frame_probe && !fixture)
             .then(cagents_ui::session::SessionRuntime::default_database_path)
@@ -1010,7 +1012,7 @@ fn open(
     let (hold, activation_rx, mut restored, termination, opening) = startup?;
     // Outlives the application, which writes to the window's stores as it ends.
     let hold = std::sync::Arc::new(hold);
-    if let Some((words, _)) = &took {
+    if let Some(words) = &words {
         let host = words.speaker.clone();
         iced::runtime::frame::after_next(move || {
             let _ = host.say(Word::Show);
@@ -1021,7 +1023,8 @@ fn open(
             std::sync::Arc::clone(&hold),
             opening.clone(),
             tried,
-            took,
+            words,
+            facts,
         )?);
     }
     let restored = std::cell::RefCell::new(Some(restored));

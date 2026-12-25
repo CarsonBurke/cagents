@@ -166,6 +166,9 @@ pub struct Succession {
     pub(crate) me: Program,
     /// See [`cagents::window_words::TRIED`].
     pub(crate) tried: Option<u32>,
+    /// With whoever is there to host the window, a keeper from the first
+    /// program on, and otherwise only for the first moments of one that took
+    /// the window over.
     pub(crate) words: Option<Words>,
     /// What the program before said of the window.
     pub(crate) facts: Facts,
@@ -176,7 +179,8 @@ impl Succession {
         hold: std::sync::Arc<Hold>,
         opening: Option<Opening>,
         tried: Option<u32>,
-        took: Option<(Words, Facts)>,
+        words: Option<Words>,
+        facts: Facts,
     ) -> std::io::Result<Self> {
         let mut arguments = Vec::new();
         if let Some(device) = cagents::device::selected() {
@@ -187,14 +191,13 @@ impl Succession {
             program: cagents::process::current_executable()?,
             arguments: arguments.into_iter().map(str::to_owned).collect(),
         };
-        let (words, facts) = took.unzip();
         Ok(Self {
             hold,
             opening,
             me,
             tried,
             words,
-            facts: facts.unwrap_or_default(),
+            facts,
         })
     }
 }
