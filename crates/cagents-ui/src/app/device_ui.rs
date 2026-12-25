@@ -142,7 +142,7 @@ pub(super) struct State {
     recreating: Option<Recreating>,
     /// One the device was asked for and didn't answer, as when the connection
     /// was lost: the next listing of its project says whether it was made.
-    unanswered_recreation: Option<Recreating>,
+    unanswered_recreation: Option<UnansweredRecreation>,
     commit_message: String,
     commit_message_edited: bool,
     /// The folder `commit_message` was typed for.
@@ -563,6 +563,44 @@ impl Recreating {
         )
     }
 }
+
+/// A Recreate whose answer was lost, until a listing of its project shows the
+/// worktree made.
+struct UnansweredRecreation {
+    recreating: Recreating,
+    /// How many listings in a row found Git still making it.
+    unfinished: usize,
+    /// A listing didn't have it, so the window said it wasn't made. Git may
+    /// only not have come to it yet.
+    denied: bool,
+}
+
+impl UnansweredRecreation {
+    /// Git was found still making it so often that it may have been stopped.
+    fn gave_up(&self) -> bool {
+        self.unfinished > UNFINISHED_RECREATION_READS.len()
+    }
+}
+
+/// How long after each listing that finds Git still making an unanswered
+/// Recreate's worktree its project is listed again. Together they outlast the
+/// 30 seconds the device gives Git.
+const UNFINISHED_RECREATION_READS: [Duration; 6] = [
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(8),
+    Duration::from_secs(8),
+    Duration::from_secs(8),
+];
+
+/// How long after a listing without an unanswered Recreate's worktree its
+/// project is listed once more, in case Git had yet to begin.
+const DENIED_RECREATION_READ: Duration = Duration::from_secs(4);
+
+/// Why Git locks a worktree while it is making it, and leaves it locked if it
+/// is stopped partway.
+const GIT_INITIALIZING: &str = "initializing";
 
 /// Whether a device refused to create a worktree because its starting branch
 /// is gone, in the words `device_service` gives that refusal.
@@ -1011,8 +1049,16 @@ impl Cagents {
         self.refresh_ui.projects.remove(&project_id);
         self.device_project_reread(project_id);
         let stale = self.device_ui.probe.predates_return(project_id);
-        let task = self.device_project_read_settled(project_id, result);
-        self.settle_unanswered_recreation(project_id);
+        // Git lists a worktree before it has checked its files out.
+        let initializing = result
+            .iter()
+            .flat_map(|navigation| &navigation.worktrees)
+            .filter(|row| row.locked && row.lock_reason.as_deref() == Some(GIT_INITIALIZING))
+            .map(|row| row.path.clone())
+            .collect::<Vec<_>>();
+        let settled = self.device_project_read_settled(project_id, result);
+        let recreation = self.settle_unanswered_recreation(project_id, &initializing);
+        let task = Task::batch([settled, recreation]);
         // Whatever this read found, its row says what it waits for, or
         // stops saying so. A read sent before the device came back, on the
         // connection the outage took, leaves it waiting for the probe's next
@@ -1673,7 +1719,11 @@ impl Cagents {
                 };
                 let (repository, project_id) = (project.repository.clone(), project.id);
                 recreating.reloading = true;
-                self.device_ui.unanswered_recreation = Some(recreating.clone());
+                self.device_ui.unanswered_recreation = Some(UnansweredRecreation {
+                    recreating: recreating.clone(),
+                    unfinished: 0,
+                    denied: false,
+                });
                 self.device_ui.recreating = Some(recreating);
                 return self.repository_load_task(repository, Some(project_id), false);
             }
@@ -1735,38 +1785,110 @@ impl Cagents {
     }
 
     /// Says how a Recreate the device didn't answer went, once it has listed
-    /// the project's worktrees again. A read that failed leaves it open.
-    fn settle_unanswered_recreation(&mut self, project_id: ProjectId) {
+    /// the project's worktrees again, `initializing` those that Git was still
+    /// making. A read that failed leaves it open.
+    fn settle_unanswered_recreation(
+        &mut self,
+        project_id: ProjectId,
+        initializing: &[PathBuf],
+    ) -> Task<Message> {
         let Some(project) = self
             .sidebar_model
             .project(project_id)
             .filter(|project| project.unreachable.is_none())
         else {
-            return;
+            return Task::none();
         };
-        let Some(recreating) = self
+        let Some(mut asked) = self
             .device_ui
             .unanswered_recreation
-            .take_if(|recreating| recreating.project_id == project_id)
+            .take_if(|asked| asked.recreating.project_id == project_id)
         else {
-            return;
+            return Task::none();
         };
-        let made =
-            worktree_ui::listed_worktree(project, &self.known_worktree_roots, &recreating.path)
-                .is_some();
-        let notice = if made {
-            recreating.made_notice()
-        } else {
-            TransientNotice::warning(
-                Raised::Asked,
-                format!(
-                    "{} didn't recreate {}. Try again.",
-                    crate::device::selected().map_or("The device", |device| device.name.as_str()),
-                    recreating.name()
-                ),
-            )
+        let path = asked.recreating.path.clone();
+        // Whether it is listed, and if so whether Git was done with it.
+        let made = worktree_ui::listed_worktree(project, &self.known_worktree_roots, &path)
+            .map(|listed| !initializing.iter().any(|path| path == listed));
+        let key = NoticeKey::DeviceRecreate(path.clone());
+        let device = crate::device::selected().map_or("The device", |device| device.name.as_str());
+        let name = asked.recreating.name();
+        let (notice, again) = match made {
+            Some(true) if asked.denied => {
+                self.resolve_notice(key);
+                return Task::none();
+            }
+            Some(true) => {
+                self.status = Some(asked.recreating.made_notice().with_key(key));
+                return Task::none();
+            }
+            Some(false) => {
+                asked.denied = false;
+                asked.unfinished = asked.unfinished.saturating_add(1);
+                let again = UNFINISHED_RECREATION_READS
+                    .get(asked.unfinished - 1)
+                    .copied();
+                let notice = if asked.unfinished == 1 {
+                    Some(format!(
+                        "{device} is still recreating {name}. This updates once it's done."
+                    ))
+                } else if asked.unfinished == UNFINISHED_RECREATION_READS.len() + 1 {
+                    Some(format!(
+                        "{device} hasn't finished recreating {name}, so files may be missing from \
+                         it. If it stays that way, run `git worktree remove -f -f {}` in the \
+                         project there, then recreate it.",
+                        cagents::pull_request_signals::shell_quote(&path.to_string_lossy())
+                    ))
+                } else {
+                    None
+                };
+                (notice, again)
+            }
+            // Removed as that notice said to, or otherwise since.
+            None if asked.gave_up() => {
+                self.resolve_notice(key);
+                return Task::none();
+            }
+            None if asked.denied => (None, None),
+            None => {
+                asked.denied = true;
+                asked.unfinished = 0;
+                // Git may have been about to list it.
+                (
+                    Some(format!("{device} didn't recreate {name}. Try again.")),
+                    Some(DENIED_RECREATION_READ),
+                )
+            }
         };
-        self.status = Some(notice.with_key(NoticeKey::DeviceRecreate(recreating.path)));
+        if let Some(notice) = notice {
+            self.status = Some(TransientNotice::warning(Raised::Asked, notice).with_key(key));
+        }
+        let listings = asked.unfinished;
+        self.device_ui.unanswered_recreation = Some(asked);
+        again.map_or_else(Task::none, |wait| {
+            cosmic::task::future(async move {
+                tokio::time::sleep(wait).await;
+                Message::Device(Action::RecreationDue { path, listings })
+            })
+        })
+    }
+
+    /// Lists the project of the unanswered Recreate at `path` again, unless
+    /// it was settled, asked for anew or listed since.
+    fn unanswered_recreation_due(&mut self, path: &Path, listings: usize) -> Task<Message> {
+        let Some(project) = self
+            .device_ui
+            .unanswered_recreation
+            .as_ref()
+            .filter(|asked| asked.recreating.path == path && asked.unfinished == listings)
+            .and_then(|asked| self.sidebar_model.project(asked.recreating.project_id))
+            // One that can't be read is tried again by itself.
+            .filter(|project| project.unreachable.is_none())
+        else {
+            return Task::none();
+        };
+        let (repository, project_id) = (project.repository.clone(), project.id);
+        self.repository_load_task(repository, Some(project_id), false)
     }
 
     /// The device's new-branch worktree dialog for a removed worktree, in a
@@ -2087,6 +2209,9 @@ impl Cagents {
             }
             return Task::none();
         }
+        if let Action::RecreationDue { path, listings } = action {
+            return self.unanswered_recreation_due(&path, listings);
+        }
         if let Action::Menu(open) = action {
             if !(open && self.settings.show_status_bar && !self.modal_is_open()) {
                 self.chrome_ui.close_popup(chrome_ui::Popup::Device);
@@ -2200,6 +2325,7 @@ impl Cagents {
                 unreachable!("device menu handled above")
             }
             Action::FilesScrolled { .. } => unreachable!("file viewport handled above"),
+            Action::RecreationDue { .. } => unreachable!("recreation handled above"),
             Action::FinishSwitch => return self.finish_device_switch(),
             Action::KeepBothWindows => {
                 self.device_ui.ready_switch = None;

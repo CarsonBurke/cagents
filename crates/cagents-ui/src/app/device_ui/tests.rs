@@ -3049,6 +3049,81 @@ fn device_recreate_and_open_folder_stay_on_the_device() {
     load(&mut app, generation + 1, vec![row(&main, "main")]);
     assert_eq!(controls(&app), offered);
 
+    // Git lists it while it still checks its files out: the question stays
+    // open, and the project is listed again soon.
+    let due = |app: &mut Cagents| {
+        let asked = app.device_ui.unanswered_recreation.as_ref().unwrap();
+        let listings = asked.unfinished;
+        let before = app.repository_load.generations[&project_id];
+        let wake = |app: &mut Cagents, listings| {
+            drop(app.update(Message::Device(Action::RecreationDue {
+                path: linked.clone(),
+                listings,
+            })));
+        };
+        wake(app, listings + 1);
+        assert_eq!(app.repository_load.generations[&project_id], before);
+        wake(app, listings);
+        assert_ne!(app.repository_load.generations[&project_id], before);
+    };
+    let half_made = || {
+        vec![
+            row(&main, "main"),
+            crate::device_service::NavigationWorktree {
+                locked: true,
+                lock_reason: Some("initializing".into()),
+                ..row(&linked, "feat/reporting")
+            },
+        ]
+    };
+    let whole = || vec![row(&main, "main"), row(&linked, "feat/reporting")];
+    let made_again = "Recreated the reporting worktree on feat/reporting.";
+    let still = "recreate-test is still recreating reporting. This updates once it's done.";
+    recreate(&mut app);
+    unanswered(&mut app);
+    read(&mut app, Ok(half_made()));
+    assert_eq!(said(&app).as_deref(), Some(still));
+    due(&mut app);
+    read(&mut app, Ok(whole()));
+    assert_eq!(said(&app).as_deref(), Some(made_again));
+    assert!(app.device_ui.unanswered_recreation.is_none());
+
+    // It was said not to be made just before Git began. A listing that has it
+    // takes that back.
+    read(&mut app, Ok(vec![row(&main, "main")]));
+    recreate(&mut app);
+    unanswered(&mut app);
+    read(&mut app, Ok(vec![row(&main, "main")]));
+    let denied = "recreate-test didn't recreate reporting. Try again.";
+    assert_eq!(said(&app).as_deref(), Some(denied));
+    due(&mut app);
+    read(&mut app, Ok(whole()));
+    assert_eq!(said(&app), None);
+    assert!(app.device_ui.unanswered_recreation.is_none());
+
+    // Git was stopped partway: after a while that is said, and the project is
+    // no longer listed for it.
+    read(&mut app, Ok(vec![row(&main, "main")]));
+    recreate(&mut app);
+    unanswered(&mut app);
+    for _ in UNFINISHED_RECREATION_READS {
+        read(&mut app, Ok(half_made()));
+        assert_eq!(said(&app).as_deref(), Some(still));
+        due(&mut app);
+    }
+    read(&mut app, Ok(half_made()));
+    let stopped = said(&app).unwrap();
+    assert!(stopped.starts_with("recreate-test hasn't finished recreating reporting"));
+    assert!(stopped.contains(&format!("`git worktree remove -f -f {}`", linked.display())));
+    // Said once, though the project is still listed now and then.
+    app.resolve_notice(NoticeKey::DeviceRecreate(linked.clone()));
+    read(&mut app, Ok(half_made()));
+    assert_eq!(said(&app), None);
+    // Removed as it says to, it can be recreated again.
+    read(&mut app, Ok(vec![row(&main, "main")]));
+    assert_eq!(said(&app), None);
+    assert_eq!(controls(&app), offered);
+
     // Any other refusal, such as the branch being checked out elsewhere,
     // still offers the new-branch dialog, saying why.
     recreate(&mut app);
