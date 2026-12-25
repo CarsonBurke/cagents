@@ -113,8 +113,8 @@ CARGO_GATE = ("scripts/cargo-gate", "scripts/cargo-gate-command.py", "scripts/ca
               "scripts/native_slots.py", "scripts/offload_client.py", "scripts/prune-build-dirs",
               "scripts/seed-build-dir")
 # What scripts/main-build-sentinel loads, and scripts/land-pr with it:
-SENTINEL = ("mise.toml", "scripts/main-build-sentinel", "scripts/cargo_warnings.py", "scripts/github_runs.py",
-            "scripts/lane_manifest.py", "scripts/script_loader.py")
+SENTINEL = ("mise.toml", "scripts/main-build-sentinel", "scripts/cargo_warnings.py", "scripts/git_fetch.py",
+            "scripts/github_runs.py", "scripts/lane_manifest.py", "scripts/script_loader.py")
 LANDING = ("scripts/land-pr", "scripts/landing_checks.py", "scripts/rust_items.py", "scripts/script_reads.py",
            "scripts/check-older-clients",
            "scripts/check-docs-links", "scripts/check-protocol-contract", "scripts/gh-pr-status", "scripts/cargo_artifacts.py",
@@ -189,7 +189,8 @@ JOBS = (
     Job("build directories", suites=(
         Suite("Cargo build layout", "tests/cargo_build_layout.py", sources=("scripts/cargo_build_layout.py",)),
         Suite("build directory pruning", "tests/prune_build_dirs.py",
-              sources=("scripts/prune-build-dirs", "scripts/cargo_build_layout.py", "scripts/script_loader.py")),
+              sources=("scripts/prune-build-dirs", "scripts/cargo_build_layout.py", "scripts/script_loader.py",
+                       "scripts/cargo-offload", "scripts/offload_client.py", "scripts/native_slots.py")),
         Suite("worktree pruning", "tests/prune_worktrees.py",
               sources=("scripts/prune-worktrees", "scripts/script_loader.py",
                        "src/repository/ignored_worktree_files.rs")),
@@ -429,6 +430,7 @@ JOBS = (
               sources=(*LANDING, "scripts/rust-ci", "scripts/warm_target.py", ".github/workflows/rust.yml",
                        ".github/workflows/rust-compile.yml", "scripts/cargo-lane", "scripts/cargo-incremental-retry.py",
                        "scripts/package-linux.sh")),
+        Suite("fetches beside others", "tests/git_fetch.py", sources=(*LANDING, "scripts/merge-train")),
         Suite("merge train", "tests/merge_train.py",
               sources=(*LANDING, "scripts/merge-train", "scripts/rust-ci", ".github/workflows/rust.yml",
                        "scripts/cargo-offload", "scripts/cargo_build_layout.py", "scripts/cargo_lease_timing.py",
