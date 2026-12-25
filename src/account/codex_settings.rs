@@ -266,6 +266,7 @@ command = "example-mcp"
                     .to_string();
                 assert!(error.contains("not valid TOML"), "{error}");
                 assert!(!error.contains("fake-token"), "{error}");
+                assert_eq!(home::settings_to_correct(&error), Some(FILE));
             }
         }
         // Not a file at all.

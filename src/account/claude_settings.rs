@@ -34,9 +34,19 @@ const LOGIN_METHOD: &str = "forceLoginMethod";
 const PLAN_LOGIN: &str = "claudeai";
 /// The setting that has a sign-in go through a gateway.
 const LOGIN_GATEWAY: &str = "forceLoginGatewayUrl";
+/// The setting that allows sign-ins to one organization alone.
+const LOGIN_ORGANIZATION: &str = "forceLoginOrgUUID";
+/// The setting naming a command that prints headers for every request.
+const HEADERS_HELPER: &str = "customHeadersHelper";
 /// The names above that are settings themselves. The others are variables in
 /// [`ENVIRONMENT`].
-const TOP_LEVEL: [&str; 3] = [KEY_HELPER, LOGIN_METHOD, LOGIN_GATEWAY];
+const TOP_LEVEL: [&str; 5] = [
+    KEY_HELPER,
+    HEADERS_HELPER,
+    LOGIN_METHOD,
+    LOGIN_ORGANIZATION,
+    LOGIN_GATEWAY,
+];
 
 /// The settings in `bytes`, or `None` when they aren't a JSON object. An
 /// empty file sets nothing.
@@ -82,7 +92,12 @@ fn not_copied(settings: &Map<String, Value>) -> Vec<&'static str> {
         .copied()
         .chain([KEY_HELPER])
         .chain(GATEWAY)
-        .chain([LOGIN_METHOD, LOGIN_GATEWAY])
+        .chain([
+            HEADERS_HELPER,
+            LOGIN_METHOD,
+            LOGIN_ORGANIZATION,
+            LOGIN_GATEWAY,
+        ])
         .filter(|name| is_set(settings, name))
         .collect()
 }
@@ -213,6 +228,9 @@ mod tests {
                 "ANTHROPIC_CUSTOM_HEADERS"
             ]
         );
+        let (copy, left_out) = added(r#"{"customHeadersHelper":"/fake/headers","model":"opus"}"#);
+        assert_eq!(copy, serde_json::json!({"model": "opus"}));
+        assert_eq!(left_out, [HEADERS_HELPER]);
         let (copy, left_out) = added(r#"{"env":{"ANTHROPIC_BASE_URL":"https://proxy.invalid"}}"#);
         assert_eq!(copy["env"], serde_json::json!({}));
         assert_eq!(left_out, ["ANTHROPIC_BASE_URL"]);
@@ -221,12 +239,10 @@ mod tests {
     #[test]
     fn a_required_sign_in_is_left_out_unless_it_uses_a_plan() {
         let (copy, left_out) = added(
-            r#"{"forceLoginMethod":"console","forceLoginGatewayUrl":"https://gateway.invalid","model":"opus"}"#,
+            r#"{"forceLoginMethod":"console","forceLoginOrgUUID":"fake-organization","forceLoginGatewayUrl":"https://gateway.invalid","model":"opus"}"#,
         );
-        assert!(copy.get(LOGIN_METHOD).is_none());
-        assert!(copy.get(LOGIN_GATEWAY).is_none());
-        assert_eq!(copy["model"], "opus");
-        assert_eq!(left_out, [LOGIN_METHOD, LOGIN_GATEWAY]);
+        assert_eq!(copy, serde_json::json!({"model": "opus"}));
+        assert_eq!(left_out, [LOGIN_METHOD, LOGIN_ORGANIZATION, LOGIN_GATEWAY]);
         let (copy, left_out) = added(r#"{"forceLoginMethod":"claudeai"}"#);
         assert_eq!(copy[LOGIN_METHOD], PLAN_LOGIN);
         assert!(left_out.is_empty());
@@ -263,6 +279,7 @@ mod tests {
             .to_string();
         assert!(error.contains("settings.json is not valid JSON"), "{error}");
         assert!(!error.contains("fake-key"), "{error}");
+        assert_eq!(home::settings_to_correct(&error), Some(FILE));
         assert!(
             !system.with_file_name("accounts").exists(),
             "no home is left"

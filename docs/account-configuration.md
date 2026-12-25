@@ -407,7 +407,8 @@ The copy goes without any API key, `apiKeyHelper`, token or cloud provider the
 settings set, because Claude would charge the new account's work to it instead of
 to the plan you sign in to. It also goes without `ANTHROPIC_BASE_URL` and
 `ANTHROPIC_CUSTOM_HEADERS`, which would send the new sign-in to that address, and
-without `forceLoginGatewayUrl` and a `forceLoginMethod` other than `claudeai`. Your
+without `customHeadersHelper`, `forceLoginGatewayUrl`, `forceLoginOrgUUID` and a
+`forceLoginMethod` other than `claudeai`. Your
 own file isn't changed, and cagents says what was left out when the sign-in opens.
 To use a key or a gateway in an account, add it to that account's `settings.json`.
 Every other variable in `env` is copied, proxy addresses such as `HTTPS_PROXY`

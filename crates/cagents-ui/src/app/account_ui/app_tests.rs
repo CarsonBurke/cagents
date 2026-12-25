@@ -10064,3 +10064,52 @@ fn a_sign_in_taken_up_again_says_what_its_account_was_made_without() {
     }));
     assert!(notice_messages(&app).is_empty());
 }
+
+#[test]
+fn a_cancelled_sign_in_says_nothing_of_what_its_account_was_made_without() {
+    let mut app = context_inspector_test_app(false);
+    let original = blocked_codex_login(&mut app);
+    let recovery = prepare_blocked_code(&mut app, original);
+    let _ = app.update(Message::AccountUi(Action::CancelLogin(original)));
+    let before = notice_messages(&app);
+    let key = uuid::Uuid::from_u128(621);
+    let _ = app.update(Message::AccountUi(Action::HomeReady {
+        provider: Provider::Codex,
+        device: true,
+        recovery: Some(recovery),
+        left_out: vec!["model_provider".into()],
+        result: Ok((
+            key,
+            PathBuf::from("/cagents-fixture/accounts/codex").join(key.to_string()),
+            "/tools/codex".into(),
+            None,
+        )),
+    }));
+    let login = app.account_ui.logins.last().unwrap();
+    assert_eq!((login.key, login.phase), (key, LoginPhase::Discarding));
+    assert_eq!(notice_messages(&app), before);
+}
+
+#[test]
+fn settings_that_keep_an_account_from_being_added_are_to_be_corrected_first() {
+    let error = "Codex's config.toml is not valid TOML, so it is refused";
+    let correct = "Correct your config.toml, then add the account again.";
+    let mut app = context_inspector_test_app(false);
+    let _ = app.update(Message::AccountUi(Action::HomeReady {
+        provider: Provider::Codex,
+        device: true,
+        recovery: None,
+        left_out: Vec::new(),
+        result: Err(format!(
+            "Its home could not be created and recorded: {error}"
+        )),
+    }));
+    assert_eq!(notice_messages(&app), [correct]);
+
+    let mut app = context_inspector_test_app(false);
+    let _ = app.update(Message::AccountUi(Action::RemoteHomeReady(
+        Provider::Codex,
+        Err(RequestError::Failed(error.into())),
+    )));
+    assert_eq!(notice_messages(&app), [correct]);
+}

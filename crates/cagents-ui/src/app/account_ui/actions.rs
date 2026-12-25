@@ -1555,10 +1555,12 @@ impl Cagents {
                 Err(RequestError::Failed(error)) => {
                     self.status = Some(TransientNotice::failure(
                         Raised::Asked,
-                        format!(
-                            "Couldn't add the {} account on the device. Try again.",
-                            provider.label()
-                        ),
+                        settings_to_correct_first(&error).unwrap_or_else(|| {
+                            format!(
+                                "Couldn't add the {} account on the device. Try again.",
+                                provider.label()
+                            )
+                        }),
                         error,
                     ));
                     Task::none()
@@ -3637,6 +3639,8 @@ impl Cagents {
             .logins
             .iter()
             .find(|login| login.key == key)
+            // One cancelled while its home was made opens no sign-in.
+            .filter(|login| login.phase != LoginPhase::Discarding && !login.discard_cancelled_code)
             .filter(|_| !left_out.is_empty())
         else {
             return;
@@ -3689,11 +3693,13 @@ impl Cagents {
             Err(error) => {
                 let notice = TransientNotice::failure(
                     Raised::Asked,
-                    format!(
-                        "Couldn't add {} {} account. Try again.",
-                        article(provider, false),
-                        provider.label()
-                    ),
+                    settings_to_correct_first(&error).unwrap_or_else(|| {
+                        format!(
+                            "Couldn't add {} {} account. Try again.",
+                            article(provider, false),
+                            provider.label()
+                        )
+                    }),
                     error,
                 );
                 self.account_home_failed(source, notice);

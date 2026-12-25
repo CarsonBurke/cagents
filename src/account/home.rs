@@ -587,8 +587,29 @@ impl Seed {
 
 /// [`read_configuration`], with an error that says which file it is about.
 fn read_settings(path: &Path, file: &str) -> io::Result<Option<Vec<u8>>> {
-    read_configuration(path)
-        .map_err(|error| io::Error::new(error.kind(), format!("{file} can't be read: {error}")))
+    read_configuration(path).map_err(unreadable(file))
+}
+
+fn unreadable(file: &str) -> impl Fn(io::Error) -> io::Error {
+    move |error| io::Error::new(error.kind(), format!("{file} can't be read: {error}"))
+}
+
+/// The settings file that kept an account from being added and that the reader
+/// has to correct first, told from the `error` of that, which a device sends as
+/// text alone.
+pub fn settings_to_correct(error: &str) -> Option<&'static str> {
+    [
+        ("Claude's settings.json", "settings.json"),
+        ("Claude's .claude.json", CLAUDE_GLOBAL_FILE),
+        ("Codex's config.toml", "config.toml"),
+    ]
+    .into_iter()
+    .find(|(named, _)| {
+        ["can't be read", "is not valid"]
+            .iter()
+            .any(|fault| error.contains(&format!("{named} {fault}")))
+    })
+    .map(|(_, file)| file)
 }
 
 /// The names of the settings that decide who pays or where requests go, which
@@ -615,7 +636,8 @@ pub fn kinds_left_out(names: &[String]) -> String {
             | "chatgpt_base_url"
             | "forceLoginGatewayUrl" => "a gateway address",
             "forceLoginMethod" | "forced_login_method" => "a required sign-in method",
-            "ANTHROPIC_CUSTOM_HEADERS" => "request headers",
+            "forceLoginOrgUUID" => "a required organization",
+            "ANTHROPIC_CUSTOM_HEADERS" | "customHeadersHelper" => "request headers",
             "model_provider" | "model_providers" => "another model provider",
             name if name.starts_with("CLAUDE_CODE_USE_") => "a cloud provider",
             _ => "another sign-in",
@@ -667,14 +689,15 @@ fn claude_mcp(source: &Path) -> io::Result<Option<Vec<u8>>> {
         #[serde(rename = "mcpServers", default)]
         servers: serde_json::Map<String, serde_json::Value>,
     }
-    let Some(file) = open_configuration(source)? else {
+    let Some(file) = open_configuration(source).map_err(unreadable("Claude's .claude.json"))?
+    else {
         return Ok(None);
     };
     let servers: UserServers =
         serde_json::from_reader(io::BufReader::new(file.take(CONFIG_LIMIT + 1))).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                "Claude user configuration is not valid JSON with an MCP server map",
+                "Claude's .claude.json is not valid JSON with an MCP server map",
             )
         })?;
     if servers.servers.is_empty() {
@@ -966,6 +989,10 @@ mod tests {
             "a cloud provider, another sign-in and a gateway address"
         );
         assert_eq!(kinds(&["forced_login_method"]), "a required sign-in method");
+        assert_eq!(
+            kinds(&["ANTHROPIC_CUSTOM_HEADERS", "customHeadersHelper"]),
+            "request headers"
+        );
     }
 
     #[test]
@@ -998,6 +1025,11 @@ mod tests {
         fs::write(&source, r#"{"mcpServers":"private-fixture"}"#).unwrap();
         let error = claude_mcp(&source).unwrap_err();
         assert!(!error.to_string().contains("private-fixture"));
+        assert_eq!(
+            settings_to_correct(&error.to_string()),
+            Some(".claude.json")
+        );
+        assert_eq!(settings_to_correct("disk full"), None);
     }
 
     #[test]
@@ -1013,6 +1045,10 @@ mod tests {
                     .to_string()
                     .contains("Claude's settings.json can't be read"),
                 "{error}"
+            );
+            assert_eq!(
+                settings_to_correct(&error.to_string()),
+                Some("settings.json")
             );
         }
         assert!(!directory.path().join("accounts").exists());

@@ -4113,7 +4113,14 @@ fn left_out_names(provider: Provider, system: Option<&Path>, home: &Path) -> Vec
         .collect()
 }
 
-/// Asks the same for a sign-in an earlier run left open.
+/// What to do about settings that kept an account from being added. Trying
+/// again wouldn't help.
+fn settings_to_correct_first(error: &str) -> Option<String> {
+    let file = account::home::settings_to_correct(error)?;
+    Some(format!("Correct your {file}, then add the account again."))
+}
+
+/// Asks for [`left_out_names`] of a sign-in an earlier run left open.
 fn read_left_out(provider: Provider, key: uuid::Uuid, home: PathBuf) -> Task<Message> {
     cosmic::task::future(async move {
         let left_out = tokio::task::spawn_blocking(move || {
