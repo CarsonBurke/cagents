@@ -15,6 +15,13 @@ impl Cagents {
         if matches!(action, Action::ReopeningReady(..)) {
             return self.handle_chat_ui_inner(action);
         }
+        if let Action::Ready(target, ready) = &action
+            && ready.connects()
+            && self.page_waits_for_attachments(*target)
+        {
+            self.chat_ui.held_ready.push((*target, ready.clone()));
+            return Task::none();
+        }
         if self.workspace_write_held() {
             let completing = match &action {
                 Action::Ready(target, ready)
@@ -676,7 +683,10 @@ impl Cagents {
         }
         if let Some(target) = action.mutation_target()
             && (self.chat_awaiting_admission(target.card)
-                || self.chat_start_pending(target.card)
+                || (self.chat_start_pending(target.card)
+                    && !self.page_takes_while_connecting(target.card, &action)
+                    && !(action.only_writes() && self.chat_rejoins_quietly(target.card)))
+                || self.waits_for_chat_return(target.card)
                 || self
                     .card_state(target.card)
                     .is_none_or(|state| !state.existence.is_open()))
@@ -1469,6 +1479,7 @@ impl Cagents {
             }
             Action::Wake(target, wake) => return self.handle_chat_wake(target, wake),
             Action::SavedViewOpened(view, ready) => return self.saved_view_opened(view, &ready),
+            Action::PageWaited(start) => self.page_waited(start),
             Action::SignIn(target, account) => return self.sign_in_chat(target, account),
             Action::ResumeAfterSignIn(target) => {
                 return self.resume_after_sign_in(target);
@@ -3043,13 +3054,27 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                let changed = answers
-                    .iter()
-                    .any(|(_, became)| *became != chat::sent::Became::Pending);
-                let boot = runtime.session.proof.as_ref().map(|proof| &proof.boot_id);
+                let live = runtime.is_connected_live();
+                let current = if live {
+                    runtime.current_daemon_run()
+                } else {
+                    None
+                };
+                let retains_provider = runtime.session.native_continuity.retains_provider();
+                let mut changed = false;
                 let returned: Vec<_> = answers
                     .into_iter()
-                    .filter_map(|(key, became)| runtime.commands.became(key, became, boot))
+                    .filter_map(|(key, became)| {
+                        if live {
+                            changed |= became != chat::sent::Became::Pending;
+                            runtime
+                                .commands
+                                .became(key, became, current.as_ref(), retains_provider)
+                        } else {
+                            changed |= became == chat::sent::Became::NotSent;
+                            runtime.commands.defer_unconfirmed(key, became)
+                        }
+                    })
                     .collect();
                 let came_back = !returned.is_empty();
                 if came_back {
@@ -3068,7 +3093,7 @@ impl Cagents {
                     runtime.take_back_lined_up(returned);
                 }
                 runtime.prepare_local_prompt();
-                let again = runtime.commands.schedule_delivering();
+                let again = live && runtime.commands.schedule_delivering();
                 if changed {
                     self.persist();
                 }
@@ -3755,7 +3780,7 @@ impl Cagents {
                     }
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
-                        "This agent is closed or not open on this device.",
+                        "This agent is closed or not open on this computer.",
                     ));
                     return Task::none();
                 };
@@ -4299,6 +4324,9 @@ impl Cagents {
                 let calendar = crate::ui_controls::Calendar::now();
                 if let Some(source) = self.sidebar_model.source_control.as_mut() {
                     source.relabel_history(&calendar);
+                }
+                for entry in self.inspector_sources.entries.values_mut() {
+                    entry.model.relabel_history(&calendar);
                 }
                 for card in self.cards.values_mut() {
                     if let CardRuntime::Chat(runtime) = card

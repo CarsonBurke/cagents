@@ -570,7 +570,7 @@ impl Cagents {
         };
         self.reconcile_completion_intent(card);
         match revealed {
-            Ok(task) => repository_task(task),
+            Ok(task) => Task::batch([repository_task(task), self.note_editor_place(card)]),
             Err(refusal) => {
                 self.status = Some(TransientNotice::warning(
                     Raised::Asked,
@@ -726,15 +726,21 @@ impl Cagents {
             } => self.jump_to_lsp_location(card, path, at, coordinates),
             InspectorAction::RestartLanguageServer(card) => {
                 let Some(doc) = self.lsp_document(card) else {
-                    if self
+                    let Some(state) = self
                         .lsp_ui
                         .contexts
-                        .get(&card)
-                        .is_some_and(|state| state.blocked_by_other_buffer)
-                    {
-                        return self.resync_lsp_document(card);
+                        .get_mut(&card)
+                        .filter(|state| state.blocked_by_other_buffer)
+                    else {
+                        return Task::none();
+                    };
+                    state.context.begin_retry();
+                    let retries = state.context.retries;
+                    let reopened = self.resync_lsp_document(card);
+                    if let Some(state) = self.lsp_ui.contexts.get_mut(&card) {
+                        state.context.continue_retry(retries);
                     }
-                    return Task::none();
+                    return reopened;
                 };
                 self.lsp_ui.manager.restart(doc);
                 if let Some(state) = self.lsp_ui.contexts.get_mut(&card) {
@@ -746,8 +752,7 @@ impl Cagents {
                     state.failure = None;
                     state.progress = None;
                     state.refresh_notice();
-                    state.context.details_open = false;
-                    state.context.restarting = true;
+                    state.context.begin_retry();
                     state.context.set_status(self.lsp_ui.manager.status(doc));
                 }
                 if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
@@ -901,7 +906,7 @@ impl Cagents {
                 // Applying one candidate makes the rest describe text that no longer
                 // exists, and the edit itself produces a `Change` intent that must
                 // reach the server before the next request is answered against it.
-                self.drain_lsp_intents(card)
+                Task::batch([self.drain_lsp_intents(card), self.note_editor_place(card)])
             }
         }
     }
@@ -1069,11 +1074,17 @@ impl Cagents {
                         .attachment
                         .dismiss_editor_popups(&mut self.lsp_ui.manager);
                 }
-                match self.cards.get_mut(&card) {
+                let diagnostic = matches!(action, Action::Diagnostic(_));
+                let task = match self.cards.get_mut(&card) {
                     Some(CardRuntime::Repository(runtime)) => {
                         repository_task(runtime.update(RepositoryAction::Language { card, action }))
                     }
                     _ => Task::none(),
+                };
+                if diagnostic {
+                    Task::batch([task, self.note_editor_place(card)])
+                } else {
+                    task
                 }
             }
             Action::CompleteAt { .. } => Task::none(),

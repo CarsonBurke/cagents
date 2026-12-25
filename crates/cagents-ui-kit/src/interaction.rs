@@ -49,6 +49,8 @@ pub use list_navigation::{
     selection_offset, track_child_y_bounds, track_scroll_y, track_scroll_y_changes,
     track_scroll_y_changes_with_user_scroll,
 };
+mod window_places;
+pub use window_places::{OwedPlaces, Places, Scrolled, watch_places_input, window_places};
 mod list_step;
 pub use list_step::{Ends, ListStep};
 mod reveal_focus;
@@ -2685,6 +2687,26 @@ pub fn focus_holding_layer<'a, Message: 'a>(
     Element::new(Layers {
         children: [base, front],
         front_exclusive: false,
+        base_shows: true,
+        front_holds_focus: holds_focus,
+    })
+}
+
+/// As [`focus_holding_layer`], and while `front_exclusive` the front owns
+/// input, keyboard traversal, accessibility and drag destinations as
+/// [`covering_layer`] does while keeping `base` drawn beneath it.
+///
+/// Keeping one [`Layers`] node whether `front_exclusive` is set or not
+/// preserves retained widget state in both layers across the transition.
+pub fn focus_holding_covering_layer<'a, Message: 'a>(
+    base: Element<'a, Message>,
+    front: Element<'a, Message>,
+    holds_focus: bool,
+    front_exclusive: bool,
+) -> Element<'a, Message> {
+    Element::new(Layers {
+        children: [base, front],
+        front_exclusive,
         base_shows: true,
         front_holds_focus: holds_focus,
     })

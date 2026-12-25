@@ -339,9 +339,9 @@ mod tests {
         let _busy = take_every_slot_for_test();
         let (mut app, hidden, mut session) = window_with_a_hidden_chat();
         let proof = HostSessionProof {
-            host_session_id: crate::model::HostSessionId::new("host"),
-            boot_id: crate::model::BootId::new("boot"),
-            host_incarnation: crate::model::HostIncarnation::new("incarnation"),
+            host_session_id: crate::model::HostSessionId::new("fixture-host"),
+            boot_id: crate::model::BootId::new("fixture-boot"),
+            host_incarnation: crate::model::HostIncarnation::new("fixture-incarnation"),
         };
         session.proof = Some(proof.clone());
         let _start = app.start_chat(hidden, session, chat::Intent::Restore, None, false);

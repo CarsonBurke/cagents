@@ -119,9 +119,11 @@ UI_TEST_TRACK = frozenset({"ui"})
 NON_RUST_PREFIXES = ("docs/", "website/", ".github/")
 NON_RUST_FILES = frozenset({"README.md", "CHANGELOG.md", "AGENTS.md", "LICENSE"})
 TEST_TITLE = "Main test sentinel: test failure"
-# UI/browser tests were isolated per thread in #2058; 8 threads keeps memory
-# bounded under app-cagents-test.slice while cutting test execution ~3x on fw16.
-TEST_THREADS = {"ui": "8"}
+# What a lane's tests run with. UI/browser tests were isolated per thread in
+# #2058; 8 threads keeps memory bounded under app-cagents-test.slice while
+# cutting test execution ~3x on fw16. Their stack is the one scripts/rust-ci
+# gives the application's tests, so that those pass or fail alike in both.
+TEST_SETTINGS = {"ui": {"RUST_TEST_THREADS": "8", "RUST_MIN_STACK": str(lane_manifest.WINDOW_STACK)}}
 # Leave time for check-only ticks and other builds between automatic full
 # passes. A release can still demand the tests for its exact commit.
 TEST_PASS_COOLDOWN = 60 * 60
@@ -157,8 +159,8 @@ FAILED_TEST_RESULT = re.compile(r"test result: FAILED\. \d+ passed; (\d+) failed
 FAILED_TARGETS = re.compile(r"error: (\d+) targets? failed:")
 STRAY_GIT_RETRIES = 3
 # A caller's test variables would change what the lanes test.
-TEST_ENVIRONMENT_IGNORED = re.compile(r"CAGENTS_TEST_|RUST_TEST_|RUSTFLAGS$|RUSTDOCFLAGS$|CARGO_PROFILE_"
-                                      r"|CARGO_BUILD_RUSTFLAGS$|CARGO_ENCODED_RUSTFLAGS$|CARGO_INCREMENTAL$")
+TEST_ENVIRONMENT_IGNORED = re.compile(r"CAGENTS_TEST_|RUST_TEST_|RUST_MIN_STACK$|RUSTFLAGS$|RUSTDOCFLAGS$"
+                                      r"|CARGO_PROFILE_|CARGO_BUILD_RUSTFLAGS$|CARGO_ENCODED_RUSTFLAGS$|CARGO_INCREMENTAL$")
 # Room in the issue for each failing lane's failures, below GitHub's limit.
 EXCERPT_CHARACTERS = 12000
 # How many main commits keep their native-evidence executables, about 0.6 GiB each.
@@ -934,9 +936,7 @@ def test_environment(lane, background, yielding):
     if not background:
         environment.pop("CAGENTS_BUILD_YIELD", None)
         environment.pop("CAGENTS_BUILD_IDLE", None)
-    if lane in TEST_THREADS:
-        environment["RUST_TEST_THREADS"] = TEST_THREADS[lane]
-    return environment
+    return environment | TEST_SETTINGS.get(lane, {})
 
 
 def macos_baseline(state):
@@ -1329,9 +1329,9 @@ def report_tests(directory, state, verdict, likely=""):
         if not entry["status"]:
             continue
         log = directory / "logs" / f"{sha}-test-{lane}.log"
-        threads = f"RUST_TEST_THREADS={TEST_THREADS[lane]} " if lane in TEST_THREADS else ""
+        settings = "".join(f"{name}={value} " for name, value in TEST_SETTINGS.get(lane, {}).items())
         command = entry.get("command") or test_command(lane)
-        body += f"\n{lane}, as `{threads}{' '.join(command)}` "
+        body += f"\n{lane}, as `{settings}{' '.join(command)}` "
         try:
             output = log.read_text(errors="replace")
         except FileNotFoundError:

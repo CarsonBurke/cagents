@@ -153,7 +153,8 @@ impl Cagents {
     /// Whether this window is still connecting to a chat that was started
     /// before, and hasn't heard whether it is at work.
     fn chat_state_unheard(&self, card: CardId) -> bool {
-        matches!(self.cards.get(&card), Some(CardRuntime::Loading))
+        (matches!(self.cards.get(&card), Some(CardRuntime::Loading))
+            || self.chat_opens_to_page(card))
             && self.card_state(card).is_some_and(
                 |state| matches!(&state.kind, CardKind::Chat(session) if !session.is_unstarted()),
             )

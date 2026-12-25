@@ -1419,9 +1419,12 @@ fn staged_agent_source_fixture() {
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let request: ClientEnvelope = cagents::terminal_ipc::read_frame(&mut stream)
-            .unwrap()
-            .unwrap();
+        // Like every service from before them, it closes the connection on the
+        // questions that any version answers.
+        let Ok(Some(request)) = cagents::terminal_ipc::read_frame::<ClientEnvelope>(&mut stream)
+        else {
+            continue;
+        };
         assert!(matches!(request.request, ClientRequest::Connect { .. }));
         cagents::terminal_ipc::write_frame(
             &mut stream,

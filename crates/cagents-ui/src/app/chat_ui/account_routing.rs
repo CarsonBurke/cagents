@@ -196,12 +196,15 @@ impl Cagents {
 
     /// Whether `card` is a chat whose message input, or the picker search
     /// standing in for it, is in the widget tree: it has a runtime that is
-    /// neither starting, changing session nor waiting for admission.
+    /// neither starting, changing session nor waiting for admission, or that
+    /// takes a draft while its agent connects.
     pub(in crate::app) fn chat_input_drawn(&self, card: CardId) -> bool {
         matches!(
             self.cards.get(&card),
             Some(CardRuntime::Chat(runtime)) if !runtime.awaiting_admission()
-        ) && !self.chat_ui.phases.contains_key(&card)
+        ) && (!self.chat_ui.phases.contains_key(&card)
+            || ((self.chat_opens_to_page(card) || self.chat_rejoins_quietly(card))
+                && !self.chat_composer_read_only(card)))
     }
 
     pub(super) fn chat_settings_unavailable(&self, card: CardId) -> Option<&'static str> {
@@ -370,8 +373,9 @@ impl Cagents {
     }
 
     /// Puts the keyboard in the account or permission picker just opened: on
-    /// the account search, or the first account, or the permission mode in
-    /// use. The model picker's search takes it by itself.
+    /// the account search, or the first account, or the active permission mode
+    /// (falling back to the first enabled permission option rather than Close).
+    /// The model picker's search takes it by itself.
     pub(in crate::app) fn enter_chat_picker(&mut self, target: Target) -> Task<Message> {
         let card = target.card;
         let Some(runtime) = self.chat_runtime(target) else {
@@ -387,7 +391,10 @@ impl Cagents {
             (0, card_control_id(card, first))
         } else if runtime.permission_picker {
             let controls = self.permission_picker_controls(runtime);
-            let current = self.chat_picker_choice(runtime, &controls).unwrap_or(0);
+            let current = self
+                .chat_picker_choice(runtime, &controls)
+                .or_else(|| runtime.first_permission_choice(&controls))
+                .unwrap_or(0);
             let Some(control) = controls.into_iter().nth(current) else {
                 return Task::none();
             };
@@ -397,9 +404,9 @@ impl Cagents {
         };
         if let Some(runtime) = self.chat_runtime_mut(target) {
             runtime.picker_keyboard = true;
-            runtime.picker_focus = index;
         }
-        iced::widget::operation::focus(control).map(cosmic::Action::App)
+        self.focus_chat_picker(target, index, control)
+            .unwrap_or_else(Task::none)
     }
 
     /// What the keyboard walks through in `runtime`'s permission picker, as
@@ -535,8 +542,8 @@ impl Cagents {
             let index = accounts.choices.iter().position(|choice| choice.selected)?;
             card_control_id(card, &format!("chat-account-choice-{index}"))
         } else {
-            let mode = runtime.snapshot.permission_mode.as_ref()?;
-            card_control_id(card, &format!("chat-permission-mode-{mode}"))
+            let mode = runtime.chosen_permission_mode()?;
+            permissions::mode_control_id(card, mode)
         };
         ring.iter().position(|id| *id == control)
     }
@@ -608,13 +615,18 @@ impl Cagents {
             return runtime.other_menu_key(key);
         };
         let entered = runtime.picker_keyboard;
-        // Beside a search, the list starts beneath it.
-        let searches = runtime.account_query.is_some()
-            || runtime
-                .scope_picker
-                .as_ref()
-                .is_some_and(|picker| picker.query.is_some());
-        let first = usize::from(searches).min(last);
+        // Beside a search, the list starts beneath it; in permissions, it
+        // starts on the first actionable option rather than Close.
+        let first = if runtime.permission_picker {
+            runtime.first_permission_choice(&ring).unwrap_or(0)
+        } else {
+            let searches = runtime.account_query.is_some()
+                || runtime
+                    .scope_picker
+                    .as_ref()
+                    .is_some_and(|picker| picker.query.is_some());
+            usize::from(searches).min(last)
+        };
         let current = if entered {
             Some(runtime.picker_focus.min(last))
         } else {
@@ -2591,6 +2603,7 @@ impl Cagents {
         // pending, so what happened to it during the wait is read from the
         // connection itself.
         let mut pending_before_disconnect = None;
+        let mut restored_waiting = false;
         if let Some(handle) = runtime.handle().cloned() {
             runtime.refresh();
             if !handle.is_connected() {
@@ -2599,7 +2612,7 @@ impl Cagents {
                         runtime,
                         card_activity,
                     );
-                runtime.set_disconnected(true);
+                restored_waiting = runtime.set_disconnected(true);
             }
         }
         let disconnected = runtime.disconnected;
@@ -2632,6 +2645,9 @@ impl Cagents {
                 .note_disconnected(session.id, pending_before_disconnect);
         }
         self.commit_chat_session(card, session);
+        if restored_waiting {
+            self.persist();
+        }
         if disconnected {
             self.observe_agent_activity_for_card(card, None);
         } else {
@@ -2656,6 +2672,15 @@ impl Cagents {
         self.forget_routing_send(card);
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
             runtime.draft_permission.checking_start = None;
+        }
+        if self.chat_opens_to_page(card) {
+            // Only the message is taken back. The chat goes on connecting.
+            if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
+                && let Some(&(Some(attempted), _)) = runtime.idle_resume.as_ref()
+            {
+                runtime.take_idle_resume(attempted);
+            }
+            return Task::none();
         }
         if self
             .chat_ui
@@ -2752,7 +2777,9 @@ impl Cagents {
         let opening = || {
             if self.chat_awaiting_admission(target.card) {
                 Some(SendRefusal::AwaitingAdmission)
-            } else if self.chat_start_pending(target.card) {
+            } else if self.chat_start_refuses_sending(target.card)
+                && !self.chat_opens_to_page(target.card)
+            {
                 Some(SendRefusal::Starting)
             } else {
                 None
@@ -2852,7 +2879,7 @@ impl Cagents {
         let runtime = self.chat_runtime(target)?;
         let opening = self.chat_closed_elsewhere(target.card)
             || self.chat_awaiting_admission(target.card)
-            || self.chat_start_pending(target.card);
+            || self.chat_start_refuses_sending(target.card);
         if !opening && runtime.choosing_attachments() {
             return Some(CHOOSING_REFUSAL.into());
         }

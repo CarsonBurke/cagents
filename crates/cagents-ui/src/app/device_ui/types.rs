@@ -294,7 +294,12 @@ pub enum Action {
     EditorLoaded {
         generation: u64,
         result: Result<editor::Reply, String>,
+        /// What a window that is gone left unsaved of the file read.
+        unsaved: Option<Box<unsaved::Recovered>>,
     },
+    /// The open file was typed in for a moment, so its unsaved text is
+    /// copied to this computer's disk.
+    KeepUnsaved,
     SaveFailed {
         generation: u64,
         failure: FileSaveFailure,
@@ -499,7 +504,7 @@ pub enum OpenFailure {
     },
     Other(String),
 }
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Panel {
     #[default]
     Files,
@@ -520,7 +525,8 @@ impl Panel {
 pub(super) struct UnconfirmedFileSave {
     pub(super) root: PathBuf,
     pub(super) path: PathBuf,
-    pub(super) submissions: HashSet<blake3::Hash>,
+    /// What was sent to be saved, the last one last.
+    pub(super) submissions: Vec<blake3::Hash>,
 }
 
 #[derive(Default)]
