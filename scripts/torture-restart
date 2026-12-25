@@ -688,7 +688,7 @@ def verify_kill_at_receipt(receipt_path, arm_path, expected_instant, expected_pi
 
 
 # ---------------------------------------------------------------------------
-# Fake Provider Hook (`_work` subcommand invoked by chat-composer-claude.sh)
+# Fake Provider Hooks (`_work` and `_steer` invoked by chat-composer-claude.sh)
 # ---------------------------------------------------------------------------
 
 
@@ -748,7 +748,7 @@ def find_marked_root(path):
 
 
 def _run_cagents_no_start_retry(args, *, deadline_sec=60.0):
-    """Run a cagents CLI call inside _work with --no-start, retrying across daemon restarts."""
+    """Run a cagents CLI call inside _work/_steer with --no-start, retrying across daemon restarts."""
     deadline = time.monotonic() + deadline_sec
     last_rc = 1
     last_out = ""
@@ -758,6 +758,7 @@ def _run_cagents_no_start_retry(args, *, deadline_sec=60.0):
         try:
             res = subprocess.run(
                 ["cagents", "--json", "--no-start", *args],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=remaining,
@@ -1361,6 +1362,184 @@ def run_provider_work(history, turn_str, step_str):
         "result": reply,
     }))
     print(json.dumps({"_end": True}))
+    return 0
+
+
+def run_provider_steer(history, turn_str):
+    """Fake Claude fixture-steer hook executed inside chat-composer-claude.sh."""
+    config = require_fixture_home("CLAUDE_CONFIG_DIR")
+    require_fixture_home("HOME")
+    require_fixture_home("XDG_RUNTIME_DIR")
+    root = find_marked_root(config)
+    prompt = sys.stdin.read()
+    session = Path(history).stem
+    turn = int(turn_str)
+
+    mail_frames = parse_mail_frames(prompt)
+    handled = False
+    if mail_frames:
+        handled = True
+        for frame_tok, _, _ in mail_frames:
+            append_ledger(
+                root,
+                event="mail_received",
+                token=frame_tok,
+                session=session,
+                turn=turn,
+                pid=os.getpid(),
+                ppid=os.getppid(),
+                has_auth="CAGENTS_AGENT_AUTHORITY" in os.environ,
+                steered=True,
+                prompt=prompt[:240],
+            )
+        for mtok, msg_id, rtok in mail_frames:
+            if msg_id and rtok:
+                rc, _, stderr_s = _run_cagents_no_start_retry(
+                    ["reply", msg_id, f"Reply from {session[:8]} [torture-reply: {rtok}]"]
+                )
+                append_ledger(
+                    root,
+                    event="mail_reply_sent",
+                    token=rtok,
+                    source_token=mtok,
+                    reply_to=msg_id,
+                    session=session,
+                    turn=turn,
+                    returncode=rc,
+                    stderr=stderr_s.strip()[:200],
+                    steered=True,
+                )
+        for frame_tok, _, _ in mail_frames:
+            append_ledger(
+                root,
+                event="mail_done",
+                token=frame_tok,
+                session=session,
+                turn=turn,
+                pid=os.getpid(),
+                steered=True,
+            )
+
+    for prompt_match in re.finditer(r"\[torture-prompt:\s*([A-Za-z0-9._-]+)([^\]]*)\]", prompt):
+        handled = True
+        token = prompt_match.group(1)
+        opts = dict(re.findall(r"([a-z0-9_-]+)=([A-Za-z0-9._:-]+)", prompt_match.group(2)))
+        append_ledger(
+            root,
+            event="prompt_start",
+            token=token,
+            session=session,
+            turn=turn,
+            pid=os.getpid(),
+            ppid=os.getppid(),
+            has_auth="CAGENTS_AGENT_AUTHORITY" in os.environ,
+            mode=os.environ.get("FIXTURE_MODE"),
+            steered=True,
+            prompt=prompt[:240],
+        )
+        send_mail_to = opts.get("send-mail-to")
+        mail_token = opts.get("mail-token")
+        if send_mail_to and mail_token:
+            rc, _, stderr_s = _run_cagents_no_start_retry(
+                ["send", send_mail_to, f"Relay from {session[:8]} [torture-mail: {mail_token}]"]
+            )
+            append_ledger(
+                root,
+                event="session_mail_sent",
+                token=mail_token,
+                source_token=token,
+                target=send_mail_to,
+                session=session,
+                turn=turn,
+                returncode=rc,
+                stderr=stderr_s.strip()[:200],
+                steered=True,
+            )
+        append_ledger(
+            root,
+            event="prompt_done",
+            token=token,
+            session=session,
+            turn=turn,
+            pid=os.getpid(),
+            steered=True,
+        )
+
+    for sched_match in re.finditer(r"\[torture-sched:\s*([A-Za-z0-9._-]+)([^\]]*)\]", prompt):
+        handled = True
+        token = sched_match.group(1)
+        append_ledger(
+            root,
+            event="sched_start",
+            token=token,
+            session=session,
+            turn=turn,
+            pid=os.getpid(),
+            ppid=os.getppid(),
+            has_auth="CAGENTS_AGENT_AUTHORITY" in os.environ,
+            mode=os.environ.get("FIXTURE_MODE"),
+            steered=True,
+            prompt=prompt[:240],
+        )
+        append_ledger(
+            root,
+            event="sched_done",
+            token=token,
+            session=session,
+            turn=turn,
+            pid=os.getpid(),
+            steered=True,
+        )
+
+    for cron_match in re.finditer(r"\[torture-chat-cron:\s*([A-Za-z0-9._-]+)([^\]]*)\]", prompt):
+        handled = True
+        token = cron_match.group(1)
+        append_ledger(
+            root,
+            event="chat_cron_start",
+            token=token,
+            session=session,
+            turn=turn,
+            pid=os.getpid(),
+            ppid=os.getppid(),
+            has_auth="CAGENTS_AGENT_AUTHORITY" in os.environ,
+            mode=os.environ.get("FIXTURE_MODE"),
+            steered=True,
+            prompt=prompt[:240],
+        )
+        append_ledger(
+            root,
+            event="chat_cron_done",
+            token=token,
+            session=session,
+            turn=turn,
+            pid=os.getpid(),
+            steered=True,
+        )
+
+    if not handled:
+        append_ledger(
+            root,
+            event="other_start",
+            token=None,
+            session=session,
+            turn=turn,
+            pid=os.getpid(),
+            ppid=os.getppid(),
+            has_auth="CAGENTS_AGENT_AUTHORITY" in os.environ,
+            mode=os.environ.get("FIXTURE_MODE"),
+            steered=True,
+            prompt=prompt[:240],
+        )
+        append_ledger(
+            root,
+            event="other_done",
+            token=None,
+            session=session,
+            turn=turn,
+            pid=os.getpid(),
+            steered=True,
+        )
     return 0
 
 
@@ -2216,13 +2395,14 @@ class TortureRun:
                 {"loggedIn": True, "email": "torture@example.invalid", "subscriptionType": "max"},
                 stream,
             )
-        hook_path = claude_cfg / "fixture-work"
         interpreter = os.path.realpath(sys.executable)
-        with atomic_fixture_write("CLAUDE_CONFIG_DIR", hook_path) as stream:
-            stream.write(
-                f"#!/bin/sh\nexec {shlex.quote(interpreter)} -I -B {shlex.quote(str(HERE))} _work \"$@\"\n"
-            )
-        os.chmod(hook_path, 0o755)
+        for hook_name, subcmd in (("fixture-work", "_work"), ("fixture-steer", "_steer")):
+            hook_path = claude_cfg / hook_name
+            with atomic_fixture_write("CLAUDE_CONFIG_DIR", hook_path) as stream:
+                stream.write(
+                    f"#!/bin/sh\nexec {shlex.quote(interpreter)} -I -B {shlex.quote(str(HERE))} {subcmd} \"$@\"\n"
+                )
+            os.chmod(hook_path, 0o755)
 
         (self.root / "ledger.jsonl").touch(mode=0o600)
 
@@ -4957,6 +5137,11 @@ def main(argv=None):
             print("torture-restart: _work requires HISTORY TURN STEP", file=sys.stderr)
             return 2
         return run_provider_work(args_list[1], args_list[2], args_list[3])
+    if args_list[:1] == ["_steer"]:
+        if len(args_list) < 3:
+            print("torture-restart: _steer requires HISTORY TURN", file=sys.stderr)
+            return 2
+        return run_provider_steer(args_list[1], args_list[2])
 
     parser = build_parser()
     options = parser.parse_args(args_list)
