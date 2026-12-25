@@ -829,6 +829,12 @@ impl Cagents {
                         {
                             crate::chat::failure::headline(message.message())
                         } else { std::borrow::Cow::Borrowed(message.message()) })
+                            // Without Copy details below, Tab stops on it.
+                            .focus_stop(
+                                self.blocked_details_source(id).is_none()
+                                    && !matches!(message, terminal_failure::Failure::Terminal(_))
+                                    && !self.terminal_creation_failed(id),
+                            )
                             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                             .width(Length::Fill)
                             .into(),

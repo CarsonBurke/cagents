@@ -434,13 +434,13 @@ mod tests {
             &mut self,
             id: Option<&widget::Id>,
             bounds: iced::Rectangle,
-            _state: &mut dyn operation::Focusable,
+            state: &mut dyn operation::Focusable,
         ) {
-            match id {
-                // A plan's text is one selection.
-                None if !self.found => self.text.push(bounds),
-                Some(id) if *id == self.control => self.found = true,
-                _ => {}
+            if id == Some(&self.control) {
+                self.found = true;
+            } else if !self.found && (id.is_none() || !state.is_control()) {
+                // A plan's text is one selection, and a fact another.
+                self.text.push(bounds);
             }
         }
         fn custom(
@@ -1295,7 +1295,13 @@ mod tests {
             lines: chat::LineOrigin::File,
             patch_too_large: false,
         }];
-        for request in [approval("ask"), plan, change] {
+        // A fact about the request is selectable text with an ID.
+        let mut fact = approval("ask");
+        fact.subject.as_mut().unwrap().details = vec![chat::Detail {
+            label: "Folder".into(),
+            value: "/project/with/a/long/enough/name".into(),
+        }];
+        for request in [approval("ask"), plan, change, fact] {
             let asked_for = request.description.clone();
             let card = || {
                 let mut chat = Chat::asked(std::slice::from_ref(&request));

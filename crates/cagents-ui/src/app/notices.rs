@@ -1021,9 +1021,11 @@ pub(super) fn notice_surface_with_footer<'a>(
 /// Notice text the user has to read and often copy.
 ///
 /// Not `design::body`: notice bodies carry database paths, URLs and error
-/// strings, so they must be selectable, as the chat transcript's are.
+/// strings, so they must be selectable, as the chat transcript's are. Few
+/// notices have a Copy for them, so Tab stops on them too.
 pub(super) fn notice_body<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
     widget::selectable_text(text)
+        .focus_stop(true)
         .size(design::TEXT_BODY)
         .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
         .width(Length::Fill)
@@ -1064,6 +1066,7 @@ pub(super) fn notice_detail<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'
 
 fn notice_detail_text<'a>(text: impl Into<Cow<'a, str>> + 'a) -> widget::SelectableText<'a> {
     widget::selectable_text(text)
+        .focus_stop(true)
         .size(design::TEXT_CAPTION)
         // Named, so that measuring it shapes the same glyphs.
         .font(cosmic::font::default())

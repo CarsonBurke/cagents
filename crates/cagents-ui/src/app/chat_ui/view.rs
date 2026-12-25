@@ -188,10 +188,19 @@ pub(super) fn capture_document_link(
 }
 
 pub(super) fn body<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
+    body_text(text).into()
+}
+
+/// [`body`] that nothing else copies, such as a path or a rule: Tab stops on
+/// it, for Ctrl+A and Ctrl+C.
+pub(super) fn copied_body<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
+    body_text(text).focus_stop(true).into()
+}
+
+fn body_text<'a>(text: impl Into<Cow<'a, str>> + 'a) -> widget::SelectableText<'a> {
     widget::selectable_text(text)
         .size(design::TEXT_BODY)
         .width(Length::Fill)
-        .into()
 }
 
 fn transcript_body(text: impl Into<String>, target: Target) -> Element<'static, Message> {

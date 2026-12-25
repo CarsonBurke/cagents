@@ -81,6 +81,19 @@ control disabled while it held focus. `focus` by id is unchanged. libcosmic's
 button uses this (`vendor/libcosmic/PATCH.md`); the app regression is
 `ui_controls::button::tests::disabled_buttons_are_not_focus_stops`.
 
+Selectable `Text` is no stop: Tab stopped on every paragraph of a dialog or
+card, which nothing on it answers. A click still focuses it, for Ctrl+A and
+Ctrl+C, and Tab then moves on from there. `Text::focus_stop(true)` makes one a
+stop where nothing else copies it. It is reported to operations with its ID, so
+the window can tell assistive technology what has focus; it was reported
+without one, which read as the window itself. `Focusable::is_control`, true by
+default, is false for it, so a caller that acts on the focused control can pass
+over text. The app regressions are
+`a_questions_words_are_no_stop_and_are_named_once_clicked` and
+`escape_over_text_selected_in_a_card_refuses_nothing` in
+`crates/cagents-ui/src/app/chat_ui/request_keys.rs`. Remove when upstream keeps
+selectable text out of traversal and names it.
+
 ## Relative span size
 
 `Span::relative_size` scales a span's own `size`, or the paragraph's size

@@ -917,6 +917,8 @@ fn mutation_problem<'a>(
     if !problem.cause.is_empty() {
         column = column.push(
             widget::selectable_text(&*problem.cause)
+                // With more output than this, Copy takes all of it.
+                .focus_stop(problem.output.is_none())
                 .size(design::TEXT_CAPTION)
                 .wrapping(Wrapping::WordOrGlyph)
                 .width(Length::Fill),

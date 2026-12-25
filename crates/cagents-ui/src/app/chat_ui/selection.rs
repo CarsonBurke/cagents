@@ -540,6 +540,11 @@ impl operation::Focusable for State {
         self.dragging = false;
         self.link = None;
     }
+    /// The conversation's text takes the keyboard from a click, to be
+    /// copied. Tab goes to the controls in it.
+    fn is_focus_stop(&self) -> bool {
+        false
+    }
 }
 
 struct Frame {

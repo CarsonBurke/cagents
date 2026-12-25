@@ -262,7 +262,7 @@ impl Runtime {
                     tool_title::Title::unread(&denial.tool_name).label
                 ))
                 .into(),
-                view::body(if denial.reason.is_empty() {
+                view::copied_body(if denial.reason.is_empty() {
                     format!(
                         "{} did not provide a denial reason.",
                         self.session.launch.provider.label()
@@ -280,7 +280,7 @@ impl Runtime {
                     // component fill of the surface it sits on.
                     widget::container(crate::interaction::overflow_fade_y(
                         widget::scrollable(
-                            widget::container(view::body(
+                            widget::container(view::copied_body(
                                 self.denial_input(&denial.tool_use_id, input).to_string(),
                             ))
                             .padding(design::with_vertical_rail(iced::Padding::ZERO)),
@@ -475,7 +475,7 @@ impl Runtime {
             for rule in &settings.rules {
                 let mut row = vec![
                     widget::column::with_children(vec![
-                        view::body(format!("{} · {}", rule.behavior.as_str(), rule.rule)),
+                        view::copied_body(format!("{} · {}", rule.behavior.as_str(), rule.rule)),
                         design::caption(source_label(&rule.source))
                             .class(cosmic::theme::Text::Custom(design::muted_text))
                             .into(),
@@ -543,7 +543,7 @@ impl Runtime {
             for entry in &settings.environment {
                 let mut row = vec![
                     widget::column::with_children(vec![
-                        view::body(entry.text.as_str()),
+                        view::copied_body(entry.text.as_str()),
                         design::caption(source_label(&entry.source))
                             .class(cosmic::theme::Text::Custom(design::muted_text))
                             .into(),

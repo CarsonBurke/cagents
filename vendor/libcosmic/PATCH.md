@@ -354,3 +354,14 @@ cut, and Shift+Delete still deletes there.
 
 `shift_delete_and_ctrl_x_cut_the_selection_once_and_nothing_without_one` in
 `crates/cagents-ui-kit/src/ui_controls/editable.rs` covers it.
+
+# Selectable text is a Tab stop only where asked
+
+`SelectableText::focus_stop` passes on to iced's `Text::focus_stop`
+(`vendor/iced-core/README.cagents.md`, "Focus stops"), which is off by default.
+The ring of text focused from the keyboard is drawn 3 px outside it: around the
+text's own bounds it ran through the first and last letters. A scrollable the
+text fills cuts the ring at its edge.
+
+`a_questions_words_are_no_stop_and_are_named_once_clicked` in
+`crates/cagents-ui/src/app/chat_ui/request_keys.rs` covers the default.

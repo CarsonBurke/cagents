@@ -655,6 +655,7 @@ impl Cagents {
         if let Some(error) = &liveness.end_error {
             rows.push(
                 widget::selectable_text(error.clone())
+                    .focus_stop(true)
                     .wrapping(iced::widget::text::Wrapping::Word)
                     .width(Length::Fill)
                     .into(),

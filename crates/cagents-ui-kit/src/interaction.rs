@@ -365,8 +365,8 @@ fn out_of_view<Message>(
     look.found
 }
 
-/// Takes the keyboard off a control the pointer isn't on. Text without an ID
-/// keeps it, for its selection to be copied.
+/// Takes the keyboard off a control the pointer isn't on. Text keeps it, for
+/// its selection to be copied.
 struct LeaveStops {
     cursor: mouse::Cursor,
     left: bool,
@@ -1679,12 +1679,12 @@ pub fn space_presses<'a, Message: 'a>(
     .into()
 }
 
-/// Whether Tab within a scope stops on a control. Selectable text registers
-/// as focusable without an id; it is for the pointer to copy from, not a stop
+/// Whether Tab within a scope stops on a control. Selectable text is none,
+/// though a click focuses it: it is for the pointer to copy from, not a stop
 /// on the way between a dialog's choices. A disabled button is no stop either,
 /// unless it holds focus, so Tab moves on from it.
 fn is_scope_stop(id: Option<&Id>, state: &dyn operation::Focusable) -> bool {
-    id.is_some() && (state.is_focus_stop() || state.is_focused())
+    id.is_some() && state.is_control() && (state.is_focus_stop() || state.is_focused())
 }
 
 /// Counts the stops in a subtree and finds the focused one.

@@ -765,16 +765,9 @@ where
             });
         }
 
-        fn operate(
-            &mut self,
-            layout: Layout<'_>,
-            renderer: &Renderer,
-            operation: &mut dyn operation::Operation,
-        ) {
-            self.top
-                .as_widget_mut()
-                .operate(self.tree, layout, renderer, operation);
-        }
+        // No `operate`: `HoverUnder` reports `top` in its place in the
+        // conversation, shown or not. Reported from here too, it would be two
+        // stops with one focus, and Shift+Tab would never leave it.
 
         fn update(
             &mut self,

@@ -1413,8 +1413,9 @@ impl Cagents {
     /// does, why, and the Retry that reconnects it.
     pub(super) fn disconnected_console_view(&self, card: CardId) -> Option<Element<'_, Message>> {
         let reason = self.disconnected_console(card)?.detail.as_deref();
-        let wrapped = |text: String| -> Element<'static, Message> {
+        let wrapped = |text: String, focus_stop: bool| -> Element<'static, Message> {
             widget::selectable_text(text)
+                .focus_stop(focus_stop)
                 .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                 .width(Length::Fill)
                 .into()
@@ -1431,9 +1432,10 @@ impl Cagents {
             .align_y(Alignment::Center)
             .spacing(space::S)
             .into(),
-            wrapped(format!("{} {RETRY_CONSOLE}", CONSOLE_DISCONNECTED.1)),
+            wrapped(format!("{} {RETRY_CONSOLE}", CONSOLE_DISCONNECTED.1), false),
         ];
-        rows.extend(reason.map(|reason| wrapped(format!("Why it disconnected: {reason}"))));
+        // Copy details leaves the reason out, so Tab stops on it.
+        rows.extend(reason.map(|reason| wrapped(format!("Why it disconnected: {reason}"), true)));
         rows.push(self.terminal_diagnostic_controls(card));
         let takes_press = self.close_control_enabled(card);
         rows.push(

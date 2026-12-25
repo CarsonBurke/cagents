@@ -322,7 +322,7 @@ impl<'a> RequestCard<'a> {
                         ))
                         .width(DETAIL_LABEL)
                         .into(),
-                    body(detail.value.as_str()),
+                    copied_body(detail.value.as_str()),
                 ])
                 .spacing(step::GAP_S)
                 .into()

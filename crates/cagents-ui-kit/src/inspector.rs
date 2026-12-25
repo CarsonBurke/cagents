@@ -935,6 +935,7 @@ fn status_line_view(
                 .into()
         } else {
             widget::selectable_text(output.join("\n"))
+                .focus_stop(true)
                 .size(design::TEXT_CAPTION)
                 .font(cosmic::iced::Font::MONOSPACE)
                 .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
@@ -1193,7 +1194,7 @@ fn fact_element(fact: Fact) -> Element<'static, InspectorAction> {
                 crate::ui_controls::on_label_column(
                     widget::column::with_children(vec![
                         design::caption(fact.label).into(),
-                        fact_body(fact.value, false),
+                        pressable_fact(fact.value),
                     ])
                     .width(Length::Fill),
                 )
@@ -1209,7 +1210,7 @@ fn fact_element(fact: Fact) -> Element<'static, InspectorAction> {
         None => widget::container(
             widget::column::with_children(vec![
                 design::caption(fact.label).into(),
-                fact_body(fact.value, true),
+                selectable_fact(fact.value, copy.is_none()),
             ])
             .width(Length::Fill),
         )
@@ -1239,24 +1240,27 @@ fn fact_element(fact: Fact) -> Element<'static, InspectorAction> {
     }
 }
 
-fn fact_body(value: String, selectable: bool) -> Element<'static, InspectorAction> {
-    if selectable {
-        widget::selectable_text(value)
-            .size(design::TEXT_BODY)
-            .line_height(cosmic::iced::widget::text::LineHeight::Absolute(
-                18.0.into(),
-            ))
-            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-            .width(Length::Fill)
-            .into()
-    } else {
-        // Selectable text inside a button consumes the press that would
-        // activate the row.
-        design::body(value)
-            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-            .width(Length::Fill)
-            .into()
-    }
+/// A fact's value inside the button its row is. Selectable text there would
+/// consume the press that activates the row.
+fn pressable_fact(value: String) -> Element<'static, InspectorAction> {
+    design::body(value)
+        .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+        .width(Length::Fill)
+        .into()
+}
+
+/// A fact's value for the reader to copy from. Tab stops on it where the row
+/// has no Copy of its own.
+fn selectable_fact(value: String, focus_stop: bool) -> Element<'static, InspectorAction> {
+    widget::selectable_text(value)
+        .focus_stop(focus_stop)
+        .size(design::TEXT_BODY)
+        .line_height(cosmic::iced::widget::text::LineHeight::Absolute(
+            18.0.into(),
+        ))
+        .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+        .width(Length::Fill)
+        .into()
 }
 
 #[cfg(test)]
