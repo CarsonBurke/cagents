@@ -29,10 +29,12 @@ The pinned window_clipboard revision returns no raw MIME data on X11. The
 clipboard bridge therefore uses its existing public X11 Context for bounded
 selection reads on actual Xlib/Xcb windows. It negotiates TARGETS in requested
 MIME order and supports direct/ICCCM INCR transfers, with a fresh requestor per
-read, a 16 KiB TARGETS cap, 32 MiB payload cap, and one three-second selection
-owner deadline. Property lengths are checked before fetching bytes; malformed,
-changed-owner and stalled transfers are refused. Remove this fallback when the
-pinned backend provides equivalently bounded raw X11 reads. The ignored
+read, a 16 KiB TARGETS cap and a 32 MiB payload cap. Text has three seconds in
+all. An image has 30, because its owner may encode the whole of it before
+answering; its owner gets three seconds to name what it offers, and three more
+from each part it sends. Property lengths are checked before fetching bytes;
+malformed, changed-owner and stalled transfers are refused. Remove this fallback
+when the pinned backend provides equivalently bounded raw X11 reads. The ignored
 raw_selection_fixture test pairs with a real private X11 owner for direct, INCR
 and malformed-transfer coverage.
 

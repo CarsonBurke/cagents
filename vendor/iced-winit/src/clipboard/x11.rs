@@ -5,6 +5,7 @@
 use crate::core::clipboard::Kind;
 use clipboard_x11::Context;
 use std::{
+    cell::Cell,
     io, thread,
     time::{Duration, Instant},
 };
@@ -26,7 +27,12 @@ use x11rb::{
 type Error = Box<dyn std::error::Error + Send + Sync>;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_TARGET_BYTES: usize = 16 * 1024;
+/// How long an owner may go without answering, and how long text may take in
+/// all.
 const TIMEOUT: Duration = Duration::from_secs(3);
+/// How long an image may take in all, encoding included. Both limits are the
+/// ones smithay-clipboard's `read.rs` has for Wayland.
+const MAX_TRANSFER_TIME: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub(super) struct Reader {
@@ -57,7 +63,7 @@ impl Reader {
         kind: Kind,
         max_bytes: usize,
     ) -> Result<Option<String>, Error> {
-        let deadline = Instant::now() + TIMEOUT;
+        let end = Instant::now() + TIMEOUT;
         // A fresh requestor also retires an interrupted INCR transfer. Never
         // share the legacy text reader's property or queued selection events.
         let context = Context::new(Some(&self.display))?;
@@ -77,7 +83,8 @@ impl Reader {
             context,
             selection,
             owner,
-            deadline,
+            deadline: Cell::new(end),
+            end,
         };
         // Preserve the text backend's direct UTF8_STRING contract. A text
         // owner need not advertise a new MIME name or answer TARGETS first.
@@ -110,7 +117,7 @@ impl Reader {
         if mimes.is_empty() {
             return Ok(None);
         }
-        let deadline = Instant::now() + TIMEOUT;
+        let start = Instant::now();
         let context = Context::new(Some(&self.display))?;
         let selection = match kind {
             Kind::Standard => context.atoms.clipboard,
@@ -128,7 +135,8 @@ impl Reader {
             context,
             selection,
             owner,
-            deadline,
+            deadline: Cell::new(start + TIMEOUT),
+            end: start + MAX_TRANSFER_TIME,
         };
         let Some(targets) = transfer.convert(
             transfer.context.atoms.targets,
@@ -155,6 +163,9 @@ impl Reader {
             if atom == x11rb::NONE || !offered.contains(&atom) {
                 continue;
             }
+            // Many owners encode the whole image before they answer, and
+            // nothing arrives in the meantime.
+            transfer.deadline.set(transfer.end);
             if let Some(data) = transfer.convert(atom, atom, 8, max_bytes)? {
                 transfer.check_owner()?;
                 return Ok(Some((data.value, mime.clone())));
@@ -168,7 +179,10 @@ struct Transfer {
     context: Context,
     selection: Atom,
     owner: XWindow,
-    deadline: Instant,
+    /// When the owner has to have sent something more.
+    deadline: Cell<Instant>,
+    /// When the transfer has to be over, however much is still arriving.
+    end: Instant,
 }
 
 fn invalid(message: &'static str) -> Error {
@@ -177,7 +191,7 @@ fn invalid(message: &'static str) -> Error {
 
 impl Transfer {
     fn check_deadline(&self) -> Result<(), Error> {
-        if Instant::now() >= self.deadline {
+        if Instant::now() >= self.deadline.get() {
             Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "X11 clipboard transfer timed out",
@@ -186,6 +200,13 @@ impl Transfer {
         } else {
             Ok(())
         }
+    }
+
+    /// Gives the owner, which has just sent something, time for the next part.
+    /// Other events don't count: an unrelated one must not keep a stalled
+    /// transfer alive.
+    fn progressed(&self) {
+        self.deadline.set((Instant::now() + TIMEOUT).min(self.end));
     }
 
     fn check_owner(&self) -> Result<(), Error> {
@@ -295,6 +316,7 @@ impl Transfer {
                         return Ok(None);
                     }
                     if event.property == self.context.atoms.property {
+                        self.progressed();
                         break;
                     }
                 }
@@ -368,6 +390,7 @@ impl Transfer {
                     ..chunk
                 }));
             }
+            self.progressed();
             let needed = data.len() + chunk.value.len();
             if needed > data.capacity() {
                 // Amortize tiny INCR chunks without reserving beyond the cap
@@ -427,7 +450,13 @@ mod tests {
                 );
             }
         }
-        assert!(start.elapsed() < Duration::from_secs(5));
+        // An owner that stalls once it has offered an image is given as long
+        // as one that is still encoding it.
+        let longest = match std::env::var("X11_FIXTURE_EXPECT").as_deref() {
+            Ok("timeout") => MAX_TRANSFER_TIME + TIMEOUT,
+            _ => Duration::from_secs(5),
+        };
+        assert!(start.elapsed() < longest);
     }
 
     // The production requestor talks to a real X server and a separate owner
@@ -876,5 +905,208 @@ mod tests {
             reader.read_text(Kind::Standard).unwrap().as_deref(),
             Some("fresh text")
         );
+    }
+
+    /// An owner of the clipboard that offers a PNG and sends it in parts.
+    struct ImageOwner {
+        /// How long it takes to answer once the image is asked for.
+        encodes: Duration,
+        /// How long it takes to send each part.
+        sends: Duration,
+        parts: Vec<Vec<u8>>,
+        /// Whether it says that the last part was the last.
+        finishes: bool,
+    }
+
+    impl ImageOwner {
+        /// Serves one read. The thread's result is the owner itself, which
+        /// keeps the selection until it is joined and dropped.
+        fn start(self, display: &str) -> thread::JoinHandle<Context> {
+            use x11rb::{
+                protocol::xproto::{
+                    ChangeWindowAttributesAux, EventMask, PropMode,
+                    SELECTION_NOTIFY_EVENT, SelectionNotifyEvent,
+                },
+                wrapper::ConnectionExt,
+            };
+            let context = Context::new(Some(display)).unwrap();
+            context
+                .connection
+                .set_selection_owner(
+                    context.window,
+                    context.atoms.clipboard,
+                    x11rb::CURRENT_TIME,
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+            let png = context
+                .connection
+                .intern_atom(false, b"image/png")
+                .unwrap()
+                .reply()
+                .unwrap()
+                .atom;
+            thread::spawn(move || {
+                let connection = &context.connection;
+                let deadline = Instant::now() + Duration::from_secs(20);
+                let next = || {
+                    loop {
+                        assert!(
+                            Instant::now() < deadline,
+                            "private image owner exceeded its bound"
+                        );
+                        if let Some(event) =
+                            connection.poll_for_event().unwrap()
+                        {
+                            return event;
+                        }
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                };
+                let request = loop {
+                    let Event::SelectionRequest(request) = next() else {
+                        continue;
+                    };
+                    let offering = request.target == context.atoms.targets;
+                    if offering {
+                        connection
+                            .change_property32(
+                                PropMode::REPLACE,
+                                request.requestor,
+                                request.property,
+                                AtomEnum::ATOM,
+                                &[png],
+                            )
+                            .unwrap()
+                            .check()
+                            .unwrap();
+                    } else {
+                        assert_eq!(request.target, png);
+                        thread::sleep(self.encodes);
+                        connection
+                            .change_window_attributes(
+                                request.requestor,
+                                &ChangeWindowAttributesAux::new()
+                                    .event_mask(EventMask::PROPERTY_CHANGE),
+                            )
+                            .unwrap()
+                            .check()
+                            .unwrap();
+                        connection
+                            .change_property32(
+                                PropMode::REPLACE,
+                                request.requestor,
+                                request.property,
+                                context.atoms.incr,
+                                &[1],
+                            )
+                            .unwrap()
+                            .check()
+                            .unwrap();
+                    }
+                    connection
+                        .send_event(
+                            false,
+                            request.requestor,
+                            EventMask::NO_EVENT,
+                            SelectionNotifyEvent {
+                                response_type: SELECTION_NOTIFY_EVENT,
+                                sequence: 0,
+                                time: request.time,
+                                requestor: request.requestor,
+                                selection: request.selection,
+                                target: request.target,
+                                property: request.property,
+                            },
+                        )
+                        .unwrap()
+                        .check()
+                        .unwrap();
+                    if !offering {
+                        break request;
+                    }
+                };
+                let last = self.finishes.then(Vec::new);
+                for part in self.parts.into_iter().chain(last) {
+                    // The reader takes each part away once it has it.
+                    while !matches!(
+                        next(),
+                        Event::PropertyNotify(event)
+                            if event.window == request.requestor
+                                && event.atom == request.property
+                                && event.state == Property::DELETE
+                    ) {}
+                    thread::sleep(self.sends);
+                    connection
+                        .change_property8(
+                            PropMode::REPLACE,
+                            request.requestor,
+                            request.property,
+                            png,
+                            &part,
+                        )
+                        .unwrap()
+                        .check()
+                        .unwrap();
+                }
+                context
+            })
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an owned private X11 display"]
+    fn an_image_that_takes_longer_than_the_idle_limit_is_read_in_full() {
+        let display = std::env::var("DISPLAY").unwrap();
+        let slow = Duration::from_secs(1);
+        for (encodes, sends) in
+            [(Duration::ZERO, slow), (TIMEOUT + slow, Duration::ZERO)]
+        {
+            let parts: Vec<Vec<u8>> =
+                (0..4).map(|part| vec![part; 1024]).collect();
+            let image = parts.concat();
+            let owner = ImageOwner {
+                encodes,
+                sends,
+                parts,
+                finishes: true,
+            }
+            .start(&display);
+            let start = Instant::now();
+            let read = Reader {
+                display: display.clone(),
+            }
+            .read(Kind::Standard, &["image/png".into()]);
+            assert!(start.elapsed() > TIMEOUT);
+            assert_eq!(read.unwrap(), Some((image, "image/png".into())));
+            drop(owner.join().unwrap());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an owned private X11 display"]
+    fn an_image_that_stops_arriving_is_given_up_after_the_idle_limit() {
+        let display = std::env::var("DISPLAY").unwrap();
+        let sends = Duration::from_secs(1);
+        let owner = ImageOwner {
+            encodes: Duration::ZERO,
+            sends,
+            parts: vec![vec![b'x'; 1024]; 2],
+            finishes: false,
+        }
+        .start(&display);
+        let start = Instant::now();
+        let read = Reader { display }
+            .read(Kind::Standard, &["image/png".into()])
+            .unwrap_err();
+        assert_eq!(
+            read.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::TimedOut
+        );
+        let sent = sends * 2;
+        assert!(start.elapsed() >= sent + TIMEOUT);
+        assert!(start.elapsed() < sent + TIMEOUT + Duration::from_secs(2));
+        drop(owner.join().unwrap());
     }
 }
