@@ -3019,7 +3019,9 @@ and path so the producer can supply a concrete supported image.
   side answers, comments and previewed files. **Enter** opens the focused link.
   On a pull request in a message, **Space** or the **Menu** key shows its card
   and moves to the card's buttons; **Escape** closes it and returns to the link.
-  **Space** opens any other link.
+  **Space** opens any other link. In a previewed file and in a pull request's
+  description, the arrow keys, **Page Up**, **Page Down**, **Home** and **End**
+  still scroll while a link has the keyboard.
 - Drop files anywhere on a chat, or choose them from the composer's **+** menu,
   to attach them. In a device window, files from this computer are sent to the
   device first. A folder can't be sent there, so the composer names it as left out.

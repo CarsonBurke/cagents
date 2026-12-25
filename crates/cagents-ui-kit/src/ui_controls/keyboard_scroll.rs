@@ -7,6 +7,10 @@
 //! do a page in a browser. A read-only document, such as a rendered Markdown
 //! preview, has no caret for those keys to move otherwise.
 //!
+//! A control inside, such as a link that Tab came to, leaves it the keys it
+//! has no use for itself, besides Space, which presses the control. A text
+//! field keeps them all.
+//!
 //! It is not a Tab stop: nothing draws its focus, so Tab moving onto it
 //! would look like Tab doing nothing. Applications focus it by its id where
 //! the reader arrives at the document.
@@ -17,6 +21,8 @@ use cosmic::iced::advanced::{
 };
 use cosmic::iced::{Event, Length, Rectangle, Size, Vector, keyboard, mouse};
 use cosmic::{Element, Renderer, Theme};
+
+use crate::input_trace::EditorMarker;
 
 /// How far an arrow key scrolls, in logical pixels: about two lines of body
 /// text, as a browser steps.
@@ -105,6 +111,68 @@ impl Motion {
             Named::End => Self::End,
             _ => return None,
         })
+    }
+}
+
+/// What inside the document has the keyboard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Inside {
+    #[default]
+    Nothing,
+    Control,
+    /// Its keys move a caret, even one that has nowhere left to go.
+    Field,
+}
+
+/// Finds what inside the document has the keyboard.
+#[derive(Default)]
+struct FindInside {
+    inside: Inside,
+    /// Whether the control walked last has it. A field reports itself as a
+    /// control first.
+    last: bool,
+}
+
+impl FindInside {
+    fn field(&mut self) {
+        if self.last {
+            self.inside = Inside::Field;
+        }
+    }
+}
+
+impl Operation for FindInside {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+
+    fn focusable(
+        &mut self,
+        id: Option<&Id>,
+        _bounds: Rectangle,
+        state: &mut dyn operation::Focusable,
+    ) {
+        // Text pressed to select it registers without an id. The document has
+        // the keyboard with it.
+        self.last = id.is_some() && state.is_focused();
+        if self.last {
+            self.inside = Inside::Control;
+        }
+    }
+
+    fn text_input(
+        &mut self,
+        _id: Option<&Id>,
+        _bounds: Rectangle,
+        _state: &mut dyn operation::TextInput,
+    ) {
+        self.field();
+    }
+
+    fn custom(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn std::any::Any) {
+        if state.is::<EditorMarker>() {
+            self.field();
+        }
     }
 }
 
@@ -252,12 +320,25 @@ impl<Message> Widget<Message, Theme, Renderer> for KeyboardScroll<'_, Message> {
         let Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = event else {
             return;
         };
-        if !tree.state.downcast_ref::<State>().focused || shell.is_event_captured() {
+        if shell.is_event_captured() {
             return;
         }
         let Some(motion) = Motion::of(key, *modifiers) else {
             return;
         };
+        let mut find = FindInside::default();
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, &mut find);
+        let scrolls = match find.inside {
+            Inside::Nothing => tree.state.downcast_ref::<State>().focused,
+            // Of the keys that scroll only Space is a character.
+            Inside::Control => matches!(key, keyboard::Key::Named(_)),
+            Inside::Field => false,
+        };
+        if !scrolls {
+            return;
+        }
         let mut scroll = Scroll {
             motion,
             met: false,
@@ -477,5 +558,87 @@ mod tests {
 
         send(click, Point::new(50.0, 150.0));
         assert_eq!(send(press(Named::PageDown), inside), (false, 0.0));
+    }
+
+    /// Tab takes the keyboard from the document to what is in it. A link or a
+    /// button there has no use for the keys that scroll, besides Space, and a
+    /// field has for all of them.
+    #[test]
+    fn the_keys_a_control_inside_leaves_scroll_and_a_fields_do_not() {
+        use cosmic::iced::advanced::{clipboard, widget::operation::focusable};
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use std::cell::Cell;
+
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let seen = Cell::new(None);
+        let content: Element<'_, ()> = cosmic::widget::column::with_children(vec![
+            cosmic::widget::button::text("Open")
+                .id(Id::new("control"))
+                .on_press(())
+                .into(),
+            crate::ui_controls::field::text("Name", "a name")
+                .id(Id::new("field"))
+                .on_input(|_| ())
+                .into(),
+        ])
+        .into();
+        let mut ui = UserInterface::build(
+            crate::interaction::track_scroll_y(
+                keyboard_scroll(
+                    cosmic::widget::scrollable(cosmic::widget::container(content).height(1000))
+                        .height(100),
+                    Id::new("document"),
+                ),
+                &seen,
+            ),
+            Size::new(200.0, 100.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        // Where the document is scrolled to once `key` is pressed with the
+        // keyboard on `focused`.
+        let mut scrolled = |focused: &'static str, key: Key| {
+            ui.operate(&renderer, &mut focusable::focus::<()>(Id::new(focused)));
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                &[Event::Keyboard(keyboard::Event::KeyPressed {
+                    modified_key: key.clone(),
+                    key,
+                    physical_key: keyboard::key::Physical::Unidentified(
+                        keyboard::key::NativeCode::Unidentified,
+                    ),
+                    location: keyboard::Location::Standard,
+                    modifiers: Modifiers::empty(),
+                    text: None,
+                    repeat: false,
+                })],
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            assert!(messages.is_empty(), "scrolling presses nothing");
+            seen.get().unwrap_or(0.0)
+        };
+        let page = 100.0 - LINE_STEP;
+        let mut at = 0.0;
+        for (key, offset) in [
+            (Named::ArrowDown, LINE_STEP),
+            (Named::ArrowUp, 0.0),
+            (Named::PageDown, page),
+            (Named::PageUp, 0.0),
+            (Named::End, 900.0),
+            (Named::Home, 0.0),
+        ] {
+            let key = Key::Named(key);
+            for elsewhere in ["another pane's", "field"] {
+                assert_eq!(scrolled(elsewhere, key.clone()), at, "{elsewhere}: {key:?}");
+            }
+            assert_eq!(scrolled("control", key.clone()), offset, "{key:?}");
+            at = offset;
+        }
+        let space = Key::Character(" ".into());
+        assert_eq!(scrolled("control", space.clone()), 0.0);
+        assert_eq!(scrolled("document", space), page);
     }
 }
