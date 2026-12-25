@@ -1509,7 +1509,59 @@ fn a_wait_on_a_duplicate_goes_on_under_the_entry_that_was_kept() {
     });
 }
 
-/// It has no other account to go on under, and nothing starts on its own.
+/// The entry that was kept is out as well, so nothing is gained by going there.
+#[test]
+fn a_wait_on_a_duplicate_lasts_until_the_kept_entry_has_room() {
+    if isolated("host::agent_execution::continuation::tests::a_wait_on_a_duplicate_lasts_until_the_kept_entry_has_room").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    chat.archive_duplicate();
+    let kept = &chat.accounts.other;
+    chat.accounts
+        .reported(kept, UsageStatus::Limited, 1.0, 0.0, now() + 1);
+    chat.look_now();
+    chat.look_now();
+    assert_eq!(chat.running(), []);
+    assert_eq!(chat.plan(None), Some(LimitWaitState::Waiting));
+    chat.accounts
+        .reported(kept, UsageStatus::Ok, 0.05, 0.0, now() + 2);
+    chat.look_now();
+    eventually("the conversation being asked to go on", || {
+        chat.scan();
+        chat.prompts().len() == 2
+    });
+    chat.assert_moved();
+}
+
+/// The person listed its account again before it had room.
+#[test]
+fn a_wait_goes_on_where_it_is_once_its_account_is_restored() {
+    if isolated("host::agent_execution::continuation::tests::a_wait_goes_on_where_it_is_once_its_account_is_restored").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    let own = chat.accounts.default.registry_key().unwrap();
+    let kept = &chat.accounts.other;
+    chat.archive_duplicate();
+    chat.accounts
+        .reported(kept, UsageStatus::Limited, 1.0, 0.0, now() + 1);
+    chat.look_now();
+    chat.look_now();
+    let login = crate::account::Identity {
+        email: Some(format!("{own}@example.invalid")),
+        ..Default::default()
+    };
+    chat.accounts.edit(|registry| {
+        assert!(registry.unarchive(own));
+        assert!(registry.adopt_identity(own, &login));
+    });
+    chat.account_is_back();
+    chat.assert_goes_on_where_it_is();
+}
+
+/// It has no other account to go on under, and nothing starts on its own. Its
+/// row says that it doesn't go on.
 #[test]
 fn a_wait_on_a_removed_account_ends_where_no_other_is_allowed() {
     if isolated("host::agent_execution::continuation::tests::a_wait_on_a_removed_account_ends_where_no_other_is_allowed").is_some() {
@@ -1522,7 +1574,7 @@ fn a_wait_on_a_removed_account_ends_where_no_other_is_allowed() {
     chat.look_now();
     eventually("the wait ending", || {
         chat.scan();
-        chat.wait().is_none()
+        chat.plan(None) == Some(LimitWaitState::Ended)
     });
     assert_eq!(chat.running(), []);
     assert_eq!(chat.prompts().len(), 1);
@@ -5027,13 +5079,144 @@ fn an_agents_run_ends_where_its_only_account_was_removed() {
     agent.chat.scan();
     let ended = run_ended(&agent.chat.host, run);
     assert_eq!(ended.state, RunState::Failed, "{ended:?}");
-    assert_eq!(ended.result.diagnostic.as_deref(), Some(ACCOUNT_REMOVED));
+    assert_eq!(ended.result.diagnostic.as_deref(), Some(ACCOUNT_ARCHIVED));
     eventually("the wait ending", || {
         agent.chat.scan();
         agent.chat.wait().is_none()
     });
     assert_eq!(agent.chat.running(), []);
     assert_eq!(agent.chat.prompts().len(), 2);
+}
+
+/// Removing a linked account leaves nothing of it in the list. Its home is still
+/// there, and nothing starts in it.
+#[test]
+fn an_agents_run_ends_where_its_linked_account_was_removed() {
+    if isolated("host::agent_execution::continuation::tests::an_agents_run_ends_where_its_linked_account_was_removed").is_some() {
+        return;
+    }
+    let mut linked = None;
+    let mut agent = LimitedAgent::new(|accounts, request| {
+        let account = accounts.link(&accounts.default);
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.account = Some(account.id());
+        linked = account.registry_key();
+    });
+    let linked = linked.unwrap();
+    let run = agent.waiting_run();
+    agent.chat.reboot();
+    agent.chat.scan();
+    assert!(agent.is_held(run));
+    let starts = agent.chat.starts(&agent.chat.accounts.default);
+    agent.chat.accounts.edit(|registry| {
+        assert!(registry.unregister(linked).is_some());
+    });
+    agent.chat.look_now();
+    agent.chat.scan();
+    let ended = run_ended(&agent.chat.host, run);
+    assert_eq!(ended.state, RunState::Failed, "{ended:?}");
+    assert_eq!(ended.result.diagnostic.as_deref(), Some(ACCOUNT_GONE));
+    assert_eq!(agent.chat.running(), []);
+    assert_eq!(agent.chat.starts(&agent.chat.accounts.default), starts);
+    assert_eq!(agent.chat.prompts().len(), 2);
+}
+
+/// Removing the account clears the project's choice, which is no leave to use
+/// any other.
+#[test]
+fn an_agents_run_ends_where_its_projects_account_was_removed() {
+    if isolated("host::agent_execution::continuation::tests::an_agents_run_ends_where_its_projects_account_was_removed").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|_, _| {});
+    let project = agent.chat.root.join("project");
+    let accounts = &agent.chat.accounts;
+    accounts.edit(|registry| registry.set_project_default(&project, &accounts.default));
+    let run = agent.waiting_run();
+    assert!(agent.chat.wait().unwrap().project_chose);
+    agent.chat.reboot();
+    agent.chat.scan();
+    agent.remove_account();
+    agent.chat.look_now();
+    agent.chat.scan();
+    let ended = run_ended(&agent.chat.host, run);
+    assert_eq!(ended.state, RunState::Failed, "{ended:?}");
+    assert_eq!(ended.result.diagnostic.as_deref(), Some(ACCOUNT_ARCHIVED));
+    assert_eq!(agent.chat.running(), []);
+    assert_eq!(agent.chat.starts(&agent.chat.accounts.other), 0);
+}
+
+/// An account archived as a duplicate that nothing listed has the login of. No
+/// one can sign in to it, and its run may use no other.
+#[test]
+fn an_agents_run_ends_where_nobody_can_sign_in_to_its_duplicate() {
+    if isolated("host::agent_execution::continuation::tests::an_agents_run_ends_where_nobody_can_sign_in_to_its_duplicate").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|accounts, request| {
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.account = Some(accounts.default.id());
+    });
+    let run = agent.waiting_run();
+    agent.chat.reboot();
+    agent.chat.scan();
+    agent.chat.change_wait(|wait| {
+        wait.automation = Some(AutomationWait {
+            cause: Cause::SignIn,
+            again_ms: None,
+        });
+    });
+    let accounts = &agent.chat.accounts;
+    let own = accounts.default.registry_key().unwrap();
+    accounts.edit(|registry| assert!(registry.archive_duplicate(own, &accounts.other)));
+    agent.chat.look_now();
+    agent.chat.scan();
+    let ended = run_ended(&agent.chat.host, run);
+    assert_eq!(ended.state, RunState::Failed, "{ended:?}");
+    assert_eq!(ended.result.diagnostic.as_deref(), Some(ACCOUNT_ARCHIVED));
+    assert_eq!(agent.chat.running(), []);
+}
+
+/// It waited for a sign-in, which can't come any more, and now waits for the
+/// usage of the accounts it may still use.
+#[test]
+fn a_run_whose_account_was_removed_waits_for_the_others() {
+    if isolated("host::agent_execution::continuation::tests::a_run_whose_account_was_removed_waits_for_the_others").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|accounts, _| {
+        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+    });
+    let run = agent.waiting_run();
+    agent.chat.reboot();
+    agent.chat.scan();
+    agent.chat.change_wait(|wait| {
+        wait.automation = Some(AutomationWait {
+            cause: Cause::SignIn,
+            again_ms: None,
+        });
+        // As where nothing said when anything is back.
+        let waits = wait.waits_for.as_mut().unwrap();
+        (waits.own, waits.account, waits.until_ms) = (true, wait.on.clone(), None);
+    });
+    agent.remove_account();
+    agent.chat.look_now();
+    eventually("it waiting for the others", || {
+        agent.chat.scan();
+        let wait = agent.chat.wait().unwrap();
+        wait.automation
+            .is_some_and(|wait| wait.cause == Cause::Usage)
+    });
+    let waits = agent.chat.wait().unwrap().waits_for.unwrap();
+    assert!(!waits.own, "{waits:?}");
+    assert_eq!(waits.account, Some(agent.chat.accounts.other.id()));
+    assert!(waits.until_ms.is_some_and(|until| until > now()));
+    assert!(agent.is_held(run));
+    assert_eq!(agent.chat.running(), []);
 }
 
 /// Taking back the prompt that carries a run on, as a Stop does while its

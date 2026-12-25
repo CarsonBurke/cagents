@@ -107,6 +107,11 @@ pub(in crate::host) struct LimitWait {
     pub mode_chosen: bool,
     /// The agent's run that goes on with it.
     pub run: Option<RunId>,
+    /// Whether its project chose that account, while the account was last
+    /// listed. Removing the account clears that choice, and work held to it
+    /// goes to no other by itself. An older daemon didn't save this.
+    #[serde(default)]
+    pub project_chose: bool,
     /// None until a look found no account with room. Until then the
     /// conversation is about to go on, and nobody is told that it waits.
     pub waits_for: Option<WaitsFor>,
@@ -176,6 +181,7 @@ impl LimitWait {
             kept,
             mode_chosen: false,
             run,
+            project_chose: false,
             waits_for: None,
             automation: None,
             unsaid: None,

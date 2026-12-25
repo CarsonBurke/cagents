@@ -1378,18 +1378,33 @@ fn sooner_than_known(
     let accounts = AccountSelection::current(host)?.unattended(wait.run.is_some());
     let model = super::super::settings::normalize_recorded_model(provider, wait.kept.model.clone());
     let (model, effort) = (model.as_deref(), wait.kept.reasoning.as_deref());
+    if !original
+        && let Some(on) = &wait.on
+        && accounts.is_gone(provider, on)
+    {
+        // Nothing is left of it to wait for.
+        return Ok(true);
+    }
+    if let Some(chosen) = wait.chosen_by_project(host, &accounts)?
+        && chosen != wait.project_chose
+    {
+        // Saved with what it waits for.
+        return Ok(true);
+    }
     let own = wait.own(&accounts);
+    let closed_off = own.as_ref().is_some_and(|own| {
+        accounts.is_removed(own) || !original && wait.is_stranded(&accounts, own, model, effort)
+    });
     let kept = own
         .as_ref()
         .filter(|_| !original)
         .and_then(|own| accounts.kept_for(own));
     let own = kept.or(own);
-    let removed = own.as_ref().is_some_and(|own| accounts.is_removed(own));
-    if removed && (waits.own || waits.account == wait.on) {
+    if closed_off && (waits.own || waits.account == wait.on) {
         // It was to go on there, and now goes elsewhere or ends.
         return Ok(true);
     }
-    if let Some(own) = own.as_ref().filter(|_| !removed)
+    if let Some(own) = own.as_ref().filter(|_| !closed_off)
         && (wait.unsaid_on(Some(&own.id())).is_some() && accounts.may_take(own, model, effort)
             || wait
                 .passed(&accounts, Some(own), model, effort)

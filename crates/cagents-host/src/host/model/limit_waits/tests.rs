@@ -112,6 +112,21 @@ fn a_wait_keeps_what_its_move_is_to_say() {
     assert_eq!(saved.unsaid_on(Some(&elsewhere)), None);
     assert_eq!(saved.unsaid_on(None), None);
 
+    // Fields it has gained since count as "no" where they are missing.
+    let mut earlier = serde_json::to_value(&wait).unwrap();
+    assert!(
+        earlier
+            .as_object_mut()
+            .unwrap()
+            .remove("project_chose")
+            .is_some()
+    );
+    let moved = earlier["unsaid"]["moved"].as_object_mut().unwrap();
+    assert!(moved.remove("archived").is_some());
+    let earlier: LimitWait = serde_json::from_value(earlier).unwrap();
+    assert!(!earlier.project_chose);
+    assert_eq!(earlier.unsaid, wait.unsaid);
+
     let mut earlier = serde_json::to_value(&wait).unwrap();
     assert!(earlier.as_object_mut().unwrap().remove("unsaid").is_some());
     let earlier: LimitWait = serde_json::from_value(earlier).unwrap();

@@ -74,9 +74,11 @@ pub(in crate::host) use automation::{Routed, route};
 use waits::{After, Begin, Followed};
 pub(in crate::host) use waits::{choosing_mode, plan, settings_chosen, waits_for_usage};
 
-/// What a run says that was to go on under an account that is gone.
-const ACCOUNT_REMOVED: &str =
-    "Its account was archived while it waited to go on, and it may use no other";
+/// What a run says that was to go on under an account the person archived.
+const ACCOUNT_ARCHIVED: &str = "Its account was archived, and it couldn't go on under another. Restore the account or choose another one.";
+/// As [`ACCOUNT_ARCHIVED`], where nothing is left of the account to restore.
+const ACCOUNT_GONE: &str =
+    "Its account was removed, so it can't go on by itself. Choose another account for it.";
 /// How old a stop may be and still be carried on where nobody was told that
 /// it will be. After longer, starting work again by itself would surprise the
 /// person more than it helps them.
@@ -1344,8 +1346,8 @@ enum Go {
         /// there all the same.
         removed: bool,
     },
-    /// Its account was removed, and it may use no other.
-    Ends,
+    /// Nowhere any more, for the reason given.
+    Ends(&'static str),
 }
 
 impl Kept {
@@ -1501,19 +1503,22 @@ impl<'a> Attempt<'a> {
             return Outcome::after(After::Over);
         }
         let go = match go {
-            Go::Ends => {
-                tracing::info!(%chat, "a limited conversation ends: its account was removed and it may use no other");
-                if let Some(run) = self.wait.run {
-                    change(self.host, run, |registry| {
-                        registry.end_held_run(run, Some(ACCOUNT_REMOVED), now())
-                    });
-                }
+            Go::Ends(why) => {
+                tracing::info!(%chat, why, "a limited conversation can't go on by itself any more");
+                let Some(run) = self.wait.run else {
+                    // Its row says so.
+                    return Outcome::after(After::Stays);
+                };
+                change(self.host, run, |registry| {
+                    registry.end_held_run(run, Some(why), now())
+                });
                 return Outcome::after(After::Over);
             }
             Go::Nowhere { waits_for, removed } => {
                 self.wait.waits_for = Some(waits_for);
                 if removed || !self.begin.pressed {
-                    return match self.note_cause().and_then(|()| self.save()) {
+                    let noted = self.note_choice().and_then(|()| self.note_cause());
+                    return match noted.and_then(|()| self.save()) {
                         Ok(true) => {
                             self.say();
                             Outcome::after(After::Waits)
@@ -1555,7 +1560,7 @@ impl<'a> Attempt<'a> {
         self.shows_automation();
         match go {
             Go::Elsewhere(choice) => self.move_to(&source, Some(&original), choice, &kept),
-            Go::Here | Go::Nowhere { .. } | Go::Ends => {
+            Go::Here | Go::Nowhere { .. } | Go::Ends(_) => {
                 // One opened again since the computer restarted has none.
                 consoles::open(self.host, source.id, self.wait.run);
                 self.ask_here(&source, &kept)
@@ -1573,7 +1578,7 @@ impl<'a> Attempt<'a> {
     /// Its account can have been archived while it had no process. Where that
     /// was as a duplicate, the entry kept for the same login takes its place,
     /// once a current reading proves that login. Where it was removed, only the
-    /// others count.
+    /// others count, and none does where its project had chosen that one.
     fn choose(
         &self,
         source: &chat::Session,
@@ -1608,7 +1613,16 @@ impl<'a> Attempt<'a> {
                     .as_ref()
                     .and_then(|on| accounts.known_account(provider, on)),
             };
+            let runs = handle.is_some_and(|handle| !handle.provider_parked());
+            if let Some(on) = self.wait.on.as_ref().filter(|_| !runs)
+                && accounts.is_gone(provider, on)
+            {
+                return Ok(Go::Ends(ACCOUNT_GONE));
+            }
             let removed = handle.is_none() && on.as_ref().is_some_and(|on| accounts.is_removed(on));
+            if removed && self.wait.project_chose && reach == Reach::Anywhere {
+                return Ok(Go::Ends(ACCOUNT_ARCHIVED));
+            }
             let duplicate = on.as_ref().filter(|_| !self.begin.original);
             let entry = duplicate.and_then(|on| accounts.entry_for(on));
             let kept_entry = duplicate.and_then(|on| accounts.kept_for(on));
@@ -1644,8 +1658,11 @@ impl<'a> Attempt<'a> {
             // One under an account cagents doesn't know has nothing to move
             // away from.
             let own = others.is_empty();
-            if removed && own {
-                return Ok(Go::Ends);
+            // Neither usage nor a sign-in brings its own account back.
+            let closed_off = removed
+                || duplicate.is_some_and(|on| self.wait.is_stranded(&accounts, on, model, effort));
+            if closed_off && own {
+                return Ok(Go::Ends(ACCOUNT_ARCHIVED));
             }
             let limit = self.begin.limit.as_ref();
             let automation = self.wait.automation;
@@ -1658,7 +1675,7 @@ impl<'a> Attempt<'a> {
                         .map(|at| at.saturating_mul(1000))
                 })
                 .or_else(|| accounts.back(current.as_ref()?, model, effort))
-                .filter(|at| !removed && *at > accounts.now());
+                .filter(|at| !closed_off && *at > accounts.now());
             let mut left = with_registry(self.host, |registry| {
                 registry.accounts_left(self.wait.lineage, accounts.now())
             })?;
@@ -1690,7 +1707,7 @@ impl<'a> Attempt<'a> {
                         .map(str::to_owned),
                     left: automation.map_or(Cause::Usage, |automation| automation.cause),
                     back_ms: own_back,
-                    archived: removed,
+                    archived: closed_off,
                 };
                 let old = account
                     .cache_key()
@@ -1724,7 +1741,7 @@ impl<'a> Attempt<'a> {
                 let here = entry
                     .as_ref()
                     .or(current.as_ref())
-                    .filter(|_| !removed && (self.begin.reread || own_back.is_none()))
+                    .filter(|_| !closed_off && (self.begin.reread || own_back.is_none()))
                     .and_then(|here| match automation {
                         Some(automation) if automation.cause == Cause::SignIn => {
                             accounts.prepare_login_refresh(self.host, here, self.wait.stopped_ms)
@@ -1809,8 +1826,9 @@ impl<'a> Attempt<'a> {
     /// conversation has. That login has room, so nothing else is asked of it.
     fn onto_kept(&self, accounts: &AccountSelection, on: &Account, entry: Account) -> Choice {
         let automation = self.wait.automation;
+        let to = accounts.label(&entry).unwrap_or("the account you kept");
         let moved = Moved {
-            to: accounts.label(&entry).map(str::to_owned),
+            to: Some(to.to_owned()),
             from: accounts.label(on).map(str::to_owned),
             left: automation.map_or(Cause::Usage, |automation| automation.cause),
             back_ms: None,
@@ -1885,7 +1903,7 @@ impl<'a> Attempt<'a> {
                 from: accounts.label(current).map(str::to_owned),
                 left: pick.left,
                 back_ms: back,
-                archived: false,
+                archived: accounts.is_archived(current),
             };
             let reservation = routing.reserve(
                 &account,

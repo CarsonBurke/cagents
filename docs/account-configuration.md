@@ -371,7 +371,10 @@ archived it as a duplicate, the chat goes on under the entry you kept, since
 that is the same login, even if you had chosen the account for it. If you
 removed the account, the chat goes on under another account it may use and says
 that the old one was archived. Where it may use no other, it stops waiting, and
-an agent's or automation's run fails and says why.
+an agent's or automation's run fails and says why. It also stops where you
+removed a linked account, or the one you had chosen for its project, unless you
+have chosen another for the project since. An automation that names the removed
+account starts no more runs until you choose another account for it.
 
 An agent's run goes on the same way and stays the same run, so whoever waits
 for it gets its real result, hours later if need be. It fails with the limit

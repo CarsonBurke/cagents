@@ -374,6 +374,35 @@ impl LimitWait {
         Some(kept.unwrap_or(own))
     }
 
+    /// Whether its project chose the account it has. `None` where that isn't
+    /// listed any more, which cleared the choice.
+    pub(super) fn chosen_by_project(
+        &self,
+        host: &SharedHost,
+        accounts: &AccountSelection,
+    ) -> Result<Option<bool>, String> {
+        self.own(accounts)
+            .filter(|own| !accounts.is_archived(own))
+            .map(|own| accounts.chosen_by_project(host, &self.session, &own))
+            .transpose()
+    }
+
+    /// Whether an automation's run waits for a sign-in to `own` that can't
+    /// come: that was archived as a duplicate, and nothing else here has its
+    /// login.
+    pub(super) fn is_stranded(
+        &self,
+        accounts: &AccountSelection,
+        own: &Account,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> bool {
+        self.automation.is_some_and(|automation| {
+            automation.cause == Cause::SignIn
+                || accounts.stops(own, model, effort) == Some(Cause::SignIn)
+        }) && accounts.lacks_entry(own)
+    }
+
     /// Whether what stopped an automation's run on `own` has passed. `None`
     /// where the usage of that account decides, as for any conversation.
     pub(super) fn passed(
@@ -509,15 +538,18 @@ impl Attempt<'_> {
             provider,
             self.wait.kept.model.clone(),
         );
+        let (model, effort) = (model.as_deref(), self.wait.kept.reasoning.as_deref());
         let stops = self
             .wait
             .stands_on(&accounts, self.begin.original)
             .and_then(|own| {
-                if accounts.is_removed(&own) {
+                if accounts.is_removed(&own)
+                    || !self.begin.original && self.wait.is_stranded(&accounts, &own, model, effort)
+                {
                     // It waits for the usage of the others now, not for a sign-in.
                     return Some(Cause::Usage);
                 }
-                accounts.stops(&own, model.as_deref(), self.wait.kept.reasoning.as_deref())
+                accounts.stops(&own, model, effort)
             });
         if let Some(cause) = stops
             && cause != automation.cause
@@ -526,6 +558,16 @@ impl Attempt<'_> {
                 cause,
                 again_ms: None,
             });
+        }
+        Ok(())
+    }
+
+    /// Notes whether the project of the conversation chose the account it has,
+    /// for once that is removed.
+    pub(super) fn note_choice(&mut self) -> Result<(), String> {
+        let accounts = AccountSelection::installation()?;
+        if let Some(chosen) = self.wait.chosen_by_project(self.host, &accounts)? {
+            self.wait.project_chose = chosen;
         }
         Ok(())
     }

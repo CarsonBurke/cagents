@@ -693,17 +693,6 @@ pub(in crate::host) fn reach(host: &SharedHost, chat: &chat::Session) -> Result<
     ))
 }
 
-/// Whether the project of the conversation `chat` chose `account`.
-pub(in crate::host) fn project_chose(
-    host: &SharedHost,
-    chat: &chat::Session,
-    account: &Account,
-) -> Result<bool, String> {
-    let (repository, _) = placed(host, chat)?;
-    let registry = AccountSelection::installation()?.registry;
-    Ok(repository.is_some_and(|repository| registry.is_project_default(&repository, account)))
-}
-
 /// The listed account the conversation `chat` runs on.
 pub(in crate::host) fn running_account(host: &SharedHost, chat: &chat::Session) -> Option<Account> {
     AccountSelection::installation().ok()?.running(host, chat)
@@ -774,6 +763,18 @@ impl AccountSelection {
         let (provider, handle) = host.chat_presentation().provider_and_handle(chat.id)?;
         super::account_info::Candidates::new(self.registry.all_accounts(self.homes.as_ref()))
             .select_running(provider, &handle)
+    }
+
+    /// Whether the project of the conversation `chat` chose `account`.
+    pub(in crate::host) fn chosen_by_project(
+        &self,
+        host: &SharedHost,
+        chat: &chat::Session,
+        account: &Account,
+    ) -> Result<bool, String> {
+        let (repository, _) = placed(host, chat)?;
+        Ok(repository
+            .is_some_and(|repository| self.registry.is_project_default(&repository, account)))
     }
 
     /// Where new work of `spec` that would start on `account` can go instead,
