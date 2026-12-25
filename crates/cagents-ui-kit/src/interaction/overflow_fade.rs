@@ -33,6 +33,8 @@ pub(super) struct OverflowFade<'a, Message> {
     pub(super) headers: bool,
     /// Trailing-edge scrollbar gutter left unfaded along the cross axis.
     pub(super) rail: f32,
+    /// Corner radii kept clear inside rounded frames.
+    pub(super) radius: cosmic::iced::border::Radius,
 }
 
 /// How far the fade reaches at the start and the end of the strip.
@@ -350,7 +352,17 @@ impl<Message> Widget<Message, Theme, Renderer> for OverflowFade<'_, Message> {
                         height,
                         ..bounds
                     };
-                    fill_overflow_fade(renderer, fade, Edge::Left, color);
+                    fill_overflow_fade_rounded(
+                        renderer,
+                        fade,
+                        Edge::Left,
+                        color,
+                        cosmic::iced::border::Radius {
+                            top_left: self.radius.top_left,
+                            bottom_left: self.radius.bottom_left,
+                            ..cosmic::iced::border::Radius::from(0.0)
+                        },
+                    );
                 }
                 if state.end > 0.0 {
                     let width = state.end.min(bounds.width);
@@ -360,7 +372,17 @@ impl<Message> Widget<Message, Theme, Renderer> for OverflowFade<'_, Message> {
                         height,
                         ..bounds
                     };
-                    fill_overflow_fade(renderer, fade, Edge::Right, color);
+                    fill_overflow_fade_rounded(
+                        renderer,
+                        fade,
+                        Edge::Right,
+                        color,
+                        cosmic::iced::border::Radius {
+                            top_right: self.radius.top_right,
+                            bottom_right: self.radius.bottom_right,
+                            ..cosmic::iced::border::Radius::from(0.0)
+                        },
+                    );
                 }
             }
             Axis::Vertical => {
@@ -374,7 +396,17 @@ impl<Message> Widget<Message, Theme, Renderer> for OverflowFade<'_, Message> {
                         height: state.start.min(bounds.height),
                         ..bounds
                     };
-                    fill_overflow_fade(renderer, fade, Edge::Top, color);
+                    fill_overflow_fade_rounded(
+                        renderer,
+                        fade,
+                        Edge::Top,
+                        color,
+                        cosmic::iced::border::Radius {
+                            top_left: self.radius.top_left,
+                            top_right: self.radius.top_right,
+                            ..cosmic::iced::border::Radius::from(0.0)
+                        },
+                    );
                 }
                 if state.end > 0.0 {
                     let height = state.end.min(bounds.height);
@@ -384,7 +416,17 @@ impl<Message> Widget<Message, Theme, Renderer> for OverflowFade<'_, Message> {
                         height,
                         ..bounds
                     };
-                    fill_overflow_fade(renderer, fade, Edge::Bottom, color);
+                    fill_overflow_fade_rounded(
+                        renderer,
+                        fade,
+                        Edge::Bottom,
+                        color,
+                        cosmic::iced::border::Radius {
+                            bottom_left: self.radius.bottom_left,
+                            bottom_right: self.radius.bottom_right,
+                            ..cosmic::iced::border::Radius::from(0.0)
+                        },
+                    );
                 }
             }
         });
@@ -679,19 +721,49 @@ pub(super) fn fill_overflow_fade(
     edge: Edge,
     color: Color,
 ) {
-    let (bounds, angle, opaque) = overflow_fade_quad(fade, edge);
+    fill_overflow_fade_rounded(
+        renderer,
+        fade,
+        edge,
+        color,
+        cosmic::iced::border::Radius::from(0.0),
+    );
+}
+
+fn fill_overflow_fade_rounded(
+    renderer: &mut Renderer,
+    fade: Rectangle,
+    edge: Edge,
+    color: Color,
+    radius: cosmic::iced::border::Radius,
+) {
+    let has_radius = radius.top_left > 0.0
+        || radius.top_right > 0.0
+        || radius.bottom_right > 0.0
+        || radius.bottom_left > 0.0;
+    let (bounds, angle, opaque) = if has_radius {
+        // Keep rounded fades flush to `fade` so corner arcs stay aligned with
+        // the enclosing frame's inner border radius instead of poking past it.
+        let (_, angle, _) = overflow_fade_quad(fade, edge);
+        (fade, angle, 1.0)
+    } else {
+        overflow_fade_quad(fade, edge)
+    };
+    let mut gradient = Linear::new(angle).add_stop(0.0, Color { a: 0.0, ..color });
+    if opaque < 1.0 {
+        gradient = gradient.add_stop(opaque, color);
+    }
+    gradient = gradient.add_stop(1.0, color);
     renderer.fill_quad(
         renderer::Quad {
             bounds,
-            border: Border::default(),
+            border: Border {
+                radius,
+                ..Border::default()
+            },
             shadow: Shadow::default(),
             snap: true,
         },
-        Background::Gradient(Gradient::Linear(
-            Linear::new(angle)
-                .add_stop(0.0, Color { a: 0.0, ..color })
-                .add_stop(opaque, color)
-                .add_stop(1.0, color),
-        )),
+        Background::Gradient(Gradient::Linear(gradient)),
     );
 }

@@ -1015,7 +1015,6 @@ impl Runtime {
             None,
             again.map(|words| self.closing_schedule_control(words)),
         );
-        let mut controls = Vec::new();
         if let Some(item) = self.closing_answer().and_then(|answer_id| {
             self.snapshot
                 .items
@@ -1023,6 +1022,7 @@ impl Runtime {
                 .rev()
                 .find(|item| item.id == answer_id)
         }) {
+            let mut controls = Vec::new();
             let state = self.row_copy_state(item, None);
             let copy_action = if item.logical_copy_body().is_some()
                 && !self
