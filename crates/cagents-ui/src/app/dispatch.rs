@@ -480,9 +480,17 @@ impl Cagents {
             }
             Message::WorkspaceModelArrived(arrival) => {
                 let updates = arrival.drain(&self.workspace_model_rx);
+                // The daemon may have deleted finished worktrees unseen.
+                let told = if updates.iter().any(|update| {
+                    matches!(update, workspace_model_sync::ModelUpdate::ConnectedClosed { .. })
+                }) {
+                    worktree_restore::ask_finished_deletions()
+                } else {
+                    Task::none()
+                };
                 let (task, model_projection) = self.apply_workspace_model_updates(updates);
                 projection = model_projection;
-                task
+                Task::batch([task, told])
             }
             Message::TerminalStarted {
                 card,

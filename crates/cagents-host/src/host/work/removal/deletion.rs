@@ -530,7 +530,9 @@ pub(in crate::host) fn delete(
                 keeps_work = inspection.snapshot_keeps_work();
                 // One already taken holds this same content.
                 let saved = match content {
-                    Some(content) => Some(content.store(inspection.branch.as_deref(), &abandoned)),
+                    Some(content) => {
+                        Some(content.store(inspection.branch.as_deref(), &abandoned, false))
+                    }
                     None => (snapshot.is_none() && keeps_work)
                         .then(|| analysis::snapshot(&request, &confirmed.token, &[], cancellation)),
                 };

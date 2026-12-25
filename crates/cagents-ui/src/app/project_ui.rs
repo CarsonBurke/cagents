@@ -125,6 +125,7 @@ pub struct State {
     /// Where they saved what they held.
     pub(super) saved_work: Vec<worktree_restore::Deleted>,
     pub(super) restorable: worktree_restore::Offers,
+    pub(super) finished: worktree_restore::Finished,
     editors: Vec<crate::external_editor::Editor>,
     startup_protection: Option<u64>,
 }
@@ -852,6 +853,13 @@ impl Cagents {
             .any(|entry| entry.notice.key == Some(NoticeKey::DiskNearlyFull))
         {
             changed |= !std::mem::replace(&mut self.device_ui.disk_notice.seen, true);
+        }
+        for entry in self
+            .notices
+            .recent()
+            .filter(|entry| entry_id.is_none_or(|id| entry.id == id))
+        {
+            changed |= self.project_ui.finished.see(entry.notice.key.as_ref());
         }
         if changed && self.session.is_some() && !self.settings_write_blocked {
             return self.save_settings_task(false);

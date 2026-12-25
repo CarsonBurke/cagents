@@ -7,7 +7,7 @@ use crate::{
     },
     repository::{MAX_FILE_INVENTORY_OUTPUT_BYTES, WorktreeRecord, git_read},
     worktree_cleanup::WORKTREE_CHANGED,
-    worktree_content::{Blocker, SNAPSHOT_REFS, Snapshot},
+    worktree_content::{Blocker, FINISHED_REFS, SNAPSHOT_REFS, Snapshot},
 };
 use cagents_os::credentials::without_credentials;
 use std::{
@@ -155,6 +155,10 @@ pub struct Contents<'a> {
     pub untracked: Option<&'a str>,
     /// Commits that nothing else keeps.
     pub abandoned: &'a [String],
+    /// Whether the worktree goes because it is finished, which decides where
+    /// the ref lives. Such a record also says which worktree it is of, to tell
+    /// a deletion that was cut short from one that was undone.
+    pub finished: bool,
 }
 
 impl Contents<'_> {
@@ -186,16 +190,23 @@ impl Contents<'_> {
             .transpose()?;
         let mut parents = vec![self.head, index.as_str()];
         parents.extend(untracked.as_deref());
-        let message = format!(
+        let mut message = format!(
             "WIP on {subject}\n\nCagents-Worktree: {}\n",
             self.worktree.display()
         );
+        let mut refs = SNAPSHOT_REFS;
+        if self.finished {
+            refs = FINISHED_REFS;
+            if let Some(identity) = crate::project_location::worktree_identity(self.worktree) {
+                message.push_str(&format!("Cagents-Worktree-Id: {identity}\n"));
+            }
+        }
         let oid = commit(self.work, &parents, &message)?;
         let millis = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
-        let refname = format!("{SNAPSHOT_REFS}{millis}-{short}");
+        let refname = format!("{refs}{millis}-{short}");
         // An empty old value creates the ref only if it does not exist.
         let create = git_command(self.repository).args([
             "update-ref",
@@ -241,6 +252,7 @@ pub fn save_abandoned(
         work: &tree,
         untracked: None,
         abandoned,
+        finished: false,
     };
     contents.store(cancellation).map(Some)
 }

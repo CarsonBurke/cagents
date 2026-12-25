@@ -6,6 +6,9 @@ use super::*;
 use crate::device_service::WorktreeDeletionError as Unrestored;
 use crate::work::{Restore, Restored};
 
+mod finished;
+pub(super) use finished::{Deletions, Finished, ask_finished_deletions};
+
 /// A deleted worktree that can be made again with what it held.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Deleted {
@@ -36,6 +39,9 @@ pub enum Action {
         /// The worktrees that came back without the files setup copies.
         uncopied: Vec<PathBuf>,
     },
+    /// The finished worktrees the daemon deleted lately; `None` from one that
+    /// can't say.
+    Listed(Option<crate::work::FinishedListing>),
 }
 
 /// Makes each worktree again, in turn. Blocks.
@@ -255,6 +261,16 @@ impl Cagents {
                 let Some(deleted) = self.project_ui.restorable.remove(&offer) else {
                     return Task::none();
                 };
+                // It has been read, so it isn't said again after a restart.
+                let key = Some(NoticeKey::WorktreeRestore(offer));
+                let entry = self
+                    .notices
+                    .recent()
+                    .find(|entry| entry.notice.key == key)
+                    .map(|entry| entry.id);
+                let read =
+                    entry.map_or_else(Task::none, |entry| self.acknowledge_notices(Some(entry)));
+                self.project_ui.finished.hand_over(offer);
                 self.project_ui
                     .saved_work
                     .retain(|saved| !deleted.contains(saved));
@@ -270,7 +286,7 @@ impl Cagents {
                     NoticeKey::WorktreeRestore(offer),
                     format!("Restoring {}…", named(&deleted)),
                 ));
-                cosmic::task::future(async move {
+                let restore = cosmic::task::future(async move {
                     let asked = deleted.clone();
                     let (results, uncopied) = tokio::task::spawn_blocking(move || {
                         let results =
@@ -293,7 +309,14 @@ impl Cagents {
                         results,
                         uncopied,
                     })
-                })
+                });
+                Task::batch([read, restore])
+            }
+            Action::Listed(listed) => {
+                if let Some(listed) = listed {
+                    self.tell_finished_deletions(listed);
+                }
+                Task::none()
             }
             Action::Finished {
                 offer,

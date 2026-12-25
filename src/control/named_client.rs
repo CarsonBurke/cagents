@@ -179,6 +179,16 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + timeout)
     }
 
+    /// The finished worktrees the daemon deleted lately. `Ok(None)` from a
+    /// daemon that predates it.
+    pub fn finished_deletions(
+        &mut self,
+        request: crate::work::FinishedDeletions,
+        timeout: Duration,
+    ) -> Result<Option<crate::work::FinishedListing>, ControlError> {
+        self.request_named_until(request, Instant::now() + timeout)
+    }
+
     /// Makes a removed worktree again. `Ok(None)` from a daemon that predates
     /// it.
     pub fn restore_worktree(

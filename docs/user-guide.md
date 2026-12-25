@@ -1361,10 +1361,14 @@ A worktree goes only if all of this holds:
   worktree's own log is missing or incomplete, it stays. Git trims that log
   after 90 days by default, so an older worktree may stay for that reason
 
-Its branch always stays, so `git worktree add` brings the worktree back. Files
-in folders that tools recreate, such as `node_modules`, `build` or `dist`, are
-not kept. If a project's build folders keep its worktrees and you never put
-anything of your own there, set
+Its branch always stays. The app says once which worktrees went, also when it was
+closed at the time, and **Restore** in that notice brings them back. If more than
+10 went, bring back the ones you want with the commands below.
+`cagents work snapshots` lists each one too, and `cagents work restore` brings
+one back later. Files in folders that tools recreate, such as `node_modules`,
+`build` or `dist`, are not kept. A worktree you brought back isn't deleted again
+until something new is committed in it. If a project's build folders keep its
+worktrees and you never put anything of your own there, set
 [its list of such folders](configuration.md#merged-worktree-notices-and-ignored-files):
 the folders you list go by their name alone. Your list replaces the whole
 default one, so name `node_modules` and the others you want in it too.
@@ -1391,7 +1395,8 @@ deleted in the background, however many there are. If the daemon stops or the
 computer loses power before that begins, the worktree is put back whole. If it
 had begun, and what a snapshot keeps was already safely on the disk, the daemon
 deletes the rest. Either happens by itself the next time the daemon looks at the
-project.
+project. A finished worktree that was put back this way can still be deleted by
+itself later, and the snapshot taken of it stays.
 
 ### Restore what a removal kept
 
@@ -1413,7 +1418,8 @@ the `cagents work setup prepare` command that copies them again, as
 `cagents work restore` does. For a project on a device, run that command on the
 device; the result doesn't mention it.
 
-A snapshot is a stash-shaped commit under `refs/cagents/snapshots/`. To get the
+A snapshot is a stash-shaped commit under `refs/cagents/snapshots/`, or under
+`refs/cagents/finished/` if the worktree was deleted by itself. To get the
 work into another worktree of the project, run `git stash apply --index REF` there,
 on the device it was taken on. If it also keeps commits the worktree had moved
 away from, restoring says so, and `git log 'REF^2^@' --not HEAD` in the restored

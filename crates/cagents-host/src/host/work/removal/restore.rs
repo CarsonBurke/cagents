@@ -13,7 +13,7 @@ use crate::{
     repository::{ON_ANOTHER_DEVICE, RepositoryService, WorktreeRecord, worktree_locked},
     work::{Restore, Restored},
     worktree_cleanup::{Progress, underway},
-    worktree_content::{Blocker, Inspection, SNAPSHOT_REFS, Verdict},
+    worktree_content::{Blocker, FINISHED_REFS, Inspection, SNAPSHOT_REFS, Verdict},
 };
 
 use super::branch::{git_command, git_read_command};
@@ -38,12 +38,16 @@ const UNCHANGED: [&str; 6] = [
     "submodule.recurse=false",
 ];
 
+/// Goes before a command that reads a snapshot's trailers, which a person's
+/// configuration may have Git look for after another character.
+pub(super) const TRAILERS: [&str; 2] = ["-c", "trailer.separators=:"];
+
 /// What a snapshot says of the worktree it was taken from.
 #[derive(Debug, PartialEq, Eq)]
-struct Origin {
-    path: PathBuf,
-    branch: Option<String>,
-    head: String,
+pub(super) struct Origin {
+    pub(super) path: PathBuf,
+    pub(super) branch: Option<String>,
+    pub(super) head: String,
 }
 
 fn run(command: CommandSpec, cancellation: &CancellationToken) -> Result<String, String> {
@@ -73,7 +77,9 @@ fn read(
 
 /// Whether `name` is one a removal gives a snapshot: a time and a commit.
 fn names_snapshot(name: &str) -> bool {
-    name.strip_prefix(SNAPSHOT_REFS)
+    [SNAPSHOT_REFS, FINISHED_REFS]
+        .into_iter()
+        .find_map(|refs| name.strip_prefix(refs))
         .and_then(|name| name.split_once('-'))
         .is_some_and(|(time, commit)| {
             !time.is_empty()
@@ -96,6 +102,8 @@ fn origin(
     let shown = read(
         repository,
         &[
+            TRAILERS[0],
+            TRAILERS[1],
             "log",
             "--no-walk",
             "--no-patch",
@@ -112,7 +120,7 @@ fn origin(
         .ok_or_else(|| format!("{snapshot} doesn't say which worktree it was taken from"))
 }
 
-fn parse_origin(shown: &str) -> Option<Origin> {
+pub(super) fn parse_origin(shown: &str) -> Option<Origin> {
     let mut fields = shown.trim_end().split('\0');
     let head = fields.next()?.split(' ').next()?;
     // "WIP on <branch>: <commit>", where a branch name holds no colon.

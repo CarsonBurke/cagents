@@ -703,13 +703,33 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
     assert!(matches!(error, Stays::Lasting(_)));
     git(&fixture.repository, &["branch", "idea", &idea]);
 
+    let saved = || {
+        let refs = ["for-each-ref", SNAPSHOT_REFS, FINISHED_REFS];
+        git(&fixture.repository, &refs)
+    };
     // Nothing goes that isn't written down first.
     let state = crate::diagnostics::state_path().unwrap();
     let log = state.with_file_name("deleted-worktrees.log");
     assert!(!log.exists());
     std::fs::create_dir_all(&log).unwrap();
     stays(3, "can't be written down");
+    assert_eq!(saved(), "");
     std::fs::remove_dir(&log).unwrap();
+
+    // Refused once both the record and the log are written.
+    let lock = fixture.repository.join(".git/config.lock");
+    std::fs::write(&lock, "").unwrap();
+    stays(3, "Another Git operation");
+    assert_eq!(saved(), "");
+    std::fs::remove_file(&lock).unwrap();
+
+    // Where Git keeps no log, nothing shows what else was checked out there.
+    let commits = fixture.repository.join(".git/worktrees/landed/logs/HEAD");
+    let kept = std::fs::read(&commits).unwrap();
+    std::fs::remove_file(&commits).unwrap();
+    let error = stays(3, "can't be read");
+    assert!(matches!(error, Stays::Lasting(_)));
+    std::fs::write(&commits, kept).unwrap();
 
     let head = git(&landed, &["rev-parse", "HEAD"]);
     let removed = remove(3).unwrap();
@@ -721,7 +741,8 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
         )),
         "{log}"
     );
-    assert_eq!(log.lines().count(), 1);
+    // After the one that Git's lock stopped, and that it stayed.
+    assert_eq!(log.lines().count(), 3);
     assert_eq!(removed.deleted_branch, None);
     assert!(!landed.exists());
     assert!(!fixture.worktrees().contains(".worktrees/landed"));
@@ -729,6 +750,65 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
         &fixture.repository,
         &["rev-parse", "--verify", "refs/heads/landed"],
     );
+
+    // A project that can't be read hides no other.
+    let unreadable = root.join("other/repo");
+    std::fs::create_dir_all(&unreadable).unwrap();
+    agent_execution::registry(&fixture.host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .apply(&ModelEdit::OpenProject {
+            repository: unreadable.clone(),
+            name: "other".into(),
+            kind: ProjectKind::Git,
+        })
+        .unwrap();
+    let told = || {
+        handle
+            .finished_deletions(&fixture.host, &Scope::All)
+            .unwrap()
+    };
+    let snapshot = removed.snapshot.unwrap().refname;
+    let listing = told();
+    assert_eq!(listing.unread, [unreadable]);
+    let [deletion] = &listing.deletions[..] else {
+        panic!("unexpected {listing:?}");
+    };
+    assert_eq!(deletion.project, fixture.repository);
+    assert_eq!(deletion.path, landed);
+    assert_eq!(deletion.branch.as_deref(), Some("landed"));
+    assert_eq!(deletion.snapshot, snapshot);
+    assert!(snapshot.starts_with(FINISHED_REFS), "{snapshot}");
+    git(&fixture.repository, &["config", "trailer.separators", "="]);
+    // Listing every project would fail on the one that can't be read.
+    let scope = Scope::Project(fixture.repository.clone());
+    let Ok(Response::Snapshots(listed)) = fixture.process(Request::Snapshots { scope }) else {
+        panic!("no snapshot listing");
+    };
+    let [listed] = &listed[..] else {
+        panic!("unexpected {listed:?}");
+    };
+    assert_eq!(listed.refname, snapshot);
+    assert_eq!(listed.worktree.as_deref(), Some(landed.as_path()));
+
+    // Brought back, it is there to stay.
+    let request = crate::work::Restore {
+        project: fixture.repository.clone(),
+        snapshot,
+    };
+    let restored = restore::restore(&request, &CancellationToken::new()).unwrap();
+    assert_eq!(restored.path, landed);
+    assert_eq!(restored.branch.as_deref(), Some("landed"));
+    assert_eq!(git(&landed, &["status", "--porcelain"]), "");
+    // Nor does the unreadable project keep the records from being settled.
+    handle
+        .settle_finished(&fixture.host, &CancellationToken::new())
+        .unwrap();
+    assert!(saved().contains(FINISHED_REFS), "it was brought back");
+    assert_eq!(told().deletions, []);
+    fixture.refresh();
+    stays(3, "deleted before and is back");
 }
 
 #[cfg(target_os = "linux")] // Success requires the live checkout-process census.
@@ -991,6 +1071,7 @@ fn unsaved_work_is_kept_as_a_snapshot_before_its_worktree_goes() {
             &request,
             &reviewed,
             Keep::Snapshot,
+            false,
             true,
             &mut taken,
             &cancellation,

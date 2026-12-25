@@ -367,6 +367,12 @@ impl Operation for crate::work::Restore {
     type Reply = crate::work::Restored;
 }
 
+/// Lists the finished worktrees the daemon deleted lately, newest first.
+impl Operation for crate::work::FinishedDeletions {
+    const CAPABILITY: Capability = Capability::FinishedDeletions;
+    type Reply = crate::work::FinishedListing;
+}
+
 /// Recheck one reviewed conversation immediately before an update stops work.
 #[derive(Serialize, Deserialize)]
 pub struct UpdateInterruptionImpact {
@@ -5966,6 +5972,24 @@ mod tests {
             path: "/project/.worktrees/feature".into(),
             branch: Some("feature".into()),
             note: Some("moved".into()),
+        };
+        exchange_matches_its_recording(329, &request, &reply);
+    }
+
+    #[test]
+    fn finished_deletion_frames_match_the_recording() {
+        let request = crate::work::FinishedDeletions {
+            scope: crate::work::Scope::Project("/project".into()),
+        };
+        let reply = crate::work::FinishedListing {
+            deletions: vec![crate::work::FinishedDeletion {
+                project: "/project/.git".into(),
+                path: "/project/.worktrees/feature".into(),
+                branch: Some("feature".into()),
+                snapshot: "refs/cagents/finished/1-0123456789ab".into(),
+                at_unix_ms: 1,
+            }],
+            unread: vec!["/other/.git".into()],
         };
         exchange_matches_its_recording(329, &request, &reply);
     }

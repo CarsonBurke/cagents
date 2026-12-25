@@ -2481,6 +2481,20 @@ pub fn request_worktree_restore(
         .map_err(WorktreeDeletionError::after_asking)
 }
 
+/// The finished worktrees the computer this window shows deleted lately. `None`
+/// from a daemon that can't say.
+#[cfg(feature = "ui")]
+pub fn request_finished_deletions() -> Result<Option<crate::work::FinishedListing>, String> {
+    editor_client()?
+        .finished_deletions(
+            crate::work::FinishedDeletions {
+                scope: crate::work::Scope::All,
+            },
+            std::time::Duration::from_secs(30),
+        )
+        .map_err(reader_message)
+}
+
 /// Asks the selected device whether its worktree `name` under `root` can be
 /// removed without changing anything. Daemons that support bound confirmation
 /// return the inspected checkout and Git registration identity; older daemons

@@ -9,6 +9,7 @@ pub(in crate::host) mod deletion;
 mod generated;
 mod judgement;
 mod landing;
+pub(super) mod record;
 pub(in crate::host) mod restore;
 
 use std::path::{Path, PathBuf};
@@ -23,7 +24,7 @@ use crate::{
     repository::CancellationToken,
     work::{Item, Keep, Removal, RemovalPlan, Removed, SavedSnapshot, Scope},
     worktree_cleanup::{Survey, WRITTEN_MEANWHILE},
-    worktree_content::{self, Inspection, SNAPSHOT_REFS, Verdict},
+    worktree_content::{self, FINISHED_REFS, Inspection, SNAPSHOT_REFS, Verdict},
     worktree_deletion::Judgement,
 };
 
@@ -168,6 +169,8 @@ impl Handle {
         if !reservation.protects(target.checkout()) {
             return Err(CHANGED.into());
         }
+        // Nobody saw a plan, so what goes is always written down.
+        let record = matches!(care, Care::Unattended { .. });
         let mut snapshot = None;
         let mut checked = Err(CHANGED.into());
         let removed = remove_fenced(
@@ -188,6 +191,7 @@ impl Handle {
                         request,
                         &removal.token,
                         keep,
+                        record,
                         !removal.delete_branch,
                         &mut snapshot,
                         cancellation,
@@ -263,7 +267,8 @@ impl Handle {
         Ok(removed)
     }
 
-    /// Every snapshot in the projects `scope` covers, newest first.
+    /// Every snapshot in the projects `scope` covers, newest first, with those
+    /// that record a finished worktree.
     pub(super) fn snapshots(
         &self,
         host: &SharedHost,
@@ -274,10 +279,12 @@ impl Handle {
         for project in self.resolve(host, scope)? {
             let (repository, name) = (project.repository, project.name);
             let command = branch::git_read_command(&repository)
+                .args(restore::TRAILERS)
                 .args([
                     "for-each-ref",
                     "--format=%(refname)%00%(objectname)%00%(creatordate:unix)%00%(subject)%00%(trailers:key=Cagents-Worktree,valueonly,separator=%x00)",
                     SNAPSHOT_REFS,
+                    FINISHED_REFS,
                 ])
                 .output_limits(4 * 1024 * 1024, 64 * 1024);
             let output = crate::process::SystemProcessExecutor
@@ -402,24 +409,26 @@ impl Handle {
 /// `token`, saving its unsaved content in `taken` as it does when `keep` asks,
 /// unless this removal already has: a snapshot holds what `token` binds.
 /// Commits only the worktree's own log still reaches are saved too, unless
-/// they are to be discarded, since no plan names them.
+/// they are to be discarded, since no plan names them. The `record` of a
+/// finished worktree is a snapshot even if there is nothing to save.
 fn confirm_content(
     request: &worktree_content::Request,
     token: &str,
     keep: Keep,
+    record: bool,
     branch_stays: bool,
     taken: &mut Option<worktree_content::Snapshot>,
     cancellation: &CancellationToken,
 ) -> Result<(), ContentError> {
     if taken.is_none() && keep != Keep::Discard {
         let abandoned = abandoned_in(&request.path, branch_stays, cancellation)?;
-        if keep == Keep::Snapshot || !abandoned.is_empty() {
-            *taken = Some(analysis::snapshot(
-                request,
-                token,
-                &abandoned,
-                cancellation,
-            )?);
+        if record || keep == Keep::Snapshot || !abandoned.is_empty() {
+            let snapshot = if record {
+                analysis::snapshot_finished
+            } else {
+                analysis::snapshot
+            };
+            *taken = Some(snapshot(request, token, &abandoned, cancellation)?);
             return Ok(());
         }
     }

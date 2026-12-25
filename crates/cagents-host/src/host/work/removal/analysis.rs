@@ -86,6 +86,27 @@ pub(super) fn snapshot(
     abandoned: &[String],
     cancellation: &CancellationToken,
 ) -> Result<Snapshot, ContentError> {
+    save(request, token, abandoned, false, cancellation)
+}
+
+/// [`snapshot`] of a worktree that goes because it is finished, among the
+/// [`super::record`]s.
+pub(super) fn snapshot_finished(
+    request: &Request,
+    token: &str,
+    abandoned: &[String],
+    cancellation: &CancellationToken,
+) -> Result<Snapshot, ContentError> {
+    save(request, token, abandoned, true, cancellation)
+}
+
+fn save(
+    request: &Request,
+    token: &str,
+    abandoned: &[String],
+    finished: bool,
+    cancellation: &CancellationToken,
+) -> Result<Snapshot, ContentError> {
     let (inspection, content) = inspect_to_store(request, cancellation)?;
     if let Verdict::Blocked(blocker) = inspection.verdict {
         return Err(ContentError::Blocked(blocker));
@@ -94,7 +115,7 @@ pub(super) fn snapshot(
         return Err(ContentError::Changed);
     }
     let content = content.expect("an unblocked analysis has content");
-    content.store(inspection.branch.as_deref(), abandoned)
+    content.store(inspection.branch.as_deref(), abandoned, finished)
 }
 
 /// Where the trees' objects go. An inspection quarantines them; a snapshot
@@ -1516,11 +1537,13 @@ fn analyze_with(
 
 impl Content {
     /// Stores it with the commits in `abandoned`. Its trees are already in the
-    /// repository: a snapshot's analysis wrote no quarantine.
+    /// repository: a snapshot's analysis wrote no quarantine. `finished` is
+    /// [`Contents::finished`].
     pub(super) fn store(
         self,
         branch: Option<&str>,
         abandoned: &[String],
+        finished: bool,
     ) -> Result<Snapshot, ContentError> {
         let untracked = self.untracked_tree()?;
         let contents = Contents {
@@ -1532,6 +1555,7 @@ impl Content {
             work: &self.work,
             untracked: untracked.as_deref(),
             abandoned,
+            finished,
         };
         contents.store(&self.cancellation)
     }

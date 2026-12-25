@@ -6,9 +6,10 @@
 //! [`UNTOUCHED`]. Whatever is less certain stays, and so does anything a pane,
 //! a stopped agent or an automation would come back to. The removal itself is
 //! the one `cagents work rm --landed` makes, except that Git is not told to
-//! force it, and the branch always stays. So does a worktree that was ever on
-//! a commit nothing else holds. Each deletion is written down first, for a
-//! person to look up.
+//! force it, the branch always stays, and a snapshot [records](removal::record)
+//! what went. One that a person brought back from it stays, too, and so does a
+//! worktree that was ever on a commit nothing else holds. Each deletion is
+//! written down first, for a person to look up.
 //!
 //! The setting is read again before each deletion, so turning it off stops
 //! the next one.
@@ -194,14 +195,23 @@ impl Inner {
     }
 
     fn look(&self, host: &SharedHost, stayed: &mut Stayed) -> Result<(), String> {
-        let Some(managed) = allowed_in(host)? else {
+        let managed = allowed_in(host)?;
+        if managed.is_none() {
             stayed.clear();
+        }
+        if !is_open(host) {
             return Ok(());
-        };
+        }
         let Some(cancellation) = self.begin(host) else {
             return Ok(());
         };
         let Some(work) = host.services().work() else {
+            return Ok(());
+        };
+        // Also with the setting off, as it may have been turned off since. It
+        // deletes nothing.
+        work.settle_finished(host, &cancellation)?;
+        let Some(managed) = managed else {
             return Ok(());
         };
         let board = work.glance(host, &Scope::All)?;
@@ -257,11 +267,15 @@ impl Inner {
     }
 }
 
+/// Whether the daemon isn't about to stop or to be replaced.
+fn is_open(host: &SharedHost) -> bool {
+    crate::host::client::ensure_control_open(host).is_ok()
+        && !agent_execution::mailbox::refuses_for_update(host)
+}
+
 /// The directory setting for worktrees, if finished ones may be deleted now.
 fn allowed_in(host: &SharedHost) -> Result<Option<String>, String> {
-    if crate::host::client::ensure_control_open(host).is_err()
-        || agent_execution::mailbox::refuses_for_update(host)
-    {
+    if !is_open(host) {
         return Ok(None);
     }
     crate::instance::settings_path().map_or(Ok(None), |path| {
@@ -428,6 +442,9 @@ impl Handle {
         // Whatever runs in it may run for days, so this comes before anything
         // that reads all of the worktree.
         ensure_removable_now(host, path)?;
+        let head = item.head.as_ref().map(|head| head.oid.as_str());
+        removal::record::ensure_deletable(&card.project, path, head, cancellation)
+            .map_err(Stays::Lasting)?;
         let ensure_held = || history::ensure_held(path, cancellation);
         ensure_held().map_err(Stays::Lasting)?;
         let subject = self.subject_of(item)?;

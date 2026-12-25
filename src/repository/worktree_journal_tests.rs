@@ -928,6 +928,44 @@ fn a_creation_replaces_no_missing_worktree_whose_commits_are_on_no_branch() {
     assert!(admin.exists());
 }
 
+/// That one worktree could go must not be why another one can.
+#[test]
+fn the_record_of_a_finished_worktree_keeps_nothing_for_a_missing_one() {
+    let mut fixture = Fixture::new();
+    let mut left = String::new();
+    let (destination, admin) = missing_worktree(&mut fixture, |fixture, worktree| {
+        fixture.git(&["-C", worktree, "checkout", "--detach"]);
+        fixture.git(&["-C", worktree, "commit", "--allow-empty", "-m", "left"]);
+        left = fixture.git(&["-C", worktree, "rev-parse", "HEAD"]);
+    });
+    let record = format!("{}1-0123456789ab", crate::worktree_content::FINISHED_REFS);
+    fixture.git(&["update-ref", &record, &left]);
+    let error = fixture
+        .service
+        .resolve_worktree_request(
+            &input_at(&fixture, "foo", &destination),
+            &CancellationToken::new(),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("1 commit on no branch or tag"), "{error}");
+
+    // As if it had gone back to its branch, only its log names the commit.
+    fs::write(admin.join("HEAD"), "ref: refs/heads/foo\n").unwrap();
+    fixture.resolve(input_at(&fixture, "foo", &destination));
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    let snapshot = fixture.git(&[
+        "for-each-ref",
+        "--format=%(refname)",
+        "refs/cagents/snapshots/",
+    ]);
+    assert_eq!(
+        fixture.git(&["rev-parse", &format!("{snapshot}^2^2")]),
+        left
+    );
+}
+
 /// `rm -rf` of the folder that worktrees go in deletes them like any other.
 #[test]
 fn a_worktree_is_made_again_where_the_folder_it_was_in_is_deleted() {

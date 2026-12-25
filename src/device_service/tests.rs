@@ -1369,6 +1369,38 @@ fn a_device_removal_saves_commits_the_worktree_moved_away_from() {
     git_output(root, &["cat-file", "-e", &left]);
 }
 
+/// That one worktree could go must not be why another one can.
+#[test]
+fn a_device_removal_is_not_allowed_by_the_record_of_a_finished_worktree() {
+    use std::time::{Duration, Instant};
+    let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+        module_path!(),
+        "::a_device_removal_is_not_allowed_by_the_record_of_a_finished_worktree"
+    )) else {
+        return;
+    };
+    let directory = crate::repository::retained_managed_fixture_directory();
+    let root = &directory.path().canonicalize().unwrap();
+    let (checkout, left) = worktree_that_left_a_commit(root);
+    let record = format!("{}1-0123456789ab", crate::worktree_content::FINISHED_REFS);
+    git_output(root, &["update-ref", &record, &left]);
+
+    git_output(&checkout, &["checkout", "-q", "--detach", &left]);
+    let error = check_removable_worktree(root, &checkout).unwrap_err();
+    assert!(error.contains("1 commit on no branch or tag"), "{error}");
+
+    git_output(&checkout, &["checkout", "-q", "feature"]);
+    PreparedWorktreeRemoval::prepare(root.clone(), "feature")
+        .unwrap()
+        .remove(Instant::now() + Duration::from_secs(60), || Ok(()))
+        .unwrap();
+    let snapshots = snapshots_after_expiry(root);
+    assert_eq!(snapshots.len(), 1);
+    let saved = format!("{}^2^2", snapshots[0]);
+    let saved = git_output(root, &["rev-parse", &saved]);
+    assert_eq!(saved.trim_ascii_end(), left.as_bytes());
+}
+
 #[test]
 fn recreating_a_missing_worktree_saves_commits_it_moved_away_from() {
     let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
