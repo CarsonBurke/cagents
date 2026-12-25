@@ -116,9 +116,10 @@ pub fn update_in_progress() -> bool {
         .is_err()
 }
 
-/// A window's own answer that it can't take part in an update now, as
-/// something open in it would be lost. Unlike a window that can't be reached
-/// or doesn't answer, it is ready once the person deals with `reason`.
+/// A window's own answer that it can't take part in an update now: something
+/// open in it would be lost, it couldn't save itself, or it was no longer
+/// preparing. Unlike a window that can't be reached or doesn't answer, it
+/// goes on working and says why, in `reason`.
 #[derive(Debug, thiserror::Error)]
 #[error("window {slot} isn't ready: {reason}")]
 pub(crate) struct WindowRefusal {
