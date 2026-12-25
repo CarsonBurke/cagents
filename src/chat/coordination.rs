@@ -251,13 +251,14 @@ pub enum Act {
     },
     Agents,
     Status {
-        agent: String,
+        agents: Vec<String>,
     },
     Wait {
         agents: Vec<String>,
     },
+    /// What one agent asks, or what all of them do.
     Requests {
-        agent: String,
+        agent: Option<String>,
     },
     Answer {
         agent: String,
