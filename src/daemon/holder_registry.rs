@@ -930,6 +930,29 @@ fn observe_records(
     Ok(records)
 }
 
+/// The holders this boot's records under `runtime` name, of every kind and
+/// version. A record that can't be read is passed over: no daemon can adopt a
+/// session by it either.
+#[cfg(feature = "host")]
+pub(super) fn holders(runtime: &Path) -> io::Result<Vec<Process>> {
+    let boot = crate::daemon::read_boot_id()?;
+    let mut holders = Vec::new();
+    for kind in [Kind::Terminal, Kind::Native] {
+        let Some(entries) = observed_directory(&runtime.join(kind.directory_name()))? else {
+            continue;
+        };
+        for path in discovery_paths(entries) {
+            let Ok(record) = read(&path?) else {
+                continue;
+            };
+            if record.boot == boot {
+                holders.push(record.holder);
+            }
+        }
+    }
+    Ok(holders)
+}
+
 /// The running process that holds a record for this terminal, for a caller
 /// that holds no authority over the registry. Unlike discovery this creates and
 /// removes nothing. Holders don't carry the terminal's environment markers, so

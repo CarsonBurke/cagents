@@ -5,7 +5,10 @@
 //! members of their groups and sessions. It cannot recover a child that
 //! changed session and was orphaned before any observation. A watched root
 //! that never forked is the one case that can prove exact absence.
-use super::holder_registry::Process;
+use super::{
+    holder_registry::Process,
+    hosted_work::{HostedWork, Row},
+};
 use crate::{pinned_process::PinnedProcess, process::table};
 use std::{
     collections::BTreeMap,
@@ -33,6 +36,9 @@ pub struct Tracker {
     custody_marker: Option<Vec<u8>>,
     reaped_exit_event: bool,
     lost_coverage: bool,
+    /// Whether the last census could tell the daemon and the sessions it
+    /// hosts from this root's work, so that `tracked` holds none of them.
+    hosted_apart: bool,
 }
 
 impl Tracker {
@@ -139,6 +145,7 @@ impl Tracker {
             custody_marker,
             reaped_exit_event: false,
             lost_coverage: false,
+            hosted_apart: false,
         };
         tracker.watch(pid)?;
         Ok(tracker)
@@ -423,6 +430,7 @@ impl Tracker {
         include_marker: bool,
         settle: bool,
     ) -> (Vec<table::Record>, Option<io::Error>) {
+        self.hosted_apart = false;
         self.tracked
             .retain(|_, previous| match Process::read(previous.pid) {
                 Ok(current) => current == *previous,
@@ -481,6 +489,30 @@ impl Tracker {
             failure.get_or_insert_with(|| {
                 io::Error::new(io::ErrorKind::WouldBlock, "process changed during census")
             });
+        }
+        // A daemon this root's work started, and the sessions that daemon
+        // hosts, are nobody's descendants to stop. Read after the table: a
+        // session is registered before its command starts.
+        match HostedWork::read() {
+            Ok(hosted) => {
+                let table: Vec<_> = records
+                    .iter()
+                    .map(|record| Row {
+                        pid: record.bsd.pbsi_pid as i32,
+                        parent: record.bsd.pbsi_ppid as i32,
+                        group: record.bsd.pbsi_pgid as i32,
+                        session: record.session,
+                        start: record.start,
+                    })
+                    .collect();
+                let apart = hosted.apart(&table, [self_pid, self.root.pid]);
+                records.retain(|record| !apart.contains(&(record.bsd.pbsi_pid as i32)));
+                self.tracked.retain(|pid, _| !apart.contains(pid));
+                self.hosted_apart = true;
+            }
+            Err(error) => {
+                failure.get_or_insert(error);
+            }
         }
         let mut boundaries = self.tracked.clone();
         boundaries.insert(self.root.pid, self.root.clone());
@@ -595,10 +627,16 @@ impl Tracker {
         }
     }
 
-    /// Stop all still-observable exact descendants. Darwin's process pin
+    /// Stop all still-observable exact descendants, or none while the daemon
+    /// and the sessions it hosts can't be told from them. Darwin's process pin
     /// documents the residual check-to-signal interval for non-children.
     pub(crate) fn stop(&mut self) -> io::Result<bool> {
         let mut failure = self.census().err();
+        if !self.hosted_apart && !self.tracked.is_empty() {
+            return Err(failure.unwrap_or_else(|| {
+                io::Error::other("cannot tell the daemon from what a provider left")
+            }));
+        }
         let mut live = false;
         for process in self.tracked.values() {
             match PinnedProcess::open_started(process.pid as u32, process.start)

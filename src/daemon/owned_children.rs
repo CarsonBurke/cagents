@@ -13,6 +13,8 @@ use std::{
 pub enum DetachedWork {
     /// Stop everything the provider started. Forced kills and unattended
     /// executions do, and so does every close that has not decided otherwise.
+    /// The daemon, if a command started it, and the sessions it hosts are not
+    /// the provider's work, and run on.
     #[default]
     Stop,
     /// End only the provider, the way quitting its own CLI does, and leave
@@ -408,6 +410,8 @@ impl OwnedChildren {
         Ok(())
     }
 
+    /// Stops everything the provider started, except a daemon one of its
+    /// commands started and the sessions that daemon hosts.
     fn stop_children(&mut self, deadline: Instant) -> io::Result<bool> {
         loop {
             #[cfg(target_os = "macos")]
@@ -422,26 +426,23 @@ impl OwnedChildren {
             // after the census, while that address still has authority.
             #[cfg(target_os = "macos")]
             let final_group_signal = self.signal_provider(libc::SIGKILL);
-            for pid in direct_children()? {
-                // No other thread or handler reaps children in this process.
-                // A child that exits stays a zombie until the loop below.
-                if unsafe { libc::kill(pid, libc::SIGKILL) } == -1
-                    && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-                {
-                    return Err(io::Error::last_os_error());
-                }
-            }
-            let reaped = self.reap()?;
+            // No other thread or handler reaps children in this process. A
+            // child that exits stays a zombie until the reap below.
+            let left = super::hosted_work::kill_other_children();
+            let mut ended = self.reap()?;
             #[cfg(target_os = "macos")]
             final_group_signal?;
-            if reaped {
+            if !ended && let Ok(left) = &left {
+                ended = super::hosted_work::only_children_left(left)?;
+            }
+            if ended {
                 match descendants {
                     Ok(false) => {}
                     outcome => return outcome,
                 }
             }
             if Instant::now() >= deadline {
-                return Ok(false);
+                return left.map(|_| false);
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -885,5 +886,30 @@ mod tests {
         let mut children = OwnedChildren::new(provider);
         assert!(children.terminate(Duration::from_secs(10)).unwrap());
         assert!(!exists(work.detached) && !exists(work.running) && !exists(work.left));
+    }
+
+    /// An agent's `cagents` command starts the daemon when none runs, which
+    /// this process then adopts, and with it a session whose daemon died.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stopping_everything_spares_the_daemon_and_the_sessions_it_hosts() {
+        if crate::retained_fixture::run_isolated() {
+            return;
+        }
+        subreaper();
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        // SAFETY: this isolated process runs only this test.
+        unsafe { std::env::set_var("XDG_RUNTIME_DIR", root.path()) };
+        let hosted = crate::daemon::hosted_work::test_support::daemon_and_holder();
+        let provider = provider_with_detached_work(root.path()).spawn().unwrap();
+        let work = detached_work(root.path());
+        let mut children = OwnedChildren::new(provider);
+        assert!(children.terminate(Duration::from_secs(10)).unwrap());
+        assert!(!exists(work.detached) && !exists(work.running) && !exists(work.left));
+        for mut process in hosted {
+            assert!(alive(process.id() as i32), "a hosted process was killed");
+            process.kill().unwrap();
+            process.wait().unwrap();
+        }
     }
 }
