@@ -745,18 +745,26 @@ fn start_publishing_inner(
         None
     };
     #[cfg(target_os = "macos")]
-    if source.is_none()
+    let ambient_path = if source.is_none()
         && restart_launch.is_none()
         && !saved_history_only
         && session.launch.session_id.is_none()
         && let Some(login_path) = crate::account::probe::current_search_path()
         && let Some(path) = combined_login_search_path(&process_launch.recipe, &login_path)
     {
-        process_launch
-            .recipe
-            .environment
-            .insert("PATH".into(), path);
-    }
+        if process_launch.recipe.environment.get("PATH") == Some(&path) {
+            None
+        } else {
+            Some(
+                process_launch
+                    .recipe
+                    .environment
+                    .insert("PATH".into(), path),
+            )
+        }
+    } else {
+        None
+    };
     // A begun thread's bare remote joins the account's shared daemon, which
     // owns the thread while it runs. With nothing serving that daemon, the
     // thread is reopened from its history on a listener of its own instead of
@@ -1430,10 +1438,8 @@ fn start_publishing_inner(
                 .map_err(setup_error)?;
         }
         spec.withhold_environment();
-        let recovery_environment = spec.environment.clone();
-        #[cfg(target_os = "linux")]
         let recovery_environment = {
-            let mut environment = recovery_environment;
+            let mut environment = spec.environment.clone();
             // A successor resolves its own ambient shell PATH. Continue to
             // compare exact recorded/client selections and account settings.
             if let Some(before_resolution) = ambient_path {

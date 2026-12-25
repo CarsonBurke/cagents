@@ -144,11 +144,15 @@ impl Spawn {
             command.current_dir(&self.directory);
         }
         crate::descriptor_limit::inherit(&mut command);
-        // On Linux the helper's signalfd owns SIGCHLD, blocked in every
+        // Seal every inherited descriptor above stdio before exec so the
+        // provider never inherits holder control sockets, watches, or
+        // `directory_fd` (which remains open for `fchdir` below and closes on
+        // exec). On Linux the helper's signalfd owns SIGCHLD, blocked in every
         // thread; its provider must receive the usual unblocked child-exit
         // signals after exec. Darwin's kqueue blocks nothing, so there this
         // usually has nothing to undo.
         unsafe {
+            command.pre_exec(crate::daemon::seal_inherited_descriptors);
             command.pre_exec(crate::daemon::child_events::unblock_sigchld_for_exec);
         }
         if let Some(fd) = self.directory_fd {
