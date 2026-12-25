@@ -30,7 +30,21 @@ impl Cagents {
         let (title, body) = if dialog.edited {
             Default::default()
         } else {
-            (dialog.title.clone(), dialog.body.0.text())
+            let filled = dialog.reading.as_ref().map(|state| &state.filled);
+            let title = if filled.and_then(|filled| filled.title.as_ref()) == Some(&dialog.title) {
+                String::new()
+            } else {
+                dialog.title.clone()
+            };
+            let body = if pull_request_branch::untouched(
+                &dialog.body,
+                filled.and_then(|filled| filled.body.as_deref()),
+            ) {
+                String::new()
+            } else {
+                dialog.body.0.text()
+            };
+            (title, body)
         };
         Some(KeptPullRequest {
             repository: Some(dialog.repository.clone()),
@@ -66,6 +80,7 @@ impl Cagents {
             retry_confirmation: None,
             candidate: kept.candidate,
             edited: false,
+            reading: None,
         })
     }
 }
