@@ -310,6 +310,7 @@ const CORPUS: &[&str] = &[
     "> quoted <b>\n> \n> - item <c>\n>\n> ```\n> <code>\n> ```\n> \n\nafter <d>\n",
     "- ```\n  <a>\n```\n> ```\n<x>\n```\nVec<std::string> <br /> <https://a.b/c> <me@x.y\n",
     "## Notes\n<BR />\nfollowing\n- <br>\n  nested\n> a\n>\n> <br>\n> following\n",
+    "So \\(P(a|b)\\) and `a | <b>\nc` <d>\n\n| \\(a|b\\) | \\(c\\) |\n|---|---|---|\n| \\(|x|\\) | <e> |\n\n> a \\(|y|\\)\n> z\n",
     "So \\(x^2 + y\\) and \\(\\alpha_i\\) hold, but f\\(x\\), \\(.*\\) and `\\(a\\)` do not.\n",
     "Then\n\\[\n\\begin{cases}\n- x & x < 0 \\\\\n+ x & x \\ge 0\n\\end{cases}\n\\]\nafter <b>\r\n",
     "> Quoted\n> \\[\n> a = \\frac{1}{2}\n> \\]\n\n$$\n1. x\n# y\n$$ done\n\n\\[\nnever\n\nclosed \\]\n",
@@ -535,6 +536,50 @@ fn tex_delimiters_are_handed_over_as_math() {
     ] {
         assert_eq!(rewrite(body), body, "{body:?}");
     }
+}
+
+/// A `|` splits the cells of a table before math is read, and is part of the
+/// math anywhere else.
+#[test]
+fn math_holds_a_bar_outside_a_table() {
+    for (body, expected) in [
+        ("So \\(P(a|b)\\) holds.", "So $\\(P(a|b)\\)$ holds."),
+        (
+            "Norm \\(|x|\\) is\n\\[ p(x|y) = 1 \\]\nhere\n",
+            "Norm $\\(|x|\\)$ is\n$$\\[ p(x|y) = 1 \\]$$\nhere\n",
+        ),
+        ("## Bound \\(P(a|b)\\)\n", "## Bound $\\(P(a|b)\\)$\n"),
+        ("> - \\(P(a|b)\\)\n", "> - $\\(P(a|b)\\)$\n"),
+        // Prose again once the table has ended.
+        (
+            "| a |\n|---|\n| b |\n\n\\(P(a|b)\\)\n",
+            "| a |\n|---|\n| b |\n\n$\\(P(a|b)\\)$\n",
+        ),
+        (
+            "| \\(a\\) |\n|---|\n| \\(b\\) |\n",
+            "| $\\(a\\)$ |\n|---|\n| $\\(b\\)$ |\n",
+        ),
+        // A code span on such a line runs on as on any other.
+        ("a | `b <x>\nc` <y>\n", "a | `b <x>\nc` \\<y>\n"),
+    ] {
+        assert_eq!(rewrite(body), expected, "{body:?}");
+    }
+    for body in [
+        "| \\(a|b\\) | c |\n|---|---|---|\n| \\(|x|\\) | d |\n",
+        "\\(a|b\\)\n:-- | --:\n\\(|x|\\) | d\n",
+        "> | \\(a|b\\) |\n> |---|---|\n> | \\(|x|\\) |\n",
+        "- | \\(a|b\\) |\n  |---|---|\n  | \\(|x|\\) |\n",
+    ] {
+        assert_eq!(rewrite(body), body, "{body:?}");
+    }
+    // The header is prose until the line under it arrives.
+    let mut source = Source::default();
+    let mut given = String::new();
+    take(source.advance("\\(a|b\\)\n", true), &mut given);
+    assert_eq!(given, "$\\(a|b\\)$\n");
+    assert!(source.provisional());
+    take(source.advance("\\(a|b\\)\n--|--", true), &mut given);
+    assert_eq!(given, "\\(a|b\\)\n--|--");
 }
 
 /// Math in TeX's delimiters shows as written while it streams, and when

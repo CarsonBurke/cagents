@@ -281,3 +281,12 @@ that loses the keyboard ends the drag. The kit's wrapper scrolls the text while
 such a drag is held past the editor's top or bottom, which upstream drops.
 Coverage: `ui_controls::editable::tests` in `crates/cagents-ui-kit`. Remove this
 when upstream's `TextEditor` scrolls under a drag.
+
+## Every cell of a Markdown table's header is strong
+
+`markdown::parse` keeps whether it is in a table's header apart from whether the
+text is written strong. Upstream has one flag for both, so in
+`| **Name** | Value |` the end of the strong text took the weight off the cells
+after it. The app's own Markdown model does the same. Coverage:
+`chat_ui::markdown::tests` in `crates/cagents-ui-transcript`. Remove this when
+upstream's header cells keep their weight.
