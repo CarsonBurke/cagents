@@ -68,6 +68,22 @@ where
     hover(base.into(), top.into(), pinned, None, Reveal::OnFocusInTop)
 }
 
+/// [`over`], whose `top` also shows while `pinned`, hovered or not, and while
+/// keyboard focus is in `base` or `top`: for a short row or header whose
+/// hover action should appear as soon as the row itself has focus.
+pub fn over_within_pinned<'a, Message, Theme, Renderer>(
+    base: impl Into<Element<'a, Message, Theme, Renderer>>,
+    top: impl Into<Element<'a, Message, Theme, Renderer>>,
+    pinned: bool,
+) -> Element<'a, Message, Theme, Renderer>
+where
+    Message: 'a,
+    Theme: 'a,
+    Renderer: core::Renderer + 'a,
+{
+    hover(base.into(), top.into(), pinned, None, Reveal::OnFocusWithin)
+}
+
 /// [`over_pinned`] for actions that need their own width, such as a
 /// message's Copy and time beneath a reply shorter than they are. `top` is
 /// laid out at its natural width, within the room the widget is given, and
@@ -589,23 +605,36 @@ where
             viewport: &Rectangle,
             translation: iced::Vector,
         ) -> Option<core::overlay::Element<'b, Message, Theme, Renderer>> {
-            let mut overlays = [&mut self.base, &mut self.top]
-                .into_iter()
-                .zip(child_layouts(layout).zip(tree.children.iter_mut()))
-                .map(|(child, (layout, tree))| {
-                    child
-                        .as_widget_mut()
-                        .overlay(tree, layout, renderer, viewport, translation)
-                });
-
-            if let Some(base_overlay) = overlays.next()? {
-                return Some(base_overlay);
+            let [base_tree, top_tree] = tree.children.as_mut_slice() else {
+                return None;
+            };
+            let mut layouts = child_layouts(layout);
+            let base_layout = layouts.next()?;
+            let top_layout = layouts.next()?;
+            let state = tree.state.downcast_mut::<State>();
+            let is_visible = state.is_hovered || state.is_revealed(self.pinned);
+            if is_visible {
+                let top_overlay = self.top.as_widget_mut().overlay(
+                    top_tree,
+                    top_layout,
+                    renderer,
+                    viewport,
+                    translation,
+                );
+                state.is_top_overlay_active = top_overlay.is_some();
+                if top_overlay.is_some() {
+                    return top_overlay;
+                }
+            } else {
+                state.is_top_overlay_active = false;
             }
-
-            let top_overlay = overlays.next()?;
-            tree.state.downcast_mut::<State>().is_top_overlay_active = top_overlay.is_some();
-
-            top_overlay
+            self.base.as_widget_mut().overlay(
+                base_tree,
+                base_layout,
+                renderer,
+                viewport,
+                translation,
+            )
         }
     }
 
@@ -1372,6 +1401,10 @@ mod tests {
     fn a_row_shows_what_pressing_it_does_while_it_has_keyboard_focus() {
         // Shown while focus is on the row, and hidden again once it leaves.
         assert_eq!(top_shows_for_keyboard_focus(over), (true, false));
+        assert_eq!(
+            top_shows_for_keyboard_focus(|base, top| over_within_pinned(base, top, false)),
+            (true, false)
+        );
         // A message's own actions still wait for the pointer or their own
         // focus: finding focus in a whole message would cost every frame.
         assert_eq!(

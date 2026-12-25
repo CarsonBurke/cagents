@@ -1668,7 +1668,51 @@ impl Runtime {
         )
     }
 
-    /// The summary line's toggle, without the actions placed beside it.
+    /// Copy button shown on an expanded command card's header when its
+    /// `Command` box is omitted because the header already shows the command,
+    /// search pattern, or file path verbatim.
+    fn header_copy(
+        &self,
+        item: &chat::Item,
+        cached: &CachedItem,
+        open: bool,
+    ) -> disclosure::HeaderAction {
+        let ItemContent::Command {
+            command, action, ..
+        } = &item.content
+        else {
+            return disclosure::HeaderAction::None;
+        };
+        let trimmed = command.trim();
+        if !open
+            || trimmed.is_empty()
+            || drawn_call(
+                &item.content,
+                cached,
+                &self.session.launch.recipe.working_directory,
+            )
+            .input
+        {
+            return disclosure::HeaderAction::Reserved;
+        }
+        let ready = match action {
+            chat::CommandAction::Run => "Copy command",
+            chat::CommandAction::Search => "Copy pattern",
+            chat::CommandAction::Read => "Copy path",
+            chat::CommandAction::List if trimmed.contains(['*', '?']) => "Copy pattern",
+            chat::CommandAction::List => "Copy path",
+        };
+        let state = self.row_copy_state(item, Some(&CopyPart::Input));
+        let copy = Action::Copy(self.target, self.row_target(item), CopyPart::Input);
+        disclosure::HeaderAction::Active {
+            control: small_icon(state.icon(), state.label(ready), copy),
+            said: state.said(),
+            pinned: state.is_telling(),
+        }
+    }
+
+    /// The summary line's toggle, with an overlaid copy button on expanded
+    /// command cards whose `Command` box is omitted.
     fn step_button(
         &self,
         item: &chat::Item,
@@ -1759,6 +1803,7 @@ impl Runtime {
             elapsed,
             Some(open),
             Some(Action::Toggle(target, self.row_target(item))),
+            self.header_copy(item, cached, open),
         )
     }
 
@@ -2816,6 +2861,375 @@ mod tests {
                 || text == "Run cargo test auth::"
                 || text == "Output · exit 101"),
             "expanded failed short command must omit redundant Command box, description, and repeated exit code: {detail_texts:?}"
+        );
+    }
+
+    /// Every expanded command card with a non-empty command can still copy
+    /// what it ran (its command, search pattern, or file path): cards that
+    /// omit their redundant Command box offer the same hover/focus copy button
+    /// with `"Copied"` feedback on the expanded header, without overlapping
+    /// trailing status pills or collapsing the card when clicked.
+    #[test]
+    fn every_expanded_command_card_can_copy_what_it_ran() {
+        let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+        let renderer = crate::app::tests::headless_renderer();
+        let viewport = iced::Rectangle::with_size(iced::Size::new(540.0, 500.0));
+        let make = |id: &str,
+                    action: chat::CommandAction,
+                    label: &str,
+                    command: &str,
+                    working_directory: &str,
+                    status: ToolStatus,
+                    exit_code: Option<i32>| chat::Item {
+            id: id.into(),
+            role: chat::Role::Assistant,
+            content: ItemContent::Command {
+                label: label.into(),
+                command: command.into(),
+                working_directory: working_directory.into(),
+                action,
+                status,
+                exit_code,
+                duration_ms: Some(1_000),
+                output: "output line".into(),
+            },
+            started_at: Some(1_000),
+            at: Some(2_000),
+        };
+        let cases: Vec<(chat::Item, &'static str, bool)> = vec![
+            (
+                make(
+                    "short-run",
+                    chat::CommandAction::Run,
+                    "Run auth tests",
+                    "cargo test auth::",
+                    "/project",
+                    ToolStatus::Succeeded,
+                    Some(0),
+                ),
+                "Copy command",
+                true,
+            ),
+            (
+                make(
+                    "failed-short-run",
+                    chat::CommandAction::Run,
+                    "",
+                    "cargo test auth::",
+                    "/project",
+                    ToolStatus::Failed,
+                    Some(101),
+                ),
+                "Copy command",
+                true,
+            ),
+            (
+                make(
+                    "long-run",
+                    chat::CommandAction::Run,
+                    "",
+                    "cargo test --workspace --all-targets -- --nocapture auth::refresh::race",
+                    "/project",
+                    ToolStatus::Succeeded,
+                    Some(0),
+                ),
+                "Copy this block",
+                false,
+            ),
+            (
+                make(
+                    "multiline-run",
+                    chat::CommandAction::Run,
+                    "",
+                    "git status\ngit diff --stat",
+                    "/project",
+                    ToolStatus::Succeeded,
+                    Some(0),
+                ),
+                "Copy this block",
+                false,
+            ),
+            (
+                make(
+                    "other-dir-run",
+                    chat::CommandAction::Run,
+                    "",
+                    "cargo test",
+                    "/project/crates/ui",
+                    ToolStatus::Succeeded,
+                    Some(0),
+                ),
+                "Copy this block",
+                false,
+            ),
+            (
+                make(
+                    "builtin-search",
+                    chat::CommandAction::Search,
+                    "refresh_token",
+                    "refresh_token",
+                    "/project",
+                    ToolStatus::Succeeded,
+                    None,
+                ),
+                "Copy pattern",
+                true,
+            ),
+            (
+                make(
+                    "subdir-search",
+                    chat::CommandAction::Search,
+                    "retry_policy",
+                    "retry_policy",
+                    "/project/src/auth",
+                    ToolStatus::Succeeded,
+                    None,
+                ),
+                "Copy pattern",
+                true,
+            ),
+            (
+                make(
+                    "long-search",
+                    chat::CommandAction::Search,
+                    "retry_policy_with_a_very_long_regex_pattern_that_exceeds_header_width",
+                    "retry_policy_with_a_very_long_regex_pattern_that_exceeds_header_width",
+                    "/project",
+                    ToolStatus::Succeeded,
+                    None,
+                ),
+                "Copy this block",
+                false,
+            ),
+            (
+                make(
+                    "builtin-read",
+                    chat::CommandAction::Read,
+                    "/project/src/app.rs",
+                    "/project/src/app.rs",
+                    "/project",
+                    ToolStatus::Succeeded,
+                    None,
+                ),
+                "Copy path",
+                true,
+            ),
+            (
+                make(
+                    "shell-read",
+                    chat::CommandAction::Read,
+                    "src/app.rs",
+                    "sed -n '1,40p' src/app.rs",
+                    "/project",
+                    ToolStatus::Succeeded,
+                    Some(0),
+                ),
+                "Copy this block",
+                false,
+            ),
+            (
+                make(
+                    "glob-list",
+                    chat::CommandAction::List,
+                    "**/*.rs",
+                    "**/*.rs",
+                    "/project",
+                    ToolStatus::Succeeded,
+                    None,
+                ),
+                "Copy pattern",
+                true,
+            ),
+            (
+                make(
+                    "dir-list",
+                    chat::CommandAction::List,
+                    "src/auth",
+                    "src/auth",
+                    "/project",
+                    ToolStatus::Succeeded,
+                    None,
+                ),
+                "Copy path",
+                true,
+            ),
+        ];
+        let items: Vec<chat::Item> = cases.iter().map(|(item, _, _)| item.clone()).collect();
+        let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&items);
+        runtime.session.launch.recipe.working_directory = std::path::PathBuf::from("/project");
+        for item in &items {
+            let previous = runtime.cache.edit().remove(&item.id);
+            let opened = CachedItem::updated(
+                &item.content,
+                runtime.syntax_theme,
+                previous,
+                true,
+                false,
+                None,
+            );
+            runtime.cache.edit().insert(item.id.clone(), opened);
+        }
+
+        for (index, (_, expected_label, expects_header_copy)) in cases.iter().enumerate() {
+            let item = runtime.snapshot.items[index].clone();
+            let expected_command = match &item.content {
+                ItemContent::Command { command, .. } => command.as_str(),
+                _ => unreachable!(),
+            };
+            // Collapsed cards never put a copy button on the header.
+            runtime.expanded.edit().remove(&item.id);
+            let mut collapsed = runtime.step_header(&item, &runtime.cache[&item.id], false);
+            let (collapsed_tree, collapsed_node) =
+                super::super::test_support::laid_out(&mut collapsed, &renderer, viewport.size());
+            let collapsed_a11y = collapsed.as_widget().a11y_nodes(
+                Layout::new(&collapsed_node),
+                &collapsed_tree,
+                iced::mouse::Cursor::Unavailable,
+            );
+            assert!(
+                super::super::test_support::button_bounds(&collapsed_a11y, expected_label)
+                    .is_none(),
+                "{}: collapsed header must not expose {expected_label}",
+                item.id
+            );
+
+            // Expanded card must expose an input copy button whose click copies
+            // the exact command/pattern/path without collapsing the card.
+            runtime.expanded.edit().insert(item.id.clone());
+            let mut header = runtime.step_header(&item, &runtime.cache[&item.id], true);
+            let (header_tree, header_node) =
+                super::super::test_support::laid_out(&mut header, &renderer, viewport.size());
+            let header_a11y = header.as_widget().a11y_nodes(
+                Layout::new(&header_node),
+                &header_tree,
+                iced::mouse::Cursor::Unavailable,
+            );
+            let header_copy_bounds =
+                super::super::test_support::button_bounds(&header_a11y, expected_label);
+            assert_eq!(
+                header_copy_bounds.is_some(),
+                *expects_header_copy,
+                "{}: header copy button presence mismatch (expected {expects_header_copy})",
+                item.id
+            );
+
+            let mut row = runtime.step_view(&item, &runtime.cache[&item.id], settings);
+            let (mut tree, node) =
+                super::super::test_support::laid_out(&mut row, &renderer, viewport.size());
+            let a11y = row.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                iced::mouse::Cursor::Unavailable,
+            );
+            let copy_bounds = super::super::test_support::button_bounds(&a11y, expected_label)
+                .unwrap_or_else(|| {
+                    panic!("{}: expanded card must expose '{expected_label}'", item.id)
+                });
+            let copy_cursor =
+                iced::mouse::Cursor::Available(super::super::test_support::centre(copy_bounds));
+            let mut messages = Vec::new();
+            super::super::test_support::click(
+                &mut row,
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                copy_cursor,
+                &viewport,
+                &mut messages,
+            );
+            assert_eq!(
+                messages.len(),
+                1,
+                "{}: clicking '{expected_label}' must emit only Copy, not Toggle: {messages:?}",
+                item.id
+            );
+            let Message::ChatUi(Action::Copy(target, row_target, part)) = &messages[0] else {
+                panic!("{}: expected Action::Copy, got {:?}", item.id, messages[0]);
+            };
+            assert_eq!(*target, runtime.target);
+            assert_eq!(*part, CopyPart::Input);
+            assert_eq!(
+                runtime
+                    .inline_copy_text(row_target, part.clone())
+                    .as_deref(),
+                Some(expected_command),
+                "{}: CopyPart::Input must copy exact command/pattern/path",
+                item.id
+            );
+        }
+
+        // On a failed short command, the header copy button sits strictly to
+        // the left of the pinned `exit 101` pill, clicking outside the copy
+        // button still toggles the card, and Copied feedback updates the
+        // button label and shows `"Copied"` on the header.
+        let failed = runtime.snapshot.items[1].clone();
+        runtime.expanded.edit().insert(failed.id.clone());
+        let mut header = runtime.step_header(&failed, &runtime.cache[&failed.id], true);
+        let (mut tree, node) =
+            super::super::test_support::laid_out(&mut header, &renderer, viewport.size());
+        let a11y = header.as_widget().a11y_nodes(
+            Layout::new(&node),
+            &tree,
+            iced::mouse::Cursor::Unavailable,
+        );
+        let copy_bounds = super::super::test_support::button_bounds(&a11y, "Copy command")
+            .expect("failed short command exposes header Copy command");
+        let placed = super::super::test_support::operated(
+            &mut header,
+            &mut tree,
+            &node,
+            &renderer,
+            super::super::test_support::PlacedTexts::default(),
+        )
+        .0;
+        let exit_bounds = placed
+            .iter()
+            .find_map(|(text, bounds)| (text == "exit 101").then_some(*bounds))
+            .expect("failed short command keeps exit 101 pinned");
+        assert!(
+            (copy_bounds.x1 as f32) <= exit_bounds.x,
+            "header copy button ({copy_bounds:?}) must sit strictly left of exit 101 ({exit_bounds:?})"
+        );
+        // Clicking the headline (left of copy button) still collapses the row.
+        let mut toggle_messages = Vec::new();
+        super::super::test_support::click(
+            &mut header,
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            iced::mouse::Cursor::Available(iced::Point::new(40.0, node.bounds().center_y())),
+            &viewport,
+            &mut toggle_messages,
+        );
+        assert!(
+            matches!(
+                toggle_messages.as_slice(),
+                [Message::ChatUi(Action::Toggle(..))]
+            ),
+            "clicking header outside copy button must still toggle: {toggle_messages:?}"
+        );
+
+        // After copying, header shows `"Copied"` and renames the copy button.
+        let _ = runtime.tell_copy(
+            super::text_copy::CopyKey::Row(runtime.row_target(&failed), CopyPart::Input),
+            None,
+        );
+        let mut copied_header = runtime.step_header(&failed, &runtime.cache[&failed.id], true);
+        let (copied_tree, copied_node) =
+            super::super::test_support::laid_out(&mut copied_header, &renderer, viewport.size());
+        let copied_a11y = copied_header.as_widget().a11y_nodes(
+            Layout::new(&copied_node),
+            &copied_tree,
+            iced::mouse::Cursor::Unavailable,
+        );
+        assert!(
+            super::super::test_support::button_bounds(&copied_a11y, "Copied").is_some(),
+            "header copy button must relabel to Copied after copying"
+        );
+        let copied_texts = super::super::test_support::texts(&mut copied_header, viewport.size());
+        assert!(
+            copied_texts.iter().any(|text| text == "Copied"),
+            "expanded header must show Copied feedback after copying: {copied_texts:?}"
         );
     }
 }
