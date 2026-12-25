@@ -1702,7 +1702,7 @@ impl Handle {
                     .map(|(_, through_revision)| Response::PinSaved { through_revision })
             }
             Request::RemovalPlan { scope, item, fetch } => self
-                .removal_plan(host, &scope, &item, fetch)
+                .removal_plan_for(host, &scope, &item, fetch, caller)
                 .map(|plan| Response::RemovalPlan(Box::new(plan))),
             Request::Remove(removal) => self
                 .remove_for(host, &removal, caller)

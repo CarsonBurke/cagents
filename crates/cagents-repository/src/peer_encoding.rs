@@ -68,9 +68,22 @@ pub fn before_check_reads<T>(_: &T) -> bool {
     encoding_before(CHECK_READS)
 }
 
+/// The first protocol whose worktree removal plans carry the daemon's own
+/// occupancy/process blocker message (`RemovalPlan::blocker`). A client before
+/// it is sent plans without it, and a newer client reading an older daemon
+/// receives `None`.
+pub const REMOVAL_PLAN_BLOCKERS: u16 = 333;
+
+/// Omit the trailing blocker message from older wire layouts.
+pub fn before_removal_plan_blockers<T>(_: &T) -> bool {
+    encoding_before(REMOVAL_PLAN_BLOCKERS)
+}
+
 thread_local! {
     /// The older protocol this thread is encoding a message for.
     static ENCODING_FOR: Cell<Option<u16>> = const { Cell::new(None) };
+    /// The older protocol this thread is decoding a message from.
+    static DECODING_FROM: Cell<Option<u16>> = const { Cell::new(None) };
 }
 
 /// Encodes for an older peer, or in the current format when `older` is absent.
@@ -89,4 +102,70 @@ pub fn encoding_for<R>(older: Option<u16>, encode: impl FnOnce() -> R) -> R {
 #[inline]
 pub fn encoding_before(protocol: u16) -> bool {
     ENCODING_FOR.get().is_some_and(|older| older < protocol)
+}
+
+/// Decodes from an older peer, or in the current format when `older` is absent.
+pub fn decoding_from<R>(older: Option<u16>, decode: impl FnOnce() -> R) -> R {
+    struct Restore(Option<u16>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DECODING_FROM.set(self.0);
+        }
+    }
+    let _restore = Restore(DECODING_FROM.replace(older));
+    decode()
+}
+
+/// Whether the value being decoded comes from a peer before `protocol`.
+#[inline]
+pub fn decoding_before(protocol: u16) -> bool {
+    DECODING_FROM.get().is_some_and(|older| older < protocol)
+}
+
+/// Reads a struct whose last `omitted` fields a source from before the
+/// protocol that added them never encoded. Postcard reads a struct as a tuple
+/// of its fields, so the struct is read with only the prefix of fields that
+/// source encoded, and its derived visitor gives the rest their defaults: each
+/// omitted field must be `#[serde(default)]`.
+pub struct WithoutTrailing<D> {
+    inner: D,
+    omitted: usize,
+}
+
+impl<D> WithoutTrailing<D> {
+    pub fn new(inner: D, omitted: usize) -> Self {
+        Self { inner, omitted }
+    }
+}
+
+impl<'de, D: serde::Deserializer<'de>> serde::Deserializer<'de> for WithoutTrailing<D> {
+    type Error = D::Error;
+
+    fn deserialize_struct<V: serde::de::Visitor<'de>>(
+        self,
+        name: &'static str,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let kept = fields.len().saturating_sub(self.omitted);
+        self.inner
+            .deserialize_struct(name, &fields[..kept], visitor)
+    }
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_any(visitor)
+    }
+
+    fn is_human_readable(&self) -> bool {
+        self.inner.is_human_readable()
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map enum identifier ignored_any
+    }
 }
