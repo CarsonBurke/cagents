@@ -2,14 +2,14 @@
 //!
 //! A character that draws nothing, or that changes the order the text around
 //! it reads in, lets text say less to a person than it does to the program it
-//! is for. Where a person decides on such text, [`reveal`] writes each of
-//! those characters out, and [`NOTE`] says once that it did.
+//! is for. Where a person decides on such text, it is shown through
+//! [`reveal`], [`reveal_line`] or [`reveal_command`], which write each of
+//! those characters out, and [`NOTE`] says once that they did.
 
-use crate::notifications::presentation::hides;
+use crate::notifications::presentation::{hides, is_blank};
 
-/// Said once beside text that [`reveal`] or [`reveal_line`] changed.
-pub const NOTE: &str =
-    "Contains characters that don't show. They are written out here, such as \\u{200b}.";
+/// Said once beside text that had something written out.
+pub const NOTE: &str = "Contains hidden characters, written out here like \\u{200b}.";
 
 /// Whether `character` shows as nothing, or changes how the text around it
 /// reads. Line breaks and tabs don't count, though a carriage return does.
@@ -20,36 +20,68 @@ pub fn is_hidden(character: char) -> bool {
             '\u{2028}'
                 | '\u{2029}'
                 | '\u{2800}'
-                | '\u{fff0}'..='\u{fffb}'
+                | '\u{fff0}'..='\u{fffc}'
+                | '\u{13441}'
+                | '\u{13442}'
                 | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d159}'
                 | '\u{1d173}'..='\u{1d17a}'
         )
 }
 
 /// `text` with every hidden character written out, as `\u{200b}`, or `None`
 /// when it holds none. Line breaks and tabs stay, and so do the joiners and
-/// selectors that emoji and some scripts are written with, where they are
-/// part of what is drawn.
+/// selectors that emoji and some scripts are written with.
 pub fn reveal(text: &str) -> Option<String> {
-    written_out(text, false)
+    written_out(text, Kind::Prose)
 }
 
 /// [`reveal`] for a value shown on a line of its own, such as a name or a
-/// path: a line break or tab in it, which could pass for the next line of
-/// what is shown, is written out too.
+/// path. What could make the rest of it pass for the next line is written out
+/// too: a line break or tab, and each blank after another.
 pub fn reveal_line(text: &str) -> Option<String> {
-    written_out(text, true)
+    written_out(text, Kind::Line)
 }
 
-fn written_out(text: &str, one_line: bool) -> Option<String> {
+/// [`reveal`] for what a shell runs, where every character counts: nothing
+/// hidden stays, whatever it is written with, and neither does a blank that
+/// only looks like a space.
+pub fn reveal_command(text: &str) -> Option<String> {
+    written_out(text, Kind::Command)
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Prose,
+    Line,
+    Command,
+}
+
+fn written_out(text: &str, kind: Kind) -> Option<String> {
     let mut shown: Option<String> = None;
     let mut before = Before::default();
+    let mut flag_ends = 0;
     for (at, character) in text.char_indices() {
         let after = &text[at + character.len_utf8()..];
-        let plain = match character {
-            '\n' | '\t' => !one_line,
-            '\r' => !one_line && after.starts_with('\n'),
-            _ => !is_hidden(character) || before.draws_with(character, after),
+        if character == BLACK_FLAG
+            && let Some(tags) = FLAG_TAGS.iter().find(|tags| after.starts_with(**tags))
+        {
+            flag_ends = text.len() - after.len() + tags.len();
+        }
+        let plain = match kind {
+            Kind::Command => {
+                matches!(character, ' ' | '\t' | '\n')
+                    || !(is_hidden(character) || is_blank(character))
+            }
+            Kind::Line if is_blank(character) => {
+                !character.is_control()
+                    && !is_hidden(character)
+                    && !before.character.is_some_and(is_blank)
+            }
+            Kind::Prose if character == '\r' => after.starts_with('\n'),
+            Kind::Prose | Kind::Line => {
+                !is_hidden(character) || at < flag_ends || before.draws_with(character, after)
+            }
         };
         if plain {
             if let Some(shown) = &mut shown {
@@ -60,13 +92,24 @@ fn written_out(text: &str, one_line: bool) -> Option<String> {
                 .get_or_insert_with(|| text[..at].to_owned())
                 .extend(character.escape_unicode());
         }
-        before = before.then(character, plain);
+        before = Before {
+            character: Some(character),
+            emoji: plain && (is_emoji(character) || (before.emoji && character == '\u{fe0f}')),
+        };
     }
     shown
 }
 
+/// The flags of England, Scotland and Wales are a black flag and these.
+const BLACK_FLAG: char = '\u{1f3f4}';
+const FLAG_TAGS: [&str; 3] = [
+    "\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
+    "\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}",
+    "\u{e0067}\u{e0062}\u{e0077}\u{e006c}\u{e0073}\u{e007f}",
+];
+
 /// What stands before a character, as far as it decides whether a joiner or
-/// selector there is part of what is drawn.
+/// selector there can be part of what is drawn.
 #[derive(Clone, Copy, Default)]
 struct Before {
     character: Option<char>,
@@ -75,15 +118,8 @@ struct Before {
 }
 
 impl Before {
-    fn then(self, character: char, plain: bool) -> Self {
-        Self {
-            character: plain.then_some(character),
-            emoji: plain && (is_emoji(character) || (self.emoji && character == '\u{fe0f}')),
-        }
-    }
-
-    /// Whether the hidden `character` between this and `after` only shapes
-    /// what is drawn.
+    /// Whether the hidden `character` between this and `after` is one that
+    /// emoji or a script is written with there.
     fn draws_with(self, character: char, after: &str) -> bool {
         let Some(before) = self.character else {
             return false;
@@ -95,7 +131,13 @@ impl Before {
                     || (matches!(before, '0'..='9' | '#' | '*') && next == Some('\u{20e3}'))
             }
             '\u{200d}' if self.emoji => next.is_some_and(is_emoji),
-            '\u{200c}' | '\u{200d}' => is_joining(before) && next.is_some_and(is_joining),
+            '\u{200c}' | '\u{200d}' => {
+                (is_arabic(before) && next.is_some_and(is_arabic))
+                    || (is_virama(before) && next.is_some_and(char::is_alphabetic))
+                    || (character == '\u{200d}'
+                        && before.is_alphabetic()
+                        && next.is_some_and(is_virama))
+            }
             _ => false,
         }
     }
@@ -126,17 +168,29 @@ fn is_emoji(character: char) -> bool {
     )
 }
 
-/// Characters of the scripts whose spelling uses joiners: Arabic, Syriac, the
-/// scripts of India and Sri Lanka, Myanmar, Khmer and Mongolian.
-fn is_joining(character: char) -> bool {
-    !is_hidden(character)
-        && matches!(
-            character,
-            '\u{600}'..='\u{77f}'
-                | '\u{8a0}'..='\u{dff}'
-                | '\u{1000}'..='\u{109f}'
-                | '\u{1780}'..='\u{18af}'
-        )
+/// Letters of the Arabic script, which a joiner between two of them shapes.
+fn is_arabic(character: char) -> bool {
+    character.is_alphabetic()
+        && matches!(character, '\u{600}'..='\u{6ff}' | '\u{750}'..='\u{77f}' | '\u{8a0}'..='\u{8ff}')
+}
+
+/// Signs that join two letters of a script of South Asia or Myanmar, in the
+/// way a joiner beside one says.
+fn is_virama(character: char) -> bool {
+    matches!(
+        character,
+        '\u{94d}'
+            | '\u{9cd}'
+            | '\u{a4d}'
+            | '\u{acd}'
+            | '\u{b4d}'
+            | '\u{bcd}'
+            | '\u{c4d}'
+            | '\u{ccd}'
+            | '\u{d4d}'
+            | '\u{dca}'
+            | '\u{1039}'
+    )
 }
 
 #[cfg(test)]
@@ -152,6 +206,8 @@ mod tests {
             "✅ ❤️ ❤️‍🔥 👩🏽‍💻 🏳️‍🌈 1️⃣ 🇨🇦",
             "می\u{200c}خواهم",
             "क्\u{200d}ष",
+            "র\u{200d}্য",
+            "\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}",
         ] {
             assert_eq!(reveal(text), None, "{text:?}");
         }
@@ -177,6 +233,9 @@ mod tests {
             ("❤\u{fe0f}\u{fe0f}", "❤\u{fe0f}\\u{fe0f}"),
             ("✅\u{e0101}", r"✅\u{e0101}"),
             ("م\u{200c}\u{200c}م", r"م\u{200c}\u{200c}م"),
+            ("क\u{200c}ष", r"क\u{200c}ष"),
+            ("\u{1f3f4}\u{e0067}x", "\u{1f3f4}\\u{e0067}x"),
+            ("\u{fffc}\u{13441}\u{1d159}", r"\u{fffc}\u{13441}\u{1d159}"),
         ] {
             assert_eq!(reveal(text).as_deref(), Some(shown), "{text:?}");
         }
@@ -190,6 +249,28 @@ mod tests {
             reveal_line(text).as_deref(),
             Some(r"src\u{a}Permissions: Ask\u{9}first\u{d}\u{a}")
         );
+    }
+
+    #[test]
+    fn blanks_cannot_push_the_rest_of_a_value_to_a_new_line() {
+        assert_eq!(reveal_line("Model one, 10\u{a0}%"), None);
+        assert_eq!(
+            reveal_line("a  b\u{2003}\u{3000}c").as_deref(),
+            Some("a \\u{20}b\u{2003}\\u{3000}c")
+        );
+    }
+
+    #[test]
+    fn a_command_shows_every_character_a_shell_would_read() {
+        assert_eq!(reveal_command("if a; then\n\tb  -c 'é'\nfi\n"), None);
+        for (command, shown) in [
+            ("rm\u{a0}x", r"rm\u{a0}x"),
+            ("a\r\nb", "a\\u{d}\nb"),
+            ("echo ❤\u{fe0f}", r"echo ❤\u{fe0f}"),
+            ("می\u{200c}خ", r"می\u{200c}خ"),
+        ] {
+            assert_eq!(reveal_command(command).as_deref(), Some(shown));
+        }
     }
 
     #[test]
