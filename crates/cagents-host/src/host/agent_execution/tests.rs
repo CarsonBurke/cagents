@@ -16005,3 +16005,161 @@ fn terminal_bound_agent_follow_up_fails_cleanly_instead_of_wedging_accepted() {
     let ended = store.lock().unwrap().agent_run(follow_up.run.id).unwrap();
     assert_eq!(ended.state, State::Failed, "{ended:?}");
 }
+
+/// A message to a pausing chat is answered before this daemon leaves: one not
+/// let in yet counts as not done, one already let in says that it wasn't sent,
+/// and a run cagents starts by itself keeps waiting.
+#[test]
+fn a_message_to_a_pausing_chat_is_answered_before_the_next_daemon() {
+    use crate::host::{
+        chat::{capacity::provider_retirement::Completion, tests::completion_wake_record},
+        delivery::DeliveryQueue,
+    };
+    use std::{
+        collections::BTreeMap,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        thread,
+    };
+
+    let host = crate::host::service::test_host();
+    let chat = TerminalId::new();
+    let handle = chat::runtime::Handle::fixture_waiting_remote();
+    let launch = chat::Launch {
+        provider: Provider::Claude,
+        recipe: crate::model::LaunchRecipe {
+            program: "claude".into(),
+            arguments: Vec::new(),
+            working_directory: "/fixture".into(),
+            environment: BTreeMap::new(),
+            unset_environment: Default::default(),
+        },
+        session_id: None,
+        draft_model: None,
+    };
+    completion_wake_record(&host, chat, uuid::Uuid::new_v4(), handle.clone(), launch);
+
+    // When the pause finishes normally before parting, the message goes on.
+    let completion = Arc::new(Completion::default());
+    host.lock()
+        .unwrap()
+        .retiring_providers
+        .insert(chat, Arc::clone(&completion));
+    let normal_queue = Arc::new(DeliveryQueue::new(1, 8));
+    let finish_host = Arc::clone(&host);
+    let finish_completion = Arc::clone(&completion);
+    let finisher = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(20));
+        finish_host.lock().unwrap().retiring_providers.remove(&chat);
+        finish_completion.finish();
+    });
+    {
+        let _request = parting::carry_out(normal_queue.take().unwrap());
+        let _shared = host.control_gate().shared();
+        let work = admit_chat_input(&host, chat, &handle).unwrap();
+        work.finish(false);
+    }
+    finisher.join().unwrap();
+
+    // A message already let in that waits on a pausing chat wakes promptly
+    // when the service stops letting requests in, and says that it wasn't sent.
+    let completion = Arc::new(Completion::default());
+    host.lock()
+        .unwrap()
+        .retiring_providers
+        .insert(chat, Arc::clone(&completion));
+    let admitted_queue = Arc::new(DeliveryQueue::new(2, 8));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let admitted_host = Arc::clone(&host);
+    let admitted_handle = handle.clone();
+    let admitted_delivery = Arc::clone(&admitted_queue);
+    let admitted_worker = thread::spawn(move || {
+        let _request = parting::carry_out(admitted_delivery.take().unwrap());
+        let _shared = admitted_host.control_gate().shared();
+        entered_tx.send(()).unwrap();
+        admit_chat_input(&admitted_host, chat, &admitted_handle)
+            .map(|work| work.finish(false))
+            .map_err(String::from)
+    });
+    entered_rx.recv().unwrap();
+    thread::sleep(Duration::from_millis(20));
+
+    // A message not let in yet waits at the gate and counts as not done once
+    // the gate closes.
+    let waiting_queue = Arc::new(DeliveryQueue::new(3, 8));
+    let (at_gate_tx, at_gate_rx) = mpsc::channel();
+    let (enter_gate_tx, enter_gate_rx) = mpsc::channel();
+    let waiting_host = Arc::clone(&host);
+    let waiting_delivery = Arc::clone(&waiting_queue);
+    thread::spawn(move || {
+        let _request = parting::carry_out(waiting_delivery.take().unwrap());
+        at_gate_tx.send(()).unwrap();
+        enter_gate_rx.recv().unwrap();
+        let _shared = waiting_host.control_gate().shared();
+        unreachable!("the gate is closed");
+    });
+    at_gate_rx.recv().unwrap();
+
+    let closed = Instant::now();
+    assert!(host.control_gate().close(closed, closed, || false));
+    completion.wake();
+    admitted_queue.part(host.proof());
+    enter_gate_tx.send(()).unwrap();
+    waiting_queue.part(host.proof());
+
+    assert_eq!(admitted_worker.join().unwrap(), Err(STILL_PAUSING.into()));
+    assert!(
+        closed.elapsed() < SETTLING,
+        "already-admitted message answered at once"
+    );
+    assert!(
+        admitted_queue.is_closed(),
+        "already-admitted request settled before the daemon leaves"
+    );
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while !waiting_queue.is_closed() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        waiting_queue.is_closed(),
+        "unadmitted request was left undone"
+    );
+
+    // Even if nothing wakes the completion directly, an already-closed gate
+    // still refuses a client's message at once.
+    {
+        let late_queue = Arc::new(DeliveryQueue::new(4, 8));
+        let _request = parting::carry_out(late_queue.take().unwrap());
+        let begun = Instant::now();
+        let refused = admit_chat_input(&host, chat, &handle);
+        assert_eq!(
+            refused.map(|work| work.finish(false)).map_err(String::from),
+            Err(STILL_PAUSING.into())
+        );
+        assert!(begun.elapsed() < SETTLING);
+    }
+
+    // A run that cagents starts by itself (no client request on this thread)
+    // keeps waiting past `wake` until the pause finishes.
+    let finished = Arc::new(AtomicBool::new(false));
+    let run_host = Arc::clone(&host);
+    let run_completion = Arc::clone(&completion);
+    let run_finished = Arc::clone(&finished);
+    let releaser = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(20));
+        run_completion.wake();
+        thread::sleep(Duration::from_millis(50));
+        run_finished.store(true, Ordering::Release);
+        run_host.lock().unwrap().retiring_providers.remove(&chat);
+        run_completion.finish();
+    });
+    let work = admit_chat_input(&host, chat, &handle).unwrap();
+    assert!(
+        finished.load(Ordering::Acquire),
+        "a run keeps waiting while the pause is still under way"
+    );
+    work.finish(false);
+    releaser.join().unwrap();
+}

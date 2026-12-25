@@ -220,7 +220,7 @@ pub(super) fn let_go(host: &SharedHost) -> LetGo {
 
     // Before they hear the last word, after which they leave.
     let connected = host.client_standing().connected_pids();
-    let (deliveries, terminals, mut sessions, ending) = {
+    let (deliveries, terminals, retiring, mut sessions, ending) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let deliveries: Vec<_> = state.clients.values().cloned().collect();
         let terminals: Vec<TerminalHandle> = state
@@ -229,10 +229,20 @@ pub(super) fn let_go(host: &SharedHost) -> LetGo {
             .map(|record| record.handle.clone())
             .filter(|handle| !handle.is_completed())
             .collect();
+        let retiring: Vec<_> = state.retiring_providers.values().cloned().collect();
         let sessions = held_sessions(&state);
-        (deliveries, terminals, sessions, ending_chats(&state))
+        (
+            deliveries,
+            terminals,
+            retiring,
+            sessions,
+            ending_chats(&state),
+        )
     };
     let modes = (!ending.is_empty()).then(|| save_modes(host, ending));
+    for retirement in &retiring {
+        retirement.wake();
+    }
     for delivery in &deliveries {
         delivery.part(host.proof());
     }
