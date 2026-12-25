@@ -1115,6 +1115,9 @@ cagents gh issue-status 12 15 18 -R OWNER/REPO         # one line each
 cagents gh issue-status 12 15 18 -R OWNER/REPO --json  # the same, for a script or an agent
 ```
 
+A link such as `https://github.com/OWNER/REPO/issues/12` can stand for a number,
+and names the repository, so `-R` can be left out. `cagents gh pr-status` takes one too.
+
 This reads up to 500 issues of one GitHub repository and says where each
 stands:
 
