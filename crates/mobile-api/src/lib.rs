@@ -1862,6 +1862,29 @@ pub struct SavedConversations {
     /// again may find more, or a better match.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reading: bool,
+    /// Why the search didn't look through everything that was said, so that
+    /// what matches may be missing. Absent when it did, for a search of no
+    /// words, and from a computer from before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsearched: Option<Unsearched>,
+}
+
+/// Why a `history.search` didn't look through everything that was said. Each
+/// passes: asked again after a pause, it may find more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unsearched {
+    /// Much of it is still to be read for the first time, which can take the
+    /// computer many minutes.
+    Reading,
+    /// Only the latest is still to be read, which takes a moment.
+    Latest,
+    /// Some of it couldn't be read, or not in the time a search has.
+    Partly,
+    /// None of it could be searched.
+    Failed,
+    #[serde(other)]
+    Unknown,
 }
 
 /// A conversation a provider keeps in its history on the computer.

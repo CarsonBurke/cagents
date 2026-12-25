@@ -122,6 +122,11 @@ pub(super) struct BrowserRuntime {
     /// [`browser_view::reports_typing`]: super::browser_view::reports_typing
     pub(super) typing: Option<ChromeControl>,
     pub(super) address_error: bool,
+    /// Its page's certificate can't be verified, and the person let it stand.
+    pub(super) unverified: bool,
+    /// Its page can't load more until it is reloaded, and the person hasn't
+    /// put that off.
+    pub(super) cut_off: bool,
     /// The pointer's shape over the page, from engines that report it.
     pub(super) cursor: Option<cosmic::iced::mouse::Interaction>,
     pub(super) load_state: Option<String>,
@@ -347,25 +352,6 @@ impl CardRuntime {
     pub(super) fn is_saving(&self) -> bool {
         match self {
             Self::Repository(runtime) => runtime.is_saving(),
-            Self::Loading
-            | Self::Failed(_)
-            | Self::Completed
-            | Self::Terminal(_)
-            | Self::Chat(_)
-            | Self::PullRequests(_)
-            | Self::Settings
-            | Self::Accounts
-            | Self::Automations
-            | Self::Work => false,
-            #[cfg(target_os = "linux")]
-            Self::Browser(_) => false,
-        }
-    }
-
-    /// Whether the user may discard unsaved changes on this pane to close it.
-    pub(super) fn can_abandon_unsaved_changes(&self) -> bool {
-        match self {
-            Self::Repository(runtime) => runtime.can_abandon_unsaved_changes(),
             Self::Loading
             | Self::Failed(_)
             | Self::Completed
@@ -765,7 +751,6 @@ mod tests {
             assert_eq!(runtime.restart_blocker(), None);
             assert!(!runtime.blocks_navigation());
             assert!(!runtime.is_saving());
-            assert!(!runtime.can_abandon_unsaved_changes());
         }
     }
 }

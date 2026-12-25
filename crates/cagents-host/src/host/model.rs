@@ -52,6 +52,7 @@ mod command_rollback;
 pub(super) mod command_runs;
 mod command_schema;
 mod commands;
+mod damaged;
 pub(super) use automations::{
     AccountRoute, AccountWait, CANCEL_WAITING, Claimed, SlotRetry, UnsentRun,
 };
@@ -471,9 +472,42 @@ impl Registry {
 
     /// Opens the registry in this installation's data directory.
     pub(crate) fn open() -> Result<Self, String> {
-        let dirs = crate::instance::project_dirs()
-            .ok_or_else(|| "the data directory is unavailable".to_owned())?;
-        Self::at(&dirs.data_dir().join("workspace-model.sqlite3"))
+        let path = Self::installed_path()?;
+        crate::damaged_database::finish(&path).map_err(|error| error.to_string())?;
+        Self::at(&path)
+    }
+
+    /// As [`Self::open`], but replaces a damaged registry by what can still be
+    /// read of it. Nothing else may have it open.
+    pub(crate) fn open_or_repair() -> Result<Self, String> {
+        Self::open_or_repair_at(&Self::installed_path()?)
+    }
+
+    fn open_or_repair_at(path: &Path) -> Result<Self, String> {
+        crate::damaged_database::finish(path).map_err(|error| error.to_string())?;
+        if crate::damaged_database::noted(path).is_some()
+            && let Err(error) = damaged::repair(path)
+        {
+            // It may have worked until now, so a full disk that keeps it from
+            // being replaced needn't keep the service from starting. Only one
+            // whose replacement began can't be opened.
+            tracing::error!(%error, "the damaged workspace registry could not be replaced");
+            crate::damaged_database::finish(path).map_err(|error| error.to_string())?;
+        }
+        Self::at(path).or_else(|error| {
+            // A registry that isn't there has nothing to look at.
+            if path.exists() && damaged::repair(path)? {
+                Self::at(path)
+            } else {
+                Err(error)
+            }
+        })
+    }
+
+    /// Has the next start repair this installation's registry if it is
+    /// damaged, which one that reads only its sound pages wouldn't find.
+    pub(crate) fn look_for_damage() -> Result<(), String> {
+        crate::host::damaged::look(&Self::installed_path()?)
     }
 
     /// Opens or creates the registry at `path`.
@@ -959,7 +993,7 @@ impl Registry {
         version: u32,
     ) -> Result<(WorkspaceModel, Vec<crate::model::CardId>), String> {
         let model = self.model_snapshot(version)?;
-        let closed = views::store::closed_pane_ids(&self.db)?;
+        let closed = views::store::closed_pane_ids(&self.db, version)?;
         Ok((model, closed))
     }
 
@@ -2647,9 +2681,6 @@ mod tests {
             vec![second.clone(), chat.clone(), first.clone()]
         );
         assert!(!registry.apply(&edit).unwrap().changed);
-        let mut folded = WorkspaceModel::default();
-        folded.fold(applied.model.sequence, &edit);
-        assert_eq!(folded.navigation_orders, applied.model.navigation_orders);
         drop(registry);
         let mut registry = Registry::at(&database).unwrap();
         assert_eq!(
@@ -2685,7 +2716,7 @@ mod tests {
     }
 
     #[test]
-    fn a_noop_drag_keeps_new_channels_above_saved_order_in_fold_peers_and_restart() {
+    fn a_noop_drag_keeps_new_channels_above_saved_order_in_peers_and_restart() {
         use crate::workspace_model::NavigationItem;
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("navigation.sqlite3");
@@ -2733,10 +2764,6 @@ mod tests {
             applied.model.channels, created.channels,
             "drag changes no channel identity, title or rank"
         );
-        let mut folded = saved;
-        folded.fold(created.sequence, &create);
-        folded.fold(applied.model.sequence, &drag);
-        assert_eq!(folded.navigation_orders, applied.model.navigation_orders);
         let repeated = registry.apply(&drag).unwrap();
         assert!(!repeated.changed);
         assert_eq!(repeated.model.sequence, applied.model.sequence);
@@ -2764,8 +2791,6 @@ mod tests {
             moved.model.navigation_orders[0].items,
             vec![worktree, old, added_worktree, newest]
         );
-        folded.fold(moved.model.sequence, &move_newest);
-        assert_eq!(folded.navigation_orders, moved.model.navigation_orders);
         assert_eq!(
             peer.model().unwrap().navigation_orders,
             moved.model.navigation_orders
@@ -3142,17 +3167,17 @@ mod tests {
             .unwrap();
         drop(registry);
         let mut registry = Registry::at(&path).unwrap();
-        let mut observed = registry.model().unwrap();
-        assert_eq!(observed.projects[0].kind, ProjectKind::Folder);
+        assert_eq!(
+            registry.model().unwrap().projects[0].kind,
+            ProjectKind::Folder
+        );
         let repeat = ModelEdit::ReopenProject {
             repository: "/folder".into(),
             name: "Renamed".into(),
             kind: ProjectKind::Git,
         };
         let applied = registry.apply(&repeat).unwrap();
-        observed.fold(applied.model.sequence, &repeat);
         assert_eq!(applied.model.projects[0].kind, ProjectKind::Folder);
-        assert_eq!(observed.projects[0].kind, ProjectKind::Folder);
         registry
             .apply(&ModelEdit::CloseProject {
                 repository: "/folder".into(),

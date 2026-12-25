@@ -13,6 +13,7 @@ use std::{
 #[path = "editor_widget.rs"]
 pub mod text_editor;
 
+mod conflicts;
 mod device_host;
 mod diff_find;
 mod diff_layout;
@@ -31,6 +32,7 @@ mod trail;
 mod typing;
 mod update;
 mod view;
+pub use conflicts::KeptLines;
 pub use device_host::{EarlierSaves, SelectedDevice, UnreachableDevice};
 pub use diff_selection::{DiffKeyboard, LinesRef};
 pub use file_host::{DeviceFiles, FileHost};
@@ -43,7 +45,7 @@ use view::{
     DIFF_MARKER_WIDTH, DIFF_ROW_PADDING, DiffAnnotationMeasure, DiffFold, DiffHorizontalContent,
     DiffScrollGeometry, DiffScrollObserver, DiffScrollPolicy, DiffViewportReport, DrawnCode,
     completion_row, diff_fold_row, diff_header, diff_model_view, diff_surface,
-    editable_document_view, editor_surface, find_strip, inline_diff_row,
+    disk_comparison_view, editable_document_view, editor_surface, find_strip, inline_diff_row,
     inline_diff_row_with_review, pdf_document_view, replace_field_key, split_diff_row,
     split_diff_row_with_review, staging_choices,
 };
@@ -105,11 +107,12 @@ use crate::{
     lsp::{LspCompletionItem, LspDocumentId, LspPosition, LspRange, LspTextEdit},
     model::{CardId, RepositoryView},
     repository::{
-        CancellationToken, ChangeArea, ChangeKind, ChangedPath, CommitSummary, ConflictKind,
-        DiffBasis, DiffContent, DiffSide, FileInventoryDigest, FileInventoryRead,
-        HISTORY_PAGE_SIZE, HistoryRequest, HistoryRevision, MAX_DIFF_SIDE_BYTES,
+        CancellationToken, ChangeArea, ChangeKind, ChangedPath, CommitSummary, Conflict,
+        ConflictKind, ConflictSide, DiffBasis, DiffContent, DiffSide, FileInventoryDigest,
+        FileInventoryRead, HISTORY_PAGE_SIZE, HistoryRequest, HistoryRevision, MAX_DIFF_SIDE_BYTES,
         MAX_FILE_INVENTORY_OUTPUT_BYTES, Oid, ProcessFailureKind, RepoPath, RepositoryError,
-        RepositoryService, RepositorySnapshot, StatusSnapshot, ValidatedRefName, WorkingFiles,
+        RepositoryService, RepositorySnapshot, ResolveConflictRequest, ShownConflict,
+        StatusSnapshot, ValidatedRefName, WorkingFiles,
     },
     ui_controls::{Icon, icon_button},
 };
@@ -681,7 +684,7 @@ impl TabFocus<'_> {
     pub fn description(self) -> String {
         let toggle = self.toggle.map(|chord| {
             crate::interaction::KeyChord::new(chord)
-                .label()
+                .spoken()
                 .into_owned()
         });
         if self.moves {
@@ -692,7 +695,7 @@ impl TabFocus<'_> {
             description
         } else {
             let mut description =
-                "Tab indents. To leave the editor, press Escape, then Tab or Shift+Tab.".to_owned();
+                "Tab indents. To leave the editor, press Escape, then Tab or Shift Tab.".to_owned();
             if let Some(chord) = toggle {
                 description.push_str(&format!(" Press {chord} to make Tab move focus instead."));
             }
@@ -1031,6 +1034,25 @@ pub enum RepositoryAction {
         hunk: HunkRef,
         stage: bool,
     },
+    /// Makes one side of the conflict on screen, which was `shown`, the file.
+    /// Run by the host, as [`RepositoryRuntime::conflict_resolution`] says.
+    ResolveConflict {
+        card: CardId,
+        shown: Box<ShownConflict>,
+        keep: ConflictSide,
+    },
+    /// Replaces one of the conflicts marked in the text at `revision` with the
+    /// lines kept of it, as one edit that Undo takes back.
+    KeepLines {
+        card: CardId,
+        revision: u64,
+        conflict: usize,
+        keep: KeptLines,
+    },
+    /// Opens the text of a file in conflict at the first of its conflicts.
+    EditConflicts {
+        card: CardId,
+    },
     /// [`Self::StageHunk`] for the changes among the selected lines alone;
     /// [`RepositoryRuntime::line_staging`] says what to run.
     StageLines {
@@ -1365,6 +1387,9 @@ impl RepositoryAction {
             | Self::CopyImage { card }
             | Self::StageSelected { card, .. }
             | Self::StageHunk { card, .. }
+            | Self::ResolveConflict { card, .. }
+            | Self::KeepLines { card, .. }
+            | Self::EditConflicts { card }
             | Self::StageLines { card, .. }
             | Self::RevertLines { card, .. }
             | Self::LinesRefused { card, .. }
@@ -1633,6 +1658,8 @@ struct EditorDocument {
     /// The brackets last found beside the caret, for the text and caret they
     /// were found at.
     matched_brackets: std::cell::Cell<Option<typing::MatchedBrackets>>,
+    /// The conflicts last read from the text, and at which revision.
+    conflicts: std::cell::RefCell<Option<(u64, Arc<conflicts::Conflicts>)>>,
 }
 
 /// What a save whose disk didn't confirm it means for the text. The write
@@ -4777,5 +4804,7 @@ fn repository_files(files: &WorkingFiles, status: &StatusSnapshot) -> Vec<Reposi
         .collect()
 }
 
+#[cfg(test)]
+mod diff_page_tests;
 #[cfg(test)]
 mod tests;

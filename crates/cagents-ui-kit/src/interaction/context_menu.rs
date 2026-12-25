@@ -564,6 +564,9 @@ fn menu_nodes(menus: Vec<widget::context_menu::OpenMenu>) -> A11yTree {
                 None => Role::MenuItem,
             });
             node.set_label(item.name.as_ref());
+            if let Some(shortcut) = &item.shortcut {
+                node.set_description(format!("Shortcut: {}", KeyChord::from(shortcut).spoken()));
+            }
             if let Some(checked) = item.checked {
                 node.set_toggled(checked.into());
             }
@@ -642,7 +645,7 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for PointerAwareMenu<'_
             if *repeat || !self.submenu {
                 // Held down, it closes no more than the menu it was pressed on.
                 *self.escaped = !*repeat;
-                super::note_menu_key(event);
+                super::rest_menu_key(event);
                 shell.capture_event();
                 shell.request_redraw();
                 return;
@@ -745,7 +748,7 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for PointerAwareMenu<'_
             shell.capture_event();
         }
         if shell.is_event_captured() {
-            super::note_menu_key(event);
+            super::rest_menu_key(event);
         }
     }
     fn draw(
@@ -1420,7 +1423,7 @@ mod tests {
         let viewport = Rectangle::with_size(window);
         let anchor = mouse::Cursor::Available(Point::new(20.0, 20.0));
         let mut element = surface(widget::menu::items(
-            &std::collections::HashMap::new(),
+            &crate::interaction::menu_shortcuts([(&["Shift+F2".to_owned()][..], RowAction(0))]),
             vec![
                 Item::Button("Rename…", None, RowAction(0)),
                 Item::ButtonDisabled("Copy path", None, RowAction(1)),
@@ -1518,6 +1521,11 @@ mod tests {
         assert_eq!(named(&nodes, "Context menu").children().len(), 3);
         assert_eq!(named(&nodes, "Rename…").role(), Role::MenuItem);
         assert!(!named(&nodes, "Rename…").is_disabled());
+        assert_eq!(
+            named(&nodes, "Rename…").description(),
+            Some("Shortcut: Shift F2")
+        );
+        assert_eq!(named(&nodes, "Copy path").description(), None);
         assert!(named(&nodes, "Copy path").is_disabled());
         assert_eq!(named(&nodes, "Worktrees").is_expanded(), Some(false));
 

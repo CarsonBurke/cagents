@@ -3505,7 +3505,7 @@ fn title_update(model: &WorkspaceModel, edit: ModelEdit) -> ModelUpdate {
     };
     let sequence = model.sequence + 1;
     let mut after = model.clone();
-    after.fold(sequence, &edit);
+    test_server::retitle(&mut after, &edit);
     let channel = after.channel(*id).expect("fixture has a canonical channel");
     assert_ne!(
         model.channel(*id),
@@ -11093,16 +11093,17 @@ fn a_kept_closed_pane_whose_stop_settles_off_strip_goes_with_its_strip() {
         let strip = Cagents::rebuild_workspace(&app.durable);
         app.workspace = Cagents::rebuild_workspace(&Default::default());
         app.status = None;
+        app.notices.clear();
         drop(
             app.update(Message::ChatUi(super::super::chat_ui::Action::Retired(
                 stopping,
                 Ok(()),
             ))),
         );
-        assert!(
-            app.status.is_none(),
-            "visited={visited}: nothing went wrong: {:?}",
-            app.status
+        assert_eq!(
+            super::super::tests::last_notice(&app),
+            None,
+            "visited={visited}: nothing went wrong"
         );
         assert!(
             app.closes_out_of_sight(pane.id),
@@ -13961,7 +13962,7 @@ fn a_restored_chat_held_behind_a_stop_is_released_once_it_stops() {
             session: source.clone(),
             card: closed,
             title: "Closed".into(),
-            close_receipt: None,
+            close_receipt: Some(uuid::Uuid::new_v4()),
             refused: None,
             dismissed: false,
             stopped: false,
@@ -13976,7 +13977,7 @@ fn a_restored_chat_held_behind_a_stop_is_released_once_it_stops() {
     drop(app.resume_stopping_chats());
     let target = app
         .background_close_for_test(closed)
-        .expect("the stop is asked again");
+        .expect("the stop's answer is read");
     drop(
         app.update(Message::ChatUi(super::super::chat_ui::Action::Retired(
             target,
@@ -14002,7 +14003,7 @@ fn a_restored_chat_held_behind_a_refused_stop_goes_back_to_what_runs() {
             session: source.clone(),
             card: closed,
             title: "Closed".into(),
-            close_receipt: None,
+            close_receipt: Some(uuid::Uuid::new_v4()),
             refused: None,
             dismissed: false,
             stopped: false,
@@ -14012,7 +14013,7 @@ fn a_restored_chat_held_behind_a_refused_stop_goes_back_to_what_runs() {
     drop(app.resume_stopping_chats());
     let target = app
         .background_close_for_test(closed)
-        .expect("the stop is asked again");
+        .expect("the stop's answer is read");
     drop(
         app.update(Message::ChatUi(super::super::chat_ui::Action::Retired(
             target,

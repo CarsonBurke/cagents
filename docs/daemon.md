@@ -108,7 +108,9 @@ it. `enable` and `disable` leave alone a unit of that name that cagents did not
 write. To manage another machine, run the command there, for example
 `ssh HOST cagents daemon boot enable`.
 
-After a restart, the daemon reopens stopped chats and agents by itself only
+After a restart, agents cut off in a task they were given go on by themselves
+([Results and retries](agent-execution.md#results-and-retries)). The daemon
+reopens other stopped chats and agents by itself only
 when the computer's **Reopen chats and agents** setting is on, as `cagents daemon boot enable --resume-sessions` turns it on; otherwise,
 resume them with `cagents resume`. A session that could not resume is reported
 in notifications, which a computer with no window never shows, so there run
@@ -143,10 +145,27 @@ would have started such a daemon shows that error instead. An update keeps the
 claim for its successor without handing over another descriptor: the updater
 holds the outgoing daemon's lease, and the successor inherits it. A daemon that
 can't take the claim for any other reason, such as a read-only data directory,
-starts without it and logs a warning. A window
-claims its own saved window the same way, so a window in another session cannot
-open it twice; a new window there takes the next free one. Closed fresh device
-windows can be [archived during offline maintenance](persistence.md#retiring-closed-device-windows).
+starts without it and logs a warning.
+
+A claim that can't be read refuses every start, because nothing then says
+whether another daemon, update or maintenance has the data. The error names the
+file. Moving it aside frees the data, so do that only when none of them runs on
+any computer that shares the data directory. A claim is rewritten in place, in
+one write that keeps the file's length, and synced. That makes a record cut
+short unlikely, though a power failure can still tear the write.
+
+The claim also records a fingerprint of the computer, which is hashed for this
+use alone and appears nowhere else, and the boot and computer that served the
+data before. A start that fails, a refused daemon and offline maintenance pass
+that earlier entry on; a daemon drops it once it serves. It is how a later start
+tells its own computer's restart from another computer that shares the data
+directory. A daemon whose restore failed keeps the entry, though it may stay up
+for the sessions it already holds.
+
+A window claims its own saved window the same way, so a window in another
+session cannot open it twice; a new window there takes the next free one.
+Closed fresh device windows can be [archived during offline
+maintenance](persistence.md#retiring-closed-device-windows).
 
 Each window holds an exclusive slot lease and its own session database, and a
 shared compatibility fence excludes older single-window UIs. Startup rejects an
@@ -197,8 +216,8 @@ cagents daemon stop --confirm
 | `daemon downgrade-store SCHEMA` | Convert the shared workspace store back to an older schema for an older release; refuses while a daemon runs |
 | `terminal list`, `spawn`, `write`, `close`, `snapshot`, `wait` | Inspect and drive daemon-hosted terminals |
 | `project open`, `list`, `close` | Manage the projects every window shares, with or without a window running |
-| `channel spawn`, `list`, `close` | Manage the channels every window shares |
-| `channel move [PANE_OR_SESSION_OR_AGENT] (--to CHANNEL_ID \| --new TITLE [--project PATH])` | Move a live pane to a channel of any open project without restarting its session, into an existing channel or a new one titled `TITLE`, made in the project the pane is shown in or the one `--project` (also `--repository`) names. A chat or terminal no pane shows, such as one from `terminal spawn`, opens its pane there. The pane keeps working in its own checkout, and the reply says so when that is another project; a file or pull request view stays among its project's channels; accepts full pane/session IDs or an agent's full ID, unique ID prefix or unique name, and says where the pane now is. From a cagents terminal, leaving out the pane moves that terminal's own; see [Hosted agent execution](agent-execution.md#finding-other-sessions) |
+| `channel spawn`, `list`, `close` | Manage the channels every window shares. Commands take a channel by its title, its ID or at least four characters of that; one that fits several names them and does nothing |
+| `channel move [PANE_OR_SESSION_OR_AGENT] (--to CHANNEL \| --new TITLE [--project PATH])` | Move a live pane to a channel of any open project without restarting its session, into an existing channel or a new one titled `TITLE`, made in the project the pane is shown in or the one `--project` (also `--repository`) names. A chat or terminal no pane shows, such as one from `terminal spawn`, opens its pane there. The pane keeps working in its own checkout, and the reply says so when that is another project; a file or pull request view stays among its project's channels; accepts full pane/session IDs or an agent's full ID, unique ID prefix or unique name, and says where the pane now is. From a cagents terminal, leaving out the pane moves that terminal's own; see [Hosted agent execution](agent-execution.md#finding-other-sessions) |
 | `sessions [--project PATH \| --all \| --channel [CHANNEL] [--all]]` (alias `ls`), `whoami` | List live chats and agents in terminals in this project or everyone in a channel, or identify the caller and its peers; see [Hosted agent execution](agent-execution.md#finding-other-sessions) |
 | `transcript SESSION [-n N] [--before CURSOR] [--tools] [--full]` (alias `history`) | Read one page of a chat from its provider's saved history; see [Reading your channel](agent-execution.md#reading-your-channel) |
 | `resume [SESSION... \| --channel [CHANNEL] \| --project PATH \| --all] [--list]` | Reopen chats whose agent stopped, as each pane's Resume does in the app, for example on a headless machine after a reboot; exits 4 when one could not resume, saying why. With nothing named, or `--list`, lists what can be resumed and why each stopped; see [Resume a saved chat](user-guide.md#resume-a-saved-chat) |
@@ -258,6 +277,8 @@ cagents daemon stop --confirm
   stop.
 - `terminal spawn` without a command starts the default shell described in
   [Configuration](configuration.md#default-shell); `--cwd` sets its directory.
+  Its latest output is kept, as in a window, and shown again when the terminal
+  is started again after a restart of the computer.
 - Inside a hosted session, `terminal write` and `close` reach only the
   terminals that session controls; see
   [Hosted agent execution](agent-execution.md#finding-other-sessions).
@@ -572,6 +593,38 @@ holders as described above. After a reboot, or for older sessions without a
 surviving holder, the application recovers each terminal card from its saved
 record instead. The daemon keeps that record current for every terminal,
 including ones not on screen, by observing the foreground agent periodically.
+A reboot during an update is no different. No agent can have survived it, so
+the daemon replays nothing: it keeps the update's checkpoint in
+`daemon-upgrade/` as `daemon-upgrade.abandoned.json`, or as
+`daemon-upgrade.abandoned.ID.json` beside an earlier one, and starts. It then
+saves the conversation IDs and terminal resume hints that only the checkpoint
+recorded to the cards still showing those exact sessions. Archives are read
+newest first, by the time saved in them, and one from a version that recorded no
+time comes last. `daemon-upgrade.set-aside.json` lists each update that a reboot
+ended or a person abandoned until all of that is saved and reported, so a start
+that ends in between leaves the rest to the next. `cagents daemon status` names
+each chat whose ID could not be saved, until the next daemon start.
+
+The checkpoint of an update that had finished is archived the same way, but not
+listed, as cards have moved on since. The recovery record beside it shows that.
+
+The daemon does this only when its claim on the saved data shows that this
+computer ran the boot that saved the checkpoint. If the claim shows another
+computer, that one could still be updating, so the daemon refuses to start
+unless the update is recorded as finished. A Linux computer whose hostname
+changed counts as another one. If nothing recorded the computer, because a
+version that doesn't record it had the data last or an unreadable claim was
+moved aside, restore decides from the checkpoint alone, as it does without a
+reboot. The daemon refuses to start before that only if the checkpoint carries a
+running terminal that restore may not start again: the reboot ended it, so
+restore would fail, but only after it had restarted conversations.
+
+Cleanup reads the archives too, for the sessions they name. One that this
+version can't decode is skipped with a warning, once per daemon. While it is
+there, cleanup removes no ended conversation's receipts or ownership records,
+as it may name any of them. Nor does it remove any update's capture, as the
+archive may be of that update; checkpoints of finished updates still expire. An
+archive that can't be listed or read stops that pass, which tries again later.
 
 The daemon also stops itself rather than stay wedged. Everything it hosts
 serializes on one internal lock; if a single hold keeps another thread waiting
@@ -676,7 +729,8 @@ example after a reboot), when only the log names it for manual recovery from
 provider storage. Failures that concern the checkpoint itself still stop
 startup and keep it replayable.
 
-An interrupted checkpoint is never blindly replayed. Opening cagents then says
+Within the boot that saved it, an interrupted checkpoint is never blindly
+replayed or skipped. Opening cagents then says
 that an update was interrupted, and its **Open cagents** button starts without
 the checkpoint. The button first looks for agent programs the stopped daemon
 left running, and names any it finds instead of starting.
@@ -688,9 +742,12 @@ archive in place. A provider may have
 named a conversation's thread only after its pane was saved, leaving the
 checkpoint as the only record of that ID; the command lists those
 conversations, and the next daemon start saves each ID to the agent and pane
-still showing that exact chat, logging any it cannot. Reopen the remaining
-conversations manually from their provider session storage; do not delete
-checkpoint evidence just to get past an ownership error.
+still showing that exact chat, also if starts that failed had restarted it. A
+chat that another conversation was started in keeps that one. `cagents daemon
+status` names each chat whose ID could not be saved, until the next daemon
+start. Reopen those conversations with **Resume chat** in the new tab (+) menu,
+which lists saved conversations by title and folder; do not delete checkpoint
+evidence just to get past an ownership error.
 
 ### Legacy installations
 

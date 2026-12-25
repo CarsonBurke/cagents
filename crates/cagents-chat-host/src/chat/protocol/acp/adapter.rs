@@ -61,6 +61,8 @@ impl Acp {
                     self.accepts_turn()?;
                 }
                 let prompt = self.prompt(&text, &attachments)?;
+                // Behind a command that left the queue held, this message
+                // lets it go.
                 let step = match mode {
                     // What a stop or a refusal held in the queue was written
                     // first, so it goes first, in the same prompt.
@@ -91,6 +93,7 @@ impl Acp {
                         step
                     }
                 };
+                self.queue_held = false;
                 Ok(step)
             }
             Command::Slash { command } => {
@@ -101,6 +104,8 @@ impl Acp {
                     format!("/{text}")
                 };
                 let id = self.item_id();
+                // Only a message lets go of what a stop or a refusal held.
+                let held = self.queue_held;
                 let step = self.start_turn(
                     vec![json!({"type": "text", "text": text})],
                     vec![Item {
@@ -118,6 +123,7 @@ impl Acp {
                 if let Some(turn) = &mut self.turn {
                     turn.command = true;
                 }
+                self.queue_held = held;
                 Ok(step)
             }
             Command::Compact if self.compacts() => self.command(Command::Slash {
@@ -268,7 +274,10 @@ impl Acp {
                     {
                         return Err(format!("{label} does not offer the mode {mode:?}."));
                     }
-                    // The new process records the choice once it confirms it.
+                    if mode != BYPASS {
+                        self.save_awaited_mode(&mode)?;
+                    }
+                    // The new process records Always proceed once it runs so.
                     self.restart_to = Some(mode);
                     if self.restart_waits() {
                         step.events.extend(self.restart_status());
@@ -288,6 +297,14 @@ impl Acp {
                 }
                 self.chosen_mode = Some(mode.clone());
                 if self.bypass {
+                    self.save_antigravity_mode(BYPASS, &mut step);
+                    // The conversation can have left the mode that goes with
+                    // the switch, as `/plan` does; choosing again returns.
+                    let own = crate::agent::antigravity::BYPASS_SESSION_MODE;
+                    if self.config.offers_mode(own) && self.config.current_mode() != Some(own) {
+                        self.settings.push_back(Setting::Mode(own.into()));
+                        self.advance_settings(&mut step);
+                    }
                     return Ok(step);
                 }
                 let own = self.profile.own_mode(&mode).to_owned();
@@ -452,7 +469,9 @@ impl Acp {
                     // starts the next turn, and the rest follow it.
                     self.begin_held_turn(vec![queued], &mut step);
                 } else {
-                    // During one, it goes first when the turn ends.
+                    // During one, it goes first when the turn ends, though
+                    // the turn is a command that left the queue held.
+                    self.queue_held = false;
                     self.queued.insert(0, queued);
                     self.queue_changed(&mut step);
                 }
@@ -653,10 +672,7 @@ impl Adapter for Acp {
         self.setting_in_flight
             || !self.settings.is_empty()
             || self.restart_to.is_some()
-            || self
-                .pending
-                .values()
-                .any(|pending| !matches!(pending, Pending::ListTitle { .. }))
+            || self.reply_pending()
     }
 
     fn mode_pending(&self) -> bool {

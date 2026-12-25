@@ -221,7 +221,10 @@ const KNOWN_WINDOW_DB_FILES: &[&str] = &[
     "sessions.sqlite3-wal",
     "sessions.sqlite3-shm",
     "sessions.sqlite3-journal",
+    OPENING_MARK_FILE,
 ];
+/// What a window that ended as it opened leaves. It holds nothing.
+const OPENING_MARK_FILE: &str = "sessions.sqlite3.opening";
 
 /// Safely reap empty `device-*` window directories and stale, closed fresh
 /// (`device-w*`) window directories that are unheld and older than their
@@ -302,16 +305,10 @@ pub(crate) fn reap_stale_device_windows(
         };
         // Again, as a window can have opened and closed meanwhile.
         let Some(directory) = due() else { continue };
-        if !directory.saved {
-            if fs::remove_dir(&path).is_ok() {
-                reaped += 1;
-            }
-            continue;
-        }
         // A window starts with the chat drafts and reviews of the one it was
         // opened from, so those can't keep it for good.
         let drafts = !is_older_than(directory.used, now, UNSENT_DRAFT_RETENTION);
-        if may_hold_unsent_text(&path.join(WINDOW_DB_FILE), drafts) {
+        if directory.saved && may_hold_unsent_text(&path.join(WINDOW_DB_FILE), drafts) {
             continue;
         }
         let mut removed_all = true;
@@ -365,7 +362,7 @@ impl WindowDirectory {
             {
                 return None;
             }
-            directory.saved = true;
+            directory.saved |= name != OPENING_MARK_FILE;
             if name != "sessions.sqlite3-shm" {
                 directory.used = directory.used.max(metadata.modified().ok());
             }
@@ -851,6 +848,44 @@ mod tests {
                 "{lock} kept the window from opening while it was removed"
             );
         }
+    }
+
+    /// One that crashed as it opened, or lost power, is reaped like any other.
+    #[cfg(any(feature = "ui", feature = "host"))]
+    #[test]
+    fn the_mark_of_a_window_that_ended_early_does_not_keep_it() {
+        const HOUR: Duration = Duration::from_secs(3600);
+        let data = private_tempdir();
+        let runtime = private_tempdir();
+        let fresh = super::super::fresh_window_slot();
+        seed(data.path(), &fresh);
+        let windows = data.path().join("windows");
+        let directories = [
+            windows.join(&fresh),
+            windows.join("device-0123456789abcdef"),
+        ];
+        let long_ago = SystemTime::now() - 2 * HOUR;
+        for directory in &directories {
+            fs::create_dir_all(directory).unwrap();
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(directory.join(OPENING_MARK_FILE), b".").unwrap();
+            for file in fs::read_dir(directory).unwrap() {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(file.unwrap().path())
+                    .unwrap()
+                    .set_modified(long_ago)
+                    .unwrap();
+            }
+            fs::File::open(directory)
+                .unwrap()
+                .set_modified(long_ago)
+                .unwrap();
+        }
+        let reaped =
+            reap_stale_device_windows(data.path(), runtime.path(), HOUR, HOUR, &[]).unwrap();
+        assert_eq!(reaped, 2);
+        assert!(directories.iter().all(|directory| !directory.exists()));
     }
 
     /// The last place that has what was typed in a window nothing reopens.
