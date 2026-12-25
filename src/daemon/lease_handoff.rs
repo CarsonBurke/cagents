@@ -55,7 +55,7 @@ pub(crate) fn decode_owner(bytes: &[u8]) -> io::Result<(HostSessionProof, u32)> 
     Ok((owner.proof, owner.pid))
 }
 
-#[cfg(any(target_os = "macos", all(test, feature = "host")))]
+#[cfg(any(target_os = "macos", feature = "host", feature = "test-support"))]
 pub(crate) fn read_owner_bytes(lock: &File) -> io::Result<Vec<u8>> {
     use std::os::unix::fs::FileExt;
 

@@ -401,6 +401,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::DiscardAndCloseRepository(_)
                 | Message::CancelRepositoryClose
                 | Message::WorktreeBranchChanged(_)
+                | Message::WorktreePrefixChanged(_)
                 | Message::WorktreeBaseChanged(_)
                 | Message::WorktreeDestinationChanged(_)
                 | Message::ToggleWorktreeAdvanced

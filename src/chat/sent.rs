@@ -1,15 +1,16 @@
 //! What became of a message whose sender lost the answer: asked by the key it
 //! was sent under, instead of sending it again.
 use super::{DeliveryKey, Deserialize, Serialize};
-use crate::model::HostSessionProof;
+use crate::model::DaemonRun;
 
 /// Asks after one message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Question {
     pub key: DeliveryKey,
-    /// The daemon the message was first sent to. Only that one can say that
-    /// it never got the message: named another, it would answer for itself.
-    pub service: HostSessionProof,
+    /// The run of the daemon the message was first sent to. Only that one can
+    /// say that it never got the message: named another, it would answer for
+    /// itself.
+    pub service: DaemonRun,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

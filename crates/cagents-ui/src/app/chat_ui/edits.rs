@@ -440,12 +440,13 @@ impl Runtime {
             .zip(&tallies)
             .map(|(card, tally)| match card {
                 // A deleted file's card is its heading alone.
-                _ if !tally.change(directory).shows_lines() => edit_card::estimate(0, 0),
+                _ if !tally.change(directory).shows_lines() => edit_card::estimate(0, 0, false),
                 Some((changed, lines, opened)) => edit_card::estimate(
-                    lines + usize::from(*changed > *lines as u64 || tally.patch_too_large),
+                    *lines,
                     opened.saturating_sub(1),
+                    *changed > *lines as u64 || tally.patch_too_large,
                 ),
-                None => edit_card::estimate(edit_card::PREVIEW_LINES, 0),
+                None => edit_card::estimate(edit_card::PREVIEW_LINES, 0, false),
             })
             .sum();
         let controls = usize::from(shown < tallies.len() || unfolded);
@@ -1197,11 +1198,11 @@ mod tests {
                 .name()
                 .contains("Patch too large to show")
         );
-        // Estimate includes the 1-line caption for the oversized card and 0
+        // Estimate includes the footer caption for the oversized card and 0
         // body lines for the empty-patch card.
         assert_eq!(
             runtime.turn_edits_estimate(turn),
-            edit_card::estimate(1, 0) + edit_card::estimate(0, 0) + step::GAP_S
+            edit_card::estimate(0, 0, true) + edit_card::estimate(0, 0, false) + step::GAP_S
         );
     }
 

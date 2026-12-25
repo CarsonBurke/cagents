@@ -3036,7 +3036,6 @@ impl Cagents {
                 ),
             );
         }
-        column.push(design::horizontal_rule());
         // The reason a result was refused stands over the keys, both on the
         // field glyph's column.
         fn foot(line: Element<'_, Message>) -> Element<'_, Message> {

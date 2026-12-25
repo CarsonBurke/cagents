@@ -33,6 +33,8 @@ enum StartupTrouble {
     OpenElsewhere,
     /// The disk had no room for what opening it writes.
     DiskFull,
+    /// Only a newer release can use what is saved here.
+    NewerStore,
     /// An update stopped partway, and no daemon starts until it is abandoned.
     UpdateInterrupted,
     /// The same of an update from before a restart, unless another computer
@@ -41,11 +43,12 @@ enum StartupTrouble {
 }
 
 impl StartupTrouble {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Failed,
         Self::StillStarting,
         Self::OpenElsewhere,
         Self::DiskFull,
+        Self::NewerStore,
         Self::UpdateInterrupted,
         Self::UpdateFromAnotherBoot,
     ];
@@ -57,7 +60,7 @@ impl StartupTrouble {
             .is_some_and(cagents::instance::state_claim::StateInUse::served_elsewhere)
         {
             Self::OpenElsewhere
-        } else if let Some(trouble) = Self::of_update(error) {
+        } else if let Some(trouble) = Self::of_start(error) {
             trouble
         } else if cagents::instance::is_daemon_still_starting(error) {
             Self::StillStarting
@@ -66,10 +69,13 @@ impl StartupTrouble {
         }
     }
 
-    fn of_update(error: &(dyn std::error::Error + 'static)) -> Option<Self> {
+    /// The trouble that kept the background service from starting, if it was
+    /// named.
+    fn of_start(error: &(dyn std::error::Error + 'static)) -> Option<Self> {
         use cagents::terminal::HostedTerminalStartError;
         std::iter::successors(Some(error), |&error| error.source()).find_map(|error| {
             match error.downcast_ref::<HostedTerminalStartError>()? {
+                HostedTerminalStartError::NewerStore => Some(Self::NewerStore),
                 HostedTerminalStartError::UpdateInterrupted => Some(Self::UpdateInterrupted),
                 HostedTerminalStartError::UpdateFromAnotherBoot => {
                     Some(Self::UpdateFromAnotherBoot)
@@ -86,6 +92,7 @@ impl StartupTrouble {
             Self::StillStarting => "--still-starting",
             Self::OpenElsewhere => "--open-elsewhere",
             Self::DiskFull => "--disk-full",
+            Self::NewerStore => "--newer-store",
             Self::UpdateInterrupted => "--update-interrupted",
             Self::UpdateFromAnotherBoot => "--update-from-another-boot",
         }
@@ -133,6 +140,11 @@ impl StartupTrouble {
                 vec![
                     "Everything saved so far is kept, and opens again once there is space.",
                 ],
+            ),
+            Self::NewerStore => (
+                "cagents has to be updated to open",
+                "A newer version of cagents saved your projects and chats, and this version can't open them. Nothing was changed.".to_owned(),
+                vec!["Install the latest version of cagents, then choose Retry."],
             ),
             Self::UpdateInterrupted => (
                 "An update was interrupted",
@@ -1672,6 +1684,15 @@ mod startup_trouble_tests {
         assert_eq!(StartupTrouble::of(&daemon), StartupTrouble::DiskFull);
         let error: Box<dyn std::error::Error> = "no such file".into();
         assert_eq!(StartupTrouble::of(error.as_ref()), StartupTrouble::Failed);
+    }
+
+    #[test]
+    fn what_a_newer_version_saved_asks_for_that_version() {
+        let error: Box<dyn std::error::Error> =
+            cagents::terminal::HostedTerminalStartError::NewerStore.into();
+        let trouble = StartupTrouble::of(error.as_ref());
+        assert_eq!(trouble, StartupTrouble::NewerStore);
+        assert_eq!(trouble.action(), "Retry");
     }
 
     #[test]

@@ -17,7 +17,7 @@ use thiserror::Error;
 
 use crate::{
     agent_execution::Authority,
-    model::{HostSessionProof, TerminalId, TerminalSession},
+    model::{DaemonRun, HostSessionProof, TerminalId, TerminalSession},
     terminal::{
         self, TerminalSpawnOptions,
         ipc::{
@@ -570,7 +570,7 @@ pub type PreparedChatResume = (
 pub struct ControlClient {
     device_id: Option<crate::device::DeviceId>,
     stream: UnixStream,
-    proof: HostSessionProof,
+    run: DaemonRun,
     /// The envelope version this connection speaks: `PROTOCOL_VERSION`,
     /// except for an update source admitted by `from_stream_at_source_protocol`.
     protocol: u16,
@@ -662,7 +662,7 @@ impl std::fmt::Debug for ControlClient {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ControlClient")
-            .field("proof", &self.proof)
+            .field("run", &self.run)
             .field("protocol", &self.protocol)
             .finish_non_exhaustive()
     }
@@ -714,7 +714,13 @@ impl ControlClient {
     }
 
     pub fn proof(&self) -> &HostSessionProof {
-        &self.proof
+        &self.run.proof
+    }
+
+    /// Which run of the daemon answers this connection. Anything it said that
+    /// only its memory backs holds for this run alone.
+    pub fn run(&self) -> &DaemonRun {
+        &self.run
     }
 
     /// Whether this connection negotiated the optional daemon operation.
@@ -737,19 +743,20 @@ impl ControlClient {
         self.capabilities = self.capabilities.without(capability);
     }
 
-    /// The stream and proof of a connection that has asked nothing since its
+    /// The stream and daemon of a connection that has asked nothing since its
     /// handshake, for a client that goes on in a protocol of its own, as a
     /// native chat does, without connecting and handshaking again.
     ///
     /// Panics if anything was asked on it: a reply or notification it read
     /// would be lost to the new owner.
-    pub fn into_handshaken_stream(self) -> (UnixStream, HostSessionProof) {
+    pub fn into_handshaken_stream(self) -> (UnixStream, DaemonRun) {
         assert_eq!(
             self.next_request_id, 2,
             "the connection has already sent a request"
         );
+        let turn = self.run.turn;
         let (stream, proof, _) = self.into_unsubscribed_stream();
-        (stream, proof)
+        (stream, DaemonRun { proof, turn })
     }
 
     /// Hand over a current-protocol connection after ordinary round trips.
@@ -768,7 +775,7 @@ impl ControlClient {
                 && self.terminal_streams.is_empty(),
             "only an unsubscribed current-protocol connection can be handed over"
         );
-        (self.stream, self.proof, self.next_request_id)
+        (self.stream, self.run.proof, self.next_request_id)
     }
 
     /// Whether nothing has arrived on this connection since its last reply,
@@ -4246,7 +4253,7 @@ impl ControlClient {
         let envelope = ClientEnvelope {
             version: self.protocol,
             request_id,
-            proof: Some(self.proof.clone()),
+            proof: Some(self.run.proof.clone()),
             request,
         };
         if let Some(deadline) = deadline {
@@ -4555,7 +4562,7 @@ impl ControlClient {
         if !proof.is_complete() {
             return Err(ControlError::IncompleteProof);
         }
-        if *proof != self.proof {
+        if *proof != self.run.proof {
             return Err(ControlError::ProofMismatch);
         }
         Ok(())

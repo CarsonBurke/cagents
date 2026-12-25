@@ -1510,3 +1510,72 @@ fn a_row_that_goes_with_its_menu_open_leaves_the_keyboard_beside_it() {
     projects.clear();
     assert_eq!(state.refresh(5, &projects), None);
 }
+
+#[test]
+fn a_worktree_with_only_untracked_files_shows_dirty_icon_and_label() {
+    let mut dirty = worktree("/src/feat-auth-middleware", "feat/auth-middleware", 1);
+    dirty.apply_status(&crate::repository::StatusSnapshot {
+        dirty: crate::repository::DirtyState {
+            untracked: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let mut clean = worktree("/src/widgets", "main", 0);
+    clean.apply_status(&crate::repository::StatusSnapshot::default());
+
+    let repo = project("widgets", vec![clean, dirty]);
+    let feature_key = (repo.id, repo.worktrees[1].id);
+    let projects = vec![repo];
+    let mut state = State::default();
+    state.refresh(1, &projects);
+    state.set_agents(Agents::from([(
+        feature_key,
+        vec![Agent {
+            card: CardId::new(),
+            title: "auth".into(),
+            provider: None,
+            state: AgentState::Shell,
+            channel: None,
+            last_used: Some(0),
+            position: 0,
+        }],
+    )]));
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let view = View {
+        state: &state,
+        projects: &projects,
+        editors: &[],
+        device: None,
+        current: Some(feature_key),
+        focused: true,
+        modal_open: false,
+        shortcuts: &shortcuts,
+    };
+
+    let clean_names = names(view.worktree(&projects[0], &projects[0].worktrees[0]));
+    assert!(
+        !clean_names.iter().any(|name| name.contains("uncommitted")),
+        "clean worktree should not show dirty icon: {clean_names:?}"
+    );
+    assert!(
+        clean_names
+            .iter()
+            .any(|name| name == "Open main, main checkout"),
+        "{clean_names:?}"
+    );
+
+    let dirty_names = names(view.worktree(&projects[0], &projects[0].worktrees[1]));
+    assert!(
+        dirty_names
+            .iter()
+            .any(|name| name == "1 uncommitted change"),
+        "untracked-only worktree should render the dirty icon: {dirty_names:?}"
+    );
+    assert!(
+        dirty_names
+            .iter()
+            .any(|name| name == "Open feat/auth-middleware, current, 1 change, 1 pane open in it"),
+        "untracked-only worktree row label should include change count: {dirty_names:?}"
+    );
+}
