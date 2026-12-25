@@ -332,11 +332,19 @@ mod tests {
         );
     }
 
-    /// With nothing unsent there is no draft to speak of, copy or discard.
+    /// Once its draft is discarded, there is none to speak of, copy or discard.
+    /// The pane stays for the chat to be read until this window closes it.
     #[test]
     fn a_chat_closed_elsewhere_speaks_of_a_draft_only_when_it_has_one() {
-        let (mut app, target, channel, _) = fixture("");
+        let (mut app, target, channel, _) = fixture("not sent yet");
         retire(&mut app, channel, target.card);
+        let text = visible_text(&app, target.card).join("\n");
+        assert!(text.contains("unsent draft"), "{text}");
+        assert!(!text.contains(CLOSED_WITH_NOTHING_UNSENT), "{text}");
+
+        let revision = runtime(&app, target).revision;
+        drop(app.handle_chat_ui(Action::DiscardClosedDraft(target, revision)));
+        drop(app.reconcile_shared_views());
         assert!(runtime(&app, target).closed_elsewhere);
         let text = visible_text(&app, target.card).join("\n");
         assert!(text.contains(CLOSED_WITH_NOTHING_UNSENT), "{text}");
