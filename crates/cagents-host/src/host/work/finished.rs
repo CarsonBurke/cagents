@@ -77,7 +77,7 @@ pub(in crate::host) fn start(host: &SharedHost) -> Result<Option<Cleaning>, Stri
     }))
 }
 
-/// Owns the thread. Dropping it lets a deletion Git has begun finish, stops
+/// Owns the thread. Dropping it lets a deletion that has begun finish, stops
 /// anything before that and joins the thread.
 pub(in crate::host) struct Cleaning {
     inner: Arc<Inner>,
