@@ -23,7 +23,7 @@
 
 use rusqlite::{OptionalExtension, Transaction};
 
-use super::{Layout, Object, Sql, inspect, published_layouts, tokens};
+use super::{Layout, Object, Sql, inspect, published_complete_layout, tokens};
 use crate::host::{damaged::quoted, model::ADDITIONS_SCHEMA};
 
 /// One table or index in each, in the order they are created.
@@ -97,7 +97,7 @@ pub(super) fn note_opening(tx: &Transaction<'_>) -> Result<Option<String>, Strin
 /// Drops every table that schema 72 doesn't know, whichever release added it: a
 /// daemon of that schema opens a store only with exactly its own.
 pub(super) fn remove(tx: &Transaction<'_>) -> Result<(), String> {
-    let (published, _) = published_layouts(ADDITIONS_SCHEMA - 1)?;
+    let published = published_complete_layout(ADDITIONS_SCHEMA - 1)?;
     let mut tables = Vec::new();
     for (kind, name, table, _) in inspect(tx)?.objects {
         if published.iter().any(|(_, _, known, _)| *known == table) {

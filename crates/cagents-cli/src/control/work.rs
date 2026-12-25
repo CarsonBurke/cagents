@@ -853,6 +853,7 @@ fn snapshots(
         snapshots,
         limit,
         &again,
+        super::budget::line_width(),
         cagents::chat::now_ms().unwrap_or_default(),
     ))
 }
@@ -864,11 +865,12 @@ fn snapshots_output(
     snapshots: Vec<SavedSnapshot>,
     limit: Option<usize>,
     again: &str,
+    width: usize,
     now_ms: u64,
 ) -> CommandOutput {
     let shown = super::budget::rows(limit).min(snapshots.len());
     let omitted = snapshots.len() - shown;
-    let mut human = snapshots_human(&snapshots[..shown], super::budget::line_width(), now_ms);
+    let mut human = snapshots_human(&snapshots[..shown], width, now_ms);
     if let Some(ending) = super::budget::ending(omitted, ["snapshot", "snapshots"], again) {
         human.push('\n');
         human.push_str(&ending);

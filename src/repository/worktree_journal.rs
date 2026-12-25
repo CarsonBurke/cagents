@@ -74,7 +74,6 @@ pub struct WorktreeOperationReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct WorktreeJournal {
     pub(super) version: u32,
     pub(super) request: CreateWorktreeRequest,

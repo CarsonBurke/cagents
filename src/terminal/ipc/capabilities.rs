@@ -120,6 +120,9 @@ pub enum Capability {
     ChatReopens,
     LinkedPrompts,
     DeviceSessions,
+    /// Reads [`super::named::Leaving`], which the daemon says to no other client.
+    /// It is no operation of its own.
+    DaemonLeaving,
     ChatOwnWindow,
 }
 
@@ -213,6 +216,7 @@ impl Capability {
         Self::ChatReopens,
         Self::LinkedPrompts,
         Self::DeviceSessions,
+        Self::DaemonLeaving,
         Self::ChatOwnWindow,
     ];
 
@@ -310,6 +314,7 @@ impl Capability {
             // session gives an agent as that session's, or refuses it.
             Self::LinkedPrompts => "agent.linked_prompts.v1",
             Self::DeviceSessions => "device.sessions.v1",
+            Self::DaemonLeaving => "daemon.leaving.v1",
             Self::ChatOwnWindow => "chat.own_window.v1",
         }
     }
@@ -332,9 +337,12 @@ pub struct Capabilities(u128);
 const _: () = assert!(Capability::ALL.len() <= u128::BITS as usize);
 
 impl Capabilities {
-    /// The control connection does not handle streaming terminal replay.
+    /// The control connection does not handle streaming terminal replay, and
+    /// reads no word that answers no request of its own.
     pub fn for_control_client() -> Self {
-        Self(Self::supported().0 & !Capability::AttachCheckedTerminal.bit())
+        Self::supported()
+            .without(Capability::AttachCheckedTerminal)
+            .without(Capability::DaemonLeaving)
     }
 
     pub fn supported() -> Self {

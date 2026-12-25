@@ -1772,4 +1772,78 @@ mod tests {
         state.bind(None, "Device name");
         assert_ne!(state.run_id, old);
     }
+
+    /// Tab and Shift+Tab pass over a disabled text input instead of landing on
+    /// it and losing focus on the next diff.
+    #[test]
+    fn disabled_text_input_is_passed_over_by_tab_traversal() {
+        use cosmic::iced::advanced::widget::operation::{self, Outcome, focusable};
+        use std::sync::{Arc, Mutex};
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let limits = layout::Limits::new(Size::ZERO, Size::new(400.0, 200.0));
+        let before = Id::new("test.input.tab.before");
+        let field_id = Id::new("test.input.tab.disabled");
+        let after = Id::new("test.input.tab.after");
+        let build = || -> Element<'static, u8> {
+            widget::column::with_children(vec![
+                widget::button::custom(widget::text("Before"))
+                    .id(before.clone())
+                    .on_press(1_u8)
+                    .into(),
+                TextInput::new("Saved URL", "https://example.test")
+                    .id(field_id.clone())
+                    .into(),
+                widget::button::custom(widget::text("After"))
+                    .id(after.clone())
+                    .on_press(2_u8)
+                    .into(),
+            ])
+            .into()
+        };
+        let run = |element: &mut Element<'static, u8>,
+                   tree: &mut Tree,
+                   mut operation: Box<dyn Operation>| {
+            let node = element.as_widget_mut().layout(tree, &renderer, &limits);
+            loop {
+                element.as_widget_mut().operate(
+                    tree,
+                    Layout::new(&node),
+                    &renderer,
+                    operation.as_mut(),
+                );
+                match operation.finish() {
+                    Outcome::Chain(next) => operation = next,
+                    _ => break,
+                }
+            }
+        };
+        let focused = |element: &mut Element<'static, u8>, tree: &mut Tree| {
+            let found: Arc<Mutex<Option<Id>>> = Arc::default();
+            let sink = Arc::clone(&found);
+            run(
+                element,
+                tree,
+                Box::new(operation::map(focusable::find_focused(), move |id| {
+                    *sink.lock().unwrap() = Some(id);
+                })),
+            );
+            found.lock().unwrap().clone()
+        };
+
+        let mut view = build();
+        let mut tree = Tree::new(&view);
+        for expected in [&before, &after, &before] {
+            run(&mut view, &mut tree, Box::new(focusable::focus_next()));
+            view = build();
+            tree.diff(view.as_widget_mut());
+            assert_eq!(focused(&mut view, &mut tree), Some(expected.clone()));
+        }
+        for expected in [&after, &before] {
+            run(&mut view, &mut tree, Box::new(focusable::focus_previous()));
+            view = build();
+            tree.diff(view.as_widget_mut());
+            assert_eq!(focused(&mut view, &mut tree), Some(expected.clone()));
+        }
+    }
 }
