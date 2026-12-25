@@ -6,7 +6,7 @@ use super::super::{
     command_runs::{self, AcceptedCommand, Prepared, SubmissionError},
     commands::remember_command_project_in,
     lineage, mailbox,
-    records::agent_over_stored,
+    records::{agent_over_stored, run_over_stored},
     repository_key, take_ordinal, views, worktree_repair,
 };
 use super::{
@@ -18,6 +18,7 @@ use super::{
     saved_conversation,
 };
 use crate::{
+    account::AccountId,
     agent_execution::{
         AcceptanceError, Accepted, Agent, Destination, DirectoryIdentity, MAX_PARENT_DEPTH, Origin,
         Placement, ResultSummary, Run, Spec, State, Submit, Submitted, Update, WAITS_FOR_SLOT,
@@ -549,6 +550,52 @@ impl Registry {
         Ok(true)
     }
 
+    /// Settles that `agent`, of which nothing has started, starts on
+    /// `account` with `run`, which `said` tells its owner. Returns both as
+    /// they are then.
+    pub(crate) fn settle_agent_account(
+        &mut self,
+        agent: &Agent,
+        run: &Run,
+        account: AccountId,
+        said: String,
+    ) -> Result<(Agent, Run), String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let mut settled = read_agent(&tx, agent.id)?;
+        let mut told = read_agent_run(&tx, run.id)?;
+        if settled.spec != agent.spec
+            || settled.session.is_some()
+            || !is_live_agent(&tx, agent.id)?
+            || told != *run
+            || !run_is_unsent(&tx, run.id)?
+        {
+            return Err("The agent changed while its account was settled; try again".into());
+        }
+        settled.spec.account = Some(account);
+        told.result.diagnostic = Some(said);
+        told.result.bound();
+        tx.execute(
+            "UPDATE agents SET record = ?2 WHERE id = ?1",
+            params![agent.id.to_string(), agent_over_stored(&tx, &settled)?],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.execute(
+            "UPDATE agent_runs SET record = ?2 WHERE id = ?1",
+            params![run.id.to_string(), run_over_stored(&tx, &told)?],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.execute(
+            "UPDATE metadata SET sequence = sequence + 1 WHERE key = 0",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok((settled, told))
+    }
+
     /// Whether `run` waits, unsent, for a free agent slot.
     pub(crate) fn agent_run_waits_for_slot(&self, run: RunId) -> Result<bool, String> {
         run_waits_for_slot(&self.db, run)
@@ -597,6 +644,50 @@ impl Registry {
         Ok(self
             .previous_agent_acceptance(origin, &request)?
             .map(|accepted| Submitted { request, accepted }))
+    }
+
+    /// The request that created `agent`, whoever made it, and the run it
+    /// became, if everything asked of the agent ended without being sent. Its
+    /// prompt is followed by those that waited behind it, in their order.
+    pub(crate) fn never_sent(&self, agent: AgentId) -> Result<Option<Submitted>, String> {
+        // An interrupted run may have reached its provider.
+        let runs = self
+            .db
+            .prepare(
+                "SELECT request, record FROM agent_runs WHERE agent = ?1
+                   AND NOT EXISTS(SELECT 1 FROM agent_runs o WHERE o.agent = ?1
+                       AND o.state NOT IN ('failed', 'cancelled'))
+                 ORDER BY rowid",
+            )
+            .and_then(|mut query| {
+                query
+                    .query_map([agent.to_string()], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(|error| error.to_string())?;
+        let Some(((request, run), behind)) = runs.split_first() else {
+            return Ok(None);
+        };
+        let agent = self.agent(agent)?;
+        if !self.agent_never_started(&agent)? {
+            return Ok(None);
+        }
+        let mut request: Submit = decode(request)?;
+        for (waited, _) in behind {
+            let waited: Submit = decode(waited)?;
+            request.prompt.push_str("\n\n");
+            request.prompt.push_str(&waited.prompt);
+        }
+        Ok(Some(Submitted {
+            request,
+            accepted: Accepted {
+                agent,
+                run: decode(run)?,
+                created: false,
+            },
+        }))
     }
 
     pub(crate) fn submitted_request(
