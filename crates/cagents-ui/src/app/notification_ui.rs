@@ -1,8 +1,6 @@
 //! Windows mirror attention and report focus; only the daemon delivers alerts.
 mod device_desktop;
 
-use super::automation_ui::transport;
-use super::request_failure::{Activity, Failure};
 use super::update_resume::out_of_usage;
 use super::*;
 use crate::{
@@ -50,10 +48,6 @@ pub enum Action {
     /// The established notification watch disconnected before a fresh watch
     /// bound, so live panes owe one catch-up read on the next `HostBound`.
     HostDisconnected,
-    LifecycleResolved {
-        generation: u64,
-        result: Result<crate::automations::LifecyclePage, LifecycleReadError>,
-    },
     SessionActivationExpired {
         session: TerminalId,
         generation: u64,
@@ -73,25 +67,6 @@ pub enum Action {
     Test,
     Tested(Result<TestOutcome, String>),
     Failed(String),
-}
-
-/// Why the pause a notice is about couldn't be read: it is no longer kept, or
-/// this window may not read it, which the refusal explains.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LifecycleReadError {
-    Unavailable,
-    Refused(Failure),
-}
-
-#[derive(Clone)]
-struct LifecycleActivation {
-    id: uuid::Uuid,
-    sequence: u64,
-    generation: u64,
-    registry: uuid::Uuid,
-    host: HostSessionProof,
-    backend: Option<(String, String, String)>,
-    workspace: Weak<WorkspaceState>,
 }
 
 fn lifecycle_backend() -> Option<(String, String, String)> {
@@ -114,6 +89,10 @@ const MAX_VIEWED_RUN_RECEIPTS: usize = 128;
 struct AttentionUpdates {
     /// The cards with news.
     unread: BTreeSet<CardId>,
+    /// The notices that were read elsewhere since the last look.
+    reads: Vec<uuid::Uuid>,
+    /// The cards those leave without news.
+    read: BTreeSet<CardId>,
     /// For each card whose news says a run failed or ended without an
     /// outcome, the worst it says.
     concerns: BTreeMap<CardId, crate::sidebar::UpdateConcern>,
@@ -157,56 +136,6 @@ impl ViewedRun {
     }
 }
 
-fn read_lifecycle(
-    activation: &LifecycleActivation,
-    context: transport::Context,
-) -> Result<crate::automations::LifecyclePage, LifecycleReadError> {
-    if lifecycle_backend() != activation.backend {
-        return Err(LifecycleReadError::Unavailable);
-    }
-    let scoped = context.is_scoped();
-    let mut client = context
-        .connect_existing()
-        .map_err(|_| LifecycleReadError::Unavailable)?;
-    if client.proof() != &activation.host {
-        return Err(LifecycleReadError::Unavailable);
-    }
-    if client
-        .workspace_registry_identity()
-        .map_err(|_| LifecycleReadError::Unavailable)?
-        != activation.registry
-    {
-        return Err(LifecycleReadError::Unavailable);
-    }
-    // At SQLite's maximum sequence there cannot be a later receipt. The
-    // receiver still requires exact equality; it never substitutes the latest.
-    let before = activation
-        .sequence
-        .checked_add(1)
-        .filter(|value| *value <= i64::MAX as u64);
-    let page = match client
-        .request(crate::automations::Request::Audit {
-            id: activation.id,
-            before,
-            limit: 1,
-        })
-        .map_err(|error| {
-            Failure::permission_denied(&error, Activity::ViewLifecycle, scoped)
-                .map_or(LifecycleReadError::Unavailable, LifecycleReadError::Refused)
-        })? {
-        crate::automations::Response::Audit(page) => page,
-        _ => return Err(LifecycleReadError::Unavailable),
-    };
-    if client
-        .workspace_registry_identity()
-        .map_err(|_| LifecycleReadError::Unavailable)?
-        != activation.registry
-    {
-        return Err(LifecycleReadError::Unavailable);
-    }
-    Ok(page)
-}
-
 mod unfinished;
 use unfinished::Unfinished;
 
@@ -230,6 +159,17 @@ impl ManagedActivation {
             _ => &self.session,
         }
     }
+
+    /// Whether `card` shows the very process this agent runs.
+    fn runs_in(&self, card: &CardState) -> bool {
+        use crate::agent_execution::HostedSession;
+        let shown = match &card.kind {
+            CardKind::Chat(session) => HostedSession::Chat(session.clone()),
+            CardKind::Terminal(session) => HostedSession::Terminal(session.clone()),
+            _ => return false,
+        };
+        self.session.same_process(&shown)
+    }
 }
 
 #[derive(Default)]
@@ -246,8 +186,22 @@ struct Pending {
 pub(super) struct Preview {
     pub notice: uuid::Uuid,
     pub rank: usize,
+    /// The notice's title, then its body on the lines after it.
     pub text: String,
     seen: u64,
+}
+
+impl Preview {
+    /// What it says to someone who already knows it is about `title`: a
+    /// notice is usually titled as the chat it is from.
+    pub(super) fn beyond(&self, title: &str) -> &str {
+        match self.text.split_once('\n') {
+            Some((about, body)) if about == crate::notifications::presentation::title(title) => {
+                body
+            }
+            _ => &self.text,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -283,6 +237,12 @@ pub(super) struct State {
     visible_notices: BTreeSet<uuid::Uuid>,
     visible_acknowledged: bool,
     acknowledged: BTreeSet<uuid::Uuid>,
+    /// The notices read here, those read elsewhere that already took the mark
+    /// off their card, and those read before this window heard the journal.
+    /// Each does so once at most: it says nothing of later news.
+    applied_reads: BTreeSet<uuid::Uuid>,
+    /// Whether this window heard what the journal holds.
+    heard_journal: bool,
     /// See [`AttentionUpdates::background_failures`].
     background_failures: BTreeMap<uuid::Uuid, RunId>,
     shown_merged_worktrees: BTreeSet<uuid::Uuid>,
@@ -290,8 +250,6 @@ pub(super) struct State {
     pub testing: bool,
     /// In a device window, how its notices reach this computer's desktop.
     device_desktop: Option<device_desktop::DeviceDesktop>,
-    lifecycle_activation: Option<LifecycleActivation>,
-    lifecycle_read: Option<u64>,
     pending_run_read: Option<(CardId, ViewedRun)>,
     viewed_runs: indexmap::IndexMap<RunId, ViewedRun>,
     host: Option<HostSessionProof>,
@@ -337,12 +295,12 @@ impl Default for State {
             visible_notices: BTreeSet::new(),
             visible_acknowledged: false,
             acknowledged: BTreeSet::new(),
+            applied_reads: BTreeSet::new(),
+            heard_journal: false,
             background_failures: BTreeMap::new(),
             shown_merged_worktrees: BTreeSet::new(),
             testing: false,
             device_desktop: None,
-            lifecycle_activation: None,
-            lifecycle_read: None,
             pending_run_read: None,
             viewed_runs: Default::default(),
             host: None,
@@ -366,6 +324,11 @@ impl State {
 
     fn changed(&self, change: impl FnOnce(&mut Pending)) {
         change(&mut self.pending.lock().unwrap_or_else(|p| p.into_inner()));
+        self.deliver_pending();
+    }
+
+    /// Has what is pending sent now rather than when its retry is due.
+    fn deliver_pending(&self) {
         if let Some(wake) = &self.wake {
             let _ = wake.try_send(());
         }
@@ -438,7 +401,14 @@ impl State {
         self.acknowledged.contains(&id)
     }
 
+    /// Whether a chat still waits to be brought forward.
+    #[cfg(test)]
+    pub(super) fn awaits_session(&self) -> bool {
+        self.session_activation.is_some()
+    }
+
     pub(super) fn acknowledge(&mut self, id: uuid::Uuid) {
+        self.applied_reads.insert(id);
         if self.acknowledged.insert(id) {
             // Explicit local reads must retire their excerpt immediately,
             // including while the broker acknowledgement is disconnected.
@@ -805,7 +775,7 @@ impl Cagents {
                         let _ = observer.try_send(Action::AutomationRequestsChanged(None));
                         let _ = observer.try_send(Action::AutomationsUnwatched);
                     }
-                    thread::sleep(crate::daemon_health::retry_delay());
+                    crate::daemon_health::wait_to_retry(|| observer.is_closed());
                 }
             });
         if let Some(device) = crate::device::selected() {
@@ -854,7 +824,53 @@ impl Cagents {
             ));
             return raise;
         };
-        Task::batch([self.update_notifications(Action::Activated(target)), raise])
+        Task::batch([self.open_clicked_notice(target), raise])
+    }
+
+    /// Opens what a clicked desktop notification is about. A menu or the
+    /// message box makes way, and the box keeps its text. Behind a dialog, the
+    /// command palette or a rename it waits, and says so: the click was made
+    /// outside the window, where nothing shows what is in the way.
+    pub(super) fn open_clicked_notice(&mut self, target: Target) -> Task<Message> {
+        // The click only brings the window forward.
+        if matches!(target, Target::PullRequest(_)) {
+            return self.update_notifications(Action::Activated(target));
+        }
+        let covered =
+            self.modal_is_open() || self.palette.is_open() || self.chrome_ui.is_renaming();
+        let held = covered
+            || self.window_exit.exit.is_some()
+            || self.window_exit.update_prepared
+            || self.focused_repository_is_saving();
+        if held {
+            let updating = self.window_exit.update_prepared;
+            let reason = match &target {
+                Target::Session(_) if updating => {
+                    Some("An update is being prepared. This opens if the update doesn't go ahead.")
+                }
+                Target::Session(_) if covered => {
+                    Some("Finish what is open in this window, and what you clicked opens.")
+                }
+                // It waits only a moment: see `MergedWorktreeActivationExpired`.
+                Target::MergedWorktree(_) if updating => Some(
+                    "An update is being prepared. If it doesn't go ahead and this merged worktree doesn't open, find it in Projects.",
+                ),
+                Target::MergedWorktree(_) if covered => Some(
+                    "Finish what is open in this window. If this merged worktree doesn't open then, find it in Projects.",
+                ),
+                // The others answer for themselves.
+                _ => None,
+            };
+            let opened = self.update_notifications(Action::Activated(target));
+            if let Some(reason) = reason {
+                self.status = Some(TransientNotice::warning(Raised::Asked, reason));
+            }
+            return opened;
+        }
+        if self.chrome_ui.is_open() {
+            self.chrome_ui.close();
+        }
+        self.leave_quick_chat_for(|app| app.update_notifications(Action::Activated(target)))
     }
 
     pub(super) fn acknowledge_card_notices(&mut self, card: CardId) {
@@ -1317,13 +1333,13 @@ impl Cagents {
         self.sync_notification_presence();
     }
 
-    fn can_open_lifecycle_notice(&self) -> bool {
+    fn can_open_in_automations(&self) -> bool {
         !self.workspace_inputs_blocked()
             && !self.focused_repository_is_saving()
             && self.window_exit.exit.is_none()
             && self.workspace.pending_close().is_none()
             && !self.window_exit.update_prepared
-            && self.automation_ui.can_open_lifecycle()
+            && self.automation_ui.can_open_run()
     }
 
     pub(super) fn update_notifications(&mut self, action: Action) -> Task<Message> {
@@ -1332,7 +1348,7 @@ impl Cagents {
             self.notification_ui.inbox_activation = None;
         }
         if matches!(&action, Action::Activated(_)) {
-            self.notification_ui.lifecycle_activation = None;
+            self.asked_from_outside();
             self.notification_ui.session_activation = None;
             self.notification_ui.merged_worktree_activation = None;
             self.notification_ui.activation_attempt = None;
@@ -1342,10 +1358,10 @@ impl Cagents {
         match action {
             Action::HostBound(proof) => {
                 self.notification_ui.snapshot_host = None;
-                if self.notification_ui.host.as_ref() != Some(&proof) {
-                    self.notification_ui.lifecycle_activation = None;
-                }
                 self.notification_ui.host = Some(proof);
+                // The daemon is there, so what it didn't take while it was
+                // away needn't wait.
+                self.notification_ui.deliver_pending();
                 // Watching again after a disconnect or outage: catch live
                 // panes up once, merged with `DaemonHealth`'s return signal.
                 self.live_panes_host_bound()
@@ -1353,103 +1369,21 @@ impl Cagents {
             Action::HostDisconnected => {
                 if self.notification_ui.host.take().is_some() {
                     self.notification_ui.snapshot_host = None;
-                    self.notification_ui.lifecycle_activation = None;
                     self.live_panes.note_host_disconnected(Instant::now());
                 }
                 Task::none()
             }
-            Action::Activated(Target::Automation { id, sequence }) => {
-                // Invalidating the desired target does not cancel blocking I/O.
-                // Keep one real read outstanding, including across host changes.
-                if self.notification_ui.lifecycle_read.is_some() {
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Asked,
-                        "Another automation's notification is still opening. Try again in a moment, or find this one in Automations.",
-                    ));
-                    return self.activate_main_window(None);
-                }
-                if !self.can_open_lifecycle_notice() {
+            Action::Activated(Target::Automation { id, .. }) => {
+                if !self.can_open_in_automations() {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
                         "Close any open dialog and finish any open edit, then find this automation in Automations.",
                     ));
                     return self.activate_main_window(None);
                 }
-                let Some(host) = self
-                    .notification_ui
-                    .host
-                    .clone()
-                    .filter(|proof| proof.is_complete())
-                else {
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Asked,
-                        "The notification service is not connected. This automation's current state is in Automations.",
-                    ));
-                    return self.activate_main_window(None);
-                };
-                if id.is_nil()
-                    || sequence == 0
-                    || sequence > i64::MAX as u64
-                    || self.workspace_model.identity == crate::workspace_model::NO_REGISTRY
-                {
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Asked,
-                        "This automation notice can't be opened here. The automation's current state is in Automations.",
-                    ));
-                    return self.activate_main_window(None);
-                }
-                let activation = LifecycleActivation {
-                    id,
-                    sequence,
-                    generation: self.notification_ui.activation_generation,
-                    registry: self.workspace_model.identity,
-                    host,
-                    backend: lifecycle_backend(),
-                    workspace: Arc::downgrade(&self.durable),
-                };
-                self.notification_ui.lifecycle_read = Some(activation.generation);
-                self.notification_ui.lifecycle_activation = Some(activation.clone());
-                let context = transport::Context::capture();
-                cosmic::task::future(async move {
-                    let generation = activation.generation;
-                    let result =
-                        tokio::task::spawn_blocking(move || read_lifecycle(&activation, context))
-                            .await
-                            .unwrap_or(Err(LifecycleReadError::Unavailable));
-                    Message::NotificationUi(Action::LifecycleResolved { generation, result })
-                })
-            }
-            Action::LifecycleResolved { generation, result } => {
-                if self.notification_ui.lifecycle_read != Some(generation) {
-                    return Task::none();
-                }
-                self.notification_ui.lifecycle_read = None;
-                let Some(activation) = self
-                    .notification_ui
-                    .lifecycle_activation
-                    .as_ref()
-                    .filter(|current| current.generation == generation)
-                    .cloned()
-                else {
-                    return Task::none();
-                };
-                self.notification_ui.lifecycle_activation = None;
-                if activation.registry != self.workspace_model.identity
-                    || self.notification_ui.host.as_ref() != Some(&activation.host)
-                    || lifecycle_backend() != activation.backend
-                    || activation.workspace.as_ptr() != Arc::as_ptr(&self.durable)
-                    || !self.can_open_lifecycle_notice()
-                {
-                    return Task::none();
-                }
-                if let Err(LifecycleReadError::Refused(failure)) = result {
-                    self.status = Some(failure.into_notice(Raised::Asked));
-                    return self.activate_main_window(None);
-                }
                 // Its page says why it is paused, or what it waits for, as it
-                // stands now. A receipt that is gone changes nothing of that.
-                self.automation_ui.make_way();
-                let open = self.open_automation(activation.id);
+                // stands now, and reports a read that fails.
+                let open = self.open_automation(id);
                 Task::batch([open, self.activate_main_window(None)])
             }
             Action::AutomationRequestsChanged(repository) => {
@@ -1526,14 +1460,36 @@ impl Cagents {
                         .iter()
                         .any(|notice| notice.id == *id && !notice.acknowledged)
                 });
+                // A daemon that has yet to open its journal says it is empty.
+                if !snapshot.notices.is_empty() {
+                    let noticed: BTreeSet<_> =
+                        snapshot.notices.iter().map(|notice| notice.id).collect();
+                    let state = &mut self.notification_ui;
+                    state.applied_reads.retain(|id| noticed.contains(id));
+                    if !std::mem::replace(&mut state.heard_journal, true) {
+                        // Whether these were read before or after the marks
+                        // this window restored is unknown, and a mark may be
+                        // of news without a notice, as a terminal bell is.
+                        state.applied_reads.extend(
+                            snapshot
+                                .notices
+                                .iter()
+                                .filter(|notice| notice.acknowledged)
+                                .map(|notice| notice.id),
+                        );
+                    }
+                }
                 self.notification_ui.snapshot = snapshot;
                 self.sync_read_run_attention();
                 self.sync_merged_worktree_notices();
                 let AttentionUpdates {
                     unread,
+                    reads,
+                    read,
                     concerns,
                     background_failures,
                 } = self.notification_attention_updates(&self.notification_ui.snapshot);
+                self.apply_reads_elsewhere(reads, read);
                 self.sidebar_state.set_update_concerns(concerns);
                 self.notification_ui.background_failures = background_failures;
                 self.refresh_automation_attention();
@@ -1640,10 +1596,7 @@ impl Cagents {
                     })
                 {
                     self.notification_ui.merged_worktree_activation = None;
-                    let blocked = self.window_exit.exit.is_some()
-                        || self.workspace_inputs_blocked()
-                        || self.focused_repository_is_saving()
-                        || self.window_exit.update_prepared;
+                    let blocked = self.activation_blocked();
                     let message = if blocked {
                         "Finish any open dialog or edit, then find this merged worktree in Projects."
                     } else {
@@ -1698,13 +1651,7 @@ impl Cagents {
                 let generation = self.notification_ui.activation_generation;
                 let focus = self.retry_notification_activation();
                 let expiry = if self.notification_ui.session_activation.is_some() {
-                    cosmic::task::future(async move {
-                        tokio::time::sleep(Duration::from_secs(60)).await;
-                        Message::NotificationUi(Action::SessionActivationExpired {
-                            session,
-                            generation,
-                        })
-                    })
+                    expire_session_activation(session, generation)
                 } else {
                     Task::none()
                 };
@@ -1714,29 +1661,31 @@ impl Cagents {
                 session,
                 generation,
             } => {
-                if self.notification_ui.session_activation == Some(session)
-                    && self.notification_ui.activation_generation == generation
-                    && self.resolved_activation_agent(session).is_none()
-                    && !self
-                        .durable
-                        .cards
-                        .iter()
-                        .any(|card| card.existence.is_open() && card_session(card) == Some(session))
+                if self.notification_ui.session_activation != Some(session)
+                    || self.notification_ui.activation_generation != generation
                 {
-                    self.notification_ui.session_activation = None;
-                    self.notification_ui.activation_attempt = None;
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Asked,
-                        "This agent's pane is not open in this window.",
-                    ));
+                    return Task::none();
                 }
+                // What is open in front was never the pane's fault: once that
+                // is finished, the pane may still come forward.
+                if self.activation_blocked() {
+                    return expire_session_activation(session, generation);
+                }
+                // Told, the person goes on. A pane arriving later must not
+                // take the window from what they went on to.
+                self.notification_ui.session_activation = None;
+                self.notification_ui.activation_attempt = None;
+                self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
+                    self.why_not_shown(session),
+                ));
                 Task::none()
             }
             Action::Activated(Target::AgentRun(run)) => {
-                if self.modal_is_open() || !self.automation_ui.can_open_run() {
+                if !self.can_open_in_automations() {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
-                        "Finish the open automation edit or request, then open this run from its history in Automations.",
+                        "Close any open dialog and finish any open edit, then open this run from its history in Automations.",
                     ));
                     return self.activate_main_window(None);
                 }
@@ -1784,11 +1733,7 @@ impl Cagents {
         let Some((worktree, _)) = self.notification_ui.merged_worktree_activation.clone() else {
             return Task::none();
         };
-        let blocked = self.window_exit.exit.is_some()
-            || self.workspace_inputs_blocked()
-            || self.focused_repository_is_saving()
-            || self.window_exit.update_prepared;
-        if blocked {
+        if self.activation_blocked() {
             return Task::none();
         }
         let found = self.sidebar_model.projects.iter().find_map(|project| {
@@ -1836,6 +1781,117 @@ impl Cagents {
         }
     }
 
+    /// Whether something in front keeps a clicked notice from opening yet.
+    fn activation_blocked(&self) -> bool {
+        self.window_exit.exit.is_some()
+            || self.workspace_inputs_blocked()
+            || self.focused_repository_is_saving()
+            || self.window_exit.update_prepared
+    }
+
+    /// Whether `card` is in a channel whose project this window has yet to load.
+    fn awaits_project(&self, card: CardId) -> bool {
+        self.durable
+            .channels
+            .iter()
+            .find(|channel| channel.cards.contains(&card))
+            .is_some_and(|channel| self.sidebar_model.project(channel.project_id).is_none())
+    }
+
+    /// Why the pane that shows `session` hasn't come forward.
+    fn why_not_shown(&self, session: TerminalId) -> &'static str {
+        use super::automation_ui::{PLACE_UNKNOWN, PROJECT_NOT_LOADED, WORKTREE_NOT_LOADED};
+        use crate::agent_execution::Placement;
+        let owners: Vec<_> = self.session_owners(session).collect();
+        if owners.iter().any(|agent| {
+            let card = CardId::from_uuid(agent.id.as_uuid());
+            self.shared_views.automation_interaction.opening(card)
+        }) {
+            return "It's still opening. Its tab will open when it's ready.";
+        }
+        let shows = |card: &&CardState| {
+            card.existence.is_open()
+                && !self.closes_out_of_sight(card.id)
+                && (card_session(card) == Some(session)
+                    || owners
+                        .iter()
+                        .any(|agent| agent.id.as_uuid() == card.id.as_uuid()))
+        };
+        let panes: Vec<_> = self.durable.cards.iter().filter(shows).collect();
+        if panes.is_empty() {
+            return "This agent's pane is not open in this window.";
+        }
+        if panes.iter().any(|card| self.awaits_project(card.id)) {
+            return PROJECT_NOT_LOADED;
+        }
+        let managed = self.resolved_activation_agent(session);
+        if panes.iter().any(|card| {
+            self.shared_views.quarantined.contains(&card.id)
+                || managed.as_ref().is_some_and(|activation| {
+                    activation.agent.id.as_uuid() == card.id.as_uuid() && !activation.runs_in(card)
+                })
+        }) {
+            return super::shared_views::FENCED_PANE_EXPLANATION;
+        }
+        if let [agent] = owners[..]
+            && let Some(scope) = self.workspace_model.agent_view_scope(agent)
+            && let Placement::Worktree { path, .. } = scope
+            && self.worktree_view_scope(path).as_ref() != Some(scope)
+        {
+            return WORKTREE_NOT_LOADED;
+        }
+        PLACE_UNKNOWN
+    }
+
+    /// The agents not closed that run `session`, more than one where the
+    /// registry is in doubt.
+    fn session_owners(
+        &self,
+        session: TerminalId,
+    ) -> impl Iterator<Item = &crate::agent_execution::Agent> {
+        self.workspace_model.agents.iter().filter(move |agent| {
+            !agent.closed
+                && (agent
+                    .session
+                    .as_ref()
+                    .is_some_and(|owner| owner.id() == session)
+                    || agent
+                        .console
+                        .as_ref()
+                        .is_some_and(|owner| owner.id == session))
+        })
+    }
+
+    /// The pane that showed `session` and that this window closed. An agent's
+    /// own pane answers for it, whatever another pane shows; for a session
+    /// without an agent, an open pane does before a closed one.
+    fn closed_session_pane(&self, session: TerminalId) -> Option<&CardState> {
+        let mut owners = self.session_owners(session);
+        if let Some(agent) = owners.next() {
+            if owners.next().is_some() {
+                return None;
+            }
+            // One a save only left out is mounted again like one never shown.
+            return self
+                .closed_pane(CardId::from_uuid(agent.id.as_uuid()))
+                .filter(|card| !cagents_window_store::chat_may_return(card));
+        }
+        // Until the registry is read, an agent may yet turn out to have it.
+        if self.workspace_model.identity == crate::workspace_model::NO_REGISTRY {
+            return None;
+        }
+        let shows = |card: &&CardState| card_session(card) == Some(session);
+        let panes: Vec<_> = self.durable.cards.iter().filter(shows).collect();
+        if panes
+            .iter()
+            .any(|card| card.existence.is_open() && !self.returned_close_is_hidden(card.id))
+        {
+            return None;
+        }
+        let mut recent = self.recently_closed.iter().rev().map(|(card, _)| card);
+        panes.first().copied().or_else(|| recent.find(shows))
+    }
+
     pub(super) fn retry_notification_activation(&mut self) -> Task<Message> {
         if self.notification_ui.merged_worktree_activation.is_some() {
             return self.try_merged_worktree_activation();
@@ -1843,10 +1899,7 @@ impl Cagents {
         let Some(session) = self.notification_ui.session_activation else {
             return Task::none();
         };
-        let blocked = self.window_exit.exit.is_some()
-            || self.workspace_inputs_blocked()
-            || self.focused_repository_is_saving()
-            || self.window_exit.update_prepared;
+        let blocked = self.activation_blocked();
         if self
             .notification_ui
             .activation_attempt
@@ -1873,29 +1926,31 @@ impl Cagents {
         {
             self.notification_ui.activation_attempts += 1;
         }
+        // Straight to the saved chat: a session link would come back here for
+        // the open pane it may find.
+        if let Some(closed) = self.closed_session_pane(session).cloned() {
+            self.notification_ui.session_activation = None;
+            self.notification_ui.activation_attempt = None;
+            return self
+                .reopen_closed_chat(&closed, "")
+                .unwrap_or_else(Task::none);
+        }
         // A scheduled agent can remain headless in this window. Only this
         // explicit user activation may mount its exact authenticated descriptor.
         let managed = self.resolved_activation_agent(session);
-        if managed.is_none()
-            && self.workspace_model.agents.iter().any(|agent| {
-                !agent.closed
-                    && (agent
-                        .session
-                        .as_ref()
-                        .is_some_and(|owner| owner.id() == session)
-                        || agent
-                            .console
-                            .as_ref()
-                            .is_some_and(|owner| owner.id == session))
-            })
-        {
+        if managed.is_none() && self.session_owners(session).next().is_some() {
             // Invalid authoritative membership also fences a retained local
             // projection. It cannot silently downgrade to an unmanaged pane.
             return Task::none();
         }
         let existing = if let Some(activation) = &managed {
             let canonical = CardId::from_uuid(activation.agent.id.as_uuid());
-            self.durable.cards.iter().find(|card| card.id == canonical)
+            // One a save only left out is mounted again like one never shown.
+            self.durable
+                .cards
+                .iter()
+                .find(|card| card.id == canonical)
+                .filter(|card| !cagents_window_store::chat_may_return(card))
         } else {
             // Inventory-only aliases have no model AgentId yet. An open exact
             // session is usable; an older closed alias must not shadow it.
@@ -1903,31 +1958,11 @@ impl Cagents {
                 .cards
                 .iter()
                 .find(|card| card.existence.is_open() && card_session(card) == Some(session))
-                .or_else(|| {
-                    self.durable
-                        .cards
-                        .iter()
-                        .find(|card| card_session(card) == Some(session))
-                })
         };
-        if existing.is_some_and(|card| !card.existence.is_open()) {
-            self.notification_ui.session_activation = None;
-            self.notification_ui.activation_attempt = None;
+        if let (Some(activation), Some(card)) = (&managed, existing)
+            && !activation.runs_in(card)
+        {
             return Task::none();
-        }
-        if let (Some(activation), Some(card)) = (&managed, existing) {
-            let current = match &card.kind {
-                CardKind::Chat(session) => {
-                    crate::agent_execution::HostedSession::Chat(session.clone())
-                }
-                CardKind::Terminal(session) => {
-                    crate::agent_execution::HostedSession::Terminal(session.clone())
-                }
-                _ => return Task::none(),
-            };
-            if !activation.session.same_process(&current) {
-                return Task::none();
-            }
         }
         let existing = existing.map(|card| card.id);
         if let Some(activation) = &managed
@@ -1988,13 +2023,7 @@ impl Cagents {
             self.persist();
             CardId::from_uuid(activation.agent.id.as_uuid())
         };
-        if self
-            .durable
-            .channels
-            .iter()
-            .find(|channel| channel.cards.contains(&id))
-            .is_some_and(|channel| self.sidebar_model.project(channel.project_id).is_none())
-        {
+        if self.awaits_project(id) {
             return Task::none();
         }
         let focus = self.focus_attention_card(id);
@@ -2026,21 +2055,29 @@ impl Cagents {
         }
         let cards = self.notification_attention_cards();
         for notice in &snapshot.notices {
-            if notice.acknowledged || self.notification_ui.acknowledged.contains(&notice.id) {
+            if self.notification_ui.acknowledged.contains(&notice.id)
+                || (notice.acknowledged && self.notification_ui.applied_reads.contains(&notice.id))
+            {
                 continue;
             }
-            let Some(card) = notice
+            let card = notice
                 .event
                 .source_session()
-                .and_then(|session| cards.get(&session).copied().flatten())
-            else {
-                if let Target::AgentRun(run) = notice.event.target
+                .and_then(|session| cards.get(&session).copied().flatten());
+            let Some(card) = card else {
+                if !notice.acknowledged
+                    && let Target::AgentRun(run) = notice.event.target
                     && matches!(notice.event.evidence.kind, Kind::Failed | Kind::Interrupted)
                 {
                     updates.background_failures.insert(notice.id, run);
                 }
                 continue;
             };
+            if notice.acknowledged {
+                updates.reads.push(notice.id);
+                updates.read.insert(card);
+                continue;
+            }
             updates.unread.insert(card);
             let concern = match notice.event.evidence.kind {
                 Kind::Failed => UpdateConcern::Failed,
@@ -2053,7 +2090,17 @@ impl Cagents {
                 .and_modify(|kept| *kept = (*kept).max(concern))
                 .or_insert(concern);
         }
+        updates.read.retain(|card| !updates.unread.contains(card));
         updates
+    }
+
+    /// Takes the mark off the cards whose news was read in another window or
+    /// on a phone. It comes before the rest of what the notices say, so the
+    /// Attention list keeps their rows in place as it does for a read here.
+    /// Nothing is sent back: the journal is where these reads come from.
+    fn apply_reads_elsewhere(&mut self, reads: Vec<uuid::Uuid>, read: BTreeSet<CardId>) {
+        self.notification_ui.applied_reads.extend(reads);
+        self.read_card_updates(&read.into_iter().collect::<Vec<_>>());
     }
 
     /// Journal and workspace-model watches are independent. Reconsider retained
@@ -2062,15 +2109,19 @@ impl Cagents {
     pub(super) fn reproject_notification_unread(&mut self) {
         let AttentionUpdates {
             unread: cards,
+            reads,
+            read,
             concerns,
             background_failures,
         } = self.notification_attention_updates(&self.notification_ui.snapshot);
+        let read_elsewhere = !read.is_empty();
+        self.apply_reads_elsewhere(reads, read);
         let concerns_changed = self.sidebar_state.set_update_concerns(concerns);
         if self.notification_ui.background_failures != background_failures {
             self.notification_ui.background_failures = background_failures;
             self.refresh_automation_attention();
         }
-        if cards.is_empty() && !concerns_changed {
+        if cards.is_empty() && !concerns_changed && !read_elsewhere {
             return;
         }
         for card in cards {
@@ -2150,17 +2201,7 @@ impl Cagents {
         }
         // Count raw owners before projection. A rejected duplicate must not
         // disappear from the ambiguity fence merely because one pane matches.
-        let mut owners = self.workspace_model.agents.iter().filter(|agent| {
-            !agent.closed
-                && (agent
-                    .session
-                    .as_ref()
-                    .is_some_and(|owner| owner.id() == session)
-                    || agent
-                        .console
-                        .as_ref()
-                        .is_some_and(|owner| owner.id == session))
-        });
+        let mut owners = self.session_owners(session);
         let agent = owners.next()?;
         if owners.next().is_some() {
             return None;
@@ -2236,6 +2277,17 @@ fn activation_session(
     } else {
         agent.session.clone()
     }
+}
+
+/// Asks again in a minute whether what was clicked for `session` still waits.
+fn expire_session_activation(session: TerminalId, generation: u64) -> Task<Message> {
+    cosmic::task::future(async move {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        Message::NotificationUi(Action::SessionActivationExpired {
+            session,
+            generation,
+        })
+    })
 }
 
 fn test_notice(outcome: Result<TestOutcome, String>) -> TransientNotice {

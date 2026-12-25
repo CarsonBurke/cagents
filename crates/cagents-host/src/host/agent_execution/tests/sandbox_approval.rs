@@ -988,8 +988,14 @@ fn unconfined_known_provider_peer_admits_own_work_without_prompt_while_preservin
         agents: Vec::new(),
     });
     child_shell_authority.presented_by(Arc::clone(&child_presenter));
-    host.client_standing()
-        .record_peer(CHILD_SHELL_CLIENT, None, true, true, Some(child_presenter));
+    host.client_standing().record_peer(
+        CHILD_SHELL_CLIENT,
+        None,
+        None,
+        true,
+        true,
+        Some(child_presenter),
+    );
     process_request(
         &host,
         CHILD_SHELL_CLIENT,

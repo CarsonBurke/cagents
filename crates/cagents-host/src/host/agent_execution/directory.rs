@@ -2,13 +2,18 @@
 //! delegation records. Reading confers no authority over any listed session.
 
 mod hosted;
+mod relayed;
 
 use hosted::hosted_sessions;
 pub(in crate::host) use hosted::{Live, live_session, live_sessions, tally};
+pub(super) use relayed::relayed;
 
 use super::{SharedHost, caller, registry};
 use crate::chat::runtime::ProviderState;
-use crate::host::{model::SessionDirectorySnapshot, unfinished::Known};
+use crate::host::{
+    model::{Registry, SessionDirectorySnapshot},
+    unfinished::Known,
+};
 use crate::workspace_model::views::Scope as ViewScope;
 use crate::{
     account::{UsageStatus, UsageWindow, info::RemainingWindow},
@@ -232,9 +237,16 @@ fn channel_with_answerers(
         if member.session.provider.is_none() {
             continue;
         }
-        member.active_at = super::transcript::source(host, member.session.id, false, saved)
+        if let Some(modified) = super::transcript::source(host, member.session.id, false, saved)
             .ok()
-            .and_then(|source| source.modified());
+            .and_then(|source| source.modified())
+        {
+            member.active_at = Some(
+                member
+                    .active_at
+                    .map_or(modified, |live_at| live_at.max(modified)),
+            );
+        }
     }
     // Whoever worked most recently is likeliest the one to pick up from.
     listing
@@ -301,9 +313,11 @@ pub(super) fn list(
     // as a caller outside cagents rather than failing the whole listing.
     let (caller_origin, caller) = caller(host, authority).unwrap_or((Origin::User, None));
     let mut live = hosted_sessions(host, members);
+    let without_a_turn = without_a_turn(&live);
     use crate::agent_execution::directory::PanePlacement;
     let mut saved = HashMap::new();
     let mut placement = BTreeMap::new();
+    let now = super::now();
     let (
         model,
         agents,
@@ -314,6 +328,7 @@ pub(super) fn list(
         channel_history,
         names,
         limited_until,
+        mut saved_limits,
     ) = {
         let registry = registry(host)?;
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -408,6 +423,7 @@ pub(super) fn list(
             } else {
                 BTreeMap::new()
             };
+            let saved_limits = saved_limits(&registry, &without_a_turn, now);
             Ok((
                 model,
                 agents,
@@ -418,6 +434,7 @@ pub(super) fn list(
                 channel_history,
                 names,
                 limited_until,
+                saved_limits,
             ))
         })?
     };
@@ -499,7 +516,6 @@ pub(super) fn list(
     };
     let caller_channel = caller.and_then(|caller| channel_of(&view_scope(caller)));
     let lineage_channel = lineage_channel(&model, &agents, &scopes, &succession, &channel_history);
-    let now = super::now();
     let accounts = std::cell::OnceCell::new();
     let account_of = |chat: Option<&crate::chat::runtime::Handle>, provider| {
         accounts
@@ -595,12 +611,13 @@ pub(super) fn list(
         let mut account = standing
             .then(|| account_of(live.chat.as_ref(), live.provider))
             .flatten();
+        let finished_at = live.chat.as_ref().and_then(|chat| chat.finished_at());
         let mut limit = live.provider.filter(|_| !live.exited).and_then(|provider| {
             stopping_limit(
                 provider,
                 live.chat.as_ref().is_some_and(|chat| chat.turn_accepted()),
                 live.failure.as_deref(),
-                live.chat.as_ref().and_then(|chat| chat.finished_at()),
+                finished_at,
                 || {
                     account
                         .clone()
@@ -614,25 +631,50 @@ pub(super) fn list(
         {
             until_it_goes_on(limit, *until);
         }
+        let mut stopped_at = finished_at;
+        if limit.is_none()
+            && let Some((saved, at)) = saved_limits.remove(&live.id)
+        {
+            limit = Some(saved);
+            stopped_at = Some(at);
+        }
         // Allowance read before the provider refused a turn is no basis for a
         // plan: the refusal is newer evidence.
         if limit.is_some()
             && let Some(account) = account.as_mut()
             && account
                 .observed_at
-                .zip(live.chat.as_ref().and_then(|chat| chat.finished_at()))
+                .zip(stopped_at)
                 .is_none_or(|(observed, failed)| observed <= failed)
         {
             account.stale = true;
         }
-        let cache = calibration
-            .as_ref()
-            .zip(live.chat.as_ref())
-            .zip(live.provider)
-            .and_then(|((calibration, chat), provider)| {
-                let (activity, context_tokens) = chat.prompt_cache();
-                calibration.estimate(provider, account.as_ref(), activity, context_tokens)
-            });
+        let (requested_at, cache) =
+            match live.chat.as_ref() {
+                Some(chat) => {
+                    let (activity, context_tokens) = chat.prompt_cache();
+                    let requested_at = activity.requested_at;
+                    let cache = calibration.as_ref().zip(live.provider).and_then(
+                        |(calibration, provider)| {
+                            calibration.estimate(
+                                provider,
+                                account.as_ref(),
+                                activity,
+                                context_tokens,
+                            )
+                        },
+                    );
+                    (requested_at, cache)
+                }
+                None => (None, None),
+            };
+        let active_at = live_active_at(
+            live.active_at,
+            live.chat.as_ref(),
+            finished_at,
+            stopped_at,
+            requested_at,
+        );
         let member = Member {
             session: entry,
             exited: live.exited,
@@ -657,7 +699,7 @@ pub(super) fn list(
                 }
                 failure
             }),
-            active_at: None,
+            active_at,
             background: live.background,
             standing: None,
         };
@@ -728,6 +770,29 @@ pub(super) fn list(
         saved,
         placement,
     })
+}
+
+/// When a hosted session was last observed active, in Unix milliseconds, from
+/// in-memory runtime state alone (no filesystem reads).
+fn live_active_at(
+    terminal_active_at: Option<u64>,
+    chat: Option<&crate::chat::runtime::Handle>,
+    finished_at: Option<u64>,
+    stopped_at: Option<u64>,
+    requested_at: Option<u64>,
+) -> Option<u64> {
+    let latest = chat.map(crate::chat::runtime::Handle::latest);
+    [
+        terminal_active_at,
+        finished_at,
+        stopped_at,
+        requested_at,
+        latest.as_ref().and_then(|latest| latest.finished_at),
+        latest.as_ref().and_then(|latest| latest.started_at),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
 }
 
 /// The open project called `name`, ignoring case. Names are not unique, so a
@@ -802,6 +867,7 @@ fn saved_chats(
                 directory: session.launch.recipe.working_directory.clone(),
                 exited: true,
                 failure: None,
+                active_at: None,
                 chat: None,
             };
             (live, session.launch.clone())
@@ -810,15 +876,62 @@ fn saved_chats(
     Ok(saved.into_values().collect())
 }
 
+/// The live chats whose process has begun no turn and reports no failure, as
+/// one opened again since a usage limit stopped its conversation.
+fn without_a_turn(live: &[Live]) -> Vec<TerminalId> {
+    live.iter()
+        .filter(|entry| {
+            !entry.exited
+                && entry.failure.is_none()
+                && entry
+                    .chat
+                    .as_ref()
+                    .is_some_and(|chat| chat.turn_generation() == 0 && !chat.turn_accepted())
+        })
+        .map(|entry| entry.id)
+        .collect()
+}
+
+/// The usage limits `chats` still wait out by what is saved of them, and when
+/// each stopped its conversation.
+fn saved_limits(
+    registry: &Registry,
+    chats: &[TerminalId],
+    now: u64,
+) -> BTreeMap<TerminalId, (UsageLimit, u64)> {
+    chats
+        .iter()
+        .filter_map(|chat| {
+            let saved = super::continuation::saved_limit(registry, *chat, now)?;
+            Some((*chat, saved))
+        })
+        .collect()
+}
+
 /// What every hosted agent is doing, by everything the daemon knows of it. A
 /// plain shell is no agent, and has no entry.
 pub(super) fn standings(host: &SharedHost) -> Vec<(TerminalId, Standing)> {
+    standings_of(host, &hosted_sessions(host, true))
+}
+
+/// What each agent of `live` is doing, as [`standings`] says it.
+pub(in crate::host) fn standings_of(
+    host: &SharedHost,
+    live: &[Live],
+) -> Vec<(TerminalId, Standing)> {
     let now = super::now();
-    let live = hosted_sessions(host, true);
     let recorded = host
         .services()
         .unfinished()
         .map(|unfinished| unfinished.known());
+    let without_a_turn = without_a_turn(live);
+    let saved_limits = match registry(host) {
+        Ok(registry) if !without_a_turn.is_empty() => {
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            saved_limits(&registry, &without_a_turn, now)
+        }
+        _ => BTreeMap::new(),
+    };
     // Read only once a provider reports a limit.
     let accounts = std::cell::OnceCell::new();
     live.iter()
@@ -826,7 +939,7 @@ pub(super) fn standings(host: &SharedHost) -> Vec<(TerminalId, Standing)> {
             let provider = entry.provider?;
             let evidence = match &entry.chat {
                 Some(handle) => {
-                    let limited = !entry.exited
+                    let reported = !entry.exited
                         && chat_limit(
                             provider,
                             handle,
@@ -839,6 +952,7 @@ pub(super) fn standings(host: &SharedHost) -> Vec<(TerminalId, Standing)> {
                             now,
                         )
                         .is_some();
+                    let limited = reported || saved_limits.contains_key(&entry.id);
                     let known = recorded.as_ref().map_or_else(
                         // With no record kept, what its provider said is all
                         // that is known of a failure. Losing touch with it
@@ -1154,7 +1268,7 @@ mod tests {
             id: "claude/system".parse().unwrap(),
             label: None,
             status: Some(status),
-            stale: RemainingWindow::stale(now.checked_sub(observed_at), &remaining),
+            stale: RemainingWindow::stale(&usage, &remaining, now),
             remaining,
             observed_at: Some(observed_at),
             ordinary_usage_allowed: None,
@@ -1660,6 +1774,146 @@ mod tests {
             session_scopes(&model)[&id],
             None,
             "conflicting legacy descriptors choose no channel"
+        );
+    }
+
+    #[test]
+    fn live_sessions_populate_active_at_in_unix_milliseconds() {
+        fn add_scripted_chat(
+            host: &SharedHost,
+            proof: &crate::model::HostSessionProof,
+            configure: impl FnOnce(&mut crate::chat::runtime::Script),
+        ) -> (TerminalId, crate::chat::runtime::ScriptedHelper) {
+            let id = TerminalId::new();
+            let source = crate::chat::Session {
+                id,
+                proof: Some(proof.clone()),
+                terminal: None,
+                native_continuity: Default::default(),
+                owned_codex_listener: None,
+                launch: crate::chat::Launch {
+                    provider: Provider::Claude,
+                    recipe: crate::model::LaunchRecipe::shell("/fixture".into()).unwrap(),
+                    session_id: None,
+                    draft_model: None,
+                },
+            };
+            let (handle, helper) = crate::chat::runtime::Handle::fixture_scripted(
+                &source,
+                Err("fixture has no account".into()),
+            );
+            configure(&mut helper.script.lock().unwrap());
+            handle.refresh_retained_state().unwrap();
+            host.lock().unwrap().chats.insert(
+                id,
+                crate::host::chat::Record {
+                    console_recipe: None,
+                    paired_terminal: None,
+                    source_process: None,
+                    completion_observed: false,
+                    stream: crate::host::chat::presentation::ChatStream::shared(
+                        handle,
+                        uuid::Uuid::new_v4(),
+                        &source,
+                        Default::default(),
+                        Default::default(),
+                    ),
+                },
+            );
+            (id, helper)
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let host = crate::host::service::test_host();
+        let proof = host.lock().unwrap().proof().clone();
+        host.lock()
+            .unwrap()
+            .install_model(Registry::at(&root.path().join("model.db")).unwrap());
+
+        let (finished_chat, _finished_helper) = add_scripted_chat(&host, &proof, |script| {
+            script.finished_at = Some(1_700_000_200_000);
+            script.prompt_cache.requested_at = Some(1_700_000_100_000);
+        });
+        let (waiting_chat, _waiting_helper) = add_scripted_chat(&host, &proof, |script| {
+            script.activity = Some(ActivityState::Approval);
+            script.prompt_cache.requested_at = Some(1_700_000_180_000);
+            script.latest.started_at = Some(1_700_000_120_000);
+        });
+        let (started_only_chat, _started_only_helper) =
+            add_scripted_chat(&host, &proof, |script| {
+                script.activity = Some(ActivityState::Working);
+                script.latest.started_at = Some(1_700_000_060_000);
+            });
+        let (fresh_chat, _fresh_helper) = add_scripted_chat(&host, &proof, |_| {});
+
+        host.lock().unwrap().register_client(1);
+        let add_terminal = |agent: bool, output_ms: Option<i64>| {
+            let id = TerminalId::new();
+            let fixture = crate::terminal::RenderStreamFixture::new(|_| {});
+            let recipe = crate::model::LaunchRecipe::shell("/fixture".into()).unwrap();
+            {
+                let mut state = host.lock().unwrap();
+                state.reserve_spawn(id).unwrap();
+                state
+                    .finish_spawn(
+                        1,
+                        crate::terminal_ipc::TerminalDescriptor::relaunchable(id, recipe, None)
+                            .session,
+                        fixture.handle.clone(),
+                        false,
+                    )
+                    .unwrap();
+            }
+            fixture.set_agent_activity(agent.then_some(crate::agent::Activity::new(
+                Provider::Claude,
+                ActivityState::Idle,
+            )));
+            fixture.set_activity(output_ms.map(|last_output_at_unix_ms| {
+                crate::model::TerminalOutputActivity {
+                    sequence: 1,
+                    last_output_at_unix_ms,
+                }
+            }));
+            (id, fixture)
+        };
+
+        let (agent_terminal, _agent_terminal) = add_terminal(true, Some(1_700_000_300_000));
+        let (clock_error_terminal, _clock_error_terminal) = add_terminal(true, Some(-1));
+        let (plain_shell, _plain_shell) = add_terminal(false, Some(1_700_000_400_000));
+
+        let listed = context(&host, &Authority::default(), Scope::All, false).unwrap();
+        let active_of = |id: TerminalId| {
+            listed
+                .sessions
+                .sessions
+                .iter()
+                .find(|member| member.session.id == id)
+                .unwrap()
+                .active_at
+        };
+
+        assert_eq!(active_of(finished_chat), Some(1_700_000_200_000));
+        assert_eq!(active_of(waiting_chat), Some(1_700_000_180_000));
+        assert_eq!(active_of(started_only_chat), Some(1_700_000_060_000));
+        assert_eq!(active_of(fresh_chat), None);
+        assert_eq!(active_of(agent_terminal), Some(1_700_000_300_000));
+        assert_eq!(active_of(clock_error_terminal), None);
+
+        // Plain shells carry no agent activity timestamp even when output was seen.
+        let shell_live = hosted_sessions(&host, false)
+            .into_iter()
+            .find(|session| session.id == plain_shell)
+            .unwrap();
+        assert_eq!(shell_live.active_at, None);
+        assert_eq!(
+            live_active_at(
+                shell_live.active_at,
+                shell_live.chat.as_ref(),
+                None,
+                Some(1_700_000_500_000),
+                None,
+            ),
+            Some(1_700_000_500_000)
         );
     }
 }

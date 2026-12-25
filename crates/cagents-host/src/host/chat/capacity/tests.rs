@@ -844,6 +844,208 @@ fn a_full_daemon_still_admits_a_history_reader() {
     assert!(Reservation::for_history(&host, &saved).unwrap().is_some());
 }
 
+/// A saved Claude conversation, and a reader of it under its own fresh ID.
+fn saved_and_reader() -> (Session, Session) {
+    let mut saved = session();
+    saved.launch.session_id = Some("12345678-1234-4234-8234-123456789abc".into());
+    let reader = under_another_id(&saved);
+    (saved, reader)
+}
+
+fn under_another_id(source: &Session) -> Session {
+    Session {
+        id: TerminalId::new(),
+        ..source.clone()
+    }
+}
+
+#[test]
+fn a_reader_opens_while_its_conversation_starts() {
+    let host = host();
+    let (saved, reader) = saved_and_reader();
+    let starting = Reservation::new(&host, &saved).unwrap().unwrap();
+    let reading = Reservation::for_history(&host, &reader).unwrap().unwrap();
+    assert!(starting.holds(&host.lock().unwrap(), saved.id));
+
+    // The page opened, or failed to: the start is still under way.
+    drop(reading);
+    {
+        let state = host.lock().unwrap();
+        assert!(starting.holds(&state, saved.id));
+        assert!(!state.chat_spawning.contains_key(&reader.id));
+    }
+    assert!(
+        Reservation::new(&host, &under_another_id(&saved)).is_err(),
+        "the start still keeps out another"
+    );
+    drop(starting);
+    assert!(host.lock().unwrap().chat_spawning.is_empty());
+}
+
+#[test]
+fn a_conversation_starts_while_its_reader_opens() {
+    let host = host();
+    let (saved, reader) = saved_and_reader();
+    let reading = Reservation::for_history(&host, &reader).unwrap().unwrap();
+    let starting = Reservation::new(&host, &saved).unwrap().unwrap();
+    // Publishing the started chat judges this again.
+    assert!(!starting_elsewhere(&host.lock().unwrap(), &saved));
+
+    drop(starting);
+    assert!(reading.holds(&host.lock().unwrap(), reader.id));
+    drop(reading);
+    assert!(host.lock().unwrap().chat_spawning.is_empty());
+}
+
+#[test]
+fn two_starts_of_a_conversation_refuse_each_other_beside_its_reader() {
+    let host = host();
+    let (saved, reader) = saved_and_reader();
+    let other = under_another_id(&saved);
+    let refuses = |session: &Session| {
+        let refused = Reservation::new(&host, session).err().unwrap();
+        assert!(refused.retryable, "{refused:?}");
+        assert!(starting_elsewhere(&host.lock().unwrap(), session));
+    };
+    for reader_first in [true, false] {
+        let read = || Reservation::for_history(&host, &reader).unwrap().unwrap();
+        let before = reader_first.then(read);
+        let starting = Reservation::new(&host, &saved).unwrap().unwrap();
+        let after = (!reader_first).then(read);
+        refuses(&other);
+        drop((before, after));
+        refuses(&other);
+        drop(starting);
+        assert!(host.lock().unwrap().chat_spawning.is_empty());
+    }
+    // A chat's own ID stays exclusive, whoever holds it.
+    let _reading = Reservation::for_history(&host, &reader).unwrap();
+    assert!(Reservation::new(&host, &reader).is_err());
+    assert!(Reservation::for_history(&host, &reader).is_err());
+}
+
+#[test]
+fn a_failed_start_leaves_the_reader_opening_beside_it() {
+    let host = host();
+    let (_directory, source, _handle) = closed_history(&host);
+    // The saved directory exists again, so this attempts a writer, whose
+    // absent program fails it after reservation.
+    std::fs::create_dir(&source.launch.recipe.working_directory).unwrap();
+    let reader = under_another_id(&source);
+    let reading = Reservation::for_history(&host, &reader).unwrap().unwrap();
+    let failed = start(
+        &host,
+        1,
+        source.clone(),
+        None,
+        false,
+        None,
+        Default::default(),
+    )
+    .err()
+    .unwrap();
+    assert!(!failed.message.contains("already starting"), "{failed:?}");
+    let state = host.lock().unwrap();
+    assert!(!state.chat_spawning.contains_key(&source.id));
+    assert!(reading.holds(&state, reader.id));
+}
+
+#[test]
+fn an_opening_reader_leaves_the_last_slot_to_the_start_beside_it() {
+    let host = host();
+    host.lock().unwrap().native_chat_capacity = 1;
+    let (saved, reader) = saved_and_reader();
+    let reading = Reservation::for_history(&host, &reader).unwrap();
+    {
+        let state = host.lock().unwrap();
+        let status = status_from_state(&state);
+        assert_eq!((status.used, status.spawning), (0, 0));
+        require_available(&state).unwrap();
+    }
+    let starting = Reservation::new(&host, &saved).unwrap();
+    assert_eq!(usage(&host.lock().unwrap()), 1);
+    assert_eq!(
+        Reservation::new(&host, &session()).err().unwrap().code,
+        ProtocolErrorCode::ChatCapacity
+    );
+    drop(reading);
+    assert_eq!(usage(&host.lock().unwrap()), 1);
+    // With every slot taken, the page still opens.
+    assert!(Reservation::for_history(&host, &reader).unwrap().is_some());
+    drop(starting);
+    assert_eq!(usage(&host.lock().unwrap()), 0);
+}
+
+#[test]
+fn a_reader_under_a_chats_id_does_not_hide_the_place_that_chat_keeps() {
+    let host = host();
+    let held = session();
+    let (saved, _) = saved_and_reader();
+    let readings = {
+        let mut state = host.lock().unwrap();
+        hold_agent(&mut state, &held, std::process::id() as i32);
+        leave_unconfirmed_startup(&mut state, &saved);
+        assert_eq!(usage(&state), 2);
+        [&held, &saved].map(|source| Reservation::reading(&host, &mut state, source).unwrap())
+    };
+    {
+        let state = host.lock().unwrap();
+        assert_eq!(usage(&state), 2);
+        assert_eq!(pending(&state), 1);
+    }
+    drop(readings);
+}
+
+/// A failed start whose provider may still be running.
+fn leave_unconfirmed_startup(state: &mut HostState, source: &Session) {
+    state.native_actor_startups.insert(
+        source.id,
+        retained_actor::Startup {
+            local: true,
+            owned_codex: None,
+            source: source.clone(),
+            requested: source.clone(),
+            context: Arc::new(chat::protocol::ExecutionContext::default()),
+            failed_close: None,
+        },
+    );
+}
+
+#[test]
+fn a_reader_opens_beside_an_unconfirmed_startup_that_keeps_out_another_writer() {
+    let host = host();
+    let (saved, reader) = saved_and_reader();
+    leave_unconfirmed_startup(&mut host.lock().unwrap(), &saved);
+    let _reading = Reservation::for_history(&host, &reader).unwrap().unwrap();
+    for writer in [&saved, &under_another_id(&saved)] {
+        let refused = Reservation::new(&host, writer).err().unwrap();
+        assert!(refused.message.contains("unconfirmed"), "{refused:?}");
+    }
+    assert!(Reservation::for_history(&host, &saved).is_err());
+}
+
+#[test]
+fn releasing_a_reader_leaves_its_conversation_free_to_start() {
+    let host = host();
+    let (_directory, source, _handle) = closed_history(&host);
+    host.lock().unwrap().native_chat_capacity = 1;
+    let inspection = inspect(&host, source.id).unwrap();
+    let release = PendingRelease::reserve(&host, &inspection).unwrap();
+    {
+        let status = status_from_state(&host.lock().unwrap());
+        assert_eq!((status.used, status.spawning), (0, 0));
+        assert_eq!(status.residents[0].status, "saved history only (no slot)");
+        assert!(status.residents[0].release_blocked.is_some());
+    }
+    let starting = under_another_id(&source);
+    let reservation = Reservation::new(&host, &starting).unwrap().unwrap();
+    drop(release.close_worker(&host).unwrap().finish(&host).unwrap());
+    let state = host.lock().unwrap();
+    assert!(!state.chats.contains_key(&source.id));
+    assert!(!state.chat_spawning.contains_key(&source.id));
+    assert!(reservation.holds(&state, starting.id));
+}
+
 #[test]
 fn failed_exact_recovery_keeps_the_previous_history_reader() {
     let host = host();
@@ -1152,8 +1354,8 @@ fn update_review_blocks_a_pending_return_after_the_provider_stops() {
     let (_directory, source, handle) = completed_writer(&host);
     assert!(!handle.owns_work());
     let mut state = host.lock().unwrap();
-    // The replacement failed after the provider closed. The original
-    // record still owns the pending handoff and its retry.
+    // The provider closed and its terminal is still starting, or may still
+    // run, so the original record owns the pending handoff.
     state
         .chats
         .get_mut(&source.id)

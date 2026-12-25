@@ -927,7 +927,15 @@ impl Runtime {
                         .into(),
                     );
                 }
-                files.push(crate::interaction::tooltip(
+                // Where the file is, which tells apart two reports that
+                // name it alike.
+                let place = file
+                    .resolved_path
+                    .as_deref()
+                    .map_or(Cow::Borrowed(&*shown), |resolved| {
+                        crate::app::display_path(Path::new(resolved))
+                    });
+                files.push(crate::interaction::tooltip_described(
                     widget::button::custom(widget::column::with_children(file_rows).spacing(2))
                         .name(format!(
                             "View reported edits for {shown}. {detail}{}",
@@ -946,14 +954,11 @@ impl Runtime {
                             readable
                                 .then(|| action(Action::ChangeSelect(target, file.key.clone()))),
                         ),
-                    // Where the file is, which tells apart two reports that
-                    // name it alike.
-                    match file.resolved_path.as_deref() {
-                        Some(resolved) => format!(
-                            "{}\n{detail}",
-                            crate::app::display_path(Path::new(resolved))
-                        ),
-                        None => format!("{shown}\n{detail}"),
+                    format!("{place}\n{detail}"),
+                    if place == shown {
+                        String::new()
+                    } else {
+                        place.into_owned()
                     },
                 ));
             }

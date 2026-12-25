@@ -1012,6 +1012,37 @@ pub(super) fn press_named<'a>(
     Some(messages)
 }
 
+/// A file that isn't opened over another says what that one still needs, for
+/// as long as it does.
+#[test]
+fn a_file_kept_open_says_what_it_waits_for() {
+    use crate::repository_widget::RepositoryRuntime;
+
+    let card = crate::model::CardId::new();
+    let (mut state, _) = state();
+    open_with(
+        &mut state,
+        loaded(vec![entry("a.rs", ChangeKind::Modified)], vec![]),
+    );
+    drop(state.take_effects());
+    let (mut runtime, saved) = RepositoryRuntime::post_persist_failure_fixture(card);
+    let _ = state.apply_action(card, Action::SelectFile(path("a.rs")), &mut runtime);
+    assert_eq!(state.notice.as_deref(), Some(EDITS_SAVING));
+    drop(runtime.update(saved));
+    drop(state.changes_read(card, &runtime));
+    assert_eq!(state.notice.as_deref(), Some(SAVE_UNCONFIRMED));
+
+    drop(state.changes_read(card, &RepositoryRuntime::dirty_fixture(card)));
+    assert_eq!(state.notice.as_deref(), Some(UNSAVED_EDITS));
+    let (saved, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "saved\n");
+    drop(state.changes_read(card, &saved));
+    assert_eq!(state.notice, None);
+
+    state.notice = Some("Comment posted to GitHub.".into());
+    drop(state.changes_read(card, &saved));
+    assert!(state.notice.is_some(), "it is about something else");
+}
+
 /// Every read that fails says why and offers Try again that repeats
 /// that read, except while GitHub's pacing holds reads, which resume on
 /// their own; a review read again successfully drops the failure.
@@ -1845,6 +1876,28 @@ fn repository_search_adds_to_local_matches_and_clearing_keeps_loaded_depth() {
     state.browser_viewport.scroll_to(300.0);
     drop(state.update(Action::BrowserQuery("  ".into())));
     assert_eq!(state.browser_viewport.offset(), 300.0);
+}
+
+#[test]
+fn a_pull_request_search_with_text_can_be_cleared_in_its_field() {
+    use crate::ui_controls::accessibility_probe::press_field_end;
+    let (mut state, _) = state();
+    drop(state.set_source(Some(ReviewSource {
+        repository: target(1).repository,
+        worktree: "/repo".into(),
+    })));
+    let press = |state: &State, modal_open: bool| {
+        press_field_end(|| state.browser(modal_open), "Search title, #123, @author")
+    };
+    assert!(press(&state, false).is_empty(), "there is nothing to clear");
+
+    drop(state.update(Action::BrowserQuery("login".into())));
+    assert!(press(&state, true).is_empty());
+    let pressed = press(&state, false);
+    assert!(
+        matches!(pressed.as_slice(), [Action::BrowserQuery(query)] if query.is_empty()),
+        "{pressed:?}"
+    );
 }
 
 #[test]
@@ -2758,6 +2811,93 @@ fn a_viewed_mark_says_what_it_is_of_and_how_much_of_it_was_viewed() {
             ),
         ]
     );
+}
+
+/// Up and Down go from row to row, past the marks inside them, and Enter
+/// answers for the row reached.
+#[test]
+fn arrows_move_between_the_files_of_a_pull_request() {
+    use cosmic::iced::{
+        Event, Rectangle, Size,
+        advanced::{
+            Layout, Shell, clipboard, layout, mouse,
+            widget::{Tree, operation::Outcome},
+        },
+        futures::{FutureExt, StreamExt},
+        keyboard::{self, key::Named},
+        runtime,
+    };
+
+    let (mut state, _) = state();
+    let names = ["src/a.rs", "src/b.rs", "top.rs"];
+    open_with(
+        &mut state,
+        loaded(
+            names.map(|name| entry(name, ChangeKind::Modified)).into(),
+            Vec::new(),
+        ),
+    );
+    drop(state.update(Action::SelectFile(path("src/a.rs"))));
+    let focus = state.focus_file_row::<()>().expect("its row is listed");
+
+    let mut list = state.file_scrollable(false, 600.0, None);
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut tree = Tree::new(list.as_widget());
+    let bounds = Rectangle::with_size(Size::new(320.0, 600.0));
+    let node = list.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, bounds.size()),
+    );
+    let asked = runtime::task::into_stream(focus)
+        .and_then(|mut actions| actions.next().now_or_never().flatten());
+    let Some(runtime::Action::Widget(mut operation)) = asked else {
+        panic!("the row takes the keyboard at once");
+    };
+    loop {
+        list.as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut *operation);
+        match operation.finish() {
+            Outcome::Chain(next) => operation = next,
+            _ => break,
+        }
+    }
+
+    let mut press = |named: Named| {
+        let key = keyboard::Key::Named(named);
+        let event = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        let mut published = Vec::new();
+        list.as_widget_mut().update(
+            &mut tree,
+            &event,
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut published),
+            &bounds,
+        );
+        published.into_iter().find_map(|action| match action {
+            Action::SelectFile(path) => Some(format!("open {}", path.display())),
+            Action::ToggleDirectory(path) => Some(format!("fold {}", path.display())),
+            _ => None,
+        })
+    };
+    assert_eq!(press(Named::Enter).as_deref(), Some("open src/a.rs"));
+    assert_eq!(press(Named::ArrowDown), None);
+    assert_eq!(press(Named::Enter).as_deref(), Some("open src/b.rs"));
+    assert_eq!(press(Named::Home), None);
+    assert_eq!(press(Named::Enter).as_deref(), Some("fold src"));
 }
 
 #[test]
@@ -3676,6 +3816,11 @@ fn apply_repository_effects_routes_runtime_and_shell_effects() {
         Effect::PreviousChange,
         Effect::CloseFile,
         Effect::RevealFileDiscussion,
+        Effect::RevealLine {
+            side: crate::github::ReviewDiffSide::Right,
+            line: 7,
+        },
+        Effect::ReturnKeyboard(Some(widget::Id::unique())),
         Effect::OpenUrl(url.clone()),
         Effect::Checkout(checkout.clone()),
         Effect::OpenCheckout(dir.path().to_path_buf()),
@@ -3684,7 +3829,7 @@ fn apply_repository_effects_routes_runtime_and_shell_effects() {
 
     let applied = state.apply_repository_effects(crate::model::CardId::new(), &mut runtime);
     assert!(state.take_effects().is_empty());
-    assert_eq!(applied.repository_tasks.len(), 4);
+    assert_eq!(applied.repository_tasks.len(), 6);
     assert_eq!(applied.open_urls, vec![url]);
     assert_eq!(applied.checkout, Some(checkout));
     assert_eq!(applied.open_checkout, Some(dir.path().to_path_buf()));
@@ -3928,11 +4073,11 @@ fn a_comments_box_is_scrolled_to_again_once_it_is_measured() {
         height += 10.0;
         state.scrolled_to_at(since);
         drop(runtime.set_diff_annotation_heights(DiffMode::Inline, height, &[]));
-        state.changes_read(runtime).units() > 0
+        state.changes_read(card, runtime).units() > 0
     };
     discuss(&mut state, &mut runtime, begin);
     assert_eq!(
-        state.changes_read(&runtime).units(),
+        state.changes_read(card, &runtime).units(),
         0,
         "nothing is measured"
     );
@@ -4032,11 +4177,21 @@ fn going_on_from_a_half_written_comment_leads_back_to_it() {
         assert!(!leads_back(&state, &runtime));
         // The keyboard follows once there is a box to have it.
         assert!(state.discussion.focus_waits);
-        drop(state.changes_read(&runtime));
+        drop(state.changes_read(card, &runtime));
         assert!(state.discussion.focus_waits);
+        // Until then the keyboard isn't returned to a control that would
+        // keep it from the comment.
+        let returned =
+            |state: &mut State, runtime: &mut crate::repository_widget::RepositoryRuntime| {
+                state.effects.push(Effect::ReturnKeyboard(None));
+                let applied = state.apply_repository_effects(card, runtime);
+                applied.repository_tasks.len()
+            };
+        assert_eq!(returned(&mut state, &mut runtime), 0);
         read_changes(&mut runtime);
-        drop(state.changes_read(&runtime));
+        drop(state.changes_read(card, &runtime));
         assert!(!state.discussion.focus_waits);
+        assert_eq!(returned(&mut state, &mut runtime), 1);
     }
 
     // The pane can go from the file without the review knowing, as to one of
@@ -4067,7 +4222,7 @@ fn going_on_from_a_half_written_comment_leads_back_to_it() {
         Action::Discussion(Discussion::Reanchored {
             generation: state.generation,
             composer_revision: state.discussion.composer_revision(),
-            context: state.context.clone().unwrap(),
+            context: Box::new(state.context.clone().unwrap()),
             result: Ok(discussion::Anchor {
                 path: "c.rs".into(),
                 side: crate::github::ReviewDiffSide::Right,

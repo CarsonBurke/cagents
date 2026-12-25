@@ -111,6 +111,14 @@ impl NavigationState {
         self.url = url;
     }
 
+    /// The addresses of the load under way, and of those it replaced that the
+    /// engine may still commit first.
+    pub(super) fn loads(&self) -> impl Iterator<Item = &Url> {
+        self.pending
+            .iter()
+            .flat_map(|pending| std::iter::once(&pending.url).chain(&pending.replaced))
+    }
+
     /// Every entry the card shows, and the index of the current one, bounded as
     /// durable state is.
     pub(super) fn entries(&self) -> (Vec<Url>, usize) {

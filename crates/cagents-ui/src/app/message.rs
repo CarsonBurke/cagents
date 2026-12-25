@@ -333,6 +333,8 @@ pub enum Message {
     },
     TerminationRequested,
     CancelTransientWorkClose,
+    /// Closes the window whose panes and drafts couldn't be saved.
+    CloseWithoutSaving,
     ReturnToDeviceBeforeClose,
     ReturnToAutomationBeforeClose,
     DiscardAutomationAndClose(u64),
@@ -340,13 +342,9 @@ pub enum Message {
     DiscardCommandAndClose(u64),
     ReturnToFeedbackBeforeClose,
     DiscardFeedbackAndClose(u64),
+    DiscardUnsentChangesAndClose(u64),
     /// iced has removed a window, and winit has queued its destruction.
     WindowClosed(window::Id),
-    NewWindow,
-    NewWindowOpened {
-        saved: Result<SettingsSaved, String>,
-        result: Result<(), String>,
-    },
     /// What a read of the settings file found wrong with it, ahead of the
     /// settings it holds.
     SettingsFileChecked {
@@ -768,6 +766,8 @@ pub enum Message {
     PullRequestBodyCursor(iced::widget::text_editor::Cursor),
     PullRequestDraftChanged(bool),
     PullRequestRetryConfirmed(bool),
+    /// Reads GitHub again for the open dialog, which can't create without it.
+    PullRequestReadAgain,
     PullRequestDictate,
     PullRequestDictationStop,
     PullRequestDictationDiscard,
@@ -776,6 +776,8 @@ pub enum Message {
     SubmitPullRequest,
     PullRequestCreated {
         dialog: Box<PullRequestDialog>,
+        /// Whose [`NoticeKey::PullRequestCreation`] this answers.
+        submission: uuid::Uuid,
         generation: u64,
         result: Result<PullRequestCreationOutcome, PullRequestNotSent>,
     },
@@ -787,6 +789,8 @@ pub enum Message {
         generation: u64,
     },
     CancelDialog,
+    /// Escape pressed in the dialog on top, which took the key.
+    EscapeDialog,
     KeyEvent {
         event: keyboard::Event,
         /// Whether a widget already consumed this keystroke. The shell's
@@ -812,11 +816,13 @@ pub enum Message {
     TogglePaneInspector(CardId),
     /// Collapses this pane's inspector from over its content.
     ClosePaneInspector(CardId),
+    /// Returns the keyboard from this pane's docked inspector to the pane.
+    LeavePaneInspector(CardId),
     ContextSection(context_sections::Action),
     /// The search of files in this pane's inspector.
     FileSearch(CardId, crate::project_search_ui::Action),
     ContextInspector(InspectorAction),
-    /// A quick action from the top of a pane's inspector.
+    /// The menu at the top of a pane's inspector.
     InspectorToolbar(inspector_toolbar::Action),
     SelectSettingsCategory(SettingsCategory),
     SettingsSearchChanged(String),
@@ -832,6 +838,7 @@ pub enum Message {
         project: String,
         trusted: bool,
     },
+    DeviceProjectTrust(device_project_trust::Action),
     /// Retains the typed draft until its per-field debounce expires.
     SettingsDraftChanged {
         field: SettingsField,

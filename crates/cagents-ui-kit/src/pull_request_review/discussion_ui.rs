@@ -50,7 +50,8 @@ pub enum Action {
     Reanchored {
         generation: u64,
         composer_revision: u64,
-        context: ReviewContext,
+        /// Boxed: this is the review's largest message.
+        context: Box<ReviewContext>,
         result: Result<Anchor, String>,
         /// Whether the person has gone to a file that isn't the review's by
         /// now, or to none; [`State::apply_action`] knows.
@@ -335,8 +336,15 @@ pub(super) struct DiscussionState {
     /// Why GitHub refused the last submission, shown inside the popover.
     submit_error: Option<String>,
     summary: text_editor::Content<cosmic::Renderer>,
+    /// The account the summary was begun as, which alone submits it. Means
+    /// nothing while the summary is blank.
+    summary_by: Option<String>,
     /// The comment box beneath the description.
     comment: text_editor::Content<cosmic::Renderer>,
+    /// The same of the comment.
+    comment_by: Option<String>,
+    /// Either was found out since the drafts were saved.
+    drafts_claimed: bool,
     /// Why the comment box's last comment wasn't posted.
     comment_error: Option<String>,
     /// What is in the comment box is on its way to a chat.
@@ -374,8 +382,15 @@ pub(super) struct DiscussionState {
     saving: Vec<DraftSave>,
     /// How many written comments were cancelled.
     cancels: u64,
-    /// The comment gets the keyboard once the changes it is in are read.
+    /// The comment gets the keyboard once the changes it is in are read, or
+    /// the pane's title if they can't be.
     pub(super) focus_waits: bool,
+    /// Those changes couldn't be read the last time, so the pane's title has it
+    /// until they are.
+    pub(super) focus_failed: bool,
+    /// Gives back the keyboard once the discussion is read after a write, which
+    /// may take away the control that asked for it.
+    returns_to: Option<Effect>,
     /// The comment's box was just scrolled to.
     pub(super) settling: Option<Settling>,
     /// A message has just come up above the diff, which gets lower.
@@ -426,7 +441,10 @@ impl Default for DiscussionState {
             discard_confirmation: None,
             submit_error: None,
             summary: text_editor::Content::new(),
+            summary_by: None,
             comment: text_editor::Content::new(),
+            comment_by: None,
+            drafts_claimed: false,
             comment_error: None,
             asking: false,
             event: ReviewEvent::Comment,
@@ -448,6 +466,8 @@ impl Default for DiscussionState {
             saving: Vec::new(),
             cancels: 0,
             focus_waits: false,
+            focus_failed: false,
+            returns_to: None,
             settling: None,
             lowered: false,
         }
@@ -460,7 +480,10 @@ impl DiscussionState {
         Self {
             composer: self.composer.take(),
             summary: std::mem::take(&mut self.summary),
+            summary_by: self.summary_by.take(),
             comment: std::mem::take(&mut self.comment),
+            comment_by: self.comment_by.take(),
+            drafts_claimed: self.drafts_claimed,
             event: self.event,
             review_open: self.review_open,
             drafts_saved: self.drafts_saved,
@@ -486,6 +509,18 @@ impl DiscussionState {
 
     pub(super) fn has_conversation(&self) -> bool {
         self.conversation.is_some()
+    }
+
+    /// Whether the conversation is what `viewer` sees of it.
+    pub(super) fn is_read_as(&self, viewer: &str) -> bool {
+        self.read_as.as_deref() == Some(viewer)
+    }
+
+    /// Whether the save about to be made changes the drafts. Drafts saved
+    /// without whose they are count as saved, so that nothing waits for that
+    /// to be added, or stays held if another window's save had it refused.
+    pub(super) fn drafts_go_out(&mut self) -> bool {
+        std::mem::take(&mut self.drafts_claimed) || !self.drafts_saved
     }
 
     #[cfg(test)]
@@ -617,6 +652,34 @@ impl State {
         discussion.saving.push(save);
     }
 
+    /// Forgets the save of the drafts at `version`, which a newer one replaced
+    /// before it was written. No other window can have taken anything from it,
+    /// but one may have from an earlier save of the same text.
+    pub(super) fn draft_save_withdrawn(&mut self, version: &str) {
+        let discussion = &mut self.discussion;
+        let Some(index) = (discussion.saving.iter()).position(|save| save.version == version)
+        else {
+            return;
+        };
+        let save = discussion.saving.remove(index);
+        // Drafts that count as saved were in it to add whose they are.
+        discussion.drafts_claimed |= discussion.drafts_saved;
+        if discussion.cache_version.as_deref() == Some(version) {
+            discussion.cache_version = save.basis;
+            let earlier = (discussion.composer_text()).and_then(|text| discussion.saved_as(&text));
+            if earlier.is_some() {
+                discussion.cache_version = earlier;
+            }
+        }
+        let mut cancelled = std::mem::take(&mut discussion.cancelled);
+        for cancelled in &mut cancelled {
+            if cancelled.basis.as_deref() == Some(version) {
+                cancelled.basis = discussion.saved_as(&cancelled.composer.content.text());
+            }
+        }
+        discussion.cancelled = cancelled;
+    }
+
     /// What became of the drafts saved at `version`. Answers are taken in the
     /// order the saves were made, as what one means depends on those before it.
     pub(super) fn draft_save_answered(&mut self, version: &str, answer: DraftSaved) {
@@ -653,6 +716,10 @@ impl State {
             unknown: self.discussion.unknown.clone(),
             sent: self.discussion.unknown.as_ref().and(self.discussion.sent),
             comment: self.discussion.comment.text(),
+            summary_by: written_by(&self.discussion.summary, &self.discussion.summary_by)
+                .map(str::to_owned),
+            comment_by: written_by(&self.discussion.comment, &self.discussion.comment_by)
+                .map(str::to_owned),
         })
     }
     pub(super) fn restore_drafts(
@@ -669,6 +736,8 @@ impl State {
         };
         self.discussion.summary = text_editor::Content::with_text(&drafts.summary);
         self.discussion.comment = text_editor::Content::with_text(&drafts.comment);
+        self.discussion.summary_by = drafts.summary_by;
+        self.discussion.comment_by = drafts.comment_by;
         // What is written next goes on from it.
         for draft in [&mut self.discussion.summary, &mut self.discussion.comment] {
             draft.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
@@ -691,6 +760,23 @@ impl State {
             markdown: Arc::default(),
             fences: crate::code_fence::Fences::default(),
         });
+    }
+
+    /// Takes a summary or comment without an account for `viewer`'s, and has
+    /// that saved with it. Drafts saved before their account was kept come
+    /// without one.
+    pub(super) fn claim_drafts(&mut self, viewer: &str) {
+        let discussion = &mut self.discussion;
+        for (text, by) in [
+            (&discussion.summary, &mut discussion.summary_by),
+            (&discussion.comment, &mut discussion.comment_by),
+        ] {
+            if by.is_none() && !is_blank(text) {
+                *by = Some(viewer.to_owned());
+                discussion.drafts_claimed = true;
+            }
+        }
+        self.cache_dirty |= discussion.drafts_claimed;
     }
 
     /// Local review input and write receipts must survive until explicitly resolved.
@@ -997,6 +1083,7 @@ impl State {
             mutation,
             Mutation::OnPullRequest { .. } | Mutation::Resolve { .. }
         );
+        self.discussion.returns_to = self.return_after(&mutation);
         self.discussion.discarding = matches!(mutation, Mutation::Discard { .. });
         self.discussion.delete_sent = matches!(mutation, Mutation::Delete { .. });
         self.discussion.write = Write::from(&mutation);
@@ -1075,7 +1162,11 @@ impl State {
                     | Action::Edit(_)
             )
         {
-            self.cache_dirty = true;
+            if text_edit {
+                self.drafts_dirty = true;
+            } else {
+                self.cache_dirty = true;
+            }
             self.discussion.drafts_saved = false;
         }
         match action {
@@ -1140,9 +1231,10 @@ impl State {
                         self.discussion
                             .fences
                             .sync(self.syntax_theme, self.discussion.markdown.values());
+                        self.discussion.read_as = (conversation.viewer.clone()).or_else(|| {
+                            (self.context.as_ref()).map(|context| context.viewer.clone())
+                        });
                         self.discussion.conversation = Some(conversation);
-                        self.discussion.read_as =
-                            (self.context.as_ref()).map(|context| context.viewer.clone());
                         let edited = (self.discussion.composer.as_ref())
                             .and_then(|composer| match &composer.destination {
                                 Destination::Edit(id) => self.comment(id),
@@ -1154,6 +1246,7 @@ impl State {
                         {
                             composer.original = body;
                         }
+                        self.effects.extend(self.discussion.returns_to.take());
                         // GitHub never said whether this one was deleted.
                         if !self.discussion.busy
                             && !truncated
@@ -1164,7 +1257,7 @@ impl State {
                         }
                     }
                     Err(error) => {
-                        self.pending_still_unread(&error);
+                        self.discussion_unread(&error);
                         // Why something pressed failed is said only once;
                         // this read is owed, and says so again if it fails.
                         if self.failed_press().is_none() {
@@ -1183,6 +1276,11 @@ impl State {
                 }
                 self.discussion.busy = false;
                 self.discussion.confirmation = None;
+                // A comment that wasn't posted is still there to be written.
+                let returns_to = self.discussion.returns_to.take().filter(|_| {
+                    outcome == Outcome::Applied
+                        || self.discussion.sent != Some(cache::Sent::Composer)
+                });
                 if let Some(saved) = self.discussion.receipt.take()
                     && !matches!(outcome, Outcome::Unsent(_))
                 {
@@ -1190,6 +1288,11 @@ impl State {
                     self.discussion.cache_text = self.discussion.composer_text();
                     self.discussion.saving.clear();
                 }
+                let writing = (
+                    self.discussion.review_open,
+                    self.discussion.composer.is_some(),
+                );
+                let opener = self.writing_opener();
                 // Why it wasn't sent shows above the diff, which gets lower.
                 self.discussion.lowered = self.discussion.sent == Some(cache::Sent::Composer)
                     && !matches!(outcome, Outcome::Applied);
@@ -1244,6 +1347,15 @@ impl State {
                     Outcome::Refused(message)
                     | Outcome::Declined(message)
                     | Outcome::Unsent(message) => {
+                        // What wasn't sent is there to send again, but a
+                        // button it was sent with lost the keyboard.
+                        if self.discussion.sent == Some(cache::Sent::Composer)
+                            && let Some(composer) = &mut self.discussion.composer
+                        {
+                            composer.preview = false;
+                            let composer = self.question_ids.composer.clone();
+                            self.effects.push(Effect::CatchKeyboard(Some(composer)));
+                        }
                         if self.discussion.discarding {
                             self.discussion.review_open = false;
                         }
@@ -1259,6 +1371,18 @@ impl State {
                         self.discussion.unknown = Some(message);
                     }
                 }
+                if writing
+                    != (
+                        self.discussion.review_open,
+                        self.discussion.composer.is_some(),
+                    )
+                {
+                    self.effects.push(Effect::ReturnKeyboard(opener));
+                } else if self.discussion.submitting && self.discussion.review_open {
+                    // The question it was confirmed in is answered.
+                    let submit = self.question_ids.submit.clone();
+                    self.effects.push(Effect::CatchKeyboard(Some(submit)));
+                }
                 if self.target.as_ref().is_some_and(|target| {
                     self.api
                         .polling_ready(&target.repository.authority(), false)
@@ -1266,16 +1390,20 @@ impl State {
                     self.refreshing = true;
                     let load = self.start_load();
                     self.notice_survives_load = Some(self.load_generation);
+                    self.discussion.returns_to = returns_to;
                     return load;
                 }
+                // No read follows to give it back.
+                self.effects.extend(returns_to);
                 self.refreshing = false;
                 self.load_started = None;
-                return ActionTask::none();
             }
             Action::Settle { arrived } if !self.discussion.busy => {
                 self.discussion.unknown = None;
+                let opener = self.writing_opener();
+                let sent = self.discussion.sent.take();
                 // Only the draft that was sent can be on GitHub.
-                match self.discussion.sent.take().filter(|_| arrived) {
+                match sent.filter(|_| arrived) {
                     Some(cache::Sent::Composer) => self.discussion.composer = None,
                     Some(cache::Sent::Summary) => {
                         self.discussion.summary = text_editor::Content::new();
@@ -1286,7 +1414,40 @@ impl State {
                     None => {}
                 }
                 self.discussion.confirmation = None;
-                return self.refresh();
+                let returns_to = (arrived && sent == Some(cache::Sent::Composer))
+                    .then(|| Effect::CatchKeyboard(opener.clone()));
+                let mut shown = ActionTask::none();
+                // The question goes, and its answers with it. What wasn't sent
+                // is there to send again.
+                let back = match sent {
+                    _ if self.discussion.review_open => opener,
+                    Some(cache::Sent::Summary) if !arrived => {
+                        Some(self.question_ids.review.clone())
+                    }
+                    Some(cache::Sent::Comment) => {
+                        self.answer_id().cloned().or_else(|| self.open_composer())
+                    }
+                    Some(cache::Sent::Composer) if !arrived => {
+                        let place = (self.discussion.composer.as_ref())
+                            .and_then(|composer| self.place(composer));
+                        shown = self.show_composer(place, None);
+                        self.open_composer()
+                    }
+                    _ if self.discussion.composer.is_some() => {
+                        if let Some(composer) = &mut self.discussion.composer {
+                            composer.preview = false;
+                        }
+                        self.reveal_draft();
+                        Some(self.question_ids.composer.clone())
+                    }
+                    _ => opener,
+                };
+                self.effects.push(Effect::ReturnKeyboard(back));
+                let load = self.refresh();
+                if self.is_reading() {
+                    self.discussion.returns_to = returns_to;
+                }
+                return ActionTask::batch([shown, load]);
             }
             Action::ToggleThread(id) => {
                 if !self.discussion.expanded.remove(&id) {
@@ -1353,10 +1514,24 @@ impl State {
                 }
             }
             Action::Summary(action) if !self.holds(cache::Sent::Summary) => {
-                self.discussion.summary.perform(action)
+                let viewer = self.shown_viewer().map(str::to_owned);
+                let discussion = &mut self.discussion;
+                write_as(
+                    viewer,
+                    &mut discussion.summary,
+                    &mut discussion.summary_by,
+                    action,
+                );
             }
             Action::CommentBox(action) if self.can_write_comment() => {
-                self.discussion.comment.perform(action)
+                let viewer = self.shown_viewer().map(str::to_owned);
+                let discussion = &mut self.discussion;
+                write_as(
+                    viewer,
+                    &mut discussion.comment,
+                    &mut discussion.comment_by,
+                    action,
+                );
             }
             Action::AskAgent => {
                 if !self.discussion.asking
@@ -1383,6 +1558,8 @@ impl State {
             // A write whose outcome was lost does: the draft is what the
             // reader compares with GitHub.
             Action::Cancel if self.can_discard_draft() => {
+                self.effects
+                    .push(Effect::ReturnKeyboard(self.writing_opener()));
                 if let Some(composer) = self.discussion.composer.take()
                     && self.is_written(&composer)
                 {
@@ -1428,7 +1605,11 @@ impl State {
                     composer.destination = place.clone();
                 }
                 self.discussion.composer = Some(composer);
-                return self.show_composer(place, None);
+                let task = self.show_composer(place, None);
+                // Undo may have left with its row, before the comment is drawn.
+                let composer = Some(self.question_ids.composer.clone());
+                self.effects.push(Effect::ReturnKeyboard(composer));
+                return task;
             }
             Action::ShowComposer => {
                 let place =
@@ -1442,7 +1623,15 @@ impl State {
                     .composer_text()
                     .map_or_else(ActionTask::none, iced::clipboard::write);
             }
-            Action::Forget => drop(self.discussion.cancelled.pop()),
+            Action::Forget => {
+                if let Some(cancelled) = self.discussion.cancelled.pop() {
+                    // The button leaves with the last offer.
+                    let back = self
+                        .open_composer()
+                        .or_else(|| self.opener_of(&cancelled.composer.destination));
+                    self.effects.push(Effect::ReturnKeyboard(back));
+                }
+            }
             Action::OpenLink(raw) => {
                 if let Ok(url) = Url::parse(&raw)
                     && matches!(url.scheme(), "https" | "http")
@@ -1474,7 +1663,7 @@ impl State {
                     Ok(anchor) => {
                         if let Some(composer) = &mut self.discussion.composer {
                             composer.destination = Destination::Line(anchor);
-                            composer.authority.context = context;
+                            composer.authority.context = *context;
                             composer.authority.merge_base =
                                 self.range.as_ref().map(|range| range.merge_base.clone());
                             composer.range = self.range.clone();
@@ -1539,12 +1728,14 @@ impl State {
                         composer.authority = authority;
                         composer.range = self.range.clone();
                         self.cache_dirty = true;
+                        self.reveal_draft();
                         return self.focus_composer();
                     }
                     self.notice = Some("Save or cancel the open comment first.".into());
                     return ActionTask::none();
                 }
                 self.discussion.composer = Some(self.compose(Destination::Line(anchor), ""));
+                self.reveal_draft();
                 return self.focus_composer();
             }
             Action::BeginFile(path) => {
@@ -1595,7 +1786,7 @@ impl State {
             | Action::Cancel => {}
             Action::PostComment => {
                 let body = self.discussion.comment.text();
-                if body.trim().is_empty() {
+                if body.trim().is_empty() || self.comment_of_another().is_some() {
                     return ActionTask::none();
                 }
                 if let Some(authority) = self.authority() {
@@ -1725,7 +1916,7 @@ impl State {
                 let worktree = authority.target.worktree.clone();
                 let composer_revision = self.discussion.composer_revision;
                 let generation = self.generation;
-                let context = authority.context;
+                let context = Box::new(authority.context);
                 return ActionTask::perform(
                     async move {
                         let result = tokio::task::spawn_blocking(move || {
@@ -1763,11 +1954,18 @@ impl State {
             }
             Action::Resolve { thread, resolved } => {
                 if let Some(authority) = self.authority() {
+                    // The button can't be pressed until GitHub answers, and
+                    // then it does the opposite, which a second press of Enter
+                    // mustn't.
+                    if self.can_mutate_discussion() {
+                        let heading = self.fold_id(&thread);
+                        self.effects.push(Effect::ReturnKeyboard(Some(heading)));
+                    }
                     return self.send_discussion(authority, Mutation::Resolve { thread, resolved });
                 }
             }
             Action::PrepareSubmit => {
-                if self.reading_pending() {
+                if self.reading_pending() || self.summary_of_another().is_some() {
                     return ActionTask::none();
                 }
                 self.discussion.submit_error = None;
@@ -1865,6 +2063,48 @@ impl State {
         self.load == LoadState::Ready && !self.holds(cache::Sent::Comment)
     }
 
+    /// The account whose pull request is on screen.
+    fn shown_viewer(&self) -> Option<&str> {
+        (self.context.as_ref().map(|context| &context.viewer))
+            .or(self.cached_viewer.as_ref())
+            .map(String::as_str)
+    }
+
+    /// The account the review summary was written as, when that isn't the one
+    /// signed in, which can't submit it then.
+    fn summary_of_another(&self) -> Option<&str> {
+        self.another(written_by(
+            &self.discussion.summary,
+            &self.discussion.summary_by,
+        ))
+    }
+
+    /// The same of what is in the comment box.
+    fn comment_of_another(&self) -> Option<&str> {
+        self.another(written_by(
+            &self.discussion.comment,
+            &self.discussion.comment_by,
+        ))
+    }
+
+    /// What to do with a summary or comment written as `account`, which isn't
+    /// the one signed in. Emptying the box ends that account's claim to it.
+    fn another_wrote(&self, account: &str) -> String {
+        match &self.context {
+            Some(context) => format!(
+                "You wrote this as {account}. Switch back to that account to send it, or cut the text and paste it back to send it as {}.",
+                context.viewer
+            ),
+            None => written_as(account),
+        }
+    }
+
+    /// `account`, unless it is the one signed in as far as is known.
+    fn another<'a>(&self, account: Option<&'a str>) -> Option<&'a str> {
+        let context = self.context.as_ref()?;
+        account.filter(|account| *account != context.viewer)
+    }
+
     /// One place to answer the pull request from, whether GitHub or an agent
     /// is to have what is written.
     pub(super) fn comment_box(&self, id: widget::Id) -> Option<Element<'_, super::Action>> {
@@ -1879,16 +2119,19 @@ impl State {
         if self.can_write_comment() {
             editor = editor.on_action(Action::CommentBox);
         }
-        let written = !self.discussion.comment.text().trim().is_empty();
+        let another = self.comment_of_another();
+        let written = !is_blank(&self.discussion.comment);
         let post = crate::ui_controls::button::secondary("Comment on GitHub")
             .instead(
                 "Posting…",
                 self.discussion.busy && self.discussion.sent == Some(cache::Sent::Comment),
             )
             .on_press_maybe(
-                (written && self.can_mutate_discussion()).then_some(Action::PostComment),
+                (written && another.is_none() && self.can_mutate_discussion())
+                    .then_some(Action::PostComment),
             );
-        let post = match &self.context {
+        let post: Element<'_, Action> = match &self.context {
+            Some(_) if another.is_some() => post.into(),
             Some(context) if self.can_mutate_discussion() => crate::interaction::tooltip(
                 post,
                 format!(
@@ -1908,15 +2151,14 @@ impl State {
             crate::interaction::RichTip::new("Puts this in a chat, where you send it")
                 .shortcut(SEND_KEYS),
         );
-        let mut rows = widget::column::with_capacity(3)
+        let mut rows = widget::column::with_capacity(4)
             .push(editor)
             .spacing(space::S);
+        if let Some(another) = another {
+            rows = rows.push(warning(self.another_wrote(another)));
+        }
         if let Some(error) = &self.discussion.comment_error {
-            rows = rows.push(
-                design::caption(error.as_str())
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .wrapping(iced::widget::text::Wrapping::Word),
-            );
+            rows = rows.push(warning(error.as_str()));
         }
         let element: Element<'_, Action> = rows.push(popup_actions(ask, post)).into();
         Some(element.map(|action| self.review_action(action)))
@@ -1961,9 +2203,12 @@ impl State {
             .and_then(|target| self.api.polling_rate_limit(&target.repository.authority()))
     }
 
-    /// Says why the pending comments a refused submission waits for couldn't
-    /// be read this time either, in place of a time that is over.
-    pub(super) fn pending_still_unread(&mut self, error: &str) {
+    /// Settles what waited for a read of the discussion that failed. The
+    /// keyboard is wherever the person has it by the next one. A refused
+    /// submission says why its pending comments couldn't be read this time
+    /// either, in place of a time that is over.
+    pub(super) fn discussion_unread(&mut self, error: &str) {
+        self.discussion.returns_to = None;
         if (self.discussion.submit_error.as_ref()).is_some_and(|said| said.starts_with(UNREAD)) {
             let why = (self.read_limit()).map_or_else(|| error.into(), |limit| limit.to_string());
             self.discussion.submit_error = Some(format!("{UNREAD} {why}"));
@@ -1978,39 +2223,25 @@ impl State {
     }
 
     /// The pull request's review entry point. Submission is disclosed on
-    /// demand: a quiet button until comments are pending, then a primary
-    /// one that carries their count, like a forge's "Finish your review".
+    /// demand. It is the main action while Merge isn't, and always once
+    /// comments are pending, whose count it then carries, like a forge's
+    /// "Finish your review".
     pub fn review_control(&self, modal_open: bool) -> Element<'_, super::Action> {
         let pending = self.pending_count();
         let available = !modal_open && self.has_discussion_authority();
-        let mut label: Vec<Element<'_, Action>> = vec![
-            design::body(if pending == 0 {
-                "Review"
-            } else {
-                "Finish review"
-            })
-            .wrapping(iced::widget::text::Wrapping::None)
-            .into(),
-        ];
-        if pending > 0 {
-            label.push(crate::ui_controls::count_badge(
-                pending.to_string(),
-                crate::ui_controls::CountTone::OnAccent,
-            ));
-        }
-        let button = button::custom(
-            widget::row::with_children(label)
-                .spacing(6)
-                .align_y(Alignment::Center),
-        )
-        .class(if pending > 0 {
-            cosmic::theme::Button::Suggested
+        let button = if pending > 0 {
+            crate::ui_controls::button::primary("Finish review")
+                .count(pending)
+                .name(match pending {
+                    1 => "Finish review, 1 pending comment".to_owned(),
+                    count => format!("Finish review, {count} pending comments"),
+                })
+        } else if self.is_unsettled() && !self.merging_leads() {
+            crate::ui_controls::button::primary("Review")
         } else {
-            cosmic::theme::Button::Standard
-        })
-        .padding([3, 10])
+            crate::ui_controls::button::secondary("Review")
+        }
         .id(self.question_ids.review.clone())
-        .selected(self.discussion.review_open)
         .on_press_maybe(available.then_some(Action::ToggleReview));
         let tip = if !self.has_discussion_authority() {
             "Reviewing needs this pull request loaded from GitHub"
@@ -2155,11 +2386,9 @@ impl State {
                 && pending == 0
                 && !reading
                 && !unread;
-            let submit = (enabled && !drafting && !empty_comment && !reading)
+            let another = self.summary_of_another();
+            let submit = (enabled && !drafting && !empty_comment && !reading && another.is_none())
                 .then_some(Action::PrepareSubmit);
-            if own {
-                rows.push(design::caption("GitHub allows comments on your own pull request, but not approval or requests for changes.").into());
-            }
             let editor =
                 crate::ui_controls::field::editor("Review summary", &self.discussion.summary)
                     .id(self.question_ids.summary.clone())
@@ -2170,6 +2399,9 @@ impl State {
                 editor = editor.on_action(Action::Summary);
             }
             rows.push(editor.into());
+            if let Some(another) = another {
+                rows.push(warning(self.another_wrote(another)));
+            }
             let mut choices: Vec<Element<'_, Action>> = [
                 (
                     ReviewEvent::Comment,
@@ -2239,14 +2471,19 @@ impl State {
                     .into(),
                 );
             }
+            let mut submits = crate::ui_controls::button::primary("Submit review")
+                .instead("Saving…", self.discussion.busy)
+                .id(self.question_ids.submit.clone())
+                .on_press_maybe(submit);
+            // Said with the button, which has the keyboard after a refusal.
+            if let Some(error) = &self.discussion.submit_error {
+                submits = submits.description(error.as_str());
+            }
             rows.push(popup_actions(
                 crate::ui_controls::button::secondary("Cancel")
                     .on_press(self.review_close().dismiss()),
                 crate::interaction::tooltip(
-                    crate::ui_controls::button::primary("Submit review")
-                        .instead("Saving…", self.discussion.busy)
-                        .id(self.question_ids.submit.clone())
-                        .on_press_maybe(submit),
+                    submits,
                     if empty_comment {
                         crate::interaction::RichTip::new(
                             "Write a summary or add a pending comment to submit a Comment review.",
@@ -2263,6 +2500,7 @@ impl State {
             rows.insert(
                 rows.len() - 1,
                 design::caption(error.as_str())
+                    .live(Live::Polite)
                     .class(cosmic::theme::Text::Custom(design::warning_text))
                     .wrapping(iced::widget::text::Wrapping::Word)
                     .into(),
@@ -2404,40 +2642,98 @@ impl State {
         if let Some(composer) = &mut self.discussion.composer {
             composer.preview = false;
         }
+        self.keep_in_composer();
         self.discussion.focus_waits = true;
+        self.discussion.focus_failed = false;
     }
 
     /// Settles what waited for the changes `runtime` shows, to be called when
     /// it has been updated: they may have been read by then. A comment gone to
     /// gets the keyboard, unless the reader has put it somewhere else since,
     /// and one scrolled to is so again once its height is known.
+    /// While they can't be read it goes to the title of the pane `card`, and
+    /// from there to the comment if a retry reads them.
     pub fn changes_read(
         &mut self,
+        card: crate::model::CardId,
         runtime: &crate::repository_widget::RepositoryRuntime,
     ) -> ActionTask {
+        // What kept the open file may be over, or be something else by now.
+        if matches!(
+            self.notice.as_deref(),
+            Some(super::UNSAVED_EDITS | super::EDITS_SAVING | super::SAVE_UNCONFIRMED)
+        ) {
+            self.notice = super::kept_open(runtime).map(Into::into);
+        }
+        let room = (self.shows_selected(runtime)).then(|| runtime.comment_room());
+        // A retry took its own button away, and may fail as well.
+        self.discussion.focus_waits |=
+            self.discussion.focus_failed && room == Some(CommentRoom::Shown);
         if self.opening_waits || runtime.shows_earlier_rows() {
             return ActionTask::none();
         }
         if self.notice.as_deref() == Some(super::viewed::STILL_READ) {
             self.notice = None;
         }
+        let title = crate::workspace_widget::card_focus_id(card);
+        if room == Some(CommentRoom::Failed) {
+            if !std::mem::take(&mut self.discussion.focus_waits) {
+                return ActionTask::none();
+            }
+            self.discussion.focus_failed = true;
+            // Someone at the pointer isn't on the keyboard.
+            return if crate::interaction::pointer_pressed_last() {
+                ActionTask::none()
+            } else {
+                crate::interaction::focus_if_free(title)
+            };
+        }
+        if !self.draws_discussions(runtime) {
+            return ActionTask::none();
+        }
+        let composer = self.question_ids.composer.clone();
+        let waited = std::mem::take(&mut self.discussion.focus_waits);
+        let failed = std::mem::take(&mut self.discussion.focus_failed);
         let diff = runtime.diff_moves();
-        let shown = self.discussion.focus_waits
-            && self
-                .selected
-                .as_ref()
-                .is_some_and(|selected| runtime.selected_path() == Some(selected.as_path()))
-            && self.is_current(runtime.selected_diff_basis())
-            && runtime.can_show_file_discussion();
-        if !shown {
+        if !waited && !failed {
             return self.box_measured(diff);
         }
-        self.discussion.focus_waits = false;
         self.discussion.settling = Some(Settling {
             diff: Some(diff),
             ..Settling::new(true)
         });
-        crate::interaction::focus_if_free(self.question_ids.composer.clone())
+        if failed {
+            crate::workspace_widget::focus_after_loading(title, composer)
+        } else {
+            crate::interaction::focus_if_free(composer)
+        }
+    }
+
+    /// Whether the comment gone to is still to come, and with it the keyboard,
+    /// once the changes it is on are read; see [`Self::changes_read`].
+    pub(super) fn awaits_composer(
+        &self,
+        runtime: &crate::repository_widget::RepositoryRuntime,
+    ) -> bool {
+        self.discussion.focus_waits
+            && self.discussion.composer.is_some()
+            && (self.opening_waits
+                || runtime.shows_earlier_rows()
+                || !self.draws_discussions(runtime))
+    }
+
+    /// Whether `runtime` has the selected file's changes, with the discussions
+    /// on them.
+    fn draws_discussions(&self, runtime: &crate::repository_widget::RepositoryRuntime) -> bool {
+        self.shows_selected(runtime) && runtime.can_show_file_discussion()
+    }
+
+    /// Whether `runtime` is on the selected file's changes, read or not.
+    fn shows_selected(&self, runtime: &crate::repository_widget::RepositoryRuntime) -> bool {
+        self.selected
+            .as_ref()
+            .is_some_and(|selected| runtime.selected_path() == Some(selected.as_path()))
+            && self.is_current(runtime.selected_diff_basis())
     }
 
     /// Scrolls to all of the comment's box, or to its buttons where that is
@@ -2500,10 +2796,145 @@ impl State {
         if let Some(composer) = &mut self.discussion.composer {
             composer.preview = false;
         }
+        self.keep_in_composer();
         self.discussion.focus_waits = false;
+        self.discussion.focus_failed = false;
         self.discussion.settling = Some(Settling::new(true));
         iced::widget::operation::focus(self.question_ids.composer.clone())
             .chain(crate::interaction::reveal_focused())
+    }
+
+    /// Leaves the keyboard with the comment gone to when a read of the
+    /// discussion ends, unless GitHub has that comment by then, and it goes.
+    fn keep_in_composer(&mut self) {
+        let sending = self.discussion.busy && self.discussion.sent == Some(cache::Sent::Composer);
+        if !sending {
+            self.discussion.returns_to = None;
+        }
+    }
+
+    /// Gives back the keyboard once GitHub has answered `mutation` and the
+    /// discussion is read again. `None` where that takes no control away.
+    fn return_after(&self, mutation: &Mutation) -> Option<Effect> {
+        let control = match mutation {
+            Mutation::Comment { .. }
+            | Mutation::FileComment { .. }
+            | Mutation::Reply { .. }
+            | Mutation::Edit { .. } => {
+                self.opener_of(&self.discussion.composer.as_ref()?.destination)
+            }
+            // Resolved, the discussion folds.
+            Mutation::Resolve { thread, .. } => Some(self.fold_id(thread)),
+            // Where the comment would be written again, which on a line is no
+            // place for the keyboard while another is open.
+            Mutation::Delete { .. } => {
+                let (_, deleted) = self.discussion.deleting.as_ref()?;
+                self.opener_of(&deleted.composer.destination)
+                    .or_else(|| self.open_composer())
+            }
+            // The comment this was asked from moves if it is on a pending one.
+            Mutation::Discard { .. } => self.writing_opener(),
+            Mutation::OnPullRequest { .. } | Mutation::Submit { .. } => return None,
+        };
+        Some(Effect::CatchKeyboard(control))
+    }
+
+    /// Whether an answer from GitHub may give the keyboard to `control`. Someone
+    /// at the pointer isn't on the keyboard, and the open review popover covers
+    /// all but its own controls.
+    pub(super) fn catches_keyboard(&self, control: &widget::Id) -> bool {
+        !crate::interaction::pointer_pressed_last()
+            && (!self.discussion.review_open || *control == self.question_ids.submit)
+    }
+
+    /// Scrolls the diff to the comment being written, if it is on the file
+    /// shown or above every file. One on a line is drawn beneath it, and only
+    /// near the screen, so it takes the keyboard only once its line is there.
+    fn reveal_draft(&mut self) {
+        let composer = self.discussion.composer.as_ref();
+        if composer.is_some_and(|composer| self.adrift(composer)) {
+            self.effects.push(Effect::RevealFileDiscussion);
+            return;
+        }
+        let Some(path) = self.draft_path().filter(|path| {
+            self.selected
+                .as_ref()
+                .is_some_and(|selected| selected.display() == *path)
+        }) else {
+            return;
+        };
+        let Some(composer) = &self.discussion.composer else {
+            return;
+        };
+        let line = match &composer.destination {
+            Destination::Line(anchor) => Some((anchor.side, anchor.line)),
+            Destination::File(_) => None,
+            Destination::Reply(_) | Destination::Edit(_) => {
+                self.discussion.threads.get(path).and_then(|file| {
+                    file.lines
+                        .keys()
+                        .find(|(side, line)| {
+                            let line = u32::try_from(*line).ok();
+                            let (old, new) = match side {
+                                crate::github::ReviewDiffSide::Left => (line, None),
+                                crate::github::ReviewDiffSide::Right => (None, line),
+                            };
+                            self.composer_on(path, old, new, false)
+                        })
+                        .copied()
+                })
+            }
+        };
+        // Discussions of no line are above the first.
+        self.effects
+            .push(line.map_or(Effect::RevealFileDiscussion, |(side, line)| {
+                Effect::RevealLine { side, line }
+            }));
+    }
+
+    /// The control that opened what the person is writing in: the review
+    /// popover, or the comment beside the code.
+    fn writing_opener(&self) -> Option<widget::Id> {
+        if self.discussion.review_open {
+            return Some(if self.discussion.discard_from_composer {
+                self.question_ids.composer.clone()
+            } else {
+                self.question_ids.review.clone()
+            });
+        }
+        self.opener_of(&self.discussion.composer.as_ref()?.destination)
+    }
+
+    /// The comment being written, if there is one.
+    pub(super) fn open_composer(&self) -> Option<widget::Id> {
+        let composer = self.discussion.composer.as_ref();
+        composer.map(|_| self.question_ids.composer.clone())
+    }
+
+    /// The control that opens a comment at `destination`. None opens one on
+    /// lines, which the diff's own keys begin.
+    fn opener_of(&self, destination: &Destination) -> Option<widget::Id> {
+        match destination {
+            Destination::Line(_) => None,
+            Destination::File(_) => Some(self.question_ids.comment_on_file.clone()),
+            Destination::Reply(thread) => Some(self.reply_id(thread)),
+            Destination::Edit(comment) => Some(self.edit_id(comment)),
+        }
+    }
+
+    // Named after the composer's own id, which no other pane has: two may show
+    // the same pull request.
+    fn reply_id(&self, thread: &str) -> widget::Id {
+        widget::Id::new(format!("{:?}.reply.{thread}", self.question_ids.composer))
+    }
+
+    fn edit_id(&self, comment: &str) -> widget::Id {
+        widget::Id::new(format!("{:?}.edit.{comment}", self.question_ids.composer))
+    }
+
+    /// What folds `thread` and shows it again.
+    fn fold_id(&self, thread: &str) -> widget::Id {
+        widget::Id::new(format!("{:?}.fold.{thread}", self.question_ids.composer))
     }
 
     /// Moves the keyboard to where `question` opens.
@@ -2542,6 +2973,7 @@ impl State {
                 "Comment on this file · Read only until GitHub answers"
             },
         )
+        .id(self.question_ids.comment_on_file.clone())
         .selected(drafting_here)
         .on_press_maybe(enabled.then_some(Action::BeginFile(path)))
         .into();
@@ -2589,6 +3021,7 @@ impl State {
         });
         let element: Element<'_, Action> = widget::column::with_children(vec![
             design::caption(format!("{what}\n{message}"))
+                .live(Live::Polite)
                 .class(cosmic::theme::Text::Custom(design::warning_text))
                 .wrapping(iced::widget::text::Wrapping::Word)
                 .width(Length::Fill)
@@ -2621,14 +3054,19 @@ impl State {
             crate::ui_controls::button::quiet("Undo")
                 .on_press_maybe(ready(Action::Undo).filter(|_| self.can_discard_draft()))
                 .into(),
-            icon_button(Icon::Close, "Dismiss")
-                .on_press_maybe(ready(Action::Forget))
-                .into(),
+            // The offer before this one takes its place, with the keyboard.
+            crate::interaction::presses_once(
+                icon_button(Icon::Close, "Dismiss").on_press_maybe(ready(Action::Forget)),
+            ),
         ])
         .spacing(space::XS)
         .align_y(Alignment::Center)
         .into();
-        Some(Self::notice_row(cancelled.said.as_str().into(), ways_out))
+        Some(Self::notice_row(
+            cancelled.said.as_str().into(),
+            Live::Polite,
+            ways_out,
+        ))
     }
 
     /// Where the words are that were left half written on another file. It
@@ -2674,7 +3112,7 @@ impl State {
             .spacing(space::XS)
             .into(),
         };
-        let row = Self::notice_row(said.into(), ways_out);
+        let row = Self::notice_row(said.into(), Live::Polite, ways_out);
         Some(match path {
             Some(path) => crate::interaction::tooltip_above(row, path),
             None => row,
@@ -2716,9 +3154,51 @@ fn first_line(body: &str) -> Option<String> {
     Some(cut)
 }
 
+fn is_blank(text: &text_editor::Content<cosmic::Renderer>) -> bool {
+    text.text().trim().is_empty()
+}
+
+/// Who wrote `text`, which was begun as `by`.
+fn written_by<'a>(
+    text: &text_editor::Content<cosmic::Renderer>,
+    by: &'a Option<String>,
+) -> Option<&'a str> {
+    by.as_deref().filter(|_| !is_blank(text))
+}
+
+/// Edits `text`, which is `viewer`'s from its first word until it is blank
+/// again.
+fn write_as(
+    viewer: Option<String>,
+    text: &mut text_editor::Content<cosmic::Renderer>,
+    by: &mut Option<String>,
+    action: text_editor::Action,
+) {
+    let begins = is_blank(text);
+    text.perform(action);
+    if begins {
+        *by = viewer;
+    }
+}
+
+/// Why a comment on the code that was written as `account` can't be sent while
+/// another is signed in. It stays that account's, whatever its text.
+fn written_as(account: &str) -> String {
+    format!("You wrote this as {account}. Switch back to that account to send it.")
+}
+
+/// What stands in the way of sending what is written above it.
+fn warning<'a>(why: impl Into<Cow<'a, str>>) -> Element<'a, Action> {
+    design::caption(why.into())
+        .live(Live::Polite)
+        .class(cosmic::theme::Text::Custom(design::warning_text))
+        .wrapping(iced::widget::text::Wrapping::Word)
+        .into()
+}
+
 /// Why a cached review's thread controls are disabled, in the words of its
 /// "read only until GitHub answers" notice.
-const READ_ONLY_UNTIL_ANSWERED: &str = "Read only until GitHub answers";
+pub(crate) const READ_ONLY_UNTIL_ANSWERED: &str = "Read only until GitHub answers";
 /// Where the submission popover opens, below its anchor button.
 const REVIEW_POPUP_OFFSET: f32 = 30.0;
 const REVIEW_POPUP_WIDTH: f32 = 380.0;
@@ -2836,12 +3316,16 @@ fn event_choice<'a>(
             .width(Length::Fill)
             .into();
     }
-    button::custom(content)
-        .class(crate::ui_controls::control_style(false, None))
-        .padding([5.0, space::S])
-        .width(Length::Fill)
-        .on_press(Action::Event(event))
-        .into()
+    crate::interaction::radio(
+        button::custom(content)
+            .class(crate::ui_controls::control_style(false, None))
+            .name(event.label())
+            .description(description)
+            .padding([5.0, space::S])
+            .width(Length::Fill)
+            .on_press(Action::Event(event)),
+        selected,
+    )
 }
 
 fn unavailable_text(theme: &cosmic::Theme) -> iced::widget::text::Style {
@@ -3073,10 +3557,7 @@ impl State {
             (Lost::Gone, false) => {
                 "The discussion this answers is gone from GitHub, so it can’t be sent. Copy it before you cancel it.".into()
             }
-            (Lost::OtherAccount, _) => format!(
-                "You wrote this as {}. Switch back to that account to send it.",
-                composer.authority.context.viewer
-            ),
+            (Lost::OtherAccount, _) => written_as(&composer.authority.context.viewer),
         }
     }
 
@@ -3085,6 +3566,16 @@ impl State {
         self.files
             .iter()
             .any(|file| file.entry.path.as_path() == Path::new(path))
+    }
+
+    /// Whether a comment is open to write in on the selected file, or above it
+    /// for want of a place of its own.
+    pub fn writes_comment_here(&self) -> bool {
+        self.discussion.composer.as_ref().is_some_and(|composer| {
+            self.adrift(composer)
+                || (self.draft_path().zip(self.selected.as_ref()))
+                    .is_some_and(|(path, selected)| selected.as_path() == Path::new(path))
+        })
     }
 
     /// Closes the open comment if nothing is written in it, so that it doesn't
@@ -3319,6 +3810,7 @@ impl State {
             }
             rows.push(
                 crate::ui_controls::button::quiet(label)
+                    .id(self.fold_id(&thread.id))
                     .on_press(Action::ToggleThread(thread.id.clone()))
                     .into(),
             );
@@ -3352,13 +3844,15 @@ impl State {
                     // Waiting doesn't help where GitHub refuses, so that
                     // reason comes first.
                     let blocker = self.discussion_write_blocker();
-                    let control = |icon: Icon,
+                    let control = |id: widget::Id,
+                                   icon: Icon,
                                    name: &'static str,
                                    allowed: bool,
                                    refusal: &'static str,
                                    action: Action|
                      -> Element<'a, Action> {
                         let control = crate::ui_controls::icon_button(icon, name)
+                            .id(id)
                             .compact()
                             .on_press_maybe((enabled && allowed).then_some(action));
                         match (!allowed).then_some(refusal).or(blocker) {
@@ -3368,6 +3862,7 @@ impl State {
                         .into()
                     };
                     actions.push(control(
+                        self.edit_id(id),
                         Icon::Edit,
                         "Edit draft comment",
                         comment.viewer_can_update,
@@ -3375,6 +3870,7 @@ impl State {
                         Action::Edit(id.clone()),
                     ));
                     actions.push(control(
+                        widget::Id::new(format!("{:?}.delete.{id}", self.question_ids.composer)),
                         Icon::Delete,
                         "Delete draft comment",
                         comment.viewer_can_delete,
@@ -3406,6 +3902,7 @@ impl State {
                 widget::row::with_children(vec![
                     self.read_only_reason(
                         crate::ui_controls::button::quiet("Reply")
+                            .id(self.reply_id(&thread.id))
                             .on_press_maybe(enabled.then_some(Action::Reply(thread.id.clone()))),
                     ),
                     self.read_only_reason(

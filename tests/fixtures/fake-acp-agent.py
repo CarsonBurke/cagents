@@ -121,6 +121,8 @@ Environment switches:
                             its work first (default 0)
   FAKE_ACP_LIST_PAGE=N      list N conversations a page, each page after
                             the first by the `nextCursor` of the one before
+  FAKE_ACP_LIST_ORDER=oldest  list the oldest conversation first (default the
+                            newest)
   FAKE_ACP_PRESENCE=1       hold the lock the agent holds on a conversation
                             while it has it open, under $HOME as the real
                             agent does: Antigravity's
@@ -158,6 +160,9 @@ Files under FAKE_ACP_STATE switch states that last across processes:
   permission-follows-switch  let it proceed without asking only when the
                   process was launched with --dangerously-skip-permissions,
                   without reading its settings
+  permission-lasts  ask permission with no way to allow it only once
+  organisation-account  ask before the edit even with that switch or setting,
+                  unless the session's mode is accept-edits
   launches        when this file exists, each Antigravity process appends
                   its command-line arguments to it as one JSON line
   unavailable-mode omits the named mode from the advertised choices
@@ -834,7 +839,7 @@ class Agent:
             {"sessionId": sid, "cwd": entry["cwd"], "title": entry.get("title"),
              "updatedAt": entry["updatedAt"]}
             for sid, entry in sorted(index.items(), key=lambda kv: kv[1]["updatedAt"],
-                                     reverse=True)
+                                     reverse=os.environ.get("FAKE_ACP_LIST_ORDER") != "oldest")
             if not params.get("cwd") or entry["cwd"] == params["cwd"]]
         page = int(os.environ.get("FAKE_ACP_LIST_PAGE") or 0)
         if page <= 0:
@@ -1269,20 +1274,23 @@ class Agent:
         if SHAPE == "agy" and (
             marked("permission-follows-switch") and "--dangerously-skip-permissions" in ARGS
             or marked("permission-follows-settings") and agy_proceeds_without_asking()
-        ):
+        ) and (session.mode == "accept-edits" or not marked("organisation-account")):
             session.update({"sessionUpdate": "tool_call_update", "toolCallId": edit,
                             "status": "completed"})
             self.say(session, "Turned on debugging in config.toml.")
             return "end_turn"
+        options = [
+            {"optionId": "proceed_once", "name": "Allow", "kind": "allow_once"},
+            {"optionId": "proceed_always", "name": "Always allow", "kind": "allow_always"},
+            {"optionId": "cancel", "name": "Reject", "kind": "reject_once"},
+        ]
+        if marked("permission-lasts"):
+            del options[0]
         asked = self.call("session/request_permission", {
             "sessionId": session.id,
             "toolCall": {"toolCallId": edit, "title": "Edit config.toml", "kind": "edit",
                          "status": "pending", "content": diff},
-            "options": [
-                {"optionId": "proceed_once", "name": "Allow", "kind": "allow_once"},
-                {"optionId": "proceed_always", "name": "Always allow", "kind": "allow_always"},
-                {"optionId": "cancel", "name": "Reject", "kind": "reject_once"},
-            ]})
+            "options": options})
         answer = self.wait_response(asked, session)
         outcome = ((answer or {}).get("result") or {}).get("outcome") or {}
         if outcome.get("outcome") == "selected" and outcome.get("optionId", "").startswith("proceed"):

@@ -529,10 +529,11 @@ fn percent(left: f32) -> String {
     format!("{}%", percent_figure(left))
 }
 
-/// A fraction as a whole number of percent, without the sign, for the
-/// lower end of a range: `30` in `30–52%`.
-fn percent_figure(left: f32) -> String {
-    format!("{:.0}", (left * 100.0).clamp(0.0, 100.0))
+/// A fraction left as a whole number of percent, without the sign, for the
+/// lower end of a range: `30` in `30–52%`. Rounded as the account's own
+/// figures are.
+fn percent_figure(left: f32) -> u32 {
+    cagents::account::percent_left(1.0 - left)
 }
 
 /// Each local day's name at its noon within `start..end`.

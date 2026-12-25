@@ -9,8 +9,7 @@ use crate::{
         steward::{Entry, Queue, Request},
     },
     interaction::tooltip,
-    steward_ui,
-    ui_controls::{Close, popover},
+    steward_ui::{self, Landing},
 };
 
 impl State {
@@ -75,58 +74,39 @@ impl State {
         Some((queue, queue.of(&self.queue_item()?)?))
     }
 
-    fn is_merged(&self) -> Option<bool> {
-        Some(self.target.as_ref()?.pull_request.state.0 == "MERGED")
+    fn landing(&self) -> Option<Landing> {
+        let state = &self.target.as_ref()?.pull_request.state;
+        Some(if state.0 == "MERGED" {
+            Landing::Merged
+        } else {
+            Landing::NotMerged
+        })
     }
 
     /// Whether there is something to do with it in the queue: while it is
     /// open, or still there.
-    pub(super) fn offers_stewarding(&self) -> bool {
+    fn offers_stewarding(&self) -> bool {
         self.steward.is_some()
             && self.target.as_ref().is_some_and(|target| {
                 target.pull_request.state.0 == "OPEN" || self.stewarded().is_some()
             })
     }
 
-    /// Opens or closes the menu, which belongs to the pull request shown.
-    pub(super) fn show_steward_menu(&mut self, open: bool) {
-        self.steward_menu = open.then_some(self.generation);
-    }
-
-    pub(super) fn steward_control(&self, modal_open: bool) -> Option<Element<'_, Action>> {
+    /// What can be done with it in the queue, for the header's menu.
+    pub(super) fn steward_choices(&self) -> Option<Vec<Element<'_, Action>>> {
         if !self.offers_stewarding() {
             return None;
         }
-        let queue = self.steward.as_deref()?;
-        let open = self.steward_menu == Some(self.generation);
-        let label = match self.stewarded() {
-            Some((queue, entry)) => steward_ui::line(queue, entry, self.is_merged()),
-            None => "Steward".to_owned(),
-        };
-        let id = self.question_ids.steward.clone();
-        let anchor = icon_button(Icon::Agent, label)
-            .id(id.clone())
-            .on_press_maybe((!modal_open).then_some(Action::StewardMenu(!open)));
-        let content = (open && !modal_open)
-            .then(|| self.queue_item())
-            .flatten()
-            .map(|item| {
-                steward_ui::popover_choices(steward_ui::choices(queue, &item), Action::Steward)
-            });
-        Some(popover(
-            anchor,
-            content,
-            widget::popover::Position::Bottom,
-            Close::new(Action::StewardMenu(false), id, Action::DismissStewardMenu),
-        ))
+        let choices = steward_ui::choices(self.steward.as_deref()?, &self.queue_item()?);
+        Some(steward_ui::popover_rows(choices, Action::Steward))
     }
 
     /// Its state in the queue, under what else is known of it.
     pub(super) fn steward_note(&self) -> Option<Element<'_, Action>> {
         let (queue, entry) = self.stewarded()?;
-        let merged = self.is_merged();
+        let landing = self.landing();
         // A note the state needs is said here, where there is room for it.
-        let state = steward_ui::state_text(steward_ui::line(queue, entry, merged), entry, merged);
+        let state = steward_ui::state_text(steward_ui::line(queue, entry, landing), entry, landing);
         Some(match &entry.note {
             Some(note) => widget::column::with_children(vec![
                 state,
@@ -160,26 +140,30 @@ mod tests {
     #[test]
     fn only_a_shell_with_a_queue_offers_it() {
         let mut state = reviewing();
-        assert!(state.steward_control(false).is_none());
+        assert!(state.steward_choices().is_none());
         state.set_steward(Some(Arc::default()));
-        assert!(state.steward_control(false).is_some());
+        assert!(state.steward_choices().is_some());
         assert!(state.steward_note().is_none());
         state.set_steward(None);
-        assert!(state.steward_control(false).is_none());
+        assert!(state.steward_choices().is_none());
     }
 
     #[test]
     fn a_choice_closes_the_menu_and_goes_to_the_shell() {
         let mut state = reviewing();
         state.set_steward(Some(Arc::default()));
-        drop(state.update(Action::StewardMenu(true)));
-        assert_eq!(state.steward_menu, Some(state.generation));
+        drop(state.update(Action::MoreMenu(true)));
+        assert!(state.more_menu_open());
         let mark = Command::Ask(Request::Mark {
             items: vec![state.queue_item().unwrap()],
             mode: Mode::Merge,
         });
-        drop(state.update(Action::Steward(mark.clone())));
-        assert_eq!(state.steward_menu, None);
+        let more = state.question_ids.more.clone();
+        assert!(
+            crate::ui_controls::focuses(state.update(Action::Steward(mark.clone())), &more),
+            "the keyboard goes back to the menu's button"
+        );
+        assert!(!state.more_menu_open());
         assert_eq!(state.take_effects(), [Effect::Steward(mark)]);
     }
 

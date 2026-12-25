@@ -44,6 +44,7 @@ use crate::{
     },
     chat::unfinished::{CUT_OFF, Fact},
     design,
+    interaction::{Ends, ListStep, latin_key},
     live_read::{LiveRead, Ticket},
     model::{ChannelId, TerminalId},
     settings::PullRequestFilter,
@@ -323,9 +324,9 @@ pub enum Action {
     PullRequests(PullRequestFilter),
     /// Shows only the work an agent is on, or all of it again.
     WorkedOn(bool),
-    /// Lets go of every choice that narrows the list, but not of what is
-    /// typed.
-    ShowAll,
+    /// Shows the work that the choices in the header leave out: see
+    /// [`State::elsewhere`].
+    ShowElsewhere,
     /// Lists the work nobody touched for long, or folds it away.
     Old(bool),
     /// Escape closed an open menu: focus goes back to what opened it.
@@ -339,10 +340,10 @@ pub enum Action {
     /// The answer to a read of what was filed: `None` when the revision it
     /// checked first was the one last read.
     Listed(Ticket, Result<Option<Listed>, String>),
-    /// The keyboard moves through the list, by this many lines.
-    Step(isize),
-    /// The keyboard moves by this many lines, selecting what it passes.
-    Extend(isize),
+    /// The keyboard moves through the list.
+    Step(ListStep),
+    /// The keyboard moves through the list, selecting what it passes.
+    Extend(ListStep),
     /// Opens the work under the keyboard, or the line of old rows.
     OpenCurrent,
     /// Selects the row under the keyboard, or takes it out.
@@ -365,7 +366,8 @@ pub enum Action {
     ClearSelection,
     /// Asks to dismiss what is selected and still open.
     DismissSelected,
-    /// Opens the chat of the agent on a row that stopped.
+    /// Opens the chat of the agent on a row that waits for the person or
+    /// stopped.
     OpenChat(TerminalId),
     /// The person says the selected rows' stopped agents left nothing to do.
     SettleSelected,
@@ -377,6 +379,9 @@ pub enum Action {
     LookKept(Result<(), String>),
     /// Puts the selected rows in the steward queue.
     StewardSelected(steward::Mode),
+    /// Puts the row under the keyboard, or the selected ones, in the steward
+    /// queue, or takes them off where they all wait in it already.
+    ToggleSteward,
     /// What a row's menu offers for the steward queue.
     Steward(steward_ui::Command),
     /// The person confirmed dismissing these candidates.
@@ -550,9 +555,16 @@ pub struct State {
     /// All the work there is to go through, listed or not.
     rows: Vec<Row>,
     filter: Filter,
-    /// What the list goes back to once the search that "Show all" widened is
-    /// cleared.
-    widened: Option<Filter>,
+    /// Which work the person last chose to list by its pull request, as the
+    /// settings keep it. The filter has what is listed, which is branches
+    /// where there are no pull requests to list.
+    kind: PullRequestFilter,
+    /// What they chose for the project shown, to see whatever there is of it.
+    /// Looking further afield stays on a kind the settings don't keep.
+    chosen_kind: Option<PullRequestFilter>,
+    /// Whether the rows were last put in order around those already listed,
+    /// so that some may stand where they no longer belong.
+    held: bool,
     /// The rows the filter lets through, in order.
     listing: Listing,
     /// What is drawn from top to bottom, and each line's identity among the
@@ -572,9 +584,9 @@ pub struct State {
     /// When the pull request being read was opened from here.
     reading: Option<Instant>,
     /// Whether they scrolled the list since this was last looked at, and
-    /// how far down it is, which the list notes as it moves.
+    /// how far down it is and how tall its view, which the list notes.
     scrolled: Cell<bool>,
-    scroll_y: Cell<f32>,
+    scroll: Cell<(f32, f32)>,
     /// The open menu: its opener's identity.
     menu: Option<&'static str>,
     cursor: Option<Cursor>,
@@ -609,13 +621,13 @@ impl State {
         // Answers to a read from before stay outdated.
         let mut list = std::mem::take(&mut self.list);
         list.forget();
-        let filter = self.widened.take().unwrap_or_else(|| self.filter.clone());
         *self = Self {
             filter: Filter {
-                project: filter.project,
-                pull_requests: filter.pull_requests,
+                project: self.filter.project.take(),
+                pull_requests: self.kind,
                 ..Filter::default()
             },
+            kind: self.kind,
             local: self.local,
             theme: self.theme,
             list,
@@ -665,50 +677,96 @@ impl State {
             .filter(|candidate| rows::is_open(&candidate.state))
     }
 
-    /// Takes which work the settings list by its pull request, for once a
-    /// search that "Show all" widened is over.
+    /// Takes which work the settings list by its pull request.
     pub fn set_pull_request_filter(&mut self, filter: PullRequestFilter) {
-        match &mut self.widened {
-            Some(kept) => kept.pull_requests = filter,
-            None => self.keep_pull_requests(filter),
+        if self.kind != filter {
+            self.kind = filter;
+            self.chosen_kind = None;
+            self.filter.pull_requests = self.kind_to_list();
+            self.relist();
         }
     }
 
-    fn keep_pull_requests(&mut self, filter: PullRequestFilter) {
+    /// Lists the kind of work the person chose, whether or not there is any.
+    fn choose_kind(&mut self, filter: PullRequestFilter) {
+        self.chosen_kind = Some(filter);
         if self.filter.pull_requests != filter {
             self.filter.pull_requests = filter;
             self.relist();
         }
     }
 
-    /// Whether the list waits for GitHub: it keeps pull requests, and those
-    /// of a project it covers haven't been read yet.
+    /// The kind chosen last, or branches where the project shown has those
+    /// and no pull request, unless the person asked to see that it has none.
+    fn kind_to_list(&self) -> PullRequestFilter {
+        if let Some(chosen) = self.chosen_kind {
+            return chosen;
+        }
+        let shown = || (self.rows.iter()).filter(|row| self.filter.has_project(row));
+        let only_branches = self.kind == PullRequestFilter::With
+            && shown().next().is_some()
+            && !shown().any(|row| row.pull_request)
+            && !self.reads_pull_requests()
+            && !self.misses_pull_requests();
+        if only_branches {
+            PullRequestFilter::Without
+        } else {
+            self.kind
+        }
+    }
+
+    /// Whether the pull requests of a project shown haven't been read yet.
     fn reads_pull_requests(&self) -> bool {
-        self.keeps_pull_requests_of(|project| {
+        self.shows_project_where(|project| {
             project.forge == Forge::Pending && project.scan_error.is_none()
         })
     }
 
-    /// Whether the list may lack pull requests: it keeps those alone, and
-    /// GitHub couldn't be read for a project it covers.
+    /// Whether GitHub couldn't be read for a project shown.
     fn misses_pull_requests(&self) -> bool {
-        self.keeps_pull_requests_of(|project| matches!(project.forge, Forge::Unavailable { .. }))
+        self.shows_project_where(|project| matches!(project.forge, Forge::Unavailable { .. }))
     }
 
-    fn keeps_pull_requests_of(&self, is: impl Fn(&crate::work::Project) -> bool) -> bool {
-        self.filter.pull_requests == PullRequestFilter::With
-            && self.board.as_ref().is_some_and(|board| {
-                board
-                    .projects
-                    .iter()
-                    .filter(|project| {
-                        self.filter
-                            .project
-                            .as_ref()
-                            .is_none_or(|only| *only == project.repository)
-                    })
-                    .any(is)
+    fn shows_project_where(&self, is: impl Fn(&crate::work::Project) -> bool) -> bool {
+        let only = self.filter.project.as_ref();
+        self.board
+            .iter()
+            .flat_map(|board| &board.projects)
+            .filter(|project| only.is_none_or(|only| *only == project.repository))
+            .any(is)
+    }
+
+    /// Where the work is that the list has none of, and how much there is:
+    /// what is left out for its kind or because no agent is on it, and else
+    /// what the other projects have.
+    fn elsewhere(&self) -> Option<(Filter, usize)> {
+        let here = &self.filter;
+        let other = match here.pull_requests {
+            PullRequestFilter::Without => PullRequestFilter::With,
+            PullRequestFilter::With => PullRequestFilter::Without,
+            PullRequestFilter::Any => PullRequestFilter::Any,
+        };
+        [here.project.clone(), None]
+            .into_iter()
+            .flat_map(|project| {
+                [
+                    (here.worked_on, here.pull_requests),
+                    (here.worked_on, other),
+                    (false, here.pull_requests),
+                    (false, other),
+                ]
+                .map(|(worked_on, pull_requests)| Filter {
+                    project: project.clone(),
+                    pull_requests,
+                    worked_on,
+                    query: here.query.clone(),
+                })
             })
+            .map(|place| {
+                let found = place.finds(&self.rows);
+                (place, found)
+            })
+            .find(|(_, found)| *found > 0)
     }
 
     /// Whether Git reads run on this computer, where the candidates are.
@@ -938,19 +996,34 @@ impl State {
             .get(*self.stewarded.get(card)?)
     }
 
-    /// The selected rows the steward queue can take: one that isn't work any
-    /// more would have it refuse them all.
+    /// What came of the pull request of `row`'s work, which `entry` is about.
+    fn landing(&self, row: &Row, entry: &steward::Entry) -> Option<steward_ui::Landing> {
+        steward_ui::landing(entry, self.item(row)?, &self.board.as_ref()?.projects)
+    }
+
+    /// The selected rows the steward queue can take.
     fn stewardable(&self) -> impl Iterator<Item = &crate::work::Item> {
-        let projects = self.board.as_ref().map(|board| &board.projects);
         self.selected_rows()
             .into_iter()
-            .filter_map(move |row| self.item(row))
-            .filter(move |item| {
-                projects
-                    .into_iter()
-                    .flatten()
-                    .any(|project| project.repository == item.project && item.is_candidate(project))
-            })
+            .filter_map(move |row| self.item_to_steward(row))
+    }
+
+    /// The branch or pull request a row is, where the steward queue can take
+    /// it: one that isn't work any more has it refuse all it is marked with.
+    fn item_to_steward(&self, row: &Row) -> Option<&crate::work::Item> {
+        let projects = &self.board.as_ref()?.projects;
+        self.item(row).filter(|item| {
+            projects
+                .iter()
+                .any(|project| project.repository == item.project && item.is_candidate(project))
+        })
+    }
+
+    /// What the key that stewards a row does now: mark it, or take it off
+    /// the queue where it waits. Nothing once an agent has it.
+    fn steward_toggle(&self, row: &Row) -> Option<steward_ui::Command> {
+        let item = ItemRef::of(self.item_to_steward(row)?);
+        steward_ui::toggle(self.steward.as_deref()?, &[item])
     }
 
     /// What the menu of `item`'s row offers for the steward queue: opened on
@@ -1130,6 +1203,20 @@ impl State {
             .max_by_key(|(chat, halt)| (halt.stopped_at(), *chat))
     }
 
+    /// The agent on `row` that needs the person: one that waits for them, or
+    /// that stopped.
+    fn chat_to_help(&self, row: &Row) -> Option<TerminalId> {
+        let waits = |session: &&crate::work::Session| {
+            session.is_agent()
+                && AttentionState::of_activity(session.state)
+                    .is_some_and(AttentionState::waits_on_user)
+        };
+        self.item(row)
+            .and_then(|item| work_ui::urgent_sessions(item).into_iter().find(waits))
+            .map(|session| session.id)
+            .or_else(|| self.halt(row).map(|(chat, _)| chat))
+    }
+
     /// Every chat that stopped on each selected row that has one, so that a
     /// row marked as done doesn't go on to tell of another.
     fn selected_stopped(&self) -> Vec<Vec<TerminalId>> {
@@ -1157,8 +1244,15 @@ impl State {
         }
         self.note_scroll();
         let held = self.holds(Instant::now());
+        // The daemon sends the board again whenever it has read the projects,
+        // mostly to say when that was, which no row shows.
+        let same = (self.board.as_deref().zip(board.map(Arc::as_ref)))
+            .is_some_and(|(was, now)| rows::same_work(was, now));
         self.board = board.cloned();
-        self.reread(held);
+        // Rows held in place are due to be sorted once nothing holds them.
+        if !same || (self.held && !held) {
+            self.reread(held);
+        }
     }
 
     /// What the view needs read when it is shown: what was filed, and when
@@ -1169,6 +1263,7 @@ impl State {
         self.now_ms = now_ms();
         self.touched = Some(Instant::now());
         if self.selection.is_empty() && !self.reads_on(Instant::now()) {
+            self.filter.pull_requests = self.kind_to_list();
             self.arrange(None);
         }
         self.read_again(include_page)
@@ -1268,11 +1363,6 @@ impl State {
                     self.cursor = None;
                 }
                 self.filter.query = query;
-                if self.filter.query.trim().is_empty()
-                    && let Some(kept) = self.widened.take()
-                {
-                    self.filter = kept;
-                }
                 self.relist();
                 Vec::new()
             }
@@ -1289,39 +1379,38 @@ impl State {
             Action::ProjectMenu(open) => self.toggle(PROJECT_CONTROL_ID, open),
             Action::Project(project) => {
                 self.menu = None;
-                if let Some(kept) = &mut self.widened {
-                    kept.project.clone_from(&project);
-                }
                 self.filter.project = project;
+                self.chosen_kind = None;
+                self.filter.pull_requests = self.kind_to_list();
                 self.relist();
                 Vec::new()
             }
             Action::PullRequests(filter) => {
-                self.set_pull_request_filter(filter);
-                self.keep_pull_requests(filter);
+                self.choose_kind(filter);
+                self.kind = filter;
                 vec![Effect::SavePullRequestFilter(filter)]
             }
             Action::WorkedOn(only) => {
-                if let Some(kept) = &mut self.widened {
-                    kept.worked_on = only;
-                }
                 self.filter.worked_on = only;
                 self.relist();
                 Vec::new()
             }
-            Action::ShowAll => {
-                let typed = self.filter.typed();
-                let was = std::mem::replace(&mut self.filter, typed);
+            Action::ShowElsewhere => {
+                let Some((place, _)) = self.elsewhere() else {
+                    return Vec::new();
+                };
+                // Looking further for the kind listed stays on it here, and
+                // the settings keep theirs, which may be another.
+                let same_kind = place.pull_requests == self.filter.pull_requests;
+                self.filter.project = place.project;
+                self.filter.worked_on = place.worked_on;
+                self.choose_kind(place.pull_requests);
                 self.relist();
-                // The button that had the keyboard went with the choices.
+                // The button that had the keyboard went with what it said.
                 let mut effects = self.resume();
-                if !self.filter.query.trim().is_empty() {
-                    self.widened.get_or_insert(Filter {
-                        query: String::new(),
-                        ..was
-                    });
-                } else if was.pull_requests != PullRequestFilter::Any {
-                    effects.push(Effect::SavePullRequestFilter(PullRequestFilter::Any));
+                if self.kind != place.pull_requests && !same_kind {
+                    self.kind = place.pull_requests;
+                    effects.push(Effect::SavePullRequestFilter(self.kind));
                 }
                 effects
             }
@@ -1505,6 +1594,20 @@ impl State {
                 ))]
             }
             Action::Steward(command) => vec![Effect::Steward(command)],
+            Action::ToggleSteward => {
+                let command = if self.selection.is_empty() {
+                    match self.current() {
+                        Some((_, Line::Row(row))) => self.steward_toggle(&self.rows[row]),
+                        _ => None,
+                    }
+                } else {
+                    let items: Vec<_> = self.stewardable().map(ItemRef::of).collect();
+                    self.steward
+                        .as_deref()
+                        .and_then(|queue| steward_ui::toggle(queue, &items))
+                };
+                command.map(Effect::Steward).into_iter().collect()
+            }
             Action::DismissConfirmed {
                 ids,
                 delete_worktrees,
@@ -1541,23 +1644,58 @@ impl State {
             }
             Action::Answer(visit, action) => {
                 // Feedback sent from a page since left and opened again is
-                // still on its way there.
-                let awaited = matches!(&action, page::Action::Sent(id, _)
-                    if self.page.as_ref().is_some_and(|page| page.awaits(*id)));
-                if awaited || self.page_visit() == Some(visit) {
+                // still on its way there, and a completed mutation of the
+                // candidate still shown belongs on it too.
+                let same_page = self.page.as_ref().is_some_and(|page| match &action {
+                    page::Action::Sent(id, _) => page.awaits(*id),
+                    page::Action::Discarded(_, Ok(candidate))
+                    | page::Action::ChannelReady(Ok(candidate)) => page.id() == candidate.id,
+                    _ => false,
+                });
+                if same_page || self.page_visit() == Some(visit) {
                     return self.update(Action::Page(action));
                 }
-                // The page that asked is gone. Only what the person asked to
-                // happen beyond it still does: the worktree a dismissal was
-                // to delete, or word that the dismissal or feedback failed.
+                // The page that asked is gone. Keep the list current with any
+                // change the daemon completed, and still carry out what the
+                // person asked to happen beyond the page: deleting a
+                // dismissed candidate's worktree, opening its channel, or
+                // saying that a change failed.
                 match action {
-                    page::Action::Discarded(true, Ok(candidate)) if !candidate.worktree_gone => {
-                        vec![Effect::Page(page::Effect::DeleteWorktree(
-                            candidate.worktree,
-                        ))]
+                    page::Action::Discarded(delete_worktree, Ok(candidate)) => {
+                        let held = self.holds(Instant::now());
+                        let worktree = (delete_worktree && !candidate.worktree_gone)
+                            .then(|| candidate.worktree.clone());
+                        self.selection.remove(&rows::card(&candidate));
+                        self.replace(*candidate);
+                        self.reread(held);
+                        self.list.cancel();
+                        let mut effects: Vec<Effect> = worktree
+                            .map(|path| Effect::Page(page::Effect::DeleteWorktree(path)))
+                            .into_iter()
+                            .collect();
+                        effects.extend(self.read());
+                        effects
                     }
                     page::Action::Discarded(_, Err(error)) => vec![Effect::Notice {
                         text: "The candidate couldn’t be dismissed.".to_owned(),
+                        details: Some(design::failure_cause(&error).to_owned()),
+                        warning: true,
+                    }],
+                    page::Action::ChannelReady(Ok(candidate)) => {
+                        let held = self.holds(Instant::now());
+                        let channel = candidate.channel.filter(|_| self.page.is_none());
+                        self.replace(*candidate);
+                        self.reread(held);
+                        self.list.cancel();
+                        let mut effects: Vec<Effect> = channel
+                            .map(|channel| Effect::Page(page::Effect::OpenChannel(channel)))
+                            .into_iter()
+                            .collect();
+                        effects.extend(self.read());
+                        effects
+                    }
+                    page::Action::ChannelReady(Err(error)) => vec![Effect::Notice {
+                        text: "The channel couldn’t be opened.".to_owned(),
                         details: Some(design::failure_cause(&error).to_owned()),
                         warning: true,
                     }],
@@ -1576,6 +1714,14 @@ impl State {
                 let Some(page) = &mut self.page else {
                     return Vec::new();
                 };
+                let discarded = match &action {
+                    page::Action::Discarded(_, Ok(candidate)) => Some(rows::card(candidate)),
+                    _ => None,
+                };
+                let mutated = matches!(
+                    &action,
+                    page::Action::Discarded(_, Ok(_)) | page::Action::ChannelReady(Ok(_))
+                );
                 let effects = page.update(action, self.local);
                 // The page's candidate is the list's, newer.
                 let newer = page
@@ -1589,11 +1735,23 @@ impl State {
                 if let Some(sessions) = page.sessions_changed() {
                     self.sessions = sessions;
                 }
-                if let Some(candidate) = newer {
-                    self.replace(candidate);
-                    self.reread(self.holds(Instant::now()));
+                let held = self.holds(Instant::now());
+                if let Some(card) = discarded {
+                    self.selection.remove(&card);
                 }
-                effects.into_iter().map(Effect::Page).collect()
+                if let Some(candidate) = newer {
+                    if candidate.state == CandidateState::Discarded {
+                        self.selection.remove(&rows::card(&candidate));
+                    }
+                    self.replace(candidate);
+                    self.reread(held);
+                }
+                let mut effects: Vec<Effect> = effects.into_iter().map(Effect::Page).collect();
+                if mutated {
+                    self.list.cancel();
+                    effects.extend(self.read());
+                }
+                effects
             }
             Action::Work(action) => vec![Effect::Work(action)],
         }
@@ -1824,6 +1982,10 @@ impl State {
             self.selection
                 .retain(&self.rows.iter().map(|row| &row.card).collect());
         }
+        // Another kind would move every row there is to press.
+        if !held || self.lines.is_empty() {
+            self.filter.pull_requests = self.kind_to_list();
+        }
         self.arrange(standing);
         self.find_stewarded();
         self.find_unread();
@@ -1856,6 +2018,7 @@ impl State {
     /// Puts the rows the filter lets through in order, around those of
     /// `standing`.
     fn arrange(&mut self, standing: Option<Standing>) {
+        self.held = standing.is_some();
         self.listing = self
             .board
             .as_ref()
@@ -1895,11 +2058,11 @@ impl State {
 
     /// The lines the keyboard stops on: all but the projects' names.
     fn stops(&self) -> impl Iterator<Item = usize> + '_ {
-        self.lines
-            .iter()
-            .enumerate()
-            .filter(|(_, line)| !matches!(line, Line::Project(_)))
-            .map(|(index, _)| index)
+        (0..self.lines.len()).filter(|line| self.is_stop(*line))
+    }
+
+    fn is_stop(&self, line: usize) -> bool {
+        !matches!(self.lines[line], Line::Project(_))
     }
 
     /// Where a keyboard that has not moved yet starts: on work, rather than
@@ -1967,30 +2130,34 @@ impl State {
         vec![Effect::Reveal(control)]
     }
 
-    fn step(&mut self, step: isize) -> Vec<Effect> {
+    fn step(&mut self, step: ListStep) -> Vec<Effect> {
         if self.page.is_some() || !self.ready() {
             return Vec::new();
         }
-        let stops: Vec<_> = self.stops().collect();
-        let Some(last) = stops.len().checked_sub(1) else {
-            return Vec::new();
-        };
-        let at = self
-            .cursor_line()
-            .and_then(|line| stops.binary_search(&line).ok());
-        let next = match at {
-            Some(at) => stops[at.saturating_add_signed(step).min(last)],
+        let next = match self.cursor_line() {
             // The first key finds the first row, but for End.
-            None if step == isize::MAX => stops[last],
-            None => self.first_stop().unwrap_or(stops[0]),
+            None if step != ListStep::Last => self.first_stop(),
+            at => step.target(
+                at,
+                self.lines.len(),
+                Ends::Stop,
+                |line| self.is_stop(line),
+                |from, to| self.show_at_once(from, to),
+            ),
         };
-        self.go_to(next)
+        next.map_or_else(Vec::new, |line| self.go_to(line))
     }
 
-    /// Shift with an arrow: every row from the one the keyboard was on when
-    /// Shift went down to the one it reaches joins the selection, and going
-    /// back lets go of those it leaves.
-    fn extend(&mut self, step: isize) -> Vec<Effect> {
+    /// Whether the lines `from` to `to` show at once.
+    fn show_at_once(&self, from: usize, to: usize) -> bool {
+        let (_, view) = self.scroll.get();
+        list::height_of(&self.lines[from..=to]) <= view
+    }
+
+    /// Shift with a key that steps: every row from the one the keyboard was on
+    /// when Shift went down to the one it reaches joins the selection, and
+    /// going back lets go of those it leaves.
+    fn extend(&mut self, step: ListStep) -> Vec<Effect> {
         if self.selection.sweeping_from().is_none()
             && let (Some(_), Some(Cursor::Card(card))) = (self.cursor_line(), &self.cursor)
         {
@@ -2284,16 +2451,18 @@ impl State {
     }
 
     /// The key the view answers while it has the keyboard and nothing in it
-    /// took the key. The arrows, Home and End walk the list, selecting with
-    /// Shift; Enter opens the row, `c` the chat of its agent that stopped,
-    /// Space selects it, Ctrl+A selects every row listed and Escape clears the
-    /// selection. On a candidate's page, Escape goes back and `c` writes
-    /// feedback.
+    /// took the key. The arrows, Page Up and Page Down, Home and End walk the
+    /// list, selecting with Shift; Enter opens the row, `c` the chat of its
+    /// agent that waits or stopped, `s` marks it for stewarding or takes it
+    /// off the queue, Space selects it, Ctrl+A selects every row listed and
+    /// Escape clears the selection. On a candidate's page, Escape goes back
+    /// and `c` writes feedback.
     pub fn key(&self, event: &iced::keyboard::Event) -> Option<Action> {
         use iced::keyboard::{Event, Key, key::Named};
         let Event::KeyPressed {
             key,
             modifiers,
+            physical_key,
             repeat,
             ..
         } = event
@@ -2303,12 +2472,11 @@ impl State {
         if self.menu.is_some() || (self.page.is_none() && !self.ready()) {
             return None;
         }
+        let letter = latin_key(key, *physical_key);
         let key = key.as_ref();
         let command = modifiers.control() || modifiers.logo();
         if self.page.is_none() && command && !modifiers.alt() && !modifiers.shift() {
-            return (matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("a"))
-                && !self.shown.is_empty())
-            .then_some(Action::SelectAll);
+            return (letter == Some('a') && !self.shown.is_empty()).then_some(Action::SelectAll);
         }
         if command || modifiers.alt() {
             return None;
@@ -2325,18 +2493,13 @@ impl State {
                     None if page.comment_open() => Some(Action::Page(page::Action::CloseDraft)),
                     None => Some(Action::Back),
                 },
-                Key::Character("c") => Some(Action::Page(page::Action::FocusComposer)),
+                _ if letter == Some('c') => Some(Action::Page(page::Action::FocusComposer)),
                 _ => None,
             };
         }
-        let step = match key {
-            Key::Named(Named::ArrowDown) => Some(1),
-            Key::Named(Named::ArrowUp) => Some(-1),
-            Key::Named(Named::End) => Some(isize::MAX),
-            Key::Named(Named::Home) => Some(isize::MIN),
-            _ => None,
-        };
-        if let Some(step) = step {
+        if let Key::Named(named) = key
+            && let Some(step) = ListStep::named(named)
+        {
             return Some(if modifiers.shift() {
                 Action::Extend(step)
             } else {
@@ -2347,13 +2510,16 @@ impl State {
             // Held, it selects once rather than flicker.
             Key::Character(" ") if !repeat => Some(Action::ToggleCurrent),
             Key::Named(Named::Enter) => Some(Action::OpenCurrent),
-            Key::Character(c) if c.eq_ignore_ascii_case(CHAT_KEY) => match self.current() {
+            _ if letter == Some('c') => match self.current() {
                 Some((_, Line::Row(row))) => {
-                    let (chat, _) = self.halt(&self.rows[row])?;
-                    Some(Action::OpenChat(chat))
+                    self.chat_to_help(&self.rows[row]).map(Action::OpenChat)
                 }
                 _ => None,
             },
+            // Held, it marks once rather than on and off.
+            _ if letter == Some('s') && !repeat && self.steward.is_some() => {
+                Some(Action::ToggleSteward)
+            }
             Key::Named(Named::Escape) if !self.selection.is_empty() => Some(Action::ClearSelection),
             _ => None,
         }
@@ -2377,6 +2543,10 @@ impl State {
                 local: self.local,
                 daemon_health,
                 steward: self.steward.as_deref().zip(self.filed_item(page.id())),
+                projects: self
+                    .board
+                    .as_ref()
+                    .map_or(&[], |board| board.projects.as_slice()),
             };
             return page.view(context).map(Action::Page);
         }
@@ -2403,7 +2573,7 @@ fn old_id() -> widget::Id {
 }
 
 /// The key that opens the chat of the agent that stopped on the row the
-/// keyboard is on.
+/// keyboard is on, as its button names it.
 const CHAT_KEY: &str = "C";
 
 /// The identity of the old rows' line among the list's widgets.

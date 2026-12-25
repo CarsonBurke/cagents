@@ -8,9 +8,12 @@ use cagents::agent_execution::{
     },
 };
 use cagents::control::grammar::messages::*;
-use cagents::control::transcript_output::{Arrival, arrival_phrase, receipt_recipient_label};
+use cagents::control::transcript_output::{
+    Arrival, CHAT_REOPENED, MAY_HAVE_BEEN_SENT, arrival_phrase, receipt_recipient_label,
+};
 #[cfg(test)]
 use cagents::control::transcript_output::{read_messages, read_sent_line};
+use cagents::model::MessageId;
 
 /// How often a waiting caller asks the daemon for a reply.
 const REPLY_POLL: Duration = Duration::from_millis(500);
@@ -26,16 +29,18 @@ fn read(message: MessageArgs) -> Result<String, AppError> {
 
 /// Why a send failed. One whose answer was lost may have arrived, which the
 /// caller must know before it sends the same thing again.
-fn unsent(error: ControlError) -> AppError {
-    let answer_lost = error.is_connection_closed() || is_timeout_error(&error);
+fn unsent(error: ControlError, answer_lost: bool) -> AppError {
     let mut refusal = protocol_error(error);
     if answer_lost {
-        refusal.message = format!(
-            "The background service didn't answer, so the message may or may not have been sent. Check with its recipient before you send it again. ({})",
-            refusal.message
-        );
+        refusal.message = perhaps_sent(&refusal.message);
     }
     refusal
+}
+
+fn perhaps_sent(why: &str) -> String {
+    format!(
+        "The background service didn't answer, so {MAY_HAVE_BEEN_SENT}. Check with its recipient before you send it again. ({why})"
+    )
 }
 
 fn recipient(to: String) -> To {
@@ -110,18 +115,28 @@ pub(super) fn inbox(arguments: InboxArgs) -> Result<CommandOutput, AppError> {
     } else {
         client.read(query)?
     };
+    Ok(new_messages(&messages, arguments.wait))
+}
+
+/// What `inbox` prints of the new `messages`. None after having `waited` is
+/// a wait that ran out.
+fn new_messages(messages: &[Message], waited: bool) -> CommandOutput {
+    let mut data = json!({ "messages": messages });
     let human = if messages.is_empty() {
+        if waited {
+            data["outcome"] = json!("timed_out");
+        }
         "No new messages".to_owned()
     } else {
         let mut lines: Vec<_> = messages.iter().map(message_lines).collect();
-        lines.push(reply_hint(&super::format::program(), &messages));
+        lines.push(reply_hint(&super::format::program(), messages));
         lines.join("\n\n")
     };
-    Ok(CommandOutput {
+    CommandOutput {
         command: "inbox",
         human,
-        data: json!({ "messages": messages }),
-    })
+        data,
+    }
 }
 
 /// The lines of a received message's body `inbox --all` shows unless given
@@ -259,6 +274,7 @@ fn converse(
     // The daemon holds no reply for an asker no one can answer yet.
     if sent.message.wait_until_ms.is_none() {
         data["replies"] = json!([]);
+        data["outcome"] = json!("pending");
         return Ok(CommandOutput {
             command,
             human: format!(
@@ -299,16 +315,17 @@ fn converse(
                 data,
             })
         }
-        None => Err(AppError::new(
-            "timeout",
-            format!(
+        None => Err(AppError {
+            kind: "timeout",
+            message: format!(
                 "{}\nNo reply within {timeout} s; a later reply arrives as a message.\n{}",
                 delivery_lines(&handed),
                 super::format::hint(&[
                     (format!("{} inbox", super::format::program()), "reads it",)
                 ])
             ),
-        )),
+            details: Some(json!({ "sent": data })),
+        }),
     }
 }
 
@@ -348,7 +365,7 @@ fn delivery_lines(handed: &Handed) -> String {
             start,
             cagents::agent_execution::Start::Sent { resumed: true }
         ) {
-            lines.push("Its chat had stopped, so cagents reopened it to take the message.".into());
+            lines.push(CHAT_REOPENED.into());
         }
         lines.push(format!(
             "It runs as run {} of agent {}.",
@@ -424,7 +441,7 @@ fn recipient_notice(delivery: &Delivery) -> Option<String> {
         ));
     }
     let account = member.account.as_ref()?;
-    (account.status == Some(cagents::account::UsageStatus::Limited)).then(|| {
+    (account.standing() == Some(cagents::account::UsageStatus::Limited)).then(|| {
         format!(
             "{id}'s account is out of allowance as last read ({}); it may not be able to act on the message until it resets.",
             super::sessions::account_phrase(account, now)
@@ -549,23 +566,60 @@ impl Mailbox {
         outgoing
             .validate()
             .map_err(|e| AppError::new("message", e))?;
+        let mut handed = match self.send_once(&outgoing)? {
+            Some(handed) => handed,
+            None => self.send_to_older(outgoing)?,
+        };
+        if let Some(
+            Handoff::Held { reason, .. }
+            | Handoff::Ended { reason, .. }
+            | Handoff::Unknown { reason, .. },
+        ) = &mut handed.agent
+        {
+            format::qualify_diagnostic(reason);
+        }
+        Ok(handed)
+    }
+
+    /// Sends under an ID of its own, so that when the daemon goes away before
+    /// it answers, the one that takes over can be asked again and leaves
+    /// nothing twice. `None` where the daemon predates such sends and was
+    /// asked nothing.
+    fn send_once(&mut self, outgoing: &Outgoing) -> Result<Option<Handed>, AppError> {
+        let id = MessageId::new();
+        let authority = &self.authority;
+        // Whether a daemon was asked and may have left the message unheard.
+        let mut lost = false;
+        let sent = super::patience::repeating(&mut self.client, |client| {
+            let sent = client.send_once(authority.clone(), id, outgoing.clone());
+            lost |= sent
+                .as_ref()
+                .is_err_and(ControlError::may_have_been_carried_out);
+            sent
+        });
+        match sent {
+            // An older daemon took over: it can't tell whether the message is
+            // there, and would leave a second one.
+            Ok(None) if lost => Err(AppError::new(
+                "message",
+                perhaps_sent("an older background service took over"),
+            )),
+            Ok(sent) => Ok(sent),
+            Err(error) => Err(unsent(error, lost)),
+        }
+    }
+
+    fn send_to_older(&mut self, outgoing: Outgoing) -> Result<Handed, AppError> {
         match self
             .client
             .agent(self.authority.clone(), Operation::Deliver(outgoing))
-            .map_err(unsent)?
         {
-            Reply::Handed(mut handed) => {
-                if let Some(
-                    Handoff::Held { reason, .. }
-                    | Handoff::Ended { reason, .. }
-                    | Handoff::Unknown { reason, .. },
-                ) = &mut handed.agent
-                {
-                    format::qualify_diagnostic(reason);
-                }
-                Ok(handed)
+            Ok(Reply::Handed(handed)) => Ok(handed),
+            Ok(_) => Err(AppError::new("message", "Unexpected send response")),
+            Err(error) => {
+                let lost = error.may_have_been_carried_out();
+                Err(unsent(error, lost))
             }
-            _ => Err(AppError::new("message", "Unexpected send response")),
         }
     }
 
@@ -637,6 +691,12 @@ mod tests {
     fn parse(arguments: &[&str]) -> Result<TopCommand, clap::Error> {
         Cli::try_parse_from(std::iter::once("cagents").chain(arguments.iter().copied()))
             .map(|cli| cli.command)
+    }
+
+    #[test]
+    fn only_a_wait_that_ran_out_is_no_success() {
+        assert_eq!(new_messages(&[], true).data["outcome"], "timed_out");
+        assert!(new_messages(&[], false).data.get("outcome").is_none());
     }
 
     #[test]

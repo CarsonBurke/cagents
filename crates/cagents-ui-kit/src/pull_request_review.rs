@@ -22,6 +22,7 @@ use cosmic::{
     iced::{self, Alignment, Length, Padding},
     widget::{self, button},
 };
+use iced_accessibility::accesskit::Live;
 use url::Url;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -31,6 +32,10 @@ use crate::{
     github::{
         FileViewedState, GitHubRepoKey, GitHubReviewApi, PullRequest, PullRequestFiles,
         PullRequestKey, PullRequestPage, ReviewContext, ReviewMutationOutcome,
+    },
+    interaction::{
+        RowKind, RowMark, focus_row, keyboard_list, mark_hash, marked_control, retain_row_focus,
+        row_content,
     },
     question::Question,
     repository::{
@@ -65,6 +70,8 @@ struct QuestionIds {
     /// All of that comment's box, with its buttons.
     composer_box: widget::Id,
     composer_buttons: widget::Id,
+    /// What begins a comment on the whole file.
+    comment_on_file: widget::Id,
     /// The review popover's summary, and what submits it.
     summary: widget::Id,
     submit: widget::Id,
@@ -73,13 +80,13 @@ struct QuestionIds {
     /// That popover, where the keyboard goes with it.
     review_popup: widget::Id,
     /// The existing-checkout offer's answers, asked beneath the summary
-    /// while the review popover may ask its own, and Check out pull
-    /// request, which asks it.
+    /// while the review popover may ask its own.
     offer_dismiss: widget::Id,
     offer_confirm: widget::Id,
-    checkout: widget::Id,
-    /// Steward, which opens its menu.
-    steward: widget::Id,
+    /// The header's menu, whose Check out pull request asks for that offer,
+    /// and what the menu shows.
+    more: widget::Id,
+    more_content: widget::Id,
 }
 
 impl Default for QuestionIds {
@@ -92,14 +99,15 @@ impl Default for QuestionIds {
             composer: widget::Id::unique(),
             composer_box: widget::Id::unique(),
             composer_buttons: widget::Id::unique(),
+            comment_on_file: widget::Id::unique(),
             summary: widget::Id::unique(),
             submit: widget::Id::unique(),
             review: widget::Id::unique(),
             review_popup: widget::Id::unique(),
             offer_dismiss: widget::Id::unique(),
             offer_confirm: widget::Id::unique(),
-            checkout: widget::Id::unique(),
-            steward: widget::Id::unique(),
+            more: widget::Id::unique(),
+            more_content: widget::Id::unique(),
         }
     }
 }
@@ -107,12 +115,14 @@ impl Default for QuestionIds {
 pub use cagents::pull_request_checkout as checkout;
 pub use cagents::review_cache as cache;
 pub use checkout::CheckoutTarget;
+mod cache_saves;
 pub mod checkout_ui;
 mod description;
 pub mod discussion;
 pub mod discussion_ui;
 pub mod file_pages;
 mod merging;
+mod more_menu;
 pub mod request_ui;
 mod stewarding;
 mod viewed;
@@ -164,6 +174,22 @@ const UNSAVED_EDITS: &str =
 /// The same while they are being saved.
 const EDITS_SAVING: &str =
     "The open file’s edits are still being saved. Try again once that’s done.";
+/// The same while the disk hasn't confirmed the last save, which discarding
+/// the edits doesn't settle.
+const SAVE_UNCONFIRMED: &str = "The open file’s last save isn’t confirmed. Choose Retry save or Reload in the file, then try again.";
+
+/// Why nothing opens over the file `runtime` shows, while something keeps it.
+fn kept_open(runtime: &crate::repository_widget::RepositoryRuntime) -> Option<&'static str> {
+    if !runtime.blocks_navigation() {
+        None
+    } else if runtime.is_saving() {
+        Some(EDITS_SAVING)
+    } else if runtime.has_durability_warning() {
+        Some(SAVE_UNCONFIRMED)
+    } else {
+        Some(UNSAVED_EDITS)
+    }
+}
 
 /// Why the pull request can't be checked out while it is read.
 const CHECKOUT_WAITS: &str = "The pull request is still being read. Check it out once that’s done.";
@@ -390,10 +416,10 @@ pub enum Action {
     Description(crate::github_markdown::Action),
     /// Asks about merging the open pull request.
     Merge(crate::github::merging::Asked),
-    /// Opens or closes what the steward queue offers for it.
-    StewardMenu(bool),
+    /// Opens or closes the header's menu.
+    MoreMenu(bool),
     /// Escape closed that menu: focus goes back to what opened it.
-    DismissStewardMenu(widget::Id),
+    DismissMoreMenu(widget::Id),
     Steward(crate::steward_ui::Command),
     /// Opens every section of a description, or folds them.
     SetDescriptionsOpen(bool),
@@ -503,6 +529,21 @@ pub enum Effect {
         side: crate::github::ReviewDiffSide,
         line: u32,
     },
+    /// A discussion is open beneath a line, by its number on `side`, so the
+    /// diff scrolls there and draws it.
+    RevealLine {
+        side: crate::github::ReviewDiffSide,
+        line: u64,
+    },
+    /// What the person was writing in has closed. The keyboard goes to the
+    /// control that opened it, to the diff while there is none, or to Review
+    /// where no diff is on screen, unless it has gone somewhere else by then.
+    ReturnKeyboard(Option<widget::Id>),
+    /// An answer from GitHub took away the control the person had pressed. The
+    /// keyboard goes to this one, or to the diff while there is none, if nothing
+    /// has it. The person may be reading something else by now, so nothing
+    /// scrolls.
+    CatchKeyboard(Option<widget::Id>),
     /// Descriptions are to be shown with every section open, or folded, from
     /// now on.
     DescriptionsOpen(bool),
@@ -523,11 +564,13 @@ impl Effect {
         matches!(self, Self::OpenFile { .. })
     }
 
-    /// Whether it scrolls the file on screen to a discussion.
+    /// Whether it scrolls the file on screen, to a discussion or a line.
     fn scrolls(&self) -> bool {
         matches!(
             self,
-            Self::RevealFileDiscussion | Self::RevealLineDiscussion { .. }
+            Self::RevealFileDiscussion
+                | Self::RevealLineDiscussion { .. }
+                | Self::RevealLine { .. }
         )
     }
 }
@@ -912,15 +955,22 @@ pub struct State {
     merges: bool,
     /// The steward queue, where the shell has one.
     steward: crate::steward_ui::Shared,
-    /// The review whose steward menu is open, by its generation, so that
+    /// The review whose header's menu is open, by its generation, so that
     /// turning to another pull request closes it.
-    steward_menu: Option<u64>,
+    more_menu: Option<u64>,
     /// What was last asked of the steward queue here.
     steward_asked: Option<crate::steward_ui::Command>,
     parked_discussions: Vec<(ReviewTarget, discussion_ui::DiscussionState)>,
     api: Arc<dyn GitHubReviewApi>,
     cache: Option<Arc<dyn cache::Store>>,
+    /// Anything the cache holds changed since it was last to be saved.
     cache_dirty: bool,
+    /// The same of nothing but what is written here.
+    drafts_dirty: bool,
+    saves: cache_saves::Saves,
+    /// The review as it was last to be saved, for the next save when only the
+    /// draft changed. Kept while there is one.
+    saved_review: Option<Arc<cache::Snapshot>>,
     cache_order: u64,
     cache_owner: String,
     /// Why the draft couldn't be saved, until a later save succeeds or is
@@ -1095,7 +1145,11 @@ impl State {
         {
             return;
         }
+        let restores = !self.discussion.has_local_work();
         self.restore_drafts(snapshot.drafts.clone(), snapshot.drafts_version.clone());
+        if restores {
+            self.claim_drafts(&snapshot.viewer);
+        }
         self.restore_selection = snapshot.selected.clone();
         self.seen = viewed::Seen::restored(&snapshot.viewer, &snapshot.viewed_at);
         // The row the review was opened from may have come without it.
@@ -1141,6 +1195,13 @@ impl State {
     /// What the cache is to hold of this review, once it is known whose it
     /// is. Its drafts are what is written here, not yet marked as changed.
     fn snapshot(&self) -> Option<cache::Snapshot> {
+        let mut review = self.snapshot_without_drafts()?;
+        review.drafts = self.local_drafts();
+        review.drafts_basis = self.draft_cache_basis();
+        Some(review)
+    }
+
+    fn snapshot_without_drafts(&self) -> Option<cache::Snapshot> {
         let (Some(target), Some(range)) = (&self.target, &self.range) else {
             return None;
         };
@@ -1183,17 +1244,12 @@ impl State {
                 .map(|file| file.entry.path.clone())
                 .collect(),
             selected: self.selected.clone(),
-            drafts: self.local_drafts(),
+            drafts: None,
             drafts_changed: false,
             drafts_owner: Some(self.cache_owner.clone()),
             drafts_version: None,
-            drafts_basis: self.draft_cache_basis(),
-            saved_ms: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis()
-                .try_into()
-                .unwrap_or(u64::MAX),
+            drafts_basis: None,
+            saved_ms: crate::live_read::now_ms(),
         })
     }
 
@@ -1205,43 +1261,48 @@ impl State {
         self.cache_order
     }
 
+    /// Saves what changed, after the save being written if there is one. The
+    /// newest change replaces what waits for that.
     fn persist_cache(&mut self) -> ActionTask {
         // A draft saved as being sent stays so until GitHub answers, and a
         // save that overtook that one would have it refused.
-        if self.discussion.has_receipt() || !std::mem::take(&mut self.cache_dirty) {
+        if self.discussion.has_receipt() || !(self.cache_dirty || self.drafts_dirty) {
             return ActionTask::none();
         }
-        let (Some(cache), Some(mut snapshot)) = (self.cache.clone(), self.snapshot()) else {
+        let review_changed = std::mem::take(&mut self.cache_dirty);
+        self.drafts_dirty = false;
+        let saved = self.saved_review.take().filter(|_| !review_changed);
+        let (Some(store), Some(review)) = (
+            self.cache.clone(),
+            saved.or_else(|| self.snapshot_without_drafts().map(Arc::new)),
+        ) else {
             return ActionTask::none();
         };
         let write_order = cache::WriteOrder::capture();
         self.forget_discarded_draft();
-        let draft_version = self
-            .drafts_need_save()
-            .then(|| uuid::Uuid::new_v4().to_string());
-        snapshot.drafts_changed = draft_version.is_some();
-        snapshot.drafts_version = draft_version.clone();
-        if let Some(version) = &draft_version {
-            self.drafts_saving(version.clone(), snapshot.drafts_basis.clone());
+        if let Some(version) = self.saves.withdraw().and_then(|save| save.drafts_version) {
+            self.draft_save_withdrawn(&version);
         }
+        let drafts = self.local_drafts();
+        let drafts_basis = self.draft_cache_basis();
+        let drafts_version =
+            (self.discussion.drafts_go_out()).then(|| uuid::Uuid::new_v4().to_string());
+        if let Some(version) = &drafts_version {
+            self.drafts_saving(version.clone(), drafts_basis.clone());
+        }
+        self.saved_review = drafts.is_some().then(|| Arc::clone(&review));
         let order = self.next_cache_order();
-        let generation = self.generation;
-        ActionTask::perform(
-            async move {
-                let result = tokio::task::spawn_blocking(move || {
-                    write_order.and_then(|write_order| cache.save(&snapshot, &write_order))
-                })
-                .await
-                .unwrap_or_else(|error| Err(error.to_string()));
-                Action::CacheSaved {
-                    generation,
-                    order,
-                    draft_version,
-                    result,
-                }
-            },
-            |action| action,
-        )
+        self.saves.push(cache_saves::Save {
+            store,
+            review,
+            drafts,
+            drafts_version,
+            drafts_basis,
+            saved_ms: crate::live_read::now_ms(),
+            generation: self.generation,
+            order,
+            write_order,
+        })
     }
 
     pub fn new(
@@ -1260,12 +1321,15 @@ impl State {
             existing_checkout: checkout_ui::Confirmation::default(),
             merges: false,
             steward: None,
-            steward_menu: None,
+            more_menu: None,
             steward_asked: None,
             parked_discussions: Vec::new(),
             api,
             cache: None,
             cache_dirty: false,
+            drafts_dirty: false,
+            saves: cache_saves::Saves::default(),
+            saved_review: None,
             cache_order: 0,
             cache_owner: uuid::Uuid::new_v4().to_string(),
             cache_save_error: None,
@@ -1689,16 +1753,19 @@ pub struct AppliedRepositoryEffects {
     pub ask_agent: Option<AgentAsk>,
     /// What was refused that the review may not show, if anything (last wins).
     pub refused: Option<String>,
-    /// Gives the keyboard to a comment that waited for its changes, for the
-    /// shell to run unless the person is in another pane by now.
+    /// Gives the keyboard to a comment that waited for its changes, or to
+    /// what an answer from GitHub left it, for the shell to run unless the
+    /// person is in another pane by now.
     pub focus: ActionTask,
 }
 
 impl State {
     /// Drains all accumulated [`Effect`]s, applies the repository-runtime
     /// effects (`OpenFile`, `NextChange`, `PreviousChange`, `CloseFile`,
-    /// `RevealFileDiscussion`, `RevealLineDiscussion`) directly to `runtime`, and returns the
-    /// remaining shell-level actions (URLs, checkout, selection persistence).
+    /// `RevealFileDiscussion`, `RevealLineDiscussion`, `RevealLine`,
+    /// `ReturnKeyboard`, `CatchKeyboard`) directly to `runtime`, and returns
+    /// the remaining shell-level actions (URLs, checkout, selection
+    /// persistence).
     ///
     /// Shared by both `cagents-ui` and `ceditor` so review-to-diff routing stays
     /// identical across shells.
@@ -1753,6 +1820,32 @@ impl State {
                 Effect::RevealLineDiscussion { side, line } => applied
                     .repository_tasks
                     .push(runtime.update(RepositoryAction::RevealDiffLine { card, side, line })),
+                Effect::RevealLine { side, line } => applied
+                    .repository_tasks
+                    .push(runtime.reveal_reviewed_line(side, line)),
+                // Someone at the pointer isn't on the keyboard.
+                Effect::ReturnKeyboard(_) if crate::interaction::pointer_pressed_last() => {}
+                // On another control it would keep the comment gone to from
+                // taking it.
+                Effect::ReturnKeyboard(_) if self.awaits_composer(runtime) => {}
+                Effect::ReturnKeyboard(opener) => {
+                    let fallback = runtime
+                        .diff_focus_target(card)
+                        .unwrap_or_else(|| self.question_ids.review.clone());
+                    let opener = opener.unwrap_or_else(|| fallback.clone());
+                    applied.repository_tasks.push(
+                        crate::ui_controls::keep_keyboard(opener, fallback)
+                            .chain(crate::interaction::reveal_focused()),
+                    );
+                }
+                Effect::CatchKeyboard(control) => {
+                    if let Some(control) = control
+                        .or_else(|| runtime.diff_focus_target(card))
+                        .filter(|control| self.catches_keyboard(control))
+                    {
+                        applied.focus = crate::workspace_widget::focus_if_unheld(control);
+                    }
+                }
                 Effect::OpenUrl(url) => applied.open_urls.push(url),
                 Effect::Checkout(target) => applied.checkout = Some(target),
                 Effect::OpenCheckout(path) => applied.open_checkout = Some(path),
@@ -1841,18 +1934,13 @@ impl State {
                 self.update(action)
             };
         if pressed
-            && runtime.blocks_navigation()
+            && let Some(why) = kept_open(runtime)
             && self.effects.iter().any(|it| it.opens() || it.scrolls())
         {
-            let why = if runtime.is_saving() {
-                EDITS_SAVING
-            } else {
-                UNSAVED_EDITS
-            };
             self.notice = Some(why.into());
         }
         let mut applied = self.apply_repository_effects(card, runtime);
-        applied.focus = self.changes_read(runtime);
+        applied.focus = ActionTask::batch([applied.focus, self.changes_read(card, runtime)]);
         let task = match self.stays_in_view(runtime) {
             Some(stays) => ActionTask::batch([task, stays]),
             None => task,
@@ -2052,6 +2140,9 @@ impl State {
                 self.cache_dirty = true;
                 self.cache_save_error = None;
                 self.drop_unsaved_notice();
+                // The button leaves with what it answered.
+                self.effects
+                    .push(Effect::ReturnKeyboard(self.open_composer()));
                 ActionTask::none()
             }
             Action::BrowserFenced { generation, action } => {
@@ -2243,6 +2334,7 @@ impl State {
                             && self.loaded_snapshot.as_ref().is_some_and(|previous| {
                                 loaded.discussion_stamp.is_some()
                                     && loaded.discussion_stamp == previous.discussion_stamp
+                                    && self.discussion.is_read_as(&loaded.context.viewer)
                                     && same_diff_authority(&loaded.context, &previous.context)
                             });
                         self.loaded_snapshot = Some(loaded.clone());
@@ -2256,7 +2348,7 @@ impl State {
                     }
                     Err(message) => {
                         self.pages.hidden_reread = false;
-                        self.pending_still_unread(&message);
+                        self.discussion_unread(&message);
                         if self.target.as_ref().is_some_and(|target| {
                             self.api
                                 .polling_rate_limit(&target.repository.authority())
@@ -2335,25 +2427,24 @@ impl State {
                 self.effects.push(Effect::Merge(asked));
                 ActionTask::none()
             }
-            Action::StewardMenu(open) => {
-                self.show_steward_menu(open);
-                ActionTask::none()
-            }
-            Action::DismissStewardMenu(opener) => {
-                self.show_steward_menu(false);
+            Action::MoreMenu(open) => self.show_more_menu(open),
+            Action::DismissMoreMenu(opener) => {
+                self.more_menu = None;
                 crate::ui_controls::return_focus(opener)
             }
             Action::Steward(command) => {
-                self.show_steward_menu(false);
                 self.notice = None;
                 self.steward_asked = Some(command.clone());
+                // Its chat takes the keyboard.
+                let leaves = matches!(command, crate::steward_ui::Command::OpenAgent(..));
                 self.effects.push(Effect::Steward(command));
-                ActionTask::none()
+                let back = self.leave_more_menu();
+                if leaves { ActionTask::none() } else { back }
             }
             Action::SetDescriptionsOpen(open) => {
                 self.set_descriptions_open(open);
                 self.effects.push(Effect::DescriptionsOpen(open));
-                ActionTask::none()
+                self.leave_more_menu()
             }
             Action::SelectFile(path) => {
                 self.select_file(path);
@@ -2502,11 +2593,14 @@ impl State {
                         head_repository: target.pull_request.head_repository_key(),
                     }));
                 }
-                ActionTask::none()
+                self.leave_more_menu()
             }
             Action::ExistingCheckout(action) => self.update_existing_checkout(action),
             Action::DismissNotice => {
-                self.notice = None;
+                if self.notice.take().is_some() {
+                    self.effects
+                        .push(Effect::ReturnKeyboard(self.open_composer()));
+                }
                 ActionTask::none()
             }
         }
@@ -2988,6 +3082,10 @@ impl State {
         self.existing_checkout.reset();
         self.cache_loading = false;
         self.cache_dirty = false;
+        self.drafts_dirty = false;
+        // What still waits is saved without this one.
+        self.saves = cache_saves::Saves::default();
+        self.saved_review = None;
         self.cache_save_error = None;
         self.cached_viewer = None;
         self.restore_selection = None;
@@ -3073,7 +3171,7 @@ impl State {
                 self.review_catch_up_due = None;
                 self.last_refresh = Some(now);
                 self.pages.hidden_reread = false;
-                self.pending_still_unread(TIMED_OUT);
+                self.discussion_unread(TIMED_OUT);
                 if self.load == LoadState::Loading {
                     self.load = LoadState::Failed(TIMED_OUT.into());
                 } else {
@@ -3392,6 +3490,7 @@ impl State {
             self.authority_revision = self.authority_revision.wrapping_add(1);
         }
         self.context = Some(loaded.context.clone());
+        self.claim_drafts(&loaded.context.viewer);
         self.range = Some(loaded.range.clone());
         self.invalidate_stale_existing_checkout();
         self.load = LoadState::Ready;
@@ -3519,11 +3618,17 @@ impl State {
         self.mark_wait.end();
         self.discussion.focus_waits = false;
         self.discussion.settling = None;
+        self.discussion.focus_failed = false;
         self.selected = Some(path);
         if matches!(
             self.notice.as_deref(),
             Some(
-                NOT_UNDER_REVIEW | NO_FILE_OPEN | UNSAVED_EDITS | EDITS_SAVING | viewed::STILL_READ
+                NOT_UNDER_REVIEW
+                    | NO_FILE_OPEN
+                    | UNSAVED_EDITS
+                    | EDITS_SAVING
+                    | SAVE_UNCONFIRMED
+                    | viewed::STILL_READ
             )
         ) {
             self.notice = None;
@@ -3624,27 +3729,22 @@ impl State {
         next.copied()
     }
 
-    /// Whether the pull request is being read, which may bring another version
-    /// of it.
-    fn is_reading(&self) -> bool {
-        self.opening.is_some() || self.refreshing || self.load == LoadState::Loading
-    }
-
-    /// The header row: which pull request is under review and the controls
-    /// that act on it as a whole. It keeps the height of the toolbar beside
-    /// it, so the title, which needs more room than a toolbar row has, reads
-    /// in [`Self::summary`] beneath it instead of being elided to a few
-    /// letters between the controls. While the pull request is being looked
-    /// up, only its number shows here, and it can be closed or opened on
-    /// GitHub.
+    /// The header row: what became of the pull request under review, and the
+    /// controls that act on it as a whole. It keeps the height of the toolbar
+    /// beside it, so the number and title, which need more room than a
+    /// toolbar row has, read together in [`Self::summary`] beneath it instead
+    /// of being elided to a few letters between the controls. While the pull
+    /// request is being looked up, its number shows here, and it can be
+    /// closed or opened on GitHub.
     pub fn header<'a>(&'a self, modal_open: bool, preparing_checkout: bool) -> Element<'a, Action> {
-        self.header_with(None, modal_open, preparing_checkout)
+        self.header_with(false, modal_open, preparing_checkout)
     }
 
-    /// [`Self::header`] with `first` ahead of its controls.
+    /// [`Self::header`], whose menu also has [`Self::description_control`]
+    /// where `with_sections`.
     pub fn header_with<'a>(
         &'a self,
-        first: Option<Element<'a, Action>>,
+        with_sections: bool,
         modal_open: bool,
         preparing_checkout: bool,
     ) -> Element<'a, Action> {
@@ -3661,6 +3761,17 @@ impl State {
         let tone = design::Tone::Themed(
             state.map_or(design::muted_icon_color, WorktreePullRequestState::tone),
         );
+        let tip = format!(
+            "{kind} #{number} in {}/{}",
+            repository.owner, repository.name
+        );
+        // The state alone fits a narrow list column whole, and what it is the
+        // state of stands beneath it.
+        let named = match state {
+            Some(state) => state.label().to_owned(),
+            None if pull_request.is_some() => kind,
+            None => format!("#{number}"),
+        };
         let identity = crate::interaction::tooltip(
             widget::row::with_children(vec![
                 widget::icon::icon(icon.handle())
@@ -3671,46 +3782,29 @@ impl State {
                         }
                     })))
                     .into(),
-                design::heading(format!("#{number}"))
-                    .wrapping(iced::widget::text::Wrapping::None)
+                crate::ui_controls::FadeText::heading(named)
+                    .width(Length::Fill)
                     .into(),
             ])
             .spacing(space::S)
-            .align_y(Alignment::Center),
-            format!(
-                "{kind} #{number} in {}/{}",
-                repository.owner, repository.name
-            ),
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+            tip,
         );
-        let busy = self.is_reading();
         // The review reads itself again on its own, so there is no control
         // for it, only this spinner while a read runs. It has a permanent
         // slot: mounting it only while busy would move the named controls
         // after it by an index, and iced reconciles named children by the
         // index their name held last frame.
-        let activity: Element<'_, Action> = widget::container(if busy {
+        let activity: Element<'_, Action> = widget::container(if self.is_reading() {
             crate::ui_controls::activity_spinner(14.0, design::muted_icon_color)
         } else {
             widget::Space::new().into()
         })
         .center(Length::Fixed(ROW_ICON_WIDTH))
         .into();
-        let mut checkout = icon_button(Icon::Branch, "Check out pull request").on_press_maybe(
-            (!modal_open
-                && !busy
-                && !preparing_checkout
-                && !self.existing_checkout.busy()
-                && self.context.is_some()
-                && self.range.is_some())
-            .then(|| self.fenced(Action::Checkout)),
-        );
-        if !modal_open && busy {
-            checkout = checkout.disabled_reason(CHECKOUT_WAITS);
-        }
-        let mut controls: Vec<Element<'_, Action>> = first.into_iter().collect();
-        controls.extend(self.steward_control(modal_open));
-        controls.extend([
-            checkout.id(self.question_ids.checkout.clone()).into(),
+        let controls = crate::ui_controls::toolbar_actions(vec![
+            self.more_control(with_sections, modal_open, preparing_checkout),
             icon_button(Icon::PopOut, "Open on GitHub")
                 .on_press_maybe(
                     pull_request
@@ -3726,23 +3820,23 @@ impl State {
                 .on_press_maybe((!modal_open).then_some(Action::Close))
                 .into(),
         ]);
-        let controls = crate::ui_controls::toolbar_actions(controls);
-        widget::row::with_children(vec![
-            identity,
-            widget::Space::new().width(Length::Fill).into(),
-            activity,
-            controls,
-        ])
-        .spacing(space::S)
-        .align_y(Alignment::Center)
-        .padding(Padding::from([0.0, space::M]))
-        .height(design::HEADER_CONTENT_HEIGHT)
-        .width(Length::Fill)
-        .into()
+        widget::row::with_children(vec![identity, activity, controls])
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .padding(Padding::from([0.0, space::M]))
+            .height(design::HEADER_CONTENT_HEIGHT)
+            .width(Length::Fill)
+            .into()
     }
 
-    /// What is under review, in full: the title given the room to wrap, who
-    /// proposes merging which branch into which, and the review entry point.
+    /// Whether the pull request is being looked up or read.
+    fn is_reading(&self) -> bool {
+        self.opening.is_some() || self.refreshing || self.load == LoadState::Loading
+    }
+
+    /// What is under review, in full: the number and title given the room to
+    /// wrap, who proposes merging which branch into which, and the review
+    /// entry point.
     pub fn summary<'a>(&'a self, modal_open: bool) -> Element<'a, Action> {
         let Some(target) = &self.target else {
             return widget::container(design::caption("Loading pull request"))
@@ -3751,11 +3845,12 @@ impl State {
                 .into();
         };
         let pull_request = &target.pull_request;
+        let name = format!("#{} {}", pull_request.number, pull_request.title);
         let title = crate::interaction::tooltip(
-            crate::ui_controls::FadeText::heading(pull_request.title.as_str())
+            crate::ui_controls::FadeText::heading(name.clone())
                 .lines(SUMMARY_TITLE_LINES)
                 .width(Length::Fill),
-            pull_request.title.as_str(),
+            name,
         );
         let branches = format!(
             "{} ← {}",
@@ -3855,6 +3950,7 @@ impl State {
                     Cow::Owned(format!(
                         "Your review draft couldn't be saved{held}. {reason}"
                     )),
+                    Live::Polite,
                     crate::ui_controls::button::quiet("Retry saving draft")
                         .on_press_maybe((!modal_open).then(|| self.fenced(Action::RetryCacheSave))),
                 )
@@ -3945,15 +4041,22 @@ impl State {
             )),
             _ => None,
         };
+        // How long ago the last read was is reworded every minute.
+        let live = if matches!(self.load, LoadState::Failed(_)) {
+            Live::Polite
+        } else {
+            Live::Off
+        };
         let rows: Vec<Element<'_, Action>> = failure
             .map(|message| {
                 let caption = Cow::Owned(message);
                 // The reason says when a rate limit lifts.
                 if self.read_is_limited() {
-                    Self::notice_row(caption, widget::Space::new())
+                    Self::notice_row(caption, live, widget::Space::new())
                 } else {
                     Self::notice_row(
                         caption,
+                        live,
                         crate::ui_controls::button::quiet(retry.label())
                             .on_press_maybe(retry.action()),
                     )
@@ -3970,6 +4073,7 @@ impl State {
                     .map(|notice| {
                         Self::notice_row(
                             Cow::Borrowed(notice),
+                            Live::Polite,
                             icon_button(Icon::Close, "Dismiss")
                                 .on_press_maybe((!modal_open).then_some(Action::DismissNotice)),
                         )
@@ -3986,13 +4090,17 @@ impl State {
             .into()
     }
 
+    /// `live` says it aloud when it appears: it tells what became of something
+    /// sent from elsewhere.
     fn notice_row<'a>(
         message: Cow<'a, str>,
+        live: Live,
         action: impl Into<Element<'a, Action>>,
     ) -> Element<'a, Action> {
         widget::container(
             widget::row::with_children(vec![
                 design::caption(message)
+                    .live(live)
                     .wrapping(iced::widget::text::Wrapping::Word)
                     .width(Length::Fill)
                     .into(),
@@ -4140,6 +4248,55 @@ impl State {
             .collect()
     }
 
+    /// Names `row` in the file list, so the keyboard stays on it as files
+    /// come and go; see [`retain_row_focus`].
+    fn row_mark(&self, row: &Row) -> RowMark {
+        RowMark {
+            scope: self.generation,
+            list: 0,
+            group: 0,
+            kind: match row.file {
+                Some(_) => RowKind::Item,
+                None => RowKind::Folder,
+            },
+            key: mark_hash(&row.path),
+            control: 0,
+        }
+    }
+
+    /// Gives the keyboard to the row of the file shown, or to the nearest
+    /// folder around it that is listed. `None` while neither is.
+    pub fn focus_file_row<T: Send + 'static>(&mut self) -> Option<iced::Task<T>> {
+        let selected = self.selected.as_ref()?;
+        let at = self.rows.iter().position(|row| row.path == *selected)?;
+        let displayed = self.displayed_file_rows(&directory_tallies(&self.rows, &self.files));
+        // Backward, each row less deep than the last is the folder around it.
+        let mut depth = usize::MAX;
+        let position = (0..=at)
+            .rev()
+            .filter(|index| {
+                let around = self.rows[*index].depth < depth;
+                if around {
+                    depth = self.rows[*index].depth;
+                }
+                around
+            })
+            .find_map(|index| displayed.iter().position(|shown| *shown == index))?;
+        let row = &self.rows[displayed[position]];
+        let wanted = vec![self.row_mark(row)];
+        // Only rows near the view are drawn, and the list may have been
+        // scrolled away from this one since.
+        self.pages.offset = file_pages::reveal_offset(
+            position,
+            row.depth,
+            space::XS,
+            self.pages.offset,
+            self.pages.height,
+            displayed.len() as f32 * design::DENSE_ROW_HEIGHT,
+        );
+        Some(focus_row(Some(self.file_scroll_id.clone()), wanted))
+    }
+
     fn file_scrollable(
         &self,
         modal_open: bool,
@@ -4214,7 +4371,7 @@ impl State {
             }
         }
         let count = displayed.len();
-        crate::interaction::report_scroll_when(
+        let list = crate::interaction::report_scroll_when(
             widget::scrollable(
                 widget::container(crate::sticky_tree::rows(rows, design::DENSE_ROW_HEIGHT))
                     .padding(design::with_vertical_rail(Padding::from([
@@ -4231,7 +4388,8 @@ impl State {
             &self.pages.scroll_seen,
             move |now, known| file_pages::rebuilds(now, known, count),
             |offset, height| Action::FilePage(file_pages::PageAction::Viewport { offset, height }),
-        )
+        );
+        keyboard_list(retain_row_focus(list, !modal_open, None), !modal_open)
     }
 
     fn file_row<'a>(
@@ -4328,6 +4486,7 @@ impl State {
             // A name that is cut either way costs the row none of them.
             trails.push(trail(Marks::Glyphs, false, true));
         }
+        let mark = self.row_mark(row);
         let known = !matches!(file.sync, ViewedSync::Unknown | ViewedSync::Unlisted);
         let viewed = viewed_control(
             &row.path,
@@ -4345,6 +4504,7 @@ impl State {
             (self.context.is_some() && !modal_open)
                 .then(|| self.fenced(Action::ToggleViewed(row.path.clone()))),
         );
+        let viewed = marked_control(viewed, mark.control(1));
         let name = crate::ui_controls::file_label(&*row.label).width(Length::Fill);
         let name: Element<'a, Action> = if file.viewed {
             name.class(cosmic::theme::Text::Custom(design::muted_text))
@@ -4394,7 +4554,7 @@ impl State {
             updated.then(|| "changed since you viewed it".to_owned()),
         ];
         let says: Vec<String> = says.into_iter().flatten().collect();
-        button::custom(content)
+        button::custom(row_content(content, mark))
             .class(sidebar_button_style(selected))
             .name(says.join(", "))
             .selected(selected)
@@ -4435,7 +4595,8 @@ impl State {
         .spacing(space::XS)
         .align_y(Alignment::Center)
         .height(Length::Fill);
-        let folder = button::custom(content)
+        let mark = self.row_mark(row);
+        let folder = button::custom(row_content(content, mark))
             .class(pinning_row_style(false))
             .name(format!(
                 "{} folder {}",
@@ -4446,24 +4607,25 @@ impl State {
             .padding([0.0, space::XS])
             .height(Length::Fixed(design::DENSE_ROW_HEIGHT))
             .width(Length::Fill);
+        let viewed_mark = viewed_control(
+            &row.innermost,
+            state,
+            if all_viewed {
+                "Mark folder not viewed"
+            } else {
+                "Mark folder viewed"
+            },
+            None,
+            (self.context.is_some() && !modal_open && markable).then(|| {
+                self.fenced(Action::SetDirectoryViewed {
+                    directory: row.path.clone(),
+                    viewed: !all_viewed,
+                })
+            }),
+        );
         widget::row::with_children(vec![
             folder.into(),
-            viewed_control(
-                &row.innermost,
-                state,
-                if all_viewed {
-                    "Mark folder not viewed"
-                } else {
-                    "Mark folder viewed"
-                },
-                None,
-                (self.context.is_some() && !modal_open && markable).then(|| {
-                    self.fenced(Action::SetDirectoryViewed {
-                        directory: row.path.clone(),
-                        viewed: !all_viewed,
-                    })
-                }),
-            ),
+            marked_control(viewed_mark, mark.control(1)),
         ])
         .align_y(Alignment::Center)
         // The end a file's row keeps, so their marks share one column.
@@ -4900,10 +5062,16 @@ impl State {
             windowed,
             |offset, height| Action::BrowserViewport { offset, height },
         );
-        let controls = widget::column::with_children(vec![
+        let mut find =
             crate::ui_controls::field::search("Search title, #123, @author", &self.browser_query)
-                .on_input(Action::BrowserQuery)
-                .into(),
+                .on_input(Action::BrowserQuery);
+        if !modal_open && !self.browser_query.is_empty() {
+            find = find.trailing_icon(crate::ui_controls::field::clear(Action::BrowserQuery(
+                String::new(),
+            )));
+        }
+        let controls = widget::column::with_children(vec![
+            find.into(),
             crate::ui_controls::field::select(
                 &BrowserFilter::ALL,
                 Some(self.browser_filter as usize),

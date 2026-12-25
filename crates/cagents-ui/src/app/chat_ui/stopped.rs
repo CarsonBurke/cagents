@@ -8,6 +8,50 @@
 
 use super::*;
 
+/// What action a chat pane offers beside a missing-CLI notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::app::chat_ui) enum MissingCliAction {
+    /// One-click install on this computer (`installing` when its terminal tab
+    /// is already open).
+    Install { installing: bool },
+    /// Open the Accounts pane (for a remote device, or before discovery
+    /// confirms absence).
+    OpenAccounts,
+    /// Accounts now finds the CLI installed (installed since the failure, or
+    /// only absent from the daemon's PATH).
+    Installed,
+}
+
+impl MissingCliAction {
+    #[cfg(test)]
+    pub(in crate::app::chat_ui) fn for_current_device() -> Self {
+        if crate::device::is_remote() {
+            Self::OpenAccounts
+        } else {
+            Self::Install { installing: false }
+        }
+    }
+}
+
+/// A draft composer warning that the selected provider's CLI isn't installed,
+/// paired with the action button that resolves it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::app::chat_ui) struct ProviderNote {
+    pub(in crate::app::chat_ui) text: String,
+    pub(in crate::app::chat_ui) action: MissingCliAction,
+}
+
+/// Static button label for installing `provider`'s CLI.
+pub(in crate::app::chat_ui) fn install_provider_label(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Claude => "Install Claude Code",
+        Provider::Codex => "Install Codex",
+        Provider::Omp => "Install Oh My Pi",
+        Provider::Antigravity => "Install Antigravity",
+        Provider::Muse => "Install Muse",
+    }
+}
+
 /// What Enter or Send says in a conversation closed in another window.
 pub(super) const CLOSED_ELSEWHERE_REFUSAL: &str = "This chat was closed in another window, so it can't take messages here. Copy your draft, then send it from another chat.";
 /// What Enter or Send says while the pane's button `label` is the way on.
@@ -63,8 +107,14 @@ pub(super) enum Press {
     StartFresh,
     /// Send a first message a refusal kept, once that refusal is lifted.
     SendAgain,
+    /// Retry sending a draft's kept message after a missing-CLI failure.
+    TryDraftAgain,
     /// Start again a conversation the update stopped.
     Reopen,
+    /// Install a missing provider's CLI from Accounts.
+    Install(Provider),
+    /// Open the Accounts pane to install or inspect agents.
+    OpenAccounts,
     Close,
 }
 
@@ -75,7 +125,12 @@ impl Press {
             Self::ResumeSaved => action(Action::ResumeSaved(target)),
             Self::StartFresh => action(Action::StartFresh(target.card)),
             Self::SendAgain => action(Action::SendAgain(target)),
+            Self::TryDraftAgain => action(Action::Submit(target, PromptMode::Send)),
             Self::Reopen => action(Action::ReopenStopped(target.card)),
+            Self::Install(provider) => {
+                Message::AccountUi(crate::app::account_ui::Action::Install(provider))
+            }
+            Self::OpenAccounts => Message::AccountUi(crate::app::account_ui::Action::OpenPane),
             Self::Close => Message::CloseCard(target.card),
         }
     }
@@ -121,6 +176,9 @@ impl Runtime {
             } else {
                 Readiness::Cannot
             };
+        }
+        if self.missing_cli_failed() {
+            return Readiness::Cannot;
         }
         // Its Resume works only once the person has put the folder back.
         if !self.disconnected && missing_folder(&self.snapshot).is_some() {
@@ -185,7 +243,12 @@ impl Runtime {
         let saved_history = self.has_connected_saved_history(snapshot);
         let enabled = self.offer_enabled(transitioning, saved_history);
         if let Some(reopen) = self.start_blocked {
-            let guidance = reopen.guidance(unresumable, self.is_draft(), self.update_wait);
+            let guidance = reopen.guidance(
+                unresumable,
+                self.is_draft(),
+                self.update_wait,
+                &self.computer(),
+            );
             if reopen == blocked_recovery::Reopen::UpdateRecovery {
                 // The pane reopens, or gets its Send back, by itself once the
                 // daemon says its recovery finished. Until it says so, trying
@@ -207,7 +270,7 @@ impl Runtime {
             if reopen.reopens() && !self.is_draft() {
                 return Stopped {
                     guidance,
-                    primary: Some((blocked_recovery::REOPEN_LABEL, Press::Reopen, enabled)),
+                    primary: Some((reopen.reopen_label(), Press::Reopen, enabled)),
                     secondary: Some(("Close", Press::Close, !transitioning)),
                     primary_labels: &[],
                 };
@@ -220,6 +283,39 @@ impl Runtime {
                     ("Close", Press::Close, !transitioning)
                 }),
                 secondary: unresumable.then_some(("Close", Press::Close, !transitioning)),
+                primary_labels: &[],
+            };
+        }
+        if let Some(provider) = self.missing_cli_provider() {
+            let guidance = self.error.clone().unwrap_or_else(|| {
+                format!(
+                    "{} isn't installed. Install it, then try again.",
+                    provider.label()
+                )
+            });
+            let primary = if !crate::device::is_remote() {
+                (
+                    install_provider_label(provider),
+                    Press::Install(provider),
+                    !transitioning,
+                )
+            } else {
+                ("Open Accounts", Press::OpenAccounts, !transitioning)
+            };
+            let retry_enabled = if self.is_draft() {
+                enabled && (!self.composer.text().trim().is_empty() || !self.attachments.is_empty())
+            } else {
+                self.reconnect_enabled(transitioning)
+            };
+            let retry = if self.is_draft() {
+                Press::TryDraftAgain
+            } else {
+                Press::Reconnect
+            };
+            return Stopped {
+                guidance,
+                primary: Some(primary),
+                secondary: Some(("Try again", retry, retry_enabled)),
                 primary_labels: &[],
             };
         }
@@ -357,6 +453,7 @@ impl Runtime {
             && !self.closed_elsewhere
             && self.view_refused.is_none()
             && !self.capacity_refused()
+            && !self.missing_cli_failed()
             && !self.identity_refused()
             && self.auth_error().is_none()
     }
@@ -417,7 +514,11 @@ impl Runtime {
         let reattaching = rejoin.follows();
         // One this window never reached lost nothing here.
         let lost = self.handle().is_some();
-        let guidance = if reattaching {
+        let guidance = if reattaching && !lost {
+            format!(
+                "This chat isn't connected yet. Reconnecting; {provider} may already be working, and your draft is kept."
+            )
+        } else if reattaching {
             format!(
                 "Lost the connection to this chat. Reconnecting; {provider} may still be working, and your draft is kept."
             )
@@ -523,7 +624,7 @@ impl Runtime {
             ));
         }
         let stopped = self.disconnected || self.provider_stopped();
-        if stopped || self.capacity_refused() {
+        if stopped || self.capacity_refused() || self.missing_cli_failed() {
             let note = match self.way_back("send", fresh_available) {
                 Some(step) => format!("{step} Your message is kept."),
                 None => format!(
@@ -576,6 +677,7 @@ impl Runtime {
             && !self.is_draft()
             && self.start_blocked.is_none()
             && !self.capacity_refused()
+            && !self.missing_cli_failed()
             && self.auth_error().is_none()
             && self.queued.is_none()
             && self.followups.is_empty()
@@ -595,6 +697,7 @@ impl Runtime {
             && !self.is_draft()
             && self.start_blocked.is_none()
             && !self.capacity_refused()
+            && !self.missing_cli_failed()
             && self.auth_error().is_none()
     }
 
@@ -604,10 +707,11 @@ impl Runtime {
         self.connection_offer_stands() && self.connect == saved_view::Connect::Failed
     }
 
-    /// Whether that line has the conversation's own error to disclose, so
-    /// the transcript leaves it out.
-    pub(super) fn connection_offer_discloses_error(&self) -> bool {
-        self.own_error().is_some() && self.connection_offer_stands()
+    /// Whether the pane's own controls above the composer speak for the
+    /// conversation's error (connection loss or missing CLI), so the
+    /// transcript leaves it out.
+    pub(super) fn pane_discloses_error(&self) -> bool {
+        self.own_error().is_some() && (self.connection_offer_stands() || self.missing_cli_failed())
     }
 
     /// Why this chat isn't connected, where the pane's line speaks for it.
@@ -632,6 +736,12 @@ impl Runtime {
         }
         if self.auth_error().is_some() {
             return Some(format!("Follow the sign-in steps above, then {then}."));
+        }
+        if let Some(provider) = self.missing_cli_provider() {
+            return Some(format!(
+                "Install {}, press Try again above, then {then}.",
+                provider.label()
+            ));
         }
         let (label, press, enabled) = self
             .stopped_with_offer(false, false, fresh_available)
@@ -808,6 +918,114 @@ impl Runtime {
         }
     }
 
+    fn press_message(&self, press: Press) -> Message {
+        match press {
+            Press::TryDraftAgain => action(self.submit_action(PromptMode::Send, false)),
+            other => other.message(self.target),
+        }
+    }
+
+    /// Controls shown above the composer when starting this chat failed
+    /// because its agent CLI wasn't found: never claims the chat "isn't
+    /// connected" or offers a looping Reconnect.
+    pub(super) fn missing_cli_controls(
+        &self,
+        provider: Provider,
+        transitioning: bool,
+        install_action: MissingCliAction,
+    ) -> Element<'_, Message> {
+        let guidance = self.error.clone().unwrap_or_else(|| {
+            format!(
+                "{} isn't installed. Install it, then try again.",
+                provider.label()
+            )
+        });
+        let target = self.target;
+        let retry_enabled = if self.is_draft() {
+            !transitioning
+                && self.commands.is_idle()
+                && !self.choosing_attachments()
+                && self.attachment_inserts.count() == 0
+                && (!self.composer.text().trim().is_empty() || !self.attachments.is_empty())
+        } else {
+            self.reconnect_enabled(transitioning)
+        };
+        let retry_message = retry_enabled.then(|| {
+            action(if self.is_draft() {
+                self.submit_action(PromptMode::Send, false)
+            } else {
+                Action::Reconnect(target)
+            })
+        });
+        let action_enabled = !transitioning;
+        let mut controls: Vec<Element<'_, Message>> = Vec::new();
+        match install_action {
+            MissingCliAction::Install { installing } => {
+                let button = crate::ui_controls::button::primary(install_provider_label(provider))
+                    .instead("Installing…", installing)
+                    .id(card_control_id(target.card, "chat-missing-cli-action"))
+                    .on_press_maybe(action_enabled.then(|| {
+                        Message::AccountUi(crate::app::account_ui::Action::Install(provider))
+                    }));
+                controls.push(if installing {
+                    crate::interaction::tooltip(button, "Show its tab")
+                } else {
+                    crate::interaction::tooltip(
+                        button,
+                        format!("Runs {}", crate::account::install::command(provider)),
+                    )
+                });
+                controls.push(
+                    crate::ui_controls::button::secondary("Try again")
+                        .on_press_maybe(retry_message)
+                        .into(),
+                );
+            }
+            MissingCliAction::OpenAccounts => {
+                controls.push(
+                    crate::ui_controls::button::primary("Open Accounts")
+                        .id(card_control_id(target.card, "chat-missing-cli-action"))
+                        .on_press_maybe(
+                            action_enabled.then(|| {
+                                Message::AccountUi(crate::app::account_ui::Action::OpenPane)
+                            }),
+                        )
+                        .into(),
+                );
+                controls.push(
+                    crate::ui_controls::button::secondary("Try again")
+                        .on_press_maybe(retry_message)
+                        .into(),
+                );
+            }
+            MissingCliAction::Installed => {
+                controls.push(
+                    crate::ui_controls::button::primary("Try again")
+                        .on_press_maybe(retry_message)
+                        .into(),
+                );
+                controls.push(
+                    crate::ui_controls::button::secondary("Open Accounts")
+                        .id(card_control_id(target.card, "chat-missing-cli-action"))
+                        .on_press_maybe(
+                            action_enabled.then(|| {
+                                Message::AccountUi(crate::app::account_ui::Action::OpenPane)
+                            }),
+                        )
+                        .into(),
+                );
+            }
+        }
+        widget::column::with_children(vec![
+            design::caption(guidance).width(Length::Fill).into(),
+            widget::flex_row(controls)
+                .spacing(step::GAP_S as u16)
+                .into(),
+        ])
+        .spacing(space::S)
+        .into()
+    }
+
     /// How `stopped` reads where nothing has to be pressed: one row, with its
     /// buttons as text after what it says.
     pub(super) fn quiet_notice(
@@ -823,7 +1041,7 @@ impl Runtime {
                 .map(|(label, pressed, enabled)| {
                     crate::ui_controls::button::quiet(label)
                         .keep_room_for(stopped.primary_labels.iter().copied())
-                        .on_press_maybe(enabled.then(|| pressed.message(self.target)))
+                        .on_press_maybe(enabled.then(|| self.press_message(pressed)))
                         .into()
                 }),
         );
@@ -857,14 +1075,14 @@ impl Runtime {
                     crate::ui_controls::button::secondary(label)
                 }
                 .keep_room_for(primary_labels.iter().copied())
-                .on_press_maybe(enabled.then(|| pressed.message(self.target)))
+                .on_press_maybe(enabled.then(|| self.press_message(pressed)))
                 .into(),
             );
         }
         if let Some((label, pressed, enabled)) = secondary {
             controls.push(
                 crate::ui_controls::button::secondary(label)
-                    .on_press_maybe(enabled.then(|| pressed.message(self.target)))
+                    .on_press_maybe(enabled.then(|| self.press_message(pressed)))
                     .into(),
             );
         }
@@ -905,7 +1123,7 @@ mod tests {
     }
 
     #[test]
-    fn finished_codex_automation_run_shows_read_only_reason_without_reconnect() {
+    fn finished_codex_automation_run_can_be_answered() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let card = live_chat_for_provider(&mut app, Provider::Codex, Some("codex-auto-run"));
@@ -928,16 +1146,17 @@ mod tests {
         }
         let runtime = chat_runtime(&app, card);
         assert!(runtime.session.owns_codex_listener());
-        assert!(!runtime.has_connected_saved_history(&runtime.snapshot));
+        assert!(runtime.has_connected_saved_history(&runtime.snapshot));
 
         let stopped = runtime.stopped(false, false);
         assert_eq!(stopped.guidance, "This automation run has finished.");
-        assert!(!stopped.guidance.contains("lost its link"));
-        assert_eq!(stopped.primary, None);
+        assert_eq!(
+            stopped.primary,
+            Some(("Resume chat", Press::ResumeSaved, true))
+        );
         assert_eq!(stopped.secondary, None);
-        assert_eq!(runtime.readiness(false, false), Readiness::Cannot);
-        let refusal = runtime.send_refusal(false).expect("read-only refusal");
-        assert!(refusal.1.contains("read-only"), "{}", refusal.1);
+        assert!(runtime.sends_by_resuming_saved());
+        assert!(runtime.send_refusal(false).is_none());
     }
 
     #[test]

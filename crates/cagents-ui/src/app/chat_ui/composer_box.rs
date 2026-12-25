@@ -332,13 +332,22 @@ impl Cagents {
 
     /// Closes the box. What is in it stays for the next time.
     pub(in crate::app) fn close_quick_chat(&mut self) -> Task<Message> {
+        self.leave_quick_chat_for(|_| Task::none())
+    }
+
+    /// Closes the box for what `open` shows. The keyboard goes back to where
+    /// it was unless `open` brings another pane in front, which has it then.
+    pub(in crate::app) fn leave_quick_chat_for(
+        &mut self,
+        open: impl FnOnce(&mut Self) -> Task<Message>,
+    ) -> Task<Message> {
         let Some(target) = self.quick_chat.shown_card().and(self.quick_chat_target()) else {
-            return Task::none();
+            return open(self);
         };
         self.dismiss_chat_picker();
         // Nobody sees any more that it listens.
         if let Some(session) = self.dictation_listening(target) {
-            self.dictation_stop(target, session, None);
+            self.dictation_stop(session, None);
         }
         self.quick_chat.shown = false;
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
@@ -349,22 +358,32 @@ impl Cagents {
         if let Some(runtime) = self.cards.get_mut(&target.card) {
             let _ = runtime.set_visible(false);
         }
+        let pane = self.workspace.focused();
+        let opened = open(self);
+        let moved = self.workspace.focused() != pane;
+        if moved {
+            self.quick_chat.came_from = None;
+        }
         let focus = match self.quick_chat.keyboard {
-            Keyboard::Here => self.leave_quick_chat(),
+            Keyboard::Here if !moved => self.leave_quick_chat(),
             // It answers once the composer has had it.
             Keyboard::Moving => Task::none(),
-            // It never left the control the person was in.
-            Keyboard::Elsewhere | Keyboard::Asking => {
+            // It never left the control the person was in, or the pane
+            // opened has it.
+            Keyboard::Here | Keyboard::Elsewhere | Keyboard::Asking => {
                 self.quick_chat.keyboard = Keyboard::Elsewhere;
                 Task::none()
             }
         };
-        Task::batch([focus, self.save_unsent_text_soon()])
+        Task::batch([opened, focus, self.save_unsent_text_soon()])
     }
 
     /// Gives the keyboard back to the control the box opened over.
     fn leave_quick_chat(&mut self) -> Task<Message> {
         self.quick_chat.keyboard = Keyboard::Elsewhere;
+        if let Some(card) = self.workspace.focused() {
+            self.rest_pane_keys(card);
+        }
         match self.quick_chat.came_from.take() {
             Some(control) => iced::widget::operation::focus(control)
                 .map(cosmic::Action::App)
@@ -403,7 +422,7 @@ impl Cagents {
             }
         }
         if let Some(target) = self.quick_chat_target()
-            && self.quick_chat_holds_something(target)
+            && !self.chat_draft_is_empty(target.card)
         {
             return Ok((target, Task::none()));
         }
@@ -430,13 +449,6 @@ impl Cagents {
         let opened = self.open_quick_chat_draft(CardId::new(), session);
         let target = self.quick_chat_target().ok_or_else(Task::none)?;
         Ok((target, opened))
-    }
-
-    fn quick_chat_holds_something(&self, target: Target) -> bool {
-        !self.chat_draft_is_empty(target.card)
-            || self
-                .chat_runtime(target)
-                .is_some_and(|runtime| runtime.attachment_inserts.count() != 0)
     }
 
     fn open_quick_chat_draft(&mut self, card: CardId, session: chat::Session) -> Task<Message> {
@@ -491,6 +503,7 @@ impl Cagents {
             return None;
         };
         let target = runtime.target;
+        let mode = runtime.picked_mode();
         let directory = runtime.session.launch.recipe.working_directory.clone();
         let session = self.redraft_in(target, directory).ok()?;
         // The sidebar loses its row.
@@ -501,10 +514,14 @@ impl Cagents {
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&source) {
             runtime.replace_draft(text_editor::Content::new());
             runtime.replace_attachments(Vec::new());
+            runtime.attachment_inserts.unsent = None;
         }
         let card = CardId::new();
         self.move_chat_draft(source, card);
         let opened = self.open_quick_chat_draft(card, session);
+        if let Some(CardRuntime::Chat(moved)) = self.cards.get_mut(&card) {
+            moved.carry_picked_mode(mode);
+        }
         let closed = self.let_moved_chat_go(source);
         self.persist();
         self.say_in_chat(card, reason);
@@ -786,15 +803,18 @@ impl Cagents {
             }
             action => action,
         };
-        let sent = if let Some(reading) = &mut self.quick_chat.reading {
-            reading.send = Some(action);
-            let id = reading.id;
-            cosmic::task::future(async move {
-                tokio::time::sleep(PICTURE_WAIT).await;
-                Message::QuickChat(BoxAction::WaitedForPicture(id))
-            })
-        } else {
-            self.handle_chat_ui(action)
+        let sent = match &mut self.quick_chat.reading {
+            // One that an earlier message waits for is that message's: the
+            // clipboard wasn't read again for this one.
+            Some(reading) if reading.send.is_none() => {
+                reading.send = Some(action);
+                let id = reading.id;
+                cosmic::task::future(async move {
+                    tokio::time::sleep(PICTURE_WAIT).await;
+                    Message::QuickChat(BoxAction::WaitedForPicture(id))
+                })
+            }
+            _ => self.handle_chat_ui(action),
         };
         Some(Task::batch([placed, sent]))
     }
@@ -935,7 +955,7 @@ impl Cagents {
             ) => return Some((self.open_chat_control(control), Projection::Full)),
             _ => {}
         }
-        if let Some(task) = self.chat_picker_key(event) {
+        if let Some(task) = self.chat_menu_key(event, captured) {
             return Some((task, Projection::Full));
         }
         if let Some(answer) = self.pane_image_key(event, captured) {

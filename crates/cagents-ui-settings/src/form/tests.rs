@@ -357,6 +357,19 @@ fn shortcut_fields_follow_the_order_of_the_shortcut_table() {
 }
 
 #[test]
+fn an_experiment_settings_does_not_offer_keeps_its_choice() {
+    let withheld = settings::Experiment::MultiDeviceWindow;
+    assert!(!settings::Experiment::ALL.contains(&withheld));
+    let mut settings = AppSettings::default();
+    settings.set_experiment(withheld, true);
+    let offered = SettingsField::Experiment(settings::Experiment::WorkspaceView);
+    let SettingsDecision::Persist(updated) = settings_update(&settings, offered, "true") else {
+        panic!("turning an experiment on must request persistence");
+    };
+    assert!(updated.experiment(withheld));
+}
+
+#[test]
 fn experiment_toggles_apply_to_settings_and_draft() {
     let settings = AppSettings::default();
     assert!(SettingsCategory::Experimental.shown());
@@ -595,4 +608,15 @@ fn long_sidebar_titles_are_chosen_by_name() {
         settings_update(&settings, field, "three_lines"),
         SettingsDecision::Persist(_)
     ));
+}
+
+#[test]
+fn resume_sessions_refusal_uses_chats_and_agents_wording() {
+    let settings = AppSettings::default();
+    assert_eq!(
+        settings_update(&settings, SettingsField::ResumeSessionsAfterReboot, "maybe"),
+        SettingsDecision::Invalid(
+            "Choose whether chats and agents reopen when this computer starts.".to_owned()
+        )
+    );
 }

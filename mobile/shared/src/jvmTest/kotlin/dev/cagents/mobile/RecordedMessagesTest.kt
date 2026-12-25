@@ -53,6 +53,7 @@ import dev.cagents.mobile.protocol.TerminalHistory
 import dev.cagents.mobile.protocol.ToolStatus
 import dev.cagents.mobile.protocol.TurnEnd
 import dev.cagents.mobile.protocol.TurnOutcome
+import dev.cagents.mobile.protocol.Unsearched
 import dev.cagents.mobile.protocol.UsageWindow
 import dev.cagents.mobile.protocol.WaitingFor
 import dev.cagents.mobile.protocol.WorkChanges
@@ -245,6 +246,9 @@ class RecordedMessagesTest {
     fun savedConversationsSayWhereEachIsOpenOrWhyItCantGoOn() {
         val saved = assertNotNull(assertIs<ServerLine.Ok>(server("ok saved conversations")).saved)
         assertTrue(saved.more && saved.reading)
+        assertNull(saved.unsearched)
+        val missing = assertNotNull(assertIs<ServerLine.Ok>(server("ok saved conversations while what was said is read")).saved)
+        assertEquals(Unsearched.Reading, missing.unsearched)
         val (open, gone) = saved.conversations
         assertEquals("claude/system:f0e49307-af96-4edd-b23f-60b185fe4fea", open.id)
         assertEquals("8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10", open.session)

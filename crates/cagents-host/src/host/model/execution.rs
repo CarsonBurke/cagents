@@ -2,13 +2,15 @@
 
 mod admission;
 pub(super) mod limits;
+pub(super) mod sandbox;
 pub(super) mod saved_conversation;
 
 pub(in crate::host) use admission::Selection;
 pub(crate) use admission::{EARLIER_MESSAGES, QUEUE_FULL};
 pub(super) use admission::{limit_reached, rehome_automation_agent};
-pub(in crate::host) use limits::{Cause, HeldRun};
+pub(in crate::host) use limits::{Cause, CutRun, HeldRun};
 
+use super::super::chat::{CodexListenerRoots, replays};
 use super::{Registry, repository_key};
 use crate::{
     account::{AccountId, routing::Hold},
@@ -25,6 +27,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Prefixes the key of the run that sends an agent's first prompt again after
 /// its provider asked it to sign in; the first run's ID follows.
 pub(in crate::host) const RESUMED_SIGN_IN_KEY: &str = "resume-sign-in:";
+
+/// How the diagnostic begins of a run that another agent than its owner
+/// stopped; that agent's session follows.
+const STOPPED_BY_ANOTHER: &str = "Another agent stopped this run, from session ";
 
 // Archived automation agents keep their records and session IDs for Run
 // history. The view excludes them before any live inventory or limit is read.
@@ -264,6 +270,27 @@ pub(in crate::host) struct PaneIdentityWriteback {
 /// See [`crate::chat::is_confirmed_identity_update`]; the daemon names it by
 /// what it authorizes here.
 pub(in crate::host) use crate::chat::is_confirmed_identity_update as confirmed_identity_update;
+
+/// [`confirmed_identity_update`], also for a Codex chat from before a listener
+/// was recorded beside the recipe naming it. The directory in that recipe is
+/// this chat's alone, so the thread served there is its own. The caller has
+/// matched `source` to an update's checkpoint.
+pub(super) fn checkpoint_identity_update(
+    source: &crate::chat::Session,
+    replacement: &crate::chat::Session,
+) -> bool {
+    let with_listener = |session: &crate::chat::Session| {
+        let mut session = session.clone();
+        if let Some(socket) = session.recorded_codex_socket()
+            && let Some(root) = socket.ancestors().nth(2)
+            && let Some(allocator) = session.proof.clone()
+        {
+            session.claim_owned_codex_listener(root, &allocator);
+        }
+        session
+    };
+    confirmed_identity_update(&with_listener(source), &with_listener(replacement))
+}
 
 /// The host proves this actor state before inspecting or retiring authority.
 #[derive(Clone, Copy)]
@@ -1092,8 +1119,9 @@ impl Registry {
     }
 
     /// Sessions whose accepted prompts can wait for the successor. A matching
-    /// older run with an unproved outcome disables automatic dispatch even
-    /// when its accepted successor is now the latest directory row.
+    /// older run with an unproved outcome that nobody acknowledged disables
+    /// automatic dispatch even when its accepted successor is now the latest
+    /// directory row.
     pub(in crate::host) fn agent_queues_ready_for_update(
         &self,
     ) -> Result<BTreeSet<TerminalId>, String> {
@@ -1104,7 +1132,7 @@ impl Registry {
                  WHERE a.session_id IS NOT NULL
                    AND EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id AND {UNSENT})
                    AND NOT EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id AND
-                       (r.state IN ('running', 'waiting', 'interrupted')
+                       (r.state IN ('running', 'waiting') OR ({UNACKNOWLEDGED_INTERRUPTION})
                         OR (r.state = 'accepted' AND NOT ({UNSENT}))))"
             ))
             .map_err(|error| error.to_string())?;
@@ -1614,6 +1642,7 @@ impl Registry {
     pub(in crate::host) fn save_checkpoint_identities(
         &mut self,
         chats: &[crate::upgrade::handoff::Chat],
+        listeners: &CodexListenerRoots,
     ) -> IdentityWriteback {
         let mut outcome = IdentityWriteback::default();
         for chat in chats {
@@ -1634,7 +1663,7 @@ impl Registry {
                 continue;
             }
             // One chat's failure leaves the others to be saved.
-            match self.save_checkpoint_identity(chat.source.id, &issued, confirmed) {
+            match self.save_checkpoint_identity(&chat.source, &issued, confirmed, listeners) {
                 Ok(Some(true)) => outcome.written.push(chat.source.id),
                 Ok(Some(false)) => {}
                 Ok(None) => outcome.unrecoverable.push(chat.source.id),
@@ -1648,22 +1677,34 @@ impl Registry {
     /// ID, `None` when one shows a different process with none.
     fn save_checkpoint_identity(
         &mut self,
-        id: crate::model::TerminalId,
+        source: &crate::chat::Session,
         issued: &[crate::chat::Session],
         confirmed: &str,
+        listeners: &CodexListenerRoots,
     ) -> Result<Option<bool>, String> {
+        let id = source.id;
+        let named = |current: &crate::chat::Session| {
+            let mut named = current.clone();
+            named.launch.session_id = Some(confirmed.to_owned());
+            named
+        };
         let learn = |current: &crate::chat::Session| {
-            let mut learned = current.clone();
-            learned.launch.session_id = Some(confirmed.to_owned());
-            (issued.contains(current) && confirmed_identity_update(current, &learned))
+            let learned = named(current);
+            // Another server's socket says nothing about whose thread it is.
+            let ours = current.owned_codex_listener.is_some()
+                || current
+                    .recorded_codex_socket()
+                    .is_none_or(|socket| listeners.allocates(id, &socket));
+            (ours && issued.contains(current) && checkpoint_identity_update(current, &learned))
                 .then_some(learned)
         };
         // A pane showing another process leaves the agent unnamed too, rather
         // than saving an ID the chat is then reported unable to use.
-        if let Some(current) = super::views::chat_pane_session(&self.db, id)?
-            && current.launch.session_id.is_none()
-            && learn(&current).is_none()
-        {
+        let pane = super::views::chat_pane_session(&self.db, id)?;
+        let unnamed = pane
+            .as_ref()
+            .is_none_or(|current| current.launch.session_id.is_none());
+        if unnamed && pane.is_some_and(|current| learn(&current).is_none()) {
             return Ok(None);
         }
         let mut changed = false;
@@ -1675,10 +1716,29 @@ impl Registry {
             let Some(learned) = learn(&bound) else {
                 return Ok(None);
             };
-            changed |= self.adopt_authenticated_agent_session(
-                &[HostedSession::Chat(bound)],
-                &HostedSession::Chat(learned),
-            )?;
+            // The agent may still show what an earlier daemon issued.
+            let replayed = |issued: &HostedSession| {
+                matches!(issued, HostedSession::Chat(started)
+                    if [&learned, &named(source)]
+                        .into_iter()
+                        .any(|saved| replays(started, saved, listeners)))
+            };
+            let mut retained = vec![HostedSession::Chat(bound)];
+            // Replaying the update issues its chats a new capability before
+            // anything else, so a start that then failed left only that
+            // changed. Any other capability was issued to a conversation
+            // started since, or to one nothing here can identify.
+            if let Some(issued) = self.retained_agent_authority_source(id)?
+                && !retained.contains(&issued)
+                && !matches!(&issued, HostedSession::Chat(issued) if *issued == learned)
+            {
+                if !unnamed || !replayed(&issued) {
+                    return Ok(None);
+                }
+                retained.push(issued);
+            }
+            changed |=
+                self.adopt_authenticated_agent_session(&retained, &HostedSession::Chat(learned))?;
         }
         // A pane no agent owns, or an agent's pane that did not rotate with it.
         let tx = self
@@ -1704,6 +1764,64 @@ impl Registry {
         };
         tx.commit().map_err(|error| error.to_string())?;
         Ok(Some(changed || pane))
+    }
+
+    /// Saves a terminal's resume hint that exists only in an abandoned
+    /// update's checkpoint to the pane still showing the exact process the
+    /// checkpoint issued it for. A pane that holds a hint keeps it unless the
+    /// process has just `ended` with that update, whose hint, read as the
+    /// daemon stopped, is then the later one. Returns whether the pane
+    /// changed; repeating this changes nothing.
+    pub(in crate::host) fn save_checkpoint_hint(
+        &mut self,
+        source: &crate::model::TerminalSession,
+        previous: &[crate::model::TerminalSession],
+        ended: bool,
+    ) -> Result<bool, String> {
+        use crate::{
+            model::agent_recovery::observed_hint_from_launch,
+            workspace_model::{ModelEdit, views::Change},
+        };
+        // Recovery derives a launch's own hint from the pane's command.
+        let launched = observed_hint_from_launch(&source.launch);
+        if source.resume_hint.is_none() || source.resume_hint == launched {
+            return Ok(false);
+        }
+        let Some(id) = super::views::store::terminal_pane(&self.db, source.id)? else {
+            return Ok(false);
+        };
+        let Some(scope) = super::views::owner(&self.db, id)? else {
+            return Ok(false);
+        };
+        let view = super::views::read(&self.db, &scope)?;
+        if view.retired.contains(&id) {
+            return Ok(false);
+        }
+        let Some(before) = view.panes.into_iter().find(|pane| pane.id == id) else {
+            return Ok(false);
+        };
+        let CardKind::Terminal(saved) = &before.kind else {
+            return Ok(false);
+        };
+        let issued = previous
+            .iter()
+            .chain([source])
+            .any(|issued| same_authenticated_terminal(saved, issued));
+        let keeps = !ended && saved.resume_hint.is_some() && saved.resume_hint != launched;
+        if !issued || keeps || saved.resume_hint == source.resume_hint {
+            return Ok(false);
+        }
+        let mut session = saved.clone();
+        session.resume_hint = source.resume_hint.clone();
+        let mut pane = before.clone();
+        pane.kind = CardKind::Terminal(session);
+        self.apply_delta(&ModelEdit::ChangeView {
+            scope,
+            expected_revision: view.revision,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::Update { before, pane },
+        })?;
+        Ok(true)
     }
 
     /// Archive a completed execution reference from a kernel boot that cannot
@@ -2082,14 +2200,32 @@ impl Registry {
         }
     }
 
-    /// An agent that another agent started in the provider's `conversation`,
-    /// closed or not. Reopened from the provider's history, a conversation has
+    /// An open agent that another agent started in the provider's
+    /// `conversation`. Reopened from the provider's history, a conversation has
     /// a session no agent is in. A chat's record names its conversation. A
     /// terminal's names one it was started to resume; one seen in it later is
     /// known to its pane alone.
-    pub(in crate::host) fn agent_started_with(
+    pub(in crate::host) fn open_agent_started_with(
         &self,
         conversation: &str,
+    ) -> Result<Option<Agent>, String> {
+        self.agent_started_in(conversation, false)
+    }
+
+    /// [`Self::open_agent_started_with`], or else the closed agent that had
+    /// the conversation last. Closing an agent ends what it may do but not the
+    /// sandbox its conversation runs in.
+    pub(in crate::host) fn open_or_closed_agent_started_with(
+        &self,
+        conversation: &str,
+    ) -> Result<Option<Agent>, String> {
+        self.agent_started_in(conversation, true)
+    }
+
+    fn agent_started_in(
+        &self,
+        conversation: &str,
+        or_closed: bool,
     ) -> Result<Option<Agent>, String> {
         let conversation = conversation.to_lowercase();
         if conversation.is_empty() {
@@ -2103,11 +2239,13 @@ impl Registry {
                      WHERE kind = 'terminal' AND instr(lower(descriptor), ?1) > 0
                  )
                  SELECT record, session_id IS NOT NULL AND session_id IN seen AS shown
-                 FROM agents WHERE shown OR instr(lower(record), ?1) > 0",
+                 FROM agents
+                 WHERE (closed = 0 OR ?2) AND (shown OR instr(lower(record), ?1) > 0)
+                 ORDER BY closed, closed * rowid DESC",
             )
             .and_then(|mut query| {
                 query
-                    .query_map([&conversation], |row| {
+                    .query_map(params![conversation, or_closed], |row| {
                         Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
                     })?
                     .collect::<Result<Vec<_>, _>>()
@@ -3536,6 +3674,7 @@ impl Registry {
         {
             return Err("The agent's original process has not settled for the view switch".into());
         }
+        note_interrupted_process_gone_in(&tx, agent.id)?;
         if source.id() != successor.id() && process_agent(&tx, successor)?.is_some() {
             return Err("The replacement already belongs to another agent".into());
         }
@@ -3880,6 +4019,7 @@ impl Registry {
         if !earlier_boot && !stopped {
             return Err("The predecessor may still be running; stop it first".into());
         }
+        note_interrupted_process_gone_in(&tx, agent.id)?;
         // Any authority left from an earlier boot is stale. Rewriting the
         // record below also drops the predecessor's stop marker.
         if in_place {
@@ -3945,7 +4085,9 @@ impl Registry {
     /// Both processes must come from boots before `boot`, so neither can still
     /// act; the agent then follows the pane, which records the later reopen,
     /// and authority left to either is dropped. An agent with unsettled work
-    /// is left for that work's own recovery. Returns how many were rebound.
+    /// is left for that work's own recovery, and so is a finished automation
+    /// run whose pane a window will show as its saved transcript: following
+    /// the pane would forget that the run ended. Returns how many were rebound.
     pub(in crate::host) fn adopt_reopened_panes(
         &mut self,
         boot: &crate::model::BootId,
@@ -3989,6 +4131,9 @@ impl Registry {
                 || shown.launch.provider != bound.launch.provider
                 || shown.launch.recipe.working_directory != bound.launch.recipe.working_directory
                 || unsettled(&tx, agent.id)?
+                || (matches!(agent.origin, Origin::Automation { .. })
+                    && crate::workspace_model::views::reads_finished_run(&agent, &shown)
+                    && process_ended(&tx, agent.id)?)
             {
                 continue;
             }
@@ -4043,6 +4188,7 @@ impl Registry {
         {
             return Ok(false);
         }
+        note_interrupted_process_gone_in(&tx, id)?;
         tx.execute(
             "UPDATE agents SET record = json_remove(record, '$.process_end') WHERE id = ?1",
             [id.to_string()],
@@ -4356,13 +4502,18 @@ impl Registry {
             )?;
             return Ok(());
         }
-        if suspension.is_none() && self.cut_off_agent_run(run, now_ms)? {
+        let went_down = limits::went_down(&self.db, run, now_ms)?;
+        if suspension.is_none() && self.cut_off_agent_run(run, went_down, now_ms)? {
             return Ok(());
         }
         let (state, diagnostic) = if let Some(suspension) = suspension {
-            (State::Cancelled, suspension.unconfirmed())
+            (State::Cancelled, suspension.unconfirmed().to_owned())
         } else {
-            (State::Interrupted, unproven)
+            let over = limits::cut_and_over(&self.db, run, went_down, now_ms)?;
+            (
+                State::Interrupted,
+                over.unwrap_or_else(|| unproven.to_owned()),
+            )
         };
         self.update_agent_run(
             run.id,
@@ -4370,7 +4521,7 @@ impl Registry {
             Update::Finished {
                 state,
                 result: ResultSummary {
-                    diagnostic: Some(diagnostic.into()),
+                    diagnostic: Some(diagnostic),
                     ..Default::default()
                 },
             },
@@ -4380,12 +4531,17 @@ impl Registry {
     }
 
     /// Has `run` go on from where it was cut off. False where it can't.
-    fn cut_off_agent_run(&mut self, run: &Run, now_ms: u64) -> Result<bool, String> {
+    fn cut_off_agent_run(
+        &mut self,
+        run: &Run,
+        went_down: bool,
+        now_ms: u64,
+    ) -> Result<bool, String> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let goes_on = limits::cut_off(&tx, run, now_ms)?.is_some();
+        let goes_on = limits::cut_off(&tx, run, went_down, now_ms)?.is_some();
         tx.commit().map_err(|error| error.to_string())?;
         Ok(goes_on)
     }
@@ -4472,6 +4628,34 @@ impl Registry {
         Ok(true)
     }
 
+    /// Notes on the unfinished `run` that `by`, an agent that doesn't own it,
+    /// is stopping it, for the run's owner to read once it ended so. `None`
+    /// takes that back, where it couldn't be stopped. A run that says
+    /// something already, as that it waits for a slot, never started.
+    pub(in crate::host) fn note_run_stopped_by(
+        &mut self,
+        run: RunId,
+        by: Option<Lineage>,
+    ) -> Result<(), String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let mut run = read_agent_run(&tx, run)?;
+        let said = run.result.diagnostic.as_deref();
+        if run.state.is_terminal() || said.is_some_and(|said| !said.starts_with(STOPPED_BY_ANOTHER))
+        {
+            return Ok(());
+        }
+        run.result.diagnostic = by.map(|by| format!("{STOPPED_BY_ANOTHER}{by}"));
+        tx.execute(
+            "UPDATE agent_runs SET record = ?2 WHERE id = ?1",
+            params![run.id.to_string(), encode(&run)?],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())
+    }
+
     /// Cancels `run` as its agent closes. Unlike its dispatcher, the close
     /// cannot tell whether a claimed prompt reached the provider, so only a
     /// queued one gives its message back.
@@ -4533,8 +4717,9 @@ enum Settler {
     /// its provider never reported starting, so the prompt is not sent
     /// again.
     Lost { requeue: bool },
-    /// The person closed the agent or what it was in while the run waited to
-    /// go on, as its diagnostic says. That ended it, whatever it waited for.
+    /// The person closed the agent or what it was in, paused its automation or
+    /// dropped the run from the agent's queue, while the run waited to go on,
+    /// as its diagnostic says. That ended it, whatever it waited for.
     PutAway,
 }
 
@@ -4656,19 +4841,31 @@ fn apply_run_update(
             run.provider_key = Some(provider_key);
             // A run carrying on the turn an update stopped began then.
             run.started_ms.get_or_insert(now_ms);
+            limits::went_on(tx, id, now_ms)?;
             run.state = State::Running;
         }
         Update::Waiting => run.state = State::Waiting,
         Update::Resumed => run.state = State::Running,
         Update::Finished { state, mut result } => {
+            let stopped_by = run
+                .result
+                .diagnostic
+                .clone()
+                .filter(|said| said.starts_with(STOPPED_BY_ANOTHER));
             // One that waited for an agent slot starts no more.
             result.diagnostic.take_if(|said| said == WAITS_FOR_SLOT);
             // The turn a usage limit stopped may go on under another account.
+            if matches!(settler, Settler::Provider { .. }) && state == State::Failed {
+                if let Some(held) = limits::hold(tx, &run, &result, now_ms)? {
+                    return Ok(held);
+                }
+                limits::say_why_over(tx, &run, &mut result)?;
+            }
             if matches!(settler, Settler::Provider { .. })
-                && state == State::Failed
-                && let Some(held) = limits::hold(tx, &run, &result, now_ms)?
+                && state != State::Succeeded
+                && let Some(cut) = limits::ended_with_computer(tx, &run, now_ms)?
             {
-                return Ok(held);
+                return Ok(cut);
             }
             let suspension = update_suspension(tx, id)?;
             // A run that was to go on past a usage limit ends as that stopped
@@ -4724,7 +4921,10 @@ fn apply_run_update(
                 && matches!(state, State::Failed | State::Cancelled)
                 && (settler != Settler::Close || run_is_unsent(tx, id)?)
             {
-                super::mailbox::return_run_message_in(tx, id)?;
+                let returned = super::mailbox::return_run_message_in(tx, id)?;
+                if returned && result.diagnostic.as_deref() == Some(UNVERIFIED_BEHIND) {
+                    result.diagnostic = Some(UNVERIFIED_BEHIND_MESSAGE.into());
+                }
             }
             // What follows an update's stop is not for it to promise once
             // the agent closes, or its owner interrupted it and withdrew
@@ -4739,7 +4939,9 @@ fn apply_run_update(
                     Some(left) if settler == Settler::PutAway => {
                         let reason = result.diagnostic.take();
                         let (state, mut ended) = left.end(state, result);
-                        ended.diagnostic = reason.or(ended.diagnostic);
+                        if let Some(reason) = reason {
+                            limits::give_reason(&mut ended, reason);
+                        }
                         (state, ended)
                     }
                     Some(left) => left.end(state, result),
@@ -4799,7 +5001,18 @@ fn apply_run_update(
             };
             if let Some(left) = left {
                 let provider = read_agent(tx, run.agent)?.spec.provider;
+                let went_on = left.went_on_by_itself();
                 result = left.followed_by(provider, result);
+                // Nothing else in the result says that nobody asked for this.
+                if result.diagnostic.is_none() {
+                    result.diagnostic = went_on;
+                }
+            }
+            if let Some(by) = stopped_by.filter(|_| state != State::Succeeded) {
+                result.diagnostic = Some(match result.diagnostic.take() {
+                    Some(ended) if !ended.starts_with(&by) => format!("{by}\n{ended}"),
+                    _ => by,
+                });
             }
             result.bound();
             run.result = result;
@@ -5114,8 +5327,65 @@ pub(super) fn agent_is_interactive_in(db: &Connection, id: AgentId) -> Result<bo
     .map_err(|error| error.to_string())
 }
 
-/// The same interruption blocks acceptance, determines standing and holds a
-/// slot. Its terminal result remains available even after acknowledgment.
+/// Whether nothing is left of the process that `run` of `agent` was sent to
+/// before it was interrupted, so what it did is over, however it ended. True
+/// where the agent has neither a process nor a launch, where a stop recorded
+/// that its process ended, where all it has comes from before the computer
+/// last started, and where another process has taken over since. A process
+/// this can't tell about may still run. A stop is also recorded of a provider
+/// that outlived its daemon with nobody left to reach it: it may finish the
+/// step it was in, but gets no new work.
+fn interrupted_process_gone(db: &Connection, agent: AgentId, run: RunId) -> Result<bool, String> {
+    let (record, launch, succeeded): (String, Option<String>, bool) = db
+        .query_row(
+            "SELECT a.record, p.source, json_extract(r.request, '$.process_gone') IS NOT NULL
+             FROM agents a JOIN agent_runs r ON r.agent = a.id
+             LEFT JOIN agent_launches p ON p.agent = a.id
+             WHERE a.id = ?1 AND r.id = ?2",
+            [agent.to_string(), run.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|error| error.to_string())?;
+    let launch = launch
+        .map(|source| decode::<HostedSession>(&source))
+        .transpose()?;
+    let bound = decode::<Agent>(&record)?
+        .session
+        .filter(|_| !succeeded)
+        .map(|session| process_ended(db, agent).map(|ended| (!ended).then_some(session)))
+        .transpose()?
+        .flatten();
+    let mut left = bound.iter().chain(&launch).peekable();
+    if left.peek().is_none() {
+        return Ok(true);
+    }
+    let Ok(boot) = crate::model::current_boot_id() else {
+        return Ok(false);
+    };
+    Ok(left.all(|session| {
+        session.has_complete_proof() && session.proof().is_some_and(|proof| proof.boot_id != boot)
+    }))
+}
+
+/// Remembers, for an interruption of `agent` that nobody has acknowledged,
+/// that the process it was in is proved gone, before another takes its place
+/// in the agent's record. It is kept beside the request, where older
+/// builds ignore it.
+fn note_interrupted_process_gone_in(tx: &Transaction<'_>, agent: AgentId) -> Result<(), String> {
+    tx.execute(
+        &format!(
+            "UPDATE agent_runs AS r SET request = json_set(request, '$.process_gone', json('true'))
+             WHERE r.agent = ?1 AND {UNACKNOWLEDGED_INTERRUPTION}"
+        ),
+        [agent.to_string()],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
+/// The same interruption blocks acceptance and determines standing. It holds
+/// a slot too, unless its process is gone: see [`interrupted_process_gone`].
+/// Its terminal result remains available even after acknowledgment.
 const UNACKNOWLEDGED_INTERRUPTION: &str = "r.state = 'interrupted'
     AND NOT EXISTS(SELECT 1 FROM agent_run_continuations c WHERE c.interrupted = r.id)";
 
@@ -5128,6 +5398,9 @@ const STOPPED_BEHIND_MESSAGE: &str = "Not run: the agent's process stopped durin
 /// Why a prompt waiting behind a run interrupted without proof of its outcome
 /// was not sent.
 pub(crate) const UNVERIFIED_BEHIND: &str = "Not sent: the run ahead of it was interrupted without proof of its outcome. Inspect the conversation before continuing the agent";
+/// [`UNVERIFIED_BEHIND`] of a run made of a message, which went back to wait
+/// for the conversation: sent again, it would arrive twice.
+const UNVERIFIED_BEHIND_MESSAGE: &str = "Not run: the run ahead of it was interrupted without proof of its outcome. The message waits for the conversation and arrives there once it runs again; do not send it again";
 
 /// The earliest of `agent`'s runs that has not finished, if any.
 fn active_run(db: &Connection, agent: AgentId) -> Result<Option<RunId>, String> {

@@ -49,6 +49,8 @@ pub mod transcript_output;
 
 #[cfg(test)]
 use handshake::HandshakePolicy;
+#[cfg(target_os = "linux")]
+pub use launch::tell_desktop;
 #[cfg(all(feature = "ui", target_os = "linux"))]
 pub(crate) use launch::ui_recovery_deadline;
 pub use launch::{
@@ -65,8 +67,11 @@ const ANSWER_CONFIRMATION: Duration = Duration::from_secs(15);
 /// A complete paged inventory shares this budget, even while every page advances.
 const TERMINAL_LIST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long the daemon lets a provider binary download while it keeps moving.
+pub const RELEASE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// Maintenance can download and verify a full provider binary before replying.
-const PROVIDER_MAINTENANCE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const PROVIDER_MAINTENANCE_TIMEOUT: Duration =
+    RELEASE_DOWNLOAD_TIMEOUT.saturating_add(Duration::from_secs(5 * 60));
 // Match the window's attachment budget, which gives the daemon time to
 // publish and acknowledge a newly started holder.
 const TERMINAL_SPAWN_REPLY_TIMEOUT: Duration =
@@ -85,6 +90,9 @@ const AGENT_SUBMIT_TIMEOUT: Duration = Duration::from_secs(30);
 // A prompt or message for an agent whose process stopped first reopens its
 // conversation, which waits for the provider to confirm it, then submits.
 const AGENT_RESUME_TIMEOUT: Duration = Duration::from_secs(90);
+// A page of a conversation's transcript can need its whole file read, which for
+// one of hundreds of megabytes takes longer than an ordinary reply.
+const TRANSCRIPT_TIMEOUT: Duration = Duration::from_secs(60);
 // Close is acknowledged only after interruption and process teardown. Allow
 // those grace periods plus time to schedule the worker and deliver its reply.
 const CHAT_CLOSE_TIMEOUT: Duration = crate::chat::INTERRUPT_TIMEOUT
@@ -265,7 +273,7 @@ impl<E> ChatCloseError<E> {
 
 /// Whether a refusal is a stopping daemon's, which refuses nearly everything
 /// until its chats and terminals have closed.
-pub(crate) fn is_daemon_stopping(code: ProtocolErrorCode, message: &str) -> bool {
+pub fn is_daemon_stopping(code: ProtocolErrorCode, message: &str) -> bool {
     code == ProtocolErrorCode::TerminalUnavailable
         && message.starts_with(crate::terminal_ipc::DAEMON_STOPPING)
 }
@@ -308,15 +316,25 @@ impl ControlError {
         }
     }
 
-    /// Whether the daemon this connection reached is stopping or gone, so what
-    /// was asked can only be asked again of the one that takes over.
-    pub fn is_daemon_gone(&self) -> bool {
+    /// Whether the daemon may have carried the request out although it never
+    /// answered. Nothing here says whether it did, so a command that hands
+    /// work over must not tell its caller simply to run it again.
+    pub fn may_have_been_carried_out(&self) -> bool {
+        matches!(self, Self::ReplyTimeout { .. }) || self.is_connection_closed()
+    }
+
+    /// Whether one daemon is taking over from another: the one this connection
+    /// reached is stopping or gone, or is the next and has yet to finish. What
+    /// was asked can be asked again of the one that takes over.
+    pub fn is_daemon_changing(&self) -> bool {
         match self {
             Self::Connect(_) => true,
-            Self::NotSent(error) => error.is_daemon_gone(),
+            Self::NotSent(error) => error.is_daemon_changing(),
             Self::Remote { code, message, .. } | Self::ConnectionRejected { code, message, .. } => {
                 *code == ProtocolErrorCode::DaemonShutdownCommitted
                     || is_daemon_stopping(*code, message)
+                    || *code == ProtocolErrorCode::TerminalUnavailable
+                        && message == crate::terminal_ipc::DAEMON_TAKING_OVER
             }
             _ => self.is_connection_closed(),
         }
@@ -601,6 +619,10 @@ pub struct ControlClient {
     /// A socket the next request carries in a descriptor frame right after
     /// its own frame: see [`Self::browser_relay`].
     attachment: Option<std::os::fd::OwnedFd>,
+    /// What closes this connection from here. Once cancelled, its end says
+    /// nothing about the daemon's health.
+    #[cfg(feature = "ui")]
+    given_up: Option<crate::process::CancellationToken>,
 }
 
 /// Sends a `SignDeviceChallenge` to this computer's daemon.
@@ -655,6 +677,26 @@ pub const DEVICE_OPERATION_DEADLINE: Duration = Duration::from_secs(120);
 /// goes on once it has begun, whoever waits.
 const ACCOUNT_ARCHIVE_DEADLINE: Duration = Duration::from_secs(30 * 60);
 
+/// The same for the first part of a file, which the device sends only once it
+/// has read the whole file for its digest. A slow disk holding a video or a
+/// disk image needs far more than [`DEVICE_OPERATION_DEADLINE`], and a retry
+/// would start over. A device that is gone still ends the wait sooner: its
+/// connection closes.
+const FILE_DIGEST_DEADLINE: Duration = Duration::from_secs(30 * 60);
+
+/// How long to wait for the device to answer `operation`.
+fn device_operation_patience(operation: &crate::device_service::Operation) -> Duration {
+    use crate::account::remote::Operation as Account;
+    use crate::device_service::Operation;
+    match operation {
+        Operation::AccountLifecycle {
+            operation: Account::Archive { .. },
+        } => ACCOUNT_ARCHIVE_DEADLINE,
+        Operation::ReadFilePart(part) if part.offset == 0 => FILE_DIGEST_DEADLINE,
+        _ => DEVICE_OPERATION_DEADLINE,
+    }
+}
+
 /// What [`ControlClient::resident_terminals`] reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResidentTerminals {
@@ -685,6 +727,12 @@ impl ControlClient {
     ))]
     pub(crate) fn capabilities(&self) -> crate::terminal_ipc::capabilities::Capabilities {
         self.capabilities
+    }
+
+    /// As if the daemon predated `capability`.
+    #[cfg(all(any(test, feature = "test-support"), feature = "host"))]
+    pub fn forget_capability(&mut self, capability: crate::terminal_ipc::capabilities::Capability) {
+        self.capabilities = self.capabilities.without(capability);
     }
 
     /// The stream and proof of a connection that has asked nothing since its
@@ -994,6 +1042,19 @@ impl ControlClient {
             .try_clone()
             .map(Hangup)
             .map_err(ControlError::Configure)
+    }
+
+    /// Closes this connection when `cancel` is cancelled, for as long as the
+    /// answer is held: the wait here ends, and the daemon learns that nobody
+    /// waits any more.
+    #[cfg(feature = "ui")]
+    pub(crate) fn hang_up_on<'token>(
+        &mut self,
+        cancel: &'token crate::process::CancellationToken,
+    ) -> Result<crate::process::CancellationWaker<'token>, ControlError> {
+        let connection = self.stream.try_clone().map_err(ControlError::Configure)?;
+        self.given_up = Some(cancel.clone());
+        Ok(cancel.hang_up(connection))
     }
 
     /// Subscribes this connection to the device's load and returns the latest
@@ -2135,7 +2196,7 @@ impl ControlClient {
 
     /// Capture a listed chat's transcript immediately before acting on it.
     /// This can recover source history, so it must never be used for polling.
-    pub(crate) fn capture_chat_snapshot(
+    pub fn capture_chat_snapshot(
         &mut self,
         session: crate::chat::Session,
     ) -> Result<crate::chat::Snapshot, ControlError> {
@@ -2603,13 +2664,15 @@ impl ControlClient {
         // Keep receiving this exact worker's output during recovery RPCs even
         // when completion returns an error; envelope and foreign-ID checks stay.
         self.terminal_streams.insert(terminal_id);
-        let response = self.request_attached(
+        let response = self.request_attached_with_deadline(
             ClientRequest::CompletePendingTerminal {
                 pane,
                 terminal_id,
                 options,
             },
             terminal_id,
+            // It starts the terminal, as `spawn` does.
+            Instant::now() + TERMINAL_SPAWN_REPLY_TIMEOUT,
         )?;
         let terminal = match response {
             ServerResponse::Spawned { terminal } if terminal.session.id == terminal_id => terminal,
@@ -3550,6 +3613,24 @@ impl ControlClient {
         }
     }
 
+    /// Refuses a prompt that `authority`'s session would give an agent on the
+    /// selected device, where its daemon would show it as the person's own:
+    /// one from before it told a linked computer's prompts apart.
+    pub fn check_follow_up(&self, authority: &Authority) -> Result<(), ControlError> {
+        use crate::terminal_ipc::capabilities::Capability;
+        match crate::device::selected() {
+            Some(device)
+                if authority.token().is_some() && !self.supports(Capability::LinkedPrompts) =>
+            {
+                Err(ControlError::DeviceAccess(format!(
+                    "{0} runs an earlier version of cagents, which would show this prompt as the person's own, so it was not sent. Send it with `cagents send`, or have cagents updated there with `cagents device update {0}`",
+                    device.name
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// `request` as the calling session makes it on the selected device.
     ///
     /// A session's own capability names it only to this computer's daemon.
@@ -3571,6 +3652,27 @@ impl ControlClient {
         sign: Signer,
         deadline: Option<Instant>,
     ) -> Result<ClientRequest, ControlError> {
+        if let ClientRequest::Agent {
+            authority,
+            operation,
+        } = &request
+            && operation.follows_up()
+        {
+            self.check_follow_up(authority)?;
+        }
+        // Refused here too: a device from before it refused these takes them.
+        if let ClientRequest::Command {
+            authority,
+            operation: crate::commands::Request::Run(run),
+        } = &request
+            && run.agent.is_some()
+            && authority.token().is_some()
+            && crate::device::selected().is_some()
+        {
+            return Err(ControlError::DeviceAccess(
+                crate::commands::NOT_ON_A_DEVICES_AGENT.into(),
+            ));
+        }
         // A proof's own requests are part of renewal.
         if !matches!(
             request,
@@ -3582,6 +3684,7 @@ impl ControlClient {
             ClientRequest::Agent { authority, .. }
             | ClientRequest::Automation { authority, .. }
             | ClientRequest::Command { authority, .. }
+            | ClientRequest::Candidates { authority, .. }
             | ClientRequest::Authenticate { authority } => authority,
             _ => return Ok(request),
         };
@@ -3617,6 +3720,10 @@ impl ControlClient {
             ClientRequest::Command { operation, .. } => ClientRequest::Command {
                 authority: peer,
                 operation,
+            },
+            ClientRequest::Candidates { request, .. } => ClientRequest::Candidates {
+                authority: peer,
+                request,
             },
             ClientRequest::Authenticate { .. } => ClientRequest::Authenticate { authority: peer },
             request => request,
@@ -3706,6 +3813,11 @@ impl ControlClient {
             ServerResponse::DeviceProof { peer, claim, proof } => (peer, claim, proof),
             response => return Err(unexpected_response("a device proof", &response)),
         };
+        // This computer may have linked the name to another one while this
+        // connection stood. Checked once signed, since a link is made only
+        // after its device is saved, so no later link's proof goes out here.
+        crate::device::verify_selected()
+            .map_err(|error| ControlError::DeviceAccess(error.to_string()))?;
         match self
             .device_proof_request(
                 ClientRequest::PeerAuthenticate { peer, claim, proof },
@@ -3762,6 +3874,26 @@ impl ControlClient {
         self.request_named_until(request, deadline)
     }
 
+    /// Waits for mail, or for a change to the device's sessions, on a
+    /// connection [`Self::prove_relay`] proved; `None` from a device whose
+    /// daemon predates listing its sessions, which is sent nothing.
+    #[cfg(feature = "host")]
+    pub fn relay_watch(
+        &mut self,
+        request: crate::device_trust::RelayWatch,
+        deadline: Instant,
+    ) -> Result<Option<crate::device_trust::RelayNews>, ControlError> {
+        use crate::device_trust::{Sessions, SessionsReply};
+        match self.request_named_until(Sessions::Watch(request), deadline)? {
+            Some(SessionsReply::News(news)) => Ok(Some(news)),
+            Some(SessionsReply::Elsewhere(_)) => Err(ControlError::UnexpectedMessage {
+                expected: "a device's mail and sessions",
+                actual: "the sessions on its own devices",
+            }),
+            None => Ok(None),
+        }
+    }
+
     /// Reads this daemon's current mail-relay state for each linked device
     /// whose agents are allowed, or `None` when the daemon predates the query.
     pub fn device_relay_statuses(
@@ -3794,13 +3926,7 @@ impl ControlClient {
         &mut self,
         operation: crate::device_service::Operation,
     ) -> Result<crate::device_service::Reply, ControlError> {
-        use crate::account::remote::Operation as Account;
-        let patience = match &operation {
-            crate::device_service::Operation::AccountLifecycle {
-                operation: Account::Archive { .. },
-            } => ACCOUNT_ARCHIVE_DEADLINE,
-            _ => DEVICE_OPERATION_DEADLINE,
-        };
+        let patience = device_operation_patience(&operation);
         self.device_operation_by(
             operation,
             RequestDeadline::Request(Instant::now() + patience),
@@ -3810,7 +3936,7 @@ impl ControlClient {
     /// [`Self::device_operation`] answered by `deadline`, or failed with a
     /// timeout.
     #[cfg(feature = "ui")]
-    pub(crate) fn device_operation_until(
+    pub fn device_operation_until(
         &mut self,
         operation: crate::device_service::Operation,
         deadline: Instant,
@@ -3869,8 +3995,9 @@ impl ControlClient {
     /// `None` from a daemon that predates artifacts.
     pub fn show_artifact(
         &mut self,
-        request: crate::terminal_ipc::named::ArtifactShow,
+        mut request: crate::terminal_ipc::named::ArtifactShow,
     ) -> Result<Option<crate::artifact::Shown>, ControlError> {
+        request.authority = self.device_authority(request.authority)?;
         self.request_named(request)
     }
 
@@ -3886,7 +4013,8 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + DEVICE_OPERATION_DEADLINE)
     }
 
-    #[cfg(feature = "ui")]
+    /// Where the computer that runs `terminal` keeps its output, or `None` from
+    /// a service too old to say.
     pub fn prepare_terminal_transcript(
         &mut self,
         terminal: TerminalId,
@@ -3926,14 +4054,6 @@ impl ControlClient {
             }
             None => self.request_strict(request),
         }
-    }
-
-    fn request_attached(
-        &mut self,
-        request: ClientRequest,
-        terminal_id: TerminalId,
-    ) -> Result<ServerResponse, ControlError> {
-        self.request_attached_before(request, terminal_id, None)
     }
 
     fn request_attached_before(
@@ -4084,7 +4204,12 @@ impl ControlClient {
                 error
             });
         #[cfg(feature = "ui")]
-        if !matches!(result, Err(ControlError::DeviceReadTimeout)) {
+        if !matches!(result, Err(ControlError::DeviceReadTimeout))
+            && !self
+                .given_up
+                .as_ref()
+                .is_some_and(crate::process::CancellationToken::is_cancelled)
+        {
             crate::daemon_health::request(&self.stream, &result, health_request);
         }
         result
@@ -4125,7 +4250,10 @@ impl ControlClient {
         if let Some(deadline) = deadline {
             // Only the holder's acknowledgement can need the longer spawn
             // budget. Sending its request must still use normal I/O.
-            let write_deadline = if matches!(envelope.request, ClientRequest::Spawn { .. }) {
+            let write_deadline = if matches!(
+                envelope.request,
+                ClientRequest::Spawn { .. } | ClientRequest::CompletePendingTerminal { .. }
+            ) {
                 deadline.min(Instant::now() + io_timeout())
             } else {
                 deadline

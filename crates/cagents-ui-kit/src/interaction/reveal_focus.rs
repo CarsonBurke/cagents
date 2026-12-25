@@ -1307,7 +1307,8 @@ mod tests {
         ] {
             let mut harness = page_with_a_box();
             harness.resize(height);
-            assert_eq!(harness.step_to(0)[0].y, offset, "{height}");
+            // A scrollable draws its content on whole pixels.
+            assert_eq!(harness.step_to(0)[0].y, offset.round(), "{height}");
         }
     }
 

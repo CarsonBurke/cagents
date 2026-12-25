@@ -307,21 +307,8 @@ pub(super) fn foldable_items<'t>(
 /// How long the work under a fold took, as its line starts: "Worked for
 /// 14m 2s", or "Worked" where that is unknown.
 pub(super) fn worked(line: &turn::FoldLine) -> String {
-    match line.worked.and_then(worked_for) {
+    match line.worked.and_then(super::disclosure::shown_duration) {
         Some(duration) => format!("Worked for {duration}"),
         None => "Worked".to_owned(),
-    }
-}
-
-/// An exchange's time as its line tells it: whole seconds, then minutes and
-/// seconds, then hours and minutes, which is as close as an hour's work
-/// needs; none under a second.
-pub(super) fn worked_for(millis: u64) -> Option<String> {
-    let seconds = millis / 1_000;
-    match seconds {
-        0 => None,
-        1..60 => Some(format!("{seconds}s")),
-        60..3_600 => Some(format!("{}m {}s", seconds / 60, seconds % 60)),
-        _ => Some(format!("{}h {}m", seconds / 3_600, seconds / 60 % 60)),
     }
 }

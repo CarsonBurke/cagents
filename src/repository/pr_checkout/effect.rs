@@ -128,7 +128,7 @@ impl PinnedDirectories {
 /// Build a Git lock below an already-open administrative directory. Names in
 /// `.git` are not trusted to remain beneath it through a second path lookup.
 pub(super) fn lock_at(root: &fs_safety::Root, relative: &Path) -> Result<GitFileLock, String> {
-    let (parent, mut name) = match fs_safety::open_parent_beneath(root, relative) {
+    let (parent, name) = match fs_safety::open_parent_beneath(root, relative) {
         Ok(parent) => parent,
         Err(error) if error.is_not_found() && relative.starts_with("refs/heads") => {
             // Packed branches need not have any loose-ref parent directory.
@@ -174,24 +174,7 @@ pub(super) fn lock_at(root: &fs_safety::Root, relative: &Path) -> Result<GitFile
         }
         Err(error) => return Err(error.to_string()),
     };
-    name.push(".lock");
-    let (file, temporary) =
-        fs_safety::create_temporary_in(&parent, 0o600).map_err(|error| error.to_string())?;
-    if let Err(error) = fs_safety::rename_new_within(&parent, &temporary, &name) {
-        let _ = fs_safety::unlink_within(&parent, &temporary);
-        return Err(format!(
-            "Git operation is busy; the existing {} was preserved: {error}",
-            Path::new(&name).display()
-        ));
-    }
-    let version = GitFileLock::version(&file.metadata().map_err(|error| error.to_string())?);
-    Ok(GitFileLock {
-        parent,
-        name,
-        file,
-        version,
-        active: true,
-    })
+    GitFileLock::acquire_beneath(&parent, &name)
 }
 
 #[cfg(test)]
@@ -409,6 +392,11 @@ fn transaction<E: ProcessExecutor>(
             include_bytes!("check_new_paths.sh"),
         )
         .map_err(|error| error.to_string())?;
+        fs::write(
+            private.join("check-retyped-paths"),
+            include_bytes!("check_retyped_paths.sh"),
+        )
+        .map_err(|error| error.to_string())?;
     }
     fs::write(private.join("config-expected"), &plan.config).map_err(|error| error.to_string())?;
     if probe && private.join("probe").exists() {
@@ -512,7 +500,7 @@ fn transaction<E: ProcessExecutor>(
         .map_err(|error| error.to_string())?;
     let result = service
         .run_checked(&command, cancellation)
-        .map_err(|error| error.reported_detail());
+        .map_err(hook_refusal);
     drop(command);
     result?;
     if fs::read(private.join(if probe { "probe" } else { "effect-prepared" }))
@@ -531,6 +519,20 @@ fn transaction<E: ProcessExecutor>(
         );
     }
     Ok(())
+}
+
+/// Why a transaction failed. When its hook refuses, Git's own line says only
+/// that it did, below what the hook said about why.
+fn hook_refusal(mut failure: ProcessFailure) -> String {
+    let said = String::from_utf8_lossy(&failure.stderr)
+        .lines()
+        .take_while(|line| !(line.starts_with("fatal:") && line.contains("aborted by")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !said.trim().is_empty() {
+        failure.stderr = said.into_bytes();
+    }
+    failure.reported_detail()
 }
 
 /// Keep accepted-operation ownership until every holder has closed the original
@@ -596,6 +598,8 @@ fn fetch_captured_head<E: ProcessExecutor>(
             "--no-tags".into(),
             "--no-recurse-submodules".into(),
             "--no-write-fetch-head".into(),
+            // It would outlive this command and hold the operation's lease.
+            "--no-auto-maintenance".into(),
             "--refmap=".into(),
             "--end-of-options".into(),
             alias.clone().into(),
@@ -935,7 +939,8 @@ pub(super) fn reconcile<E: ProcessExecutor>(
     if let Err(detail) = attempt.and(lease_settlement) {
         let current = state();
         let detail = format!(
-            "{detail}. {current}. Operation evidence: {}",
+            "{}. {current}. Operation evidence: {}",
+            detail.trim_end_matches('.'),
             retained_directory.display()
         );
         let _retained_path = private.keep();
