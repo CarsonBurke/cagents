@@ -395,7 +395,7 @@ mod tests {
         );
         // A message box that can't be written in isn't quoted into either.
         chat_runtime_mut(&mut app, chat).start_blocked =
-            Some(crate::app::chat_ui::blocked_recovery::Reopen::Unproven);
+            Some(crate::app::chat_ui::blocked_recovery::Reopen::UpdateStopped);
         drop(app.handle_chat_ui(Action::QuoteWords(target, "Two.".into())));
         assert_eq!(draft(&app, chat).trim_end(), both);
     }

@@ -580,15 +580,15 @@ fn a_menu_is_for_the_selection_it_opens_on_or_else_the_paragraph_there() {
         menu_opened_at(None, [beside, (20.0, 8.0), (60.0, 8.0), beside]),
         [None, first, first, first]
     );
-    // On a word selected, past the middle of its last letter, and past the
-    // last letter of its line.
+    // On a word selected, past the middle of its last letter, and elsewhere.
     assert_eq!(
         menu_opened_at(Some(0..3), [(4.0, 8.0), (23.0, 8.0), (100.0, 8.0)]),
         [Some("the"), Some("the"), first]
     );
+    // In the space after a shorter line's last letter.
     assert_eq!(
-        menu_opened_at(Some(4..17), [(290.0, 8.0)]),
-        [Some("first of them")]
+        menu_opened_at(Some(22..32), [(135.0, 26.0)]),
+        [Some("the second")]
     );
 }
 
