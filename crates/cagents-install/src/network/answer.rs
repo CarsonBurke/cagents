@@ -227,11 +227,13 @@ fn status(here: &Here) -> Status {
         .filter(|next| running.tree.as_deref() != Some(next.root()))
         .map(|next| next.version().to_owned());
     let state = install.state();
+    let now = crate::state::now().as_secs();
     status.wanted = state.wanted.map(|wanted| wanted.version);
     status.presses = state.presses;
     status.failed = state
         .failed
         .into_iter()
+        .filter(|failed| failed.is_active(now))
         .map(|failed| Failure {
             version: failed.version,
             reason: sentence(failed.reason),
@@ -297,14 +299,13 @@ fn go(ask: &Ask, here: &Here) -> Result<(), Refused> {
         by: name(&ask.by),
         ..Wanted::default()
     };
-    let ago = ask.ago.map(Duration::from_secs);
     let mut outcome = Ok(false);
     install
         .lock()
         .and_then(|lock| {
             install.update_state(&lock, |state| {
                 let has = has(install, &wanted.version);
-                outcome = hear(state, wanted, press, ago, has);
+                outcome = hear(state, wanted, press, has);
             })
         })
         .map_err(|error| Refused {
@@ -321,15 +322,8 @@ fn go(ask: &Ask, here: &Here) -> Result<(), Refused> {
 }
 
 /// Takes in that `press` was for the version `wanted`, which this computer may
-/// have already, and how long `ago` it was. Returns whether there is anything
-/// to do for it.
-fn hear(
-    state: &mut State,
-    wanted: Wanted,
-    press: String,
-    ago: Option<Duration>,
-    has: bool,
-) -> Result<bool, Refused> {
+/// have already. Returns whether there is anything to do for it.
+fn hear(state: &mut State, wanted: Wanted, press: String, has: bool) -> Result<bool, Refused> {
     let version = wanted.version.as_str();
     if has {
         // It had its outcome, which somebody may go back from.
@@ -343,9 +337,14 @@ fn hear(
         return Ok(true);
     }
     let waits = now == Some(version);
-    if ago.is_some_and(|ago| failed_since(state, version, ago)) {
-        // It was on its way when somebody here went back, or saw that version
-        // fail. That is its outcome, too.
+    let permanent = state
+        .failed
+        .iter()
+        .any(|it| it.version == version && it.retry.is_none());
+    if permanent {
+        // That version failed here, or somebody went back from it. Another
+        // computer's press does not undo that; only a press here or a newer
+        // release does.
         state.count(press.clone());
     }
     if !state.presses.contains(&press) {
@@ -359,21 +358,16 @@ fn hear(
     if waits {
         return Ok(true);
     }
-    Err(match state.failed.iter().find(|it| it.version == version) {
+    let failed = state
+        .failed
+        .iter()
+        .find(|it| it.version == version && it.retry.is_none())
+        .or_else(|| state.failed.iter().find(|it| it.version == version));
+    Err(match failed {
         Some(failed) => Refused::because(Refused::FAILED, &failed.reason),
         None => Refused::because(
             Refused::OVER,
             format!("cagents {version} isn't wanted there any more"),
         ),
-    })
-}
-
-/// Whether `version` turned out not to be used here less than `ago`. A failure
-/// from the future was written while the clock was wrong, and says nothing.
-fn failed_since(state: &State, version: &str, ago: Duration) -> bool {
-    let now = crate::state::now();
-    let since = now.saturating_sub(ago).as_secs();
-    state.failed.iter().any(|it| {
-        it.version == version && it.retry.is_none() && it.at > since && it.at <= now.as_secs()
     })
 }

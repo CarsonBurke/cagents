@@ -2,10 +2,11 @@
 
 use super::{RuntimePaths, SUPERVISOR_NAME};
 use crate::pinned_process::PinnedProcess;
+#[cfg(target_os = "linux")]
+use std::path::Path;
 use std::{
     fs::{self, Metadata},
     io,
-    path::Path,
     time::{Duration, Instant},
 };
 
@@ -72,6 +73,7 @@ fn kill_supervisors(lease: &Metadata, daemon: Option<u32>) -> io::Result<Vec<Pin
     Ok(found)
 }
 
+#[cfg(target_os = "linux")]
 fn supervisors(lease: &Metadata, daemon: Option<u32>) -> io::Result<Vec<PinnedProcess>> {
     let mut found = Vec::new();
     for entry in fs::read_dir("/proc")? {
@@ -93,6 +95,7 @@ fn supervisors(lease: &Metadata, daemon: Option<u32>) -> io::Result<Vec<PinnedPr
     Ok(found)
 }
 
+#[cfg(target_os = "linux")]
 fn supervisor(
     process: &Path,
     pid: u32,
@@ -110,4 +113,78 @@ fn supervisor(
         None => false,
     };
     Ok((started_by_it || pinned.holds_open(lease)?).then_some(pinned))
+}
+
+#[cfg(target_os = "macos")]
+fn supervisors(lease: &Metadata, daemon: Option<u32>) -> io::Result<Vec<PinnedProcess>> {
+    let mut found = Vec::new();
+    for pid in crate::process::table::list(super::current_uid())? {
+        if pid <= 1 || pid == std::process::id() {
+            continue;
+        }
+        match supervisor(pid, lease, daemon) {
+            Ok(supervisor) => found.extend(supervisor),
+            // It ended, changed hands, or is protected by the system.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::WouldBlock
+                ) || error.raw_os_error() == Some(libc::ESRCH) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(found)
+}
+
+#[cfg(target_os = "macos")]
+fn supervisor(
+    pid: u32,
+    lease: &Metadata,
+    daemon: Option<u32>,
+) -> io::Result<Option<PinnedProcess>> {
+    // Darwin does not let a process rename itself; its first argument stays
+    // SUPERVISOR_NAME from exec on.
+    let is_supervisor = |pid| match crate::process::inspect::arguments(pid) {
+        Ok(arguments) => {
+            Ok(arguments.arguments.first().map(Vec::as_slice) == Some(SUPERVISOR_NAME.to_bytes()))
+        }
+        // Darwin answers EINVAL for zombies, exiting, and protected processes.
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::InvalidInput
+                    | io::ErrorKind::InvalidData
+            ) || error.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    };
+    if !is_supervisor(pid)? {
+        return Ok(None);
+    }
+    let pinned = PinnedProcess::open(pid)?;
+    let started_by_it = match daemon {
+        Some(daemon) => {
+            let kernel_pid = libc::pid_t::try_from(pid).map_err(io::Error::other)?;
+            let record = crate::process::table::record(kernel_pid)?;
+            if record.start != Some(pinned.started_ticks()) {
+                return Ok(None);
+            }
+            record.bsd.pbsi_ppid == daemon
+        }
+        None => false,
+    };
+    if !(started_by_it || pinned.holds_open(lease)?) {
+        return Ok(None);
+    }
+    // Re-verify the pinned process is still the supervisor before signalling it.
+    if !is_supervisor(pid)? || pinned.exited()? {
+        return Ok(None);
+    }
+    Ok(Some(pinned))
 }

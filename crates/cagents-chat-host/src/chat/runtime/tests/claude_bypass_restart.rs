@@ -41,6 +41,10 @@ fn launches(record: &Path) -> Vec<Vec<String>> {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "tests/fixtures/chat-composer-claude.sh requires bash 5+, which macOS does not ship by default"
+)]
 fn an_open_claude_chat_goes_on_in_a_process_launched_in_bypass() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();

@@ -643,6 +643,48 @@ impl Cagents {
         text
     }
 
+    /// Sends Stop to a live turn and takes back what was lined up behind it.
+    pub(super) fn interrupt_live_turn(&mut self, target: Target) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        runtime.interrupt_armed = None;
+        runtime.forget_late_stop();
+        // Before the turn has begun, Stop also takes back what was
+        // lined up behind it. The provider is still told to stop, so
+        // the turn ends as it begins.
+        let turn = runtime.snapshot.turn_generation;
+        let asked = runtime.next_command;
+        let written = (runtime.composer.text(), runtime.attachments.len());
+        let before = runtime.withdraw_before_turn();
+        let returned = written != (runtime.composer.text(), runtime.attachments.len());
+        // What is held from here on was written after this Stop.
+        runtime.release_followups(turn.wrapping_add(u64::from(before)));
+        // Nothing written before it starts by itself, so the rest of
+        // the queue comes back too. The provider hears of the Stop
+        // first, and starts nothing it still holds.
+        let stop = self.chat_send(target, Command::Interrupt, false);
+        let overdue = match self.chat_runtime_mut(target) {
+            Some(runtime) if runtime.next_command != asked => {
+                runtime.stop_pressed(turn.wrapping_add(u64::from(before)))
+            }
+            _ => Task::none(),
+        };
+        let back = self.take_back_queue(target);
+        if returned {
+            self.persist();
+        }
+        // The keyboard goes where the text went, as when the queue
+        // is taken back without a Stop.
+        let focus = if (returned || back.is_some()) && self.workspace.focused() == Some(target.card)
+        {
+            dictation::focus_composer(target)
+        } else {
+            Task::none()
+        };
+        Task::batch([stop, overdue, focus, back.unwrap_or_else(Task::none)])
+    }
+
     pub(super) fn handle_chat_action(&mut self, action: Action) -> Task<Message> {
         if let Some(target) = action.device_files_target() {
             if let Action::Attach(_) = action {
@@ -692,8 +734,12 @@ impl Cagents {
                     && !self.page_takes_while_connecting(target.card, &action)
                     && !(action.only_writes()
                         && self.chat_rejoins_quietly(target.card)
-                        && (!action.writes_draft() || !self.chat_composer_read_only(target.card))))
-                || self.waits_for_chat_return(target.card)
+                        && (!action.writes_draft() || !self.chat_composer_read_only(target.card)))
+                    && !(matches!(action, Action::Interrupt(_))
+                        && self.quiet_reconnect_takes_stop(target.card)))
+                || (self.waits_for_chat_return(target.card)
+                    && !(matches!(action, Action::Interrupt(_))
+                        && self.quiet_reconnect_takes_stop(target.card)))
                 || self
                     .card_state(target.card)
                     .is_none_or(|state| !state.existence.is_open()))
@@ -1092,6 +1138,9 @@ impl Cagents {
             Action::CancelQueued(target) => return self.cancel_queued(target),
             Action::RetryRefusedView(target) => return self.retry_refused_view_send(target),
             Action::Switch(card) => return self.handle_chat_switch(card),
+            Action::CodexEnded(card, terminal, result) => {
+                return self.codex_ended_for_chat(card, terminal, result);
+            }
             Action::RetainedCopyCommitted(card, result) => {
                 if let Err(error) = result {
                     self.status = Some(TransientNotice::failure(
@@ -1279,6 +1328,7 @@ impl Cagents {
             Action::Ready(target, ready) => {
                 let task = self.handle_chat_ready(target, ready);
                 self.end_unstarted_idle_resume(target);
+                self.advance_start_line();
                 return task;
             }
             Action::ChatCloseAccepted(target, handoff) => {
@@ -1607,7 +1657,7 @@ impl Cagents {
                     };
                     return self.start_chat(target.card, session, intent, None, false);
                 }
-                if !runtime.is_saved_history_snapshot(&snapshot) || snapshot.history_loading {
+                if !runtime.is_saved_history_snapshot(&snapshot) {
                     return Task::none();
                 }
                 // What the last press was told no longer answers this one.
@@ -1619,7 +1669,7 @@ impl Cagents {
                 // this action neither sends the draft nor creates a new chat.
                 if saved_reader {
                     // This local pane can leave history only through an
-                    // explicit Resume on its connected, settled reader.
+                    // explicit Resume on its connected reader.
                     if self.chat_awaiting_admission(target.card) || self.holds_reopen(target.card) {
                         return Task::none();
                     }
@@ -1649,8 +1699,7 @@ impl Cagents {
                 if self.blocked_details_source(card) == Some(&source)
                     && let Some(text) = self.blocked_details_text(card)
                 {
-                    text_copy::invalidate();
-                    return iced::clipboard::write(text.to_owned()).map(cosmic::Action::App);
+                    return copy_saying(text.to_owned(), "Copied details");
                 }
             }
             Action::UnnamedAgentRunning(card, source, running) => {
@@ -2477,7 +2526,7 @@ impl Cagents {
                 // Stop pressed again, as with Escape, while the first is on
                 // its way: the control says so, and so does the composer
                 // until that stop has gone.
-                if runtime.commands.stopping() {
+                if runtime.stopping() {
                     let provider = runtime.session.launch.provider.label();
                     runtime.note_while(
                         composer_note::Cause::Stopping,
@@ -2493,42 +2542,15 @@ impl Cagents {
                         Message::ChatUi(Action::DisarmInterrupt(target, at))
                     });
                 }
-                runtime.interrupt_armed = None;
-                runtime.forget_late_stop();
-                // Before the turn has begun, Stop also takes back what was
-                // lined up behind it. The provider is still told to stop, so
-                // the turn ends as it begins.
-                let turn = runtime.snapshot.turn_generation;
-                let asked = runtime.next_command;
-                let written = (runtime.composer.text(), runtime.attachments.len());
-                let before = runtime.withdraw_before_turn();
-                let returned = written != (runtime.composer.text(), runtime.attachments.len());
-                // What is held from here on was written after this Stop.
-                runtime.release_followups(turn.wrapping_add(u64::from(before)));
-                // Nothing written before it starts by itself, so the rest of
-                // the queue comes back too. The provider hears of the Stop
-                // first, and starts nothing it still holds.
-                let stop = self.chat_send(target, Command::Interrupt, false);
-                let overdue = match self.chat_runtime_mut(target) {
-                    Some(runtime) if runtime.next_command != asked => {
-                        runtime.stop_pressed(turn.wrapping_add(u64::from(before)))
+                if runtime.reconnects_quietly() {
+                    runtime.interrupt_armed = None;
+                    runtime.forget_late_stop();
+                    if !runtime.turn_under_way() {
+                        return Task::none();
                     }
-                    _ => Task::none(),
-                };
-                let back = self.take_back_queue(target);
-                if returned {
-                    self.persist();
+                    return self.stop_once_returned(target, Instant::now());
                 }
-                // The keyboard goes where the text went, as when the queue
-                // is taken back without a Stop.
-                let focus = if (returned || back.is_some())
-                    && self.workspace.focused() == Some(target.card)
-                {
-                    dictation::focus_composer(target)
-                } else {
-                    Task::none()
-                };
-                return Task::batch([stop, overdue, focus, back.unwrap_or_else(Task::none)]);
+                return self.interrupt_live_turn(target);
             }
             Action::SendQueuedNow(target) => {
                 if let Some(runtime) = self.chat_runtime(target) {
@@ -2641,8 +2663,8 @@ impl Cagents {
                     }
                 }
             }
-            Action::OpenEdit(target, key, item, _card) => {
-                return self.open_edit_in_editor_pane(target, key, item);
+            Action::OpenEdit(target, key, item, control) => {
+                return self.open_edit_in_editor_pane(target, key, item, control);
             }
             Action::ReviewTurnEdits(target) => {
                 if !matches!(self.cards.get(&target.card), Some(CardRuntime::Chat(runtime)) if runtime.target == target)
@@ -3204,6 +3226,7 @@ impl Cagents {
                         self.resume_history_navigation(target),
                     ]);
                 }
+                let starting = self.chat_start_pending(target.card);
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return remember;
                 };
@@ -3427,7 +3450,7 @@ impl Cagents {
                             && runtime.snapshot.history.unfetched.unwrap_or(0) > 0;
                         let failed_provider_seek = pending.seeks()
                             && runtime.deferred_page == Some(HistoryNavigation::ContinueSeek);
-                        if failed_earlier_page || failed_provider_seek {
+                        if !starting && (failed_earlier_page || failed_provider_seek) {
                             runtime.earlier_page_failed = Some(error.clone());
                         }
                         let reading = pending.page.is_some() || pending.seeks();
@@ -3479,12 +3502,14 @@ impl Cagents {
                         } else if reading && chat::failure::history_not_kept(&error) {
                             let said_in_place = runtime.history_kept_back().is_some()
                                 && runtime.failed_history_seek().is_some();
-                            if asked && !unasked && !said_in_place {
+                            if asked && !unasked && !said_in_place && !starting {
                                 runtime.note_attempt(error);
                             }
                         // A page that didn't come leaves a chat as
-                        // unconnected as it was, for the reason it was.
-                        } else if !(unasked || reading && runtime.disconnected) {
+                        // unconnected as it was, for the reason it was, and
+                        // one cut short by a new start is superseded by it.
+                        } else if !(unasked || reading && (runtime.disconnected || starting)) {
+                            runtime.commands.failed_with(&pending, &error);
                             if Runtime::access_failure_kind(provider, &error).is_some() {
                                 runtime.followups_go = None;
                             }
@@ -3683,8 +3708,8 @@ impl Cagents {
                 if let Some(runtime) = self.chat_runtime_mut(target)
                     && let Some(text) = runtime.failure_details(&key)
                 {
-                    text_copy::invalidate();
-                    return iced::clipboard::write(text).map(cosmic::Action::App);
+                    let key = text_copy::CopyKey::Failure(key);
+                    return text_copy::write_told(text_copy::Intent::begin(), target, key, text);
                 }
             }
             Action::FailureCopied(target, key, request, result) => {
@@ -3975,6 +4000,7 @@ impl Cagents {
             Action::OpenChangedFile(target, path) => {
                 return self.chat_open_changed_file(target, path);
             }
+            Action::OpenHeldEdit => return self.open_held_edit(),
             Action::ChangedFileResolved(target, id, reported, result) => {
                 return self.chat_changed_file_resolved(target, id, reported, result);
             }
@@ -4155,7 +4181,9 @@ impl Cagents {
                 }
             },
             // The newer copy says what became of it.
-            Action::ImageWritten(intent, _) | Action::TextWritten(intent, ..)
+            Action::ImageWritten(intent, _)
+            | Action::TextWritten(intent, ..)
+            | Action::CopySaid(intent, ..)
                 if !intent.is_current() => {}
             Action::ImageWritten(_, result) => {
                 let notice = match result {
@@ -4170,9 +4198,15 @@ impl Cagents {
                     return runtime.tell_copy(key, None);
                 }
             }
+            Action::CopySaid(_, copied, Ok(())) => {
+                self.status = Some(
+                    TransientNotice::success(Raised::Asked, copied)
+                        .with_key(NoticeKey::ClipboardWrite),
+                );
+            }
             // A notice waits for a reader who is in another window; what a
             // copy control says soon goes.
-            Action::TextWritten(.., Err(error)) => {
+            Action::TextWritten(.., Err(error)) | Action::CopySaid(.., Err(error)) => {
                 self.status = Some(
                     TransientNotice::error(Raised::Asked, not_copied("text", error))
                         .with_key(NoticeKey::ClipboardWrite),

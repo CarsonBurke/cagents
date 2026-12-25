@@ -732,6 +732,7 @@ mod tests {
             id: String::new(),
             token: String::new(),
             quick: Vec::new(),
+            asked_at_ms: None,
         };
         let whole = RequestSummary {
             id: "call-1".into(),

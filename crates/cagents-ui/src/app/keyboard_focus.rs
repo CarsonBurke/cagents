@@ -28,7 +28,8 @@ pub(super) struct State {
     /// last clicked or typed in before it; see [`Cagents::placement_anchor`].
     pub(super) hover_focus: Option<HoverFocus>,
     /// The comparison last opened from the source control panel with the
-    /// keyboard; see [`Cagents::return_to_review_row`].
+    /// keyboard, or from an edit card in a chat; see
+    /// [`Cagents::return_to_review_row`].
     pub(super) reviewed: Option<Reviewed>,
     /// The agent panes last in front, the latest first: the status bar goes
     /// on naming the account of the last one while a file or a page is; see
@@ -40,6 +41,9 @@ pub(super) struct State {
     /// The pane whose commit box takes the keyboard once its changes are
     /// read, and since when; see [`Cagents::commit_box_due`].
     pub(super) commit_box: Option<(CardId, Instant)>,
+    /// The edited file opened once its worktree's changes are read; see
+    /// [`Cagents::held_edit_due`].
+    pub(super) held_edit: Option<chat_ui::HeldEdit>,
     /// The pane in front when the palette or a rename opened over the window;
     /// see [`Cagents::leave_window_overlay`].
     overlay_pane: Option<CardId>,
@@ -248,13 +252,26 @@ struct HandOvers {
     tasks: VecDeque<iced::task::Handle>,
 }
 
-/// A file's comparison and the pane whose inspector it was opened from. It
-/// says nothing about the pane once that shows something else.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A file's comparison and the pane whose inspector or transcript it was
+/// opened from. It says nothing about the pane once that shows something else.
 pub(super) struct Reviewed {
     pub(super) card: CardId,
-    pub(super) path: RepoPath,
+    /// The file it was opened for and those stepped to from it, the last one
+    /// last: going back shows any of them again.
+    pub(super) paths: Vec<RepoPath>,
     pub(super) opener: CardId,
+    /// The edit card in the chat `opener` it was opened from.
+    pub(super) edit: Option<ReviewedEdit>,
+}
+
+/// The edit card a comparison was opened from.
+pub(super) struct ReviewedEdit {
+    /// The card's file, which stepping to other files leaves behind.
+    pub(super) path: RepoPath,
+    pub(super) opened: chat_ui::OpenedEdit,
+    /// How many places the pane had to go back to when its reader stepped on
+    /// from that file. With more, they have come to it again since.
+    pub(super) places: Option<usize>,
 }
 
 impl State {

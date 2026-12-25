@@ -311,7 +311,8 @@ def read_pr(repository, number):
     if pr.get("state") != "open":
         raise Stop(REFUSED, f"#{number} is {pr.get('state')}")
     if pr.get("draft"):
-        raise Stop(REFUSED, f"#{number} is a draft")
+        raise Stop(REFUSED, f"#{number} is a draft. Unless you made it one, read its newest "
+                   "comments before marking it ready: they can say what it waits for")
     head_repo = (pr["head"].get("repo") or {}).get("full_name", "")
     if head_repo.lower() != pr["base"]["repo"]["full_name"].lower():
         raise Stop(REFUSED, f"#{number} comes from another repository ({head_repo or 'deleted'})")

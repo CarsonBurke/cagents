@@ -38,6 +38,7 @@ pub struct TextInput<'a, Message> {
 struct Combobox {
     listbox: Id,
     active: Option<Id>,
+    expanded: bool,
 }
 
 struct State {
@@ -100,7 +101,22 @@ impl<'a, Message: Clone + 'static> TextInput<'a, Message> {
     /// highlighted result's control, so a screen reader announces each
     /// result the highlight moves to. See [`super::listbox`].
     pub fn combobox(mut self, listbox: Id, active: Option<Id>) -> Self {
-        self.combobox = Some(Combobox { listbox, active });
+        self.combobox = Some(Combobox {
+            listbox,
+            active,
+            expanded: true,
+        });
+        self
+    }
+    /// Like [`Self::combobox`], for an editable combo box whose popup list can
+    /// be collapsed or expanded: announces `expanded` on the combo box node,
+    /// and names `listbox` and `active` while `expanded` is true.
+    pub fn combobox_expanded(mut self, listbox: Id, active: Option<Id>, expanded: bool) -> Self {
+        self.combobox = Some(Combobox {
+            listbox,
+            active,
+            expanded,
+        });
         self
     }
     pub fn name(mut self, name: impl Into<Cow<'a, str>>) -> Self {
@@ -409,11 +425,18 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextInput<'_
         } else {
             Role::TextInput
         });
-        if let Some(Combobox { listbox, active }) = &self.combobox {
-            node.set_expanded(true);
-            node.set_controls(vec![A11yId::from(listbox.clone()).into()]);
-            if let Some(active) = active {
-                node.set_active_descendant(A11yId::from(active.clone()).into());
+        if let Some(Combobox {
+            listbox,
+            active,
+            expanded,
+        }) = &self.combobox
+        {
+            node.set_expanded(*expanded);
+            if *expanded {
+                node.set_controls(vec![A11yId::from(listbox.clone()).into()]);
+                if let Some(active) = active {
+                    node.set_active_descendant(A11yId::from(active.clone()).into());
+                }
             }
         }
         node.set_label(self.name.as_ref());
@@ -2129,5 +2152,67 @@ mod tests {
 
         assert_eq!(value, "oldabc");
         assert_eq!(submitted.as_deref(), Some("oldabc"));
+    }
+
+    #[test]
+    fn combobox_expanded_announces_collapsed_and_expanded_states() {
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let list = Id::new("combo.list");
+        let active = Id::new("combo.opt");
+        let list_node_id: NodeId = A11yId::from(list.clone()).into();
+        let active_node_id: NodeId = A11yId::from(active.clone()).into();
+        let read_combo = |field: TextInput<'_, String>| {
+            let mut field = field;
+            let mut tree = Tree::new(&field as &dyn Widget<String, Theme, Renderer>);
+            let node = field.layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, FIELD),
+            );
+            let a11y = field.a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+            a11y.root()
+                .iter()
+                .chain(a11y.children())
+                .find(|entry| entry.node().role() == Role::EditableComboBox)
+                .expect("editable combobox node")
+                .node()
+                .clone()
+        };
+
+        let collapsed = read_combo(
+            TextInput::new("Font", "Fira Code")
+                .on_input(|v| v)
+                .combobox_expanded(list.clone(), Some(active.clone()), false),
+        );
+        assert_eq!(collapsed.is_expanded(), Some(false));
+        assert!(collapsed.controls().is_empty());
+        assert_eq!(collapsed.active_descendant(), None);
+
+        let expanded = read_combo(
+            TextInput::new("Font", "Fira Code")
+                .on_input(|v| v)
+                .combobox_expanded(list.clone(), Some(active.clone()), true),
+        );
+        assert_eq!(expanded.is_expanded(), Some(true));
+        assert_eq!(expanded.controls(), [list_node_id].as_slice());
+        assert_eq!(expanded.active_descendant(), Some(active_node_id));
+
+        let expanded_none = read_combo(
+            TextInput::new("Font", "Fira Code")
+                .on_input(|v| v)
+                .combobox_expanded(list.clone(), None, true),
+        );
+        assert_eq!(expanded_none.is_expanded(), Some(true));
+        assert_eq!(expanded_none.controls(), [list_node_id].as_slice());
+        assert_eq!(expanded_none.active_descendant(), None);
+
+        let default_open = read_combo(
+            TextInput::new("Font", "Fira Code")
+                .on_input(|v| v)
+                .combobox(list, Some(active)),
+        );
+        assert_eq!(default_open.is_expanded(), Some(true));
+        assert_eq!(default_open.controls(), [list_node_id].as_slice());
+        assert_eq!(default_open.active_descendant(), Some(active_node_id));
     }
 }

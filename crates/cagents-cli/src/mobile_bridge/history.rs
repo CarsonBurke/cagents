@@ -157,7 +157,9 @@ fn checkouts(model: &WorkspaceModel, project: Option<&str>) -> Result<Vec<Checko
 fn elsewhere(model: &WorkspaceModel, searched: &[Checkout]) -> Vec<PathBuf> {
     let closed = model.closed_projects.iter().map(|repository| {
         // Closing a project forgets its kind.
-        let git = repository.ends_with(".git") || repository.join("HEAD").is_file();
+        let git = repository.ends_with(".git")
+            || repository.join("HEAD").is_file()
+            || cagents::project_location::own_git_directory(repository).is_some();
         ModelProject {
             repository: repository.clone(),
             name: String::new(),

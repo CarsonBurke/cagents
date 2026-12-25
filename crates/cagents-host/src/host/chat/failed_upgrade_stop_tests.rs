@@ -13,6 +13,11 @@ fn failed_upgrade_stop_requires_its_listener_to_be_unserved() {
     )) {
         return;
     }
+    // Darwin's usual per-user TMPDIR can exceed the Codex listener's address
+    // limit before the allocation identifier and socket name are appended.
+    #[cfg(target_os = "macos")]
+    let root = tempfile::tempdir_in("/private/var/tmp").unwrap();
+    #[cfg(not(target_os = "macos"))]
     let root = tempfile::tempdir().unwrap();
     let proof = HostSessionProof {
         host_session_id: HostSessionId::new("failed-upgrade-stop"),

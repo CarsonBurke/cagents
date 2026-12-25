@@ -51,7 +51,8 @@ mod terms;
 pub use confirmed::ThreadPolicy;
 #[cfg(test)]
 pub(crate) use resume_settings::answer_until_resume;
-pub use resume_settings::{RecordedMode, recorded_mode, unrecorded_since};
+pub use resume_settings::may_lose_denied_paths;
+pub(super) use resume_settings::{recorded_mode, unrecorded_since};
 
 /// The Codex configuration key for a thread's reasoning effort. A launch
 /// recipe names it as `--config model_reasoning_effort=<effort>`, the way the
@@ -560,8 +561,10 @@ fn require_owned_listener_path(socket: &std::path::Path) -> Result<(), super::Se
 
 /// Only authenticated holder recovery supplies this identity. The runtime
 /// additionally verifies the exact retained app-server peer before initialize.
+/// `project` is what the conversation's project holds it to, if to anything.
 pub fn create_restored_for_start(
     recovery: &crate::chat::native_holder::Recovery,
+    project: Option<crate::project_trust::CodexTrust>,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
     let confirmed = recovery
         .server_identity
@@ -570,7 +573,11 @@ pub fn create_restored_for_start(
     if recovery.server_process.is_none() {
         return Err("Missing retained app-server process identity".into());
     }
-    create_inner(&recovery.source.launch, None, Some(confirmed), None)
+    let (spec, mut adapter) = create_inner(&recovery.source.launch, None, Some(confirmed), None)?;
+    if let Some(project) = project {
+        adapter.trust_project(project);
+    }
+    Ok((spec, adapter))
 }
 
 fn create_inner(
@@ -732,10 +739,13 @@ fn create_inner(
                 socket.display()
             )));
         }
-        // Linux sun_path is 108 bytes. The symlink resolves to this exact
-        // verified socket, not a discovered/newest daemon or a different
-        // CODEX_HOME.
-        let connect_socket = if socket.as_os_str().as_encoded_bytes().len() >= 108 {
+        // Unix `sockaddr_un::sun_path` holds `OWNED_LISTENER_PATH_CAPACITY`
+        // bytes including the trailing NUL (108 on Linux, 104 on macOS). The
+        // symlink resolves to this exact verified socket, not a
+        // discovered/newest daemon or a different CODEX_HOME.
+        let connect_socket = if socket.as_os_str().as_encoded_bytes().len()
+            >= OWNED_LISTENER_PATH_CAPACITY
+        {
             let directory = PathBuf::from("/tmp")
                 .join(format!("cagents-codex-{}", uuid::Uuid::new_v4().simple()));
             std::fs::DirBuilder::new()
@@ -848,6 +858,7 @@ fn create_inner(
             turn_pricing: Default::default(),
             history_turn: None,
             held_stop: HeldStop::None,
+            interrupted: InterruptedTurn::None,
             stopped: None,
             turn_boundary: NamedTurnBoundary::default(),
             notification_revision: 0,
@@ -1033,6 +1044,16 @@ fn side_prompt(question: &chat::SideQuestion) -> String {
 /// The JSON-RPC error code of an app-server too busy to take a request now,
 /// which asks to be retried later.
 const SERVER_OVERLOADED: i64 = -32001;
+
+/// The turn an interrupt was for, by the ID Codex gave it.
+#[derive(Default, PartialEq, Eq)]
+enum InterruptedTurn {
+    /// No interrupt was sent, or its turn has no name yet.
+    #[default]
+    None,
+    Named(String),
+    Ended,
+}
 
 /// A stop, which leaves the queue for the reader. Codex starts nothing from it
 /// after an interrupted turn, not even a message added since, until asked for
@@ -1835,6 +1856,8 @@ struct Codex {
     /// A stop asked for while this thread's `turn/start` was unanswered,
     /// sent as `turn/interrupt` once the turn's ID is known.
     held_stop: HeldStop,
+    /// The turn the last interrupt was for.
+    interrupted: InterruptedTurn,
     /// The stop of the running turn, or of the last, until another starts.
     stopped: Option<Stopped>,
     /// Exact live notice authority. Scalar status and paged history must not
@@ -2199,6 +2222,8 @@ impl Codex {
                 if self.model_turn.as_deref() == Some(turn) {
                     self.model_turn_settled = true;
                 }
+                self.named_turn.take_if(|(named, _)| named == turn);
+                self.submissions.take_awaited_start(turn);
                 self.turn_diffs.remove(turn);
                 if kind == Some("systemError") {
                     // Codex says this before it completes the turn as failed.
@@ -2294,6 +2319,14 @@ fn thread_name(value: &Value) -> Option<String> {
         .as_str()
         .filter(|name| !name.trim().is_empty())
         .map(str::to_owned)
+}
+/// The service tier Codex names. It takes `fast`, but gives it back as
+/// `priority`, and lists a model's by that ID too.
+fn service_tier(value: &Value) -> Option<String> {
+    value.as_str().map(|tier| match tier {
+        "priority" => "fast".into(),
+        tier => tier.into(),
+    })
 }
 /// The thread that spawned a subagent's thread, as its metadata names it.
 fn parent_thread(metadata: &Value) -> Option<&str> {

@@ -631,6 +631,26 @@ pub(in crate::host) fn reconcile_startup_cleanup(
     Ok(outcome)
 }
 
+/// Ends the helper of a start that failed before its installation, so that the
+/// conversation can be started again. One that isn't proved to have ended keeps
+/// its registration, for the next start or a close to settle. The daemon's exit
+/// settles its own.
+pub(in crate::host::chat) fn end_uninstalled_startup(
+    host: &SharedHost,
+    source: &Session,
+    context: &Arc<chat::protocol::ExecutionContext>,
+) {
+    if context.startup_cancel_requested() {
+        return;
+    }
+    match prove_startup_cleanup(host, context) {
+        Ok(_) => forget_startup(host, source, context),
+        Err(error) => {
+            tracing::warn!(chat = %source.id, %error, "The helper of a failed start was not released");
+        }
+    }
+}
+
 pub(super) fn installed_source_for_exit(
     host: &SharedHost,
     startup: &Startup,
