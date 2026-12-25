@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 27;
+pub const PROTOCOL_VERSION: u32 = 28;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -1210,6 +1210,9 @@ pub enum Event {
         pane: Option<PaneId>,
         message: String,
     },
+    /// Sent instead of [`Event::Ready`], before the host exits: another host
+    /// runs with this one's profile, which Chromium allows only one process.
+    ProfileInUse,
     /// The answer to [`Request::Snapshot`] `job`.
     Snapshot {
         job: u64,
@@ -1499,6 +1502,7 @@ impl Event {
             | Self::FrameMode { .. }
             | Self::FrameCheck { .. }
             | Self::Pong { .. }
+            | Self::ProfileInUse
             | Self::Snapshot { .. }
             | Self::CookiesImported { .. }
             | Self::OfferImport { .. }

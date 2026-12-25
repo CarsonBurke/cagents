@@ -50,6 +50,8 @@ pub struct Host {
     channel: Channel,
     child: Child,
     profile: PathBuf,
+    /// Whether the profile goes with this host rather than with another.
+    owns_profile: bool,
 }
 
 /// The pane [`Host::open`] opens.
@@ -62,6 +64,17 @@ impl Host {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&profile);
+        let host = Self::launch(profile, true);
+        host.until(|event| matches!(event, Event::Ready { .. }).then_some(()));
+        host
+    }
+
+    /// Starts another host with this one's profile, as another window does.
+    pub fn start_beside(&self) -> Self {
+        Self::launch(self.profile.clone(), false)
+    }
+
+    fn launch(profile: PathBuf, owns_profile: bool) -> Self {
         let (ours, theirs) = Channel::pair().unwrap();
         let theirs = transport::above_stdio(theirs.into()).unwrap();
         let number = theirs.as_raw_fd();
@@ -92,12 +105,12 @@ impl Host {
             channel: ours,
             child,
             profile,
+            owns_profile,
         };
         host.send(Request::Hello {
             protocol: wire::PROTOCOL_VERSION,
             display: None,
         });
-        host.until(|event| matches!(event, Event::Ready { .. }).then_some(()));
         host
     }
 
@@ -175,6 +188,8 @@ impl Drop for Host {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.profile);
+        if self.owns_profile {
+            let _ = std::fs::remove_dir_all(&self.profile);
+        }
     }
 }

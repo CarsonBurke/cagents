@@ -120,7 +120,11 @@ Chromium's subprocesses.
   `CAGENTS_BROWSER_SANDBOX=off` turns the pane host's sandbox off, for tests
   and native evidence of that notice.
 - Each cagents instance has its own CEF profile, `browser-cef` in its data
-  directory.
+  directory. Chromium runs one process per profile, and every window of an
+  instance starts a host of its own, so only the first window to show a page
+  can show pages. A host started later says that the profile is in use
+  (`Event::ProfileInUse`) and exits. Its window's panes keep their pages and
+  offer the system browser, and Retry once the other window is closed.
 - Chromium encrypts the profile's cookies with a key it keeps in the
   desktop keyring when the host names one (#7813). Before CEF starts, the
   host asks the session bus, within two seconds and without asking anything

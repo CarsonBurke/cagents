@@ -389,11 +389,16 @@ impl Card {
     }
 
     fn fault(&mut self, reason: String) {
-        let _ = self.loading.closed();
-        self.events.semantic(BrowserEvent::Crashed {
+        self.ended(BrowserEvent::Crashed {
             reason,
             backtrace: None,
         });
+    }
+
+    /// Its browser is gone, for the reason `event` gives.
+    fn ended(&mut self, event: BrowserEvent) {
+        let _ = self.loading.closed();
+        self.events.semantic(event);
         self.mailbox.mark_engine_gone();
         self.closed = true;
     }
@@ -1920,6 +1925,14 @@ impl Client {
 
     /// Every open pane fails; the next one to open starts a new host.
     fn host_gone(&mut self, reason: String) {
+        self.host_ended(&BrowserEvent::Crashed {
+            reason,
+            backtrace: None,
+        });
+    }
+
+    /// As [`Self::host_gone`], each pane saying `event`.
+    fn host_ended(&mut self, event: &BrowserEvent) {
         if let Some(mut host) = self.host.take() {
             host.kill();
         }
@@ -1932,10 +1945,12 @@ impl Client {
         self.reported = Arc::default();
         self.set_connected(HashSet::new());
         if let Some(import) = self.import.take() {
-            let _ = import.result.send(Err(
+            let _ = import.result.send(Err(if matches!(event, BrowserEvent::InUse) {
+                "Another cagents window is showing web pages, so sign-ins can't be imported from this one. Import them there, or close that window and retry."
+            } else {
                 "The in-app browser stopped during the import. Some cookies may not have been saved; retry it."
-                    .into(),
-            ));
+            }
+            .into()));
         }
         self.windows.clear();
         self.all_downloads_lost(DOWNLOAD_HOST_GONE);
@@ -1944,7 +1959,7 @@ impl Client {
             if card.pane.take().is_some() {
                 card.surface = None;
                 card.pdf_fetch_lost(DOWNLOAD_HOST_GONE);
-                card.fault(reason.clone());
+                card.ended(event.clone());
             }
         }
     }
@@ -2096,6 +2111,10 @@ impl Client {
                 }
                 self.downloads_lost_for_pane(*pane, DOWNLOAD_PAGE_STOPPED);
                 self.fail_pending_retries_for_pane(*pane);
+                return;
+            }
+            Event::ProfileInUse => {
+                self.host_ended(&BrowserEvent::InUse);
                 return;
             }
             Event::Failed {
@@ -3828,6 +3847,28 @@ mod tests {
         assert_eq!(
             reason.as_deref(),
             Some("The browser couldn't start: the profile is in use")
+        );
+    }
+
+    #[test]
+    fn a_pane_says_that_another_window_has_the_browser() {
+        let (mut client, _teardown) = test_client_with_card(PaneId(1), true);
+        let (mut host, _peer) = host::Host::fixture();
+        host.ready = false;
+        client.host = Some(host);
+        client.host_event(Event::ProfileInUse, Vec::new());
+        assert!(client.host.is_none());
+        let said: Vec<_> = std::iter::from_fn(|| client.cards[0].events.try_recv().ok()).collect();
+        assert!(
+            said.iter()
+                .any(|event| matches!(event, BrowserEvent::InUse)),
+            "{said:?}"
+        );
+        assert!(
+            !said
+                .iter()
+                .any(|event| matches!(event, BrowserEvent::Crashed { .. })),
+            "{said:?}"
         );
     }
 
