@@ -104,6 +104,8 @@ pub(super) struct State {
     step: u64,
     /// How often in a row something was in the way.
     looks: u32,
+    /// What the host calls the program asked for last.
+    ask: u64,
     host: Option<Host>,
     watcher: Option<Speaker>,
     /// The program before, while it lives.
@@ -124,6 +126,7 @@ impl Default for State {
             stage: Stage::default(),
             step: 0,
             looks: 0,
+            ask: 0,
             host: None,
             watcher: None,
             before: None,
@@ -225,9 +228,11 @@ impl State {
     fn ask(&mut self, wanted: follow::Wanted, turn: Arc<follow::Turn>) -> std::io::Result<()> {
         let window = self.window();
         let next = take_over::successor(wanted.program, &self.me);
+        self.ask += 1;
+        let ask = Some(self.ask);
         let host = self.host()?;
         host.say(window)?;
-        host.say(Word::Replace(next))?;
+        host.say(Word::Replace(next, ask))?;
         self.enter(Stage::Asked(turn));
         Ok(())
     }
@@ -499,20 +504,26 @@ impl Cagents {
 
     fn host_said(&mut self, word: Option<Word>) -> Task<Message> {
         let succession = &mut self.succession;
+        if let Some(Word::LetGo(Some(ask)) | Word::Stay(Some(ask))) = word
+            && ask != succession.ask
+        {
+            // About a program this window has taken back its wish for.
+            return Task::none();
+        }
         match (&succession.stage, word) {
-            (Stage::Asked(_), Some(Word::LetGo)) => return self.let_go(),
+            (Stage::Asked(_), Some(Word::LetGo(_))) => return self.let_go(),
             // It hasn't heard yet that nobody wants it any more. Saying
             // nothing, this program would be ended as one that hangs.
-            (Stage::Settled | Stage::Queued, Some(Word::LetGo)) => {
+            (Stage::Settled | Stage::Queued, Some(Word::LetGo(_))) => {
                 succession.tell_host(Word::Withdraw);
             }
             (Stage::Leaving { answer, .. }, Some(Word::End)) => {
                 let _ = answer.send(Answer::End);
             }
-            (Stage::Leaving { answer, .. }, Some(Word::Stay)) => {
+            (Stage::Leaving { answer, .. }, Some(Word::Stay(_))) => {
                 let _ = answer.send(Answer::Stay);
             }
-            (Stage::Asked(_), Some(Word::Stay)) => self.successor_failed(),
+            (Stage::Asked(_), Some(Word::Stay(_))) => self.successor_failed(),
             (_, Some(Word::End)) => return self.commit_application_exit(None),
             (_, Some(Word::Leave)) => return self.update(Message::TerminationRequested),
             (_, Some(Word::Failed(why))) => {

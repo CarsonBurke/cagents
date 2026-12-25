@@ -65,6 +65,11 @@ pub struct Window {
     pub follows: Option<u32>,
 }
 
+/// What a window calls one of its wishes for another program. The host repeats
+/// it in what it says of that wish, so that the window can tell an answer to
+/// one it has taken back since. Nothing from an end that doesn't number them.
+pub type Ask = Option<u64>;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Word {
     /// A window: it has the lease, and what a host needs to start it again.
@@ -72,8 +77,8 @@ pub enum Word {
     Window(Window),
     /// A window: what I close now is meant. An end without it is a crash.
     Closing,
-    /// A window: start this beside me.
-    Replace(Program),
+    /// A window: start this beside me, instead of what I asked for before.
+    Replace(Program, Ask),
     /// A window: end the one I asked for.
     Withdraw,
     /// The new program: everything is prepared, give me the window.
@@ -84,7 +89,7 @@ pub enum Word {
     Show,
     /// To the old program: finish your saves and release what only one program
     /// can hold.
-    LetGo,
+    LetGo(Ask),
     /// The old program: released.
     Gone(Facts),
     /// To the new program: the window is yours, and this is what the old one
@@ -93,7 +98,7 @@ pub enum Word {
     /// To either: the window is no longer yours, end at once.
     End,
     /// To the old program: the new one failed, take everything back.
-    Stay,
+    Stay(Ask),
     /// To either: close as the person would, the session or somebody ends the
     /// window.
     Leave,
@@ -104,6 +109,8 @@ pub enum Word {
 /// How many descriptors come with a line. Where in the stream they arrive
 /// differs between systems, but not their order.
 const DESCRIPTORS: &str = "descriptors";
+/// The [`Ask`] a line is about.
+const ASK: &str = "ask";
 
 impl Word {
     /// The name this word travels under, and what goes with it.
@@ -111,36 +118,36 @@ impl Word {
         Ok(match self {
             Self::Window(window) => ("window", serde_json::to_value(window)?),
             Self::Closing => ("closing", true.into()),
-            Self::Replace(program) => ("replace", serde_json::to_value(program)?),
+            Self::Replace(program, _) => ("replace", serde_json::to_value(program)?),
             Self::Withdraw => ("withdraw", true.into()),
             Self::Ready => ("ready", true.into()),
             Self::Cant(why) => ("cant", why.into()),
             Self::Show => ("show", true.into()),
-            Self::LetGo => ("let_go", true.into()),
+            Self::LetGo(_) => ("let_go", true.into()),
             Self::Gone(facts) => ("gone", facts.into()),
             Self::Yours(facts) => ("yours", facts.into()),
             Self::End => ("end", true.into()),
-            Self::Stay => ("stay", true.into()),
+            Self::Stay(_) => ("stay", true.into()),
             Self::Leave => ("leave", true.into()),
             Self::Failed(why) => ("failed", why.into()),
         })
     }
 
     /// [`Self::written`] read again, unless this version doesn't know it.
-    fn read(name: &str, value: Value) -> Option<Self> {
+    fn read(name: &str, value: Value, ask: Ask) -> Option<Self> {
         Some(match (name, value) {
             ("window", window) => Self::Window(serde_json::from_value(window).ok()?),
             ("closing", Value::Bool(true)) => Self::Closing,
-            ("replace", program) => Self::Replace(serde_json::from_value(program).ok()?),
+            ("replace", program) => Self::Replace(serde_json::from_value(program).ok()?, ask),
             ("withdraw", Value::Bool(true)) => Self::Withdraw,
             ("ready", Value::Bool(true)) => Self::Ready,
             ("cant", Value::String(why)) => Self::Cant(why),
             ("show", Value::Bool(true)) => Self::Show,
-            ("let_go", Value::Bool(true)) => Self::LetGo,
+            ("let_go", Value::Bool(true)) => Self::LetGo(ask),
             ("gone", Value::Object(facts)) => Self::Gone(facts),
             ("yours", Value::Object(facts)) => Self::Yours(facts),
             ("end", Value::Bool(true)) => Self::End,
-            ("stay", Value::Bool(true)) => Self::Stay,
+            ("stay", Value::Bool(true)) => Self::Stay(ask),
             ("leave", Value::Bool(true)) => Self::Leave,
             ("failed", Value::String(why)) => Self::Failed(why),
             _ => return None,
@@ -148,9 +155,16 @@ impl Word {
     }
 
     fn line(self, descriptors: usize) -> serde_json::Result<Vec<u8>> {
+        let ask = match self {
+            Self::Replace(_, ask) | Self::LetGo(ask) | Self::Stay(ask) => ask,
+            _ => None,
+        };
         let (name, value) = self.written()?;
         let mut line = Facts::new();
         line.insert(name.to_owned(), value);
+        if let Some(ask) = ask {
+            line.insert(ASK.to_owned(), ask.into());
+        }
         if descriptors > 0 {
             line.insert(DESCRIPTORS.to_owned(), descriptors.into());
         }
@@ -309,9 +323,10 @@ impl Listener {
                 .unwrap_or(0)
                 .min(self.descriptors.len());
             let descriptors = self.descriptors.drain(..count).collect();
+            let ask = line.remove(ASK).and_then(|ask| ask.as_u64());
             let word = line
                 .into_iter()
-                .find_map(|(name, value)| Word::read(&name, value));
+                .find_map(|(name, value)| Word::read(&name, value, ask));
             if let Some(word) = word {
                 return Some((word, descriptors));
             }
@@ -481,20 +496,23 @@ mod tests {
                 follows: Some(41),
             }),
             Word::Closing,
-            Word::Replace(Program {
-                program: "/versions/2/bin/cagents-ui".into(),
-                arguments: vec!["--window".into(), "primary".into(), "--take-over".into()],
-            }),
+            Word::Replace(
+                Program {
+                    program: "/versions/2/bin/cagents-ui".into(),
+                    arguments: vec!["--window".into(), "primary".into(), "--take-over".into()],
+                },
+                None,
+            ),
             Word::Withdraw,
             Word::Ready,
             Word::Cant("The settings can't be read".into()),
             Word::Show,
-            Word::LetGo,
+            Word::LetGo(None),
             Word::Gone(facts.clone()),
             Word::Yours(facts),
             Word::Yours(Facts::new()),
             Word::End,
-            Word::Stay,
+            Word::Stay(None),
             Word::Leave,
             Word::Failed("No more memory".into()),
         ];
@@ -540,20 +558,35 @@ mod tests {
             (r#"{"closing":true}"#, Word::Closing),
             (
                 r#"{"replace":{"program":"/t/bin/cagents-ui","arguments":["--take-over"]}}"#,
-                Word::Replace(Program {
-                    program: "/t/bin/cagents-ui".into(),
-                    arguments: vec!["--take-over".into()],
-                }),
+                Word::Replace(
+                    Program {
+                        program: "/t/bin/cagents-ui".into(),
+                        arguments: vec!["--take-over".into()],
+                    },
+                    None,
+                ),
             ),
             (r#"{"withdraw":true}"#, Word::Withdraw),
             (r#"{"ready":true}"#, Word::Ready),
             (r#"{"cant":"No"}"#, Word::Cant("No".into())),
             (r#"{"show":true}"#, Word::Show),
-            (r#"{"let_go":true}"#, Word::LetGo),
+            (r#"{"let_go":true}"#, Word::LetGo(None)),
             (r#"{"gone":{}}"#, Word::Gone(Facts::new())),
             (r#"{"yours":{}}"#, Word::Yours(Facts::new())),
             (r#"{"end":true}"#, Word::End),
-            (r#"{"stay":true}"#, Word::Stay),
+            (r#"{"stay":true}"#, Word::Stay(None)),
+            (
+                r#"{"replace":{"program":"/t/bin/cagents-ui","arguments":[]},"ask":3}"#,
+                Word::Replace(
+                    Program {
+                        program: "/t/bin/cagents-ui".into(),
+                        arguments: Vec::new(),
+                    },
+                    Some(3),
+                ),
+            ),
+            (r#"{"let_go":true,"ask":3}"#, Word::LetGo(Some(3))),
+            (r#"{"stay":true,"ask":3}"#, Word::Stay(Some(3))),
             (r#"{"leave":true}"#, Word::Leave),
             (r#"{"failed":"No"}"#, Word::Failed("No".into())),
         ] {
@@ -577,6 +610,7 @@ mod tests {
                 "{\"dance\":{\"steps\":3}}\n",
                 "{\"ready\":false}\n",
                 "{\"let_go\":{\"in\":\"another shape\"}}\n",
+                "{\"ask\":3}\n",
                 "not JSON\n",
                 "{\"show\":true,\"since\":12}\n",
             )
@@ -584,6 +618,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(heard(&mut listener).0, Word::Show);
+        here.write_all(b"{\"stay\":true,\"ask\":\"another shape\"}\n")
+            .unwrap();
+        assert_eq!(heard(&mut listener).0, Word::Stay(None));
     }
 
     #[test]

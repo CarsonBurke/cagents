@@ -394,7 +394,7 @@ mod tests {
                 ..Named::default()
             };
             speaker.say(Word::Window(named)).unwrap();
-            speaker.say(Word::Replace(next(part))).unwrap();
+            speaker.say(Word::Replace(next(part), None)).unwrap();
             Self {
                 speaker,
                 listener,
@@ -430,7 +430,7 @@ mod tests {
     fn a_window_goes_to_the_next_program() {
         for (part, again) in [("takes over", None), ("crashes", Some("Some(5)"))] {
             let mut window = Window::asks_for(part);
-            assert_eq!(window.hears(), Word::LetGo);
+            assert_eq!(window.hears(), Word::LetGo(None));
             window
                 .speaker
                 .say(Word::Gone(facts_of_the_old_one()))
@@ -443,15 +443,15 @@ mod tests {
     #[test]
     fn a_window_whose_next_program_fails_stays_and_can_ask_again() {
         let mut window = Window::asks_for("fails");
-        assert_eq!(window.hears(), Word::LetGo);
+        assert_eq!(window.hears(), Word::LetGo(None));
         window.speaker.say(Word::Gone(Facts::new())).unwrap();
-        assert_eq!(window.hears(), Word::Stay);
+        assert_eq!(window.hears(), Word::Stay(None));
 
         window
             .speaker
-            .say(Word::Replace(next("takes over")))
+            .say(Word::Replace(next("takes over"), None))
             .unwrap();
-        assert_eq!(window.hears(), Word::LetGo);
+        assert_eq!(window.hears(), Word::LetGo(None));
         window
             .speaker
             .say(Word::Gone(facts_of_the_old_one()))
@@ -466,20 +466,23 @@ mod tests {
     fn a_program_that_is_never_ready_changes_nothing() {
         for part in ["cant", "dies"] {
             let mut window = Window::asks_for(part);
-            assert_eq!(window.hears(), Word::Stay, "{part}");
+            assert_eq!(window.hears(), Word::Stay(None), "{part}");
             window
                 .speaker
-                .say(Word::Replace(Program {
-                    program: "/nonexistent/cagents-ui".into(),
-                    arguments: Vec::new(),
-                }))
+                .say(Word::Replace(
+                    Program {
+                        program: "/nonexistent/cagents-ui".into(),
+                        arguments: Vec::new(),
+                    },
+                    None,
+                ))
                 .unwrap();
-            assert_eq!(window.hears(), Word::Stay);
+            assert_eq!(window.hears(), Word::Stay(None));
             window
                 .speaker
-                .say(Word::Replace(next("takes over")))
+                .say(Word::Replace(next("takes over"), None))
                 .unwrap();
-            assert_eq!(window.hears(), Word::LetGo);
+            assert_eq!(window.hears(), Word::LetGo(None));
             window
                 .speaker
                 .say(Word::Gone(facts_of_the_old_one()))
@@ -503,8 +506,13 @@ mod tests {
         let (socket, host) = start(Program::default(), hands).unwrap();
         let (speaker, mut listener) = window_words::on(socket).unwrap();
         let asked = Instant::now();
-        speaker.say(Word::Replace(next("takes over"))).unwrap();
-        assert!(matches!(listener.hear(soon()), Heard::Word(Word::LetGo, _)));
+        speaker
+            .say(Word::Replace(next("takes over"), None))
+            .unwrap();
+        assert!(matches!(
+            listener.hear(soon()),
+            Heard::Word(Word::LetGo(None), _)
+        ));
         assert!(asked.elapsed() >= swap::HOLD);
         speaker.say(Word::Closing).unwrap();
         speaker.hang_up();

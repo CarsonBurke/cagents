@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::window_words::{Facts, Program, Word};
+use crate::window_words::{Ask, Facts, Program, Word};
 
 /// For the new program to be ready.
 pub(super) const PREPARE: Duration = Duration::from_secs(15);
@@ -74,6 +74,8 @@ enum Stage {
 pub(super) struct Swap {
     stage: Stage,
     until: Option<Instant>,
+    /// The wish this is about, or was.
+    ask: Ask,
     /// The window was closed while it belonged to neither.
     closed: bool,
 }
@@ -98,17 +100,23 @@ impl Swap {
     pub(super) fn happened(&mut self, event: Event, held: bool, now: Instant) -> Vec<Act> {
         let late = self.until.is_some_and(|until| now >= until);
         match (self.stage, event) {
-            // Another program than the one that prepares is wanted now.
-            (Stage::Preparing | Stage::Held, Event::Old(Word::Replace(program))) => {
+            // Another program than the one that prepares is wanted now. Said
+            // instead of `gone`, the old one still has everything.
+            (
+                Stage::Preparing | Stage::Held | Stage::LettingGo,
+                Event::Old(Word::Replace(program, ask)),
+            ) => {
+                self.ask = ask;
                 self.go(Stage::Preparing, PREPARE, now);
                 vec![Act::EndNew, Act::Start(program)]
             }
-            (Stage::Idle, Event::Old(Word::Replace(program))) => {
+            (Stage::Idle, Event::Old(Word::Replace(program, ask))) => {
+                self.ask = ask;
                 self.closed = false;
                 self.go(Stage::Preparing, PREPARE, now);
                 vec![Act::Start(program)]
             }
-            // Said instead of `gone`, the old program still has everything.
+            // As above.
             (
                 Stage::Preparing | Stage::Held | Stage::LettingGo,
                 Event::Old(Word::Withdraw | Word::Closing) | Event::OldEnded,
@@ -116,7 +124,7 @@ impl Swap {
 
             // It heard `let_go` for a program it had given up by then.
             (Stage::Idle | Stage::Preparing | Stage::Held, Event::Old(Word::Gone(_))) => {
-                vec![Act::TellOld(Word::Stay)]
+                vec![Act::TellOld(Word::Stay(self.ask))]
             }
 
             (Stage::Preparing, Event::New(Word::Ready)) if held => {
@@ -184,7 +192,7 @@ impl Swap {
 
     fn let_go(&mut self, now: Instant) -> Vec<Act> {
         self.go(Stage::LettingGo, LET_GO, now);
-        vec![Act::TellOld(Word::LetGo)]
+        vec![Act::TellOld(Word::LetGo(self.ask))]
     }
 
     fn over(&mut self, outcome: Outcome) -> Vec<Act> {
@@ -203,14 +211,14 @@ impl Swap {
     /// another window can have its turn.
     fn failed(&mut self, why: &str) -> Vec<Act> {
         let mut acts = self.untouched(why);
-        acts.insert(1, Act::TellOld(Word::Stay));
+        acts.insert(1, Act::TellOld(Word::Stay(self.ask)));
         acts
     }
 
     /// The new program must have ended before the old one takes back what only
     /// one of them can hold.
     fn back(&mut self, why: &str) -> Vec<Act> {
-        let mut acts = vec![Act::EndNew, Act::TellOld(Word::Stay)];
+        let mut acts = vec![Act::EndNew, Act::TellOld(Word::Stay(self.ask))];
         acts.extend(self.over(Outcome::Back(why.to_owned())));
         acts
     }
@@ -219,6 +227,8 @@ impl Swap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ASK: Ask = Some(1);
 
     struct Host {
         swap: Swap,
@@ -248,7 +258,7 @@ mod tests {
         fn preparing() -> Self {
             let mut host = Self::new();
             assert_eq!(
-                host.sees(Event::Old(Word::Replace(program("2")))),
+                host.sees(Event::Old(Word::Replace(program("2"), ASK))),
                 [Act::Start(program("2"))]
             );
             host
@@ -259,7 +269,7 @@ mod tests {
             let mut host = Self::preparing();
             assert_eq!(
                 host.sees(Event::New(Word::Ready)),
-                [Act::TellOld(Word::LetGo)]
+                [Act::TellOld(Word::LetGo(ASK))]
             );
             host
         }
@@ -318,7 +328,7 @@ mod tests {
             let mut host = Host::preparing();
             assert_eq!(
                 host.sees(event),
-                [Act::EndNew, Act::TellOld(Word::Stay), untouched(why)]
+                [Act::EndNew, Act::TellOld(Word::Stay(ASK)), untouched(why)]
             );
             assert!(host.swap.idle());
         }
@@ -328,7 +338,7 @@ mod tests {
             host.after(PREPARE / 2),
             [
                 Act::EndNew,
-                Act::TellOld(Word::Stay),
+                Act::TellOld(Word::Stay(ASK)),
                 untouched("the new program was not ready in time")
             ]
         );
@@ -342,13 +352,13 @@ mod tests {
         assert!(host.swap.waits_for_hands());
         assert_eq!(host.after(HOLD / 4), []);
         host.held = false;
-        assert_eq!(host.after(HOLD / 4), [Act::TellOld(Word::LetGo)]);
+        assert_eq!(host.after(HOLD / 4), [Act::TellOld(Word::LetGo(ASK))]);
 
         // Not for ever.
         let mut host = Host::preparing();
         host.held = true;
         assert_eq!(host.sees(Event::New(Word::Ready)), []);
-        assert_eq!(host.after(HOLD), [Act::TellOld(Word::LetGo)]);
+        assert_eq!(host.after(HOLD), [Act::TellOld(Word::LetGo(ASK))]);
     }
 
     #[test]
@@ -393,28 +403,42 @@ mod tests {
         let mut host = Host::letting_go();
         host.sees(Event::Old(Word::Withdraw));
         assert_eq!(
-            host.sees(Event::Old(Word::Replace(program("3")))),
+            host.sees(Event::Old(Word::Replace(program("3"), ASK))),
             [Act::Start(program("3"))]
         );
         assert_eq!(
             host.sees(Event::Old(Word::Gone(facts()))),
-            [Act::TellOld(Word::Stay)]
+            [Act::TellOld(Word::Stay(ASK))]
         );
         assert_eq!(
             host.sees(Event::New(Word::Ready)),
-            [Act::TellOld(Word::LetGo)]
+            [Act::TellOld(Word::LetGo(ASK))]
         );
     }
 
+    /// Also when `let_go` for the first one is on its way.
     #[test]
     fn another_program_can_be_asked_for_meanwhile() {
-        let mut host = Host::preparing();
-        host.now += PREPARE / 2;
-        assert_eq!(
-            host.sees(Event::Old(Word::Replace(program("3")))),
-            [Act::EndNew, Act::Start(program("3"))]
-        );
-        assert_eq!(host.after(PREPARE / 2), []);
+        for mut host in [Host::preparing(), Host::letting_go()] {
+            host.now += LET_GO / 2;
+            assert_eq!(
+                host.sees(Event::Old(Word::Replace(program("3"), Some(2)))),
+                [Act::EndNew, Act::Start(program("3"))]
+            );
+            assert_eq!(host.after(PREPARE / 2), []);
+            assert_eq!(
+                host.sees(Event::New(Word::Ready)),
+                [Act::TellOld(Word::LetGo(Some(2)))]
+            );
+            assert_eq!(
+                host.sees(Event::NewEnded),
+                [
+                    Act::EndNew,
+                    Act::TellOld(Word::Stay(Some(2))),
+                    back("the new program ended before its first picture")
+                ]
+            );
+        }
     }
 
     #[test]
@@ -429,13 +453,13 @@ mod tests {
             for mut host in [Host::letting_go(), Host::taking()] {
                 assert_eq!(
                     host.sees(event.clone()),
-                    [Act::EndNew, Act::TellOld(Word::Stay), back(why)]
+                    [Act::EndNew, Act::TellOld(Word::Stay(ASK)), back(why)]
                 );
                 // It may have been about to say so, and hears twice that it
                 // stays.
                 assert_eq!(
                     host.sees(Event::Old(Word::Gone(facts()))),
-                    [Act::TellOld(Word::Stay)]
+                    [Act::TellOld(Word::Stay(ASK))]
                 );
             }
         }
@@ -444,7 +468,7 @@ mod tests {
             host.after(SHOW),
             [
                 Act::EndNew,
-                Act::TellOld(Word::Stay),
+                Act::TellOld(Word::Stay(ASK)),
                 back("the new program showed no picture in time")
             ]
         );
