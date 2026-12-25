@@ -1892,17 +1892,10 @@ fn a_worktree_whose_folder_the_device_found_gone_offers_recreate() {
     drop(app.update(Message::MissingCheckout(
         channel_ui::missing_checkout::Action::Recreate(channel),
     )));
-    assert_eq!(
-        app.device_ui.pending,
-        Some(Operation::Git {
-            root: main.clone(),
-            operation: GitOperation::RecreateWorktree {
-                repository: main.join(".git"),
-                path: linked.clone(),
-                branch: Some("feat/charts".into()),
-            },
-        })
-    );
+    let draft = &app.dialogs.worktree.as_ref().expect("a dialog").draft;
+    assert_eq!(draft.branch, "feat/charts");
+    assert_eq!(draft.destination, linked.display().to_string());
+    assert!(draft.recreates.is_some());
 
     // Its folder is back, by whatever means.
     load(&mut app, 3, row(&linked, "feat/charts"));
