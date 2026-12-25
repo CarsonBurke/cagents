@@ -180,7 +180,11 @@ pub(super) fn execute_with_context(
 ) -> Result<CommandOutput, AppError> {
     match command {
         WorkCommand::List(arguments) => list(arguments, context),
-        WorkCommand::Show { subject, project } => show::show(&subject, project, context),
+        WorkCommand::Show {
+            subject,
+            project,
+            limit,
+        } => show::show(&subject, project, limit, context),
         WorkCommand::Pin {
             item,
             column,
@@ -1068,6 +1072,7 @@ fn list(
     let listing = Listing {
         column: arguments.column,
         limit: arguments.limit.unwrap_or(DEFAULT_LIMIT),
+        width: super::budget::line_width(),
         program: &program,
         project: named.as_deref(),
         all: arguments.all,
@@ -1134,6 +1139,7 @@ fn pin(
 struct Listing<'a> {
     column: Option<Column>,
     limit: usize,
+    width: usize,
     program: &'a str,
     /// `--project`'s value, as given to the command.
     project: Option<&'a str>,
@@ -1297,9 +1303,10 @@ fn unpushed(
 /// its worktree's path when the branch is another card's or there is none,
 /// and then `branch` names the branch it has. `base` appears only where it
 /// is not the project's. Its pull request carries its number, title, state
-/// unless open, check outcome and review, `unpushed` when the local head is
-/// not in it and, while it is open, `unpulled` when it has commits the
-/// local head lacks; neither is said while Git has not answered. Its
+/// unless open, `conflicts` when open with merge conflicts, check outcome
+/// and review, `unpushed` when the local head is not in it and, while it is
+/// open, `unpulled` when it has commits the local head lacks; neither is
+/// said while Git has not answered. Its
 /// `holder` is the session that last opened the pull request, pushed to its
 /// branch or edited files there, wherever it works; `sent_back` says what became
 /// of the pull request's problems, as the text listing does, and whether they
@@ -1332,6 +1339,10 @@ fn card_json(
                 pull.state == PullRequestState::Open,
             )
             .put("draft", pull.draft)
+            .put(
+                "conflicts",
+                pull_request_conflicts(pull.state, pull.mergeable),
+            )
             .put("checks", pull.checks.and_then(|checks| checks.outcome()))
             .put("review", pull.review)
             .put("unpushed", unpushed(pull, item.head_comparison))
@@ -1516,7 +1527,17 @@ fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
         sections.push(format!(
             "{} ({count})\n{}",
             column.label().to_uppercase(),
-            super::format::table_of(HEADERS, rows, kept, ""),
+            super::budget::fitted_table_of(
+                HEADERS,
+                rows,
+                kept,
+                super::budget::Fit {
+                    flex: 0,
+                    paths: &[9],
+                },
+                listing.width,
+                "",
+            ),
         ));
     }
     if sections.is_empty() {
@@ -1707,13 +1728,25 @@ fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
     human
 }
 
-/// How a pull request stands: "open, checks pass, review required".
+/// Whether a pull request has merge conflicts with its base branch:
+/// `Some(true)` / `Some(false)` when open and GitHub has answered, `None`
+/// while open and unknown, and `Some(false)` once closed or merged.
+fn pull_request_conflicts(state: PullRequestState, mergeable: Option<bool>) -> Option<bool> {
+    match state {
+        PullRequestState::Open => mergeable.map(|clean| !clean),
+        PullRequestState::Closed | PullRequestState::Merged => Some(false),
+    }
+}
+
+/// How a pull request stands: "open, conflicts, checks pass, review required".
 fn pull_request_standing(
     state: PullRequestState,
     draft: bool,
+    mergeable: Option<bool>,
     checks: Option<CheckOutcome>,
     review: Option<Review>,
 ) -> String {
+    let conflicts = (pull_request_conflicts(state, mergeable) == Some(true)).then_some("conflicts");
     let state = match (state, draft) {
         (PullRequestState::Open, true) => "draft",
         (PullRequestState::Open, false) => "open",
@@ -1734,6 +1767,7 @@ fn pull_request_standing(
         Review::Required => "review required",
     });
     std::iter::once(state)
+        .chain(conflicts)
         .chain(checks)
         .chain(review)
         .collect::<Vec<_>>()
@@ -1779,12 +1813,19 @@ fn row(
     let pull_request = item.pull_request.as_ref().map_or_else(
         || "-".to_owned(),
         |pull_request| {
-            let standing = pull_request_standing(
+            let mut standing = pull_request_standing(
                 pull_request.state,
                 pull_request.draft,
+                pull_request.mergeable,
                 pull_request.checks.and_then(|checks| checks.outcome()),
                 pull_request.review,
             );
+            if unpushed(pull_request, item.head_comparison) == Some(true) {
+                standing.push_str(", unpushed");
+            }
+            if item.head_comparison.and_then(|compared| compared.unpulled) == Some(true) {
+                standing.push_str(", unpulled");
+            }
             let problems = sent_back
                 .and_then(SendBack::label)
                 .map(|label| format!(". {}", super::format::plain(&label)))

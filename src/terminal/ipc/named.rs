@@ -655,6 +655,17 @@ impl Operation for ChatFind {
     type Reply = ChatFindReply;
 }
 
+/// Reads a conversation the client has attached and shown from a place of its
+/// own; see [`crate::chat::own_window`]. The question is JSON, so it can gain
+/// fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatOwnWindow(#[serde(with = "automation_reply_json")] pub crate::chat::own_window::Ask);
+
+impl Operation for ChatOwnWindow {
+    const CAPABILITY: Capability = Capability::ChatOwnWindow;
+    type Reply = crate::chat::own_window::Reply;
+}
+
 /// Stops a conversation the client has attached, as
 /// [`Command::Interrupt`](crate::chat::Command::Interrupt) does, for the turn
 /// that was on screen. Where that turn has ended and a later one has started,
@@ -1842,9 +1853,8 @@ fn exact<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, postcard::Error> {
     }
 }
 
-pub(crate) fn read_response(
-    reader: &mut impl Read,
-) -> Result<Option<Frame<ServerEnvelope>>, FrameError> {
+/// Reads what the daemon sends a connection that asks named requests.
+pub fn read_response(reader: &mut impl Read) -> Result<Option<Frame<ServerEnvelope>>, FrameError> {
     read_frame_decoding(reader, MAX_FRAME_BYTES, Frame::decode)
 }
 
@@ -2087,6 +2097,7 @@ mod tests {
             }],
             unchecked: Vec::new(),
             settled: Vec::new(),
+            waiting: Vec::new(),
         });
         let mut frames = serde_json::Map::new();
         frames.insert("feature".into(), ChatUnfinished::CAPABILITY.name().into());
@@ -2243,7 +2254,7 @@ mod tests {
         };
         let question = ChatSent(Question {
             key: uuid::Uuid::from_u128(1),
-            service: proof.clone(),
+            service: proof.clone().into(),
         });
         let reply = ChatSentReply(Became::NotSent);
         let request =
@@ -2267,6 +2278,39 @@ mod tests {
         let recorded: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn chat_own_window_frames_match_the_recording() {
+        use crate::chat::{
+            find::Earlier,
+            own_window::{Ask, Held, Reply, Scope},
+        };
+        exchange_matches_its_recording(
+            330,
+            &ChatOwnWindow(Ask {
+                chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+                rows: 256,
+                from: Some("first".into()),
+                before: Some("middle".into()),
+                after: Some(7),
+                more: true,
+                held: Some(Held {
+                    last: "last".into(),
+                    rows: 5,
+                }),
+            }),
+            &Reply {
+                scope: Scope::Own {
+                    full: true,
+                    earlier: Earlier::Loading,
+                    rows: 5,
+                },
+                // Whatever the protocol's own encoding of a transcript is, it
+                // is passed on as it came.
+                response: vec![1, 2, 3],
+            },
+        );
     }
 
     #[test]
@@ -3514,6 +3558,7 @@ mod tests {
                     revision: 0,
                     place: Some(place),
                     head: Some(head.into()),
+                    by: None,
                     pull_request: Some("https://github.com/owner/repo/pull/7".into()),
                     given: None,
                 },
@@ -3531,6 +3576,7 @@ mod tests {
                         }),
                     }),
                     head: None,
+                    by: None,
                     pull_request: Some("https://github.com/owner/repo/pull/6".into()),
                     given: Some(Given {
                         revision: 0,
@@ -3573,6 +3619,7 @@ mod tests {
                     mode: Mode::Merge,
                     state: State::NeedsMe,
                     queued_at_unix_ms: 1_000,
+                    queued_by: None,
                     finished_at_unix_ms: Some(2_000),
                     automation: Some(Taker {
                         id: uuid::Uuid::from_u128(2),
@@ -3588,6 +3635,7 @@ mod tests {
                     mode: Mode::Soft,
                     state: State::Queued,
                     queued_at_unix_ms: 3_000,
+                    queued_by: None,
                     finished_at_unix_ms: None,
                     automation: None,
                     firing: None,

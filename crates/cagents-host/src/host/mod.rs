@@ -60,6 +60,9 @@ mod service;
 #[cfg(all(test, target_os = "linux"))]
 mod shutdown_tests;
 mod state;
+pub(crate) mod torture_fault;
+#[doc(hidden)]
+pub use torture_fault::init_from_env as init_torture_fault_from_env;
 mod unfinished;
 mod update_recovery;
 #[cfg(all(test, target_os = "linux"))]
@@ -288,6 +291,19 @@ pub enum HostError {
     /// shown to be this computer's.
     #[error("{}", crate::terminal::HostedTerminalStartError::UpdateFromAnotherBoot)]
     UpdateFromAnotherBoot,
+    /// Only a newer release can use the shared workspace store.
+    #[error("{why} (schema {schema})", why = crate::terminal::HostedTerminalStartError::NewerStore, schema = .0)]
+    NewerStore(u32),
+}
+
+impl HostError {
+    /// What the daemon exits with, by which who started it can tell why.
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::NewerStore(_) => daemon::NEWER_STORE_EXIT,
+            _ => 1,
+        }
+    }
 }
 
 impl From<PlatformError> for HostError {
@@ -921,6 +937,7 @@ fn listener_before_restore(
         Some(listener) => listener,
         None => reserve_serving_listener(paths)?,
     };
+    torture_fault::hit(torture_fault::STARTUP_AFTER_BIND_BEFORE_RESTORE);
     restore()?;
     Ok(listener)
 }
@@ -1241,7 +1258,12 @@ fn open_chat_deliveries(
 ) -> io::Result<(Option<Arc<crate::chat::runtime::Deliveries>>, bool)> {
     use crate::chat::runtime::Deliveries;
 
-    match Deliveries::open() {
+    let path = || {
+        crate::instance::project_dirs()
+            .map(|directories| directories.data_dir().join(Deliveries::FILE_NAME))
+            .ok_or_else(|| "the data directory is unavailable".to_owned())
+    };
+    match path().and_then(|path| Deliveries::open(&path, damaged::open_or_copy)) {
         Ok(deliveries) => return Ok((Some(Arc::new(deliveries)), true)),
         Err(error) if require_durable_workspace => {
             return Err(io::Error::other(format!(
@@ -1268,7 +1290,7 @@ fn open_chat_deliveries(
         let Some(deliveries) = fallback.upgrade() else {
             return service::Next::Stop;
         };
-        match deliveries.restore_persistence() {
+        match path().and_then(|path| deliveries.restore_persistence(&path, damaged::open_or_copy)) {
             Ok(()) => {
                 tracing::info!("the persistent message delivery ledger is available again");
                 service::Next::Stop
@@ -1307,6 +1329,7 @@ fn look_for_damage() {
                 unfinished::FILE_NAME,
                 work::FILE_NAME,
                 notifications::FILE_NAME,
+                crate::chat::runtime::Deliveries::FILE_NAME,
             ] {
                 if let Err(error) = damaged::look(&directories.data_dir().join(store)) {
                     tracing::warn!(%error, store, "a database could not be checked for damage");
@@ -1561,6 +1584,14 @@ fn initialize_serving_host(
     };
     collect_transcript_caches(&paths.directory);
     look_for_damage();
+    // Git may take long over it on a slow disk.
+    let creations = host.services().worktree_creations();
+    let recovering = std::thread::Builder::new()
+        .name("cagents-worktree-creations".into())
+        .spawn(move || creations.recover());
+    if let Err(error) = recovering {
+        tracing::warn!(%error, "interrupted worktree creations are settled when a window asks");
+    }
     // There can be thousands, and nothing waits for them.
     let swept = std::thread::Builder::new()
         .name("cagents-codex-temp".into())
@@ -1656,7 +1687,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                 .workspace_candidate
                 .as_ref()
                 .is_some_and(|path| path.canonicalize().is_ok_and(|path| path == executable)));
-    let _lease = acquire_runtime(admission.lease.take())?;
+    let lease = acquire_runtime(admission.lease.take())?;
     // The lease excludes daemons only in this runtime directory. Before this
     // daemon restores, publishes or saves anything, it also claims the saved
     // data, which a daemon in another runtime directory may already serve.
@@ -1693,6 +1724,16 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
         },
     };
+    // Before anything is adopted or written. Without its projects and agents
+    // cagents would look emptied, where the release that saved them has them.
+    match model::Registry::newer_schema() {
+        Ok(None) => {}
+        Ok(Some(schema)) => return Err(HostError::NewerStore(schema)),
+        // Opening it says why, and repairs it where that helps.
+        Err(error) => {
+            tracing::warn!(%error, "could not read which releases can use the workspace store")
+        }
+    }
     // Drop before saved_state_claim so a successor cannot publish into the
     // shared directory while this daemon is still reclaiming it.
     let recovered_archives = saved_state_claim
@@ -1722,7 +1763,10 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             |dirs| dirs.data_dir().to_path_buf(),
         );
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-    let mut state = HostState::new(proof);
+    let mut state = HostState::new(crate::model::DaemonRun {
+        proof,
+        turn: lease.turn(),
+    });
     if saved_state_claim.is_some() {
         // Only other computers need the ID, and they refuse a daemon that
         // reports none. Everything on this one opens without it.
@@ -2781,6 +2825,11 @@ fn finish_shutdown_owners(
     runtime_error: &mut Option<io::Error>,
     close_deliveries: bool,
 ) -> bool {
+    // That the person confirmed the exit is on disk before their agents end by
+    // it, or a daemon killed meanwhile would leave them to the next as cut off.
+    if let Some(unfinished) = host.services().unfinished() {
+        unfinished.keep();
+    }
     let (handles, deliveries) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         if !close_deliveries && state.ordinary_exit_cleanup_blocked() {

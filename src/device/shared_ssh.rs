@@ -271,7 +271,7 @@ impl Destination {
 
     /// How a session may connect now, and whether it holds the dial lock.
     ///
-    /// While the device is known down, no `no_start` session dials, and
+    /// While the device is known down, no unattended session dials, and
     /// neither does one that has been waiting since before the dial that
     /// found it down began. Beside a listening master, any session joins it
     /// at once. A session that `leads` takes the dial lock to start the
@@ -289,7 +289,7 @@ impl Destination {
     /// taken, so that the lock, which others wait on, covers only the dial.
     pub(super) fn admission(
         &self,
-        no_start: bool,
+        unattended: bool,
         waiting_since: Option<SystemTime>,
         leads: impl FnOnce() -> bool,
         now: SystemTime,
@@ -298,7 +298,7 @@ impl Destination {
             self.read_down()
                 .filter(|down| down.holds(now))
                 .filter(|down| {
-                    no_start
+                    unattended
                         || waiting_since.is_some_and(|since| millis(down.dialled) >= millis(since))
                 })
                 .map(|down| Admission::Down(UnreachableReason::Reported(down.reason)))
@@ -340,11 +340,11 @@ impl Destination {
         // Its first scope trial and `ssh -G`, each bounded at 5 s and
         // usually milliseconds, then kept for the process, run before the
         // lock, so they never count against the others' `DIAL_WAIT`.
-        let master = if leads() { self.master() } else { None };
+        let may_lead = leads() && self.master().is_some();
         // While the device may be down, this session dials for all, so it
         // takes the lock even to connect on its own. Outside doubt, a
         // connection of its own takes no lock.
-        if !in_doubt && master.is_none() {
+        if !in_doubt && !may_lead {
             return plan(Route::Alone, None);
         }
         let dial = match take_lock() {
@@ -359,9 +359,12 @@ impl Destination {
         if let Some(master) = self.listening() {
             return plan(Route::Join(master), None);
         }
-        match master {
-            Some(master) => plan(Route::Lead(master), Some(dial)),
-            None => plan(Route::Alone, Some(dial)),
+        // Re-read the generation under the dial lock: another session may
+        // have retired the previous master while `leads` or `ssh -G` ran.
+        if may_lead && let Some(master) = self.generation_master() {
+            plan(Route::Lead(master), Some(dial))
+        } else {
+            plan(Route::Alone, Some(dial))
         }
     }
 
@@ -1527,6 +1530,46 @@ mod tests {
         let (route, dialling) = route(window.admission(false, None, leads, now));
         assert!(matches!(route, Route::Lead(_)) && dialling);
         assert_eq!(asked(), (2, 2));
+    }
+
+    /// A master retired while this session read the user's SSH configuration,
+    /// before it took the dial lock, must not be led again: once the lock is
+    /// held, the session leads the current generation.
+    #[test]
+    fn admission_leads_the_current_generation_after_taking_the_dial_lock() {
+        static RETIRED: Mutex<Option<Destination>> = Mutex::new(None);
+        fn retire_while_reading(_: &str) -> bool {
+            let target = RETIRED.lock().unwrap().take();
+            if let Some(destination) = target {
+                destination.retire(0).unwrap();
+            }
+            false
+        }
+        let root = tempfile::tempdir().unwrap();
+        let plain = destination(root.path());
+        assert_eq!(plain.master().unwrap().generation, 0);
+        *RETIRED.lock().unwrap() = Some(plain.clone());
+        let window = plain.clone().users_own(retire_while_reading);
+        let now = whole(SystemTime::now());
+        let (Route::Lead(master), true) = route(window.admission(false, None, || true, now)) else {
+            panic!("should lead the current generation")
+        };
+        assert_eq!(master.generation, 1);
+        assert_eq!(Some(master), plain.master());
+
+        let (Route::Lead(next), true) = route(plain.admission(
+            false,
+            None,
+            || {
+                plain.retire(1).unwrap();
+                true
+            },
+            now,
+        )) else {
+            panic!("should lead the generation retired during leads")
+        };
+        assert_eq!(next.generation, 2);
+        assert_eq!(Some(next), plain.master());
     }
 
     #[test]

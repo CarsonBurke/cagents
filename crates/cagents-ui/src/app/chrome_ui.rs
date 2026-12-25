@@ -322,6 +322,15 @@ impl Popup {
         matches!(self, Self::Phone | Self::Accounts)
     }
 
+    /// Whether plain Up and Down arrows step through the popup's controls
+    /// alongside Tab.
+    fn steps_with_arrows(self) -> bool {
+        matches!(
+            self,
+            Self::NewTab | Self::Device | Self::Accounts | Self::Phone | Self::Notices
+        )
+    }
+
     /// How the popup closes: see [`crate::ui_controls::Close`]. An account
     /// popover's Escape first withdraws a question it asks.
     pub(super) fn close(self) -> crate::ui_controls::Close<Message> {
@@ -568,8 +577,10 @@ impl widget::menu::Action for PaneMenu {
 }
 
 const NOTICES_CONTROL_ID: &str = "chrome.notices";
-/// The rename's field, and how wide the rename is drawn.
+/// The rename's controls, and how wide the rename is drawn.
 pub(super) const RENAME_INPUT: &str = "chrome.rename.input";
+const RENAME_CANCEL: &str = "chrome.rename.cancel";
+const RENAME_SUBMIT: &str = "chrome.rename.submit";
 pub(super) const RENAME_WIDTH: f32 = 400.0;
 const RETIRING_NOTICES_ID: &str = "chrome.notices.retiring";
 /// What Notices keeps free around its notices, beside the scrollbar's rail.
@@ -720,13 +731,26 @@ impl Cagents {
         self.leave_window_overlay()
     }
 
-    /// Keep Tab traversal and global shortcuts inside the open popup.
-    /// Answers a key a rename or an open popup owns, with the projection
-    /// the answer needs: typing into the rename and moving focus within a
-    /// popup project nothing. `None` when neither owns the key.
+    /// Answers a key a rename or an open popup owns, when no control inside
+    /// captured it first.
+    #[cfg(test)]
     pub(super) fn chrome_key_event(
         &mut self,
         event: &keyboard::Event,
+    ) -> Option<(Task<Message>, Projection)> {
+        self.chrome_key_event_captured(event, false)
+    }
+
+    /// Keep Tab traversal and global shortcuts inside the open popup.
+    /// Answers a key a rename or an open popup owns, with the projection
+    /// the answer needs: typing into the rename and moving focus within a
+    /// popup project nothing. `None` when neither owns the key. `captured` is
+    /// whether a control inside the popup already answered the key, such as a
+    /// nested keyboard list stepping on Up or Down.
+    pub(super) fn chrome_key_event_captured(
+        &mut self,
+        event: &keyboard::Event,
+        captured: bool,
     ) -> Option<(Task<Message>, Projection)> {
         if self.chrome_ui.rename.is_some() {
             if is_escape_press(event) {
@@ -751,7 +775,7 @@ impl Cagents {
                 key: keyboard::Key::Named(key),
                 modifiers,
                 ..
-            } if popup == Popup::NewTab && modifiers.is_empty() => match key {
+            } if !captured && popup.steps_with_arrows() && modifiers.is_empty() => match key {
                 keyboard::key::Named::ArrowUp => Some(true),
                 keyboard::key::Named::ArrowDown => Some(false),
                 _ => None,
@@ -893,11 +917,15 @@ impl Cagents {
     }
 
     /// Puts the keyboard on the control popup `popup` is on, or opens on:
-    /// the first one, for a popup whose Tab walks what it draws. A popup
-    /// that opened by itself leaves the keyboard where it is.
+    /// the first one, for a popup whose Tab walks what it draws, but for the
+    /// phone popover, whose first can change a phone. A popup that opened by
+    /// itself leaves the keyboard where it is.
     fn focus_chrome_popup(&mut self, popup: Popup) -> Task<Message> {
         if self.chrome_ui.popup_opened_itself {
             return Task::none();
+        }
+        if popup == Popup::Phone {
+            return self.enter_phone_popover();
         }
         if let Some(scope) = popup.focus_scope() {
             return crate::ui_controls::focus_within(scope, crate::ui_controls::FocusStep::First);
@@ -997,6 +1025,7 @@ impl Cagents {
                     && !self.adopt_automation_approval_keyboard_nav(restore)
                     && !self.adopt_session_recovery_keyboard_nav(restore)
                     && !self.adopt_resume_keyboard_nav(restore)
+                    && !self.adopt_settings_reset_keyboard_nav(restore)
                 {
                     self.core.set_keyboard_nav(restore);
                 }
@@ -2246,7 +2275,7 @@ impl Cagents {
                         design::scrollbar(),
                     ))
                     .height(Length::Shrink),
-                    design::component_base,
+                    design::floating_fill,
                 ),
             ])
             .spacing(space::S),
@@ -2278,22 +2307,32 @@ impl Cagents {
             .on_right_click(Message::NativeWindowAction(
                 cosmic::app::Action::ShowWindowMenu,
             ));
-        if let Some(end) = end {
-            header = header.end(end);
-        }
+        let mut has_window_controls = false;
         if window_controls {
             if self.core.window.show_close
                 && let Some(window) = self.core.main_window_id()
             {
                 header = header.on_close(Message::WindowCloseRequested(window));
+                has_window_controls = true;
             }
             if self.core.window.show_maximize && cosmic::config::show_maximize() {
                 header =
                     header.on_maximize(Message::NativeWindowAction(cosmic::app::Action::Maximize));
+                has_window_controls = true;
             }
             if self.core.window.show_minimize && cosmic::config::show_minimize() {
                 header =
                     header.on_minimize(Message::NativeWindowAction(cosmic::app::Action::Minimize));
+                has_window_controls = true;
+            }
+        }
+        if let Some(end) = end {
+            header = header.end(end);
+            if has_window_controls {
+                header = header.end(
+                    Self::workflow_header_divider()
+                        .id(widget::Id::new("chrome.window-controls-divider")),
+                );
             }
         }
         // The header holding the window controls is the rightmost one: its
@@ -2323,10 +2362,18 @@ impl Cagents {
         let count = usize::from(self.core.window.show_close)
             + usize::from(self.core.window.show_maximize && cosmic::config::show_maximize())
             + usize::from(self.core.window.show_minimize && cosmic::config::show_minimize());
+        let header_gap = f32::from(cosmic::theme::spacing().space_xxs);
         let controls = count as f32 * design::WINDOW_CONTROL_SIZE
             // libcosmic's header bar lays the controls out on the
             // desktop's density, so this gap has to follow it too.
-            + count.saturating_sub(1) as f32 * f32::from(cosmic::theme::spacing().space_xxs)
+            + count.saturating_sub(1) as f32 * header_gap
+            + if count > 0 {
+                // Vertical separator between app toolbar controls and OS
+                // window controls, plus the extra `HeaderBar` end-row gap.
+                Self::workflow_header_divider_width() + header_gap
+            } else {
+                0.0
+            }
             + 12.0;
         let update = self.update_control_width();
         // Same predicate `workflow_header` mounts the notice control behind.
@@ -2391,7 +2438,7 @@ impl Cagents {
         2.0 * space::XS + design::BORDER_WIDTH
     }
 
-    fn workflow_header_divider<'a>() -> Element<'a, Message> {
+    fn workflow_header_divider<'a>() -> widget::Container<'a, Message, cosmic::Theme> {
         widget::container(
             widget::container(iced::widget::Space::new())
                 .width(Length::Fixed(design::BORDER_WIDTH))
@@ -2405,7 +2452,6 @@ impl Cagents {
         )
         .padding([0.0, space::XS])
         .center_y(Length::Shrink)
-        .into()
     }
 
     /// The active channel's Git checkout branch when no on-screen pane
@@ -2690,10 +2736,14 @@ impl Cagents {
             |width| Message::ChromeUi(Action::TabsMeasured(width)),
             |width| self.tab_strip(width),
         );
-        let actions = widget::row::with_children(self.workflow_header())
-            .spacing(space::XXS)
-            .align_y(Alignment::Center);
-        let header = self.native_header(tabs, Some(actions.into()), true);
+        let workflow = self.workflow_header();
+        let actions = (!workflow.is_empty()).then(|| {
+            widget::row::with_children(workflow)
+                .spacing(space::XXS)
+                .align_y(Alignment::Center)
+                .into()
+        });
+        let header = self.native_header(tabs, actions, true);
         // Its tips open over the panes, and a browser page draws over what
         // the window draws.
         #[cfg(target_os = "linux")]
@@ -2713,7 +2763,7 @@ impl Cagents {
         let mut items: Vec<Element<'_, Message>> = Vec::new();
         if let Some(branch) = self.channel_branch_caption() {
             items.push(branch);
-            items.push(Self::workflow_header_divider());
+            items.push(Self::workflow_header_divider().into());
         }
         let slots: Vec<Element<'_, Message>> = self
             .slots_add_control()
@@ -2722,10 +2772,10 @@ impl Cagents {
             .collect();
         if !slots.is_empty() {
             items.extend(slots);
-            items.push(Self::workflow_header_divider());
+            items.push(Self::workflow_header_divider().into());
         }
         items.push(self.header_controls());
-        items.push(widget::row::with_children(self.update_control()).into());
+        items.extend(self.update_control());
         items
     }
 
@@ -3046,7 +3096,9 @@ impl Cagents {
         let hold = self.workspace_write_hold_reason();
         let caption = hold.unwrap_or(caption);
         let submit = submit.filter(|_| hold.is_none());
-        Some(
+        // Tab stays within the rename overlay while shell traversal is off,
+        // while arrows and typing remain the text field's own.
+        Some(crate::interaction::form_focus_scope(
             widget::container(
                 widget::column::with_children(vec![
                     design::heading(match target {
@@ -3062,8 +3114,10 @@ impl Cagents {
                     design::caption(caption).into(),
                     dialog_ui::confirmation_actions(
                         crate::ui_controls::button::secondary("Cancel")
+                            .id(widget::Id::new(RENAME_CANCEL))
                             .on_press(Message::ChromeUi(Action::RenameCancel)),
                         crate::ui_controls::button::primary(submit.unwrap_or("Rename"))
+                            .id(widget::Id::new(RENAME_SUBMIT))
                             .on_press_maybe(
                                 submit.map(|_| Message::ChromeUi(Action::RenameSubmit)),
                             ),
@@ -3073,9 +3127,8 @@ impl Cagents {
             )
             .padding(space::M)
             .width(RENAME_WIDTH)
-            .class(super::palette_ui::overlay_card())
-            .into(),
-        )
+            .class(super::palette_ui::overlay_card()),
+        ))
     }
 
     /// The mark that names a card wherever the card itself is shown: its tab

@@ -317,6 +317,13 @@ impl AppError {
     }
 }
 
+fn error_exit_code(error: &AppError) -> ExitCode {
+    match error.kind {
+        "timeout" | "shutdown_timeout" => ExitCode::from(3),
+        _ => ExitCode::FAILURE,
+    }
+}
+
 /// Whether this invocation prints JSON, which human text is not part of.
 static JSON_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -553,7 +560,7 @@ where
             }
             Err(error) => {
                 emit_error(cli.global.json, &error);
-                ExitCode::FAILURE
+                error_exit_code(&error)
             }
         };
     }
@@ -760,7 +767,7 @@ where
             }
             Err(error) => {
                 emit_error(cli.global.json, &error);
-                ExitCode::FAILURE
+                error_exit_code(&error)
             }
         };
     }
@@ -778,7 +785,7 @@ where
             }
             Err(error) => {
                 emit_error(cli.global.json, &error);
-                ExitCode::FAILURE
+                error_exit_code(&error)
             }
         };
     }
@@ -808,7 +815,7 @@ where
             }
             Err(error) => {
                 emit_error(cli.global.json, &error);
-                ExitCode::FAILURE
+                error_exit_code(&error)
             }
         };
     }
@@ -863,7 +870,7 @@ where
             }
             Err(error) => {
                 emit_error(cli.global.json, &error);
-                ExitCode::FAILURE
+                error_exit_code(&error)
             }
         };
     }
@@ -888,7 +895,7 @@ where
             }
             Err(error) => {
                 emit_error(cli.global.json, &error);
-                ExitCode::FAILURE
+                error_exit_code(&error)
             }
         };
     }
@@ -920,7 +927,7 @@ where
             }
             Err(error) => {
                 emit_error(cli.global.json, &error);
-                ExitCode::FAILURE
+                error_exit_code(&error)
             }
         };
     }
@@ -933,7 +940,7 @@ where
             }
             Err(error) => {
                 emit_error(cli.global.json, &error);
-                ExitCode::FAILURE
+                error_exit_code(&error)
             }
         };
     }
@@ -964,7 +971,7 @@ where
             }
             Err(error) => {
                 emit_error(cli.global.json, &error);
-                ExitCode::FAILURE
+                error_exit_code(&error)
             }
         };
     }
@@ -1089,6 +1096,7 @@ where
                 start_work,
                 pair,
                 multiplex,
+                carry,
             },
     } = cli.command
     {
@@ -1110,9 +1118,12 @@ where
             })
         } else if multiplex {
             // Before anything that can wait on the daemon, so the computer
-            // that started this knows SSH got this far.
-            cagents::device::report_bridge_started();
-            cagents::device::serve_multiplexed()
+            // that started this knows SSH got this far. It knows already of a
+            // session that another version served until now.
+            if carry.is_none() {
+                cagents::device::report_bridge_started();
+            }
+            cagents::device::serve_multiplexed(carry)
         } else {
             // Before anything that can wait on the daemon, so the computer
             // that started this knows SSH got this far.
@@ -1191,7 +1202,7 @@ where
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 emit_error(cli.global.json, &error);
-                ExitCode::from(if error.kind == "timeout" { 3 } else { 1 })
+                error_exit_code(&error)
             }
         };
     }
@@ -1205,7 +1216,7 @@ where
         Err(mut error) => {
             device_handles::elsewhere(&mut error.message, &handles);
             emit_error(cli.global.json, &error);
-            ExitCode::from(if error.kind == "timeout" { 3 } else { 1 })
+            error_exit_code(&error)
         }
     }
 }
@@ -1292,6 +1303,12 @@ fn routes_to_staged_owner(command: &TopCommand) -> bool {
                     // one can archive a checkpoint that it can't decode.
                     | DaemonCommand::AbandonUpgrade { .. }
                     | DaemonCommand::Upgrade { .. }
+                    // It passes bytes to whichever daemon listens. As an
+                    // older one it would never learn of the next update.
+                    | DaemonCommand::Bridge {
+                        multiplex: true,
+                        ..
+                    }
                     | DaemonCommand::StoreSchema
                     | DaemonCommand::DowngradeStore { .. }
             }
@@ -3011,8 +3028,13 @@ fn terminal_output(
     }
 }
 
-fn protocol_error(error: ControlError) -> AppError {
-    if let ControlError::Remote {
+fn protocol_error(mut error: ControlError) -> AppError {
+    let mut not_sent = false;
+    while let ControlError::NotSent(inner) = error {
+        not_sent = true;
+        error = *inner;
+    }
+    let mut app_error = if let ControlError::Remote {
         code,
         message,
         retryable,
@@ -3020,45 +3042,57 @@ fn protocol_error(error: ControlError) -> AppError {
         && let Some(refusal) =
             cagents::agent_execution::concurrency::LimitReached::recognize(message, *retryable)
     {
-        return limit_reached(*code, message.clone(), &refusal);
-    }
-    if matches!(error, ControlError::UnsupportedVersion { .. }) {
-        return daemon_connection_error(error);
-    }
-    let kind = match &error {
-        ControlError::WaitTimeout { .. }
-        | ControlError::SnapshotTimeout { .. }
-        | ControlError::TerminalListTimeout => "timeout",
-        ControlError::DeviceAccess(_) | ControlError::DeviceIdentity(_) => "permission_denied",
-        ControlError::Connect(_)
-        | ControlError::Configure(_)
-        | ControlError::Frame(_)
-        | ControlError::ConnectionClosed
-        | ControlError::ConnectionRejected { .. } => "connection",
-        _ => "protocol",
-    };
-    let details = match &error {
-        ControlError::Remote {
-            code, retryable, ..
-        }
-        | ControlError::ConnectionRejected {
-            code, retryable, ..
-        } => Some(json!({ "code": code, "retryable": retryable })),
-        ControlError::WaitTimeout { terminal_id, text } => {
-            Some(json!({ "terminal_id": terminal_id, "text": text }))
-        }
-        _ => None,
-    };
-    AppError {
-        kind,
-        message: match error {
-            ControlError::Remote { code, message, .. } => {
-                remote_display(code, &format::daemon_diagnostic(&message))
+        limit_reached(*code, message.clone(), &refusal)
+    } else if matches!(error, ControlError::UnsupportedVersion { .. }) {
+        daemon_connection_error(error)
+    } else {
+        let kind = if is_timeout_error(&error) {
+            "timeout"
+        } else {
+            match &error {
+                ControlError::DeviceAccess(_) | ControlError::DeviceIdentity(_) => {
+                    "permission_denied"
+                }
+                ControlError::Connect(_)
+                | ControlError::Configure(_)
+                | ControlError::Frame(_)
+                | ControlError::ConnectionClosed
+                | ControlError::ConnectionRejected { .. } => "connection",
+                _ => "protocol",
             }
-            error => error.to_string(),
-        },
-        details,
+        };
+        let details = match &error {
+            ControlError::Remote {
+                code, retryable, ..
+            }
+            | ControlError::ConnectionRejected {
+                code, retryable, ..
+            } => Some(json!({ "code": code, "retryable": retryable })),
+            ControlError::WaitTimeout { terminal_id, text } => {
+                Some(json!({ "terminal_id": terminal_id, "text": text }))
+            }
+            _ => None,
+        };
+        AppError {
+            kind,
+            message: match error {
+                ControlError::Remote { code, message, .. } => {
+                    remote_display(code, &format::daemon_diagnostic(&message))
+                }
+                error => error.to_string(),
+            },
+            details,
+        }
+    };
+    if not_sent {
+        match &mut app_error.details {
+            Some(Value::Object(map)) => {
+                map.insert("sent".into(), Value::Bool(false));
+            }
+            _ => app_error.details = Some(json!({ "sent": false })),
+        }
     }
+    app_error
 }
 
 /// A submission the daemon refused because the runs holding agent slots
@@ -3557,7 +3591,7 @@ fn close_project(
     repository: PathBuf,
     confirmed: bool,
 ) -> Result<CommandOutput, AppError> {
-    let mut closing = closing::Closing::new(Authority::from_environment(), confirmed);
+    let mut closing = closing::Closing::new(effective_authority(), confirmed);
     remove_project(client, &mut closing, repository, confirmed).map_err(|error| closing.told(error))
 }
 
@@ -3984,7 +4018,11 @@ fn channel_output(
             let mut again = format!("{} channel list", format::program());
             if let Some(repository) = &filter {
                 again.push_str(" --repository ");
-                again.push_str(&format::shell_word(&repository.display().to_string()));
+                again.push_str(&format::shell_word(
+                    &cagents::workspace_model::primary_checkout(repository)
+                        .display()
+                        .to_string(),
+                ));
             }
             if let Some(ending) = budget::ending(omitted, ["channel", "channels"], &again) {
                 human.push('\n');
@@ -4009,7 +4047,7 @@ fn channel_output(
         ResolvedChannel::Close {
             channel_id,
             confirmed,
-        } => closing::close_channel(client, Authority::from_environment(), channel_id, confirmed),
+        } => closing::close_channel(client, effective_authority(), channel_id, confirmed),
     }
 }
 
@@ -4025,7 +4063,7 @@ fn channel_list_human(channels: &[&ModelChannel], width: usize) -> String {
             .map(|channel| {
                 [
                     channel.id.to_string(),
-                    format::location(&channel.repository, None),
+                    format::project_location(&channel.repository),
                     channel.title.clone(),
                     channel
                         .checkout

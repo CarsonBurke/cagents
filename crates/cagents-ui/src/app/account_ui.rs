@@ -1743,7 +1743,7 @@ impl LoginConflict {
                 format!("This is the same home as {with}, so both rows are one login.")
             }
             Self::SameLogin { with } => format!(
-                "Signed in to the same login as {with}. Both draw on one allowance. Use Archive duplicate in the extra home's menu to keep its files, or sign it in to another login."
+                "Signed in to the same login as {with}. Both share one usage limit. Use Archive duplicate in the extra home's menu to keep its files, or sign it in to another login."
             ),
             Self::Disputed { reported, other } => format!(
                 "Claude Code has two records of who this login is: one names {reported}, the other {other}. Only one is right, so these figures may be {other}'s. Sign in again to settle which login this is."
@@ -3164,7 +3164,7 @@ fn chip_with_window(
                 text: if account::reports_usage_limits(account.account.provider) {
                     out_of_usage(snapshot, window, now)
                 } else {
-                    "No allowance".into()
+                    "No usage available".into()
                 },
                 when: None,
                 usage_fraction: None,
@@ -3575,7 +3575,7 @@ fn account_gauge(
         if account::reports_usage_limits(account.account.provider) {
             out_of_usage(snapshot, lead, now)
         } else {
-            "No allowance".to_owned()
+            "No usage available".to_owned()
         }
     };
     let (fraction, mut label) = match lead {
@@ -4030,7 +4030,7 @@ impl ProviderChoices {
             });
             match (snapshot, window.zip(usage.as_ref())) {
                 _ if limited && !account::reports_usage_limits(provider) => {
-                    detail.push("No allowance".into())
+                    detail.push("No usage available".into())
                 }
                 _ if out.is_some() => detail.extend(out),
                 // Rows of different accounts may lead with different
@@ -4305,14 +4305,17 @@ fn sign_in_terminal(state: Option<&CardState>) -> Option<TerminalId> {
 /// Which of the sign-ins `watched`, each named with its terminal and the
 /// daemon session that terminal was hosted in, have ended by the daemon's
 /// account. A terminal the daemon hosts says so itself. One it does not
-/// has ended only if the daemon is still that session: a daemon started
-/// since may not have restored it yet.
+/// has ended only if the daemon still serves that session and has restored
+/// all of it.
 fn ended_on_host(
     watched: &[(uuid::Uuid, TerminalId, HostSessionProof)],
 ) -> Result<Vec<(uuid::Uuid, TerminalId)>, String> {
     let path = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
     let mut client =
         crate::control::ControlClient::connect(&path).map_err(|error| error.to_string())?;
+    // Asked first: what it restores meanwhile is then in the list.
+    let restored = client.startup_state().map_err(|error| error.to_string())?
+        == crate::terminal_ipc::StartupState::Ready;
     let hosted = client.list().map_err(|error| error.to_string())?;
     let session = client.proof().clone();
     Ok(watched
@@ -4323,7 +4326,7 @@ fn ended_on_host(
                 .find(|descriptor| descriptor.session.id == *terminal)
             {
                 Some(descriptor) => terminal_ended(&descriptor.session),
-                None => session == *proof,
+                None => restored && session == *proof,
             }
         })
         .map(|(key, terminal, _)| (*key, *terminal))

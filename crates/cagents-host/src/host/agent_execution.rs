@@ -5,6 +5,7 @@ use super::{
     control_gate::OwnedShared,
     model::{Forgone, Led, Registry, Sandbox, Selection},
     state::{ClientId, HostState, SharedHost},
+    torture_fault,
     unfinished::Who,
 };
 use crate::{
@@ -658,6 +659,24 @@ fn spawn_spec(
     let mut selected = spec.clone();
     let model = registry.lock().unwrap_or_else(|p| p.into_inner()).model()?;
     let project = crate::project_location::resolve(&spec.target.repository, Some(&model))?;
+    if matches!(destination, Destination::New(_))
+        && let Some(checkout) = spec
+            .target
+            .channel()
+            .and_then(|id| model.channel(id))
+            .filter(|channel| channel.repository == project.key)
+            .and_then(|channel| channel.checkout.as_deref())
+            .filter(|checkout| *checkout == spec.target.directory.as_path())
+        && !matches!(
+            crate::workspace_model::canonical_checkout(&project.key, checkout),
+            Ok(Some(_))
+        )
+    {
+        return Err(format!(
+            "The channel's worktree {} is no longer available; pass --directory to start elsewhere",
+            checkout.display()
+        ));
+    }
     selected.target.directory =
         std::fs::canonicalize(&spec.target.directory).map_err(|e| e.to_string())?;
     // A saved conversation goes on where it was, which its provider files it
@@ -709,6 +728,17 @@ fn previous_spawn(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .previous_agent_acceptance(origin, request)?)
+}
+
+/// Whether `request` already has its agent, which a repeated request finds
+/// whatever has become of this computer since.
+pub(super) fn already_spawned(
+    host: &SharedHost,
+    authority: &Authority,
+    request: &Submit,
+) -> Result<bool, AcceptanceError> {
+    let owner = origin(host, authority)?;
+    Ok(previous_spawn(&registry(host)?, &owner, request)?.is_some())
 }
 
 /// A new agent, and what it started with in place of the person's choices or
@@ -906,6 +936,7 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
     if accepted.created {
         reservation.bind(accepted.run.id);
         announce(host, &execution_registry);
+        torture_fault::hit(torture_fault::AGENT_RUN_AFTER_COMMIT_BEFORE_START);
         dispatch_accepted_in_directory(host, accepted.clone(), directory)
             .map_err(|error| invalid(unstarted(host, &accepted, error)))?;
     }
@@ -1123,6 +1154,10 @@ fn accept_with_acknowledgment(
         super::unfinished::wrote(host, session.id(), who, stops);
     }
     announce(host, &registry);
+    torture_fault::hit_if(
+        accepted.created,
+        torture_fault::AGENT_RUN_AFTER_COMMIT_BEFORE_START,
+    );
     let start = start_with_interrupt(host, &accepted, interrupt && accepted.created);
     let accepted = without_slot_taken(&registry, accepted);
     Ok((accepted, start))
@@ -1326,6 +1361,7 @@ fn start_with_interrupt(
         goes_on_in,
         resumes,
         cut_off,
+        waits_for_newer,
     ) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let behind = store.run_ahead_of(id)?;
@@ -1344,6 +1380,7 @@ fn start_with_interrupt(
             store.held_run_goes_on_in(id)?,
             store.agent_run_resumes_after_update(id)?,
             store.agent_run_was_cut_off(id)?,
+            store.agent_run_waits_for_newer(id)?,
         )
     };
     let fail = |error: String| {
@@ -1411,6 +1448,10 @@ fn start_with_interrupt(
             },
             None,
         ));
+    }
+    // The version that marked it sends it, once that one is back.
+    if waits_for_newer {
+        return Ok((Start::Queued { behind: None }, None));
     }
     // Work ahead of it ended without proof of what it did, as at a restart
     // during that run, so nothing more goes until someone has looked.
@@ -1537,8 +1578,7 @@ fn start_with_interrupt(
             let unseen = !host
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .chats
-                .contains_key(&source.id);
+                .hosts_chat(source.id);
             if let Err(error) = resume(host, &registry, &agent, &source) {
                 if resumes && reopens_later(host, agent.id, id, &error) {
                     return Ok((Start::Queued { behind: None }, None));
@@ -1947,10 +1987,11 @@ fn usage_limit(
     else {
         return Ok(None);
     };
-    Ok(current_chat_limit(provider, &handle))
+    Ok(current_chat_limit(host, provider, &handle))
 }
 
 pub(super) fn current_chat_limit(
+    host: &SharedHost,
     provider: crate::agent::Provider,
     handle: &chat::runtime::Handle,
 ) -> Option<crate::agent_execution::directory::UsageLimit> {
@@ -1958,7 +1999,10 @@ pub(super) fn current_chat_limit(
     directory::chat_limit(
         provider,
         handle,
-        || account_info::Accounts::load(now).and_then(|accounts| accounts.of(provider, handle)),
+        || {
+            account_info::Accounts::load(host, now)
+                .and_then(|accounts| accounts.of(provider, handle))
+        },
         now,
     )
 }
@@ -2668,6 +2712,7 @@ fn dispatch(
             })?
             .handle()
             .clone();
+        torture_fault::hit(torture_fault::AGENT_DISPATCH_AFTER_SPAWN_BEFORE_BIND);
         let binding = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -4547,6 +4592,15 @@ fn close_as(
                     state
                         .chats
                         .get(&session.id)
+                        // A page of its saved history that a window opened in
+                        // a later daemon says nothing about its process.
+                        .filter(|record| {
+                            !record.handle().is_read_only_history()
+                                || crate::agent_execution::same_chat_process(
+                                    &record.session(),
+                                    session,
+                                )
+                        })
                         .map(|record| {
                             super::chat::CloseTarget::for_execution(&state, record, session)
                         })
@@ -4555,12 +4609,7 @@ fn close_as(
                 };
                 if let Some(target) = hosted {
                     note_closer()?;
-                    // Its process can end long before this has closed it.
-                    super::unfinished::ask_agent_to_stop(host, session.id, true);
-                    super::chat::close_captured(host, target).map_err(|error| {
-                        super::unfinished::ask_agent_to_stop(host, session.id, false);
-                        error.message
-                    })?;
+                    super::chat::close_for_good(host, target).map_err(|error| error.message)?;
                 } else if super::chat::retained_actor::has_local_startup(host, session.id) {
                     note_closer()?;
                     super::chat::close_retained_native(host, session)?;
@@ -5070,6 +5119,101 @@ fn offered<'a>(request: &'a chat::Request, action: &str) -> Result<&'a chat::Cho
     })
 }
 
+/// Resolves each answer's field name against `request.fields`, matching an
+/// exact `field.id` first and then an unambiguous `field.label` (exact case
+/// first, then ASCII case-insensitive). Answers that resolve to the same
+/// canonical `field.id` merge their values in order.
+fn resolve_answer_fields(
+    request: &chat::Request,
+    answers: Vec<chat::Answer>,
+) -> Result<Vec<chat::Answer>, String> {
+    let mut resolved: Vec<chat::Answer> = Vec::with_capacity(answers.len());
+    for answer in answers {
+        let field = resolve_answer_field(request, &answer.field)?;
+        match resolved
+            .iter_mut()
+            .find(|existing| existing.field == field.id)
+        {
+            Some(existing) => existing.values.extend(answer.values),
+            None => resolved.push(chat::Answer {
+                field: field.id.clone(),
+                values: answer.values,
+            }),
+        }
+    }
+    Ok(resolved)
+}
+
+fn resolve_answer_field<'a>(
+    request: &'a chat::Request,
+    name: &str,
+) -> Result<&'a chat::Field, String> {
+    if let Some(field) = request.fields.iter().find(|field| field.id == name) {
+        return Ok(field);
+    }
+    let exact_labels: Vec<&chat::Field> = request
+        .fields
+        .iter()
+        .filter(|field| {
+            let label = field.label.trim();
+            !label.is_empty() && label == name
+        })
+        .collect();
+    match exact_labels.as_slice() {
+        [only] => return Ok(*only),
+        [] => {}
+        many => return Err(ambiguous_field_error(request, name, many)),
+    }
+    let ci_labels: Vec<&chat::Field> = request
+        .fields
+        .iter()
+        .filter(|field| {
+            let label = field.label.trim();
+            !label.is_empty() && label.eq_ignore_ascii_case(name)
+        })
+        .collect();
+    match ci_labels.as_slice() {
+        [only] => Ok(*only),
+        [] => Err(unknown_field_error(request, name)),
+        many => Err(ambiguous_field_error(request, name, many)),
+    }
+}
+
+fn ambiguous_field_error(request: &chat::Request, name: &str, matches: &[&chat::Field]) -> String {
+    let keys: Vec<String> = matches
+        .iter()
+        .map(|field| crate::process::shell_quote(&field.id))
+        .collect();
+    format!(
+        "Request {} has multiple fields labeled {name}; use the full field key: {}",
+        request.id,
+        keys.join(", ")
+    )
+}
+
+fn unknown_field_error(request: &chat::Request, name: &str) -> String {
+    if request.fields.is_empty() {
+        return format!(
+            "Request {} has no field {name} (this request takes no fields)",
+            request.id
+        );
+    }
+    let accepted: Vec<String> = request
+        .displayed_field_keys()
+        .map(|(_, key, _)| crate::process::shell_quote(key))
+        .collect();
+    let noun = if accepted.len() == 1 {
+        "field"
+    } else {
+        "fields"
+    };
+    format!(
+        "Request {} has no field {name}; accepted {noun}: {}",
+        request.id,
+        accepted.join(", ")
+    )
+}
+
 /// Whether answering `request` with `choice` lasts past that request, which
 /// an agent that is asked itself doesn't decide. A plan's modes aren't
 /// counted: an agent approves one only into a mode it could start its child
@@ -5506,6 +5650,7 @@ fn control(
             let choice = offered(request, &action)?;
             let provider = target.provider();
             let caller = caller_ceiling(host, authority)?;
+            let answers = resolve_answer_fields(request, answers)?;
             // An agent that runs with nothing asking gives any answer the
             // request offers: it may do what each of them allows by itself.
             // What the child's provider marks for a person, no agent allows.
@@ -5565,15 +5710,6 @@ fn control(
                 }
                 None => ceiling.approval_refusal(),
             };
-            if let Some(answer) = answers
-                .iter()
-                .find(|answer| !request.fields.iter().any(|field| field.id == answer.field))
-            {
-                return Err(format!(
-                    "Request {request_id} has no field {}",
-                    answer.field
-                ));
-            }
             let command = Command::Answer {
                 request_id: request_id.clone(),
                 action,
@@ -5598,6 +5734,7 @@ fn control(
                 handle.command(command)?;
             }
             if let Some(synchronization) = synchronization {
+                torture_fault::hit(torture_fault::APPROVAL_AFTER_PROVIDER_BEFORE_SYNC);
                 synchronization.complete(host).map_err(|error| format!(
                     "The answer was accepted, but its durable run state is unconfirmed: {error}. Do not repeat the answer."
                 ))?;
@@ -5920,6 +6057,9 @@ fn create_console(
         return Err(ConsoleError::Known(error));
     }
     announce(host, registry);
+    if let Some(titles) = host.services().channel_titles() {
+        titles.offer(super::workspace::titles::Target::Terminal(session.id));
+    }
     Ok(())
 }
 
@@ -6044,6 +6184,10 @@ fn operate_console(
                 Operator::Typist(_) | Operator::Caller(_) => Who::Owner,
             };
             super::unfinished::wrote(host, terminal.id, who, stops);
+            torture_fault::hit_if(
+                accepted.created,
+                torture_fault::AGENT_RUN_AFTER_COMMIT_BEFORE_START,
+            );
             dispatch_accepted(host, accepted.clone())?;
             Ok(Reply::Accepted(accepted))
         }
@@ -6477,6 +6621,7 @@ fn console_line(item: &chat::Item, now: u64) -> Option<String> {
 /// Whether a usage limit stops `handle`'s conversation now, as the courier
 /// judges it for a message: a scheduled run waits for the limit to reset.
 pub(super) fn usage_limited(
+    host: &SharedHost,
     provider: crate::agent::Provider,
     handle: &chat::runtime::Handle,
     now: u64,
@@ -6484,7 +6629,10 @@ pub(super) fn usage_limited(
     directory::chat_limit(
         provider,
         handle,
-        || account_info::Accounts::load(now).and_then(|accounts| accounts.of(provider, handle)),
+        || {
+            account_info::Accounts::load(host, now)
+                .and_then(|accounts| accounts.of(provider, handle))
+        },
         now,
     )
     .is_some()

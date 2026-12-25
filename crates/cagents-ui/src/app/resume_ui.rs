@@ -832,6 +832,20 @@ pub(super) fn same_conversation(a: &chat::Session, b: &chat::Session) -> bool {
             == conversation_home(b.launch.provider, &b.launch.recipe)
 }
 
+/// The chat of the closed pane `closed`, as Resume would open it.
+fn closed_chat(closed: &CardState) -> Option<SavedConversation> {
+    let CardKind::Chat(session) = &closed.kind else {
+        return None;
+    };
+    Some(SavedConversation {
+        card: closed.id,
+        title: closed.title.clone(),
+        session: session.clone(),
+        open: false,
+        updated_at_unix_ms: 0,
+    })
+}
+
 /// What makes two listings the same conversation: its provider, its ID, and
 /// the account home its history is kept in.
 type Identity = (Provider, Option<String>, Option<PathBuf>);
@@ -1943,11 +1957,7 @@ impl Cagents {
             return copied;
         }
         self.resume_ui.destination = destination;
-        // An agent not known to have stopped may still send what waited, and
-        // a stopped one's queue may have gone back in another window, so the
-        // paths below settle those first.
-        let unsettled = self.recoverable_queued_draft(&entry).is_some()
-            || self.has_background_close(&entry.session);
+        let unsettled = self.unsent_unsettled(&entry);
         if !unsettled && self.offers_unsent_work(&entry) {
             return self.reopen_kept_chat(entry);
         }
@@ -3160,6 +3170,13 @@ impl Cagents {
         .then_some(proof)
     }
 
+    /// Whether what the closed chat `entry` kept has to be settled before it
+    /// opens: an agent not known to have stopped may still send what waited,
+    /// and a stopped one's queue may have gone back in another window.
+    fn unsent_unsettled(&self, entry: &SavedConversation) -> bool {
+        self.recoverable_queued_draft(entry).is_some() || self.has_background_close(&entry.session)
+    }
+
     fn refuse_busy_resume(&mut self) -> bool {
         if !self.resume_ui.loading {
             return false;
@@ -3351,6 +3368,73 @@ impl Cagents {
                 && same_conversation(running, session))
             .then(|| running.clone())
         })
+    }
+
+    /// The pane `card` where this window closed it, as it remembers it. One
+    /// a shared view put back and keeps out of sight counts as closed.
+    pub(super) fn closed_pane(&self, card: CardId) -> Option<&CardState> {
+        match self.card_state(card) {
+            Some(state) => {
+                (!state.existence.is_open() || self.returned_close_is_hidden(card)).then_some(state)
+            }
+            None => self
+                .recently_closed
+                .iter()
+                .rev()
+                .map(|(state, _)| state)
+                .find(|state| state.id == card)
+                // An automation's run is taken out of the window and shown anew.
+                .filter(|_| self.automation_for_card(card).is_none()),
+        }
+    }
+
+    /// Whether this window closed `agent`'s chat and can reopen it. Cheap
+    /// enough to ask of each row drawn. It is asked of agents a conversation
+    /// started, so never of an automation's.
+    pub(super) fn closed_agent_reopens(&self, agent: crate::model::AgentId) -> bool {
+        self.closed_pane(CardId::from_uuid(agent.as_uuid()))
+            .is_some_and(|closed| match &closed.kind {
+                CardKind::Chat(session) if session.launch.session_id.is_some() => true,
+                // One its agent never named has only what it didn't send.
+                _ => closed_chat(closed).is_some_and(|entry| {
+                    self.unsent_unsettled(&entry) || self.offers_unsent_work(&entry)
+                }),
+            })
+    }
+
+    /// Reopens the chat of `closed`, a pane this window closed, or goes to the
+    /// open pane that has it since. What it hadn't sent comes back with it.
+    /// `None` for a pane that stays closed, with a notice saying so that ends
+    /// in `remains`: one with neither a conversation nor anything unsent, and
+    /// an automation's, whose run could still be writing its own, unless it is
+    /// open in another pane already.
+    pub(super) fn reopen_closed_chat(
+        &mut self,
+        closed: &CardState,
+        remains: &str,
+    ) -> Option<Task<Message>> {
+        if let Some(entry) = closed_chat(closed)
+            && self.automation_for_card(closed.id).is_none()
+        {
+            let unsettled = self.unsent_unsettled(&entry);
+            if !unsettled && self.offers_unsent_work(&entry) {
+                // Moved out of a folder that is gone, it is known again by
+                // when it closed.
+                let kept = self.kept_chat_entry(closed.id).unwrap_or(entry);
+                return Some(self.reopen_kept_chat(kept));
+            }
+            if unsettled || entry.session.launch.session_id.is_some() {
+                return Some(self.resume_saved_conversation(entry));
+            }
+        }
+        if let Some((open, session)) = self.conversation_open_elsewhere(closed) {
+            return Some(self.reveal_resume_card(open, &session));
+        }
+        self.status = Some(TransientNotice::warning(
+            Raised::Asked,
+            format!("This agent's pane was closed in this window.{remains}"),
+        ));
+        None
     }
 
     fn resume_while_workspace_held(&mut self, entry: &SavedConversation) -> Option<Task<Message>> {
