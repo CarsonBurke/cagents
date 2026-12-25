@@ -578,7 +578,7 @@ impl Cagents {
 
     /// That the chosen conversation is open already, or what may stop it
     /// from resuming as the reader expects.
-    fn resume_notice(
+    pub(super) fn resume_notice(
         &self,
         row: &Row,
         now: i64,
@@ -612,7 +612,7 @@ impl Cagents {
             .then(|| self.unsent_while_agent_runs(row))
             .flatten()
             .map(str::to_owned)
-            .or_else(|| resume_warning(row, now, missing))
+            .or_else(|| resume_warning(row, now, missing, self.last_ran_here(row)))
             .map(|text| (text, design::warning_text as fn(&_) -> _))
     }
 
@@ -1202,7 +1202,7 @@ fn unsent_text(unsent: &unsent::Unsent) -> Element<'_, Message> {
 
 /// What may stop a conversation that is not open here from resuming as
 /// the reader expects: its folder is gone, or it may be running elsewhere.
-pub(super) fn resume_warning(row: &Row, now: i64, missing: bool) -> Option<String> {
+pub(super) fn resume_warning(row: &Row, now: i64, missing: bool, ran_here: bool) -> Option<String> {
     if missing {
         return Some(if row.unsent.is_some() {
             "Its folder no longer exists, so its unsent message opens in a new chat.".to_owned()
@@ -1223,11 +1223,10 @@ pub(super) fn resume_warning(row: &Row, now: i64, missing: bool) -> Option<Strin
             )
         });
     }
-    // Its time is when this window closed it, not when it last ran.
-    if row.unsent.is_some() {
-        return None;
-    }
-    (now - row.updated_at_unix_ms < RECENT_MS).then(|| {
+    // Only its transcript says that it ran: a row's own time is also when
+    // this window saved it.
+    let written = row.written_at_unix_ms.filter(|_| !ran_here)?;
+    (now - written < RECENT_MS).then(|| {
         "Active moments ago. It may still be running in another window or terminal.".to_owned()
     })
 }
@@ -1250,7 +1249,8 @@ fn resume_facts(row: &Row, now: i64) -> Vec<String> {
     }
     facts.extend(row.bytes.map(chat::approximate_size));
     if row.updated_at_unix_ms > 0 {
-        let what = if row.unsent.is_some() && !row.open {
+        let went_on = row.written_at_unix_ms == Some(row.updated_at_unix_ms);
+        let what = if row.unsent.is_some() && !row.open && !went_on {
             "closed"
         } else {
             "active"

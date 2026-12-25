@@ -4768,12 +4768,12 @@ fn an_agent_lists_its_conversations_and_says_which_are_held() {
     assert_eq!(state.rows[1].updated_at_unix_ms, now - 1);
     // Active this very moment, but held by nothing: no warning.
     assert_eq!(
-        resume_warning(&state.rows[0], now, false).as_deref(),
+        resume_warning(&state.rows[0], now, false, false).as_deref(),
         Some(
             "Antigravity is using this chat now, perhaps in another terminal. Resuming it may not work until that ends."
         )
     );
-    assert_eq!(resume_warning(&state.rows[1], now, false), None);
+    assert_eq!(resume_warning(&state.rows[1], now, false, false), None);
     let outside = state.rows[0].card;
 
     // Asked again, the agent no longer lists one; the one it still
@@ -5220,6 +5220,67 @@ fn chats_never_started_are_rows_that_open_with_their_text_unsent() {
     );
 }
 
+/// A chat saved here takes its place and its warning from its transcript,
+/// which a terminal may have written since.
+#[test]
+fn a_saved_chat_is_as_recent_as_its_transcript() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.resume_ui.open = true;
+    let generation = app.resume_ui.generation;
+    let now = unix_millis();
+    let chat = |saved_at| {
+        let mut entry = saved(directory.path());
+        entry.session.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        entry.updated_at_unix_ms = saved_at;
+        entry
+    };
+    // Continued in a terminal since it was saved, and closed here just now.
+    let (continued, closed) = (chat(1), chat(now));
+    list(
+        &mut app,
+        generation,
+        vec![continued.clone(), closed.clone()],
+    );
+    let row = |app: &Cagents, entry: &SavedConversation| {
+        let rows = &app.resume_ui.rows;
+        rows.iter().position(|row| row.card == entry.card).unwrap()
+    };
+    let notice = |app: &Cagents, entry: &SavedConversation| {
+        let row = &app.resume_ui.rows[row(app, entry)];
+        app.resume_notice(row, now).map(|(text, _)| text)
+    };
+    assert_eq!(row(&app, &closed), 0);
+    // Saving it says nothing of whether it runs.
+    assert_eq!(notice(&app, &closed), None);
+
+    let wrote = |app: &mut Cagents, entry: &SavedConversation, at| {
+        let _ = app.update_resume(Action::Indexed(
+            generation,
+            Progress::Found {
+                conversations: Vec::new(),
+                titles: Vec::new(),
+                matched: vec![(entry.card, found(directory.path(), "Found", at))],
+                read: 1,
+            },
+        ));
+    };
+    let running = "Active moments ago. It may still be running in another window or terminal.";
+    wrote(&mut app, &closed, now - 1_000);
+    wrote(&mut app, &continued, now + 1_000);
+    assert_eq!(row(&app, &continued), 0, "it was active last");
+    assert_eq!(notice(&app, &continued).as_deref(), Some(running));
+    assert_eq!(notice(&app, &closed).as_deref(), Some(running));
+
+    // Once this window knows that its own chat stopped, what that chat wrote
+    // is no sign of another. What is written afterwards is.
+    app.note_conversation_stopped(&closed.session);
+    assert_eq!(notice(&app, &closed), None);
+    assert_eq!(notice(&app, &continued).as_deref(), Some(running));
+    wrote(&mut app, &closed, now + 60_000);
+    assert_eq!(notice(&app, &closed).as_deref(), Some(running));
+}
+
 #[test]
 fn unsent_text_opens_in_the_open_project_once_its_folder_is_gone() {
     let root = tempfile::tempdir().unwrap();
@@ -5235,7 +5296,7 @@ fn unsent_text_opens_in_the_open_project_once_its_folder_is_gone() {
     assert!(app.resume_ui.missing.contains(&gone));
     let row = &app.resume_ui.rows[0];
     assert_eq!(
-        resume_warning(row, unix_millis(), true).as_deref(),
+        resume_warning(row, unix_millis(), true, false).as_deref(),
         Some("Its folder no longer exists, so its unsent message opens in a new chat.")
     );
     drop(app.update_resume(Action::Resume(entry.card)));

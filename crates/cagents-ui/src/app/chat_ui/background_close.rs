@@ -1154,6 +1154,7 @@ impl Cagents {
             return Task::none();
         };
         let device = closing.device;
+        let session = closing.session.clone();
         let reader = closing.reader.clone();
         if outcome.is_ok()
             && let Some(closing) = self.chat_ui.background_closes.get_mut(&target)
@@ -1208,6 +1209,9 @@ impl Cagents {
                 return self.read_close_receipt(target, receipt, true, delay);
             }
         };
+        if result.is_ok() {
+            self.note_conversation_stopped(&session);
+        }
         // The acknowledgement and the applied outcome must enter the same
         // snapshot, including when applying the outcome removes the stop.
         let device = crate::device::registry().canonical(device);
@@ -3705,7 +3709,9 @@ mod tests {
         // Finish a receipt on the primary alongside the away device's receipt:
         // primary gets its own acknowledgement task while the away receipt
         // remains untouched.
-        let (primary_card, primary_target, _) = closing_chat(&mut app, directory.path());
+        let (primary_card, primary_target, primary_session) =
+            closing_chat(&mut app, directory.path());
+        assert!(!app.knows_conversation_stopped(&primary_session));
         let primary_receipt = {
             let closing = app
                 .chat_ui
@@ -3722,6 +3728,8 @@ mod tests {
             Ok(ChatCloseOutcome::Finished(Ok(()))),
         );
         assert!(app.background_close_for_test(primary_card).is_none());
+        // Resume then doesn't take what it did for another program at work.
+        assert!(app.knows_conversation_stopped(&primary_session));
         assert_eq!(
             app.durable
                 .pending_chat_close_acknowledgements
