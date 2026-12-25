@@ -9,11 +9,7 @@
 //! `/proc/PID/environ`. Removing a variable from a running process does not
 //! change its own `/proc` entry, so a child is the only honest witness.
 
-#[allow(dead_code, reason = "each contract uses part of the shared support")]
-#[path = "../../../../tests/support/startup_environment.rs"]
-mod startup_environment;
-
-use startup_environment::{Home, Installation, assert_detached};
+use crate::startup_environment::{Home, Installation, assert_detached};
 use std::fs;
 
 #[test]

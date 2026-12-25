@@ -441,38 +441,11 @@ pub(super) async fn pin_session_root(root: &Path) -> io::Result<(tokio::fs::File
     Ok((directory, identity))
 }
 
-/// Anchors `path` to `working_directory` without consulting the filesystem.
-pub(super) fn absolute_in(working_directory: &Path, path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        working_directory.join(path)
-    }
-}
-
-/// Whether the file `path` names carries an execute bit for anyone.
-#[cfg(unix)]
-fn has_execute_permission(metadata: &std::fs::Metadata) -> bool {
-    std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o111 != 0
-}
-
-#[cfg(not(unix))]
-fn has_execute_permission(_metadata: &std::fs::Metadata) -> bool {
-    true
-}
-
-/// Whether `path` names something this process could execute.
-pub(super) fn is_executable_file(path: &Path) -> bool {
-    match std::fs::metadata(path) {
-        Ok(metadata) => metadata.is_file() && has_execute_permission(&metadata),
-        Err(_) => false,
-    }
-}
-
 /// Resolves a configured language-server program to an absolute path, using
 /// this process's `PATH` and working directory.
 ///
-/// See [`resolve_program_in`] for why resolution cannot be left to the child.
+/// See [`cagents::language_server::resolve_program`] for why resolution cannot
+/// be left to the child.
 pub(super) fn resolve_program(program: &str) -> Result<PathBuf, LaunchError> {
     let working_directory = std::env::current_dir()
         .map_err(|error| format!("the working directory could not be read: {error}"))?;
@@ -483,39 +456,18 @@ pub(super) fn resolve_program(program: &str) -> Result<PathBuf, LaunchError> {
     )
 }
 
-/// Resolves `program` against `search_path`, anchoring every relative result
-/// to `working_directory`.
-///
-/// The child is launched with its working directory inside a repository, and
-/// on Unix the `chdir` happens before the `execvp` `PATH` search — so leaving
-/// a bare program name to the child would resolve every relative `PATH` entry,
-/// including the empty entry POSIX defines as "the current directory", against
-/// repository content. Resolving in the parent keeps the search anchored to
-/// the directory the application itself runs in, and the absolute result the
-/// child receives cannot be reinterpreted by its own chdir.
+/// [`cagents::language_server::resolve_program`], with a program that isn't
+/// installed named in the error.
 pub(super) fn resolve_program_in(
     program: &str,
     search_path: Option<&OsStr>,
     working_directory: &Path,
 ) -> Result<PathBuf, LaunchError> {
-    let named = Path::new(program);
-    // A command naming a path is honoured as written, only anchored: the
-    // configuration named a file rather than a program to search for.
-    if named
-        .parent()
-        .is_some_and(|parent| !parent.as_os_str().is_empty())
-    {
-        return Ok(absolute_in(working_directory, named));
-    }
-    for entry in std::env::split_paths(search_path.unwrap_or_else(|| OsStr::new(""))) {
-        let candidate = absolute_in(working_directory, &entry.join(program));
-        if is_executable_file(&candidate) {
-            return Ok(candidate);
-        }
-    }
-    Err(LaunchError::Missing {
-        program: program.to_owned(),
-    })
+    cagents::language_server::resolve_program(program, search_path, working_directory).ok_or_else(
+        || LaunchError::Missing {
+            program: program.to_owned(),
+        },
+    )
 }
 
 /// Spawns the configured executable directly: never a shell, always its own

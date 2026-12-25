@@ -8,6 +8,10 @@
 #[path = "../../../../tests/support/test_name.rs"]
 mod test_name;
 #[cfg(target_os = "linux")]
+#[allow(dead_code, reason = "each contract uses part of the shared support")]
+#[path = "../../../../tests/support/startup_environment.rs"]
+mod startup_environment;
+#[cfg(target_os = "linux")]
 #[path = "../../../../tests/support/user_fixture.rs"]
 mod user_fixture;
 
@@ -38,6 +42,7 @@ mod cli_list_contracts;
 mod cli_read_contracts;
 mod installer_guard_contract;
 mod installer_lifecycle_contract;
+mod language_server_contract;
 mod linear_cli_contract;
 mod startup_environment_contract;
 mod ui_launch_handshake_contract;

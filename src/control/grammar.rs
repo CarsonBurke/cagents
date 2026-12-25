@@ -594,6 +594,10 @@ pub enum DaemonCommand {
         #[arg(long, conflicts_with_all = ["mobile", "pair"])]
         multiplex: bool,
     },
+    /// Run one language server for a window on another computer, over
+    /// stdin/stdout (used by SSH).
+    #[command(hide = true)]
+    LanguageServer,
     /// Start the background service if it is not already running.
     #[cfg_attr(
         target_os = "linux",

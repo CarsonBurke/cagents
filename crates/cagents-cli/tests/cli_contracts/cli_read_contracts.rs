@@ -630,6 +630,7 @@ fn local_lifecycle_refuses_remote_selection_before_local_or_remote_effects() {
             vec!["daemon", "abandon-upgrade", "--yes"],
             vec!["daemon", "stop-for-rebuild", "--including-subagents"],
             vec!["daemon", "bridge"],
+            vec!["daemon", "language-server"],
             vec!["daemon", "store-schema"],
             vec!["daemon", "downgrade-store", "22"],
             vec![

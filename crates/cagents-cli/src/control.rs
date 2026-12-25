@@ -541,6 +541,7 @@ where
         TopCommand::Daemon {
             command:
                 DaemonCommand::Bridge { .. }
+                | DaemonCommand::LanguageServer
                 | DaemonCommand::Start
                 | DaemonCommand::Stop { .. }
                 | DaemonCommand::Restart { .. }
@@ -634,6 +635,7 @@ where
             &cli.command,
             TopCommand::Daemon {
                 command: DaemonCommand::Bridge { .. }
+                    | DaemonCommand::LanguageServer
                     | DaemonCommand::Upgrade { .. }
                     | DaemonCommand::RecoverUpdate { .. }
                     | DaemonCommand::ReopenUpdateWindows { .. }
@@ -1003,6 +1005,18 @@ where
         }
     }
     if let TopCommand::Daemon {
+        command: DaemonCommand::LanguageServer,
+    } = cli.command
+    {
+        return match cagents::language_server::serve() {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("cagents daemon language-server: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if let TopCommand::Daemon {
         command:
             DaemonCommand::Bridge {
                 mobile,
@@ -1205,6 +1219,9 @@ fn routes_to_staged_owner(command: &TopCommand) -> bool {
             | TopCommand::RestartWindows { .. }
             | TopCommand::Daemon {
                 command: DaemonCommand::ProtocolVersion
+                    // It never reaches the daemon, and an older owner's CLI
+                    // has no verb for it.
+                    | DaemonCommand::LanguageServer
                     | DaemonCommand::VerifyUpdateLease
                     | DaemonCommand::CaptureUpdateCensus { .. }
                     | DaemonCommand::VerifyUpdateCensus { .. }
@@ -1804,6 +1821,10 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
         DaemonCommand::Bridge { .. } => Err(AppError::new(
             "bridge",
             "stdio bridge must run before command output",
+        )),
+        DaemonCommand::LanguageServer => Err(AppError::new(
+            "language_server",
+            "a language server must run before command output",
         )),
         DaemonCommand::Upgrade {
             version,

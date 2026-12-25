@@ -2891,9 +2891,7 @@ fn relay_stdio(
                 Shutdown::Both
             });
         })?;
-    let result = copy_flushed(&mut stream, stdout, |stream| {
-        wait_transport_io(stream.as_fd(), libc::POLLIN, None, None, Some(&output))
-    });
+    let result = copy_until_hangup(&mut stream, stdout, &output);
     // End the daemon connection before waiting on the input copier. Wake it
     // whether it is waiting on SSH input or on daemon socket backpressure.
     let _ = stream.shutdown(Shutdown::Both);
@@ -2928,6 +2926,18 @@ fn bridge_runtime_directory(base: &std::path::Path, uid: u32) -> io::Result<Path
         ));
     }
     Ok(directory)
+}
+
+/// Copies `reader` to `writer` until it ends, or fails with `BrokenPipe` once
+/// `output`, the watch on `writer`, says nobody reads that any more.
+pub(crate) fn copy_until_hangup(
+    reader: &mut (impl io::Read + AsFd),
+    writer: &mut impl io::Write,
+    output: &OutputHangup,
+) -> io::Result<u64> {
+    copy_flushed(reader, writer, |reader| {
+        wait_transport_io(reader.as_fd(), libc::POLLIN, None, None, Some(output))
+    })
 }
 
 fn copy_flushed<R: io::Read>(

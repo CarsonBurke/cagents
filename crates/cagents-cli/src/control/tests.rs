@@ -769,7 +769,7 @@ fn hosted_daemon_lifecycle_refuses_before_routing_and_user_framing_stays_usable(
     }
 
     if case != "user" {
-        let commands: [&[&str]; 16] = [
+        let commands: [&[&str]; 17] = [
             &["daemon", "start"],
             &["daemon", "downgrade-store", "22"],
             &["daemon", "stop", "--require-empty"],
@@ -780,6 +780,7 @@ fn hosted_daemon_lifecycle_refuses_before_routing_and_user_framing_stays_usable(
             &["daemon", "stop-for-rebuild", "--including-subagents"],
             &["daemon", "restart", "--check"],
             &["daemon", "bridge"],
+            &["daemon", "language-server"],
             &[
                 "coordinate-install",
                 "--prefix",
@@ -1049,6 +1050,7 @@ fn hosted_daemon_lifecycle_refuses_before_routing_and_user_framing_stays_usable(
         vec!["daemon", "stop-for-rebuild", "--including-subagents"],
         vec!["daemon", "restart", "--check"],
         vec!["daemon", "bridge"],
+        vec!["daemon", "language-server"],
         vec![
             "coordinate-install",
             "--prefix",
