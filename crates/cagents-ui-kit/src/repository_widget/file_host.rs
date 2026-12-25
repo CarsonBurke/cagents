@@ -235,14 +235,16 @@ impl FileHost {
         }
     }
 
-    /// Whether `HEAD` reaches the commit `oid`. Asked before any history is
-    /// paged, which walks all of it for a file few commits changed.
+    /// Whether `HEAD` reaches the commit `oid`, `None` for one the repository
+    /// doesn't have, and from a device that doesn't know the question. Asked
+    /// before any history is paged, which walks all of it for a file few
+    /// commits changed.
     pub(super) fn in_history(
         &self,
         worktree: &Path,
         oid: &Oid,
         cancellation: &CancellationToken,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<bool>, String> {
         match self {
             Self::Local => in_history(worktree, oid, cancellation),
             Self::Device(device) => Self::connect(device)

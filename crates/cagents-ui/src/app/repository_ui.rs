@@ -158,6 +158,7 @@ impl Cagents {
             _ => None,
         };
         let basis_resolved = matches!(action, RepositoryAction::DiffBasisResolved { .. });
+        let searched = matches!(action, RepositoryAction::DiffBasisRefreshed { .. });
         let save_finished = matches!(
             action,
             RepositoryAction::SaveFinished { .. }
@@ -221,6 +222,9 @@ impl Cagents {
             Some(CardRuntime::PullRequests(pane)) => repository_task(pane.runtime.update(action)),
             _ => Task::none(),
         };
+        if searched {
+            self.expedite_device_search();
+        }
         // Every buffer transition the action caused is recorded on the
         // runtime and has so far reached nothing. Draining here rather
         // than at the individual actions is what makes that true of all

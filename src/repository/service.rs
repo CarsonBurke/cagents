@@ -1553,14 +1553,14 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         u32::try_from(counted.checked_sub(WORK_RANGE_COMMITS)?).ok()
     }
 
-    /// Whether `HEAD` reaches `commit`, which fails for one the repository
-    /// doesn't have.
+    /// Whether `HEAD` reaches `commit`, `None` for one the repository doesn't
+    /// have.
     pub fn in_history(
         &self,
         worktree: &Path,
         commit: &Oid,
         cancellation: &CancellationToken,
-    ) -> Result<bool, RepositoryError> {
+    ) -> Result<Option<bool>, RepositoryError> {
         let command = self
             .git_read(
                 worktree,
@@ -1569,9 +1569,19 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             .env("GIT_NO_LAZY_FETCH", "1");
         let output = self.run(&command, cancellation)?;
         match output.exit_code {
-            Some(0) => Ok(true),
-            Some(1) => Ok(false),
-            _ => Err(git_failure(&command, output).into()),
+            Some(0) => return Ok(Some(true)),
+            Some(1) => return Ok(Some(false)),
+            _ => {}
+        }
+        // Git fails alike for a commit it doesn't have, a branch without
+        // commits and anything else.
+        let named = self.resolve_optional_revision(worktree, commit.as_str(), cancellation)?;
+        if named.is_none() {
+            Ok(None)
+        } else if self.resolve_head(worktree, cancellation)?.is_none() {
+            Ok(Some(false))
+        } else {
+            Err(git_failure(&command, output).into())
         }
     }
 

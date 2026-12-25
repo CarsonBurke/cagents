@@ -642,12 +642,24 @@ fn a_commit_is_in_history_only_while_head_reaches_it() {
     let service = fixture.service();
     let reached =
         |commit: &Oid| service.in_history(&fixture.work(), commit, &CancellationToken::new());
-    assert!(reached(&first).unwrap());
-    assert!(reached(&second).unwrap());
+    assert_eq!(reached(&first).unwrap(), Some(true));
+    assert_eq!(reached(&second).unwrap(), Some(true));
     fixture.git_in_work(&["checkout", "--quiet", "--detach", first.as_str()]);
-    assert!(!reached(&second).unwrap());
+    assert_eq!(reached(&second).unwrap(), Some(false));
     // A commit the repository doesn't have is neither in it nor out of it.
-    assert!(reached(&Oid::parse("b".repeat(40)).unwrap()).is_err());
+    let elsewhere = Oid::parse("b".repeat(40)).unwrap();
+    assert_eq!(reached(&elsewhere).unwrap(), None);
+    // A branch without commits has none of them.
+    fixture.git_in_work(&["checkout", "--quiet", "--orphan", "apart"]);
+    assert_eq!(reached(&second).unwrap(), Some(false));
+    // Git that was cut off said nothing of the commit.
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert!(
+        service
+            .in_history(&fixture.work(), &elsewhere, &cancelled)
+            .is_err()
+    );
 }
 
 #[test]

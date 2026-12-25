@@ -3208,6 +3208,7 @@ async fn a_failed_search_for_the_commit_being_read_is_tried_again() {
     }
     assert_reading(&runtime, &committed);
     assert!(runtime.search_failed());
+    assert!(runtime.search_wait().unwrap() > SEARCH_RETRY / 2);
     runtime.departed.as_mut().unwrap().search = Search::Failed {
         retry_at: Instant::now(),
     };
@@ -3256,11 +3257,11 @@ async fn a_head_that_moves_during_a_search_is_searched_after_it() {
     }
 }
 
-/// A device whose checkout is a folder here. `outdated`, its cagents is from
-/// before it could say whether `HEAD` has a commit.
+/// A device whose checkout is a folder here.
 #[derive(Debug, Clone, Default)]
 struct CheckoutDevice {
-    outdated: bool,
+    /// What it answers instead of whether `HEAD` has a commit.
+    refusal: Option<String>,
     /// The questions about history it was asked.
     asked: Arc<std::sync::Mutex<Vec<&'static str>>>,
 }
@@ -3301,11 +3302,10 @@ impl crate::device_folders::DeviceSession for CheckoutDevice {
             _ => None,
         };
         self.asked.lock().unwrap().extend(question);
-        if self.outdated && matches!(request, RepositoryRequest::InHistory { .. }) {
-            return Err(format!(
-                "{}: unknown variant `InHistory`",
-                crate::repository::UNREADABLE_REQUEST
-            ));
+        if let Some(refusal) = &self.refusal
+            && matches!(request, RepositoryRequest::InHistory { .. })
+        {
+            return Err(refusal.clone());
         }
         cagents_source_control::answer_repository(request, &CancellationToken::new())
     }
@@ -3315,19 +3315,29 @@ impl crate::device_folders::DeviceSession for CheckoutDevice {
     }
 }
 
-/// A commit made on top of the one being read costs a device one question, and
-/// one from before that question still answers from its history.
+/// A commit made on top of the one being read costs a device one question. One
+/// from before that question still answers from its history, but one that can't
+/// answer isn't asked for it as well.
 #[tokio::test]
 async fn a_device_pages_no_history_for_a_commit_head_still_has() {
-    for (outdated, asked) in [
-        (false, &["whether HEAD has it"][..]),
-        (true, &["whether HEAD has it", "a page"][..]),
+    let outdated = format!(
+        "{}: unknown variant `InHistory`",
+        crate::repository::UNREADABLE_REQUEST
+    );
+    for (refusal, asked, answered) in [
+        (None, &["whether HEAD has it"][..], true),
+        (Some(outdated), &["whether HEAD has it", "a page"][..], true),
+        (
+            Some("git timed out".to_owned()),
+            &["whether HEAD has it"][..],
+            false,
+        ),
     ] {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
         let (card, mut runtime) = reading_change(root, false).await;
         let device = CheckoutDevice {
-            outdated,
+            refusal,
             ..CheckoutDevice::default()
         };
         runtime.set_file_host(FileHost::Device(Arc::new(device.clone())));
@@ -3341,6 +3351,10 @@ async fn a_device_pages_no_history_for_a_commit_head_still_has() {
         refresh(&mut runtime, card).await;
         assert_reading(&runtime, &committed);
         assert_eq!(*device.asked.lock().unwrap(), asked);
+        assert_eq!(runtime.search_wait().is_none(), answered);
+        if !answered {
+            continue;
+        }
 
         git(root, &["reset", "-q", "--soft", "HEAD~1"]);
         git(root, &["commit", "-qm", "two again", "--amend"]);

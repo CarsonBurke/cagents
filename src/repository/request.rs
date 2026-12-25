@@ -260,7 +260,8 @@ pub enum RepositoryReply {
     /// The checkouts that could be read, without the changed files' names
     /// and without looking for untracked files.
     Statuses(Vec<(PathBuf, StatusSnapshot)>),
-    InHistory(bool),
+    /// `None` for a commit the repository doesn't have.
+    InHistory(Option<bool>),
 }
 
 /// One discard whose files can be put back.
@@ -556,7 +557,7 @@ impl RepositoryReply {
         }
     }
 
-    pub fn into_in_history(self) -> Result<bool, String> {
+    pub fn into_in_history(self) -> Result<Option<bool>, String> {
         match self {
             Self::InHistory(reached) => Ok(reached),
             _ => Err(unexpected("whether `HEAD` has a commit")),
@@ -763,7 +764,7 @@ mod tests {
                     ..StatusSnapshot::default()
                 },
             )]),
-            RepositoryReply::InHistory(true),
+            RepositoryReply::InHistory(Some(true)),
         ]);
         for reply in replies {
             let json = serde_json::to_string(&reply).unwrap();

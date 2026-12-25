@@ -1488,6 +1488,7 @@ impl RepositoryRuntime {
             return None;
         }
         self.retain_displayed_diff();
+        let unchecked = self.search_failed();
         let shown = Arc::clone(self.shared_diff_model()?);
         let path = self.selected_path()?.to_path_buf();
         let pathspec = self.diff_pathspec()?;
@@ -1525,6 +1526,7 @@ impl RepositoryRuntime {
             old_path,
             search: Search::Running(running.abort_on_drop()),
             head: self.list_head.clone().flatten(),
+            unchecked,
         });
         Some(task)
     }
@@ -1635,6 +1637,7 @@ impl RepositoryRuntime {
             old_path,
             search: Search::Nothing,
             head: None,
+            unchecked: false,
         });
     }
 
@@ -1660,10 +1663,38 @@ impl RepositoryRuntime {
             .is_some_and(|departed| matches!(departed.search, Search::Nothing))
     }
 
-    /// Whether Git couldn't be asked where the change on screen went.
+    /// Whether Git couldn't be asked where the change on screen went, also
+    /// while it is asked again.
     pub fn search_failed(&self) -> bool {
         self.departed_change()
-            .is_some_and(|departed| matches!(departed.search, Search::Failed { .. }))
+            .is_some_and(|departed| match departed.search {
+                Search::Failed { .. } => true,
+                Search::Running(_) => departed.unchecked,
+                Search::Nothing => false,
+            })
+    }
+
+    /// How long until the change on screen may be looked for again after Git
+    /// couldn't be asked. `None` when that isn't owed.
+    pub fn search_wait(&self) -> Option<Duration> {
+        // A commit is only looked for in the history of a `HEAD`.
+        if self.diff_basis.is_immutable() && !matches!(self.list_head, Some(Some(_))) {
+            return None;
+        }
+        match self.departed_change() {
+            Some(departed) => match departed.search {
+                Search::Failed { retry_at } => {
+                    Some(retry_at.saturating_duration_since(Instant::now()))
+                }
+                Search::Running(_) | Search::Nothing => None,
+            },
+            None => self
+                .followed()
+                .filter(|followed| {
+                    self.shows_diff() && followed.failures > 0 && followed.head.is_none()
+                })
+                .map(|_| Duration::ZERO),
+        }
     }
 
     /// Whether to look again for the change on screen though nothing moved

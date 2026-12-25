@@ -2807,6 +2807,8 @@ struct Departed {
     search: Search,
     /// The commit `HEAD` named when the search began.
     head: Option<String>,
+    /// Git couldn't be asked the last time, which the pane says until it can.
+    unchecked: bool,
 }
 
 /// Looking for a [`Departed`] change in what is committed.
@@ -4105,12 +4107,13 @@ fn has_commit(
         .map_err(|error| error.to_string())
 }
 
-/// Whether `HEAD` reaches the commit `oid`.
+/// Whether `HEAD` reaches the commit `oid`, `None` for one the repository
+/// doesn't have.
 fn in_history(
     worktree: &Path,
     oid: &Oid,
     cancellation: &CancellationToken,
-) -> Result<bool, String> {
+) -> Result<Option<bool>, String> {
     RepositoryService::system("git")
         .in_history(worktree, oid, cancellation)
         .map_err(|error| error.to_string())
@@ -4161,11 +4164,12 @@ impl ChangeSearch {
         let committed = self.basis.is_immutable();
         // `None` for a device from before the question, or a pruned commit:
         // the pages below tell.
-        let in_history = self.commit.as_ref().and_then(|oid| {
-            self.host
-                .in_history(&self.worktree, oid, &self.cancellation)
-                .ok()
-        });
+        let in_history = match &self.commit {
+            Some(oid) => self
+                .host
+                .in_history(&self.worktree, oid, &self.cancellation)?,
+            None => None,
+        };
         if committed && in_history == Some(true) {
             return Ok(ResolvedBasis::Ready(self.basis.clone()));
         }
@@ -4187,9 +4191,10 @@ impl ChangeSearch {
                 // Git has pruned the commit, as it may one that no history
                 // has. Only the text can tell where the change is.
                 Err(_)
-                    if !self
-                        .host
-                        .has_commit(&self.worktree, oid, &self.cancellation)? =>
+                    if in_history.is_none()
+                        && !self
+                            .host
+                            .has_commit(&self.worktree, oid, &self.cancellation)? =>
                 {
                     Vec::new()
                 }
