@@ -12195,6 +12195,30 @@ fn a_chat_started_in_full_access_has_it_again_after_an_account_that_refuses_it()
     assert_eq!(chat.mode(last).as_deref(), Some("yolo"));
 }
 
+/// Codex confirms the thread before it answers to the mode, so its refusal can
+/// come once the chat is open there.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_account_that_refuses_full_access_late_does_not_take_the_chat_over() {
+    if isolated("host::agent_execution::continuation::tests::an_account_that_refuses_full_access_late_does_not_take_the_chat_over").is_some() {
+        return;
+    }
+    let chat = Limited::codex_launched(&[], CODEX_FULL_ACCESS_CONFIG);
+    let refuses = chat.accounts.other.resolved_home().unwrap();
+    std::fs::write(refuses.join("fixture-mode-updates"), "refused late").unwrap();
+    ignore_resumes(&refuses);
+    let id = chat.chat.id;
+    let handle = chat.handle(id);
+    eventually("Codex becoming ready", || handle.is_ready());
+    chat.prompt(id, "Hello");
+    eventually("the turn ending", || {
+        handle.finished_at().is_some() && handle.is_idle()
+    });
+    let refused = chat.switch_to(id, &chat.accounts.other).unwrap_err();
+    let why = &refused.message;
+    assert!(why.contains("refuses this permission mode"), "{refused:?}");
+}
+
 #[cfg(target_os = "linux")]
 impl Limited {
     /// How often the chat says that it lost its permission mode.
