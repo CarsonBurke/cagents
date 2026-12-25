@@ -3442,7 +3442,18 @@ pub fn inspect(
     expected: &Record,
     proof: &crate::model::HostSessionProof,
 ) -> Result<(Recovery, bool), String> {
-    let (mut recovery, lost, _, archives_history) = inspect_replay(socket, expected, proof, false)?;
+    inspect_until(socket, expected, proof, Instant::now() + HANDOVER_TIMEOUT)
+}
+
+/// [`inspect`] of a holder that has until `deadline` to answer.
+pub fn inspect_until(
+    socket: &Path,
+    expected: &Record,
+    proof: &crate::model::HostSessionProof,
+    deadline: Instant,
+) -> Result<(Recovery, bool), String> {
+    let (mut recovery, lost, _, archives_history) =
+        inspect_replay_until(socket, expected, proof, false, deadline)?;
     if !archives_history {
         recovery.archived_history = recovery.legacy_history(expected)?.flatten();
     }
@@ -3506,9 +3517,19 @@ fn inspect_replay(
     proof: &crate::model::HostSessionProof,
     omit_history: bool,
 ) -> Result<(Recovery, bool, bool, bool), String> {
-    let control =
-        crate::daemon::holder_registry::connect_until(socket, Instant::now() + HANDOVER_TIMEOUT)
-            .map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + HANDOVER_TIMEOUT;
+    inspect_replay_until(socket, expected, proof, omit_history, deadline)
+}
+
+fn inspect_replay_until(
+    socket: &Path,
+    expected: &Record,
+    proof: &crate::model::HostSessionProof,
+    omit_history: bool,
+    deadline: Instant,
+) -> Result<(Recovery, bool, bool, bool), String> {
+    let control = crate::daemon::holder_registry::connect_until(socket, deadline)
+        .map_err(|error| error.to_string())?;
     let peer = peer_credentials(&control).map_err(|error| error.to_string())?;
     if peer.uid != crate::daemon::current_uid()
         || i64::from(peer.pid) != i64::from(expected.holder.pid)
@@ -3516,11 +3537,15 @@ fn inspect_replay(
     {
         return Err("holder socket does not belong to the recorded process".into());
     }
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err("holder did not answer in time".into());
+    }
     control
-        .set_read_timeout(Some(HANDOVER_TIMEOUT))
+        .set_read_timeout(Some(left))
         .map_err(|error| error.to_string())?;
     control
-        .set_write_timeout(Some(HANDOVER_TIMEOUT))
+        .set_write_timeout(Some(left))
         .map_err(|error| error.to_string())?;
     send(
         &control,
