@@ -186,6 +186,13 @@ case "$1 $2" in
             repos/*/actions/workflows/release.yml/runs)
                 [[ -e $FIXTURE/qualified-runs ]] || exit 1
                 cat "$FIXTURE/qualified-runs" ;;
+            repos/*/actions/workflows/rust.yml/runs)
+                [[ ! -e $FIXTURE/rust-runs-fail ]] || exit 1
+                if [[ -e $FIXTURE/rust-runs ]]; then
+                    cat "$FIXTURE/rust-runs"
+                else
+                    printf '{"workflow_runs":[]}\n'
+                fi ;;
             repos/*/actions/runs/*/artifacts)
                 run=${4%/artifacts}
                 cat "$FIXTURE/qualified-artifacts-${run##*/}" ;;
@@ -199,15 +206,6 @@ case "$1 $2" in
                 echo 94 ;;
             *) exit 99 ;;
         esac ;;
-    "api repos/"*/status\?per_page=100)
-        [[ ! -e $FIXTURE/status-read-fails ]] || exit 1
-        sha=${2%/status\?per_page=100}
-        sha=${sha##*/}
-        if [[ -e $FIXTURE/statuses/$sha ]]; then
-            cat "$FIXTURE/statuses/$sha"
-        else
-            printf '{"sha":"%s","statuses":[]}\n' "$sha"
-        fi ;;
 esac
 exit 0
 """
@@ -494,12 +492,43 @@ class ReleaseCut(unittest.TestCase):
         self.write_status()
         return dist
 
-    def verdict(self, sha, passed=True, *, reported_sha=None, outside_code=False):
+    RUST_LANES = ("cli", "editor", "ui", "host", "dictate", "cef")
+
+    def github_rust_run(self, sha, passed=True, *, lanes=None, status="completed", conclusion=None):
+        runs_path = self.root / "rust-runs"
+        existing = json.loads(runs_path.read_text())["workflow_runs"] if runs_path.exists() else []
+        run_id = 1000 + len(existing) + 1
+        if conclusion is None:
+            conclusion = "success" if passed else "failure"
+        existing.append({
+            "id": run_id,
+            "path": ".github/workflows/rust.yml",
+            "event": "workflow_run",
+            "status": status,
+            "conclusion": conclusion,
+            "head_branch": "main",
+            "head_sha": sha,
+            "display_title": f"Rust at {sha}",
+            "html_url": f"https://github.com/CarsonBurke/cagents/actions/runs/{run_id}",
+            "repository": {"id": 94},
+            "head_repository": {"id": 94},
+        })
+        runs_path.write_text(json.dumps({"workflow_runs": existing}))
+        lane_map = lanes if lanes is not None else dict.fromkeys(self.RUST_LANES, "success" if passed else "failure")
+        (self.root / f"run-jobs-{run_id}").write_text(json.dumps({
+            "jobs": [{"name": f"Rust {lane}", "status": "completed", "conclusion": ended}
+                     for lane, ended in lane_map.items()]
+        }))
+        return run_id
+
+    def verdict(self, sha, passed=True, *, reported_sha=None, outside_code=False, github=True):
         verdicts = self.host / ".local/state/cagents-main-sentinel/verdicts"
         verdicts.mkdir(parents=True, exist_ok=True)
         (verdicts / f"{sha}.json").write_text(json.dumps({
             "sha": reported_sha or sha, "passed": passed, "outside_code": outside_code,
         }))
+        if github and reported_sha is None and not outside_code:
+            self.github_rust_run(sha, passed=passed)
 
     def write_status(self, building=None):
         (self.root / "status.json").write_text(json.dumps(
@@ -1802,36 +1831,47 @@ exec /usr/bin/git "$@"
         self.assertNotIn("release tooling", result.stderr)
 
     def test_explicit_actions_cut_uses_the_tested_commit_even_without_a_fw16_bundle(self):
-        self.verdict(self.feature)
+        self.github_rust_run(self.feature)
         result = self.release("cut", "--actions", "--commit", self.feature)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}"), self.feature)
-        self.assertTrue(any(line.endswith(f"--require-tests {self.feature}") for line in self.log("sentinel.log")))
+        self.assertEqual(self.log("ssh.log"), [])
+        self.assertEqual(self.log("sentinel.log"), [])
         self.assertEqual(self.log("prebuild.log"), [])
         self.assertFalse((self.root / "bundles/0.2.4").exists())
 
-    def test_explicit_actions_cut_refuses_failed_missing_or_unrelated_verdicts(self):
+    def test_explicit_actions_cut_refuses_failed_missing_or_incomplete_github_runs(self):
         args = ("cut", "--actions", "--commit", self.feature)
-        for verdict in (None, {"passed": False}, {"outside_code": True}, {"reported_sha": self.fix}):
-            with self.subTest(verdict=verdict):
-                if verdict is not None:
-                    self.verdict(self.feature, **verdict)
+        for case, setup in (
+            ("missing", lambda: None),
+            ("failed", lambda: self.github_rust_run(self.feature, passed=False)),
+            ("four_lanes", lambda: self.github_rust_run(
+                self.feature, lanes=dict.fromkeys(("cli", "editor", "ui", "host"), "success"))),
+            ("other_sha", lambda: self.github_rust_run(self.fix)),
+        ):
+            with self.subTest(case=case):
+                (self.root / "rust-runs").unlink(missing_ok=True)
+                setup()
                 result = self.release(*args)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertIn(f"no passing fw16 sentinel verdict for {self.feature}", result.stderr)
+                self.assertIn(f"no passing GitHub Rust verdict for {self.feature}", result.stderr)
+                self.assertEqual(self.log("ssh.log"), [])
                 self.assertEqual(self.git("tag", "--list", "v0.2.4"), "")
 
     def test_publish_in_actions_pushes_the_tag_and_waits_for_the_draft(self):
         self.bundle(self.fix)
         self.assertEqual(self.release("cut", "--actions").returncode, 0)
         self.git("push", "-q", "origin", "main")
+        (self.root / "ssh.log").unlink(missing_ok=True)
+        (self.root / "sentinel.log").unlink(missing_ok=True)
         self.assertIn("not pushed", self.release("publish", "0.2.4", "--actions", stdin="0.2.3\n").stderr)
         self.assertEqual(self.git("tag", "--list", "v0.2.4", cwd=self.origin), "")
         result = self.release("publish", "0.2.4", "--actions", "--yes")
         # Pushed, not published: it says what to do next, and is not done.
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("release-actions admit v0.2.4 public=ssh-ed25519 FIXTURE", self.log("calls.log"))
-        self.assertTrue(any(line.endswith(f"--require-tests {self.fix}") for line in self.log("sentinel.log")))
+        self.assertEqual(self.log("ssh.log"), [])
+        self.assertEqual(self.log("sentinel.log"), [])
         self.assertTrue((self.root / "statuses" / self.fix).exists())
         self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}", cwd=self.origin), self.fix)
         self.assertIn("scripts/release rehearse 0.2.4 --from-draft\n  scripts/release publish 0.2.4 --actions",
@@ -2129,40 +2169,52 @@ exec /usr/bin/git "$@"
         self.assertIn("would refuse v0.2.4; nothing is pushed", result.stderr)
         self.assertEqual(self.git("tag", "--list", "v0.2.4", cwd=self.origin), "")
 
-    def test_publish_in_actions_refuses_to_push_without_a_recorded_pass(self):
+    def test_publish_in_actions_refuses_to_push_without_a_passing_github_rust_run(self):
         self.bundle(self.fix)
         self.assertEqual(self.release("cut", "--actions").returncode, 0)
-        sentinel_status = self.root / "sentinel-status"
-        sentinel_status.write_text("1")
+        (self.root / "rust-runs").unlink(missing_ok=True)
+        self.github_rust_run(self.fix, passed=False)
         result = self.release("publish", "0.2.4", "--actions", "--yes")
-        self.assertIn(f"no passing fw16 sentinel verdict for {self.fix}", result.stderr)
+        self.assertIn(f"{self.fix} has no passing GitHub Rust run covering all six lanes", result.stderr)
         self.assertFalse((self.root / "statuses").exists())
         self.assertEqual(self.git("tag", "--list", "v0.2.4", cwd=self.origin), "")
 
-        sentinel_status.unlink()
+        (self.root / "rust-runs").unlink(missing_ok=True)
+        self.github_rust_run(self.fix, passed=True)
         (self.root / "status-write-fails").touch()
         result = self.release("publish", "0.2.4", "--actions", "--yes")
-        self.assertIn(f"cannot record the fw16 test status for {self.fix} on GitHub", result.stderr)
+        self.assertIn(f"cannot record the GitHub test status for {self.fix} on GitHub", result.stderr)
         self.assertEqual(self.git("tag", "--list", "v0.2.4", cwd=self.origin), "")
 
-    def test_publish_in_actions_recovers_the_status_for_an_already_pushed_tag(self):
+    def test_publish_in_actions_checks_github_tests_for_an_already_pushed_tag(self):
         self.bundle(self.fix)
         self.assertEqual(self.release("cut", "--actions").returncode, 0)
         self.git("push", "-q", "origin", "main", "v0.2.4")
         tag = self.git("rev-parse", "v0.2.4")
         self.assertFalse((self.root / "statuses").exists())
+        (self.root / "sentinel.log").unlink(missing_ok=True)
 
-        (self.root / "status-read-fails").touch()
+        (self.root / "rust-runs-fail").touch()
         result = self.release("publish", "0.2.4", "--actions", "--yes")
-        self.assertIn("cannot verify the fw16 test status", result.stderr)
+        self.assertIn("cannot verify the GitHub test status", result.stderr)
         self.assertEqual(self.log("sentinel.log"), [])
-        (self.root / "status-read-fails").unlink()
+        (self.root / "rust-runs-fail").unlink()
 
+        # When GitHub's 6-lane Rust run passed, the pushed tag only waits for its draft.
         result = self.release("publish", "0.2.4", "--actions", "--yes")
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("Rerun the failed Release workflow", result.stdout)
-        self.assertTrue((self.root / "statuses" / self.fix).exists())
+        self.assertIn("v0.2.4 is pushed and has no draft yet", result.stderr)
         self.assertEqual(self.git("rev-parse", "v0.2.4", cwd=self.origin), tag)
+
+        # Without a passing 6-lane Rust run, it fails directly without admitting or recording.
+        (self.root / "rust-runs").unlink(missing_ok=True)
+        (self.root / "calls.log").unlink(missing_ok=True)
+        result = self.release("publish", "0.2.4", "--actions", "--yes")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"{self.fix} has no passing GitHub Rust run covering all six lanes", result.stderr)
+        self.assertIn(f"v0.2.4 is pushed and {self.fix} has no passing GitHub Rust run yet", result.stderr)
+        self.assertEqual([line for line in self.log("calls.log") if "admit" in line or "record-tests" in line], [])
+        self.assertFalse((self.root / "statuses").exists())
 
         self.git("tag", "-fa", "v0.2.4", "-m", "a different commit", self.feature)
         result = self.release("publish", "0.2.4", "--actions", "--yes")
@@ -2272,11 +2324,9 @@ exec /usr/bin/git "$@"
         self.assertEqual(self.git("rev-parse", "v0.2.20^{commit}", cwd=self.origin), failed)
 
     def test_cut_for_actions_prefers_qualified_actions_bundles_over_missing_local_prebuild(self):
-        # Neither commit has a local fw16 prebuild bundle, only passing fw16 test verdicts.
-        verdicts = self.host / ".local/state/cagents-main-sentinel/verdicts"
-        verdicts.mkdir(parents=True, exist_ok=True)
+        # Neither commit has a local fw16 prebuild bundle or fw16 verdict, only passing GitHub Rust runs.
         for sha in (self.feature, self.fix):
-            (verdicts / f"{sha}.json").write_text(json.dumps({"sha": sha, "passed": True}))
+            self.github_rust_run(sha, passed=True)
 
         # Tip (self.fix) has both Linux and macOS qualified on Actions, even with zero local fw16 prebuilds.
         (self.root / "qualified-runs").write_text(json.dumps({
@@ -2289,20 +2339,24 @@ exec /usr/bin/git "$@"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Linux and Apple Silicon bundles ready", result.stdout)
         self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}"), self.fix)
+        self.assertEqual(self.log("ssh.log"), [])
         self.assertFalse(any(line.startswith("pin ") for line in self.log("prebuild.log")))
 
-        # An outside_code verdict on tip must NOT be selected; cut falls back to behind > 0
+        # A failing GitHub Rust run on tip must NOT be selected; cut falls back to behind > 0
         # without falsely printing "Selected GitHub Actions qualified commit".
         self.git("tag", "-d", "v0.2.4")
-        (verdicts / f"{self.fix}.json").write_text(json.dumps({"sha": self.fix, "passed": True, "outside_code": True}))
+        (self.root / "rust-runs").unlink()
+        self.github_rust_run(self.feature, passed=True)
+        self.github_rust_run(self.fix, passed=False)
         behind = self.release("cut", "--actions")
         self.assertNotEqual(behind.returncode, 0)
         self.assertIn(f"--commit {self.feature}", behind.stderr)
         self.assertNotIn("Selected GitHub Actions qualified commit", behind.stdout)
+        self.assertEqual(self.log("ssh.log"), [])
 
         # --wait skips querying qualified-commits and never prints a stale selection.
         (self.root / "gh.log").unlink(missing_ok=True)
-        (verdicts / f"{self.fix}.json").write_text(json.dumps({"sha": self.fix, "passed": True}))
+        self.verdict(self.fix, passed=True)
         self.bundle(self.fix, where=self.root / "waiting")
         waited = self.release("cut", "--actions", "--wait")
         self.assertEqual(waited.returncode, 0, waited.stderr)
@@ -2339,9 +2393,7 @@ exec /usr/bin/git "$@"
         # Nothing was signed, so there is no draft either: publish says why, and what runs the jobs again.
         self.state("none")
         sha = self.git("rev-parse", "v0.2.4^{commit}")
-        (self.root / "statuses").mkdir()
-        (self.root / "statuses" / sha).write_text(json.dumps(
-            {"sha": sha, "statuses": [{"context": "cagents/fw16-tests", "state": "success"}]}))
+        self.github_rust_run(sha, passed=True)
         refused = self.release("publish", "0.2.4", "--actions", "--yes")
         self.assertEqual(refused.returncode, 1)
         self.assertIn(f"v0.2.4 is pushed and has no draft yet: {said}", refused.stderr)
@@ -2417,6 +2469,7 @@ exec /usr/bin/git "$@"
         """GitHub has built `commits`, oldest first, for `platforms`; each maps to whether its tests passed."""
         runs = [self.qualification(100 + idx, sha, platforms) for idx, sha in enumerate(commits)]
         (self.root / "qualified-runs").write_text(json.dumps({"workflow_runs": runs}))
+        (self.root / "rust-runs").unlink(missing_ok=True)
         for sha, passed in commits.items():
             if passed is not None:
                 self.verdict(sha, passed)
@@ -2476,9 +2529,10 @@ exec /usr/bin/git "$@"
         self.assertEqual(sum(line.startswith("workflow run") for line in asked), 1)
         self.assertLess(self.log("calls.log").index(offered), self.log("calls.log").index("land-pr 77 -R CarsonBurke/cagents"))
         self.assertRegex(result.stdout, r"v0\.2\.4 is out, \d+ s after ship began\.\n$")
-        # The draft was not rehearsed, and nothing asks for that.
+        # The draft was not rehearsed, and nothing asks for that or talks to fw16.
         self.assertFalse((self.root / "rehearse.log").exists())
         self.assertNotIn("rehearse", result.stdout)
+        self.assertEqual(self.log("ssh.log"), [])
 
     def test_ship_goes_on_from_where_the_release_stands(self):
         sha, digest = self.shippable()
