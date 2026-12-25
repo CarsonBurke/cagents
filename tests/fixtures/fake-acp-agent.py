@@ -158,6 +158,8 @@ Files under FAKE_ACP_STATE switch states that last across processes:
   permission-follows-switch  let it proceed without asking only when the
                   process was launched with --dangerously-skip-permissions,
                   without reading its settings
+  organisation-account  ask before the edit even with that switch or setting,
+                  unless the session's mode is accept-edits
   launches        when this file exists, each Antigravity process appends
                   its command-line arguments to it as one JSON line
   unavailable-mode omits the named mode from the advertised choices
@@ -1269,7 +1271,7 @@ class Agent:
         if SHAPE == "agy" and (
             marked("permission-follows-switch") and "--dangerously-skip-permissions" in ARGS
             or marked("permission-follows-settings") and agy_proceeds_without_asking()
-        ):
+        ) and (session.mode == "accept-edits" or not marked("organisation-account")):
             session.update({"sessionUpdate": "tool_call_update", "toolCallId": edit,
                             "status": "completed"})
             self.say(session, "Turned on debugging in config.toml.")

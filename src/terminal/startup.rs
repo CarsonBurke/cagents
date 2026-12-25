@@ -21,7 +21,7 @@ use crate::upgrade::handoff::{STARTUP_BASE, StartupInventory};
 ))]
 use super::ipc::client_session::connect_until_with_owner;
 use super::ipc::{
-    PROTOCOL_VERSION, ShutdownState, client_session::connect_until, daemon_socket_path,
+    DISK_FULL, PROTOCOL_VERSION, ShutdownState, client_session::connect_until, daemon_socket_path,
 };
 
 const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -97,6 +97,10 @@ pub enum HostedTerminalStartError {
         "Cagents' background service stopped while it was starting. Try again. (the daemon exited before becoming ready at {path}: {status})"
     )]
     HostExited { path: PathBuf, status: ExitStatus },
+    /// The daemon ended while it started, on a disk with no room for what it
+    /// writes then.
+    #[error("Cagents couldn't start its background service. {DISK_FULL}")]
+    DiskFull,
     /// The daemon refuses a checkpoint an update left partway, whose replay
     /// could start a second program on a conversation. Trying again meets the
     /// same refusal.
@@ -104,6 +108,13 @@ pub enum HostedTerminalStartError {
         "An update was interrupted while it was reopening your chats, so the background service can't start. Your chats are kept. To start without reopening them, close Cagents and open it again. In a terminal, first check that no agent from before is still running, then run `cagents daemon abandon-upgrade --yes`."
     )]
     UpdateInterrupted,
+    /// The daemon refuses a checkpoint of another boot that another computer
+    /// saved, or that it can't show to be this computer's and can't replay.
+    /// Trying again meets the same refusal.
+    #[error(
+        "The background service can't start. An update of Cagents hadn't finished when this computer restarted, or another computer that uses the same data is still updating. Cagents can't tell which. Your chats are kept."
+    )]
+    UpdateFromAnotherBoot,
     /// A daemon in another runtime directory serves this instance's data.
     #[error("{0}")]
     StateServedElsewhere(#[source] crate::instance::state_claim::StateInUse),
@@ -357,17 +368,31 @@ fn ensure_daemon_ready_at(
         refuse_state_served_elsewhere(socket).inspect_err(|_| {
             tracing::warn!(target: "cagents::terminal::hosted",%error, "the daemon did not start; another one serves this data");
         })?;
+        // Setting an interrupted update aside makes no room, so a full disk is
+        // said first.
+        let error = name_full_disk(error, crate::instance::data_disk_is_full);
         Err(name_interrupted_update(error, || {
             // An update still at work recovers from this on its own.
             if launch_is_updating(socket).map_err(|error| error.to_string())? {
-                return Ok(false);
+                return Ok(None);
             }
             match crate::upgrade::handoff::Store::observe_existing()? {
-                Some(store) => store.holds_interrupted_update(),
-                None => Ok(false),
+                Some(store) => update_in_the_way(&store),
+                None => Ok(None),
             }
         }))
     })
+}
+
+fn update_in_the_way(
+    store: &crate::upgrade::handoff::Store,
+) -> Result<Option<HostedTerminalStartError>, String> {
+    if store.holds_interrupted_update()? {
+        return Ok(Some(HostedTerminalStartError::UpdateInterrupted));
+    }
+    Ok(store
+        .holds_update_from_another_boot()?
+        .then_some(HostedTerminalStartError::UpdateFromAnotherBoot))
 }
 
 /// A daemon that refuses an interrupted update's checkpoint ends with its
@@ -375,27 +400,45 @@ fn ensure_daemon_ready_at(
 /// restoring that checkpoint, so running out of time says nothing.
 fn name_interrupted_update(
     error: HostedTerminalStartError,
-    interrupted: impl FnOnce() -> Result<bool, String>,
+    interrupted: impl FnOnce() -> Result<Option<HostedTerminalStartError>, String>,
 ) -> HostedTerminalStartError {
-    let ended = match &error {
-        HostedTerminalStartError::HostExited { .. } => true,
-        HostedTerminalStartError::HostProtocol(error) => error.is_connection_closed(),
-        _ => false,
-    };
-    if !ended {
+    if !ended_while_starting(&error) {
         return error;
     }
     match interrupted() {
-        Ok(true) => {
+        Ok(Some(named)) => {
             tracing::warn!(target: "cagents::terminal::hosted",%error, "the daemon did not start; an interrupted update's checkpoint is in the way");
-            HostedTerminalStartError::UpdateInterrupted
+            named
         }
-        Ok(false) => error,
+        Ok(None) => error,
         Err(unread) => {
             tracing::warn!(target: "cagents::terminal::hosted",%unread, "could not read whether an update was interrupted");
             error
         }
     }
+}
+
+/// Whether the daemon ended while it started, rather than being slow or never
+/// launched.
+fn ended_while_starting(error: &HostedTerminalStartError) -> bool {
+    match error {
+        HostedTerminalStartError::HostExited { .. } => true,
+        HostedTerminalStartError::HostProtocol(error) => error.is_connection_closed(),
+        _ => false,
+    }
+}
+
+/// A daemon with no room for what it writes ends with its reason on a standard
+/// error nobody reads.
+fn name_full_disk(
+    error: HostedTerminalStartError,
+    is_full: impl FnOnce() -> bool,
+) -> HostedTerminalStartError {
+    if !ended_while_starting(&error) || !is_full() {
+        return error;
+    }
+    tracing::warn!(target: "cagents::terminal::hosted",%error, "the daemon did not start; the disk is full");
+    HostedTerminalStartError::DiskFull
 }
 
 fn refuse_state_served_elsewhere(socket: &Path) -> Result<(), HostedTerminalStartError> {

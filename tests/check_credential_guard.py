@@ -118,6 +118,25 @@ class Exceptions(unittest.TestCase):
             with self.subTest(file=file, source=source):
                 self.assertIn(SIGN_IN, guard.without_muse_sign_in_record(file, source))
 
+    def test_site_sign_in_exception_allows_only_chromiums_two_names(self):
+        table = "".join(("auth_", "credential"))
+        host = Path("crates/cagents-browser/src/host")
+        method = f"        fn {table}s(\n            &self,"
+        call = f"        context.clear_http_{table}s(Some(&mut done));"
+        self.assertNotIn(table, guard.without_site_sign_in(host / "client.rs", method))
+        self.assertNotIn(table, guard.without_site_sign_in(host / "host.rs", call))
+        for file, source in (
+            (host / "client.rs", call),
+            (host / "host.rs", method),
+            (host / "client.rs", f'"SELECT * FROM {table}s"'),
+            (host / "host.rs", f'"SELECT * FROM {table}s"'),
+            (host / "host.rs", f"read_{table}s(path)"),
+            (host / "dialogs.rs", method),
+            (Path("src/account.rs"), call),
+        ):
+            with self.subTest(file=file, source=source):
+                self.assertIn(table, guard.without_site_sign_in(file, source))
+
     def test_native_refresh_exception_allows_only_the_boolean_request_expression(self):
         adapter = Path("src/chat/protocol/codex/adapter.rs")
         probe = Path("src/account/probe.rs")

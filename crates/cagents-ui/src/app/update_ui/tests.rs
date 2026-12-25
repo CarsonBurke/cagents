@@ -858,6 +858,34 @@ fn the_update_review_takes_the_keyboard_once_as_it_comes_up() {
     );
 }
 
+/// An update prepared from outside the window takes its review away. The
+/// window may yet stay, so the pane has the keyboard.
+#[test]
+fn preparing_an_update_gives_back_the_keyboard_its_review_had() {
+    use crate::app::tests::Keyboard;
+    use crate::instance::{UiUpdateAction, UiUpdateRequest};
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    drop(app.update(Message::Sidebar(SidebarAction::OpenSettings)));
+    drop(app.workspace.resize_viewport(1600.0));
+    let poll = review_ready(&mut app, awaiting_confirmation());
+    let mut window = Keyboard::new(&mut app);
+    let review = window.app.update(poll);
+    window.run_operations(review);
+    assert_eq!(window.focused(), Some(cancel_id()));
+
+    let (response, _answer) = std::sync::mpsc::sync_channel(1);
+    let prepare = window.app.update(Message::UiUpdate(UiUpdateRequest {
+        action: UiUpdateAction::Prepare,
+        response,
+    }));
+    window.run_operations(prepare);
+    assert!(window.app.window_exit.update_prepared);
+    assert!(window.app.update_ui.confirmation.is_none());
+    let pane = crate::settings_widgets::search_id();
+    assert_eq!(window.focused(), Some(pane));
+}
+
 #[test]
 fn closing_the_dialog_that_deferred_an_update_review_reads_the_latest_job() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -1248,6 +1276,23 @@ fn a_wait_for_background_tasks_says_nothing_is_interrupted_yet() {
     assert!(details.contains("Index — Waits for tasks"), "{details}");
     assert!(
         details.contains("Nothing is interrupted until the background tasks"),
+        "{details}"
+    );
+}
+
+/// The list and the copied details say a crashed chat already stopped, not
+/// that the update restarts it.
+#[test]
+fn a_chat_whose_provider_already_stopped_says_so_in_the_details() {
+    use crate::update::impact::{Disposition, SessionCause};
+
+    let mut chat = session("Code review", Disposition::Resumes);
+    chat.reason = SessionCause::ProviderEnded;
+    let details = preview_details(&daemon_preview(vec![chat]).preview);
+    assert!(
+        details.contains(
+            "Code review — Already stopped\nIts provider already stopped. The saved chat is kept.\n"
+        ),
         "{details}"
     );
 }

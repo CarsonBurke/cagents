@@ -36,7 +36,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -53,16 +55,20 @@ import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.Session
 import kotlin.time.TimeMark
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.filter
 
 /**
- * A top-level destination's frame: its name, what the connections are doing
+ * A top-level [destination]'s frame: its name, what the connections are doing
  * where that is the same for all of the list, and [content] once a computer
  * has sent its own.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun DestinationScaffold(
-    title: String,
+    destination: Destination,
     all: List<OnComputer>,
     snackbar: SnackbarHostState,
     /** Shows what to know or change of a computer, such as why it can't be reached. */
@@ -78,6 +84,8 @@ internal fun DestinationScaffold(
     content: @Composable (padding: PaddingValues) -> Unit,
 ) {
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
+    // The bar follows a finger's scrolling only, so it is told of the list going to its start.
+    WhenTopAsked(destination) { scrollBehavior.state.contentOffset = 0f }
     Scaffold(
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         snackbarHost = { SnackbarHost(snackbar) },
@@ -96,7 +104,7 @@ internal fun DestinationScaffold(
         topBar = {
             Column {
                 bar?.invoke() ?: TopAppBar(
-                    title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    title = { Text(destination.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     actions = actions,
                     scrollBehavior = scrollBehavior,
                 )
@@ -157,6 +165,25 @@ internal val LazyListState.endIsClear: Boolean
         val last = visibleItemsInfo.lastOrNull() ?: return true
         last.index == totalItemsCount - 1 && last.offset + last.size <= viewportEndOffset - afterContentPadding
     }
+
+/** The destinations chosen again while their list showed; see [Navigator.topAsked]. */
+internal val LocalTopAsked = staticCompositionLocalOf<Flow<Destination>> { emptyFlow() }
+
+/** Scrolls [list] to its start when [destination], which it is the list of, is chosen while it shows. */
+@Composable
+internal fun ScrollToTopWhenAsked(destination: Destination, list: LazyListState) {
+    WhenTopAsked(destination) { list.animateScrollToItem(0) }
+}
+
+@Composable
+private fun WhenTopAsked(destination: Destination, act: suspend () -> Unit) {
+    val asked = LocalTopAsked.current
+    val latest by rememberUpdatedState(act)
+    LaunchedEffect(asked, destination) {
+        // The newest wins, and a finger on the list stops it without ending this.
+        asked.filter { it == destination }.collectLatest { latest() }
+    }
+}
 
 /** Whether the list is where it starts. */
 internal val LazyListState.atTop: Boolean get() = firstVisibleItemIndex == 0 && firstVisibleItemScrollOffset == 0

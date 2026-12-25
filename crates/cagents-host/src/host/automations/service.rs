@@ -836,6 +836,7 @@ fn proposal_refusal((why, problem): target::Refusal) -> String {
     match problem {
         StartProblem::FolderUnconfirmed => "cagents can't tell whether the folder is still the one this request named. Decline it, then ask the agent to prepare it again.".into(),
         StartProblem::FolderDifferent => "A different folder is now where this request's folder was. Decline it, then ask the agent to prepare it again.".into(),
+        StartProblem::Folder if why == StartProblem::Folder.why_paused() => "This request's folder isn't there: it may have been moved or deleted. Decline it, then ask the agent to prepare it again.".into(),
         _ => why,
     }
 }
@@ -965,12 +966,14 @@ mod tests {
     #[test]
     fn a_request_whose_folder_is_in_doubt_says_to_prepare_it_again() {
         for doubt in [
+            StartProblem::Folder,
             StartProblem::FolderUnconfirmed,
             StartProblem::FolderDifferent,
         ] {
             let refusal = proposal_refusal((doubt.why_paused().into(), doubt));
             assert!(refusal.ends_with("ask the agent to prepare it again."));
             assert!(!refusal.contains("confirm"), "it has no page to do it on");
+            assert!(!refusal.contains("Edit"), "nor one to change it on");
         }
         assert_eq!(
             proposal_refusal(("Another reason".into(), StartProblem::Folder)),

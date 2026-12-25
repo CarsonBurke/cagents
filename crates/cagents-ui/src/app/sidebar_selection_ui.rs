@@ -535,6 +535,33 @@ pub(in crate::app) mod tests {
         assert!(!app.modal_is_open());
     }
 
+    /// Cancelling a group's deletion gives the keyboard to the dialog that
+    /// waited beneath it, and not to the first row, which that one covers.
+    #[test]
+    fn a_cancelled_group_deletion_returns_to_the_form_it_covered() {
+        use super::super::tests::{Keyboard, pull_request_test_dialog};
+        use keyboard::key::Named;
+        for escape in [true, false] {
+            let (mut app, _, ids) = fixture();
+            let form = pull_request_test_dialog();
+            app.dialogs.pull_request = Some(form.clone());
+            select(&mut app, &ids[..2]);
+            drop(app.begin_sidebar_group_delete());
+            let first = app.sidebar_selection_ui.dialog.as_ref().unwrap().targets[0].row;
+            assert!(app.visible_sidebar_rows().contains(&first));
+
+            let mut window = Keyboard::new(&mut app);
+            window.focus(&close_focus_id());
+            window.press(if escape { Named::Escape } else { Named::Enter });
+            assert!(window.app.sidebar_selection_ui.dialog.is_none());
+            assert!(!window.app.channel_ui.deletion_running());
+            assert_eq!(window.app.dialogs.pull_request, Some(form));
+            assert_eq!(window.focused(), Some(pull_request_dialog_focus_id()));
+            window.press(Named::Escape);
+            assert!(!window.app.modal_is_open(), "the next one closes the form");
+        }
+    }
+
     #[test]
     fn mixed_selection_cannot_delete_and_hidden_rows_are_pruned() {
         let (mut app, project, ids) = fixture();
@@ -1011,6 +1038,8 @@ struct Target {
 pub(super) struct Dialog {
     targets: Vec<Target>,
     error: Option<String>,
+    /// Ends the checks of its worktrees with the dialog.
+    _checks: Vec<iced::task::Handle>,
 }
 
 impl Dialog {
@@ -1196,7 +1225,7 @@ impl Cagents {
                     row,
                     directory: project.repository.clone(),
                     label: project.name.clone(),
-                    detail: project.folder().display().to_string(),
+                    detail: super::display_path(project.folder()).into_owned(),
                     blocker: self.selected_project_removal_blocker(id),
                     consent: None,
                 })
@@ -1211,7 +1240,7 @@ impl Cagents {
                     row,
                     directory: worktree.path.clone(),
                     label: worktree.label().to_owned(),
-                    detail: worktree.path.display().to_string(),
+                    detail: super::display_path(&worktree.path).into_owned(),
                     blocker: self.group_deletion_blocker(project, id),
                     consent: None,
                 })
@@ -1304,10 +1333,11 @@ impl Cagents {
             ));
             return Task::none();
         }
-        let check = self.check_worktree_deletions(selected.iter().filter_map(|row| match row {
-            SelectionRow::Worktree(project, worktree) => Some((*project, *worktree)),
-            _ => None,
-        }));
+        let (check, checks) =
+            self.check_worktree_deletions(selected.iter().filter_map(|row| match row {
+                SelectionRow::Worktree(project, worktree) => Some((*project, *worktree)),
+                _ => None,
+            }));
         match selected
             .into_iter()
             .map(|row| self.selected_row_target(row))
@@ -1317,6 +1347,7 @@ impl Cagents {
                 let dialog = Dialog {
                     targets,
                     error: None,
+                    _checks: checks,
                 };
                 let confirmation = dialog.question().skippable();
                 self.sidebar_selection_ui.resolving = None;
@@ -1356,7 +1387,8 @@ impl Cagents {
             }
             let visible = self.visible_sidebar_rows();
             return match dialog.targets.first().map(|target| target.row) {
-                Some(row) if visible.contains(&row) => {
+                // A dialog this one covered has the keyboard before the row.
+                Some(row) if visible.contains(&row) && !self.modal_is_open() => {
                     iced::widget::operation::focus(sidebar::selection_row_focus_id(row))
                         .map(cosmic::Action::App)
                 }
@@ -1364,11 +1396,12 @@ impl Cagents {
             };
         }
         if matches!(action, Action::CheckAgain) {
-            let check = self.check_worktree_deletions(
+            let (check, checks) = self.check_worktree_deletions(
                 dialog
                     .worktrees()
                     .map(|(project, worktree, _)| (project, worktree)),
             );
+            dialog._checks = checks;
             self.sidebar_selection_ui.dialog = Some(dialog);
             let focus = iced::widget::operation::focus(close_focus_id());
             return Task::batch([focus.map(cosmic::Action::App), check]);

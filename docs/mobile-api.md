@@ -1205,7 +1205,7 @@ same words. A phone needs no permission for it beyond being paired.
 or out of date, and `reading` until its branches and pull requests have been
 read once, when none listed doesn't mean there are none. `items` are last touched first. An item keeps its `id` when
 its branch gets a pull request, and names nothing on the computer. `title` is
-the best name there is for the work, and `summary` the first sentences written
+the best name there is for the work, and `summary` the first sentence written
 about what it does. `branch` is absent for a pull request whose branch isn't on
 the computer. `size` counts what its commits change, once measured, and
 `uncommitted` the files changed in its checkout since; `unpushed` says the
@@ -1419,9 +1419,9 @@ choose for the agent, as the desktop's new conversation offers it:
 
 | Field | Meaning |
 | --- | --- |
-| `models` | The models it lists, as a conversation's catalog has them: `id`, `label`, and `reasoning`, the efforts the model takes. `default_reasoning` is the effort it uses when none is chosen. Absent while the computer doesn't know the list, which it learns as the provider runs; `model` is then the only one to offer beside the provider's default. |
+| `models` | The models it lists, as a conversation's catalog has them: `id`, `label`, and `reasoning`, the efforts the model takes. `default_reasoning` is the effort it uses when none is chosen. Absent while the computer doesn't know the list, which it learns as the provider runs; `model` is then the only one to offer beside the provider's default. Where accounts are chosen automatically, it also has the models only another account lists, while that one is known to have usage left and the start would go to it; not for Antigravity. |
 | `default_model` | The `id` in `models` of the one the provider uses when none is chosen. Claude lists its own default as a model called `default`, and its settings can start it on another: this is then that one, or absent when `models` doesn't have it. |
-| `accounts` | The person's accounts with the provider, when it has more than one to choose from. Each has an `id`, a `label` (the name the person gave it, else the address it is signed in as), and, when known, its `plan` and an `allowance`: the `label` of the limit nearest to stopping it, `left_percent`, and `resets_at` in milliseconds. `limited` says it can't take work until a limit resets and `signed_out` that it needs signing in on the computer; the person may still choose either. |
+| `accounts` | The person's accounts with the provider, when it has more than one to choose from. Each has an `id`, a `label` (the name the person gave it, else the address it is signed in as), and, when known, its `plan` and an `allowance`: the `label` of the limit nearest to stopping it, or that a `limited` account waits for, `left_percent`, and `resets_at` in milliseconds. `limited` says it can't take work until a limit resets and `signed_out` that it needs signing in on the computer; the person may still choose either. |
 | `default_account` | The `id` in `accounts` of the one the agent runs and stays on when `session.start` names none: the one the person chose for the project. Absent when the computer picks one as the agent starts; it may then move a Claude or Codex agent to another between turns. |
 | `preferred_account` | When `default_account` is absent, the `id` in `accounts` of the one the computer picks while that account is signed in and has usage left: the person's default for the provider. Absent when they have none and the computer compares the accounts. |
 
@@ -1579,6 +1579,21 @@ that the computer hasn't read all its histories yet, as just after it
 started, so asking again may find more or change the order; it reads for a
 while before it answers, so a client can ask again at once.
 
+`unsearched` says that the search didn't look through everything that was said,
+so a conversation that matches may be missing. It is absent when the search
+did, without `query`, and from an older computer:
+
+| `unsearched` | Meaning |
+| --- | --- |
+| `reading` | Much of what was said is still to be read for the first time, which can take many minutes. |
+| `latest` | Only the latest is still to be read, which takes a moment. |
+| `partly` | Some of it couldn't be read or searched. |
+| `failed` | None of it could be searched. |
+
+Treat a value you don't know as `partly`. Each passes, so ask again while the
+person looks at the results, but unlike for `reading` above, wait between: a few
+seconds at first and longer after that, or about a minute for `partly`.
+
 The computer runs one of a phone's searches at a time. Of those that wait for
 it only the newest runs, so a client can search as the person types; the ones
 it replaced are `unavailable`.
@@ -1659,7 +1674,7 @@ sign-ins aren't listed. Each account has:
 | `detail` | Why it is `unavailable`, or `limited` without a limit of its own, to show the person. |
 | `back_at` | When a `limited` account can take work again, when known. |
 | `observed_at` | When it was last read. |
-| `stale` | That is too long ago to take the figures as how things are now. |
+| `stale` | The figures of the limit nearest to stopping it are too old to take as how things are now. A running chat can have reported them since `observed_at`. |
 | `windows` | Its limits, each a `label`, a `left_percent` from 0 to 100, `resets_at` when known, and `refilled` when it has reset since it was read, so that `left_percent` no longer holds. |
 | `extra` | Paid use beyond the plan, in words. |
 

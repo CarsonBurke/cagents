@@ -365,6 +365,9 @@ impl Cagents {
     /// Gives the keyboard back to the control the box opened over.
     fn leave_quick_chat(&mut self) -> Task<Message> {
         self.quick_chat.keyboard = Keyboard::Elsewhere;
+        if let Some(card) = self.workspace.focused() {
+            self.rest_pane_keys(card);
+        }
         match self.quick_chat.came_from.take() {
             Some(control) => iced::widget::operation::focus(control)
                 .map(cosmic::Action::App)
@@ -784,15 +787,18 @@ impl Cagents {
             }
             action => action,
         };
-        let sent = if let Some(reading) = &mut self.quick_chat.reading {
-            reading.send = Some(action);
-            let id = reading.id;
-            cosmic::task::future(async move {
-                tokio::time::sleep(PICTURE_WAIT).await;
-                Message::QuickChat(BoxAction::WaitedForPicture(id))
-            })
-        } else {
-            self.handle_chat_ui(action)
+        let sent = match &mut self.quick_chat.reading {
+            // One that an earlier message waits for is that message's: the
+            // clipboard wasn't read again for this one.
+            Some(reading) if reading.send.is_none() => {
+                reading.send = Some(action);
+                let id = reading.id;
+                cosmic::task::future(async move {
+                    tokio::time::sleep(PICTURE_WAIT).await;
+                    Message::QuickChat(BoxAction::WaitedForPicture(id))
+                })
+            }
+            _ => self.handle_chat_ui(action),
         };
         Some(Task::batch([placed, sent]))
     }

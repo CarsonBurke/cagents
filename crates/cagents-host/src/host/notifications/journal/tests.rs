@@ -101,6 +101,42 @@ use crate::{
 use rusqlite::Connection;
 
 #[test]
+fn a_damaged_journal_opens_and_takes_new_notices() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("attention.sqlite3");
+    let mut journal = Journal::open(&path).unwrap();
+    let done = journal
+        .record(event(TerminalId::new(), "done"), false)
+        .unwrap()
+        .unwrap();
+    drop(journal);
+    crate::host::damaged::tests::with_each_part_damaged(&path, |part, path| {
+        let mut journal = Journal::open_or_repair(path)
+            .unwrap_or_else(|error| panic!("{part} is damaged: {error}"));
+        assert!(
+            journal
+                .list()
+                .unwrap()
+                .iter()
+                .all(|notice| notice.id == done.id),
+            "{part}"
+        );
+        let next = journal
+            .record(event(TerminalId::new(), "next"), false)
+            .unwrap()
+            .unwrap();
+        assert!(
+            journal
+                .list()
+                .unwrap()
+                .iter()
+                .any(|notice| notice.id == next.id),
+            "{part}"
+        );
+    });
+}
+
+#[test]
 fn listing_reads_again_after_any_committed_write() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("attention.sqlite3");
@@ -1845,4 +1881,44 @@ fn merged_worktree_notices_stay_out_of_legacy_v3_projection_for_rollback_safety(
         .unwrap();
     assert_eq!(legacy_after, 0);
     let _ = session_notice;
+}
+
+#[test]
+fn a_merged_worktree_back_in_an_earlier_state_says_so_without_a_new_alert() {
+    use crate::notifications::{Content, MergedWorktree, MergedWorktreeReason};
+    let directory = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(&directory.path().join("attention.sqlite3")).unwrap();
+    let found = |reason, key: &str, preview: &str| {
+        Event::merged_worktree(
+            MergedWorktree {
+                repository: "/repo".into(),
+                worktree: "/repo/.worktrees/fix".into(),
+                pull_request_repository: "acme/repo".into(),
+                number: 42,
+                branch: "fix".into(),
+                reason,
+            },
+            key.into(),
+            Some(Content {
+                conversation: "fix".into(),
+                preview: preview.into(),
+                request: None,
+            }),
+        )
+    };
+    let ignored = found(MergedWorktreeReason::Ignored, "ignored", "Ignored files");
+    let edited = found(
+        MergedWorktreeReason::UncommittedAndIgnored,
+        "edited",
+        "Uncommitted changes and ignored files",
+    );
+    journal.record(ignored.clone(), false).unwrap().unwrap();
+    let second = journal.record(edited, false).unwrap().unwrap();
+    journal.acknowledge(second.id).unwrap();
+
+    assert!(journal.record(ignored.clone(), false).unwrap().is_none());
+    let [notice]: [Notice; 1] = journal.list().unwrap().try_into().unwrap();
+    assert_eq!(notice.event, ignored);
+    assert_eq!(notice.id, second.id);
+    assert!(notice.acknowledged);
 }
