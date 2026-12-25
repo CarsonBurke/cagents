@@ -3755,6 +3755,7 @@ mod tests {
             unused_limit_hold: None,
             restriction: Some(ResetRestriction::Paused),
             claude_usage: None,
+            read_at: None,
         };
         let reply = AccountReportReply(Report {
             sampled_at: 1_800_000_000_000,
@@ -6159,6 +6160,45 @@ mod tests {
             sessions: Vec::new(),
         }));
         exchange_matches_the_recording_of(Capability::WorktreeDisconnected, 330, &request, &reply);
+    }
+
+    #[test]
+    fn a_review_that_names_discards_matches_its_recording() {
+        use crate::{
+            worktree_content::{Inspection, Verdict},
+            worktree_deletion::{Content, Reply, Request, Review},
+        };
+
+        let request = Request::Review {
+            repository: "/project".into(),
+            path: "/project/.worktrees/feature".into(),
+        };
+        let content = Content::WithDiscards {
+            inspection: Inspection {
+                path: "/project/.worktrees/feature".into(),
+                branch: Some("feature".into()),
+                head: Some("1".repeat(40)),
+                verdict: Verdict::CommitsKept,
+                landed_in: None,
+                staged: 0,
+                modified: 0,
+                untracked: 0,
+                untracked_bytes: 0,
+                filtered: Vec::new(),
+                nested: Vec::new(),
+                ignored: Vec::new(),
+                ignored_total: 0,
+                token: Some("token".into()),
+            },
+            discarded: "discarded".into(),
+        };
+        let reply = Reply::Reviewed(Box::new(Review {
+            content,
+            merged_pull_request: None,
+            unpushed: Some(2),
+            sessions: Vec::new(),
+        }));
+        exchange_matches_the_recording_of(Capability::WorktreeDiscards, 330, &request, &reply);
     }
 
     #[test]

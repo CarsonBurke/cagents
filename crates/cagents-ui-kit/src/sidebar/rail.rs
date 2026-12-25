@@ -401,6 +401,7 @@ pub(super) fn control<'a>(
             (false, false) => tile_style::<false, false>(),
         })
         .selected(selected)
+        .current(selected)
         .padding(0)
         .width(Length::Fixed(CELL_WIDTH))
         .height(Length::Fixed(CELL_HEIGHT))

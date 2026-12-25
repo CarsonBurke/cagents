@@ -367,10 +367,10 @@ impl LifecycleCause {
             }
             Self::StartPaused => stopped_by.unwrap_or(StartProblem::Other).why_paused(),
             Self::PrecheckInterrupted => {
-                "cagents can't tell whether its first command has ended. Restart this computer, then enable the automation again."
+                "cagents can't tell whether its first command has ended. Restart the computer it runs on, then enable the automation again."
             }
             Self::PrecheckPaused => {
-                "This computer restarted before the result of its first command was saved. Check what the command did, then enable the automation again."
+                "The computer it runs on restarted before the result of its first command was saved. Check what the command did, then enable the automation again."
             }
             Self::RunInterrupted => {
                 "Its last run was cut off. Check what its chat got done, end that chat, then enable the automation again."
@@ -1572,6 +1572,14 @@ impl Firing {
                 .map_or(says, str::trim_start)
         };
         (!note.is_empty()).then_some(note)
+    }
+
+    /// What its run's `result` reports besides, which its note often repeats:
+    /// as it is, or after saying that its subagents are at work.
+    pub fn also_reported<'a>(&self, result: &'a agent_execution::ResultSummary) -> Option<&'a str> {
+        let reported = result.diagnostic.as_deref()?;
+        let repeated = self.note().is_some_and(|note| note.ends_with(reported));
+        (!repeated).then_some(reported)
     }
 
     /// Why this firing waits, where it does for something other than its turn:

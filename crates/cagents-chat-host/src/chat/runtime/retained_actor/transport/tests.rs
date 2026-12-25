@@ -4768,6 +4768,20 @@ fn connection_loss_requires_death_or_positive_authority_loss_evidence() {
         true
     ));
     assert!(!terminal_endpoint_error("timed out", true));
+    // A helper that can't read the lease for want of descriptors or memory
+    // refuses the request, and has not lost its daemon. One that finds the
+    // lease or its process gone has.
+    let lease =
+        |code| lease_result::<()>(Err(std::io::Error::from_raw_os_error(code).into())).unwrap_err();
+    for shortage in [libc::EMFILE, libc::ENFILE, libc::ENOMEM, libc::ENOBUFS] {
+        assert!(!terminal_endpoint_error(&lease(shortage), true));
+    }
+    for gone in [libc::ENOENT, libc::ESRCH, libc::EACCES] {
+        assert!(terminal_endpoint_error(&lease(gone), true));
+    }
+    let not_held = std::io::Error::other("daemon ownership is not held");
+    let error = lease_result::<()>(Err(not_held.into())).unwrap_err();
+    assert!(terminal_endpoint_error(&error, true));
 }
 
 #[test]
@@ -5456,11 +5470,18 @@ fn resident_scheduled_turn_defaults_to_none_for_older_helpers_and_round_trips() 
 
     let mut older = serde_json::to_value(&state).unwrap();
     older.as_object_mut().unwrap().remove("scheduled_turn");
+    assert!(older.get("turn_outcome").is_none());
     let decoded_older: Resident = serde_json::from_value(older).unwrap();
     assert_eq!(decoded_older.scheduled_turn, None);
+    assert_eq!(decoded_older.turn_outcome, None);
 
     state.scheduled_turn = Some(true);
+    state.turn_outcome = Some(crate::notifications::Kind::Failed);
     let encoded = serde_json::to_value(&state).unwrap();
     let decoded: Resident = serde_json::from_value(encoded).unwrap();
     assert_eq!(decoded.scheduled_turn, Some(true));
+    assert_eq!(
+        decoded.turn_outcome,
+        Some(crate::notifications::Kind::Failed)
+    );
 }

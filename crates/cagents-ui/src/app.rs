@@ -921,10 +921,12 @@ impl Cagents {
                 }),
             ),
         };
-        if strict && let Some(failure) = &status {
-            return Err(failure.cause.clone());
+        // Never a reason not to open: settings hold no pane or draft, and the
+        // file is left as it is.
+        if let Some(failure) = &status {
+            tracing::warn!(cause = %failure.cause, "opening with the default settings");
         }
-        let status = Vec::from_iter(status);
+        let mut status = Vec::from_iter(status);
         if settings.experiment(settings::Experiment::MultiDeviceWindow) {
             crate::device::offer_local_identity();
         }
@@ -989,6 +991,11 @@ impl Cagents {
                     return Err(format!("could not restore this window: {error}"));
                 }
                 tracing::error!(%error, "this window's saved state could not be opened");
+                status.push(StartupFailure {
+                    headline: "Couldn't open this window's saved panes and projects, so it opened without them.",
+                    cause: error.to_string(),
+                    key: None,
+                });
                 let save_health = SaveHealthState::writer_unavailable(default_database_path);
                 (
                     None,
@@ -1042,25 +1049,31 @@ impl Cagents {
         }
         let strict = first_frame_probe || instance::ui_launch_handshake_requested();
         let mut bootstrap = Self::bootstrap(strict, repair)?;
-        let view = bootstrap
-            .session
-            .as_ref()
-            .map(|session| {
-                session
-                    .operation_store()
-                    .load_window_view()
-                    .map_err(|error| error.to_string())?
-                    .map(|value| {
-                        serde_json::from_str::<WindowView>(&value)
-                            .map_err(|error| error.to_string())
-                    })
-                    .transpose()
-            })
-            .transpose();
-        let mut window_view = match view {
-            Ok(view) => view.flatten(),
+        let saved = bootstrap.session.as_ref().map_or(Ok(None), |session| {
+            session
+                .operation_store()
+                .load_window_view()
+                .map_err(|error| error.to_string())
+        });
+        let saved = match saved {
             Err(error) if strict => return Err(format!("could not restore window view: {error}")),
+            saved => saved,
+        };
+        // A layout this version can't use is no reason not to open: starting
+        // again would not mend it.
+        let view = saved.and_then(|value| {
+            value
+                .map(|value| serde_json::from_str::<WindowView>(&value))
+                .transpose()
+                .map_err(|error| error.to_string())
+        });
+        let mut window_view = match view {
+            Ok(view) => view,
             Err(error) => {
+                // The next save replaces it, and another version may read it.
+                if let Some(session) = &bootstrap.session {
+                    session.operation_store().keep_unread_window_view();
+                }
                 bootstrap.status.push(StartupFailure {
                     headline: "Couldn't restore this window's layout, so it opened with the default one.",
                     cause: error,
@@ -2147,9 +2160,10 @@ impl Application for Cagents {
                 UiActivationSource(self.activation_rx.clone()),
                 ui_activation_stream,
             )
-            .map(|activation| match activation.update {
-                Some(request) => Message::UiUpdate(request),
-                None => match (activation.session, activation.notice) {
+            .map(|activation| match (activation.update, activation.held) {
+                (Some(request), _) => Message::UiUpdate(request),
+                (None, Some(held)) => Message::Device(device_ui::Action::WindowHeld(held)),
+                (None, None) => match (activation.session, activation.notice) {
                     (Some(session), _) => Message::ActivateSession {
                         session,
                         token: activation.token,
@@ -2424,16 +2438,17 @@ impl Application for Cagents {
         // shown project whose conversation no pane holds. Always present, as
         // the bars below are, so their coming and going does not shift the
         // strip's widget state.
-        let workspace: Element<'_, Message> = widget::column::with_children(vec![
-            self.missing_checkout_banner(),
-            self.automation_request_notice(),
-            workspace,
-            #[cfg(target_os = "linux")]
-            self.browser_downloads_strip(),
-        ])
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into();
+        let workspace = self.hand_on_from_missing_checkout(
+            widget::column::with_children(vec![
+                self.missing_checkout_banner(),
+                self.automation_request_notice(),
+                workspace,
+                #[cfg(target_os = "linux")]
+                self.browser_downloads_strip(),
+            ])
+            .width(Length::Fill)
+            .height(Length::Fill),
+        );
         drop(workspace_part);
         let workspace = crate::ui_trace::region("workspace", workspace);
         let chrome_part = crate::ui_trace::part(crate::ui_trace::Phase::View, "chrome");
@@ -2679,6 +2694,10 @@ impl Application for Cagents {
                 oracle_message,
             },
         );
+        let task = match self.finish_awaited_window_close() {
+            Some(close) => Task::batch([task, close]),
+            None => task,
+        };
         let task = if self
             .window_exit
             .window_close_save

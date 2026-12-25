@@ -35,6 +35,7 @@ use serde_json::Value;
 
 use super::super::terminal_output;
 use super::{errors::error_report, recorded_agents};
+use crate::agent::codex::{GoalRecord, LONG_GOAL, goal_record, long_goal};
 use crate::agent::{CodexHistoryBase, CodexRolloutHead, Provider};
 use crate::agent_execution::transcript::{CURSOR_DIGITS, cursor_digits, is_short_cursor};
 use crate::chat::failure::mark_provider_error;
@@ -68,7 +69,8 @@ const TOOL_OUTPUT: usize = 64 * 1024;
 /// The patches kept for one edit's files, as much as a live item may hold.
 const EDIT_PATCHES: usize = 512 * 1024;
 /// Openings of the user-role messages Codex itself injects: project
-/// instructions, environment, skill bodies, goals, hooks and app-page context.
+/// instructions, environment, skill bodies, hooks and app-page context. What
+/// it writes about a goal is told by [`goal_record`].
 const HARNESS_CONTEXT: &[&str] = &[
     "# AGENTS.md instructions",
     "<environment_context>",
@@ -77,8 +79,6 @@ const HARNESS_CONTEXT: &[&str] = &[
     "<turn_aborted>",
     "<subagent_notification>",
     "<external_codex_apps_open_page>",
-    "<codex_internal_context",
-    "<goal_context>",
     "<hook_prompt",
     "<recommended_plugins>",
 ];
@@ -975,6 +975,7 @@ impl IdentityRecord<'_> {
             RecordKind::TurnStart
             | RecordKind::TurnEnd
             | RecordKind::RawOutput
+            | RecordKind::GoalUpdated
             | RecordKind::Other => return None,
         };
         Some(match explicit.as_deref().filter(|id| !id.is_empty()) {
@@ -1104,6 +1105,7 @@ enum RecordKind {
     Aborted,
     Error,
     Compacted,
+    GoalUpdated,
     Other,
 }
 
@@ -1122,6 +1124,7 @@ impl RecordKind {
             (Some("event_msg"), Some("patch_apply_end")) => Self::PatchApplied,
             (Some("event_msg"), Some("turn_aborted")) => Self::Aborted,
             (Some("event_msg"), Some("error")) => Self::Error,
+            (Some("event_msg"), Some("thread_goal_updated")) => Self::GoalUpdated,
             (Some("compacted"), _) => Self::Compacted,
             _ => Self::Other,
         }
@@ -1162,6 +1165,7 @@ pub(super) fn opening_title_at(path: &Path, id: &str) -> Option<crate::chat::Ope
     }
     let mut reader = BufReader::new(rollout.span(0, rollout.bytes().min(OPENING_BYTES)));
     let mut line = Vec::new();
+    let mut long_goal_asked = false;
     let mut fallback = None;
     loop {
         line.clear();
@@ -1181,6 +1185,7 @@ pub(super) fn opening_title_at(path: &Path, id: &str) -> Option<crate::chat::Ope
             b"\"user\"".as_slice(),
             b"\"UserMessage\"",
             b"\"user_message\"",
+            b"\"thread_goal_updated\"",
         ]
         .iter()
         .any(|kind| line.windows(kind.len()).any(|window| window == *kind))
@@ -1192,11 +1197,20 @@ pub(super) fn opening_title_at(path: &Path, id: &str) -> Option<crate::chat::Ope
         };
         let payload = &record["payload"];
         let text = match (record["type"].as_str(), payload["type"].as_str()) {
-            (Some("response_item"), Some("message")) if !rollout.paginated => {
-                match message(payload) {
-                    Some((Role::User, ItemContent::Text { text, .. })) => text,
-                    _ => continue,
+            (Some("response_item"), Some("message")) => match spoken(payload, rollout.paginated) {
+                Some((Role::User, content)) if asks_long_goal(&content) => {
+                    long_goal_asked = true;
+                    continue;
                 }
+                Some((Role::User, ItemContent::Text { text, .. })) => text,
+                _ => continue,
+            },
+            (Some("event_msg"), Some("thread_goal_updated")) if long_goal_asked => {
+                let Some(goal) = long_goal(payload) else {
+                    continue;
+                };
+                long_goal_asked = false;
+                goal
             }
             (Some("event_msg"), Some("user_message")) => {
                 payload["message"].as_str().unwrap_or_default().to_owned()
@@ -1358,6 +1372,8 @@ fn parse_rows(
     // parent's history before the first start, no message is known to have
     // joined one under way.
     let mut placing = TurnWork::default();
+    // Where in `items` a goal waits for the text Codex left out.
+    let mut goal_without_text = None;
     let mut reader = BufReader::new(reader);
     let mut text = Vec::new();
     for line in first_line.. {
@@ -1402,7 +1418,10 @@ fn parse_rows(
         }
         match kind {
             RecordKind::Message => {
-                if !paginated && let Some(entry) = message(payload) {
+                if let Some(entry) = spoken(payload, paginated) {
+                    if asks_long_goal(&entry.1) {
+                        goal_without_text = Some(items.len());
+                    }
                     let id = payload["id"]
                         .as_str()
                         .filter(|id| !id.is_empty())
@@ -1564,6 +1583,15 @@ fn parse_rows(
                     ),
                 ),
             )),
+            RecordKind::GoalUpdated => {
+                if let Some(index) = goal_without_text
+                    && let Some(goal) = long_goal(payload)
+                    && let ItemContent::Text { text, .. } = &mut items[index].content
+                {
+                    *text = goal;
+                    goal_without_text = None;
+                }
+            }
             RecordKind::Other => {}
         }
         // A record adds at most one item.
@@ -1804,28 +1832,59 @@ enum Recorded {
     McpToolCall,
 }
 
+/// Whether `content` is a `/goal` whose text is yet to be read.
+fn asks_long_goal(content: &ItemContent) -> bool {
+    matches!(content, ItemContent::Text { text, .. } if text == LONG_GOAL)
+}
+
+/// [`message`], where that says what was said. A `paginated` rollout has items
+/// for that, but none for a goal the person set.
+fn spoken(payload: &Value, paginated: bool) -> Option<(Role, ItemContent)> {
+    let sets_goal = || {
+        payload["role"] == "user"
+            && matches!(
+                goal_record(&content_text(&payload["content"])),
+                Some(GoalRecord::Asked(_) | GoalRecord::AskedLong)
+            )
+    };
+    (!paginated || sets_goal())
+        .then(|| message(payload))
+        .flatten()
+}
+
 /// A person's or the agent's message. Developer instructions and the
-/// context Codex injects as user messages are not part of the conversation.
+/// context Codex injects as user messages are not part of the conversation,
+/// but a goal the person set is, as the `/goal` a live chat shows.
 fn message(payload: &Value) -> Option<(Role, ItemContent)> {
     let role = match payload["role"].as_str()? {
         "user" => Role::User,
         "assistant" => Role::Assistant,
         _ => return None,
     };
-    let text = content_text(&payload["content"]);
-    if role == Role::User
-        && HARNESS_CONTEXT
-            .iter()
-            .any(|opening| text.trim_start().starts_with(opening))
-    {
-        return None;
+    let mut text = content_text(&payload["content"]);
+    if role == Role::User {
+        match goal_record(&text) {
+            Some(GoalRecord::Asked(goal)) => text = goal,
+            Some(GoalRecord::AskedLong) => text = LONG_GOAL.into(),
+            Some(GoalRecord::Hidden) => return None,
+            None if HARNESS_CONTEXT
+                .iter()
+                .any(|opening| text.trim_start().starts_with(opening)) =>
+            {
+                return None;
+            }
+            None => {}
+        }
     }
-    said(role, &payload["content"], &payload["phase"])
+    worded(role, text, &payload["phase"])
 }
 
 /// The words of a message that a person or the agent is known to have said.
 fn said(role: Role, content: &Value, phase: &Value) -> Option<(Role, ItemContent)> {
-    let text = content_text(content);
+    worded(role, content_text(content), phase)
+}
+
+fn worded(role: Role, text: String, phase: &Value) -> Option<(Role, ItemContent)> {
     if text.trim().is_empty() {
         return None;
     }
@@ -2823,12 +2882,214 @@ mod tests {
         }
     }
 
+    /// What Codex records as the user message that begins a turn it takes
+    /// for a goal.
+    const GOAL_PROMPT: &str = "<codex_internal_context source=\"goal\">\nContinue working toward the active thread goal.\n\n<objective>\nMake the tests pass\n</objective>\n</codex_internal_context>";
+
+    #[test]
+    fn what_codex_tells_the_model_of_a_goal_is_not_the_readers() {
+        let started = json!({"type":"event_msg","payload":{"type":"task_started"}});
+        let complete = json!({"type":"event_msg","payload":{"type":"task_complete"}});
+        // One that opens with Codex's words and goes on in the reader's.
+        let about = format!("{GOAL_PROMPT}\nWhy does this show?");
+        let items = parse(
+            lines(&[
+                started.clone(),
+                message("user", GOAL_PROMPT),
+                message("assistant", "Fixed the first test"),
+                complete.clone(),
+                started,
+                message("user", GOAL_PROMPT),
+                message("assistant", "Fixed the second test"),
+                // The first message in a turn Codex began itself asks for
+                // something new, as it does live; the next one steers.
+                message("user", &about),
+                message("assistant", "Looking"),
+                message(
+                    "user",
+                    "<codex_internal_context source=\"user_goal\">\nUser set goal status: \"paused\".\n</codex_internal_context>",
+                ),
+                message("user", "Only the reader"),
+                complete,
+            ])
+            .as_bytes(),
+        );
+        let shown: Vec<_> = items
+            .iter()
+            .map(|item| match &item.content {
+                ItemContent::Text { text, .. } => (item.role, text.as_str(), item.steered()),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (Role::Assistant, "Fixed the first test", false),
+                (Role::Assistant, "Fixed the second test", false),
+                (Role::User, about.as_str(), false),
+                (Role::Assistant, "Looking", false),
+                (Role::User, "Only the reader", true),
+            ]
+        );
+    }
+
+    fn user_goal(body: &str) -> Value {
+        message(
+            "user",
+            &format!(
+                "<codex_internal_context source=\"user_goal\">\n{body}\nUser set goal status: \"active\".\n</codex_internal_context>"
+            ),
+        )
+    }
+
+    fn long_user_goal() -> Value {
+        user_goal("User set the goal: [objective omitted; exceeds the evidence limit].")
+    }
+
+    fn goal_updated(objective: &str) -> Value {
+        json!({"type":"event_msg","payload":{"type":"thread_goal_updated","threadId":"thread","goal":{"objective":objective,"status":"active"}}})
+    }
+
+    #[test]
+    fn a_goal_the_reader_set_shows_as_they_sent_it() {
+        let started = json!({"type":"event_msg","payload":{"type":"task_started"}});
+        let complete = json!({"type":"event_msg","payload":{"type":"task_complete"}});
+        let long = "Make every test pass. ".repeat(40);
+        let shown = |records: &[Value]| -> Vec<_> {
+            parse(lines(records).as_bytes())
+                .into_iter()
+                .map(|item| {
+                    let steered = item.steered();
+                    match item.content {
+                        ItemContent::Text { text, .. } => (item.role, text, steered),
+                        other => panic!("{other:?}"),
+                    }
+                })
+                .collect()
+        };
+        assert_eq!(
+            shown(&[
+                user_goal("User set the goal: \"Fix \\\"it\\\"\\nnow\""),
+                goal_updated("Fix \"it\"\nnow"),
+                started.clone(),
+                message("user", GOAL_PROMPT),
+                message("assistant", "On it"),
+                // The goal began the turn, so this steers it, as it does live.
+                message("user", "Quickly"),
+                complete,
+                long_user_goal(),
+                // A last count for the goal it replaces is not its text.
+                goal_updated("Fix \"it\"\nnow"),
+                goal_updated(&long),
+                started,
+                message("user", "<goal_context>\nContinue\n</goal_context>"),
+                message("assistant", "All pass"),
+            ]),
+            [
+                (Role::User, "/goal Fix \"it\"\nnow".to_owned(), false),
+                (Role::Assistant, "On it".to_owned(), false),
+                (Role::User, "Quickly".to_owned(), true),
+                (Role::User, format!("/goal {long}"), false),
+                (Role::Assistant, "All pass".to_owned(), false),
+            ]
+        );
+        assert_eq!(
+            shown(&[long_user_goal()]),
+            [(Role::User, LONG_GOAL.to_owned(), false)]
+        );
+    }
+
+    /// A paginated rollout has an item for what was said, but not for a goal.
+    #[test]
+    fn a_goal_the_reader_set_shows_beside_a_paginated_rollouts_items() {
+        let long = "Make every test pass. ".repeat(40);
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rollout.jsonl");
+        let records = [
+            json!({"type":"session_meta","payload":{"id":"thread","history_mode":"paginated"}}),
+            user_goal("User set the goal: \"Fix the login test\""),
+            json!({"type":"event_msg","payload":{"type":"task_started"}}),
+            message("user", GOAL_PROMPT),
+            message("assistant", "On it"),
+            completed(json!({"type":"AgentMessage","id":"a1","phase":"commentary",
+                "content":[{"type":"Text","text":"On it"}]})),
+            message("user", "Quickly"),
+            completed(json!({"type":"UserMessage","id":"u1",
+                "content":[{"type":"text","text":"Quickly"}]})),
+            json!({"type":"event_msg","payload":{"type":"task_complete"}}),
+            long_user_goal(),
+            goal_updated(&long),
+        ];
+        std::fs::write(&path, lines(&records) + "\n").unwrap();
+        let shown: Vec<_> = read(&path)
+            .unwrap()
+            .into_iter()
+            .map(|item| match item.content {
+                ItemContent::Text { text, .. } => (item.role, text),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (Role::User, "/goal Fix the login test".to_owned()),
+                (Role::Assistant, "On it".to_owned()),
+                (Role::User, "Quickly".to_owned()),
+                (Role::User, format!("/goal {long}")),
+            ]
+        );
+        assert_eq!(
+            opening_title_at(&path, "thread"),
+            crate::chat::OpeningTitle::from_text("/goal Fix the login test")
+        );
+    }
+
+    #[test]
+    fn a_goal_the_reader_set_names_the_conversation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("rollout.jsonl");
+        let title = |records: &[Value]| {
+            let mut all = vec![json!({"type":"session_meta","payload":{"id":"thread"}})];
+            all.extend_from_slice(records);
+            std::fs::write(&path, lines(&all) + "\n").unwrap();
+            opening_title_at(&path, "thread")
+        };
+        assert_eq!(
+            title(&[user_goal("User set the goal: \"Fix the login test\"")]),
+            crate::chat::OpeningTitle::from_text("/goal Fix the login test")
+        );
+        let long = "Fix the login test. ".repeat(40);
+        assert_eq!(
+            title(&[long_user_goal(), goal_updated(&long)]),
+            crate::chat::OpeningTitle::from_text(&format!("/goal {long}"))
+        );
+        assert_eq!(title(&[long_user_goal()]), None);
+    }
+
+    #[test]
+    fn a_goals_prompt_names_no_conversation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("rollout.jsonl");
+        let mut records = vec![
+            json!({"type":"session_meta","payload":{"id":"thread"}}),
+            message("user", GOAL_PROMPT),
+        ];
+        std::fs::write(&path, lines(&records) + "\n").unwrap();
+        assert_eq!(opening_title_at(&path, "thread"), None);
+        records.push(message("user", "Fix the login test"));
+        std::fs::write(&path, lines(&records) + "\n").unwrap();
+        assert_eq!(
+            opening_title_at(&path, "thread"),
+            crate::chat::OpeningTitle::from_text("Fix the login test")
+        );
+    }
+
     /// What Codex tells its model in the person's or the agent's name is not
     /// part of what they said, whatever it opens with.
     #[test]
     fn what_codex_told_its_model_is_nobodys_message() {
         let turn = json!({"type":"event_msg","payload":{"type":"task_started"}});
-        let goal = "<codex_internal_context source=\"goal\">\nContinue working toward the goal.";
+        let goal = "<codex_internal_context source=\"goal\">\nContinue working toward the goal.\n</codex_internal_context>";
         let records = [
             turn.clone(),
             message("user", "<some_later_context>\nCodex's own words"),

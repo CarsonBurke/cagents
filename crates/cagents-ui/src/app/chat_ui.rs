@@ -1187,6 +1187,9 @@ pub(super) struct State {
     /// leaves in the daemon is only known when it answers, so the answer is
     /// what retires it.
     abandoned: HashMap<Target, chat::Session>,
+    /// Starts whose answer named another conversation than their card, which
+    /// is being saved in the card's place.
+    rebinding: HashSet<Target>,
     /// Conversations being given up in the background after their card left.
     retiring: HashSet<Target>,
     first_send_rollbacks: HashMap<CardId, FirstSendRollback>,
@@ -1291,6 +1294,8 @@ pub(super) struct State {
     /// Fresh starts that need the daemon to acknowledge their shared source edit.
     fresh_starts: HashMap<CardId, blocked_recovery::PendingFreshStart>,
     deferred_pane_resumes: HashMap<CardId, pane_resume::DeferredResume>,
+    /// Agents to start once the closed project each works in is open again.
+    agent_project_reopens: HashMap<CardId, PathBuf>,
     /// A message to resume a conversation's stopped work, held for a card
     /// reopening without a chat runtime until its conversation attaches.
     held_for_start: HashMap<CardId, HeldUpdateResume>,
@@ -1365,6 +1370,7 @@ impl Default for State {
             view_refusals: HashSet::new(),
             explicit_starts: HashMap::new(),
             abandoned: HashMap::new(),
+            rebinding: HashSet::new(),
             retiring: HashSet::new(),
             first_send_rollbacks: HashMap::new(),
             background_closes: HashMap::new(),
@@ -1403,6 +1409,7 @@ impl Default for State {
             blocked_starts: HashMap::new(),
             fresh_starts: HashMap::new(),
             deferred_pane_resumes: HashMap::new(),
+            agent_project_reopens: HashMap::new(),
             held_for_start: HashMap::new(),
             held_for_update: HashMap::new(),
             held_until_saved: HashMap::new(),
@@ -1490,6 +1497,7 @@ impl State {
             parked,
             fresh_offers,
             blocked_starts,
+            agent_project_reopens,
             blocked_details,
             folded_queues,
             removed_accounts,
@@ -1530,6 +1538,7 @@ impl State {
             generation: _,
             reopening_deadline: _,
             abandoned: _,
+            rebinding: _,
             retiring: _,
             background_closes: _,
             stops_resumed: _,
@@ -1579,6 +1588,7 @@ impl State {
         parked.remove(&card);
         fresh_offers.remove(&card);
         blocked_starts.remove(&card);
+        agent_project_reopens.remove(&card);
         blocked_details.remove(&card);
         removed_accounts.remove(&card);
         restorable_accounts.remove(&card);
@@ -1648,6 +1658,43 @@ impl State {
 
     pub(super) fn transition_pending(&self) -> bool {
         !self.phases.is_empty() || !self.abandoned.is_empty() || !self.retiring.is_empty()
+    }
+
+    /// Whether closing the window now could lose track of a conversation. One
+    /// that only reconnects to what its card already names is safe to leave:
+    /// the next window reconnects to it the same way.
+    pub(super) fn holds_window_close(&self) -> bool {
+        self.close_holds().next().is_some()
+    }
+
+    /// The chats that hold the window; see [`Self::holds_window_close`].
+    pub(super) fn close_holds(&self) -> impl Iterator<Item = CardId> + '_ {
+        self.abandoned
+            .keys()
+            .chain(&self.retiring)
+            .chain(&self.rebinding)
+            .map(|target| target.card)
+            .chain(self.phases.iter().filter_map(|(card, phase)| {
+                let holds = match phase {
+                    Phase::Starting(attempt) => {
+                        !matches!(
+                            attempt.intent,
+                            chat::Intent::Restore
+                                | chat::Intent::RestoreExisting
+                                | chat::Intent::OpenHistory
+                        ) || attempt.recovery.is_some()
+                            || attempt.shared_attachment.is_some()
+                            || attempt.upgrade_committed
+                            || attempt.upgrade_unsaved
+                            || attempt.resume_committed
+                    }
+                    Phase::SavingDraft { .. }
+                    | Phase::SavingHistoryResume(_)
+                    | Phase::Returning { .. }
+                    | Phase::Closing { .. } => true,
+                };
+                holds.then_some(*card)
+            }))
     }
 
     /// Whether a closed chat's conversation is still being stopped. Its pane
@@ -4557,9 +4604,9 @@ pub(super) struct Runtime {
     /// the wakeup: its row says it is stopping while it is still scheduled
     /// and the turn that is to stop it has yet to end.
     schedule_stops: Vec<view::ScheduleStop>,
-    /// The turn a Stop pressed here was for, by its generation: it reads as
-    /// stopping until it ends, whatever its provider still says of it.
-    stopped_turn: Option<u64>,
+    /// The turn a Stop pressed here was for: it reads as stopping until it
+    /// ends, whatever its provider still says of it.
+    stopped_turn: Option<status::StoppedTurn>,
     /// The scheduled run whose details the inspector shows beneath its row.
     schedule_shown: Option<view::ScheduleStop>,
     changes: changes::State,
@@ -4789,6 +4836,12 @@ pub(super) struct Runtime {
     /// The keys that do nothing pressed again, and until when: see
     /// [`request_keys::SECOND_PRESS`].
     composer_rests: std::cell::Cell<Option<request_keys::KeyRest>>,
+    /// Until when the send key leaves the queue alone: see
+    /// [`Runtime::rest_queue_key`].
+    queue_key_rests: std::cell::Cell<Option<Instant>>,
+    /// The provider left a Send now unanswered, and the messages it was for
+    /// still wait.
+    send_now_unanswered: bool,
     commands: commands::Commands,
     next_command: u64,
     disconnected: bool,

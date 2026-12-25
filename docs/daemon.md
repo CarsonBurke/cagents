@@ -212,14 +212,14 @@ cagents daemon stop --confirm
 | `daemon restart [--check \| --confirm DAEMON]` | Stop the background service and start it again, even when it doesn't answer (see below) |
 | `daemon preflight` | Print a short-lived shutdown capability for `daemon stop --confirm` |
 | `daemon prepare-upgrade --yes` | Save resumable chats and terminals and stop for a full upgrade |
-| `daemon abandon-upgrade --yes` | Archive an interrupted upgrade checkpoint without resuming it |
+| `daemon abandon-upgrade --yes` | Set an interrupted update aside, so that cagents starts without it; refuses if it finds agents left running in chats, or can't tell, unless given `--ignore-running-agents` |
 | `daemon protocol-version` | Print this executable's wire protocol version without contacting a daemon |
 | `daemon store-schema` | Print the shared workspace store's schema on disk, or nothing if there is none; refuses while a daemon runs |
 | `daemon downgrade-store SCHEMA` | Convert the shared workspace store back to an older schema for an older release; refuses while a daemon runs |
 | `terminal list`, `spawn`, `write`, `close`, `snapshot`, `wait` | Inspect and drive daemon-hosted terminals |
 | `project open`, `list`, `close` | Manage the projects every window shares, with or without a window running |
 | `channel spawn`, `list`, `close` | Manage the channels every window shares. Commands take a channel by its title, its ID or at least four characters of that; one that fits several names them and does nothing |
-| `channel move [PANE_OR_SESSION_OR_AGENT] (--to CHANNEL \| --new TITLE [--project PATH])` | Move a live pane to a channel of any open project without restarting its session, into an existing channel or a new one titled `TITLE`, made in the project the pane is shown in or the one `--project` (also `--repository`) names. A chat or terminal no pane shows, such as one from `terminal spawn`, opens its pane there. The pane keeps working in its own checkout, and the reply says so when that is another project; a file or pull request view stays among its project's channels; accepts full pane/session IDs or an agent's full ID, unique ID prefix or unique name, and says where the pane now is. From a cagents terminal, leaving out the pane moves that terminal's own; see [Hosted agent execution](agent-execution.md#finding-other-sessions) |
+| `channel move [PANE_OR_SESSION_OR_AGENT] (--to CHANNEL \| --new TITLE [--project PATH])` | Move a live pane to a channel of any open project without restarting its session, into an existing channel or a new one titled `TITLE`, made in the project the pane is shown in or the one `--project` (also `--repository`) names. A chat or terminal no pane shows, such as one from `terminal spawn`, opens its pane there. The pane keeps working in its own checkout, and the reply says so when that is another project; a file or pull request view stays among its project's channels; accepts a pane's full ID, a session's or an agent's full ID or unique ID prefix, or an agent's unique name, and says where the pane now is. From a cagents terminal, leaving out the pane moves that terminal's own; see [Hosted agent execution](agent-execution.md#finding-other-sessions) |
 | `sessions [--project PATH \| --all \| --channel [CHANNEL] [--all]]` (alias `ls`), `whoami` | List live chats and agents in terminals in this project or everyone in a channel, or identify the caller and its peers; see [Hosted agent execution](agent-execution.md#finding-other-sessions) |
 | `transcript SESSION [-n N] [--before CURSOR] [--tools] [--full]` (alias `history`) | Read one page of a chat from its provider's saved history; see [Reading your channel](agent-execution.md#reading-your-channel) |
 | `resume [SESSION... \| --channel [CHANNEL] \| --project PATH \| --all] [--list]` | Reopen chats whose agent stopped, as each pane's Resume does in the app, for example on a headless machine after a reboot; exits 4 when one could not resume, saying why. With nothing named, or `--list`, lists what can be resumed and why each stopped; see [Resume a saved chat](user-guide.md#resume-a-saved-chat) |
@@ -618,9 +618,37 @@ unless the update is recorded as finished. A Linux computer whose hostname
 changed counts as another one. If nothing recorded the computer, because a
 version that doesn't record it had the data last or an unreadable claim was
 moved aside, restore decides from the checkpoint alone, as it does without a
-reboot. The daemon refuses to start before that only if the checkpoint carries a
-running terminal that restore may not start again: the reboot ended it, so
-restore would fail, but only after it had restarted conversations.
+reboot. The daemon refuses to start before that only if a checkpoint ready to
+restore carries a terminal that the reboot ended and restore may not start
+again, as the update could be another computer's.
+
+Opening cagents then says that an update was interrupted. If another computer
+uses the same data folder, close cagents there first, as it may still be
+updating. **Open cagents** first looks for agent programs that were left
+running in chats, and names any it finds instead of starting. Then it sets the
+update aside and starts, and the daemon saves the conversation IDs as described
+above. It sets aside only the update it told you about: if that has changed
+since, starting cagents says what it finds. Terminals that were running need to
+be started again. Agents that were cut off [go on by
+themselves](agent-execution.md#results-and-retries), except after an update from
+0.2.19: that version didn't record whether someone had asked an agent to stop, so
+they wait for you to continue them. Other chats reopen by
+themselves only if **Reopen chats and agents** is on
+([`resume_sessions_after_reboot`](configuration.md)). You find your chats under
+**Resume chat** in the new tab (+) menu.
+
+Setting an update aside changes nothing while a daemon serves the data, also
+from another runtime directory or on another computer, while an update on this
+computer is running, or if the ownership record of the data can't be read. That
+refusal names the file, and says when it is safe to move it. What a crash or a
+restart of the computer leaves behind doesn't refuse. Between two daemons of an
+update on another computer, nothing here shows that update: close cagents there
+first.
+
+Without a window, the refusal names the command that does this,
+`cagents daemon abandon-upgrade --yes`. It checks what the button checks. As for
+the button, agent programs on another computer can't be seen, so run it only
+when no other computer that uses the data folder is running or updating cagents.
 
 Cleanup reads the archives too, for the sessions they name. One that this
 version can't decode is skipped with a warning, once per daemon. While it is
@@ -729,19 +757,43 @@ the reason when reopened. Each later daemon start tries again to reattach the
 retained holder; the record is cleared once the conversation is reattached or
 explicitly closed, or at the next daemon start after its holder is gone (for
 example after a reboot), when only the log names it for manual recovery from
-provider storage. Failures that concern the checkpoint itself still stop
-startup and keep it replayable.
+provider storage. A carried terminal that ended before its new daemon adopted
+it, because the computer restarted or because its holder and its program are
+both recorded as gone, is not run again: startup goes on without it, archives
+the checkpoint as `daemon-upgrade.lost-terminal.<id>.json`, and its card
+recovers from its saved record. Conversation IDs that only that archive holds
+are saved from it, as from an abandoned update's. Failures that concern the
+checkpoint itself still stop startup and keep it replayable.
+
+A process that can't be read, as when the daemon is out of file descriptors,
+doesn't count as gone. If another user's process now has a dead holder's ID, the
+holder counts as gone, since a holder never changes user. The program it ran may
+have, as `sudo` does. So if another user's process has that program's ID and
+macOS, or Linux with `/proc` mounted `hidepid=1`, won't describe it, the
+terminal is treated as possibly running until that process exits.
 
 Within the boot that saved it, an interrupted checkpoint is never blindly
 replayed or skipped. Opening cagents then says
 that an update was interrupted, and its **Open cagents** button starts without
-the checkpoint. The button first looks for agent programs the stopped daemon
-left running, and names any it finds instead of starting.
+the checkpoint. You then find your chats under **Resume chat** in the new tab
+(+) menu. The button first looks for agent programs the stopped daemon
+left running in chats, and names any it finds instead of starting. It doesn't
+look for agents in terminals, or for programs that the next daemon takes over.
 
-After confirming that every previous provider writer has stopped,
-`cagents daemon abandon-upgrade --yes` archives the retained checkpoint without
-resuming any process. It requires a stopped daemon and leaves every earlier
-archive in place. A provider may have
+`cagents daemon abandon-upgrade --yes` does the same from a terminal: it
+archives the retained checkpoint without resuming any process. It requires a
+stopped daemon and leaves every earlier archive in place. Like the button, it
+first looks for agent programs still running in chats, names any it finds and
+changes nothing; `--yes` doesn't answer for those. Stop them and run it again.
+An agent program whose environment can't be read could be one of them, also
+after a restart of the computer. If you are sure that no agent is still working
+in any of your chats, add `--ignore-running-agents`. It goes on regardless, and
+opening the chat of an agent that is still at work then puts two agents in one
+chat. No agent carries on by itself in a chat whose old program still runs. One
+that was cut off tries a few times in the first minutes; if the old program
+still runs after that, it says that it couldn't go on, and waits for you to
+resume it. The command runs in the version it is called from, so a refusal gives
+its path if `cagents` in a terminal is another version. A provider may have
 named a conversation's thread only after its pane was saved, leaving the
 checkpoint as the only record of that ID; the command lists those
 conversations, and the next daemon start saves each ID to the agent and pane

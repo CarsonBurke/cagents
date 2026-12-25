@@ -1820,6 +1820,7 @@ pub(in crate::host) struct RestoredUpgrade {
 pub(super) struct RestoreFinalization {
     store: Arc<crate::upgrade::handoff::Store>,
     interrupted_setups: bool,
+    lost_terminals: bool,
     #[cfg(target_os = "macos")]
     restoring_digest: Option<String>,
 }
@@ -1834,7 +1835,7 @@ impl RestoredUpgrade {
     pub(in crate::host) fn checkpoint_digest_for_removal(&self) -> Option<&str> {
         self.finalization
             .as_ref()
-            .filter(|finalization| !finalization.interrupted_setups)
+            .filter(|finalization| !finalization.interrupted_setups && !finalization.lost_terminals)
             .and_then(|finalization| finalization.restoring_digest.as_deref())
     }
 
@@ -1853,7 +1854,13 @@ impl RestoredUpgrade {
             return Ok(());
         };
         let store = &finalization.store;
-        let result = if finalization.interrupted_setups {
+        let result = if finalization.lost_terminals {
+            // This archive also serves an interrupted setup of the same update.
+            store.archive_lost_terminal().map(|evidence| {
+                tracing::warn!(evidence = %evidence.display(),
+                    "A terminal was lost in the update; its checkpoint was preserved and other sessions were restored");
+            })
+        } else if finalization.interrupted_setups {
             store.archive_interrupted_setup().map(|evidence| {
                 tracing::warn!(evidence = %evidence.display(),
                     "Interrupted worktree setup requires explicit review; its checkpoint was preserved and other sessions were restored");
@@ -2096,6 +2103,7 @@ pub(in crate::host) fn stage_installed_carried_terminals(
         finalization: Some(RestoreFinalization {
             store,
             interrupted_setups: false,
+            lost_terminals: false,
             restoring_digest: None,
         }),
     }))
@@ -2241,8 +2249,9 @@ pub(super) fn restore_upgrade_checkpoint(
         .any(|chat| ChatRestore::of(chat) != ChatRestore::Retained)
     {
         checkpoint.require_ready().map_err(|error| format!(
-            "{error}. Evidence: {}. After inspecting the exact provider conversations, `cagents daemon abandon-upgrade --yes` archives this checkpoint and permits an empty daemon start; native sessions then require explicit manual recovery",
-            store.path.display()
+            "{error}. Evidence: {}. After inspecting the exact provider conversations and stopping any agent still running in them, `{} daemon abandon-upgrade --yes` archives this checkpoint, so that the daemon starts without reopening its chats; opening a chat continues it. If the command finds agents still running in chats, it names them and changes nothing",
+            store.path.display(),
+            crate::upgrade::this_command()
         ))?;
     }
     for terminal in &checkpoint.terminals {
@@ -2314,6 +2323,7 @@ pub(super) fn restore_upgrade_checkpoint(
     let mut unattached = Vec::new();
     let mut reattached = Vec::new();
     let mut interrupted_setups = false;
+    let mut lost_terminals = false;
     // Codex restarts stay serial: a TUI needs its exact listener first, and
     // servers starting together would queue behind each other's startup lock.
     // Share lock queue time so one external lock holder cannot delay every
@@ -2376,6 +2386,14 @@ pub(super) fn restore_upgrade_checkpoint(
                 setup_restore::retain_pane(host, &terminal.source, &terminal.source.launch);
             } else if checkpoint.preserve_carried {
                 let id = terminal.source.id;
+                if carried_terminal_ended(host, &checkpoint.proof, id, holders) {
+                    tracing::warn!(terminal = %id,
+                        program = %terminal.source.launch.program,
+                        working_directory = %terminal.source.launch.working_directory.display(),
+                        "a terminal carried across the upgrade ended before it was adopted; nothing was run again and its pane reopens from its saved record");
+                    lost_terminals = true;
+                    continue;
+                }
                 let resumed = if can_resume_console {
                     restore_interrupted_console(
                         host,
@@ -2410,8 +2428,7 @@ pub(super) fn restore_upgrade_checkpoint(
                     Err(error) => return Err(error),
                 }
                 return Err(format!(
-                    "Terminal {} could not be authenticated for continued ownership; no recipe restart was authorized. Its checkpoint was retained for explicit recovery",
-                    terminal.source.id
+                    "Terminal {id} could not be authenticated for continued ownership; no recipe restart was authorized. Its checkpoint was retained for explicit recovery. Once nothing of that terminal is still running, `cagents daemon stop` and then `cagents daemon abandon-upgrade --yes` archive the checkpoint, and the daemon starts without it"
                 ));
             }
         }
@@ -2711,6 +2728,7 @@ pub(super) fn restore_upgrade_checkpoint(
         finalization: Some(RestoreFinalization {
             store,
             interrupted_setups,
+            lost_terminals,
             #[cfg(target_os = "macos")]
             restoring_digest: Some(restoring_digest),
         }),
@@ -2750,7 +2768,7 @@ pub(super) fn forget_departed_unattached(store: &crate::upgrade::handoff::Store)
                 Ok(None) => true,
                 // A record outliving its holder process, as after that holder
                 // was killed, leaves nothing to reattach or close either.
-                Ok(Some(record)) => !record.holder.is_current(),
+                Ok(Some(record)) => record.holder_gone(),
                 Err(error) => {
                     tracing::warn!(session = %conversation.id, %error,
                         "kept unattached conversation whose holder evidence cannot be read");
@@ -3056,6 +3074,32 @@ pub(super) fn restore_interrupted_console(
     Ok(true)
 }
 
+/// Whether a carried terminal that could not be adopted has certainly ended:
+/// the computer restarted since the checkpoint, or this boot's own record of
+/// its holder names a holder and a program that are both gone. A record that is
+/// missing or unreadable proves nothing, since the original may still run.
+///
+/// This never authorizes a launch. Reopening the pane checks again for anything
+/// the terminal left running.
+fn carried_terminal_ended(
+    host: &SharedHost,
+    saved_by: &HostSessionProof,
+    id: TerminalId,
+    holders: Option<&std::path::Path>,
+) -> bool {
+    let rebooted = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        saved_by.boot_id != state.proof().boot_id
+    };
+    rebooted
+        || holders.is_some_and(|holders| {
+            matches!(
+                crate::terminal::holder::evidence(&holder_socket(holders, id)),
+                Ok(Some(record)) if record.holder_gone() && record.root.is_gone()
+            )
+        })
+}
+
 /// Adopts a carried terminal from the holder its predecessor left it with,
 /// reporting whether it did.
 ///
@@ -3217,7 +3261,7 @@ pub(super) fn adopt_carried_terminal(
         // registered holder still owns the result. Adoption failure must not
         // reinterpret that result as permission to execute its recipe again.
         match crate::terminal::holder::evidence(&socket) {
-            Ok(Some(record)) if record.holder.is_current() => {
+            Ok(Some(record)) if !record.holder_gone() => {
                 tracing::warn!(terminal = %id, %error,
                     "registered holder still owns this terminal; recipe fallback is refused");
                 return false;

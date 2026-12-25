@@ -812,6 +812,7 @@ impl Cagents {
     pub(super) fn request_window_close(&mut self, window: window::Id) -> Task<Message> {
         let _ = crate::operation_recovery::note_close_blocked_shared(&self.operation_recovery);
         self.dialogs.close_save_error = None;
+        self.dialogs.awaited_close = None;
         if self.window_close_transient_blocker().is_some()
             || self.unsent_changes_at_close().is_some()
         {
@@ -819,6 +820,11 @@ impl Cagents {
                 self.dialogs.automation_close_generation.wrapping_add(1);
             self.dialogs.update_losing_changes = None;
             self.dialogs.transient_work_close = Some(window);
+            self.dialogs.awaited_close = Some(overlay_stack::AwaitedClose {
+                asked: Instant::now(),
+                chats: HashSet::new(),
+                other: false,
+            });
             return dialog_ui::Question::CloseWithUnsavedWork.focus(
                 widget::Id::new(TRANSIENT_CLOSE_CANCEL),
                 widget::Id::new(TRANSIENT_CLOSE_DISCARD),
@@ -827,6 +833,59 @@ impl Cagents {
         self.dialogs.transient_work_close = None;
         let dirty = self.dirty_window_editors().collect();
         self.begin_dirty_close(DirtyCloseIntent::Application(window), dirty)
+    }
+
+    /// Closes the window once the chats its open question waited for have
+    /// settled: the person asked for the close and hasn't taken it back. If
+    /// one of them failed, or anything else did meanwhile, the question goes
+    /// and the window stays, with the failure in sight.
+    pub(super) fn finish_awaited_window_close(&mut self) -> Option<Task<Message>> {
+        let window = self.dialogs.transient_work_close?;
+        let mut awaited = self.dialogs.awaited_close.take()?;
+        awaited.chats.extend(self.chat_ui.close_holds());
+        awaited.other |= self.unsaved_close_blocker().is_some()
+            || self.unsent_changes_at_close().is_some()
+            || self.pane_close_blocker(&awaited.chats).is_some();
+        if awaited.other
+            || awaited.chats.is_empty()
+            || self.window_close_transient_blocker().is_some()
+            || self.core.main_window_id() != Some(window)
+        {
+            self.dialogs.awaited_close = Some(awaited);
+            return None;
+        }
+        self.dialogs.transient_work_close = None;
+        Some(if self.awaited_close_failed(&awaited) {
+            self.focus_after_closing(ModalLayer::TransientWorkClose)
+        } else {
+            self.request_window_close(window)
+        })
+    }
+
+    /// Whether a chat the close waited for has settled badly, or anything has
+    /// failed since the close was asked for.
+    fn awaited_close_failed(&self, awaited: &overlay_stack::AwaitedClose) -> bool {
+        let holding: HashSet<CardId> = self.chat_ui.close_holds().collect();
+        awaited
+            .chats
+            .difference(&holding)
+            .any(|card| self.chat_settled_badly(*card))
+            || self
+                .status
+                .as_ref()
+                .is_some_and(|notice| notice.severity == NoticeSeverity::Error)
+            || self.notices.recent().any(|entry| {
+                entry.notice.severity == NoticeSeverity::Error && entry.raised_at >= awaited.asked
+            })
+    }
+
+    /// Whether the window goes, with nothing more to answer, once the chats
+    /// its open question waits for have settled well.
+    pub(super) fn closes_once_chats_settle(&self) -> bool {
+        self.dialogs.awaited_close.as_ref().is_some_and(|awaited| {
+            !awaited.other && !awaited.chats.is_empty() && !self.awaited_close_failed(awaited)
+        }) && self.session.is_some()
+            && self.dirty_window_editors().next().is_none()
     }
 
     /// Asks whether `update`, which closes this window, may lose changes the
@@ -840,6 +899,7 @@ impl Cagents {
             self.dialogs.automation_close_generation.wrapping_add(1);
         self.dialogs.transient_work_close = Some(self.core.main_window_id()?);
         self.dialogs.close_save_error = None;
+        self.dialogs.awaited_close = None;
         self.dialogs.update_losing_changes = Some(update);
         Some(dialog_ui::Question::CloseWithUnsavedWork.focus(
             widget::Id::new(TRANSIENT_CLOSE_CANCEL),
@@ -1237,6 +1297,17 @@ impl Cagents {
     }
 
     pub(super) fn window_close_transient_blocker(&self) -> Option<&'static str> {
+        self.unsaved_close_blocker()
+            .or_else(|| {
+                self.chat_ui
+                    .holds_window_close()
+                    .then_some("Wait for the chat to finish starting or changing views.")
+            })
+            .or_else(|| self.pane_close_blocker(&HashSet::new()))
+    }
+
+    /// What outside the panes a close would lose or cut short.
+    fn unsaved_close_blocker(&self) -> Option<&'static str> {
         if self.operation_recovery_pending() {
             return Some(
                 "A file change didn't finish. Wait for it, or choose Retry file recovery.",
@@ -1257,12 +1328,19 @@ impl Cagents {
         if self.device_ui.busy() {
             return Some("Wait for the device operation to finish.");
         }
-        if self.chat_ui.transition_pending() {
-            return Some("Wait for the chat to finish starting or changing views.");
-        }
+        None
+    }
+
+    /// What in a pane a close would lose or cut short, but for a message on
+    /// its way from one of the `awaited` chats, which settles by itself.
+    fn pane_close_blocker(&self, awaited: &HashSet<CardId>) -> Option<&'static str> {
         self.cards
-            .values()
-            .find_map(CardRuntime::restart_blocker)
+            .iter()
+            .filter(|(card, runtime)| {
+                !(awaited.contains(*card)
+                    && matches!(runtime, CardRuntime::Chat(chat) if chat.message_on_its_way()))
+            })
+            .find_map(|(_, runtime)| runtime.restart_blocker())
             .or_else(|| self.parked_chat_restart_blocker())
     }
 

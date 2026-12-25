@@ -515,7 +515,7 @@ impl Recovery {
 /// The daemon's refusal of a retained Claude conversation whose earlier
 /// process ended without recording its close. Only a later boot proves that
 /// process gone.
-pub const UNPROVEN_OWNER_REFUSAL: &str = "This conversation's earlier Claude process ended without recording its close, and cagents cannot prove that nothing else still holds the conversation, so nothing was started in its place. It can be reopened after you restart this computer.";
+pub const UNPROVEN_OWNER_REFUSAL: &str = "This conversation's earlier Claude process ended without recording its close, and cagents cannot prove that nothing else still holds the conversation, so nothing was started in its place. It can be reopened after you restart the computer it runs on.";
 
 /// How the daemon's refusal begins for a conversation whose restart after an
 /// update failed and was stopped again. Nothing of it runs and nothing was
@@ -541,7 +541,20 @@ pub fn update_restart_stopped(reason: &str) -> String {
 /// ownership begins.
 pub const STARTUP_RECOVERY_REFUSAL: &str = "Startup recovery retained original ownership";
 
+/// The daemon's refusal to attach a chat it is still bringing up, or taking
+/// down: its agent's pane may name the chat already, while whoever starts it
+/// has not let go of it yet. Attaching again is admitted once it has.
+pub const OWNERSHIP_CHANGING: &str =
+    "Native chat ownership is changing; retry its normal attach after the transition finishes";
+
 impl StartFailure {
+    /// Whether the daemon refused this only for the moment, because it is
+    /// still bringing the chat up ([`OWNERSHIP_CHANGING`]). An attach-only
+    /// attempt adds its own words after the daemon's.
+    pub fn is_ownership_changing(&self) -> bool {
+        self.recovery == Recovery::Retry && self.message.starts_with(OWNERSHIP_CHANGING)
+    }
+
     pub fn retry(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -5036,11 +5049,13 @@ impl OpeningTitle {
 
     pub fn from_text_with_images(text: &str, has_image: bool) -> Option<Self> {
         let text = text.trim();
-        // What cagents or another agent sent names nothing the person asked.
+        // What cagents or another agent sent names nothing the person asked,
+        // nor does what stands in for a goal whose words were lost.
         if text.is_empty()
             || mailbox_prompt(text)
             || worded_by_cagents(text)
             || prompt_end(text).is_some()
+            || text == crate::agent::codex::LONG_GOAL
         {
             return None;
         }

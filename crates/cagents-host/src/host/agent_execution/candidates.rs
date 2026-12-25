@@ -12,7 +12,8 @@ use crate::{
         mailbox::{Message, Outgoing, Party, To},
     },
     candidates::{
-        Activity, Author, AuthorIdentity, Candidate, FeedbackDelivery, ListRow, SessionStatus,
+        Activity, Author, AuthorIdentity, Candidate, CandidateId, FeedbackDelivery, ListRow,
+        SessionStatus,
     },
     model::{ChannelId, MessageId, TerminalId},
     new_agents::Defaults,
@@ -380,8 +381,21 @@ pub(in crate::host) fn previous_author_feedback(
     Ok(Some(FeedbackDelivery::Sent { message: id }))
 }
 
-fn feedback_key(candidate: &Candidate, feedback_id: Uuid) -> String {
-    format!("cagents-candidate-feedback:{}:{feedback_id}", candidate.id)
+fn feedback_key(candidate: CandidateId, feedback_id: Uuid) -> String {
+    format!("cagents-candidate-feedback:{candidate}:{feedback_id}")
+}
+
+/// What has become by now of feedback accepted for a new agent. Its run can
+/// wait for a slot long after it was accepted, and end without ever starting.
+/// `None` where the registry has no such run.
+pub(in crate::host) fn new_feedback(
+    store: &Registry,
+    candidate: CandidateId,
+    feedback_id: Uuid,
+) -> Result<Option<FeedbackDelivery>, String> {
+    Ok(store
+        .submitted(&Origin::User, &feedback_key(candidate, feedback_id))?
+        .map(|submitted| delivery(submitted.accepted)))
 }
 
 /// The user may retry after the daemon accepted a run, even if the worktree,
@@ -397,7 +411,8 @@ pub(in crate::host) fn previous_new_feedback(
     let registry = registry(host)?;
     let store = registry.lock().unwrap_or_else(|p| p.into_inner());
     let origin = Origin::User;
-    let Some(request) = store.submitted_request(&origin, &feedback_key(candidate, feedback_id))?
+    let Some(request) =
+        store.submitted_request(&origin, &feedback_key(candidate.id, feedback_id))?
     else {
         return Ok(None);
     };
@@ -444,7 +459,7 @@ pub(in crate::host) fn deliver_new(
         name: None,
         destination: Destination::New(spec.clone()),
         prompt: text.text.clone(),
-        idempotency_key: feedback_key(candidate, feedback_id),
+        idempotency_key: feedback_key(candidate.id, feedback_id),
     };
     match super::start_new(
         host,
@@ -469,24 +484,41 @@ pub(in crate::host) fn deliver_new(
 }
 
 fn delivery(accepted: Accepted) -> FeedbackDelivery {
-    match accepted.run.state {
-        State::Failed | State::Cancelled if accepted.run.provider_key.is_none() => {
-            FeedbackDelivery::FailedToStart {
-                agent: accepted.agent.id,
-                reason: accepted
-                    .run
-                    .result
-                    .diagnostic
-                    .or_else(|| {
-                        (!accepted.run.result.text.is_empty()).then_some(accepted.run.result.text)
-                    })
-                    .unwrap_or_else(|| "The feedback session failed to start".into()),
-            }
+    let Accepted { agent, run, .. } = accepted;
+    let unsent = run.provider_key.is_none()
+        && match run.state {
+            // A run fails without a start only before its prompt goes out.
+            State::Failed => true,
+            // One stopped or lost may have been given the feedback just before,
+            // if it had a chat to give it to.
+            State::Cancelled | State::Interrupted => agent.session.is_none(),
+            _ => false,
+        };
+    if unsent {
+        FeedbackDelivery::FailedToStart {
+            agent: agent.id,
+            reason: run
+                .result
+                .diagnostic
+                // Whoever shows the reason says that it didn't start.
+                .map(|said| match said.strip_prefix("Not started: ") {
+                    Some(why) => why.to_owned(),
+                    None => said,
+                })
+                .or_else(|| (!run.result.text.is_empty()).then_some(run.result.text))
+                .unwrap_or_else(|| {
+                    if agent.closed {
+                        "The agent was closed before it started".into()
+                    } else {
+                        "The feedback session failed to start".into()
+                    }
+                }),
         }
-        _ => FeedbackDelivery::Started {
-            agent: accepted.agent.id,
-            session: accepted.agent.session.as_ref().map(|session| session.id()),
-        },
+    } else {
+        FeedbackDelivery::Started {
+            agent: agent.id,
+            session: agent.session.as_ref().map(|session| session.id()),
+        }
     }
 }
 

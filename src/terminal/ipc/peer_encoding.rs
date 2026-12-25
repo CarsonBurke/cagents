@@ -701,6 +701,7 @@ mod tests {
                 unused_limit_hold: None,
                 restriction: None,
                 claude_usage: None,
+                read_at: None,
             }],
             windows: Vec::new(),
             credits: None,

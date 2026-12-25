@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use super::{ExecutionError, Registry, automations::HELD};
 use crate::{
     agent_execution::{Agent, HostedSession, Origin, Run, State},
-    automations::{Firing, LifecycleCause, SUBAGENTS_AT_WORK, Trigger},
+    automations::{Firing, FiringState, LifecycleCause, SUBAGENTS_AT_WORK, Trigger},
     model::RunId,
     notifications::{Content, Event, Evidence, Kind, Target, presentation},
 };
@@ -28,6 +28,10 @@ fn ready() -> String {
                        AND instr(json_extract(f.record, '$.diagnostic'), '{SUBAGENTS_AT_WORK}')=1))"
     )
 }
+
+/// What the notice of a run that paused its automation says first beneath its
+/// name.
+pub(in crate::host) const ITS_AUTOMATION_IS_PAUSED: &str = "Its automation is paused.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::host) struct AutomationAttentionReceipt {
@@ -251,6 +255,24 @@ impl Registry {
         Ok(!super::views::shows_agent(&self.db, &agent)?)
     }
 
+    /// Whether the pause of its automation that `run` caused is over, so that
+    /// its notice should no longer tell of it.
+    pub(in crate::host) fn automation_pause_is_over(&self, run: RunId) -> Result<bool, String> {
+        let firing: Option<String> = self
+            .db
+            .query_row(
+                "SELECT record FROM automation_firings WHERE run_id=?1",
+                [run.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        // One that history no longer keeps is long past.
+        firing.map_or(Ok(true), |firing| {
+            pause_is_over(&self.db, &decode::<Firing>(&firing)?)
+        })
+    }
+
     /// Snapshot for inspection/tests. Transfer must use the short transaction
     /// below: another execution connection can commit behind this mutex.
     #[cfg(test)]
@@ -427,6 +449,7 @@ fn name_run(firing: &Firing) -> Option<Content> {
 /// That a run which ended as `kind` paused its automation, and what to do: the
 /// automation sends no notice of its own for a run that has one. Told from what
 /// pauses it rather than from its state, which is written after the run's.
+/// `None` too once the person has dealt with the pause.
 fn pause_of(db: &Connection, firing: &Firing, kind: Kind) -> Option<String> {
     let what_to_do = match kind {
         Kind::Interrupted => {
@@ -437,7 +460,54 @@ fn pause_of(db: &Connection, firing: &Firing, kind: Kind) -> Option<String> {
         Kind::Failed => LifecycleCause::StartPaused.why_paused(Some(firing.stopped_by?))?,
         _ => return None,
     };
-    Some(format!("Its automation is paused. {what_to_do}"))
+    if pause_is_over(db, firing).is_ok_and(|over| over) {
+        return None;
+    }
+    Some(format!("{ITS_AUTOMATION_IS_PAUSED} {what_to_do}"))
+}
+
+/// Whether the person dealt with the pause of its automation that `firing`
+/// caused: enabled or removed that, or edited what it runs. Off as `firing`
+/// left it, or blocked, it is still paused, whatever it is called by now.
+fn pause_is_over(db: &Connection, firing: &Firing) -> Result<bool, String> {
+    let stands: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM automations
+                 WHERE id=?1 AND deleted_ms IS NULL AND enabled=0
+                   AND (json_extract(record,'$.execution_revision')=?2
+                        OR ?3 AND json_extract(record,'$.blocked') IS NOT NULL))",
+            params![
+                firing.automation.to_string(),
+                firing.revision,
+                firing.state == FiringState::Interrupted
+            ],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if stands {
+        return Ok(false);
+    }
+    let paused: Option<u64> = db
+        .query_row(
+            "SELECT MAX(sequence) FROM automation_lifecycle
+             WHERE automation=?1 AND json_extract(record,'$.firing')=?2
+               AND json_extract(record,'$.cause') IN ('start_paused','run_interrupted')",
+            params![firing.automation.to_string(), firing.id.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    let Some(paused) = paused else {
+        // The pause is written as its run is found to have ended. After that
+        // its receipt is gone only once many others have followed it.
+        return Ok(!firing.state.is_active());
+    };
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM automation_attention_resolution
+                       WHERE automation=?1 AND sequence>?2)",
+        params![firing.automation.to_string(), paused],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T, String> {

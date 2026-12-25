@@ -26787,6 +26787,152 @@ fn a_chat_still_connecting_closes_at_once_and_retires_what_its_start_produced() 
     }
 }
 
+/// The main window of `app`, which can save itself.
+fn closable_window(app: &mut Cagents) -> (cosmic::iced::window::Id, tempfile::TempDir) {
+    let window = cosmic::iced::window::Id::unique();
+    app.core.set_main_window_id(Some(window));
+    let directory = tempfile::tempdir().unwrap();
+    crate::app::tests::window_close::attach_writer(app, directory.path());
+    (window, directory)
+}
+
+/// Reconnecting to a conversation the card already names can take over a
+/// minute, and the next window does it again, so the window doesn't wait.
+#[test]
+fn the_window_closes_while_a_chat_only_reconnects() {
+    let (mut app, card, target) = live_app_for(Provider::Claude, Some("reconnecting"));
+    let (window, _directory) = closable_window(&mut app);
+    app.chat_runtime_mut(target).unwrap().disconnected = true;
+    let session = chat_runtime(&app, card).session.clone();
+    drop(app.start_chat(card, session, chat::Intent::Restore, None, false));
+    let attempt = app.chat_ui.attempt(card).expect("the chat reconnects");
+    assert_eq!(attempt.intent, chat::Intent::Restore);
+
+    drop(app.update(Message::WindowCloseRequested(window)));
+    assert_eq!(app.window_close_transient_blocker(), None);
+    assert!(app.dialogs.transient_work_close.is_none());
+    assert!(app.window_exit.window_close_save.is_some());
+}
+
+/// What a start leaves in the daemon is known only once it answers, so the
+/// window waits for that, then closes as it was asked to, unless the person
+/// took it back.
+#[test]
+fn the_window_closes_by_itself_once_a_start_is_settled() {
+    for cancelled in [false, true] {
+        let (mut app, card, target) = starting_app();
+        let (window, _directory) = closable_window(&mut app);
+        drop(app.update(Message::WindowCloseRequested(window)));
+        assert_eq!(app.dialogs.transient_work_close, Some(window));
+        drop(app.update(Message::CancelTransientWorkClose));
+
+        close_chat(&mut app, card);
+        drop(app.update(Message::WindowCloseRequested(window)));
+        assert_eq!(app.dialogs.transient_work_close, Some(window));
+        assert!(app.window_exit.window_close_save.is_none());
+        if cancelled {
+            drop(app.update(Message::CancelTransientWorkClose));
+        }
+
+        answer_start(
+            &mut app,
+            target,
+            Err(chat::StartFailure::retry("fixture: executable unavailable")),
+        );
+        let retirement = retired(&mut app, card);
+        assert!(app.window_exit.window_close_save.is_none());
+        drop(app.update(Message::ChatUi(Action::Retired(retirement, Ok(())))));
+        assert!(app.dialogs.transient_work_close.is_none());
+        assert_eq!(app.window_exit.window_close_save.is_some(), !cancelled);
+    }
+}
+
+/// Closing over a first message that wasn't taken would hide that it wasn't.
+#[test]
+fn the_window_stays_when_the_start_it_waited_for_fails() {
+    let (mut app, card, target) = starting_app();
+    let (window, _directory) = closable_window(&mut app);
+    drop(app.update(Message::WindowCloseRequested(window)));
+    assert_eq!(app.dialogs.transient_work_close, Some(window));
+    let question = texts(
+        cosmic::Application::dialog(&app).unwrap(),
+        iced::Size::new(1200.0, 900.0),
+    );
+    assert!(
+        question
+            .iter()
+            .any(|text| text.contains("closes by itself")),
+        "{question:?}"
+    );
+
+    fail_start(
+        &mut app,
+        target,
+        "fixture: executable unavailable",
+        chat::Recovery::Retry,
+    );
+    // The window waits for what the start left in the daemon to stop.
+    let retirement = retired(&mut app, card);
+    drop(app.update(Message::ChatUi(Action::Retired(retirement, Ok(())))));
+    assert!(app.window_close_transient_blocker().is_none());
+    assert!(app.dialogs.transient_work_close.is_none());
+    assert!(app.window_exit.window_close_save.is_none());
+    assert!(app.cards.contains_key(&card));
+}
+
+/// Unsaved edits get a question of their own once the chat has started, so
+/// the window doesn't promise to close by itself over them.
+#[test]
+fn a_close_over_unsaved_edits_promises_no_close_by_itself() {
+    let (mut app, _card, _target) = starting_app();
+    let (window, _directory) = closable_window(&mut app);
+    let editor = crate::app::tests::terminal_card_state();
+    let editor_id = editor.id;
+    Arc::make_mut(&mut app.durable).cards.push(editor);
+    crate::app::tests::insert_dirty_repository(&mut app, editor_id);
+    let promised = |app: &Cagents| {
+        texts(
+            cosmic::Application::dialog(app).unwrap(),
+            iced::Size::new(1200.0, 900.0),
+        )
+        .iter()
+        .any(|text| text.contains("closes by itself"))
+    };
+
+    drop(app.update(Message::WindowCloseRequested(window)));
+    assert_eq!(app.dialogs.transient_work_close, Some(window));
+    assert!(app.window_close_transient_blocker().is_some());
+    assert!(!promised(&app));
+
+    // With the edits gone, nothing more is asked.
+    app.cards.insert(editor_id, CardRuntime::Completed);
+    assert!(promised(&app));
+}
+
+/// What an earlier question waited for has no say in the one that asks about
+/// a window that can't be saved.
+#[test]
+fn a_window_that_cannot_be_saved_asks_after_a_close_taken_back() {
+    let (mut app, card, target) = starting_app();
+    let (window, _directory) = closable_window(&mut app);
+    drop(app.update(Message::WindowCloseRequested(window)));
+    drop(app.update(Message::CancelTransientWorkClose));
+    fail_start(
+        &mut app,
+        target,
+        "fixture: executable unavailable",
+        chat::Recovery::Retry,
+    );
+    // The window waits for what the start left in the daemon to stop.
+    let retirement = retired(&mut app, card);
+    drop(app.update(Message::ChatUi(Action::Retired(retirement, Ok(())))));
+
+    app.session = None;
+    drop(app.update(Message::WindowCloseRequested(window)));
+    assert!(app.dialogs.close_save_error.is_some());
+    assert_eq!(app.dialogs.transient_work_close, Some(window));
+}
+
 /// The failed card's own Close button did nothing.
 #[test]
 fn a_chat_whose_start_failed_closes() {
@@ -33850,12 +33996,17 @@ fn upgraded_identity_is_installed_only_after_its_exact_durable_receipt() {
                 reopening_admission: None,
             })),
         );
+        assert!(!app.chat_ui.holds_window_close());
         app.cards.remove(&card);
         let task = app.update(Message::ChatUi(Action::Ready(
             target,
             Ready(Arc::new(Mutex::new(Some(Ok(handle))))),
         )));
         assert!(app.chat_start_pending(card));
+        assert!(
+            app.chat_ui.holds_window_close(),
+            "the conversation's new place is still being saved"
+        );
         assert_eq!(
             app.card_state(card).unwrap().kind,
             CardKind::Chat(source.clone())
@@ -33924,6 +34075,7 @@ fn upgraded_identity_is_installed_only_after_its_exact_durable_receipt() {
                 app.card_state(card).unwrap().kind,
                 CardKind::Chat(replacement.clone())
             );
+            assert!(!app.chat_ui.holds_window_close());
             assert_eq!(chat_runtime(&app, card).session, replacement.clone());
             assert_eq!(chat_runtime(&app, card).snapshot.items, history);
             app.persist();
@@ -35111,13 +35263,13 @@ fn a_refusal_a_restart_lifts_says_so_on_the_failed_and_stopped_card() {
         assert!(
             labels
                 .iter()
-                .any(|label| label == blocked_recovery::RESTART_HEADLINE),
+                .any(|label| *label == blocked_recovery::restart_headline("this computer")),
             "{intent:?}: {labels:?}"
         );
         assert!(
-            labels
-                .iter()
-                .any(|label| label.starts_with(blocked_recovery::RESTART_GUIDANCE)),
+            labels.iter().any(|label| {
+                label.starts_with(&blocked_recovery::restart_guidance("this computer"))
+            }),
             "{intent:?}: {labels:?}"
         );
         assert!(

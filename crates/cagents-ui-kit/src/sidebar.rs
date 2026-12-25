@@ -101,9 +101,9 @@ pub use project_list::{
     effective_width, files_block_id, files_block_id_for, files_filter_focus_id,
     files_filter_focus_id_for, files_scroll_id, files_scroll_id_for, focused_row,
     in_progress_focus_id, in_progress_holds_focus, opaque_row_fill, publish_branch_focus_id,
-    publish_branch_focus_id_for, pull_choice_focus_id, pull_focus_id, resize_handle_id,
-    search_focus_id, search_is_reachable, search_toggle_focus_id, selected_project, status_glyph,
-    view, view_in_window, workspace_mark, worktree_indicators,
+    publish_branch_focus_id_for, pull_choice_focus_id, pull_focus_id, push_focus_id,
+    resize_handle_id, search_focus_id, search_is_reachable, search_toggle_focus_id,
+    selected_project, status_glyph, view, view_in_window, workspace_mark, worktree_indicators,
 };
 use project_list::{
     FileMenus, Listing, ProjectMenus, WorktreeRowState, file_context_controls, folder_root, footer,
@@ -4881,7 +4881,9 @@ pub enum SidebarAction {
         key: ActiveWorktreeKey,
         remote_branch: String,
     },
-    CancelPublish,
+    CancelPublish {
+        key: ActiveWorktreeKey,
+    },
     LoadMoreHistory {
         key: ActiveWorktreeKey,
         page: u32,
@@ -4957,11 +4959,11 @@ pub fn reveal<T: Send + 'static>(id: Id) -> cosmic::iced::Task<T> {
     reveal_navigation_row(id, false)
 }
 
-/// Focuses and reveals the row `next` as the rows of the channels `leaving`
-/// go, while one of them has the keyboard or nothing does any more. A control
-/// elsewhere that has it by then, such as the message being typed, keeps it.
-pub fn hand_on_from_channels<T: Send + 'static>(
-    leaving: impl IntoIterator<Item = ChannelId>,
+/// Focuses and reveals the row `next` as the rows `leaving` go, while one of
+/// them has the keyboard or nothing does any more. A control elsewhere that
+/// has it by then, such as the message being typed, keeps it.
+pub fn hand_on_from_rows<T: Send + 'static>(
+    leaving: impl IntoIterator<Item = SelectionRow>,
     next: SelectionRow,
 ) -> cosmic::iced::Task<T> {
     use cosmic::iced::advanced::widget::{Operation, operation};
@@ -5004,11 +5006,15 @@ pub fn hand_on_from_channels<T: Send + 'static>(
         // close.
         leaving: leaving
             .into_iter()
-            .flat_map(|id| {
-                [
-                    selection_row_focus_id(SelectionRow::Channel(id)),
-                    entity_id("channel.delete", id),
-                ]
+            .flat_map(|row| {
+                let delete = match row {
+                    SelectionRow::Channel(id) => Some(entity_id("channel.delete", id)),
+                    SelectionRow::Worktree(project, id) => {
+                        Some(worktree_row_id("worktree.delete", project, id))
+                    }
+                    SelectionRow::Project(_) | SelectionRow::Card(_) => None,
+                };
+                std::iter::once(selection_row_focus_id(row)).chain(delete)
             })
             .collect(),
         next: selection_row_focus_id(next),
