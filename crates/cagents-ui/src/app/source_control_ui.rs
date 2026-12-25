@@ -1718,6 +1718,54 @@ mod tests {
         assert!(app.refresh_ui.source_cancel.is_none());
     }
 
+    /// The base branch shows its history in place of the Branch view it isn't
+    /// offered. An open inspector loads that as it does a chosen History,
+    /// rather than saying nobody has.
+    #[test]
+    fn a_clean_base_branch_loads_the_history_it_shows() {
+        use super::super::context_sections::{Section, WorkspaceView};
+
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().expect("fixture has a focused card");
+        app.sidebar_model = sidebar::test_support::panel_model();
+        app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+        app.context_sections.workspace_view = WorkspaceView::SourceControl;
+        app.context_sections.set_open(Section::Workspace, true);
+        drop(app.rebind_source_control());
+        let key = app.sidebar_state.active_worktree().cloned().expect("bound");
+        app.cancel_source_read();
+        let clean = |branch| {
+            let mut snapshot = snapshot();
+            snapshot.status.entries.clear();
+            let mut source = SourceControlModel::ready(key.clone(), &snapshot);
+            source.head_oid = Some("1".repeat(40).into());
+            source.branch_changes = branch;
+            source
+        };
+        app.sidebar_state.apply(&SidebarAction::SetChangesTab {
+            key: key.clone(),
+            tab: sidebar::ChangesTab::Branch,
+        });
+        app.sidebar_model.source_control = Some(clean(sidebar::BranchChanges::OnBase));
+        drop(app.rebind_source_control());
+        assert!(
+            !source(&app).history_requested(),
+            "nothing is loaded for a closed inspector"
+        );
+
+        drop(app.update(Message::TogglePaneInspector(card)));
+        app.settle_pane_inspectors();
+        drop(app.rebind_source_control());
+        assert!(source(&app).history_requested());
+
+        // A Branch view with something to say stays, and loads no history.
+        app.sidebar_model.source_control = Some(clean(sidebar::BranchChanges::Unavailable(
+            "Waiting for a branch read",
+        )));
+        drop(app.rebind_source_control());
+        assert!(!source(&app).history_requested());
+    }
+
     /// An unchanged answer stands as is for Changes. For Files it rebuilds
     /// from the kept snapshot with the ignored listing cleared, because the
     /// worker lists ignored folders again and the digest never covered
