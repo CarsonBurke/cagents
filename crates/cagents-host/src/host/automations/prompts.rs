@@ -1021,8 +1021,18 @@ impl Handle {
         unread: &mut BTreeSet<TerminalId>,
     ) {
         if let Some(pending) = self.take_up(host, registry, pending, unread) {
+            let (session, request_id) = pending.key.clone();
             let decision = self.deliver(host, registry, pending);
             record(registry, &decision);
+            if matches!(
+                decision.outcome,
+                Outcome::Approved | Outcome::Denied | Outcome::Answered
+            ) {
+                let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+                if let Err(error) = registry.forget_answered_prompt(session, &request_id) {
+                    tracing::warn!(%error, "cannot forget a prompt an automation answered");
+                }
+            }
         }
     }
 
@@ -2753,7 +2763,7 @@ mod tests {
                 .unwrap()
         }
 
-        /// Whether the prompt is kept as the person's, or as answered.
+        /// Whether the prompt is kept as the person's.
         fn is_settled(&self) -> bool {
             let registry = self.registry.lock().unwrap();
             !registry.settled_prompts(1, 1_000).unwrap().0.is_empty()
@@ -2797,7 +2807,7 @@ mod tests {
         deciding.run("allow", || {});
         assert_eq!(deciding.answers(), ["allow"]);
         assert_eq!(deciding.recorded()[0].outcome, Outcome::Approved);
-        assert!(deciding.is_settled());
+        assert!(!deciding.is_settled(), "nothing of it is the person's");
         assert!(!deciding.is_due());
         deciding.close();
     }

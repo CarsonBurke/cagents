@@ -27,9 +27,9 @@ pub(super) type Key = (TerminalId, String);
 /// restart. One still shown is remembered for as long as it waits.
 pub(in crate::host::automations) const SETTLED_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// How long what was settled under a provider's own ID goes on serving once an
-/// update showed one such prompt under another. A session shows those it waits
-/// on one after another, and two can be in the same words.
+/// How long what was settled under the ID it had before an update goes on
+/// serving once one such prompt was shown under another. A session shows those
+/// it waits on one after another, and two can be in the same words.
 const RENAMED_FOR_MS: u64 = 5 * 60 * 1000;
 
 /// How long prompts wait after each failed run before their next, and the last
@@ -106,8 +106,8 @@ pub(super) struct Ledger {
     /// Prompts no automation will take up, and when they were settled. Kept
     /// whether or not the session shows it, until [`SETTLED_RETENTION_MS`].
     settled: BTreeMap<Key, (SettledRequest, u64)>,
-    /// Those kept under a provider's own ID that a prompt shown under another
-    /// was found to be, and when the first was.
+    /// Those kept under an ID an update changed that a prompt shown under
+    /// another was found to be, and when the first was.
     renamed: BTreeMap<Key, u64>,
     turns: BTreeMap<Uuid, Turn>,
     /// When the prompts of each automation's failed turns are, or were, ready
@@ -137,11 +137,14 @@ pub(super) fn is_settled(kept: &SettledRequest, shown: &chat::Request) -> bool {
     }
 }
 
-/// Whether `shown` may be the prompt that was settled as `kept` under its
-/// provider's own ID. A digest covers that ID, so it can't tell.
-fn may_be_settled(kept: &SettledRequest, shown: &chat::Request) -> bool {
+/// Whether `shown` may be the prompt that was settled as `kept` under `id`,
+/// though an update shows it under another. A provider's own IDs were shown
+/// before; an ID made here changes with the words a version puts it in.
+fn may_be_settled(id: &str, kept: &SettledRequest, shown: &chat::Request) -> bool {
     match kept {
-        SettledRequest::Digest(_) => true,
+        SettledRequest::Digest(kept) => {
+            !(names_one_prompt(id) && kept.is_of_this_version()) && kept.may_be_of(shown)
+        }
         SettledRequest::Whole(kept) => same_prompt(kept, shown),
     }
 }
@@ -315,15 +318,22 @@ impl Ledger {
         newly_settled
     }
 
-    /// Keeps settled each of `shown` that was settled under its provider's own
-    /// ID, before an update showed it under one made for it, and returns them.
+    /// Keeps settled each of `shown` that was settled under another ID before
+    /// an update, and returns them.
     fn take_renamed<'a>(
         &mut self,
         shown: impl IntoIterator<Item = (&'a Key, &'a chat::Request)>,
         now_ms: u64,
     ) -> Vec<(Key, chat::Request)> {
+        let shown: BTreeMap<&Key, &chat::Request> = shown.into_iter().collect();
         let settled = &mut self.settled;
         self.renamed.retain(|key, since_ms| {
+            // It was another prompt after all, and is still waiting itself.
+            if let (Some(current), Some((kept, _))) = (shown.get(key), settled.get(key))
+                && is_settled(kept, current)
+            {
+                return false;
+            }
             let serves = now_ms.saturating_sub(*since_ms) < RENAMED_FOR_MS;
             if !serves {
                 settled.remove(key);
@@ -331,7 +341,7 @@ impl Ledger {
             serves
         });
         let mut newly_settled = Vec::new();
-        for (key, request) in shown {
+        for (&key, &request) in &shown {
             if !names_one_prompt(&key.1)
                 || self.settled.contains_key(key)
                 || self.prompts.contains_key(key)
@@ -342,8 +352,8 @@ impl Ledger {
                 .settled
                 .range((key.0, String::new())..)
                 .take_while(|((session, _), _)| *session == key.0)
-                .filter(|((_, id), (kept, _))| {
-                    !names_one_prompt(id) && may_be_settled(kept, request)
+                .filter(|(kept_key, (kept, _))| {
+                    !shown.contains_key(kept_key) && may_be_settled(&kept_key.1, kept, request)
                 })
                 .map(|(kept, _)| kept.clone())
                 .collect();
