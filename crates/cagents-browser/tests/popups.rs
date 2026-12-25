@@ -45,6 +45,13 @@ const TAB: &str = "<title>opening</title><p>Show the rows</p><form method=post a
     }, {once: true});\
     </script>";
 
+/// Tries to open a window by itself as it loads, and again at the first click.
+const EAGER: &str = "<title>loading</title><p>Read on</p><script>\
+    const open = () => window.open('/signin', '_blank');\
+    addEventListener('load', () => document.title = open() ? 'opened itself' : 'blocked');\
+    addEventListener('click', open, {once: true});\
+    </script>";
+
 const LINK: &str = "<title>link</title><body style='margin:0'>\
     <a href=/signin style='display:block;height:300px'>Read on</a>";
 
@@ -73,6 +80,7 @@ fn answer(mut stream: TcpStream) {
         Some("/signin") => SIGNIN,
         Some("/tab") => TAB,
         Some("/link") => LINK,
+        Some("/eager") => EAGER,
         Some("/posted") if body == b"rows=all" => "<title>posted</title>",
         _ => "<title>not found</title>",
     };
@@ -151,6 +159,23 @@ fn a_sign_ins_window_answers_the_page_that_opened_it_and_closes_itself() {
         closed |= matches!(event, Event::Closed { pane } if *pane == opened.pane);
         (answered && closed).then_some(())
     });
+}
+
+/// A page opens windows by a press alone. Its page is told none opened, as any
+/// browser's popup blocker does, and the UI hears nothing of it.
+#[test]
+fn a_page_opens_a_window_by_a_press_and_not_by_itself() {
+    let base = serve();
+    let host = Host::start("eager");
+    host.open(format!("{base}/eager"), None);
+    host.until(|event| {
+        assert!(!matches!(event, Event::Popup { .. }), "{event:?}");
+        assert!(!titled(event, PANE, "opened itself"));
+        titled(event, PANE, "blocked").then_some(())
+    });
+    let (url, _, opened) = popup(&host, MouseButton::Left);
+    assert_eq!(url, Some(format!("{base}/signin")));
+    assert!(opened.is_some());
 }
 
 #[test]

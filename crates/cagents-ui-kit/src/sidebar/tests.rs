@@ -7003,8 +7003,27 @@ fn a_push_refused_for_missing_commits_offers_to_pull_them() {
     let (pulls, names) = shows(refused(clean("main", 1), true));
     assert_eq!(pulls, 0);
     assert!(names.contains("would bring them back"), "{names}");
-    assert!(names.contains("--force-if-includes"), "{names}");
-    assert!(names.contains("deletes 1 commit there too"), "{names}");
+    assert!(
+        names.contains(
+            "“git push --force-with-lease=main:aaaaaaaaaaaa origin main:main” deletes 1 commit there too"
+        ),
+        "{names}"
+    );
+    // The name is another's to choose, and the command is pasted.
+    let (_, names) = shows(refused(clean("a;id", 1), true));
+    assert!(
+        names.contains("“git push --force-with-lease=main:aaaaaaaaaaaa origin 'a;id:main'”"),
+        "{names}"
+    );
+    // Nor is a command given that couldn't name what it deletes.
+    let mut unknown = clean("main", 1);
+    unknown.upstream_oid = None;
+    let (_, names) = shows(refused(unknown, true));
+    assert!(
+        names.contains("Replacing origin/main in a terminal deletes 1 commit there too"),
+        "{names}"
+    );
+    assert!(!names.contains("git push"), "{names}");
     // Without an upstream there is nothing to pull from, only words.
     let mut unpublished = clean("main", 0);
     unpublished.upstream = None;
@@ -7023,7 +7042,11 @@ fn a_push_refused_for_missing_commits_offers_to_pull_them() {
     assert_eq!(pulls, 0);
     assert!(names.contains("1 commit from elsewhere"), "{names}");
     assert!(names.contains("cherry-pick it onto main"), "{names}");
-    assert!(!names.contains("--force-if-includes"), "{names}");
+    assert!(
+        names
+            .contains("then run “git push --force-with-lease=main:aaaaaaaaaaaa origin main:main”."),
+        "{names}"
+    );
     // Read again, the offer stays with the refusal, and only on its branch.
     let reread = |branch: &str| {
         let mut next = clean(branch, 0);
@@ -21581,6 +21604,34 @@ fn the_inspector_git_views_are_named_pills() {
             })
             .collect();
     assert_eq!(tabs, vec![ChangesTab::Branch, ChangesTab::History]);
+}
+
+/// Under a summary that counts them, the uncommitted files aren't counted
+/// again on their pill, whose name still says how many there are.
+#[test]
+fn a_summary_and_the_pill_beneath_it_count_the_changes_once() {
+    let model = panel_model();
+    let mut state = panel_state(&model);
+    state.changes_tab = ChangesTab::Changes;
+    let source = model.source_control.as_ref();
+    let count = source.unwrap().change_count_label.clone().unwrap();
+    let counts = |panel: InspectorPanel<'_>| {
+        laid_out_texts(panel.body, Size::new(400.0, 2000.0))
+            .iter()
+            .filter(|(text, _)| text.as_str() == &*count)
+            .count()
+    };
+    let scope = PanelScope::Standalone;
+    let alone = git_inspector_panel_for(&model, &state, source, scope, false);
+    let beneath = || summarized_git_inspector_panel_for(&model, &state, source, scope, false);
+    assert_eq!(counts(alone), counts(beneath()) + 1);
+    let names = accessible_names(&headless_renderer(), beneath().body);
+    assert!(
+        names
+            .iter()
+            .any(|name| name == "Uncommitted changes in this worktree: 4"),
+        "{names:?}"
+    );
 }
 
 /// Changed files list flat until someone picks the tree, and a saved pick
