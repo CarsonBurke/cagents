@@ -397,6 +397,16 @@ enum Turn {
     NothingLeft,
 }
 
+/// Puts all of `text` on disk in `directory`, not yet as anybody's copy.
+fn write_unfinished(directory: &Path, text: &str) -> io::Result<PathBuf> {
+    let path = directory.join(format!("{UNFINISHED}{}", uuid::Uuid::new_v4()));
+    let mut file = private_file(&path)?;
+    file.write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+        .inspect_err(|_| remove(&path))?;
+    Ok(path)
+}
+
 /// Writes the newest text asked for.
 fn write_next(store: &Store, shared: &Mutex<Copy>) -> Turn {
     let (asked, text, cleared) = {
@@ -410,21 +420,18 @@ fn write_next(store: &Store, shared: &Mutex<Copy>) -> Turn {
     // Written beside the last copy, which is only removed once this one is
     // whole and has its name: a crash at any point leaves one of them.
     let written = store.session().and_then(|directory| {
-        let id = uuid::Uuid::new_v4();
-        let unfinished = directory.join(format!("{UNFINISHED}{id}"));
+        let unfinished = write_unfinished(&directory, &text.text())?;
         let path = directory.join(format!(
-            "{}{}-{id}",
+            "{}{}-{}",
             copy_prefix(&asked.file),
             asked.base.to_hex(),
+            uuid::Uuid::new_v4()
         ));
-        let mut file = private_file(&unfinished)?;
-        file.write_all(text.text().as_bytes())
-            .and_then(|()| file.sync_all())
-            .and_then(|()| fs::rename(&unfinished, &path))
-            .inspect_err(|_| remove(&unfinished))?;
-        File::open(&directory)
-            .and_then(|directory| directory.sync_all())
-            .inspect_err(|_| remove(&path))?;
+        fs::rename(&unfinished, &path).inspect_err(|_| remove(&unfinished))?;
+        // Not every filesystem can do this, and the copy is whole without it.
+        if let Err(error) = File::open(&directory).and_then(|directory| directory.sync_all()) {
+            tracing::debug!(%error, "could not sync the directory of unsaved copies");
+        }
         Ok(path)
     });
     let path = match written {
@@ -538,8 +545,7 @@ mod tests {
         end(before);
         let whole = after.find(file).unwrap();
 
-        let unfinished = whole.copy.with_file_name(format!("{UNFINISHED}1"));
-        fs::write(&unfinished, "all o").unwrap();
+        let unfinished = write_unfinished(whole.copy.parent().unwrap(), "all o").unwrap();
         assert_eq!(after.find(file).as_ref(), Some(&whole));
 
         // Newer and under its own name, but cut inside a letter.
