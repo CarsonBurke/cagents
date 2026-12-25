@@ -1351,8 +1351,12 @@ fn format_plan_blocker(blocker: &PlanBlocker) -> String {
     line
 }
 
-fn plan_human_with_blockers(plan: &RemovalPlan, blockers: &PlanBlockers) -> String {
-    let mut text = plan_human(plan);
+fn plan_human_with_blockers(
+    plan: &RemovalPlan,
+    blockers: &PlanBlockers,
+    open_candidates: &[String],
+) -> String {
+    let mut text = plan_human(plan, open_candidates);
     if !blockers.blockers.is_empty() {
         if blockers.incomplete {
             text.push_str(
@@ -1406,20 +1410,36 @@ fn blockers_refusal(blockers: &[PlanBlocker]) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn decide_removal(
     plan: &RemovalPlan,
     blockers: &PlanBlockers,
     arguments: &RemoveArgs,
     shell_directory: Option<&Path>,
 ) -> Result<PlanDecision, AppError> {
+    decide_removal_for(plan, blockers, None, arguments, shell_directory)
+}
+
+fn decide_removal_for(
+    plan: &RemovalPlan,
+    blockers: &PlanBlockers,
+    open_candidates: Option<&[String]>,
+    arguments: &RemoveArgs,
+    shell_directory: Option<&Path>,
+) -> Result<PlanDecision, AppError> {
     let shell_inside =
         shell_directory.is_some_and(|directory| path_in_worktree(directory, &plan.inspection.path));
-    let mut described = plan_human_with_blockers(plan, blockers);
+    let mut described =
+        plan_human_with_blockers(plan, blockers, open_candidates.unwrap_or_default());
     if arguments.dry_run {
         if shell_inside {
             described.push_str("\nThis shell is inside the worktree; leave it before removing.");
         }
-        let mut data = json!({ "plan": plan, "removed": null });
+        let mut data = json!({
+            "plan": plan,
+            "open_candidates": open_candidates,
+            "removed": null,
+        });
         if !blockers.blockers.is_empty() {
             data["blockers"] = json!(&blockers.blockers);
         }
@@ -1511,13 +1531,27 @@ fn remove(
     } else {
         PlanBlockers::default()
     };
+    // Something to know, not to stop for, so a daemon that can't say leaves
+    // it out. Run after blocker reads so a transport failure here cannot
+    // disturb them on the shared connection.
+    let open_candidates = daemon
+        .client
+        .open_candidates()
+        .ok()
+        .flatten()
+        .map(|open| filed_from(open, &plan.inspection.path));
     // The removal, which reads the worktree again, asks on a connection of its own.
     drop(daemon);
-    let (keep, token) =
-        match decide_removal(&plan, &blockers, &arguments, local_directory().as_deref())? {
-            PlanDecision::DryRun(output) => return Ok(output),
-            PlanDecision::Proceed { keep, token } => (keep, token),
-        };
+    let (keep, token) = match decide_removal_for(
+        &plan,
+        &blockers,
+        open_candidates.as_deref(),
+        &arguments,
+        local_directory().as_deref(),
+    )? {
+        PlanDecision::DryRun(output) => return Ok(output),
+        PlanDecision::Proceed { keep, token } => (keep, token),
+    };
     let request = Request::Remove(Box::new(Removal {
         scope,
         item,
@@ -1535,7 +1569,7 @@ fn remove(
     Ok(CommandOutput {
         command: "work.rm",
         human: removed_human(&removed, &plan.inspection.verdict),
-        data: json!({ "plan": plan, "removed": removed }),
+        data: json!({ "plan": plan, "open_candidates": open_candidates, "removed": removed }),
     })
 }
 
@@ -1617,6 +1651,14 @@ fn snapshots_output(
     }
 }
 
+/// The titles of the candidates in `open` that were filed from `worktree`.
+fn filed_from(open: Vec<cagents::candidates::Candidate>, worktree: &Path) -> Vec<String> {
+    open.into_iter()
+        .filter(|candidate| candidate.worktree.starts_with(worktree))
+        .map(|candidate| candidate.title)
+        .collect()
+}
+
 /// What to print instead of removing, when `keep` and `delete_branch` don't
 /// allow it. A blocked worktree's plan already says why.
 fn refused_plan(
@@ -1632,8 +1674,9 @@ fn refused_plan(
     })
 }
 
-/// The plan's verdict, then what it counted and what removal deletes.
-fn plan_human(plan: &RemovalPlan) -> String {
+/// The plan's verdict, then the open candidates filed from the worktree, what
+/// it counted and what removal deletes.
+fn plan_human(plan: &RemovalPlan, open_candidates: &[String]) -> String {
     let inspection = &plan.inspection;
     let mut lines = vec![
         format!(
@@ -1644,6 +1687,10 @@ fn plan_human(plan: &RemovalPlan) -> String {
         ),
         plan.summary(),
     ];
+    lines.extend(
+        cagents::candidates::losing_checkout(open_candidates)
+            .map(|told| super::format::visible(&told)),
+    );
     if let Some(number) = plan.merged_pull_request {
         lines.push(format!("Pull request #{number} merged at this commit."));
     }

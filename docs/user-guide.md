@@ -235,9 +235,11 @@ What the project forbids still holds where the agent has a way to be told, and c
   worktree is then deleted only if there is nothing to tell you, and otherwise
   the dialog shows what it found and waits for another press. The main
   checkout cannot be deleted, nor one locked with `git worktree lock`; a lock
-  that an interrupted creation left behind is cleared for you. Pending editor
-  saves must finish first. **Delete worktree** in another computer's own worktree tools
-  asks in the same dialog, so its repository has to be open as a project.
+  that an interrupted creation left behind is cleared for you. The dialog names
+  any [candidate](#candidates) filed from the worktree that is still open.
+  Pending editor saves must finish first. **Delete worktree** in another
+  computer's own worktree tools asks in the same dialog, so its repository has
+  to be open as a project.
 - Contextual external-editor icons open the current project, worktree, or file
   in your external editor.
 
@@ -1334,7 +1336,9 @@ An agent can file its branch for review with `cagents candidates create`, which
 gives the row a title and description of its own and a page to read them on.
 Until it has a pull request, press the branches button to list it. A worktree
 or chat whose work was filed links to that page. A selection of filed
-work can be dismissed together.
+work can be dismissed together, and its worktrees deleted with it. A worktree
+that another open candidate was filed from stays. To delete it anyway, choose
+**Delete worktree…** in its own menu.
 
 An agent with Full approvals can review and settle filed work as you can: send
 feedback to the agent that wrote it or to a new chat, change its description,
@@ -1383,7 +1387,8 @@ judges what removal would lose:
   mounted inside it, or more than 1 GiB of untracked files.
 
 Ignored files, such as `node_modules` and `.env`, are always deleted with the
-worktree; the plan lists them. A snapshot cannot keep files that a clean
+worktree; the plan lists them. It also names any [candidate](#candidates) filed
+from the worktree that is still open. A snapshot cannot keep files that a clean
 filter changes on their way into Git, nor repositories nested inside the
 worktree. When those are present, only `--discard` removes it. `--discard`
 deletes everything the worktree alone holds, including commits that no branch

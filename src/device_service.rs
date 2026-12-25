@@ -2884,6 +2884,28 @@ pub fn request_worktree_deletion(
         .map_err(WorktreeDeletionError::after_asking)
 }
 
+/// The open candidates on the computer this window shows, newest first.
+#[cfg(feature = "ui")]
+pub fn request_open_candidates() -> Result<Vec<crate::candidates::Candidate>, String> {
+    editor_client()?
+        .open_candidates()
+        .map_err(reader_message)?
+        .ok_or_else(|| "cagents' background service is too old to say".into())
+}
+
+/// [`request_open_candidates`] for a review, which changes nothing, so
+/// `cancel` ends the wait for it at any time.
+#[cfg(feature = "ui")]
+pub fn request_open_candidates_unless(
+    cancel: &crate::process::CancellationToken,
+) -> Result<Vec<crate::candidates::Candidate>, String> {
+    let (mut client, _hang_up) = connect_unless(cancel, reader_message)?;
+    client
+        .open_candidates()
+        .map_err(reader_message)?
+        .ok_or_else(|| "cagents' background service is too old to say".into())
+}
+
 /// [`request_worktree_deletion`] for a review, which changes nothing, so
 /// `cancel` ends the wait for it at any time.
 #[cfg(feature = "ui")]
@@ -2897,7 +2919,6 @@ pub fn request_worktree_deletion_unless(
         .worktree_deletion(request)
         .map_err(WorktreeDeletionError::after_asking)
 }
-
 #[cfg(feature = "ui")]
 impl WorktreeDeletionError {
     /// For a daemon that was reached and asked.
