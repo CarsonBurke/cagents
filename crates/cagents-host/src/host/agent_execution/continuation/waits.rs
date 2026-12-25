@@ -1222,17 +1222,48 @@ fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<
         .is_ok())
 }
 
-/// Whether the usage `wait` is for has been back so long that starting the old
-/// work again would surprise the person. An automation starts work by itself
-/// as it is.
-fn overdue(wait: &LimitWait, now: u64) -> bool {
+/// After when the usage `wait` is for has been back so long that starting the
+/// old work again would surprise the person. An automation starts work by
+/// itself as it is.
+fn overdue_after(wait: &LimitWait) -> Option<u64> {
     if wait.automation.is_some() {
-        return false;
+        return None;
     }
     let back = wait.waits_for.as_ref().map_or(wait.stopped_ms, |waits| {
         waits.until_ms.unwrap_or(waits.seen_ms)
     });
-    now > after(back, OVERDUE)
+    Some(after(back, OVERDUE))
+}
+
+pub(super) fn overdue(wait: &LimitWait, now: u64) -> bool {
+    overdue_after(wait).is_some_and(|at| now > at)
+}
+
+/// Whether a conversation goes on by itself once it has usage.
+fn goes_on_with_usage(wait: &LimitWait, now: u64) -> bool {
+    wait.phase == WaitPhase::Waiting && wait.waits_for_usage() && !overdue(wait, now)
+}
+
+/// Until when messages wait at most for the conversation of `lineage`, where it
+/// goes on by itself once it has usage. A process opened for it since the limit
+/// reports none. Where nobody knows when usage is back, the conversation is
+/// looked at for as long as that takes, but messages wait no longer than a day
+/// from the stop.
+pub(in crate::host) fn waits_for_usage_until(
+    registry: &Registry,
+    lineage: Lineage,
+    now: u64,
+) -> Option<u64> {
+    let wait = registry.limit_wait(lineage).unwrap_or_else(|error| {
+        tracing::warn!(%lineage, %error, "cannot read whether a conversation waits for usage");
+        None
+    })?;
+    let at_most = if wait.automation.is_none() && wait.until_ms().is_none() {
+        after(wait.stopped_ms, OVERDUE)
+    } else {
+        overdue_after(&wait).unwrap_or(u64::MAX)
+    };
+    (goes_on_with_usage(&wait, now) && now <= at_most).then_some(at_most)
 }
 
 /// The person interrupted `chat`, so it doesn't go on by itself. An agent's

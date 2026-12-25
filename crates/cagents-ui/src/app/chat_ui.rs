@@ -3482,7 +3482,6 @@ impl FinishedStamp {
     }
 }
 
-/// [`Action::CommandsDue`] for `target`, once a turn has had time to begin.
 fn is_stale_pagination_edge_error(page: Option<view::Page>, error: &str) -> bool {
     let trimmed = error.trim();
     match page {
@@ -3492,9 +3491,11 @@ fn is_stale_pagination_edge_error(page: Option<view::Page>, error: &str) -> bool
     }
 }
 
+/// [`Action::CommandsDue`] for `target`, once a turn has had time to begin
+/// and a choice to be reported.
 fn commands_due(target: Target) -> Task<Message> {
     cosmic::task::future(async move {
-        tokio::time::sleep(commands::TURN_PATIENCE).await;
+        tokio::time::sleep(commands::TURN_PATIENCE.max(commands::CHOICE_PATIENCE)).await;
         Message::ChatUi(Action::CommandsDue(target))
     })
 }
@@ -4660,7 +4661,8 @@ pub(super) struct Runtime {
     /// repeat a message the conversation received, and which one. Cleared
     /// once the transcript settles it, or the reader edits the text.
     draft_echo: Option<(u64, DraftEcho)>,
-    /// A refresh removed delivered text that may still be in the last save.
+    /// A refresh removed delivered text that may still be in the last save,
+    /// or put in the draft what was typed for a question that is gone.
     draft_echo_settled: bool,
     expanded: Revised<HashSet<String>>,
     /// The rare duplicate IDs in the active window need independent widget
@@ -4682,6 +4684,8 @@ pub(super) struct Runtime {
     answers: view::Answers,
     /// Answers a window saved, whose question hasn't come back.
     saved_answers: Vec<crate::model::UnsentAnswer>,
+    /// The requests whose answer was sent and may have arrived.
+    doubtful_answers: HashSet<String>,
     /// The pending requests whose refusal the reader is writing a note for.
     denial_notes: HashSet<String>,
     /// The card of each pending request.

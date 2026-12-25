@@ -164,6 +164,18 @@ impl Fixture {
         settled(&self.host, run)
     }
 
+    /// Waits until `automation` is free for another run. Its last one lets go
+    /// of it once its agent is known to have stopped, which is after the run's
+    /// result is kept; one started before then is skipped.
+    fn let_go(&self, automation: &Automation) {
+        eventually("the automation being free for another run", || {
+            self.handle.tick(&self.host).unwrap();
+            let registry = self.handle.0.registry.lock().unwrap();
+            let automation = registry.automation(automation.id).unwrap();
+            automation.active_firing.is_none()
+        });
+    }
+
     fn account(&self, firing: &Firing) -> Option<crate::account::AccountId> {
         let agent = self.saved(firing).agent.unwrap();
         let registry = self.handle.0.registry.lock().unwrap();
@@ -407,7 +419,7 @@ fn a_new_run_starts_on_an_account_with_room() {
     );
 
     // Its next run starts on the default again.
-    fixture.handle.tick(&fixture.host).unwrap();
+    fixture.let_go(&fixture.automation);
     fixture.has_room(default);
     let firing = fixture.fire();
     assert_eq!(fixture.account(&firing), Some(default.id()));
@@ -558,7 +570,7 @@ fn an_older_automation_on_the_default_goes_on_leaving_it() {
     );
 
     fixture.accounts.keep(default, UsageStatus::Limited, 1.0);
-    fixture.handle.tick(&fixture.host).unwrap();
+    fixture.let_go(&automation);
     let automation = {
         let registry = fixture.handle.0.registry.lock().unwrap();
         registry.automation(automation.id).unwrap()
@@ -824,13 +836,7 @@ fn a_signed_out_account_makes_one_notice() {
     assert_eq!(fixture.ended(&first).state, State::Succeeded);
     assert_eq!(fixture.ended(&second).state, State::Succeeded);
     assert!(fixture.is_over(&told));
-    // Its last run lets go of it once its agent is known to have stopped.
-    eventually("the automation being free for another run", || {
-        fixture.handle.tick(&fixture.host).unwrap();
-        let registry = fixture.handle.0.registry.lock().unwrap();
-        let automation = registry.automation(fixture.automation.id).unwrap();
-        automation.active_firing.is_none()
-    });
+    fixture.let_go(&fixture.automation);
     fixture.accounts.reported(
         default,
         UsageStatus::NeedsLogin,

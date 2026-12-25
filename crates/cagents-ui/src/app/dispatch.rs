@@ -304,6 +304,7 @@ impl Cagents {
                 | Message::InspectorSidebar(_, _)
                 | Message::FoldInProgress { .. }
                 | Message::FocusCard(_)
+                | Message::Landing(_)
                 | Message::ShowBeside { .. }
                 | Message::PaneWidgetFocused(_)
                 | Message::TerminalReviewMode { .. }
@@ -717,7 +718,7 @@ impl Cagents {
                 let task = self.repository_loaded(open_cards, project_id, generation, result);
                 self.remember_worktree_branches(project_id);
                 // A strip whose project's rows were still loading waits for them.
-                let followed = self.unasked(Self::adopt_strip_cards_and_follow);
+                let followed = self.adopt_strip_cards_and_follow();
                 match task {
                     std::ops::ControlFlow::Break(task) => {
                         return Task::batch([task, followed]);
@@ -1309,6 +1310,7 @@ impl Cagents {
             Message::UpdateUi(action) => self.update_update_ui(action),
             Message::UpdateResume(action) => self.update_update_resume(action),
             Message::MovedPane(action) => self.update_pane_follow(action),
+            Message::Landing(event) => self.update_landing(event),
             Message::WorktreeRestore(action) => self.update_worktree_restore(action),
             Message::NoticeRow(action) => {
                 // The pointer coming and going changes nothing but the row,
@@ -1491,7 +1493,11 @@ impl Cagents {
                     }
                     self.status = Some(notice);
                 }
-                self.refresh_settings_feedback();
+                // Window state is saved with the settings, which is not a
+                // change the person made to report on.
+                if self.settings_ui.feedback.is_some() || self.settings_ui.save_error.is_some() {
+                    self.refresh_settings_feedback();
+                }
                 let trust = self.project_trust_saved(generation, saved);
                 Task::batch([effects, trust])
             }
@@ -2989,6 +2995,7 @@ impl Cagents {
                 self.settings_ui.search.clear();
                 self.settings_ui.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
                 self.settings_ui.category = category;
+                self.settings_ui.dismiss_saved();
                 crate::settings_widgets::reveal_content_start()
             }
             Message::SettingsSearchChanged(query) => {
@@ -3007,7 +3014,9 @@ impl Cagents {
             Message::SettingsChanged { field, value } => self.apply_setting_input(field, value),
             Message::TrustProject { project, trusted } => {
                 self.settings.project_trust.insert(project, trusted);
-                self.save_settings_task(false)
+                let save = self.save_settings_task(false);
+                self.refresh_settings_feedback();
+                save
             }
             Message::SettingsDraftChanged { field, value } => {
                 self.queue_setting_input(field, value)
