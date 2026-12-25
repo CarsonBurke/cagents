@@ -1170,14 +1170,6 @@ impl Cagents {
         self.chat_ui.dictation.pull_request.note = None;
     }
 
-    /// Whether the description is being dictated.
-    pub(in crate::app) fn pull_request_dictating(&self) -> bool {
-        matches!(
-            self.chat_ui.dictation.pull_request.pane,
-            Some(Pane::Session(_))
-        )
-    }
-
     pub(in crate::app) fn pull_request_dictation_edited(&mut self) {
         if let Some(Pane::Session(session)) = &mut self.chat_ui.dictation.pull_request.pane {
             session.start.valid = false;
