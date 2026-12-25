@@ -689,7 +689,7 @@ pub(super) fn start_publishing(
         &process_launch.recipe.unset_environment,
         false,
     )?;
-    let claude_settings = if !saved_history_only && source.is_none() && restart_launch.is_none() {
+    let kept = if !saved_history_only && source.is_none() && restart_launch.is_none() {
         retained_resume::settings_for_successor(
             host,
             &requested_source,
@@ -699,6 +699,36 @@ pub(super) fn start_publishing(
         .map_err(setup_error)?
     } else {
         None
+    };
+    let mut keeps_model = false;
+    let (claude_settings, antigravity_policy) = match kept {
+        Some(retained_resume::SuccessorSettings::Claude(settings)) => {
+            (Some(settings), antigravity_policy)
+        }
+        Some(retained_resume::SuccessorSettings::Antigravity(settings)) => {
+            if !chat::apply_native_permission_mode(
+                &mut process_launch.recipe,
+                Provider::Antigravity,
+                settings.policy.mode(),
+            ) {
+                return Err(unavailable(
+                    "The stopped conversation's permission mode cannot be restored.",
+                ));
+            }
+            // One that never got ready reported no model, so its launch's own
+            // stays.
+            if settings.model.is_some() {
+                super::super::agent_execution::settings::apply_recorded_model_settings(
+                    &mut process_launch.recipe,
+                    Provider::Antigravity,
+                    settings.model.as_deref(),
+                    settings.reasoning.as_deref(),
+                );
+                keeps_model = true;
+            }
+            (None, Some(settings.policy))
+        }
+        None => (None, antigravity_policy),
     };
     if !saved_history_only
         && source.is_none()
@@ -712,6 +742,9 @@ pub(super) fn start_publishing(
             requested_source.id,
             process_launch.provider,
         )
+        // What was chosen for an agent is at least as new as what its last
+        // process left. One nothing was chosen for goes on with the latter.
+        && (!keeps_model || model.is_some() || effort.is_some())
     {
         super::super::agent_execution::settings::apply_recorded_model_settings(
             &mut process_launch.recipe,
@@ -1273,18 +1306,10 @@ pub(super) fn start_publishing(
         };
         let startup_source = session.clone();
         // Validate typed bootstrap admission before reserving a retained startup.
-        let prepared_identity = if remote && session.launch.provider == Provider::Claude {
-            Some(
-                adapter
-                    .provider_metadata()
-                    .prepared_claude_identity()
-                    .ok_or_else(|| {
-                        unavailable("Retained Claude adapter lacks its prepared launch identity")
-                    })?,
-            )
-        } else {
-            None
-        };
+        let prepared = remote
+            .then(|| chat::protocol::Prepared::of(&process_launch, adapter.as_ref()))
+            .transpose()
+            .map_err(unavailable)?;
         if remote {
             let context = execution
                 .clone()
@@ -1342,14 +1367,14 @@ pub(super) fn start_publishing(
                 session.launch.provider,
                 &session.launch.recipe,
             );
-        let handle = if remote {
+        let handle = if let Some(prepared) = prepared {
             // The helper creates and owns the sole live reducer and Store, so
             // it is told of the row that only `initial` here has.
             drop((adapter, initial, store));
             Handle::start_remote_owned(
                 spec,
                 session.clone(),
-                prepared_identity,
+                prepared,
                 recovery_environment,
                 untrusted,
                 notify,
