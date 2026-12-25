@@ -856,7 +856,7 @@ impl Cagents {
         }
         self.dialogs.transient_work_close = None;
         Some(if self.awaited_close_failed(&awaited) {
-            self.focus_after_dialog()
+            self.focus_after_closing(ModalLayer::TransientWorkClose)
         } else {
             self.request_window_close(window)
         })
