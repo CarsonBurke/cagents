@@ -724,6 +724,8 @@ impl Registry {
     /// The conversation a finished run's agent still holds, when `reader` is
     /// its saved transcript. The agent keeps the proof of the daemon that ran
     /// it, so a start from the reader has to name this one to take it over.
+    /// Only the process is known to have ended: a prompt still queued goes to
+    /// the resumed one, as for any stopped chat.
     pub(in crate::host) fn finished_run_source(
         &self,
         reader: &crate::chat::Session,

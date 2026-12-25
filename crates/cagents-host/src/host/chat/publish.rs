@@ -1503,8 +1503,9 @@ pub(super) fn start_publishing(
                     (**terminal).clone(),
                 ));
             }
-            // Adoption compares it with what the agent holds by then, so a
-            // run that went on meanwhile still refuses this start.
+            // This start has reserved the chat's ID until it is published, so
+            // no other can take the run up meanwhile. One that did would have
+            // left its own proof, which adoption refuses.
             if source.is_none()
                 && let Ok(registry) = super::super::agent_execution::registry(host)
                 && let Some(finished) = registry
