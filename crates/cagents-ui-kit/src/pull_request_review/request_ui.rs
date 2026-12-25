@@ -15,8 +15,8 @@ pub struct Snapshot {
 pub(super) struct State {
     snapshot: Option<Arc<Snapshot>>,
     /// Whether anything looks for this pane's review requests. Nothing does
-    /// for a repository the window doesn't watch, such as a device window's
-    /// project, so there is then nothing to wait for.
+    /// for a repository the window doesn't watch, such as one GitHub hasn't
+    /// been read for, so there is then nothing to wait for.
     tracked: bool,
 }
 

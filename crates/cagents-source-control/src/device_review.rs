@@ -114,6 +114,12 @@ impl DeviceReview {
         }
     }
 
+    /// The device's GitHub budget in this window, as [`device_polling_scope`]
+    /// names it.
+    pub fn scope(&self) -> &str {
+        &self.scope
+    }
+
     /// `read` against the device's GitHub budget.
     fn paced<T>(&self, read: impl FnOnce() -> T) -> T {
         polling::with_scope(&self.scope, read)

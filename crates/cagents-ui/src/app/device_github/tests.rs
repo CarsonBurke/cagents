@@ -223,6 +223,63 @@ fn an_older_device_says_to_update_it() {
     assert_eq!(device.project().github_offer(), GitHubOffer::Ready);
 }
 
+/// A device project's review requests are looked for on the device, in its
+/// main checkout, and mark its rows. They outlast a read that failed, and end
+/// with one that says the device has no account or is too old.
+#[test]
+fn a_device_project_watches_its_review_requests() {
+    let mut device = Device::new();
+    let repository = device.project().repository.clone();
+    let marked = |device: &Device| {
+        device
+            .project()
+            .display_pull_requests()
+            .iter()
+            .filter(|row| row.needs_review)
+            .map(|row| row.number)
+            .collect::<Vec<_>>()
+    };
+    assert!(!device.app.tracks_review_requests(&repository));
+    assert!(device.app.device_review_checkouts().is_empty());
+
+    let listed = || {
+        ready(vec![
+            pull_request(7, "feat/reporting"),
+            pull_request(8, "feat/other"),
+        ])
+    };
+    device.read(listed());
+    assert!(device.app.tracks_review_requests(&repository));
+    assert_eq!(
+        device.app.device_review_checkouts(),
+        HashMap::from([(key(), device.main.clone())])
+    );
+    device.app.complete_review_read_for_test(&[7]);
+    assert_eq!(marked(&device), [7]);
+    device.read(listed());
+    assert_eq!(marked(&device), [7], "a new listing keeps its marks");
+
+    device.read(Err("The device stopped answering".into()));
+    assert!(device.app.tracks_review_requests(&repository));
+    device.app.sidebar_model.projects[0].unreachable = Some("Its disk is away".into());
+    assert!(device.app.device_review_checkouts().is_empty());
+    device.app.sidebar_model.projects[0].unreachable = None;
+
+    device.read(Ok(GitHubRead {
+        availability: GitHubAvailability::Unauthenticated,
+        head_repositories: Vec::new(),
+    }));
+    assert!(!device.app.tracks_review_requests(&repository));
+
+    device.read(listed());
+    assert!(device.app.tracks_review_requests(&repository));
+    device.read(Err(format!(
+        "{}: unknown variant `GitHub`",
+        cagents_source_control::UNREADABLE_REQUEST
+    )));
+    assert!(!device.app.tracks_review_requests(&repository));
+}
+
 /// Any other failure is GitHub's, shown as a local window shows it.
 #[test]
 fn a_device_read_failure_is_shown_as_github_unavailable() {
