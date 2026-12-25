@@ -16992,6 +16992,7 @@ fn the_whitespace_note_has_a_control_to_leave_the_keyboard_on() {
         Some(DiffReview {
             stepper: None,
             action: None,
+            files: [false; 2],
         }),
         std::convert::identity,
     );
@@ -17703,8 +17704,9 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
     let note = "1 whitespace change hidden";
     let renderer = headless_renderer();
     let widths = |runtime: &RepositoryRuntime| {
-        let one_line = super::view::diff_header_one_line(runtime);
-        [320.0_f32, 400.0, one_line - 1.0, one_line, 1400.0].map(|width| (width, width >= one_line))
+        let one_line = super::view::diff_header_one_line(runtime, true, true);
+        let wide = (one_line + 120.0).max(1400.0);
+        [320.0_f32, 400.0, one_line - 1.0, one_line, wide].map(|width| (width, width >= one_line))
     };
     let cases = [&plain, &noted]
         .into_iter()
@@ -17731,6 +17733,7 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
                 disabled_reason: None,
                 chord: None,
             }),
+            files: [false; 2],
         };
         let mut header = diff_header(
             card,
@@ -17787,6 +17790,168 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
             "{names:?}"
         );
     }
+}
+
+/// At default and wide widths the diff header labels every comparison control
+/// directly in the toolbar, reports toggle state on Wrap and Ignore whitespace,
+/// and surfaces a single-line labelled header for pull-request reviews (#1129).
+#[test]
+fn diff_header_shows_labelled_controls_at_normal_widths_and_for_pull_requests() {
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Operation, widget::Tree};
+    use cosmic::iced::{Rectangle, Size};
+    use iced_accessibility::accesskit::{Role, Toggled};
+
+    struct CollectText(Vec<String>);
+    impl Operation for CollectText {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn text(&mut self, _id: Option<&widget::Id>, _bounds: Rectangle, text: &str) {
+            self.0.push(text.to_owned());
+        }
+    }
+
+    let card = CardId::new();
+    let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+    runtime.source_surface = SourceSurface::Diff;
+    runtime.set_diff_ignore_whitespace(true);
+    let renderer = headless_renderer();
+
+    let mut header = diff_header(
+        card,
+        &runtime,
+        DiffReview {
+            stepper: None,
+            action: None,
+            files: [false; 2],
+        },
+        &crate::shortcut_hints::EditorChords::default(),
+        std::convert::identity,
+    );
+    let mut tree = Tree::new(header.as_widget());
+    let node = header.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(900.0, 400.0)),
+    );
+    let mut visitor = CollectText(Vec::new());
+    header
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut visitor);
+    let texts = visitor.0;
+    for expected in [
+        "Unstaged",
+        "Staged",
+        "Branch",
+        "Commit",
+        "Unified",
+        "Split",
+        "Wrap",
+        "Ignore whitespace",
+        "Prev",
+        "Next",
+    ] {
+        assert!(
+            texts.iter().any(|text| text == expected),
+            "expected visible label {expected:?} in diff header: {texts:?}"
+        );
+    }
+    let nodes =
+        header
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let toggled = |label: &str| {
+        nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .find(|node| node.node().role() == Role::Button && node.node().label() == Some(label))
+            .and_then(|node| node.node().toggled())
+    };
+    assert_eq!(toggled("Ignore whitespace"), Some(Toggled::True));
+    assert_eq!(toggled("Wrap long lines"), Some(Toggled::False));
+
+    // Pull-request review diffs omit the local basis tabs and fit on one line
+    // at desktop widths while keeping Next change enabled across files.
+    let mut pr_runtime = RepositoryRuntime::shown_diff_fixture(card);
+    pr_runtime.source_surface = SourceSurface::Diff;
+    pr_runtime.diff_basis = DiffBasis::PullRequest {
+        number: 7,
+        base_ref: ValidatedRefName::parse("refs/heads/main").unwrap(),
+        head: fixture_oid(2),
+        merge_base: fixture_oid(1),
+    };
+    pr_runtime.set_diff_state(
+        pr_runtime.diff_basis.clone(),
+        DiffState::ready(staged_text_diff(crate::diff_view::build_diff(
+            "old\n", "new\n",
+        ))),
+    );
+    assert!(pr_runtime.reviews_pull_request());
+    let one_line = super::view::diff_header_one_line(&pr_runtime, false, false);
+    assert!(
+        one_line <= 720.0,
+        "PR diff header should fit on one line at desktop width, got {one_line}"
+    );
+    let mut pr_header = diff_header(
+        card,
+        &pr_runtime,
+        DiffReview {
+            stepper: None,
+            action: None,
+            files: [false, true],
+        },
+        &crate::shortcut_hints::EditorChords::default(),
+        std::convert::identity,
+    );
+    let mut pr_tree = Tree::new(pr_header.as_widget());
+    let pr_node = pr_header.as_widget_mut().layout(
+        &mut pr_tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(one_line, 400.0)),
+    );
+    assert!(
+        pr_node.bounds().height <= crate::design::HEADER_CONTENT_HEIGHT,
+        "PR diff header should fit on one line at {one_line}px, got {}",
+        pr_node.bounds().height
+    );
+    let mut pr_visitor = CollectText(Vec::new());
+    pr_header.as_widget_mut().operate(
+        &mut pr_tree,
+        Layout::new(&pr_node),
+        &renderer,
+        &mut pr_visitor,
+    );
+    let pr_texts = pr_visitor.0;
+    assert!(!pr_texts.iter().any(|text| text == "Unstaged"));
+    for expected in [
+        "Unified",
+        "Split",
+        "Wrap",
+        "Ignore whitespace",
+        "Prev",
+        "Next",
+    ] {
+        assert!(
+            pr_texts.iter().any(|text| text == expected),
+            "expected visible PR diff label {expected:?}: {pr_texts:?}"
+        );
+    }
+    let pr_nodes = pr_header.as_widget().a11y_nodes(
+        Layout::new(&pr_node),
+        &pr_tree,
+        mouse::Cursor::Unavailable,
+    );
+    let pr_disabled = |label: &str| {
+        pr_nodes
+            .root()
+            .iter()
+            .chain(pr_nodes.children())
+            .find(|node| node.node().role() == Role::Button && node.node().label() == Some(label))
+            .map(|node| node.node().is_disabled())
+    };
+    assert_eq!(pr_disabled("Previous change"), Some(true));
+    assert_eq!(pr_disabled("Next change"), Some(false));
 }
 
 /// Runs a measurement as the pane does, without a runtime to run its task.
