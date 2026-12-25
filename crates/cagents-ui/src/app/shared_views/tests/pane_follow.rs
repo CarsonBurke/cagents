@@ -630,6 +630,23 @@ fn a_press_ends_the_wait_for_a_pane_yet_to_come() {
     }
 }
 
+/// A notification pressed while no pane is in front asks for the one it opens,
+/// so that one isn't waited for.
+#[test]
+fn a_notification_ends_the_wait_for_a_pane_yet_to_come() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, source, _, lone, _) = alone(true, directory.path());
+    let closed = closed_edge(&app, source, lone);
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(closed))));
+    assert!(app.waits_for_a_pane());
+    drop(
+        app.update_notifications(crate::app::notification_ui::Action::Activated(
+            crate::notifications::Target::Session(crate::model::TerminalId::new()),
+        )),
+    );
+    assert!(!app.has_landing());
+}
+
 /// Typing in the sidebar goes on there when the only pane of the channel in
 /// front goes: none of it was for the pane.
 #[test]

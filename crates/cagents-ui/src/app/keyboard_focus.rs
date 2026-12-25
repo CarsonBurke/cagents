@@ -104,9 +104,10 @@ struct Landing {
 }
 
 /// A terminal in front that stopped taking what is typed, with nobody here
-/// closing it. A chord typed for its shell isn't the window's until the typing
-/// pauses, or something is pressed: where the shell had Ctrl+W, the window
-/// closes the pane, and then the next one.
+/// closing it. A chord typed for its shell isn't the window's until a moment
+/// after the end, or something is pressed: where the shell had Ctrl+W, the
+/// window closes the pane, and then the next one. Typing doesn't make the
+/// moment longer, so that pressing Ctrl+W again and again closes the pane.
 #[derive(Clone, Copy)]
 struct EndedShell {
     card: CardId,
@@ -484,6 +485,12 @@ impl Cagents {
         self.input_focus.landing.is_some() || self.shell_just_ended()
     }
 
+    /// Ends the wait of a [`Landing`]: something outside the window, such as a
+    /// notification, was asked to show a pane, so what is typed next is for it.
+    pub(super) fn asked_from_outside(&mut self) {
+        self.input_focus.landing = None;
+    }
+
     /// Notes what `card`, about to be taken out of the strip by another window
     /// or the daemon, can't be asked once it has gone.
     pub(super) fn note_front_going(&mut self, card: CardId) {
@@ -685,7 +692,7 @@ impl Cagents {
             self.report_notice(TransientNotice::warning(
                 Raised::Asked,
                 "The pane you were typing in is gone. What you typed after that wasn't kept. \
-                 Pause a moment, or click a pane, to type there.",
+                 Pause a moment, or click, to go on.",
             ));
         }
     }
@@ -764,6 +771,12 @@ impl Cagents {
     #[cfg(test)]
     pub(super) fn landing_ends(&self) -> Option<Instant> {
         self.input_focus.landing.as_ref().map(|wait| wait.until)
+    }
+
+    /// When a terminal that has just ended no longer keeps its shell's chords.
+    #[cfg(test)]
+    pub(super) fn ended_shell_until(&self) -> Option<Instant> {
+        self.input_focus.ended_shell.map(|ended| ended.until)
     }
 
     /// Ends the time without typing, and answers with what the window hears
@@ -1406,13 +1419,6 @@ impl Cagents {
         }
         if let Some(answer) = self.landing_key_event(&event, captured) {
             return answer;
-        }
-        if matches!(event, keyboard::Event::KeyPressed { .. })
-            && self.shell_just_ended()
-            && !self.panes_covered()
-            && let Some(ended) = &mut self.input_focus.ended_shell
-        {
-            ended.until = Instant::now() + TYPING_PAUSE;
         }
         if self.note_typing(&event) {
             let read = self.acknowledge_active_pane();

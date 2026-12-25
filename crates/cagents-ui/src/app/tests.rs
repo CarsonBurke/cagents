@@ -10361,7 +10361,7 @@ fn a_focused_terminal_keeps_shell_keys_as_the_setting_says() {
     }
 }
 
-/// A shell that ends takes its chords with it only once the typing pauses or
+/// A shell that ends takes its chords with it only a moment later or once
 /// something is pressed: Ctrl+W typed for it closes no pane, and Ctrl+P opens
 /// no saved commands for the Enter that follows to run.
 #[test]
@@ -10393,11 +10393,17 @@ fn a_terminal_that_has_just_ended_keeps_the_keys_its_shell_had() {
     };
     press(&mut app, KeyPress::named(Named::Shift));
     assert!(app.shell_just_ended());
+    let until = app.ended_shell_until();
     for character in ["w", "p"] {
         press(&mut app, control(character));
         assert!(!app.pane_close_owned(card), "Ctrl+{character}");
         assert!(!app.palette.is_open(), "Ctrl+{character}");
     }
+    assert_eq!(
+        app.ended_shell_until(),
+        until,
+        "pressing again doesn't put off the close"
+    );
 
     drop(app.update(Message::Landing(keyboard_focus::LandingEvent::Pressed)));
     assert!(!app.shell_just_ended());
