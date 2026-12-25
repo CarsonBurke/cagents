@@ -292,7 +292,9 @@ fn resolve_with_policy(
     } else if missing && !open_finished_run(host, source)? {
         // Client zero is the existing unattached startup-adoption mode.
         // Resolve must not subscribe this connection before its Attach.
-        if let Err(native_error) = super::native_recovery::restore_for_start(host, 0, source) {
+        if let Err(native_error) =
+            super::native_recovery::restore_without_snapshot_for_start(host, source)
+        {
             let parked = matches!(
                 source.native_continuity,
                 chat::NativeContinuity::Durable { .. }
