@@ -320,7 +320,9 @@ pub(super) struct DiscussionState {
     markdown: HashMap<String, Arc<[markdown::Item]>>,
     /// The fences of every comment in [`Self::markdown`].
     fences: crate::code_fence::Fences,
-    expanded: BTreeSet<String>,
+    /// The threads folded or unfolded by hand, and whether each was resolved
+    /// then: resolving or reopening one folds or unfolds it again.
+    turned: HashMap<String, bool>,
     composer: Option<Composer>,
     /// The last one is the first taken up again.
     cancelled: Vec<Cancelled>,
@@ -389,7 +391,7 @@ impl Default for DiscussionState {
             threads: HashMap::new(),
             markdown: HashMap::new(),
             fences: crate::code_fence::Fences::default(),
-            expanded: BTreeSet::new(),
+            turned: HashMap::new(),
             composer: None,
             cancelled: Vec::new(),
             deleting: None,
@@ -1274,8 +1276,10 @@ impl State {
                 return self.refresh();
             }
             Action::ToggleThread(id) => {
-                if !self.discussion.expanded.remove(&id) {
-                    self.discussion.expanded.insert(id);
+                if let Some(resolved) = self.thread(&id).map(|thread| thread.resolved)
+                    && self.discussion.turned.insert(id.clone(), resolved) == Some(resolved)
+                {
+                    self.discussion.turned.remove(&id);
                 }
             }
             Action::CancelSubmit if !self.discussion.submitting || !self.discussion.busy => {
@@ -1555,7 +1559,8 @@ impl State {
                     self.notice = Some("Save or cancel the open comment first.".into());
                     return ActionTask::none();
                 }
-                self.discussion.expanded.insert(id.clone());
+                // Stays unfolded, resolved or not.
+                self.discussion.turned.insert(id.clone(), true);
                 self.discussion.composer = Some(self.compose(Destination::Reply(id), ""));
                 return self.focus_composer();
             }
@@ -3223,7 +3228,9 @@ impl State {
         let enabled = self.can_mutate_discussion();
         let mut rows: Vec<Element<'a, Action>> = Vec::new();
         for thread in self.threads_at(path, old, new, leading, bounds) {
-            let expanded = !thread.resolved || self.discussion.expanded.contains(&thread.id);
+            // Only a resolved one starts folded.
+            let turned = self.discussion.turned.get(&thread.id) == Some(&thread.resolved);
+            let expanded = turned == thread.resolved;
             let mut label = format!(
                 "{}{} · {}",
                 if thread.outdated { "Outdated · " } else { "" },

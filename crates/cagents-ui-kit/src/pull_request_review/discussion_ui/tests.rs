@@ -1493,6 +1493,41 @@ fn read_discussion(state: &mut State, conversation: PullRequestConversation) {
     }));
 }
 
+/// An open discussion's header folds it like a resolved one's, and resolving
+/// it folds it as ever.
+#[test]
+fn an_open_discussion_folds_and_unfolds() {
+    use crate::pull_request_review::tests::{element_texts, press_named};
+
+    fn press(state: &mut State, header: &str) {
+        let shown = || state.annotation("file.rs", None, Some(7), false);
+        for action in press_named(shown, header).expect("its header") {
+            drop(state.update(action));
+        }
+    }
+    let unfolded = |state: &State| {
+        element_texts(state.annotation("file.rs", None, Some(7), false))
+            .iter()
+            .any(|text| text == "Reply")
+    };
+    let mut state = ready();
+    let mut conversation = pending_comment();
+    read_discussion(&mut state, conversation.clone());
+    assert!(unfolded(&state));
+    press(&mut state, "Discussion · 1 comment");
+    assert!(!unfolded(&state));
+    press(&mut state, "Discussion · 1 comment");
+    assert!(unfolded(&state));
+
+    conversation.threads[0].resolved = true;
+    read_discussion(&mut state, conversation);
+    assert!(!unfolded(&state));
+    press(&mut state, "Resolved · 1 comment");
+    assert!(unfolded(&state));
+    press(&mut state, "Resolved · 1 comment");
+    assert!(!unfolded(&state));
+}
+
 fn write_draft(state: &mut State, text: &str) {
     drop(
         state.update_discussion(Action::Composer(text_editor::Action::Edit(
