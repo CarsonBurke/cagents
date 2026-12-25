@@ -747,10 +747,12 @@ impl Codex {
     }
 
     pub(super) fn resume_child(&mut self, id: &str, step: &mut Step) -> Result<(), String> {
+        let mut params = json!({"threadId":id,"excludeTurns":true,"initialTurnsPage":{"limit":4,"sortDirection":"desc","itemsView":"full"}});
+        self.settle_project(&mut params, !self.chose_permissions);
         self.call(
             step,
             "thread/resume",
-            json!({"threadId":id,"excludeTurns":true,"initialTurnsPage":{"limit":4,"sortDirection":"desc","itemsView":"full"}}),
+            params,
             Pending::ChildResume(id.into()),
         )
     }
@@ -1152,7 +1154,7 @@ impl Codex {
             && !self
                 .pending
                 .values()
-                .any(|pending| matches!(pending, Pending::Skills))
+                .any(|pending| matches!(pending, Pending::Skills | Pending::Limits))
         {
             self.initializing = false;
             self.ready = true;

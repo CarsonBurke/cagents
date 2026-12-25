@@ -209,6 +209,9 @@ pub enum Action {
     ),
     /// What the project a draft is about to start in brings was read.
     ProjectTrustChecked(Box<project_trust::Checked>),
+    /// The settings' list of projects was read, by the read's number. `None`
+    /// where it couldn't be.
+    ProjectTrustListed(u64, Option<Vec<cagents_ui_settings::ProjectAnswer>>),
     /// The person chose whether to trust the project a draft asks about.
     AnswerProjectTrust(Target, bool),
     /// Explicitly continue a settled saved-history reader in this same pane.
@@ -1059,6 +1062,7 @@ impl Action {
             Self::DeviceDraftStartPermissionChecked(..) => "DeviceDraftStartPermissionChecked",
             Self::LocalDraftStartPermissionChecked(..) => "LocalDraftStartPermissionChecked",
             Self::ProjectTrustChecked(..) => "ProjectTrustChecked",
+            Self::ProjectTrustListed(..) => "ProjectTrustListed",
             Self::AnswerProjectTrust(..) => "AnswerProjectTrust",
             Self::ResumeSaved(..) => "ResumeSaved",
             Self::HistoryResumeCheckpointed(..) => "HistoryResumeCheckpointed",
@@ -1357,6 +1361,7 @@ impl Action {
                 | Self::DeviceDraftStartPermissionChecked(..)
                 | Self::LocalDraftStartPermissionChecked(..)
                 | Self::ProjectTrustChecked(..)
+                | Self::ProjectTrustListed(..)
                 | Self::DraftPermissionResolved(..)
                 | Self::DraftModelConfigured(..)
                 | Self::RefreshDraftPermissions

@@ -3400,7 +3400,7 @@ fn an_agent_is_found_by_its_conversation_before_and_after_it_started() {
 /// Reopened from the provider's own history, a conversation has a session
 /// that nothing links to the agent it was started for.
 #[test]
-fn an_agent_another_started_is_found_by_its_providers_conversation() {
+fn an_open_agent_another_started_is_found_by_its_providers_conversation() {
     use crate::model::{CardId, CardKind, TerminalContinuity, TerminalSession};
 
     enum Kept {
@@ -3459,7 +3459,10 @@ fn an_agent_another_started_is_found_by_its_providers_conversation() {
             .bind_agent(accepted.agent.id, None, session)
             .unwrap();
         if matches!(kept, Kept::Pane) {
-            assert_eq!(registry.agent_started_with(&conversation).unwrap(), None);
+            assert_eq!(
+                registry.open_agent_started_with(&conversation).unwrap(),
+                None
+            );
             terminal.resume_hint = Some(format!("claude --resume {conversation}"));
             registry
                 .apply(&ModelEdit::SeedView {
@@ -3481,13 +3484,23 @@ fn an_agent_another_started_is_found_by_its_providers_conversation() {
         assert_eq!(registry.agent_of_session(TerminalId::new()).unwrap(), None);
         assert_eq!(
             registry
-                .agent_started_with(&conversation.to_uppercase())
+                .open_agent_started_with(&conversation.to_uppercase())
                 .unwrap()
                 .map(|agent| agent.id),
             found.then_some(accepted.agent.id)
         );
-        assert_eq!(registry.agent_started_with("another").unwrap(), None);
-        assert_eq!(registry.agent_started_with("").unwrap(), None);
+        assert_eq!(registry.open_agent_started_with("another").unwrap(), None);
+        assert_eq!(registry.open_agent_started_with("").unwrap(), None);
+        // Once it is closed the conversation is no agent's.
+        if matches!(kept, Kept::Chat | Kept::Command) {
+            let run = registry.agent_run(accepted.run.id).unwrap();
+            registry.cancel_agent_run_at_close(&run, 3).unwrap();
+            registry.close_agent(&origin, accepted.agent.id).unwrap();
+            assert_eq!(
+                registry.open_agent_started_with(&conversation).unwrap(),
+                None
+            );
+        }
     }
 }
 

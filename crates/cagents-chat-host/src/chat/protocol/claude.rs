@@ -292,6 +292,81 @@ impl ResumeSettings {
         self.model.is_none() && self.permission_mode.is_none() && self.flags.is_empty()
     }
 
+    /// These with `limits` added to the lists they replace, which would
+    /// otherwise go without them.
+    fn restricted(&self, limits: &serde_json::Map<String, Value>) -> Self {
+        let mut settings = self.clone();
+        for (group, limits) in limits {
+            let (Some(Value::Object(own)), Value::Object(limits)) =
+                (settings.flags.get_mut(group), limits)
+            else {
+                continue;
+            };
+            for (name, limit) in limits {
+                match (own.get_mut(name), limit) {
+                    (Some(Value::Array(own)), Value::Array(limit)) => {
+                        let missing: Vec<_> = limit
+                            .iter()
+                            .filter(|rule| !own.contains(rule))
+                            .cloned()
+                            .collect();
+                        own.extend(missing);
+                    }
+                    (Some(_), _) => {}
+                    (None, limit) => {
+                        own.insert(name.clone(), limit.clone());
+                    }
+                }
+            }
+        }
+        settings
+    }
+
+    /// These without the `limits` a project that is off added, but for those
+    /// the chat was `saved` with itself and the rules someone `added` to it.
+    /// The project may be on when it is resumed.
+    fn without(
+        &self,
+        limits: &serde_json::Map<String, Value>,
+        saved: Option<&Self>,
+        added: &[(chat::PermissionBehavior, String)],
+    ) -> Self {
+        let mut settings = self.clone();
+        for (group, limits) in limits {
+            let (Some(Value::Object(own)), Value::Object(limits)) =
+                (settings.flags.get_mut(group), limits)
+            else {
+                continue;
+            };
+            for (name, limit) in limits {
+                let saved = saved.and_then(|saved| saved.flags.get(group)?.get(name));
+                let handed = match (own.get_mut(name), limit) {
+                    (Some(Value::Array(own)), Value::Array(limit)) => {
+                        let saved = saved.and_then(Value::as_array);
+                        own.retain(|rule| {
+                            !limit.contains(rule)
+                                || saved.is_some_and(|saved| saved.contains(rule))
+                                || group == "permissions"
+                                    && added.iter().any(|(behavior, added)| {
+                                        behavior.as_str() == name && rule == added.as_str()
+                                    })
+                        });
+                        own.is_empty()
+                    }
+                    (Some(own), limit) => own == limit && saved != Some(limit),
+                    (None, _) => false,
+                };
+                if handed {
+                    own.remove(name);
+                }
+            }
+            if own.is_empty() {
+                settings.flags.remove(group);
+            }
+        }
+        settings
+    }
+
     fn controls(&self) -> VecDeque<Value> {
         let mut requests = VecDeque::new();
         if let Some(model) = &self.model {
@@ -1336,6 +1411,11 @@ struct Claude {
     session_id: Option<String>,
     prepared_identity: Option<PreparedIdentity>,
     settings: ResumeSettings,
+    /// What a project that is off forbids, which is among `settings` once the
+    /// chat runs and isn't the chat's own.
+    limits: serde_json::Map<String, Value>,
+    /// The rules among those that someone added to the chat as well.
+    added_rules: Vec<(chat::PermissionBehavior, String)>,
     restore_settings: VecDeque<Value>,
     reported_permission_mode: Option<String>,
     titles: Option<super::claude_titles::ClaudeTitles>,

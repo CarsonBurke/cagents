@@ -82,6 +82,8 @@ pub struct ProjectAnswer {
     pub project: String,
     pub name: String,
     pub trusted: bool,
+    /// The folder around it that is off, and it with that.
+    pub off_with: Option<String>,
 }
 
 /// What the About settings page shows about updates.
@@ -430,28 +432,38 @@ fn trust_settings<'a>(
     let mut settings = vec![
         toggle(
             SettingsField::TrustProjectsInChats,
-            "Uses the permission rules, tools and settings a project brings. When off, a chat asks first. In a terminal, the provider asks you itself.",
+            "Uses the permission rules, tools and settings a project brings. When off, a chat asks first, unless you already trusted the project in the provider. In a terminal, the provider asks you itself.",
             draft.trust_projects_in_chats,
         )
         .keywords("trust folder workspace MCP hooks security trust_projects_in_chats"),
     ];
     if !answers.is_empty() {
-        let switches = answers.iter().map(|answer| {
+        let switches = answers.iter().map(|answer| -> Element<'a, Action> {
             let project = answer.project.clone();
-            ui_controls::field::toggle(answer.trusted)
+            let toggle = ui_controls::field::toggle(answer.trusted)
                 .label(answer.name.clone())
                 .spacing(space::M)
                 .width(Length::Fill)
                 .on_toggle(move |trusted| Action::TrustProject {
                     project: project.clone(),
                     trusted,
-                })
-                .into()
+                });
+            let Some(folder) = &answer.off_with else {
+                return toggle.into();
+            };
+            widget::column::with_children(vec![
+                toggle.into(),
+                design::caption(format!("Off with {folder}"))
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .into(),
+            ])
+            .width(Length::Fill)
+            .into()
         });
         settings.push(
             setting_field(
                 "Trusted projects",
-                "New chats leave out what a project you turn off brings.",
+                "New chats leave out what a project you turn off brings, even if you trusted it in the provider. Muse, Antigravity and Oh My Pi can still run some of it.",
                 widget::column::with_children(switches)
                     .spacing(space::S)
                     .into(),

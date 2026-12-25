@@ -83,7 +83,7 @@ A repository can carry configuration for the agents that work in it. Claude Code
 > [!IMPORTANT]
 > A repository you cloned but didn't write is trusted too once you add it. Its permission rules can let an agent run commands without asking you, and its hooks and MCP servers run on your computer. Read what it brings first, or turn this off.
 
-To be asked instead, turn off **Trust your projects in chats** under **Settings → Projects → Trust**. When you send the first message of a chat in a project that brings something, the chat says what that is and offers **Trust project** and **Don't trust**. Your message is sent after either answer. A chat of a project you don't trust says what is off. The same setting lists your projects, so you can turn one off or change an answer; a change applies to the project's next chat.
+To be asked instead, turn off **Trust your projects in chats** under **Settings → Projects → Trust**. When you send the first message of a chat in a project that brings something, the chat says what that is and offers **Trust project** and **Don't trust**. Your message is sent after either answer. A chat of a project you don't trust says what is off. The same setting lists your projects and any other folder you answered for, so you can [turn one off](#turn-a-project-off) or change an answer; a change applies the next time a chat there is started or resumed.
 
 | Provider | What trusting a project turns on in a chat |
 | --- | --- |
@@ -93,15 +93,43 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
 | Antigravity, Oh My Pi | Nothing. They hold nothing back in a chat |
 
 - cagents trusts the project for that one chat and doesn't change the provider's own record. Turning the setting off therefore leaves nothing to undo, and applies to chats started or resumed afterwards.
-- If you already answered in the provider, that answer stands, including one not to trust the project in Codex or Muse, whatever the switch in cagents says.
-- Trusting a project, or not, doesn't change a chat's permission mode by itself: it starts in the mode shown beside the message box. A project you trust can set one in its own configuration, as it can add rules. In Codex, a chat whose mode nothing sets stays read-only until you choose another, where Codex's terminal lets a trusted project be edited.
+- If you already answered in the provider, that answer stands, including one not to trust the project in Codex or Muse, unless you turned the project off in cagents. Off in cagents comes before a yes in the provider, also one for a folder above the project.
+- Trusting a project, or not, doesn't change a chat's permission mode by itself: it starts in the mode shown beside the message box. A project you trust can set one in its own configuration, as it can add rules. In Codex, a chat whose mode nothing sets stays read-only until you choose another, where Codex's terminal lets a trusted project be edited. A new Codex chat of a project that cagents doesn't trust still takes a stricter sandbox mode or approval policy from the project's `.codex/config.toml`. Where cagents can't tell which is stricter, yours stays and the chat names the project's setting.
 - A terminal is the provider's own app, so its own question appears there.
 - An agent that may write in the project can change what it brings, so the next chat you start there has those rules too, as it would in the provider's own terminal.
-- Codex can't start in a project it trusts while the project's `.codex/config.toml` isn't valid TOML. Such a chat starts without the project's trust instead, and names the file to correct.
-- cagents never trusts a project for an agent that another agent started. Its chat says what is off, and has it once you trust the project in the provider itself. One exception: a conversation such an agent had in a terminal you have since closed is yours like any other when you resume it, because cagents no longer knows who started it.
+- Codex can't start in a project it trusts while the project's `.codex/config.toml` isn't valid TOML or holds a value Codex doesn't accept. Such a chat starts without the project's trust instead. It names the file to correct, and the setting or what Codex said about it. That also goes for a project you trusted in Codex itself.
+- Codex no longer accepts `approval_policy = "untrusted"` in a `config.toml`, yours or a project's. A chat that would go by one starts anyway and asks before most commands, as the file says. A terminal shows Codex's own error.
+- If a file or folder a project configures an agent with can't be read, the question and the chat say which. With **Trust your projects in chats** on, the chat still trusts the project.
+- cagents never trusts a project for an agent that another agent started, as long as that agent is open, even when you resume it yourself. Its chat says what is off, and has it once you trust the project in the provider itself. Once the agent is closed, its conversation is yours like any other when you resume it.
+- A resumed chat goes by the project and your settings as they are when you resume it, not as they were when the conversation started, in a chat or in a terminal.
 - A permission rule that holds a password or key, such as an approved command with a token in it, isn't passed to Claude Code, so that command asks again.
-- A submodule, or a repository made with `--separate-git-dir`, that you added as a project of its own isn't trusted. The provider starts there as it does without cagents.
+- cagents trusts a folder along with a project only if Git's own files confirm that it belongs to the project. They don't for the main folder of a submodule, or of a repository made with `--separate-git-dir`, that you added as a project of its own, nor for a worktree while Git's record of it can't be read. A chat there starts untrusted and says so if anything is off. If you turned the setting off, it asks first, and your answer is for that folder only.
 - Chats started from your phone, by an automation or on a linked computer can't ask. They follow the settings of the computer they run on, and say what is off if the project isn't trusted.
+
+#### Turn a project off
+
+Choosing **Don't trust**, or turning a project off under **Settings → Projects → Trust**, leaves out what the project brings from every chat there, whoever starts it. It applies the next time a chat is started or resumed; one that is running goes on as it is. Your answer in the provider's own record isn't changed, and terminals go by that one.
+
+Off reaches everything inside the project's folder: subfolders, submodules, other repositories, folders you added as projects of their own, and worktrees of those repositories kept anywhere else. The chat then names the folder you turned off, and the switch of a project in it says **Off with** that folder. A main folder made with a separate Git directory (`--separate-git-dir`) isn't found from its worktrees elsewhere, so turning off a folder around it doesn't reach those. Such a project has a switch of its own.
+
+You can turn on a project inside a folder that is off. Your nearest answer counts, and yours for a project is for exactly that project and its worktrees: a repository inside it stays off, and so does a plain folder inside a repository that is off. So does the main folder of a submodule, since Git's files don't confirm whose it is. Trusting your projects by itself isn't such an answer. In a project you turned on this way, Claude Code gets none of the MCP servers in the `.mcp.json` of the folder that is off and of those in between, nor one of the project's own with the same name. It may still read the `CLAUDE.md` of those folders. The chat doesn't start while such a `.mcp.json` can't be read.
+
+What the project forbids still holds where the provider has a way to be told, and cagents passes it on. Where it hasn't, the chat says what no longer holds, or doesn't start.
+
+| Provider | A chat in a project that is off |
+| --- | --- |
+| Claude Code | Leaves out the project's `.claude` folder, `.mcp.json` and `CLAUDE.md`, and what Claude Code keeps for you in this project: your “always allow” answers and MCP servers you added for it only. Deny and ask rules still apply, also those of the folders around the chat up to the one you turned off, and so do a stricter permission mode and a sandbox. cagents also passes on what the project keeps auto mode from doing, but whether Claude Code goes by that isn't confirmed. The project's hooks that block commands don't run |
+| Codex | Leaves out the project's `.codex` folder and `AGENTS.md`. A stricter sandbox mode or approval policy still applies, also when you resume the chat. If the project has command rules, Codex asks before most commands instead, also in a chat that never asked before. The project's skills may still be offered |
+| Muse | Leaves out hooks, MCP servers, settings and rules, unless you trusted the project in Muse. Withdraw that in Muse to stop them. Muse can't be told what the settings and rules forbid, so the chat says that this may not hold |
+| Antigravity, Oh My Pi | Leaves out nothing. They have no way to, and the chat says so |
+
+- A Claude Code chat doesn't start while a settings file of the project can't be read, or forbids something with a password or key in it. It names the file, and your message stays in the message box. Correct the file or turn the project on.
+- A Codex chat starts read-only and asks before most commands while the project's `.codex/config.toml` can't be read. If Codex doesn't take a limit, the chat says so.
+- A Codex chat with a goal or a waiting message can go on by itself as soon as it is resumed. cagents sends the strictest limits, reading only and asking before most commands, with the resume itself. It sets others right after it, so a turn that begins before that may still have the permission mode the chat was left in. The same goes for the chat's subagents when cagents opens them again, until you give the chat a permission mode that allows more.
+- If a chat moves to another account, or cagents opens an agent's chat again after a restart, it gives back the permission mode the chat had only as far as the project's limits allow. One you choose while the chat waits for an account stands. One it still had to give back from before you turned the project off comes back in full once a message opens the chat.
+- A chat that joins a Codex server that was already running says that the project may still be used there.
+- If cagents can't read your settings, it treats every project as off, and the chat says that this is why.
+- Off covers what the provider loads by itself. An agent can still read the project's files and run its scripts, as its permission mode allows.
 
 ### Open terminals, chats and other panes
 

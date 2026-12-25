@@ -3078,6 +3078,7 @@ impl Cagents {
             }
             Message::ContextInspector(action) => self.handle_context_inspector_action(action),
             Message::SelectSettingsCategory(category) => {
+                self.forget_project_trust_answers();
                 self.palette.clear_pressed_key_filter();
                 self.settings_ui.search.clear();
                 self.settings_ui.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
@@ -3857,6 +3858,7 @@ impl Cagents {
         self.reconcile_terminal_review_owner();
         let settings_due = self.settings_blur_pending();
         let settings = self.flush_settings_on_blur();
+        let trust = self.refresh_project_trust_answers();
         let (close, advanced) = self.settle_close_queue();
         let channels = if channel_cleanup_paused {
             self.resume_project_channel_deletions()
@@ -3864,7 +3866,7 @@ impl Cagents {
             None
         };
         let resumed = channels.is_some();
-        let task = Task::batch([task, settings, close].into_iter().chain(channels));
+        let task = Task::batch([task, settings, trust, close].into_iter().chain(channels));
         // The shared tail can change the workspace of a repaint or camera
         // update too. A close that is still waiting owes no extra work.
         if settings_due

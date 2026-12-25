@@ -2195,12 +2195,12 @@ impl Registry {
         }
     }
 
-    /// An agent that another agent started in the provider's `conversation`,
-    /// closed or not. Reopened from the provider's history, a conversation has
+    /// An open agent that another agent started in the provider's
+    /// `conversation`. Reopened from the provider's history, a conversation has
     /// a session no agent is in. A chat's record names its conversation. A
     /// terminal's names one it was started to resume; one seen in it later is
     /// known to its pane alone.
-    pub(in crate::host) fn agent_started_with(
+    pub(in crate::host) fn open_agent_started_with(
         &self,
         conversation: &str,
     ) -> Result<Option<Agent>, String> {
@@ -2216,7 +2216,7 @@ impl Registry {
                      WHERE kind = 'terminal' AND instr(lower(descriptor), ?1) > 0
                  )
                  SELECT record, session_id IS NOT NULL AND session_id IN seen AS shown
-                 FROM agents WHERE shown OR instr(lower(record), ?1) > 0",
+                 FROM agents WHERE closed = 0 AND (shown OR instr(lower(record), ?1) > 0)",
             )
             .and_then(|mut query| {
                 query

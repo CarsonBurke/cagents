@@ -1139,6 +1139,10 @@ impl Cagents {
             Action::ProjectTrustChecked(checked) => {
                 return self.project_trust_checked(*checked);
             }
+            Action::ProjectTrustListed(generation, answers) => {
+                self.project_trust_listed(generation, answers);
+                return Task::none();
+            }
             Action::AnswerProjectTrust(target, trusted) => {
                 return self.answer_project_trust(target, trusted);
             }

@@ -1009,6 +1009,17 @@ pub trait Adapter: Send {
     /// that take it with the conversation rather than as a launch option.
     /// Called before [`Self::initialize`].
     fn trust_project(&mut self, _trust: crate::project_trust::CodexTrust) {}
+    /// Keeps the conversation to `limits`, those of its launch's settings that
+    /// come from a project that is off, for a provider whose settings are
+    /// replaced once it runs. Called before [`Self::initialize`].
+    fn restrict(&mut self, _limits: &serde_json::Map<String, Value>) {}
+    /// Starts the conversation with Codex's strictest approval policy where its
+    /// launch and project name none, for a configuration Codex takes it from
+    /// no longer. Called after [`Self::trust_project`].
+    fn always_ask(&mut self) {}
+    /// How the conversation starts should its provider refuse the project's
+    /// own configuration. Called before [`Self::initialize`].
+    fn fall_back_without_project(&mut self, _fallback: crate::project_trust::CodexFallback) {}
     fn initialize(&mut self) -> Result<Step, String>;
     /// Preserve resource failures during history preparation without treating
     /// malformed initialization data as an invitation to repeat it.

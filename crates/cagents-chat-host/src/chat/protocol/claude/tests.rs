@@ -14388,6 +14388,123 @@ fn a_refused_model_restore_uses_the_launch_model_and_delivers_the_prompt() {
     assert!(started.events.contains(&Event::TurnStartConfirmed));
 }
 
+/// The settings Claude Code is given again replace those of its launch, which
+/// hold what a project that is off forbids.
+#[test]
+fn restored_settings_keep_what_a_project_that_is_off_forbids() {
+    let saved = ResumeSettings {
+        flags: json!({"permissions": {"deny": ["Bash(rm:*)"], "allow": ["Bash(make)"]}})
+            .as_object()
+            .unwrap()
+            .clone(),
+        ..ResumeSettings::default()
+    };
+    let limits = json!({
+        "permissions": {"deny": ["Bash(rm:*)", "Bash(curl:*)"], "ask": ["Bash(git push:*)"]},
+        "disableWorkflows": true,
+    });
+    let mut adapter = Claude {
+        prepared_identity: Some(PreparedIdentity {
+            session_id: uuid::Uuid::new_v4().to_string(),
+            resumed: true,
+            settings: saved,
+        }),
+        ..Claude::default()
+    };
+    adapter.restrict(limits.as_object().unwrap());
+    let settings: Vec<_> = adapter
+        .restore_settings
+        .iter()
+        .map(|control| control["settings"].clone())
+        .collect();
+    assert_eq!(
+        settings,
+        [json!({"permissions": {
+            "deny": ["Bash(rm:*)", "Bash(curl:*)"],
+            "allow": ["Bash(make)"],
+            "ask": ["Bash(git push:*)"],
+        }})]
+    );
+    // Once they are in place, what the project forbids still isn't saved as
+    // the chat's own, but for what the chat had itself.
+    adapter.ready = true;
+    adapter.settings.flags = settings[0].as_object().unwrap().clone();
+    let kept = adapter.stopped_continuity().claude_settings().unwrap();
+    assert_eq!(
+        Value::Object(kept.flags),
+        json!({"permissions": {"deny": ["Bash(rm:*)"], "allow": ["Bash(make)"]}})
+    );
+    // A rule someone added to the chat is its own, though the project has it.
+    let curl = "Bash(curl:*)".to_owned();
+    adapter.added_rules = vec![(chat::PermissionBehavior::Deny, curl)];
+    let kept = adapter.stopped_continuity().claude_settings().unwrap();
+    assert_eq!(
+        kept.flags["permissions"]["deny"],
+        json!(["Bash(rm:*)", "Bash(curl:*)"])
+    );
+    // Settings that don't touch permissions leave the launch's in place.
+    let other = ResumeSettings {
+        model: Some("sonnet".into()),
+        ..ResumeSettings::default()
+    };
+    let other = other.restricted(limits.as_object().unwrap());
+    assert!(other.flags.is_empty());
+}
+
+/// Claude Code has what a project that is off forbids from the launch, as it
+/// has the chat's own rules.
+#[test]
+fn what_a_project_that_is_off_forbids_is_shown_as_the_projects() {
+    let curl = "Bash(curl:*)";
+    let mut adapter = Claude {
+        limits: json!({"permissions": {"deny": [curl]}})
+            .as_object()
+            .unwrap()
+            .clone(),
+        ..Claude::default()
+    };
+    let settings = |request: &Step| {
+        reply(
+            request.writes[0]["request_id"].as_str().unwrap(),
+            json!({"effective":{},"sources":[
+                {"source":"flagSettings","settings":{"permissions":{"deny":[curl, "Bash(rm:*)"]}}}
+            ]}),
+        )
+    };
+    let read = adapter.command(Command::RefreshPermissions).unwrap();
+    let step = adapter.receive(settings(&read)).unwrap();
+    let Event::PermissionSettings(shown) = &step.events[0] else {
+        panic!("settings metadata missing")
+    };
+    let shown: Vec<_> = shown
+        .rules
+        .iter()
+        .map(|rule| (rule.rule.as_str(), rule.source.as_str()))
+        .collect();
+    assert_eq!(
+        shown,
+        [(curl, "projectSettings"), ("Bash(rm:*)", "flagSettings")]
+    );
+    // It isn't the chat's to remove, and one like it can be added.
+    let (behavior, rule) = (chat::PermissionBehavior::Deny, curl.to_owned());
+    let remove = chat::PermissionSettingsUpdate::RemoveRule {
+        behavior,
+        rule: rule.clone(),
+    };
+    let remove = Command::UpdatePermissionSettings { update: remove };
+    assert!(adapter.command(remove).is_err());
+    let add = chat::PermissionSettingsUpdate::AddRule {
+        behavior,
+        rule: rule.clone(),
+    };
+    let add = Command::UpdatePermissionSettings { update: add };
+    let apply = adapter.command(add).unwrap();
+    let applied = reply(apply.writes[0]["request_id"].as_str().unwrap(), json!({}));
+    let asked = adapter.receive(applied).unwrap();
+    adapter.receive(settings(&asked)).unwrap();
+    assert_eq!(adapter.added_rules, [(behavior, rule)]);
+}
+
 #[test]
 fn default_effort_clears_override_only_after_settings_success() {
     let model = Model {

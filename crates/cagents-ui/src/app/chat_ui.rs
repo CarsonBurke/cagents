@@ -225,6 +225,7 @@ mod permissions;
 mod plan_changes;
 mod preparation;
 mod project_trust;
+pub(in crate::app) use project_trust::Answers as TrustAnswers;
 mod prompt;
 mod prose;
 #[cfg(test)]

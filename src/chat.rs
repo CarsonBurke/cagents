@@ -100,7 +100,9 @@ pub(crate) use session_launch::{
     claude_settings_default_mode, claude_settings_sandbox,
 };
 #[cfg(feature = "host")]
-pub use session_launch::{antigravity_account_settings, managed_claude_attribution};
+pub use session_launch::{
+    antigravity_account_settings, claude_own_default_mode, managed_claude_attribution,
+};
 #[cfg(any(feature = "host", feature = "ui"))]
 pub use session_launch::{
     antigravity_configured_bypass, antigravity_names_permissions, claude_configured_default_mode,
