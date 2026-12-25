@@ -707,12 +707,19 @@ class Windows(threading.Thread):
         """The longest time without a window, or without one that shows what `title` says."""
         longest, last = 0.0, self.seen[0][0] if self.seen else None
         for at, titles in self.seen:
-            if title in titles if title else titles:
+            if any(same_title(title, shown) for shown in titles) if title else titles:
                 longest = max(longest, at - last)
                 last = at
         if last is not None:
             longest = max(longest, self.seen[-1][0] - last)
         return round(longest * 1000.0)
+
+
+def same_title(one, other):
+    """Whether two titles name the same: each version shortens long ones its own way."""
+    one, other = (title.removesuffix(" — cagents") for title in (one, other))
+    short, long = sorted((one, other), key=len)
+    return one == other or short.endswith("…") and len(short) > 1 and long.startswith(short[:-1])
 
 
 def comes_true(condition, seconds):
@@ -1719,7 +1726,8 @@ class InstalledProof(Proof):
                                 kill_index=kill_index)
         leg["without_window_ms"] = self.windows.longest_without_ms()
         leg["without_its_pane_ms"] = self.windows.longest_without_ms(shown)
-        if (shows := self.windows.now()) != [shown]:
+        shows = self.windows.now()
+        if len(shows) != 1 or not same_title(shown, shows[0]):
             self.record_failure("window_differs", "windows", f"showed {shown!r}, now {shows}", kill_index=kill_index)
         self.verify_chat_in_window(kill_index)
         leg["looked_at_windows_ms"] = (time.monotonic() - began) * 1000.0

@@ -897,6 +897,16 @@ class Installed(unittest.TestCase):
         self.assertEqual((windows.longest_without_ms(), windows.longest_without_ms("a")), (2000, 4000))
         self.assertEqual(windows.longest_without_ms("never there"), 4100)
 
+    def test_a_version_may_shorten_a_title_its_own_way(self):
+        long = "chat-6 · Initial check for chat-6 [torture-prompt: init steps=2… — cagents"
+        self.assertTrue(proof.same_title(long, "chat-6 · Initial check for chat-6… — cagents"))
+        self.assertTrue(proof.same_title("a", "a"))
+        for other in ("chat-6 — cagents", "chat-5 · Initial check for chat-5… — cagents", "… — cagents", "cagents"):
+            self.assertFalse(proof.same_title(long, other))
+        windows = self.windows()
+        windows.seen = [(0.0, [long]), (1.0, []), (2.0, ["chat-6 · Initial check for chat-6… — cagents"])]
+        self.assertEqual(windows.longest_without_ms(long), 2000)
+
     def test_the_titles_are_the_compositors(self):
         windows = self.windows()
         with socket.socket(socket.AF_UNIX) as server:
