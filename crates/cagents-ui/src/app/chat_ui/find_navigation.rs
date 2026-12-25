@@ -1358,7 +1358,11 @@ impl Cagents {
             return Task::none();
         };
         if query.is_empty() {
-            return self.find_typed(target, query);
+            return Task::batch([
+                self.find_typed(target, query),
+                iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
+                    .map(cosmic::Action::App),
+            ]);
         }
         let navigation = &mut runtime.find_navigation;
         navigation.draft = Some(query);

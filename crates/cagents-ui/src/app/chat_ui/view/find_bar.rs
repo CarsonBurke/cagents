@@ -23,6 +23,11 @@ impl Runtime {
             .id(card_control_id(target.card, "chat-find"))
             .on_input(move |query| action(Action::FindInput(target, query)))
             .width(Length::Fill);
+        if !query.is_empty() {
+            field = field.trailing_icon(crate::ui_controls::field::clear(action(
+                Action::FindInput(target, String::new()),
+            )));
+        }
         if self.find_list().is_some() {
             field = field.combobox(find_list::list_id(target.card), self.find_active_row());
         }
@@ -49,41 +54,43 @@ impl Runtime {
         });
         let roomy = width >= ROOMY;
         let count = self.find_counted(roomy);
-        // Wide enough for most counts, so that the field stays as wide as it
-        // is from one match to the next.
-        let usual = if roomy {
-            "00 of 00 in message 000 of 000"
-        } else {
-            "00/00 · 000/000"
-        };
-        let width = design::caption_width_bound(usual).max(design::caption_width_bound(&count));
-        let count = crate::interaction::tooltip(
-            design::caption(count)
-                .width(Length::Fixed(width))
-                .align_x(Alignment::End),
-            self.find_count_tip(),
-        );
-        let bar = widget::row::with_children(vec![
-            field,
-            count,
-            small_icon(
-                Icon::ChevronUp,
-                crate::interaction::find_tips::up(),
-                Action::FindNext(target, true),
-            ),
-            small_icon(
+        let whole = &self.find_navigation.whole;
+        let has_matches = self.find_error().is_none()
+            && (whole.len() > 0
+                || whole.count().is_some_and(|(_, len)| len > 0)
+                || whole.more().is_some());
+        let mut bar_cells = vec![field];
+        if !count.is_empty() {
+            bar_cells.push(crate::interaction::tooltip(
+                design::caption(count)
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .align_x(Alignment::End),
+                self.find_count_tip(),
+            ));
+        }
+        bar_cells.extend([
+            crate::ui_controls::icon_button(Icon::ChevronUp, crate::interaction::find_tips::up())
+                .dense()
+                .on_press_maybe(has_matches.then(|| action(Action::FindNext(target, true))))
+                .into(),
+            crate::ui_controls::icon_button(
                 Icon::ChevronDown,
                 crate::interaction::find_tips::down(),
-                Action::FindNext(target, false),
-            ),
-            small_icon(
+            )
+            .dense()
+            .on_press_maybe(has_matches.then(|| action(Action::FindNext(target, false))))
+            .into(),
+            crate::ui_controls::icon_button(
                 Icon::Close,
                 crate::interaction::find_tips::close_here(),
-                Action::CloseFind(target),
-            ),
-        ])
-        .align_y(Alignment::Center)
-        .spacing(step::GAP_S);
+            )
+            .dense()
+            .on_press(action(Action::CloseFind(target)))
+            .into(),
+        ]);
+        let bar = widget::row::with_children(bar_cells)
+            .align_y(Alignment::Center)
+            .spacing(step::GAP_XS);
         let Some((says, offers)) = self.find_note() else {
             return Some(bar.into());
         };
@@ -127,7 +134,7 @@ impl Runtime {
         };
         let (rank, len) = match whole.count() {
             None => return "Searching…".to_owned(),
-            Some((_, 0)) if whole.more().is_some() => return "No messages".to_owned(),
+            Some((_, 0)) if whole.more().is_some() => return "0 in messages".to_owned(),
             Some((_, 0)) => return "No matches".to_owned(),
             Some((None, 1)) => return format!("1 {row}"),
             Some((None, len)) => return format!("{len} {row}s"),
