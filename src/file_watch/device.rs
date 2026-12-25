@@ -51,7 +51,10 @@ struct State {
 
 struct Entry {
     watch: Weak<Watch>,
+    /// What the device is asked to watch.
     targets: BTreeSet<Target>,
+    /// Why another of its targets is left out of that, if one is.
+    refusal: Option<String>,
     /// It is told of a change with the next answer, whatever that says: its
     /// pane read before the device said what a target was, or lost the device.
     owed: bool,
@@ -246,6 +249,7 @@ impl DeviceWatches {
         state.failure.is_none()
             && state.watches.get(&watch.id).is_some_and(|entry| {
                 !entry.owed
+                    && entry.refusal.is_none()
                     && entry
                         .targets
                         .iter()
@@ -269,7 +273,12 @@ impl DeviceWatches {
         self.changed.notify_all();
     }
 
-    fn arm(self: &Arc<Self>, watch: &Arc<Watch>, targets: BTreeSet<Target>) {
+    fn arm(self: &Arc<Self>, watch: &Arc<Watch>, mut targets: BTreeSet<Target>) {
+        let refusal = targets.iter().find_map(Target::refusal);
+        if refusal.is_some() {
+            targets.retain(|target| target.refusal().is_none());
+            watch.report(false, refusal.clone());
+        }
         let mut state = self.state();
         let missed = state
             .watches
@@ -280,6 +289,7 @@ impl DeviceWatches {
             Entry {
                 watch: Arc::downgrade(watch),
                 targets: targets.clone(),
+                refusal,
                 owed: false,
                 missed,
                 resumes: None,
@@ -489,7 +499,7 @@ impl State {
             reports.push(Report {
                 watch,
                 changed,
-                error: unwatched,
+                error: unwatched.or_else(|| entry.refusal.clone()),
             });
         }
         reports
@@ -527,7 +537,7 @@ impl State {
                     watch: entry.watch.upgrade()?,
                     changed: false,
                     // A lost link says so itself.
-                    error: message.clone(),
+                    error: message.clone().or_else(|| entry.refusal.clone()),
                 })
             })
             .collect()
