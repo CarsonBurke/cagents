@@ -622,6 +622,14 @@ impl Tab {
     }
 }
 
+/// What the language server setting does, and where the servers are chosen.
+fn language_servers_detail(settings: &Path) -> String {
+    format!(
+        "Shows errors, completions and hover help for languages whose server is installed. To choose the servers yourself, set language_servers in {}, then restart ceditor.",
+        settings.display()
+    )
+}
+
 /// The GitHub repository a worktree's remotes name, `origin` first, for the
 /// review to list pull requests from.
 fn review_source(root: &Path, snapshot: Option<&RepositorySnapshot>) -> Option<ReviewSource> {
@@ -2184,7 +2192,7 @@ impl Editor {
                     "Semantic diagnostics, completion, and hover. Off by default.",
                     vec![settings_field(
                         "Language-server assistance",
-                        "Semantic diagnostics, completion, and hover. Configure language_servers in the preferences file, then restart ceditor.",
+                        language_servers_detail(&self.settings_path),
                         widget::toggler(self.language_server_assistance)
                             .label("Enable language servers".to_owned())
                             .on_toggle(Message::LanguageServerAssistance)

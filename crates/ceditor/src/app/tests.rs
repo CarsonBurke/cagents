@@ -7544,6 +7544,15 @@ fn review_chords_stay_with_the_editor_unless_a_review_is_on_screen() {
 }
 
 #[test]
+fn the_language_server_setting_names_the_file_to_edit() {
+    let detail = language_servers_detail(Path::new("/home/me/.config/ceditor/settings.toml"));
+    assert!(
+        detail.contains("language_servers in /home/me/.config/ceditor/settings.toml,"),
+        "{detail}"
+    );
+}
+
+#[test]
 fn control_n_starts_a_note_unless_it_is_set_to_something_else() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = configured(&directory);
