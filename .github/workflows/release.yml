@@ -55,7 +55,6 @@ jobs:
     permissions:
       actions: read
       contents: read
-      statuses: read
     outputs:
       version: ${{ steps.admit.outputs.version }}
       commit: ${{ steps.admit.outputs.commit }}
@@ -85,7 +84,7 @@ jobs:
           RELEASE_SIGNING_PUBLIC_KEY: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY }}
           RELEASE_TRUSTED_KEYS: ${{ vars.RELEASE_TRUSTED_KEYS }}
         run: scripts/release-actions admit "$GITHUB_REF_NAME"
-      - name: Require the tagged commit's passing fw16 tests
+      - name: Require the tagged commit's passing Rust tests
         if: steps.admit.outputs.sign == 'true'
         env:
           GH_TOKEN: ${{ github.token }}

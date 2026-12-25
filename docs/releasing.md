@@ -984,16 +984,16 @@ because the workflow only admits commits in main's history.
    took a version newer than the newest release's.
 
    `mise run release -- cut --actions` picks the newest `main` commit with both
-   a passing fw16 verdict and qualified Actions bundles (preferring commits
-   where both Linux and Apple Silicon are ready), falling back to fw16's newest
-   prebuilt bundle when none is qualified on Actions yet. From 0.2.20, a
-   qualification run counts only if its **files** job passed too; the cut names
-   each newer commit it passes over for that, and what became of the job. Pass
-   `--commit SHA` to tag a specific `main` commit `vVERSION` locally, even if
-   main has moved: the cut requires the exact passing fw16 verdict and asks the
-   sentinel to test that SHA if no verdict exists. From 0.2.5, the source must
-   include the workflow that builds both desktop packages. The cut copies and
-   signs nothing.
+   a passing six-lane GitHub `Rust` verdict and qualified Actions bundles
+   (preferring commits where both Linux and Apple Silicon are ready), falling
+   back to fw16's newest prebuilt bundle when none is qualified on Actions yet.
+   From 0.2.20, a qualification run counts only if its **files** job passed
+   too; the cut names each newer commit it passes over for that, and what
+   became of the job. Pass `--commit SHA` to tag a specific `main` commit
+   `vVERSION` locally, even if main has moved: the cut requires the exact
+   passing GitHub `Rust` verdict. From 0.2.5, the source must include the
+   workflow that builds both desktop packages. The cut copies and signs
+   nothing.
 2. `mise run release -- publish VERSION --actions` checks the tag as the
    workflow's admission will. From 0.2.20 it also refuses a commit without a
    qualification run whose **files** job passed, however the commit was chosen:
@@ -1002,13 +1002,13 @@ because the workflow only admits commits in main's history.
    which refuses the commit if `release.yml` on `main` has changed since: cut a
    newer one then;
    bundles of a run older than three days no longer count. If eligible, it
-   requires the tagged commit's passing test verdict on fw16 and records it as
+   requires the tagged commit's passing six-lane GitHub `Rust` run and records
    the `cagents/fw16-tests` commit status before pushing the tag. The
    publishing account needs write access to commit statuses. The push starts
    the workflow, and the command prints its page and what to run next. It exits
    non-zero until the release is published. If a pushed tag is missing its
-   passing status, run this command again to record it, then rerun the failed
-   Release workflow.
+   passing tests, rerun the failed Release workflow once its six-lane `Rust`
+   run passes.
 3. Once the workflow has left the draft, `mise run release -- rehearse
    VERSION --from-draft` rehearses the in-app update to it, as
    [Publishing](#publishing) describes. It refuses while the tag's workflow
@@ -1058,7 +1058,9 @@ bundle:
     `publish-release` requires;
   - the tagged `release-keys.pub` lists exactly the repository variable
     `RELEASE_TRUSTED_KEYS`;
-  - the exact tagged commit has a passing `cagents/fw16-tests` status.
+  - the exact tagged commit has a passing GitHub `Rust` run covering all six
+    lanes (`cli`, `editor`, `ui`, `host`, `dictate`, `cef`); a lane skipped
+    because nothing in it changed counts as green.
 
   It then looks for the complete bundle that **files** kept in a manual run on
   main of exactly this commit. Of that it takes only the metadata, which lists
