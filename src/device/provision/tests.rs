@@ -320,6 +320,34 @@ fn a_device_without_cagents_gets_a_first_install() {
     assert_eq!(linked.note, None);
 }
 
+/// The refusal reaches a window as what stops an install, rather than as a
+/// check that failed.
+#[test]
+fn a_device_without_cagents_that_cannot_get_it_from_here_says_why() {
+    let mut arm = installed("unused");
+    arm.arch = "aarch64".into();
+    // One that has cagents needs an update, which this isn't.
+    let planned = plan(&device("cagents"), &OURS, &arm, &older());
+    assert!(planned.is_err());
+    assert_eq!(install_refused(&arm, &planned), None);
+
+    arm.resolved = None;
+    arm.installation = None;
+    arm.protocol = None;
+    let planned = plan(&device("cagents"), &OURS, &arm, &Daemon::Stopped);
+    let Some(Check::Install {
+        blocked: Some(blocked),
+    }) = install_refused(&arm, &planned)
+    else {
+        panic!("not reported as a blocked install: {planned:?}");
+    };
+    assert!(blocked.contains("Linux aarch64"), "{blocked}");
+
+    arm.arch = "x86_64".into();
+    let planned = plan(&device("cagents"), &OURS, &arm, &Daemon::Stopped);
+    assert_eq!(install_refused(&arm, &planned), None);
+}
+
 #[test]
 fn a_mismatch_says_which_side_to_update() {
     let message = |actual| {

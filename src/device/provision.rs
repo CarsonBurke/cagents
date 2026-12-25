@@ -123,8 +123,11 @@ pub enum Check {
     UpdateWhenStopped {
         protocol: u16,
     },
-    /// It has no cagents.
-    Install,
+    /// It has no cagents. An update from here installs it unless `blocked`
+    /// says why it can't.
+    Install {
+        blocked: Option<String>,
+    },
     /// It has a newer cagents, which is never replaced.
     Newer {
         protocol: u16,
@@ -169,10 +172,13 @@ pub fn check(device: &Device) -> io::Result<(Check, Option<String>)> {
             ),
         });
     }
+    if let Some(refused) = install_refused(&remote, &planned) {
+        return Ok((refused, None));
+    }
     let plan = planned?;
     let check = match plan.action {
         Action::Nothing => Check::Compatible,
-        Action::Install { upgrade: false, .. } => Check::Install,
+        Action::Install { upgrade: false, .. } => Check::Install { blocked: None },
         Action::Install { .. } | Action::Upgrade { .. } | Action::MacRelease { .. } => {
             Check::Update {
                 protocol: match daemon {
@@ -184,6 +190,18 @@ pub fn check(device: &Device) -> io::Result<(Check, Option<String>)> {
         Action::MacInstaller => unreachable!("Installer requirement was reported by verification"),
     };
     Ok((check, plan.note))
+}
+
+/// What a device without cagents lacks when this computer can't install it
+/// there, such as one of another architecture, or a Mac that needs its own
+/// installer. It was inspected all the same, and the reason says what to do.
+fn install_refused(remote: &Remote, planned: &io::Result<Plan>) -> Option<Check> {
+    match planned {
+        Err(error) if remote.resolved.is_none() => Some(Check::Install {
+            blocked: Some(error.to_string()),
+        }),
+        _ => None,
+    }
 }
 
 /// Brings `device` to the build this executable belongs to. `device` must be

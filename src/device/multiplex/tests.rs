@@ -844,6 +844,49 @@ fn a_session_that_does_not_reach_the_device_in_time_is_given_up() {
     assert_eq!(unanswered.load(Ordering::SeqCst), 1, "given up once");
 }
 
+/// A login shell that prints on the way in spoils the greeting. That is named,
+/// with what it printed, and never taken for a carrier that can't be reached.
+#[test]
+fn text_from_the_login_shell_is_named_as_what_got_in_the_way() {
+    let mut greeting = Outbound::default();
+    greeting.push(Kind::Hello, 0, &hello());
+    let greeting = greeting.bytes.into_iter().collect::<Vec<_>>();
+    let answers = |before: &[u8]| {
+        let answer = [before, greeting.as_slice()].concat();
+        // The device's ends stay open, as a bridge that was greeted keeps them.
+        let held = Mutex::new(Vec::new());
+        let bridge = Bridge::start(move |_| {
+            let (input, device_input) = UnixStream::pair().unwrap();
+            let (mut device_output, output) = UnixStream::pair().unwrap();
+            device_output.write_all(&answer).unwrap();
+            held.lock().unwrap().extend([device_input, device_output]);
+            Link {
+                diagnostics: CarrierDiagnostics::Ssh,
+                peer_reached: false,
+                input: file(input),
+                output: file(output),
+                lifecycle: Box::new(FixtureLink),
+            }
+        });
+        let mut stream = bridge.connect();
+        assert_eq!(stream.read(&mut [0; 1]).unwrap_or(0), 0);
+        let status = bridge.transport.newest_stream().unwrap();
+        status.failure().printed
+    };
+    assert_eq!(
+        answers(b"\n==========\n\x1b[1;32mWelcome back\x1b[0m\nnvm loaded\n").as_deref(),
+        Some("Welcome back")
+    );
+    // The greeting follows on the same line.
+    assert_eq!(answers(b"hi").as_deref(), Some("hi"));
+    assert_eq!(answers(b"\n\n").as_deref(), Some(""));
+    // The device's own answer, cut short, is no text.
+    assert_eq!(printed_first(&greeting[..4]), None);
+    assert_eq!(printed_first(b""), None);
+    let long = printed_first("é".repeat(200).as_bytes()).unwrap();
+    assert_eq!(long.chars().count(), 81);
+}
+
 /// The session tells its link when the device greets it, which is when an
 /// SSH link clears the down record and lets go of its dial.
 #[test]

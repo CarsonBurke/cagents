@@ -475,7 +475,20 @@ pub(super) fn strip<'a, M: Clone + 'static>(
     };
     let mut text = vec![design::heading(heading).into()];
     if let Some(detail) = detail {
-        text.push(design::caption(detail).into());
+        // A command to run on the device stands on its own after the rest,
+        // to be selected and copied.
+        match detail.split_once("\n\n") {
+            Some((prose, command)) => {
+                text.push(design::caption(prose.to_owned()).into());
+                text.push(
+                    widget::selectable_text(command.to_owned())
+                        .font(cosmic::iced::Font::MONOSPACE)
+                        .size(design::TEXT_CAPTION)
+                        .into(),
+                );
+            }
+            None => text.push(design::caption(detail).into()),
+        }
     }
     if let Some(RunStatus::Failed {
         report: Some(report),
@@ -728,6 +741,8 @@ fn note(data: &serde_json::Value) -> Option<String> {
 /// the device needs, if anything, and what the person should act on.
 pub(super) struct Checked {
     pub need: Option<Need>,
+    /// Why this computer can't send its cagents there, when it can't.
+    pub blocked: Option<String>,
     pub note: Option<String>,
 }
 
@@ -755,6 +770,7 @@ pub(super) fn checked(output: &str) -> Option<Checked> {
     };
     Some(Checked {
         need,
+        blocked: data["blocked"].as_str().map(str::to_owned),
         note: note(data),
     })
 }

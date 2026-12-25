@@ -17,7 +17,9 @@ ssh build-host hostname
 SSH host aliases, ProxyCommand, Tailscale, keys, host verification, and agent
 configuration remain under your SSH configuration. cagents uses noninteractive
 SSH (`BatchMode=yes`); authenticate and accept the verified host key with SSH
-before opening a device window. It does not expose a TCP daemon listener or copy
+before opening a device window. To verify it, compare the fingerprint `ssh`
+shows with the one `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` prints on
+the device, or the file of the key type `ssh` names. It does not expose a TCP daemon listener or copy
 provider credential files to your desktop.
 
 Use the current-device control at the bottom right of the status bar. Its menu

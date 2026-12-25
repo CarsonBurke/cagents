@@ -169,6 +169,32 @@ fn protocol(what: &str) -> io::Error {
     )
 }
 
+/// What came in place of the device's greeting, when it is text: the login
+/// shell's startup files print it before cagents there starts. Its first line
+/// with words, or empty when it has none.
+fn printed_first(received: &[u8]) -> Option<String> {
+    const SHOWN: usize = 80;
+    if received
+        .first()
+        .is_none_or(|first| *first == Kind::Hello as u8)
+    {
+        return None;
+    }
+    // A greeting may follow at once, on the same line.
+    let text = received
+        .split(|byte| *byte == Kind::Hello as u8)
+        .next()
+        .unwrap_or_default();
+    let line = crate::process::readable_lines(text)
+        .find(|line| line.contains(char::is_alphanumeric))
+        .unwrap_or_default();
+    let line = line.trim();
+    Some(match line.char_indices().nth(SHOWN) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line.to_owned(),
+    })
+}
+
 struct Frame {
     kind: Kind,
     stream: u32,
@@ -1097,8 +1123,15 @@ impl Session {
             waiting,
             connected,
             retiring,
+            decoder,
             ..
         } = self;
+        // Only SSH leads through a shell. Until the greeting nothing is
+        // dropped from what was received.
+        let printed = (greeting == Greeting::Pending
+            && matches!(status.carrier(), CarrierDiagnostics::Ssh))
+        .then(|| printed_first(&decoder.buffer))
+        .flatten();
         let Link {
             input,
             output,
@@ -1113,6 +1146,7 @@ impl Session {
             status,
             greeting,
             retiring,
+            printed,
             waiting: waiting.into_values().collect(),
             connected: connected.into_values().collect(),
         }
@@ -1126,6 +1160,8 @@ struct Ending {
     status: Arc<StreamStatus>,
     greeting: Greeting,
     retiring: bool,
+    /// What the login shell printed in place of the greeting.
+    printed: Option<String>,
     waiting: Vec<Waiting>,
     connected: Vec<Connected>,
 }
@@ -1139,7 +1175,7 @@ impl Ending {
     /// ends them. Returns those to send elsewhere when the device has no
     /// multiplexing for this computer.
     fn finish(self, transport: &Transport) -> (Ended, Vec<Waiting>) {
-        let failure = match self
+        let mut failure = match self
             .lifecycle
             .finish(transport, &self.status, self.greeting)
         {
@@ -1151,6 +1187,9 @@ impl Ending {
             }
             LinkEnd::Failed(failure) => failure,
         };
+        if failure.unreachable.is_none() {
+            failure.printed = self.printed;
+        }
         // Connections already open lost their daemon with the session, and
         // say why as a stream of their own would have.
         for connected in self.connected {

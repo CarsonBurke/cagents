@@ -72,7 +72,8 @@ pub(super) fn ssh_reason(stderr: &str) -> Option<String> {
         .rev();
     let mut line = lines.next()?;
     let mut before_login = false;
-    if starts(line, PROXIED_END) {
+    let proxied = starts(line, PROXIED_END);
+    if proxied {
         // Each jump host on the way ends like this too.
         line = lines
             .find(|line| !starts(line, PROXIED_END) && !starts(line, PASSED_OVER))
@@ -90,7 +91,11 @@ pub(super) fn ssh_reason(stderr: &str) -> Option<String> {
         && (stderr.contains("HOST IDENTIFICATION HAS CHANGED")
             || stderr.contains("has changed and you have requested strict checking"))
     {
-        return Some(HOST_KEY_CHANGED.to_owned());
+        return Some(if proxied {
+            format!("{HOP_KEY_CHANGED}{ON_THE_WAY}")
+        } else {
+            HOST_KEY_CHANGED.to_owned()
+        });
     }
     let reason = line.strip_prefix("ssh: ").unwrap_or(line);
     let reason = reason.trim_end_matches('.');
@@ -101,13 +106,23 @@ pub(super) fn ssh_reason(stderr: &str) -> Option<String> {
     while !reason.is_char_boundary(end) {
         end -= 1;
     }
-    let suffix = if before_login { BEFORE_LOGIN } else { "" };
+    // Only a computer the connection goes through asked for a login or showed
+    // a key yet. Its answer reads the same as the device's own.
+    let suffix = if before_login {
+        BEFORE_LOGIN
+    } else if proxied && (reason.starts_with(HOST_KEY_REFUSED) || refused_login(reason).is_some()) {
+        ON_THE_WAY
+    } else {
+        ""
+    };
     Some(format!("{}{suffix}", &reason[..end]))
 }
 
 /// How SSH names the greeting that comes before any login.
 const HELLO_FAILED: &[&str] = &["kex_exchange_identification", "ssh_exchange_identification"];
 const BEFORE_LOGIN: &str = " before signing in";
+/// Follows a refusal by a jump host rather than by the device.
+const ON_THE_WAY: &str = ", on the way there";
 
 /// Whether SSH's `message` says the device hung up before any login, as one
 /// can while it wakes. A hang-up alone doesn't: a device ends that way too
@@ -133,28 +148,71 @@ fn ended_by_timeout(line: &str) -> bool {
 
 const HOST_KEY_REFUSED: &str = "Host key verification failed";
 const HOST_KEY_CHANGED: &str = "its host key is not the one this computer knows";
+const HOP_KEY_CHANGED: &str = "a host key is not the one this computer knows";
+
+/// The login SSH's `reason` says was refused, such as `me@studio`.
+fn refused_login(reason: &str) -> Option<&str> {
+    let (login, _) = reason.split_once(": Permission denied (")?;
+    (login.contains('@')
+        && login
+            .chars()
+            .all(|c| !c.is_whitespace() && !c.is_control() && c != '`'))
+    .then_some(login)
+}
 
 /// What to do about SSH's `reason` for not connecting to `host`. cagents
 /// connects without a terminal, so whatever SSH would ask has to be answered
 /// in one first.
 pub(super) fn ssh_remedy(reason: &str, host: &str) -> String {
-    if reason == HOST_KEY_CHANGED {
+    let agent = std::env::var_os("SSH_AUTH_SOCK").is_some_and(|socket| !socket.is_empty());
+    remedy(reason, host, agent)
+}
+
+/// [`ssh_remedy`], for a cagents started with an SSH `agent` or without one.
+fn remedy(reason: &str, host: &str, agent: bool) -> String {
+    let on_the_way = reason.ends_with(ON_THE_WAY);
+    if reason == HOST_KEY_CHANGED || (on_the_way && reason.starts_with(HOP_KEY_CHANGED)) {
         format!(
             "Make sure that is expected, as another computer could be answering in its place. If it is, run `ssh {host}` in a terminal, which says which saved key to remove, then try again."
         )
     } else if reason.starts_with(HOST_KEY_REFUSED) {
+        let (whose, own) = if on_the_way {
+            (
+                "the host key of a computer the connection goes through",
+                "that computer's own",
+            )
+        } else {
+            ("that device's host key", "the device's own")
+        };
         format!(
-            "This computer hasn't accepted that device's host key yet. Run `ssh {host}` in a terminal, answer yes, then try again."
+            "This computer hasn't accepted {whose} yet. Run `ssh {host}` in a terminal, compare the fingerprint it shows with {own}, and answer yes only if they match. Then try again."
         )
     } else if let Some((_, methods)) = reason.split_once("Permission denied") {
-        // SSH lists the ways the device would have let it in.
+        // A jump host's refusal is settled with that computer, by the name
+        // SSH gives it.
+        let (it, asked, named) = match refused_login(reason).filter(|_| on_the_way) {
+            Some(login) => (
+                format!("{login}, a computer the connection goes through,"),
+                login,
+                " (or the name your SSH settings give it)",
+            ),
+            None => ("It".to_owned(), host, ""),
+        };
+        let unlock = if agent {
+            "If the key has a passphrase, unlock it with `ssh-add`.".to_owned()
+        } else {
+            format!(
+                "If the key has a passphrase or is kept in an SSH agent, cagents may not be able to use it: it was started without an agent (SSH_AUTH_SOCK isn't set). Close cagents, then start it with `cagents ui` from a terminal where `ssh {host}` connects without asking anything."
+            )
+        };
+        // SSH lists the ways it would have let this computer in.
         if methods.contains("password") || methods.contains("keyboard-interactive") {
             format!(
-                "It wanted a password, which can't be asked for here. Run `ssh-copy-id {host}` in a terminal to sign in with a key instead, after `ssh-keygen` if you have no key. If your key has a passphrase, unlock it with `ssh-add`. Then try again."
+                "{it} wanted a password, which can't be asked for here. Run `ssh-copy-id {asked}`{named} in a terminal to sign in with a key instead, after `ssh-keygen` if you have no key. {unlock} Then try again."
             )
         } else {
             format!(
-                "It didn't accept this computer's key. If the key has a passphrase, unlock it with `ssh-add`. Check that `ssh {host}` connects without asking anything, then try again."
+                "{it} didn't accept this computer's key. {unlock} Check that `ssh {asked}`{named} connects without asking anything, then try again."
             )
         }
     } else {
@@ -215,7 +273,20 @@ mod tests {
             ),
             (
                 "me@jump: Permission denied (publickey).\r\nkex_exchange_identification: Connection closed by remote host\r\n",
-                "me@jump: Permission denied (publickey)",
+                "me@jump: Permission denied (publickey), on the way there",
+            ),
+            (
+                "No ED25519 host key is known for jump and you have requested strict checking.\r\nHost key verification failed.\r\n",
+                "Host key verification failed, on the way there",
+            ),
+            (
+                "Host key for jump has changed and you have requested strict checking.\r\nHost key verification failed.\r\n",
+                "a host key is not the one this computer knows, on the way there",
+            ),
+            // The command SSH connects through couldn't be run.
+            (
+                "/bin/sh: line 1: tunnel: Permission denied\n",
+                "/bin/sh: line 1: tunnel: Permission denied",
             ),
             (
                 "kex_exchange_identification: Connection closed by remote host\r\n",
@@ -277,12 +348,14 @@ mod tests {
 
     #[test]
     fn what_ssh_would_have_asked_is_named_with_the_command_that_answers_it() {
-        let remedy = |stderr: &str| ssh_remedy(&ssh_reason(stderr).unwrap(), "me@studio");
+        let remedy = |stderr: &str| remedy(&ssh_reason(stderr).unwrap(), "me@studio", true);
         let unknown = remedy(
             "No ED25519 host key is known for studio and you have requested strict checking.\r\nHost key verification failed.\r\n",
         );
         assert!(
-            unknown.contains("`ssh me@studio`") && unknown.contains("answer yes"),
+            unknown.contains("`ssh me@studio`")
+                && unknown.contains("compare the fingerprint")
+                && unknown.contains("answer yes only if they match"),
             "{unknown}"
         );
         // A key that differs is never answered with a plain yes.
@@ -309,6 +382,56 @@ mod tests {
         );
         let other = remedy("ssh: connect to host studio port 22: Connection refused\r\n");
         assert!(other.contains("`ssh me@studio`"), "{other}");
+    }
+
+    /// The device itself was never reached, so nothing is to be done there.
+    #[test]
+    fn a_jump_hosts_refusal_is_settled_with_the_jump_host() {
+        const ENDED: &str = "Connection closed by UNKNOWN port 65535\r\n";
+        let remedy = |stderr: &str| {
+            remedy(
+                &ssh_reason(&format!("{stderr}{ENDED}")).unwrap(),
+                "studio",
+                true,
+            )
+        };
+        let password = remedy("me@jump: Permission denied (publickey,password).\r\n");
+        assert!(password.starts_with("me@jump, a computer the connection goes through, wanted"));
+        assert!(password.contains("`ssh-copy-id me@jump`"), "{password}");
+        assert!(!password.contains("studio"), "{password}");
+        let key = remedy("me@jump: Permission denied (publickey).\r\n");
+        assert!(
+            key.contains("`ssh me@jump`") && !key.contains("studio"),
+            "{key}"
+        );
+        // Connecting to the device asks about the jump host's key.
+        let unknown = remedy("Host key verification failed.\r\n");
+        assert!(
+            unknown.contains("a computer the connection goes through")
+                && unknown.contains("`ssh studio`"),
+            "{unknown}"
+        );
+        let changed = remedy(
+            "Host key for jump has changed and you have requested strict checking.\r\nHost key verification failed.\r\n",
+        );
+        assert!(!changed.contains("answer yes"), "{changed}");
+    }
+
+    #[test]
+    fn a_refused_key_names_the_agent_cagents_was_started_without() {
+        for asks in ["publickey", "publickey,password"] {
+            let reason = format!("me@studio: Permission denied ({asks})");
+            let without = remedy(&reason, "me@studio", false);
+            assert!(
+                without.contains("SSH_AUTH_SOCK isn't set") && without.contains("`cagents ui`"),
+                "{without}"
+            );
+            // Unlocking a key there reaches no agent cagents has.
+            assert!(!without.contains("`ssh-add`"), "{without}");
+            assert!(!remedy(&reason, "me@studio", true).contains("SSH_AUTH_SOCK"));
+        }
+        let elsewhere = remedy(HOST_KEY_CHANGED, "me@studio", false);
+        assert!(!elsewhere.contains("SSH_AUTH_SOCK"), "{elsewhere}");
     }
 
     #[test]

@@ -486,7 +486,7 @@ pub(super) fn diagnose_with(
             (Some(need), _) if !matches!(need, device_update_ui::Need::Behind(_)) => {
                 OpenFailure::Needs {
                     need,
-                    blocked: None,
+                    blocked: checked.blocked,
                 }
             }
             // Compatible, so something else failed, such as an executable
