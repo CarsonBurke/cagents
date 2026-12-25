@@ -965,6 +965,16 @@ fn a_crashed_acp_chat_resumes_in_place_without_repeating_its_message() {
             None,
             "a running provider was offered a second one"
         );
+        assert_eq!(
+            crate::host::agent_execution::resume::reopen(
+                &host,
+                &running,
+                crate::host::agent_execution::resume::Basis::Explicit(&Origin::User),
+            )
+            .err()
+            .as_deref(),
+            Some("This conversation is already running")
+        );
         say("hold this thought");
         eventually(
             || prompts_with(&state, "hold this thought") == 1,
@@ -984,7 +994,10 @@ fn a_crashed_acp_chat_resumes_in_place_without_repeating_its_message() {
         let conversation = source.launch.session_id.as_deref().unwrap();
         let owe = |owed| super::super::owed_modes::owe(&host, conversation, owed).unwrap();
         owe(Some("default"));
-        assert_eq!(crate::host::chat::crash_resume(&host, &source), None);
+        assert!(matches!(
+            crate::host::chat::crash_resume(&host, &source),
+            Some(crate::host::chat::CrashResume::Refused(_))
+        ));
         assert!(resume().is_err());
         assert_eq!(loads(&state), loaded);
         owe(None);
@@ -1028,6 +1041,8 @@ fn a_crashed_acp_chat_resumes_in_place_without_repeating_its_message() {
 /// isn't started again in the wider one it had.
 #[test]
 fn a_crash_before_a_chosen_mode_is_confirmed_does_not_resume() {
+    use crate::host::agent_execution::resume;
+
     if isolated("host::agent_execution::tests::acp_mode::a_crash_before_a_chosen_mode_is_confirmed_does_not_resume").is_some() {
         return;
     }
@@ -1130,15 +1145,27 @@ fn a_crash_before_a_chosen_mode_is_confirmed_does_not_resume() {
         let loaded = loads(&state);
         let source = host.lock().unwrap().chats[&id].current_session();
         assert!(source.launch.session_id.is_some());
-        assert_eq!(crate::host::chat::crash_resume(&host, &source), None);
-        assert!(
-            request(ClientRequest::ChatResumeDirect {
-                source,
-                execution_environment: Default::default(),
-            })
-            .is_err(),
-            "{program} was started again in {had}"
+        // A press, `cagents resume` and a message all name the way on.
+        let reason = format!(
+            "{} stopped, and this chat can't start it again. Close the chat, then reopen it with Resume chat in the new tab (+) menu",
+            provider.label()
         );
+        let refused = request(ClientRequest::ChatResumeDirect {
+            source: source.clone(),
+            execution_environment: Default::default(),
+        })
+        .err()
+        .unwrap();
+        assert_eq!(refused.message, reason);
+        for basis in [
+            resume::Basis::Explicit(&Origin::User),
+            resume::Basis::Prompt,
+        ] {
+            assert_eq!(
+                resume::reopen(&host, &source, basis).err().as_ref(),
+                Some(&reason)
+            );
+        }
         assert_eq!(loads(&state), loaded);
         request(ClientRequest::ChatClose { chat_id: id }).unwrap();
     }

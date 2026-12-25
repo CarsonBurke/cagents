@@ -727,7 +727,9 @@ pub(in crate::host) fn resume_direct(
             .or_else(|| stopped_login::candidate(&state, &source))
             .or_else(|| parked_direct_resume(&state, &source))
             .or_else(|| crashed::candidate(&state, &source))
-            .ok_or_else(changed)?;
+            .ok_or_else(|| {
+                crashed::refusal(&state, &source).map_or_else(changed, retryable_unavailable)
+            })?;
         let current = record.current_session();
         let mut expected = source.clone();
         // A resumed actor can learn its own continuity after it starts.
