@@ -13,11 +13,12 @@ use crate::{
         views::{Change, Pane},
     },
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 const LIMIT: usize = 4 * 1024 * 1024;
+const BY_ACTOR: &str = "SELECT record FROM console_relaunches WHERE actor=?1";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::host) struct ConsoleRelaunch {
@@ -116,16 +117,30 @@ fn encoded(intent: &ConsoleRelaunch) -> Result<String, String> {
     Ok(encoded)
 }
 
-pub(super) fn require_current(db: &Connection, intent: &ConsoleRelaunch) -> Result<(), String> {
-    let current: Option<String> = db
-        .query_row(
-            "SELECT record FROM console_relaunches WHERE actor=?1",
-            [intent.actor.to_string()],
-            |r| r.get(0),
-        )
+fn stored(db: &Connection, query: &str, key: &str) -> Result<Option<ConsoleRelaunch>, String> {
+    let raw: Option<String> = db
+        .query_row(query, [key], |r| r.get(0))
         .optional()
         .map_err(|e| e.to_string())?;
-    if current.as_deref() != Some(encoded(intent)?.as_str()) {
+    raw.map(|raw| {
+        if raw.len() > LIMIT {
+            return Err("Stored console replacement exceeds its metadata bound".into());
+        }
+        let intent: ConsoleRelaunch = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        intent.validate()?;
+        Ok(intent)
+    })
+    .transpose()
+}
+
+/// Compares the stored record as this version would write it, since the text an
+/// earlier version wrote can lack a field.
+pub(super) fn require_current(db: &Connection, intent: &ConsoleRelaunch) -> Result<(), String> {
+    let current = stored(db, BY_ACTOR, &intent.actor.to_string())?
+        .as_ref()
+        .map(encoded)
+        .transpose()?;
+    if current != Some(encoded(intent)?) {
         return Err("The exact console replacement intent changed".into());
     }
     Ok(())
@@ -163,20 +178,27 @@ impl Registry {
         if !next.aliases.contains(source) {
             next.aliases.push(source.clone());
         }
-        let previous = encoded(before)?;
-        let body = encoded(&next)?;
-        if self
-            .db
-            .execute(
-                "UPDATE console_relaunches SET record=?3 WHERE actor=?1 AND record=?2",
-                params![before.actor.to_string(), previous, body],
-            )
-            .map_err(|e| e.to_string())?
-            != 1
-        {
-            return Err("The console replacement changed before its retry cut".into());
-        }
+        self.replace_console_relaunch(before, &next)?;
         Ok(next)
+    }
+
+    fn replace_console_relaunch(
+        &mut self,
+        before: &ConsoleRelaunch,
+        after: &ConsoleRelaunch,
+    ) -> Result<(), String> {
+        let body = encoded(after)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        require_current(&tx, before)?;
+        tx.execute(
+            "UPDATE console_relaunches SET record=?2 WHERE actor=?1",
+            params![before.actor.to_string(), body],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
     }
 
     pub(in crate::host) fn has_console_relaunch(
@@ -190,10 +212,7 @@ impl Registry {
         &self,
         actor: Uuid,
     ) -> Result<Option<ConsoleRelaunch>, String> {
-        let intent = self.stored_console_relaunch(
-            "SELECT record FROM console_relaunches WHERE actor=?1",
-            &actor.to_string(),
-        )?;
+        let intent = stored(&self.db, BY_ACTOR, &actor.to_string())?;
         if intent.as_ref().is_some_and(|intent| intent.actor != actor) {
             return Err("Console replacement key changed its actor".into());
         }
@@ -206,7 +225,8 @@ impl Registry {
         &self,
         agent: AgentId,
     ) -> Result<Option<ConsoleRelaunch>, String> {
-        let intent = self.stored_console_relaunch(
+        let intent = stored(
+            &self.db,
             "SELECT record FROM console_relaunches WHERE agent=?1",
             &agent.to_string(),
         )?;
@@ -214,27 +234,6 @@ impl Registry {
             return Err("Console replacement key changed its agent".into());
         }
         Ok(intent)
-    }
-
-    fn stored_console_relaunch(
-        &self,
-        query: &str,
-        key: &str,
-    ) -> Result<Option<ConsoleRelaunch>, String> {
-        let raw: Option<String> = self
-            .db
-            .query_row(query, [key], |r| r.get(0))
-            .optional()
-            .map_err(|e| e.to_string())?;
-        raw.map(|raw| {
-            if raw.len() > LIMIT {
-                return Err("Stored console replacement exceeds its metadata bound".into());
-            }
-            let intent: ConsoleRelaunch = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-            intent.validate()?;
-            Ok(intent)
-        })
-        .transpose()
     }
 
     /// The caller has already proved the original holder's exact close receipt.
@@ -326,11 +325,13 @@ impl Registry {
         before: &ConsoleRelaunch,
         after: &ConsoleRelaunch,
     ) -> Result<(), String> {
-        let previous = encoded(before)?;
-        let body = encoded(after)?;
         let mut expected = before.clone();
         expected.target.continuity = after.target.continuity.clone();
         expected.replacement_holder = after.replacement_holder.clone();
+        if before.replacement_holder.is_none() && after.replacement_holder.is_none() {
+            // Nothing runs it yet, and each version starts its own CLI.
+            expected.target.launch.program = after.target.launch.program.clone();
+        }
         if expected != *after
             || before
                 .replacement_holder
@@ -339,17 +340,6 @@ impl Registry {
         {
             return Err("Console replacement attempted to change its immutable intent".into());
         }
-        if self
-            .db
-            .execute(
-                "UPDATE console_relaunches SET record=?3 WHERE actor=?1 AND record=?2",
-                params![before.actor.to_string(), previous, body],
-            )
-            .map_err(|e| e.to_string())?
-            != 1
-        {
-            return Err("The console replacement changed before its next receipt".into());
-        }
-        Ok(())
+        self.replace_console_relaunch(before, after)
     }
 }

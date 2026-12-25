@@ -56,6 +56,13 @@ pub(in crate::host) fn matched_cli() -> Result<std::path::PathBuf, String> {
     Ok(program)
 }
 
+fn matched_program() -> Result<String, String> {
+    matched_cli()?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "Console executable path is not UTF-8".into())
+}
+
 fn detached(proof: &HostSessionProof) -> TerminalContinuity {
     TerminalContinuity::DetachedSameBoot {
         host_session_id: proof.host_session_id.clone(),
@@ -426,11 +433,6 @@ pub(super) fn prepare(
             if intent.owner != identity.record || intent.source.id != source.id {
                 return Err("Console replacement belongs to another exact retained actor".into());
             }
-            if std::path::Path::new(&intent.target.launch.program) != matched_cli()?.as_path() {
-                return Err(
-                    "The recorded console replacement belongs to a different installation".into(),
-                );
-            }
             handle.recognize_retained_sources(&[source.clone(), intent.source.clone()])?;
             sources.push(intent.source.clone());
             intent
@@ -544,10 +546,7 @@ pub(super) fn prepare(
             checkpoint("close")?;
             let original = agent.console.unwrap();
             let mut target = original.clone();
-            target.launch.program = matched_cli()?
-                .into_os_string()
-                .into_string()
-                .map_err(|_| "Console executable path is not UTF-8")?;
+            target.launch.program = matched_program()?;
             target.continuity = detached(proof);
             target.resume_hint = None;
             let mut aliases: Vec<_> = aliases
@@ -711,8 +710,11 @@ pub(super) fn prepare(
             if intent.replacement_holder.is_some() {
                 return Err("The issued replacement console is unavailable; its provider and intent were preserved".into());
             }
+            // Another version may have begun this replacement. What it started
+            // of it has closed by now, and this one starts its own CLI.
             let mut current = intent.clone();
             current.target.continuity = detached(proof);
+            current.target.launch.program = matched_program()?;
             if current != intent {
                 registry
                     .lock()
