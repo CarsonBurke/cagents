@@ -193,7 +193,6 @@ impl VisualResources {
                             overline: style.overline,
                             underline: map_underline(style.underline),
                         },
-                        selected: cell.is_selected()?,
                     });
                 }
 
@@ -230,24 +229,22 @@ impl VisualResources {
             return Ok(None);
         }
 
-        let cursor = if snapshot.cursor_visible()? {
-            if let Some(position) = snapshot.cursor_viewport()? {
-                Some(CursorSnapshot {
-                    column: position.x,
-                    row: position.y,
-                    shape: map_cursor(snapshot.cursor_visual_style()?),
-                    color: own_rgb(
-                        snapshot
-                            .cursor_color()?
-                            .or(colors.cursor)
-                            .unwrap_or(colors.foreground),
-                    ),
-                    visible: true,
-                    blinking: snapshot.cursor_blinking()?,
-                })
-            } else {
-                None
-            }
+        // A program that hides the cursor still takes text where it is, and an
+        // input method has to know that place.
+        let cursor = if let Some(position) = snapshot.cursor_viewport()? {
+            Some(CursorSnapshot {
+                column: position.x,
+                row: position.y,
+                shape: map_cursor(snapshot.cursor_visual_style()?),
+                color: own_rgb(
+                    snapshot
+                        .cursor_color()?
+                        .or(colors.cursor)
+                        .unwrap_or(colors.foreground),
+                ),
+                visible: snapshot.cursor_visible()?,
+                blinking: snapshot.cursor_blinking()?,
+            })
         } else {
             None
         };
@@ -754,10 +751,9 @@ fn capture_viewport_rows<const RETAIN: bool>(
                 && line.cells.len() == usize::from(snapshot.columns)
                 && !has_file_links(line)
                 && !line.cells.iter().any(|cell| {
-                    // Selection is local to the rendered view. Ghostty also
-                    // exposes erased-cell backgrounds only in that view.
-                    cell.selected
-                        || (cell.text.as_str().is_empty() && cell.background != background)
+                    // Ghostty exposes erased-cell backgrounds only in the
+                    // rendered view.
+                    cell.text.as_str().is_empty() && cell.background != background
                 })
             {
                 let text_bytes = line.cells.iter().map(|cell| cell.text.as_str().len()).sum();
@@ -819,7 +815,6 @@ fn capture_viewport_rows<const RETAIN: bool>(
                     overline: style.overline,
                     underline: map_underline(style.underline),
                 },
-                selected: false,
             });
             if has_hyperlink && reference.cell()?.has_hyperlink()? {
                 let length = match reference.hyperlink_uri(&mut uri) {
@@ -937,6 +932,34 @@ mod tests {
             .unwrap();
         assert!(cache.window.as_ref().unwrap().history.is_some());
         (terminal, visual, cache, first)
+    }
+
+    #[test]
+    fn a_hidden_cursor_keeps_its_place() {
+        let mut terminal = Terminal::new(TerminalOptions {
+            cols: 80,
+            rows: 4,
+            max_scrollback: 1024 * 1024,
+        })
+        .unwrap();
+        let mut visual = VisualResources::new().unwrap();
+        let mut cursor = |output: &[u8], generation| {
+            terminal.vt_write(output);
+            let live = visual
+                .capture(
+                    &terminal,
+                    generation,
+                    true,
+                    None,
+                    TerminalMinimumContrast::default(),
+                )
+                .unwrap()
+                .unwrap();
+            let cursor = live.cursor.expect("the cursor is in view");
+            (cursor.column, cursor.row, cursor.visible)
+        };
+        assert_eq!(cursor(b"one\r\n> \x1b[?25l", 1), (2, 1, false));
+        assert_eq!(cursor(b"\x1b[?25h", 2), (2, 1, true));
     }
 
     #[test]
@@ -1174,22 +1197,6 @@ mod tests {
         assert_eq!(shared.lines[2].cells[2].text, "👩‍💻");
         assert_eq!(shared.lines[2].hyperlinks[0].uri, "https://example.test");
         assert_ne!(shared.lines[3], live.lines[2], "erased-cell background");
-
-        let mut decorated = (*live).clone();
-        Arc::make_mut(&mut Arc::make_mut(&mut decorated.lines)[1]).cells[0].selected = true;
-        let shared = ViewportCache::default()
-            .capture(
-                &terminal,
-                &decorated,
-                offset,
-                4,
-                false,
-                true,
-                TerminalMinimumContrast::default(),
-            )
-            .unwrap();
-        assert_eq!(shared, history);
-        assert!(!Arc::ptr_eq(&shared.lines[2], &decorated.lines[1]));
 
         terminal.vt_write(b"\x1b[?5h");
         let reverse = visual

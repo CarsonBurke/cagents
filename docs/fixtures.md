@@ -655,8 +655,7 @@ tests/fixtures/factory-day.py run --binaries DIR --restart killed
 
 `--restart` is `update` (the default), `crash` (the daemon dies), `killed` (its
 agents die too) or `reboot`, which gives the daemon a new boot ID and an empty
-runtime directory. `--limits 32,32` sets how many agents may run, for each
-caller and in all. `--night 780` lets up to that many seconds pass after the
+runtime directory. `--night 780` lets up to that many seconds pass after the
 restart for cagents to tell agents about a conflict, a failed check or a "no" by
 itself before the person looks, and `--patience 780` as long again for each that
 turns up later. With no window open cagents reads GitHub every ten minutes, so
@@ -744,7 +743,11 @@ history pages, and the Work board's `CagentsAuthoredPullRequests`, use seeded
 rows too; the board's
 lists `fixture`'s seeds, newest `updatedAt` first, and moves each check run's
 `workflowName` to `checkSuite.workflowRun.workflow.name`, where GraphQL keeps
-it. The open query computes the aggregate check state from the seed's
+it, and its `event`, when the seed gives one, to `checkSuite.workflowRun.event`.
+A cancelled check with a later run of the same `name`, `workflowName` and
+`event` shows a replaced one, which passes unless the seed's
+`mergeStateStatus` says a required check may be missing, as `BLOCKED` does. The
+open query computes the aggregate check state from the seed's
 `statusCheckRollup`; history omits checks. As GitHub does, the board's open
 search lists a hundred checks per pull request with their total and a cursor,
 and its `CagentsPullRequestChecks` reads the next hundred from there. This exercises the native sidebar's

@@ -603,10 +603,7 @@ pub(super) fn completion_navigates(message: &Message) -> bool {
             }
             | Message::PrWorktreeCreated { .. }
             | Message::WorktreeCreated { .. }
-            | Message::PullRequestCreated {
-                result: Ok(PullRequestCreationOutcome::Created { .. }),
-                ..
-            }
+            | Message::OpenCreatedPullRequest(_)
     )
 }
 

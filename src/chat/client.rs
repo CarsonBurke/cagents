@@ -492,9 +492,9 @@ struct AskedFind<'a> {
 }
 
 impl AskedFind<'_> {
-    fn wait(self) -> Result<Option<super::find::Found>, String> {
+    fn wait(self, timeout: Duration) -> Result<Option<super::find::Found>, String> {
         self.answer
-            .recv_timeout(Duration::from_secs(40))
+            .recv_timeout(timeout)
             .map_err(|_| "The search timed out".to_string())?
     }
 }
@@ -522,6 +522,7 @@ type FindPending = Arc<Mutex<BTreeMap<u64, FindReply>>>;
 type TextCopyPending =
     Arc<Mutex<BTreeMap<u64, crossbeam_channel::Sender<Result<super::TextCopyPage, String>>>>>;
 const TEXT_COPY_TIMEOUT: Duration = Duration::from_secs(40);
+const FIND_TIMEOUT: Duration = Duration::from_secs(40);
 
 struct TextCopyReservation<'a>(&'a AtomicUsize);
 
@@ -3395,8 +3396,16 @@ impl ClientHandle {
         &self,
         request: &super::find::Request,
     ) -> Result<Option<super::find::Found>, String> {
+        self.find_within(request, FIND_TIMEOUT)
+    }
+    /// [`Self::find`], for someone who waits no longer than `timeout`.
+    pub fn find_within(
+        &self,
+        request: &super::find::Request,
+        timeout: Duration,
+    ) -> Result<Option<super::find::Found>, String> {
         match self.ask_find(request)? {
-            Some(asked) => asked.wait(),
+            Some(asked) => asked.wait(timeout),
             None => Ok(None),
         }
     }
