@@ -53,6 +53,9 @@ pub(super) struct EditedCopy {
     /// as [`Record::set_aside`] says, worked out as it settles.
     local_discarded: bool,
     state: State,
+    /// What the device said of a version its last save left beside the file,
+    /// while the copy is in conflict over that save.
+    kept: Option<String>,
     /// The copy settled while a save or a replacement was under way: read
     /// it again once that ends, since only then is what it holds next.
     dirty: bool,
@@ -596,6 +599,7 @@ impl Cagents {
                 local_discarded: false,
                 record: writable.record,
                 state: State::Idle,
+                kept: None,
                 dirty: false,
                 resends: 0,
                 tenths: 0,
@@ -680,11 +684,17 @@ impl Cagents {
                 ))
                 .with_details(location)
             }
-            (State::Conflict(_), _) => TransientNotice::warning(Raised::Asked, format!(
-                "{name} changed on {device} since this computer's copy was opened or last \
-                 saved, so your edits weren't saved there. {choose}"
-            ))
-            .with_details(location),
+            (State::Conflict(_), _) => {
+                let mut message = format!(
+                    "{name} changed on {device} since this computer's copy was opened or last \
+                     saved, so your edits weren't saved there. {choose}"
+                );
+                // Neither choice is about this version, and only this names it.
+                if let Some(kept) = &copy.kept {
+                    message.push_str(&format!(" {device} also says: {kept}."));
+                }
+                TransientNotice::warning(Raised::Asked, message).with_details(location)
+            }
             (
                 State::Failed {
                     discard: true,
@@ -1204,6 +1214,7 @@ impl Cagents {
             return Task::none();
         }
         let device = copy.record.device.clone();
+        copy.kept = None;
         match sent {
             Sent::Saved { base, durability } => {
                 copy.record.base = base;
@@ -1253,7 +1264,12 @@ impl Cagents {
             }
             // The app saved again meanwhile, so what was sent is no longer
             // what the copy holds, which the device refuses: that goes next.
-            Sent::Failed(_) if copy.dirty && copy.resends < MAX_RESENDS => {
+            // One that left a version beside the device file is told first.
+            Sent::Failed(reason)
+                if copy.dirty
+                    && copy.resends < MAX_RESENDS
+                    && !crate::repository::editor_file::names_kept_version(&reason) =>
+            {
                 copy.resends += 1;
                 copy.state = State::Idle;
                 self.device_copy_not_sending(id);
@@ -1271,9 +1287,10 @@ impl Cagents {
                 let failed = self.device_copy_failed(id, Failure::Gone(gone));
                 Task::batch([failed, self.settle_device_copy(id)])
             }
-            Sent::Conflict(base) => {
+            Sent::Conflict { device, kept } => {
                 copy.record.submitted.clear();
-                copy.state = State::Conflict(base);
+                copy.state = State::Conflict(device);
+                copy.kept = kept;
                 let root = copy.record.root.clone();
                 let path = copy.record.path.clone();
                 // Files shows the device's version the person chooses
@@ -2015,7 +2032,15 @@ pub(super) mod tests {
             content: "theirs".into(),
             revision: other_revision(),
         };
-        sent(&mut app, id, "mine", Sent::Conflict(theirs.clone()));
+        sent(
+            &mut app,
+            id,
+            "mine",
+            Sent::Conflict {
+                device: theirs.clone(),
+                kept: None,
+            },
+        );
         assert_eq!(state(&app, id), State::Conflict(theirs.clone()));
         let notice = in_window(&app, id).unwrap();
         assert_eq!(notice.severity, NoticeSeverity::Warning);
@@ -2103,7 +2128,10 @@ pub(super) mod tests {
             Message::DeviceCopy(Event::Sent {
                 id,
                 content: "mine".into(),
-                sent: Sent::Conflict(theirs.clone()),
+                sent: Sent::Conflict {
+                    device: theirs.clone(),
+                    kept: None,
+                },
             }),
         )
         .await;
@@ -2233,7 +2261,15 @@ pub(super) mod tests {
             content: "theirs".into(),
             revision: other_revision(),
         };
-        sent(&mut app, id, "mine", Sent::Conflict(theirs.clone()));
+        sent(
+            &mut app,
+            id,
+            "mine",
+            Sent::Conflict {
+                device: theirs.clone(),
+                kept: None,
+            },
+        );
 
         // Saved again after the choice was offered: kept, and asked again.
         std::fs::write(&test.copy, "mine, since").unwrap();
@@ -2293,7 +2329,15 @@ pub(super) mod tests {
             content: "theirs".into(),
             revision: other_revision(),
         };
-        sent(&mut app, id, "mine", Sent::Conflict(theirs.clone()));
+        sent(
+            &mut app,
+            id,
+            "mine",
+            Sent::Conflict {
+                device: theirs.clone(),
+                kept: None,
+            },
+        );
         round(&mut app, Message::DeviceCopy(Event::KeepDevice(id))).await;
         assert_eq!(state(&app, id), State::Idle);
         let record: Record = serde_json::from_slice(
@@ -2340,7 +2384,15 @@ pub(super) mod tests {
             let test = writable("/remote/project", "second", "original");
             let id = app.watch_device_copy(test.copy.clone(), test.writable.clone(), false);
             changed(&mut app, id, "mine");
-            sent(&mut app, id, "mine", Sent::Conflict(theirs.clone()));
+            sent(
+                &mut app,
+                id,
+                "mine",
+                Sent::Conflict {
+                    device: theirs.clone(),
+                    kept: None,
+                },
+            );
             std::fs::write(&test.copy, "mine").unwrap();
             round(&mut app, Message::DeviceCopy(Event::KeepDevice(id))).await;
             if asked {
@@ -2648,6 +2700,46 @@ pub(super) mod tests {
         assert!(!app.notice_stands(key));
         assert!(app.device_copy_banners().is_empty());
         assert_eq!(app.device_ui.notice.as_deref(), saved);
+    }
+
+    /// A version a refused save left beside the device file is named with
+    /// the choice, until a later save ends, and by a failure even when the
+    /// copy has changed again.
+    #[test]
+    fn a_version_left_on_the_device_is_named_whatever_the_save_came_to() {
+        let test = writable("/remote/project", "first", "original");
+        let mut app = app();
+        let id = app.watch_device_copy(test.copy.clone(), test.writable.clone(), false);
+        let left = "one version is kept beside it as .cagents-tmp-1";
+        changed(&mut app, id, "mine");
+        changed(&mut app, id, "mine, more");
+        sent(&mut app, id, "mine", Sent::Failed(left.into()));
+        assert_eq!(
+            state(&app, id),
+            State::Failed {
+                failure: Failure::Refused(left.into()),
+                discard: false,
+            }
+        );
+
+        changed(&mut app, id, "mine, and more");
+        assert_eq!(state(&app, id), State::Sending);
+        let theirs = Base {
+            content: "theirs".into(),
+            revision: other_revision(),
+        };
+        sent(
+            &mut app,
+            id,
+            "mine, and more",
+            Sent::Conflict {
+                device: theirs.clone(),
+                kept: Some(left.into()),
+            },
+        );
+        assert_eq!(state(&app, id), State::Conflict(theirs));
+        let notice = in_window(&app, id).unwrap();
+        assert!(notice.message.contains(left), "{}", notice.message);
     }
 
     /// A save the device answered from a changed file that loses nothing,

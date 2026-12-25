@@ -217,6 +217,15 @@ pub fn kept_another_version(warning: &str) -> bool {
     warning.contains(KEPT_ANOTHER_VERSION)
 }
 
+/// The words with which a save on a device names a version it left beside the
+/// file. Nothing else tells the person where that version is.
+const KEPT_BESIDE: &str = "kept beside";
+
+/// Whether `message`, from a device's save, names a version left there.
+pub fn names_kept_version(message: &str) -> bool {
+    message.contains(KEPT_BESIDE)
+}
+
 /// Replaces the regular file at `path` beneath `root` with what `content`
 /// reads, keeping its owner, mode, access ACL and extended attributes.
 ///
@@ -313,10 +322,12 @@ pub fn publish_replacement<E: Into<ReplaceRefusal>>(
         warnings.push(error.to_string());
     }
     if let Some(displaced) = displaced {
-        // A program that had it open may have written into it since.
+        // A program that had it open may have written into it since. A coarse
+        // clock can give that write the change time the exchange left.
         let untouched =
             fs_safety::metadata_beneath(&parent, Path::new(&temporary)).is_ok_and(|now| {
                 FileRevision::from_metadata(&now) == FileRevision::from_metadata(&displaced)
+                    && fs_safety::lasting_version(&now) == fs_safety::lasting_version(&displaced)
             });
         if !untouched {
             warnings.push(format!(
@@ -361,27 +372,27 @@ fn take_back(
             Err(ReplaceRefusal::Changed)
         }
         UndoneExchange::Newer { may_be_newer: true } => Err(ReplaceRefusal::Failed(format!(
-            "the file kept changing as it was being saved; one version is in place, and another, which may be newer, is kept beside it as {kept}"
+            "the file kept changing as it was being saved; one version is in place, and another, which may be newer, is {KEPT_BESIDE} it as {kept}"
         ))),
         UndoneExchange::Unchecked {
             restored: false,
             error,
         } => Err(ReplaceRefusal::Failed(format!(
-            "the file changed as it was being saved, and could not be checked after that ({error}), so it may hold your text; what it held before is kept beside it as {kept}"
+            "the file changed as it was being saved, and could not be checked after that ({error}), so it may hold your text; what it held before is {KEPT_BESIDE} it as {kept}"
         ))),
         UndoneExchange::Unchecked {
             restored: true,
             error,
         } => Err(ReplaceRefusal::Failed(format!(
-            "the file changed as it was being saved, and that version is in place; what the save took out again could not be checked ({error}) and is kept beside it as {kept}"
+            "the file changed as it was being saved, and that version is in place; what the save took out again could not be checked ({error}) and is {KEPT_BESIDE} it as {kept}"
         ))),
         UndoneExchange::Newer {
             may_be_newer: false,
         } => Err(ReplaceRefusal::Failed(format!(
-            "the file changed twice as it was being saved; the newest version is in place, and the one before it is kept beside it as {kept}"
+            "the file changed twice as it was being saved; the newest version is in place, and the one before it is {KEPT_BESIDE} it as {kept}"
         ))),
         UndoneExchange::Stuck(error) => Err(ReplaceRefusal::Failed(format!(
-            "the file changed as it was being saved, and that version could not be put back ({error}); it is kept beside the file as {kept}"
+            "the file changed as it was being saved, and that version could not be put back ({error}); it is {KEPT_BESIDE} the file as {kept}"
         ))),
         UndoneExchange::Published(error) => Ok(format!(
             "{KEPT_ANOTHER_VERSION} beside it as {kept}: it arrived as the file was being saved, and the save could not be undone ({error})"
@@ -656,7 +667,7 @@ mod tests {
         };
         let refused = edited.save(|| {}, refuse, || {});
         assert!(
-            matches!(&refused, Err(ReplaceRefusal::Failed(why)) if why.contains("is kept beside it as")),
+            matches!(&refused, Err(ReplaceRefusal::Failed(why)) if names_kept_version(why)),
             "{refused:?}"
         );
         assert_eq!(edited.text().as_deref(), Some("newest"));

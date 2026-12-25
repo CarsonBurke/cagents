@@ -21,7 +21,7 @@ use std::path::{Component, Path, PathBuf};
 
 use super::editor::Loaded;
 use crate::fs_safety::{FileRevision, exchange, lacks_exchange};
-use crate::repository::editor_file::FileFingerprint;
+use crate::repository::editor_file::{FileFingerprint, KEPT_ANOTHER_VERSION, names_kept_version};
 
 /// What a file holds: text the device's editor saves, itself, or anything
 /// else, by its lowercase SHA-256.
@@ -617,7 +617,12 @@ pub enum Sent {
     /// Refused, and the device file is no longer where the copy was
     /// taken from.
     Gone(Gone),
-    Conflict(Base),
+    /// Refused: the device file is now `device`. `kept` is the device's own
+    /// words when the save also left another version beside that file.
+    Conflict {
+        device: Base,
+        kept: Option<String>,
+    },
 }
 
 /// A save of a copy, as its device takes it.
@@ -715,12 +720,16 @@ pub fn send(
         Err(SaveFailure::Outdated) => return Sent::Outdated,
         Err(SaveFailure::Failed(failure)) => (failure, None),
     };
+    // What the device file holds now doesn't tell of a version left beside it,
+    // so whatever the save came to, the person is told.
+    let kept = names_kept_version(&failure);
     let observed = match read(&record.root, &record.path) {
         Ok(Observed {
             content,
             revision: Some(revision),
         }) => Base { content, revision },
         Ok(_) => return Sent::Failed(failure),
+        Err(_) if kept => return Sent::Failed(failure),
         // Told apart from a refusal only once the file can't be read back.
         Err(_) => {
             return match gone(&record.root.join(&record.path), listed) {
@@ -737,14 +746,20 @@ pub fn send(
     ) {
         Outcome::Saved(base) => {
             rebase(&base);
+            let durability =
+                durability.or_else(|| kept.then(|| format!("{KEPT_ANOTHER_VERSION}: {failure}")));
             Sent::Saved { base, durability }
         }
+        Outcome::Resend(_) if kept => Sent::Failed(failure),
         Outcome::Resend(base) => {
             rebase(&base);
             Sent::Resend(base)
         }
         Outcome::Unsaved => Sent::Failed(failure),
-        Outcome::Conflict(base) => Sent::Conflict(base),
+        Outcome::Conflict(device) => Sent::Conflict {
+            device,
+            kept: kept.then_some(failure),
+        },
     }
 }
 
@@ -1166,6 +1181,10 @@ mod tests {
             EarlierSubmission,
             Unsaved,
             Conflict,
+            KeptAndConflict,
+            KeptAndSaved,
+            KeptAndEarlierSubmission,
+            KeptAndGone,
         }
         for case in [
             ReplyCase::LostAfterSave,
@@ -1173,6 +1192,10 @@ mod tests {
             ReplyCase::EarlierSubmission,
             ReplyCase::Unsaved,
             ReplyCase::Conflict,
+            ReplyCase::KeptAndConflict,
+            ReplyCase::KeptAndSaved,
+            ReplyCase::KeptAndEarlierSubmission,
+            ReplyCase::KeptAndGone,
         ] {
             let device = tempfile::tempdir_in("/var/tmp").unwrap();
             let path = device.path().join("notes.md");
@@ -1185,6 +1208,7 @@ mod tests {
             } = prepare(&copy, "fixture", &path, read_device).unwrap();
             let folder = copy.parent().unwrap();
             let failure = "the device did not answer the save";
+            let kept = "the file changed twice; one version is kept beside it as .cagents-tmp-1";
             let warning = "the parent directory did not sync";
             let content = "latest draft";
             std::fs::write(&copy, content).unwrap();
@@ -1210,11 +1234,27 @@ mod tests {
                         }
                         ReplyCase::Unsaved => {}
                         ReplyCase::Conflict => std::fs::write(&path, "other editor").unwrap(),
+                        ReplyCase::KeptAndConflict
+                        | ReplyCase::KeptAndSaved
+                        | ReplyCase::KeptAndEarlierSubmission
+                        | ReplyCase::KeptAndGone => {
+                            let held = match case {
+                                ReplyCase::KeptAndConflict => Some("other editor"),
+                                ReplyCase::KeptAndSaved => Some(content),
+                                ReplyCase::KeptAndEarlierSubmission => Some("earlier draft"),
+                                _ => None,
+                            };
+                            match held {
+                                Some(held) => std::fs::write(&path, held).unwrap(),
+                                None => std::fs::remove_file(&path).unwrap(),
+                            }
+                            return Err(SaveFailure::Failed(kept.into()));
+                        }
                     }
                     Err(SaveFailure::Failed(failure.into()))
                 },
                 read_device,
-                |_| None,
+                |_| Some(Vec::new()),
             );
 
             let observed = |text: &str| Base {
@@ -1232,7 +1272,21 @@ mod tests {
                 },
                 ReplyCase::EarlierSubmission => Sent::Resend(observed("earlier draft")),
                 ReplyCase::Unsaved => Sent::Failed(failure.into()),
-                ReplyCase::Conflict => Sent::Conflict(observed("other editor")),
+                ReplyCase::Conflict => Sent::Conflict {
+                    device: observed("other editor"),
+                    kept: None,
+                },
+                ReplyCase::KeptAndConflict => Sent::Conflict {
+                    device: observed("other editor"),
+                    kept: Some(kept.into()),
+                },
+                ReplyCase::KeptAndSaved => Sent::Saved {
+                    base: observed(content),
+                    durability: Some(format!("{KEPT_ANOTHER_VERSION}: {kept}")),
+                },
+                ReplyCase::KeptAndEarlierSubmission | ReplyCase::KeptAndGone => {
+                    Sent::Failed(kept.into())
+                }
             };
             assert_eq!(outcome, expected, "{case:?}");
             let mut persisted = record;

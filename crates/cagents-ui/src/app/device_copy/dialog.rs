@@ -617,7 +617,10 @@ mod tests {
         drop(app.update(Message::DeviceCopy(Event::Sent {
             id,
             content: local.into(),
-            sent: Sent::Conflict(theirs),
+            sent: Sent::Conflict {
+                device: theirs,
+                kept: None,
+            },
         })));
         (id, test)
     }

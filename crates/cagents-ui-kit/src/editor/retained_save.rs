@@ -1098,7 +1098,7 @@ fn publish_in_holding(
             })();
             if let Err(error) = cleanup {
                 warnings.push(format!(
-                    "{error}; inspect {} before removing recovery artifacts",
+                    "{error}; what was left is in {}; {SAVES_WAIT}",
                     holding.location()
                 ));
             }
@@ -1195,6 +1195,10 @@ fn verify_exchanged(
     destination.metadata().map_err(io_error)
 }
 
+/// What a version kept in the holding asks of the person: the window refuses to
+/// save there until Retry file recovery finds the holding empty.
+const SAVES_WAIT: &str = "to save here again, move it out of there and choose Retry file recovery";
+
 /// Gives the name back after an exchange that displaced something else than the
 /// save was made against, or couldn't verify it. Answers the refusal, or what
 /// was kept when the replacement has the name for good.
@@ -1229,7 +1233,7 @@ fn undo_exchange(
         fs_safety::UndoneExchange::Restored { replacement_left } => replacement_left,
         fs_safety::UndoneExchange::Newer { may_be_newer: true } => {
             return refused(format!(
-                "other versions arrived meanwhile: one has the file's name, and another, which may be newer, is kept in {location}"
+                "other versions arrived meanwhile: one has the file's name, and another, which may be newer, is kept in {location}; {SAVES_WAIT}"
             ));
         }
         fs_safety::UndoneExchange::Unchecked {
@@ -1237,7 +1241,7 @@ fn undo_exchange(
             error,
         } => {
             return refused(format!(
-                "the file could not be checked after that ({error}), so it may hold your text, and what the save displaced is kept in {location}"
+                "the file could not be checked after that ({error}), so it may hold your text, and what the save displaced is kept in {location}; {SAVES_WAIT}"
             ));
         }
         fs_safety::UndoneExchange::Unchecked {
@@ -1245,24 +1249,24 @@ fn undo_exchange(
             error,
         } => {
             return refused(format!(
-                "what the file held has its name again, and what the save took out could not be checked ({error}) and is kept in {location}"
+                "what the file held has its name again, and what the save took out could not be checked ({error}) and is kept in {location}; {SAVES_WAIT}"
             ));
         }
         fs_safety::UndoneExchange::Newer {
             may_be_newer: false,
         } => {
             return refused(format!(
-                "a newer version has the file's name, and what the save displaced is kept in {location}"
+                "a newer version has the file's name, and what the save displaced is kept in {location}; {SAVES_WAIT}"
             ));
         }
         fs_safety::UndoneExchange::Published(error) => {
             return Ok(Displaced::Kept(format!(
-                "{KEPT_ANOTHER_VERSION} in {location}: {refusal}; the save could not be undone ({error})"
+                "{KEPT_ANOTHER_VERSION} in {location}: {refusal}; the save could not be undone ({error}); {SAVES_WAIT}"
             )));
         }
         fs_safety::UndoneExchange::Stuck(error) => {
             return refused(format!(
-                "another version could not be put back ({error}) and is kept in {location}"
+                "another version could not be put back ({error}) and is kept in {location}; {SAVES_WAIT}"
             ));
         }
     };

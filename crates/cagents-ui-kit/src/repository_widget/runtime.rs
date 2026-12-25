@@ -250,6 +250,15 @@ impl RepositoryRuntime {
             .as_ref()
             .is_some_and(|authority| !authority.is_resolved())
     }
+    /// What a save that kept another version leaves to do. On this computer
+    /// nothing is saved here while the private folder still holds one.
+    pub(super) fn kept_version_detail(&self) -> &'static str {
+        if self.has_editor_recovery() {
+            "Your last save is in the file. Another version of it, which something else wrote as it was saved, is kept in the folder the line below names. Nothing here can be saved until you move it out of that folder and choose Retry file recovery. Reload keeps the file as it is, without anything you typed since."
+        } else {
+            "Your last save is in the file. Another version of it, which something else wrote as it was saved, was kept where the line below says. Reload keeps the file as it is, without anything you typed since; Retry save writes your text again."
+        }
+    }
     pub(super) fn clear_resolved_operation_recovery(&mut self) {
         if let DocumentState::Editable(document) = &mut self.document
             && document

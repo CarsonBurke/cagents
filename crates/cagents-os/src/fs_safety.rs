@@ -54,7 +54,6 @@ pub struct FileRevision {
     changed_nanoseconds: i64,
 }
 
-#[cfg(any(feature = "ui", feature = "host"))]
 impl FileRevision {
     pub fn of(file: &File) -> io::Result<Self> {
         file.metadata()
