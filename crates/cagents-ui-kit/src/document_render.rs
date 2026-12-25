@@ -224,9 +224,17 @@ pub fn render_document_page(
     tone: PdfTone,
     zoom: PdfZoom,
 ) -> Result<DocumentPage, String> {
-    let helper = crate::process::current_executable()
+    // The installed file may since have been replaced by an update.
+    let helper = crate::process::own_image()
         .map_err(|error| format!("This document could not be rendered: {error}."))?;
-    render_with_helper(&helper, path, index, tone, zoom.factor(), RENDER_TIMEOUT)
+    render_with_helper(
+        helper.path(),
+        path,
+        index,
+        tone,
+        zoom.factor(),
+        RENDER_TIMEOUT,
+    )
 }
 
 /// The multipliers of `PDF_PAGE_SCALE` the helper accepts.
@@ -922,6 +930,45 @@ mod tests {
             String::from_utf8_lossy(&written.stderr)
         );
         path
+    }
+
+    /// An update replaces the installed file under the running app, which goes
+    /// on starting its helpers.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn pages_still_render_once_the_installed_file_is_gone() {
+        const PROBE: &str = "CAGENTS_REPLACED_RENDERER_PROBE";
+        if std::env::var_os(PROBE).is_some() {
+            std::fs::remove_file(std::env::current_exe().unwrap()).unwrap();
+            let document = Path::new("report.pdf");
+            let page = render_document_page(document, 0, PdfTone::Original, PdfZoom::default());
+            let next = DocumentRenderer::new(document)
+                .render(0, PdfTone::Original, 1.0)
+                .await;
+            // This test harness isn't a render helper, so it draws no page,
+            // but it was there to be asked.
+            for error in [page.unwrap_err(), next.unwrap_err()] {
+                assert!(!error.contains("No such file"), "{error}");
+            }
+            return;
+        }
+        // Beside the harness, so that it can be a link to it.
+        let running = std::env::current_exe().unwrap();
+        let installation = tempfile::tempdir_in(running.parent().unwrap()).unwrap();
+        let installed = installation.path().join("cagents-ui");
+        std::fs::hard_link(&running, &installed).unwrap();
+        let output = Command::new(&installed)
+            .args([
+                "--exact",
+                "document_render::tests::pages_still_render_once_the_installed_file_is_gone",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(PROBE, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(!installed.exists(), "the test ran in the child");
     }
 
     fn render_page(

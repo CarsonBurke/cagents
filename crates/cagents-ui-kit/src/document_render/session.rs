@@ -14,9 +14,8 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use super::{
     DocumentPage, FRAME_HEADER_BYTES, MAX_HELPER_CPU_SECONDS, MAX_PDF_PAGES, MAX_STDERR_BYTES,
     MAX_ZOOM_FACTOR, MIN_ZOOM_FACTOR, PAGE_SIZE_BYTES, PDF_PAGE_SCALE, PageHeader, PageSize,
-    ParsedDocument, Path, PathBuf, PdfTone, REAP_GRACE, RENDER_TIMEOUT, Read, Stdio, Write,
-    decode_sizes, helper_command, helper_failure, read_document, restrict_helper_resources, u64_at,
-    write_frame,
+    ParsedDocument, Path, PdfTone, REAP_GRACE, RENDER_TIMEOUT, Read, Stdio, Write, decode_sizes,
+    helper_command, helper_failure, read_document, restrict_helper_resources, u64_at, write_frame,
 };
 
 pub(super) const SESSION_ARG: &str = "--session";
@@ -242,7 +241,11 @@ impl DocumentRenderer {
     ) -> impl Future<Output = Result<DocumentPage, String>> + use<> {
         self.render_with(
             PageRequest::at(index, tone, pixels_per_point),
-            crate::process::current_executable,
+            |path, version| {
+                // The installed file may since have been replaced by an update.
+                let image = crate::process::own_image()?;
+                Session::spawn(image.path(), path, version)
+            },
             RENDER_TIMEOUT,
         )
     }
@@ -250,11 +253,11 @@ impl DocumentRenderer {
     fn render_with<F>(
         &self,
         request: PageRequest,
-        executable: F,
+        start: F,
         deadline: Duration,
     ) -> impl Future<Output = Result<DocumentPage, String>> + use<F>
     where
-        F: FnOnce() -> io::Result<PathBuf> + Send + 'static,
+        F: FnOnce(&Path, Option<FileVersion>) -> io::Result<Session> + Send + 'static,
     {
         let cancellation = self.cancellation.token().clone();
         let session = Arc::clone(&self.session);
@@ -275,8 +278,7 @@ impl DocumentRenderer {
                     {
                         helper
                     } else {
-                        Session::spawn(&executable().map_err(start_error)?, &path, version)
-                            .map_err(start_error)?
+                        start(&path, version).map_err(start_error)?
                     };
                     // A cancelled or failed exchange drops the helper. The next
                     // page starts with a fresh stream and a clean frame boundary.
@@ -427,7 +429,7 @@ impl Drop for Session {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{fs, path::PathBuf};
 
     use tempfile::tempdir;
 
@@ -621,7 +623,7 @@ exit {}"#,
             let executable = executable.clone();
             renderer.render_with(
                 PageRequest::at(index, PdfTone::Original, PDF_PAGE_SCALE),
-                move || Ok(executable),
+                move |path, version| Session::spawn(&executable, path, version),
                 Duration::from_secs(5),
             )
         };
@@ -662,7 +664,7 @@ exit {}"#,
             let executable = executable.clone();
             renderer.render_with(
                 PageRequest::at(0, PdfTone::Original, PDF_PAGE_SCALE),
-                move || Ok(executable),
+                move |path, version| Session::spawn(&executable, path, version),
                 deadline,
             )
         };
