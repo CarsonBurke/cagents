@@ -190,26 +190,24 @@ class PersistenceTests(unittest.TestCase):
                              ("never", {"type": "dangerFullAccess"}))
             self.assertEqual(successor.state(), first.state())
 
-    def test_a_permission_profile_survives_and_older_state_without_one_loads(self):
-        with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
-            Path(directory, ".cagents-fixture-root").touch()
-            storage = Path(directory) / "state"
-            listener = Path("/first/control.sock")
-            first = adapter.scenario_class(peer, storage, listener)()
-            first.request({"id": 1, "method": "thread/start"}, directory)
-            first.request({"id": 2, "method": "thread/settings/update", "params": {
-                "threadId": first.thread, "approvalPolicy": "on-request", "permissions": "strict"}}, directory)
-            restarted = adapter.scenario_class(peer, storage, listener)()
-            resumed = restarted.request({"id": 3, "method": "thread/resume", "params": {
-                "threadId": first.thread}}, directory)[0]["result"]
-            self.assertEqual((resumed["approvalPolicy"], resumed["activePermissionProfile"]),
-                             ("on-request", {"id": "strict"}))
-
-            index = next(storage.glob("listener-*.json"))
-            older = json.loads(index.read_text())
-            del older["permissions"]["activePermissionProfile"]
-            index.write_text(json.dumps(older))
-            self.assertEqual(adapter.scenario_class(peer, storage, listener)().state(), older)
+    def test_each_permission_setting_the_peer_keeps_survives_a_listener_restart(self):
+        for method, named in (
+                ("thread/settings/update", {"approvalPolicy": "never"}),
+                ("thread/settings/update", {"sandboxPolicy": {"type": "dangerFullAccess"}}),
+                ("thread/settings/update", {"approvalPolicy": "never", "permissions": "strict"}),
+                ("thread/resume", {"approvalsReviewer": "user"}),
+                ("thread/resume", {"permissions": "strict"})):
+            with self.subTest(method=method, named=named), \
+                    tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+                Path(directory, ".cagents-fixture-root").touch()
+                storage = Path(directory) / "state"
+                first = adapter.scenario_class(peer, storage, Path("/first/control.sock"))()
+                first.request({"id": 1, "method": "thread/start"}, directory)
+                first.request({"id": 2, "method": method, "params": {
+                    "threadId": first.thread, **named}}, directory)
+                self.assertTrue(first.state()["permissions"])
+                restarted = adapter.scenario_class(peer, storage, Path("/first/control.sock"))()
+                self.assertEqual(restarted.state(), first.state())
 
     def test_invalid_model_effort_and_unknown_state_keys_are_rejected(self):
         with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
@@ -221,11 +219,11 @@ class PersistenceTests(unittest.TestCase):
             index = next(storage.glob("listener-*.json"))
             for extra in ({"unknown": True}, {"model": None}, {"model": ""}, {"model": 42},
                           {"reasoning": ""}, {"reasoning": 42}, {"reasoning": []},
-                          {"permissions": None}, {"permissions": []}, {"permissions": {"sandbox": {}}},
+                          {"permissions": None}, {"permissions": []},
+                          {"permissions": {"approvalPolicy": None}},
                           {"permissions": {"approvalPolicy": "never", "sandbox": "readOnly"}},
-                          {"permissions": {"approvalPolicy": "never", "sandbox": {},
-                                           "activePermissionProfile": "strict"}},
-                          {"permissions": {"approvalPolicy": "never", "sandbox": {}, "unknown": True}}):
+                          {"permissions": {"activePermissionProfile": "strict"}},
+                          {"permissions": {"unknown": True}}):
                 index.write_text(json.dumps({**baseline, **extra}))
                 with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "invalid persisted rehearsal"):
                     adapter.scenario_class(peer, storage, Path("/first/control.sock"))()

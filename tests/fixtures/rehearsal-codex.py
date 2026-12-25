@@ -170,13 +170,12 @@ def scenario_class(peer, storage, listener):
             if reasoning is not None and (not isinstance(reasoning, str) or not reasoning):
                 raise ValueError("invalid persisted rehearsal reasoning effort")
             permissions = state.get("permissions", {})
-            if permissions != {} and not (
-                    isinstance(permissions, dict)
-                    # State saved before the peer kept a profile names none.
-                    and set(permissions) - {"activePermissionProfile"} == {"approvalPolicy", "sandbox"}
-                    and isinstance(permissions["approvalPolicy"], str)
-                    and isinstance(permissions["sandbox"], dict)
-                    and isinstance(permissions.get("activePermissionProfile"), (dict, type(None)))):
+            # The peer keeps whichever of these a request named.
+            settings = {"approvalPolicy": str, "approvalsReviewer": str, "sandbox": dict,
+                        "activePermissionProfile": (dict, type(None))}
+            if not isinstance(permissions, dict) or not all(
+                    name in settings and isinstance(value, settings[name])
+                    for name, value in permissions.items()):
                 raise ValueError("invalid persisted rehearsal permissions")
             thread_path(state["thread"])
             thread_path(state["child"])
