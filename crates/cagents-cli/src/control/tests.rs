@@ -1313,6 +1313,31 @@ fn a_cagents_terminal_starts_no_window_but_a_window_there_still_opens_others() {
     cagents::device::select(Some("fixture-remote")).unwrap();
     assert_eq!(refusal(true), Some("launch"));
     assert_eq!(refusal(false), Some("permission_denied"));
+
+    // A screen that explains why the window didn't open comes forward.
+    let slot = cagents::device::window_slot(Some("work")).unwrap().unwrap();
+    let _screen = cagents::instance::hold_device_reconnect(&slot)
+        .unwrap()
+        .unwrap();
+    assert_eq!(refusal(false), None, "it is the one to use, raised or not");
+    let screen = UnixListener::bind(paths.directory.with_file_name(format!(
+        "{}-reconnect-{slot}",
+        if cagents::instance::IS_DEVELOPMENT {
+            "cagents-development-ui.activate"
+        } else {
+            "cagents-ui.activate"
+        },
+    )))
+    .unwrap();
+    let raised = thread::spawn(move || {
+        let (mut stream, _) = screen.accept().unwrap();
+        let mut request = String::new();
+        BufReader::new(&stream).read_line(&mut request).unwrap();
+        stream.write_all(b"ok\n").unwrap();
+        request
+    });
+    assert_eq!(refusal(false), None);
+    assert_eq!(raised.join().unwrap(), "activate\n");
 }
 
 #[test]

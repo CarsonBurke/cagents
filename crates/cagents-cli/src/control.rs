@@ -1577,8 +1577,14 @@ fn launch_ui(
     // tries: should the window open, that screen's Try again just raises it.
     if device.is_some()
         && !caller_reports_startup_failure
-        && slot.is_some_and(instance::device_reconnect_showing)
+        && let Some(slot) = slot
+        && instance::device_reconnect_showing(slot)
     {
+        // It may be behind other windows. One that can't be raised is still
+        // the one to use.
+        if let Err(error) = instance::activate_device_reconnect(slot) {
+            tracing::warn!(%error, slot, "could not raise the reconnect screen");
+        }
         return Ok(already_running_ui_output());
     }
     // A window that switches device or opens another reports a failure itself,

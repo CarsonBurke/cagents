@@ -766,6 +766,66 @@ fn a_launched_window_opens_and_saves_with_a_settings_file_it_cannot_read() {
     assert_eq!(path.is_symlink(), case == "linked");
 }
 
+/// A window that may have been on a device opens here and says so when that
+/// can't be read, and not when the device was removed.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_window_whose_device_cannot_be_read_says_why_it_opened_here() {
+    const CHILD: &str = "CAGENTS_TEST_UNREADABLE_WINDOW_DEVICE";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::startup_gate::tests::a_window_whose_device_cannot_be_read_says_why_it_opened_here",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_STATE_HOME", root.path().join("state"))
+            .env("XDG_RUNTIME_DIR", root.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let mut startup = Cagents::load_startup(false, true, false).unwrap();
+    let mut told = || {
+        startup.note_lost_placement(instance::PRIMARY_WINDOW);
+        startup.bootstrap.status.pop()
+    };
+    assert!(told().is_none(), "it was never on a device");
+    crate::device::placement::record(instance::PRIMARY_WINDOW, Some("build-host")).unwrap();
+    assert!(told().is_none(), "the device was removed");
+
+    let devices = crate::device::configuration_path().unwrap();
+    std::fs::create_dir_all(devices.parent().unwrap()).unwrap();
+    std::fs::write(&devices, "not json").unwrap();
+    let failure = told().unwrap();
+    assert!(failure.headline.contains("the device this window was on"));
+    assert!(failure.cause.contains("devices.json"), "{}", failure.cause);
+
+    let placed = instance::project_dirs()
+        .unwrap()
+        .data_dir()
+        .join("window-devices.json");
+    std::fs::write(placed, "not json").unwrap();
+    let failure = told().unwrap();
+    assert!(failure.headline.contains("on another device"));
+    assert!(
+        failure.cause.contains("window-devices.json"),
+        "{}",
+        failure.cause
+    );
+}
+
 /// A saved layout this version can't use costs the layout, not the window.
 #[cfg(target_os = "linux")]
 #[test]
