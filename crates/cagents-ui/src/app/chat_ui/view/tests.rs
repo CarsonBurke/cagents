@@ -17619,7 +17619,7 @@ fn stop_says_that_what_others_sent_stays() {
     let stop = |runtime: &Runtime| {
         described(runtime)
             .into_iter()
-            .find(|(label, _)| label.starts_with("Cancel active turn"))
+            .find(|(label, _)| label.starts_with("Stop the turn"))
             .expect("Stop")
             .1
     };

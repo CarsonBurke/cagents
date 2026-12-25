@@ -125,7 +125,7 @@ shot queued-three
 
 printf '15\n' >"$config/fixture-stop-answer-seconds"
 # The Stop control, or Escape in the composer where it cannot be read.
-if ! evidence drive click 'Cancel active turn' >/dev/null 2>&1; then
+if ! evidence drive click 'Stop the turn' >/dev/null 2>&1; then
     evidence drive click "$composer" >/dev/null
     evidence drive key Escape >/dev/null
 fi
