@@ -1400,3 +1400,210 @@ fn a_picture_opens_with_the_others_of_its_own_answer() {
     open_from(&mut app, target, "alone", "/a.png");
     assert_eq!(stepped(&app, target), (vec!["a.png".to_owned()], 1));
 }
+
+/// The pictures of a test's conversation, and which of them is at `url`.
+fn figure_at(app: &Cagents, target: Target, url: &str) -> (Figures, u64) {
+    let figures = app.chat_runtime(target).unwrap().figures.clone();
+    let id = figures.store().id(Key {
+        url: uri(url),
+        child: false,
+    });
+    (figures, id)
+}
+
+/// Reads the picture at `url`, and answers with `outcome`.
+fn answered(app: &mut Cagents, target: Target, url: &str, outcome: Outcome) {
+    let (figures, id) = figure_at(app, target, url);
+    let attempt = figures.begin_for_test(id);
+    drop(app.handle_chat_action(Action::FigureLoaded(target, id, attempt, outcome)));
+}
+
+fn of_ten_pixels(url: &str) -> Outcome {
+    Outcome::Ready {
+        handle: handle(10, 1),
+        path: Some(url.into()),
+        stamp: None,
+    }
+}
+
+/// Which of the pictures at `urls` the transcript holds the pixels of.
+fn held<'a>(app: &Cagents, target: Target, urls: &[&'a str]) -> Vec<&'a str> {
+    urls.iter()
+        .copied()
+        .filter(|url| {
+            let (figures, id) = figure_at(app, target, url);
+            figures.ready(id, false).is_some()
+        })
+        .collect()
+}
+
+/// Redraws the transcript with the pictures at `urls` in sight, and returns
+/// what it asks for once it is drawn.
+fn redrawn_with(app: &Cagents, target: Target, urls: &[&str]) -> Vec<Message> {
+    let figures = &app.chat_runtime(target).unwrap().figures;
+    let near = Rectangle::with_size(Size::new(600.0, 800.0));
+    figures.redrawing();
+    for url in urls {
+        let (mut element, mut tree, node) = laid_out(&figures.shared(false), target, url);
+        redraw(&mut element, &mut tree, &node, near);
+    }
+    let mut messages = Vec::new();
+    figures.redrawn(target, &mut Shell::new(&mut messages));
+    messages
+}
+
+/// A picture stepped to while the transcript's pictures hold all the memory
+/// takes theirs, the least recently seen first, and each is read again once
+/// it is back in sight.
+#[test]
+fn a_picture_stepped_to_while_memory_is_full_takes_that_of_the_transcripts() {
+    use crate::app::chat_ui::test_support::{mounted_chat, said};
+    let (mut app, target, _handle) = mounted_chat(&[said(
+        "shots",
+        chat::Role::Assistant,
+        "![A](/a.png)\n\n![B](/b.png)\n\n![C](/c.png)\n\n![Later](/later.png)",
+    )]);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.visible.store(true, Ordering::Relaxed);
+    let urls = ["/a.png", "/b.png", "/c.png"];
+    for url in urls {
+        answered(&mut app, target, url, of_ten_pixels(url));
+    }
+    let shared = app.chat_runtime(target).unwrap().figures.shared(false);
+    let (mut element, mut tree, node) = laid_out(&shared, target, "/a.png");
+    let near = Rectangle::with_size(Size::new(600.0, 800.0));
+    redraw(&mut element, &mut tree, &node, near);
+    assert!(redrawn_with(&app, target, &["/a.png"]).is_empty());
+
+    open_from(&mut app, target, "shots", "/a.png");
+    let host = ViewerHost::Pane(target);
+    drop(app.handle_chat_action(Action::ImageNext(host, false)));
+    assert_eq!(stepped(&app, target).1, 4);
+    let deferred = |app: &mut Cagents, bytes| {
+        let (serial, id) = app.image_viewer(host).unwrap().awaiting();
+        let loaded = Loaded::Deferred(Pressure::on_pixels(bytes)).into();
+        drop(app.handle_chat_action(Action::ViewerLoaded(host, serial, id, loaded)));
+    };
+    // Each holds 40 bytes, so two make room for 41.
+    deferred(&mut app, 41);
+    assert_eq!(
+        held(&app, target, &urls),
+        ["/a.png"],
+        "the one last seen stays"
+    );
+    // Another read took that memory first: the viewer asks for more.
+    deferred(&mut app, 4);
+    assert!(held(&app, target, &urls).is_empty());
+
+    let (mut element, node) = drawn_again(&shared, target, "/a.png", &mut tree);
+    assert!(
+        asks(&redraw(&mut element, &mut tree, &node, near), target),
+        "the transcript reads it again where it is in sight"
+    );
+}
+
+/// A picture in sight that waits for memory gets that of pictures out of
+/// sight, never that of another in sight, which would take it back.
+#[test]
+fn a_waiting_picture_gets_the_memory_of_those_out_of_sight_only() {
+    use crate::app::chat_ui::test_support::{mounted_chat, said};
+    let (mut app, target, _handle) = mounted_chat(&[said(
+        "shots",
+        chat::Role::Assistant,
+        "![A](/a.png)\n\n![B](/b.png)\n\n![C](/c.png)",
+    )]);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.visible.store(true, Ordering::Relaxed);
+    let urls = ["/a.png", "/b.png"];
+    for url in urls {
+        answered(&mut app, target, url, of_ten_pixels(url));
+    }
+    let short = |bytes| Outcome::Deferred(Pressure::on_pixels(bytes));
+    assert!(redrawn_with(&app, target, &["/a.png", "/c.png"]).is_empty());
+    answered(&mut app, target, "/c.png", short(40));
+    assert_eq!(held(&app, target, &urls), ["/a.png"]);
+
+    // With only a picture in sight left to take from, it waits, and doesn't
+    // ask again at every redraw.
+    answered(&mut app, target, "/c.png", short(1000));
+    assert_eq!(held(&app, target, &urls), ["/a.png"]);
+    assert!(redrawn_with(&app, target, &["/a.png", "/c.png"]).is_empty());
+
+    // Scrolled away, that one gives its memory up.
+    let messages = redrawn_with(&app, target, &["/c.png"]);
+    let [Message::ChatUi(Action::MakeFigureRoom(asked))] = messages.as_slice() else {
+        panic!("the waiting picture asks for room");
+    };
+    assert_eq!(*asked, target);
+    drop(app.handle_chat_action(Action::MakeFigureRoom(target)));
+    assert!(held(&app, target, &urls).is_empty());
+    assert!(redrawn_with(&app, target, &["/c.png"]).is_empty());
+}
+
+/// Pictures that join an answer while one of them is open can be stepped to,
+/// and the one shown stays as it is.
+#[test]
+fn pictures_that_join_an_answer_join_its_open_viewer() {
+    use crate::app::chat_ui::test_support::{mounted_chat, said};
+    use crate::app::chat_ui::{preparation::drain_fixture, tests::publish};
+    let written = "![Gone](/gone.png)\n\n![Shown](/shown.png)";
+    let (mut app, target, client) = mounted_chat(&[said("live:0", chat::Role::Assistant, written)]);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.visible.store(true, Ordering::Relaxed);
+    let missing = Outcome::Failed {
+        reason: Reason::Missing,
+        detail: String::new(),
+        stamp: None,
+    };
+    answered(&mut app, target, "/gone.png", missing);
+    answered(&mut app, target, "/shown.png", of_ten_pixels("/shown.png"));
+    open_from(&mut app, target, "live:0", "/shown.png");
+    let host = ViewerHost::Pane(target);
+    drop(app.handle_chat_action(Action::ImageZoom(host, true)));
+    let as_shown = |app: &Cagents| {
+        let gallery = app.image_viewer(host).unwrap();
+        (gallery.shown_pixels(), gallery.zoom_scale(), gallery.reset)
+    };
+    let before = as_shown(&app);
+    assert_eq!(before.1, 1.25);
+    assert_eq!(stepped(&app, target), (vec!["shown.png".to_owned()], 1));
+    let names =
+        |names: &[&str]| -> Vec<String> { names.iter().map(|name| (*name).to_owned()).collect() };
+    let says = |app: &mut Cagents, id: &str, text: &str| {
+        let item = Arc::new(said(id, chat::Role::Assistant, text));
+        publish(app, target, &client, |snapshot| snapshot.items = vec![item]);
+        drain_fixture(app.chat_runtime_mut(target).unwrap());
+    };
+
+    let longer = format!("{written}\n\n![After](/after.png)");
+    says(&mut app, "live:0", &longer);
+    assert_eq!(
+        stepped(&app, target),
+        (names(&["shown.png", "after.png"]), 1)
+    );
+
+    // The missing one is written after all, and found when looked for again.
+    let (figures, id) = figure_at(&app, target, "/gone.png");
+    figures.store().entries.get_mut(&id).unwrap().state = State::Unseen { size: None };
+    answered(&mut app, target, "/gone.png", of_ten_pixels("/gone.png"));
+    assert_eq!(
+        stepped(&app, target),
+        (names(&["gone.png", "shown.png", "after.png"]), 2)
+    );
+
+    // Its saved form has another ID, and here one more picture.
+    let saved = format!("{longer}\n\n![Last](/last.png)");
+    says(&mut app, "saved:0", &saved);
+    assert_eq!(
+        stepped(&app, target),
+        (
+            names(&["gone.png", "shown.png", "after.png", "last.png"]),
+            2
+        )
+    );
+    assert_eq!(
+        as_shown(&app),
+        before,
+        "the picture shown and its zoom stay"
+    );
+}

@@ -480,7 +480,8 @@ async fn draw(id: Uuid, dark: bool, interest: page_snapshot::Interest) -> Outcom
 }
 
 impl Runtime {
-    /// The transcript's column: it reports which page previews are in sight,
+    /// The transcript's column: it reports which page previews are in sight
+    /// and counts its redraws, by which its images tell whether they are,
     /// and starts shaping the long text of rows mounted around the viewport
     /// before they scroll into view, after the requests of those in it.
     pub(super) fn observe_page_cards<'a>(
@@ -493,11 +494,13 @@ impl Runtime {
             window,
             || {
                 self.page_previews.sight.collecting.set(true);
+                self.figures.redrawing();
                 flow_layout::begin_redraw(self.target);
             },
             Some(selectable_prose::prepare_nearby),
             |shell| {
                 self.page_previews.report_sight(self.target, shell);
+                self.figures.redrawn(self.target, shell);
                 flow_layout::publish_nearby(shell);
             },
         )
@@ -515,6 +518,8 @@ impl Runtime {
     ) -> Element<'a, Message> {
         let sight_before = self.page_previews.sight.clone();
         let sight_after = self.page_previews.sight.clone();
+        let figures_before = self.figures.clone();
+        let figures_after = self.figures.clone();
         let target = self.target;
         virtualized::observed_shared_column(
             descriptors,
@@ -523,11 +528,13 @@ impl Runtime {
             build,
             move || {
                 sight_before.collecting.set(true);
+                figures_before.redrawing();
                 flow_layout::begin_redraw(target);
             },
             Some(selectable_prose::prepare_nearby),
             move |shell| {
                 PagePreviews::report_sight_from(&sight_after, target, shell);
+                figures_after.redrawn(target, shell);
                 flow_layout::publish_nearby(shell);
             },
         )
@@ -544,6 +551,8 @@ impl Runtime {
     ) -> Element<'a, Message> {
         let sight_before = self.page_previews.sight.clone();
         let sight_after = self.page_previews.sight.clone();
+        let figures_before = self.figures.clone();
+        let figures_after = self.figures.clone();
         let target = self.target;
         virtualized::observed_retained_shared_column(
             descriptors,
@@ -552,11 +561,13 @@ impl Runtime {
             build,
             move || {
                 sight_before.collecting.set(true);
+                figures_before.redrawing();
                 flow_layout::begin_redraw(target);
             },
             Some(selectable_prose::prepare_nearby),
             move |shell| {
                 PagePreviews::report_sight_from(&sight_after, target, shell);
+                figures_after.redrawn(target, shell);
                 flow_layout::publish_nearby(shell);
             },
         )
@@ -572,6 +583,8 @@ impl Runtime {
     ) -> Element<'static, Message> {
         let sight_before = self.page_previews.sight.clone();
         let sight_after = self.page_previews.sight.clone();
+        let figures_before = self.figures.clone();
+        let figures_after = self.figures.clone();
         let target = self.target;
         virtualized::observed_passive_shared_column(
             descriptors,
@@ -579,11 +592,13 @@ impl Runtime {
             window,
             move || {
                 sight_before.collecting.set(true);
+                figures_before.redrawing();
                 flow_layout::begin_redraw(target);
             },
             Some(selectable_prose::prepare_nearby),
             move |shell| {
                 PagePreviews::report_sight_from(&sight_after, target, shell);
+                figures_after.redrawn(target, shell);
                 flow_layout::publish_nearby(shell);
             },
         )

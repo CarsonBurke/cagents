@@ -3849,9 +3849,12 @@ impl Cagents {
             }
             Action::FigureLoaded(target, id, attempt, outcome) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
-                    return images::figure::complete(runtime, id, attempt, outcome);
+                    let next = images::figure::complete(runtime, id, attempt, outcome);
+                    self.make_figure_room(target);
+                    return next;
                 }
             }
+            Action::MakeFigureRoom(target) => self.make_figure_room(target),
             Action::ProbeFigures(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     return images::figure::probe(runtime);
@@ -3899,6 +3902,7 @@ impl Cagents {
                     // Explicit reader interest outranks automatic previews in
                     // other panes too. Their live widget/gallery clones keep
                     // their leases until redraw or close actually retires them.
+                    missing = self.release_unseen_figures(missing, Some(target));
                     for card in self.cards.values_mut() {
                         if let CardRuntime::Chat(runtime) = card
                             && runtime.target != target
