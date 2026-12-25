@@ -126,6 +126,7 @@ use lsp_ui::{LspInspectorState, PendingLspJump};
 pub use message::{Message, SourceControlRead};
 use notice_row::{Listed, NoticeAction, NoticeContent, actions_view};
 use notices::*;
+pub use opening::Opening;
 use projection_state::*;
 use repository_load::*;
 use routing::*;
@@ -145,6 +146,7 @@ pub use worktree_pr_refresh::{ArchivedPrRefresh, ArchivedWorktreePr, LoadedRepos
 mod macos_window;
 mod merge_pull_request;
 mod notification_ui;
+mod opening;
 mod operation_recovery_ui;
 mod overlay_stack;
 mod palette_ui;
@@ -1014,13 +1016,19 @@ impl Cagents {
             restore_warnings,
             unread_device_layouts,
             damaged_copy,
+            keeps_stopping: false,
             settings_problem,
         })
     }
 
     /// `repair` is whether to replace a damaged database of the window, rather
-    /// than fail to open it.
-    pub fn load_startup(first_frame_probe: bool, repair: bool) -> Result<Startup, String> {
+    /// than fail to open it, and `keeps_stopping` whether to open it on Home
+    /// because it [stopped](Opening) with what it showed last.
+    pub fn load_startup(
+        first_frame_probe: bool,
+        repair: bool,
+        keeps_stopping: bool,
+    ) -> Result<Startup, String> {
         #[cfg(feature = "latency-harness")]
         if crate::latency_fixture::Fixture::from_env().is_some() {
             return Ok(Startup {
@@ -1047,7 +1055,7 @@ impl Cagents {
                     .transpose()
             })
             .transpose();
-        let window_view = match view {
+        let mut window_view = match view {
             Ok(view) => view.flatten(),
             Err(error) if strict => return Err(format!("could not restore window view: {error}")),
             Err(error) => {
@@ -1059,6 +1067,11 @@ impl Cagents {
                 None
             }
         };
+        if keeps_stopping {
+            tracing::warn!("this window kept stopping as it opened, so it opens on Home");
+            show_home(&mut bootstrap.workspace, window_view.as_mut());
+            bootstrap.keeps_stopping = true;
+        }
         // A window that keeps no state records nothing for the others.
         let pull_request_memory = if bootstrap.session.is_some() {
             pull_request_ui::PullRequestMemory::opening()
@@ -1547,6 +1560,7 @@ impl Application for Cagents {
             restore_warnings,
             unread_device_layouts,
             damaged_copy,
+            keeps_stopping,
             settings_problem,
         } = startup.bootstrap;
         reconcile_restored_projects(&mut projects, &mut worktrees, &durable.project_order);
@@ -1878,6 +1892,9 @@ impl Application for Cagents {
         };
         if let Some(kept) = damaged_copy {
             app.notices.record(damaged_window_notice(&kept));
+        }
+        if keeps_stopping {
+            app.notices.record(keeps_stopping_notice());
         }
         // One notice per lost card, not a single joined line, so distinct
         // failures stay distinct. The alternative this replaces was losing
