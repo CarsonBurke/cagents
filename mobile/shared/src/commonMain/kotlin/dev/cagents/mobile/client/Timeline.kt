@@ -1,5 +1,6 @@
 package dev.cagents.mobile.client
 
+import dev.cagents.mobile.protocol.AgentStanding
 import dev.cagents.mobile.protocol.ChangeKind
 import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.DeliveryKind
@@ -92,7 +93,13 @@ sealed interface TimelineRow {
 fun conversationTimeline(rows: List<TranscriptRow>, state: ConversationState): List<TimelineRow> {
     val out = timeline(rows, planShown = state.plan.isNotEmpty()).toMutableList()
     if (state.busy && state.requests.isEmpty()) {
-        working(out, rows.lastOrNull())?.let { out += TimelineRow.Working(it) }
+        val label = when {
+            state.standing == AgentStanding.Stopping -> "Stopping"
+            // Its own work waits for that: no step of its is at work.
+            inBackground(state.activity, state.standing, state.background) -> standingText(state.standing, state.background)
+            else -> working(out, rows.lastOrNull())
+        }
+        label?.let { out += TimelineRow.Working(it) }
     }
     val finished = state.finished
     // The computer marks a stop where it happened, which other notices can follow; the closing row says it, with its

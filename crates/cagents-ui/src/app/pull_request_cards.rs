@@ -230,8 +230,7 @@ impl Cagents {
 
     /// Opens the pull request after the one `card` shows, or the one before,
     /// in the list it was opened from: the candidates or the pane's own. The
-    /// pane's is covered meanwhile, so what keeps a step from going anywhere
-    /// is said here.
+    /// pane's is covered meanwhile, so where it ends is said here.
     pub(super) fn step_pull_request(&mut self, card: CardId, forward: bool) -> Task<Message> {
         use pull_request_review::{Action, Step};
         if let Some(stepped) = self.step_candidate(card, forward) {
@@ -248,19 +247,13 @@ impl Cagents {
             Step::Open(number) => self.handle_pull_request_review(card, Action::OpenNumber(number)),
             Step::More | Step::End | Step::Empty => Task::none(),
         };
-        let width = self.pull_request_card_width(card);
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
             return opened;
         };
         if let Step::Open(number) = step
             && !pane.review.is_on(number)
         {
-            // The pane says why above its files, unless they are hidden.
-            if review_files_collapsed(pane, width)
-                && let Some(notice) = pane.review.notice_text()
-            {
-                self.status = Some(TransientNotice::warning(Raised::Asked, notice));
-            }
+            // The pane says why.
             return opened;
         }
         let ahead = pane
@@ -1319,6 +1312,40 @@ mod tests {
             generation: 1,
             outcome: Outcome::Unknown(String::new()),
         })));
+    }
+
+    /// What a review says is above what is on show while its files are
+    /// hidden, a file's changes included, and only once.
+    #[test]
+    fn a_review_says_what_it_has_to_with_its_files_hidden() {
+        for file in [None, Some("a.rs")] {
+            for collapsed in [true, false] {
+                let (mut app, _) = pull_request_test_app(&[7]);
+                let card = open_review(&mut app);
+                if let Some(file) = file {
+                    let action = Action::SelectFile(RepoPath::parse(file).unwrap());
+                    drop(app.update(Message::PullRequestReview { card, action }));
+                }
+                drop(app.update(Message::ReviewFilePanelToggle { card, collapsed }));
+                let Some(CardRuntime::PullRequests(open)) = app.cards.get_mut(&card) else {
+                    panic!("a pull request pane");
+                };
+                pull_request_review::discussion_ui::test_support::unconfirm(&mut open.review);
+                let nodes = accessible_nodes(
+                    &mut app.pull_request_card_view(card, pane(&app, card)),
+                    &headless_renderer(),
+                    iced::Size::new(900.0, 900.0),
+                );
+                let answers = nodes
+                    .iter()
+                    .filter(|node| {
+                        node.node().role() == iced_accessibility::accesskit::Role::Button
+                            && node.node().label() == Some("It's there")
+                    })
+                    .count();
+                assert_eq!(answers, 1, "{file:?}, hidden: {collapsed}");
+            }
+        }
     }
 
     /// Beside its files a narrow card has no room to read, so they make way for

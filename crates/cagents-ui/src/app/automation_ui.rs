@@ -304,6 +304,11 @@ impl Cagents {
     pub(super) fn open_automation(&mut self, id: uuid::Uuid) -> Task<Message> {
         self.automation_ui.leave_commands();
         let open = self.open_utility_card(CardKind::Automations);
+        // A read in flight, such as a restored pane's first, would drop the
+        // selection. A save or an open editor still keeps it back.
+        if self.automation_ui.can_open_run() {
+            self.automation_ui.make_way();
+        }
         self.automation_ui.read_list_later();
         Task::batch([open, self.update_automation_ui(Action::Select(id))])
     }

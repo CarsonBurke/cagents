@@ -744,7 +744,11 @@ history pages, and the Work board's `CagentsAuthoredPullRequests`, use seeded
 rows too; the board's
 lists `fixture`'s seeds, newest `updatedAt` first, and moves each check run's
 `workflowName` to `checkSuite.workflowRun.workflow.name`, where GraphQL keeps
-it. The open query computes the aggregate check state from the seed's
+it, and its `event`, when the seed gives one, to `checkSuite.workflowRun.event`.
+A cancelled check with a later run of the same `name`, `workflowName` and
+`event` shows a replaced one, which passes unless the seed's
+`mergeStateStatus` says a required check may be missing, as `BLOCKED` does. The
+open query computes the aggregate check state from the seed's
 `statusCheckRollup`; history omits checks. As GitHub does, the board's open
 search lists a hundred checks per pull request with their total and a cursor,
 and its `CagentsPullRequestChecks` reads the next hundred from there. This exercises the native sidebar's
