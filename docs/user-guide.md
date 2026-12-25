@@ -2666,7 +2666,14 @@ path.
   searched.
 - Right-click the text of a chat to **Copy** it or to **Quote in your message**,
   which puts it there as a quotation to write under. The menu is for what is
-  selected, or for the paragraph you clicked where nothing is. Right-click the
+  selected, or for the paragraph you clicked where nothing is. On a link it has
+  **Open link** and **Copy link** instead, or for a file **Open file** and
+  **Copy path**, which copies the full path without the line. What you had
+  selected stays selected, and a link inside it has all four. The **Menu** key
+  and `Shift+F10` open the same menu for the link that has the keyboard, with
+  **Copy** and **Quote in your message** too while any of the chat's text is
+  selected, or else for the text you selected, even once you have scrolled away
+  from it. Right-click the
   message field to **Cut**, **Copy**, **Paste** or **Select all**; images in
   the text you cut or copy go with it into another message.
 - **Home** and **End** go to the start and end of the chat while the
@@ -2692,8 +2699,8 @@ path.
   `src/main.rs:42-50` or `src/main.rs#L42-L50` at the first line of the range.
 - **Tab** and **Shift+Tab** also move through links in messages, and in plans,
   side answers, comments and previewed files. **Enter** opens the focused link.
-  On a pull request in a message, **Space** or the **Menu** key shows its card
-  and moves to the card's buttons; **Escape** closes it and returns to the link.
+  On a pull request in a message, **Space** shows its card and moves to the
+  card's buttons; **Escape** closes it and returns to the link.
   **Space** opens any other link. In a previewed file and in a pull request's
   description, the arrow keys, **Page Up**, **Page Down**, **Home** and **End**
   still scroll while a link has the keyboard. Tab stops on a description itself
@@ -2722,8 +2729,9 @@ path.
   message box. The keyboard moves to the first request that waits: onto the
   highlighted answer, or onto the one that refuses while none is highlighted.
   **Tab** and **Shift+Tab** move between the answers, **Enter** chooses the
-  focused one, and **Escape** refuses without stopping the agent. The card names
-  the answer each key gives. If the focused answer is scrolled out of view,
+  focused one, and **Escape** refuses without stopping the agent. While text is
+  selected in the card's diff, **Escape** first clears the selection. The card
+  names the answer each key gives. If the focused answer is scrolled out of view,
   **Enter** only brings it into view. The keyboard then returns to the message
   box, which ignores **Enter** and **Escape** for half a second, so a key pressed
   twice doesn't send your draft or stop the agent. No key answers a request while
