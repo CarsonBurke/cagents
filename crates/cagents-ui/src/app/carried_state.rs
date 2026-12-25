@@ -44,6 +44,7 @@ const FACETS: &[&str] = &[
     places::PLACES,
     looks::PLACES,
     looks::LOOK,
+    looks::ROWS,
     terminals::LOOK,
     open::CLONE,
     open::FILES,
