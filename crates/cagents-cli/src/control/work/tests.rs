@@ -1080,7 +1080,7 @@ fn local_user_context() -> ServiceRequestContext {
     }
 }
 
-pub(super) fn hosted_agent_context() -> ServiceRequestContext {
+fn hosted_agent_context() -> ServiceRequestContext {
     ServiceRequestContext {
         authority: Authority::session("test-token".into()),
         person_in_shell: Some(false),

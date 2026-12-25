@@ -240,7 +240,17 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
             },
         },
     };
-    for request in [&retitle, &rename, &resize, &close, &interrupt] {
+    // It removes a worktree, by the plan the person would confirm.
+    let remove = ClientRequest::Work(crate::work::Request::Remove(Box::new(
+        crate::work::Removal {
+            scope: crate::work::Scope::All,
+            item: "fix/login".into(),
+            token: "token".into(),
+            keep: crate::work::Keep::Snapshot,
+            delete_branch: false,
+        },
+    )));
+    for request in [&retitle, &rename, &resize, &close, &interrupt, &remove] {
         admit(FULL, request).unwrap();
         admit(USER, request).unwrap();
         let message = refusal(admit(LIMITED, request));
@@ -353,8 +363,13 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
         }
         super::terminals::admit_person_only(&host, USER, guardrail).unwrap();
     }
-    // It may merge a pull request and ask about it, as the person may.
-    for request in ["ask_about_merging", "merge_pull_request"] {
+    // It may merge a pull request, ask about that, and bring a removed
+    // worktree back, as the person may.
+    for request in [
+        "ask_about_merging",
+        "merge_pull_request",
+        "restore_worktree",
+    ] {
         for client in [FULL, USER] {
             super::terminals::admit_person_or_full(&host, client, request).unwrap();
         }

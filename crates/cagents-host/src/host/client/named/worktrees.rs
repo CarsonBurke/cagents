@@ -86,8 +86,8 @@ pub(super) fn delete(
     use crate::host::work::removal::deletion;
     use crate::worktree_deletion::{Reply, Request};
     let request = payload::<Request>(frame)?;
-    // Admitted as the Work board's plan and removal: only a person
-    // deletes a worktree.
+    // Admitted as the Work board's plan and removal: the person deletes a
+    // worktree, or an agent with Full approvals.
     let baseline = ClientRequest::Work(match &request {
         Request::Review { .. } => crate::work::Request::RemovalPlan {
             scope: crate::work::Scope::All,
@@ -163,7 +163,7 @@ pub(super) fn plan_clearing(
 }
 
 /// Admitted as a removal is: it writes outside every checkout there is, which
-/// an agent has its own shell for.
+/// takes the person or an agent with Full approvals.
 pub(super) fn restore(
     host: &SharedHost,
     client_id: ClientId,
@@ -187,7 +187,13 @@ pub(super) fn restore(
     let _restoring = {
         let gate = control_gate(host);
         let _shared = gate.shared();
-        admit_shared_request(host, client_id, &baseline)?;
+        ensure_request_open(host, &baseline)?;
+        ensure_startup_recovery_request(host, &baseline)?;
+        crate::host::agent_execution::terminals::admit_person_or_full(
+            host,
+            client_id,
+            "restore_worktree",
+        )?;
         host.worktree_restores().begin()
     };
     let restored = crate::host::work::removal::restore::restore(

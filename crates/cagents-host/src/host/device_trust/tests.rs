@@ -557,6 +557,18 @@ fn forgetting_or_rekeying_a_peer_ends_its_open_connections_at_once() {
     assert!(peer_origin(&host, &d).unwrap().is_ok());
 }
 
+fn remove_worktree() -> crate::terminal::ipc::ClientRequest {
+    crate::terminal::ipc::ClientRequest::Work(crate::work::Request::Remove(Box::new(
+        crate::work::Removal {
+            scope: crate::work::Scope::All,
+            item: "fix/login".into(),
+            token: "token".into(),
+            keep: crate::work::Keep::Snapshot,
+            delete_branch: false,
+        },
+    )))
+}
+
 /// A linked computer's session runs on that computer, not as this one's
 /// user, so Full approvals there reach no further here: it is refused what
 /// a local agent with Full approvals may do, in the words it always was.
@@ -591,6 +603,7 @@ fn a_linked_session_with_full_approvals_still_changes_only_its_own() {
             },
         },
         ClientRequest::ChatList,
+        remove_worktree(),
         ClientRequest::Shutdown,
         ClientRequest::DeviceTrust {
             request: Request::Links,
@@ -609,7 +622,8 @@ fn a_linked_session_with_full_approvals_still_changes_only_its_own() {
             "{request:?}"
         );
     }
-    // Nor does the connection that relays its mail, or it itself, merge.
+    // Nor does the connection that relays its mail, or it itself, merge or
+    // remove a worktree.
     let relay: ClientId = 8;
     host.peers().lock().issue_relay(relay, peer);
     for client in [client, relay] {
@@ -619,6 +633,10 @@ fn a_linked_session_with_full_approvals_still_changes_only_its_own() {
             "merge_pull_request",
         )
         .unwrap_err();
+        assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+        let error =
+            super::super::agent_execution::terminals::admit(&host, client, &remove_worktree())
+                .unwrap_err();
         assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
     }
 }

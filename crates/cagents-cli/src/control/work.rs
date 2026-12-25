@@ -67,6 +67,20 @@ impl Daemon {
         Ok(daemon)
     }
 
+    /// The connection a removal's plan is read on. Confirmed with `--yes`, it
+    /// is one the removal itself would be allowed on, though that asks on
+    /// one of its own.
+    fn connect_to_remove(
+        arguments: &RemoveArgs,
+        context: &ServiceRequestContext,
+    ) -> Result<Self, AppError> {
+        if arguments.yes {
+            Self::connect_to_change(context)
+        } else {
+            Self::connect(context, false)
+        }
+    }
+
     /// The projects a command covers: the open project `project` names, or
     /// else the one [`Self::here`] finds, or else every project.
     fn scope(&mut self, project: Option<PathBuf>) -> Result<Scope, AppError> {
@@ -622,7 +636,7 @@ fn remove(
     arguments: RemoveArgs,
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
-    let mut daemon = Daemon::connect(context, false)?;
+    let mut daemon = Daemon::connect_to_remove(&arguments, context)?;
     let scope = daemon.scope(arguments.project)?;
     let item = item_argument(arguments.item.expect("clap requires one without --landed"));
     let request = Request::RemovalPlan {

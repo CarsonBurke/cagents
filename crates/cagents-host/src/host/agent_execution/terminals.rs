@@ -98,8 +98,6 @@ pub(in crate::host) enum Guardrail {
     Attention,
     /// The person's review of a candidate and their go-ahead to land it.
     CandidateReview,
-    /// Accepting what removing a worktree from the Work board would lose.
-    WorkRemoval,
     /// Operating a cagents agent from its conversation, which takes it over
     /// from the session that started it and records the person as having
     /// done so.
@@ -149,10 +147,6 @@ impl Guardrail {
             Self::CandidateReview => (
                 "Only the person reviews a candidate and gives the go-ahead to land it",
                 "Comment on the candidate with `cagents candidates comment` instead.",
-            ),
-            Self::WorkRemoval => (
-                "Only the person accepts what removing a worktree would lose",
-                "Ask the person to remove it from the Work board.",
             ),
             Self::AgentTakeover => (
                 "Operating a cagents agent from its conversation takes it over from the session that started it, as the person",
@@ -296,7 +290,6 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ChatVisibility { .. }
         | R::ChatAcknowledge { .. }
         | R::ChatHoldsFollowups { .. } => Access::Person(G::Attention),
-        R::Work(crate::work::Request::Remove(_)) => Access::Person(G::WorkRemoval),
         R::ReserveTerminalIds
         | R::RetryPendingTerminalSave { .. }
         | R::ProviderUpdate { .. }
@@ -328,9 +321,11 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ChatCandidates { .. }
         | R::WatchConversationPullRequests { .. }
         | R::WatchDeviceStats
-        | R::Work(crate::work::Request::Pin { .. } | crate::work::Request::PinCard { .. }) => {
-            Access::Shared
-        }
+        | R::Work(
+            crate::work::Request::Pin { .. }
+            | crate::work::Request::PinCard { .. }
+            | crate::work::Request::Remove(_),
+        ) => Access::Shared,
     }
 }
 
@@ -679,7 +674,12 @@ fn admit_with_mode(
         request,
         mode,
         || own_peer_request(host, client_id, request),
-        || super::super::client::older_clients::variant_name(request).unwrap_or("request"),
+        || match request {
+            ClientRequest::Work(crate::work::Request::Remove(_)) => "remove_worktree",
+            request => {
+                super::super::client::older_clients::variant_name(request).unwrap_or("request")
+            }
+        },
         |lineage| keeps_browser_panes(host, lineage, request),
     )
 }

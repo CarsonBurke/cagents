@@ -1324,7 +1324,8 @@ has moved on or is checked out elsewhere, the worktree is on the commit it was o
 and on no branch. Nothing happens if something is at the path now. Ignored files,
 such as `.env`, aren't in a snapshot, and the snapshot stays. The repository's
 `post-checkout` hook doesn't run, since it could get in the way of your files.
-Only you can restore a worktree, not an agent.
+An agent with **Full approvals** on this computer can restore one too; other
+agents can't.
 
 A snapshot is a stash-shaped commit under `refs/cagents/snapshots/`. To get the
 work into another worktree of the project, run `git stash apply --index REF` there,
@@ -1336,7 +1337,9 @@ there, or any process of yours has its working directory, an open file or a
 mapped file inside it, the shell running `cagents work rm` included. Processes in
 containers are not seen; stop them first. Sessions in other worktrees keep
 running, and the daemon refuses to upgrade or shut down until the removal
-finishes. Agents may read plans, but only you can remove a worktree.
+finishes. Agents may read plans. One with **Full approvals** on this computer may
+also remove a worktree, under the same checks, and the background service's log
+says which agent did.
 
 ## Windows
 
