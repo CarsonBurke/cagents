@@ -140,6 +140,7 @@ impl Stager<'_> {
                     if let Some(staged) = &mut state.staged {
                         staged.tried = staged.tree == tree.name();
                     }
+                    state.failed.retain(|failed| failed.tree != tree.name());
                 })?;
                 install.set_next(&lock, Some(&tree))?;
                 Ok(tree)

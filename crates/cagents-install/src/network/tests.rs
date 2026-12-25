@@ -225,6 +225,17 @@ fn a_press_lasts_as_long_as_its_version_is_wanted() {
     let status = asked.status();
     assert_eq!(status.wanted.as_deref(), Some("0.2.21"));
     assert_eq!(status.failed[0].reason, "no room");
+    // Once a temporary pause expires, it is no longer reported as failed.
+    asked
+        .install()
+        .refuse(
+            &asked.fixture.lock(),
+            tree,
+            "took too long",
+            Some(Duration::ZERO),
+        )
+        .unwrap();
+    assert!(asked.status().failed.is_empty());
 }
 
 /// Somebody who goes back from a version has the last word over the press that
