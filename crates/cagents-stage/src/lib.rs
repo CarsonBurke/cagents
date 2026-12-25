@@ -20,7 +20,7 @@ pub use network::network;
 pub use offer::{BACK, TRY_OUT, forget_copies, let_others_go_first};
 pub use schedule::{Looked, Schedule};
 
-use cagents_install::{Checked, Install, Staged, State, Tree};
+use cagents_install::{Checked, Install, Staged, State, Tree, Withdrawn};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -306,17 +306,26 @@ impl Stager<'_> {
             return Ok(None);
         };
         let state = self.read_status(&mut patience)?;
-        // What replaces it may take hours to get here.
-        self.take_back(&install.lock()?, &state, Some(&latest))?;
-        let ahead = |version: &String| newer(version, &latest).unwrap_or(false);
         // Somebody pressed a button, here or on another computer, that named
         // the version offered then. Should it be taken back meanwhile, their
         // press does not bring it here all the same.
-        let wanted = state.wanted.as_ref().map(|wanted| wanted.version.clone());
-        let (wanted, gone) = match wanted {
-            Some(version) if !self.offered(&state, &version, &latest) => (None, Some(version)),
-            wanted => (wanted, None),
+        let (wanted, gone) = match &state.wanted {
+            Some(wanted) if !self.offered(&state, &wanted.version, &latest) => (None, Some(wanted)),
+            wanted => (wanted.as_ref(), None),
         };
+        {
+            let lock = install.lock()?;
+            // What replaces it may take hours to get here.
+            self.take_back(&lock, &state, Some(&latest))?;
+            if let Some(gone) = gone {
+                self.forget(&lock, gone)?;
+            }
+        }
+        let wanted = wanted.map(|wanted| wanted.version.clone());
+        let mut unusable = gone.map(|gone| Error::Gone {
+            version: gone.version.clone(),
+        });
+        let ahead = |version: &String| newer(version, &latest).unwrap_or(false);
         // What is ready because somebody asked for that very version stays,
         // until everybody is offered something newer.
         let ready = state.staged.filter(|staged| staged.asked);
@@ -324,17 +333,20 @@ impl Stager<'_> {
         let candidate = state.candidate.filter(|_| self.early);
         let candidate = candidate.filter(ahead);
         let first = wanted
-            .map(|version| (version, false))
+            .map(|version| {
+                let asked = self.first == Some(version.as_str());
+                (version, asked)
+            })
             .into_iter()
             .chain(self.first.map(|version| (version.to_owned(), true)))
             .chain(ready.map(|version| (version, true)))
             .chain(candidate.map(|version| (version, false)));
-        let mut unusable = gone.map(|version| Error::Gone { version });
+        let withdrawn = &state.withdrawn;
         for (version, asked) in first {
             if version == latest {
                 break;
             }
-            match self.ready(&version, asked, &current, &mut patience, report) {
+            match self.ready(&version, asked, &current, withdrawn, &mut patience, report) {
                 Ok(None) | Err(Error::Fetch(FetchError::Missing(_))) => {}
                 Err(error @ Error::Install(cagents_install::Error::Busy)) => return Err(error),
                 // It must not keep everybody from the versions after it.
@@ -348,7 +360,7 @@ impl Stager<'_> {
             }
         }
         match (
-            self.ready(&latest, false, &current, &mut patience, report)?,
+            self.ready(&latest, false, &current, withdrawn, &mut patience, report)?,
             unusable,
         ) {
             (None, Some(error)) => Err(error),
@@ -363,11 +375,14 @@ impl Stager<'_> {
         version: &str,
         asked: bool,
         current: &Tree,
+        withdrawn: &[Withdrawn],
         patience: &mut Patience,
         report: &mut dyn FnMut(Event),
     ) -> Result<Option<Tree>> {
         let install = self.install;
-        let state = install.state();
+        let mut state = install.state();
+        // Also if that could not be written down.
+        state.withdrawn = withdrawn.to_vec();
         if !newer(version, current.version())? || state.refuses("", version) {
             return Ok(None);
         }
@@ -416,12 +431,15 @@ impl Stager<'_> {
     /// offered: making an older release the latest again takes back the ones
     /// after it.
     fn offered(&self, state: &State, version: &str, latest: &str) -> bool {
-        !newer(version, latest).unwrap_or(false)
-            || state
-                .staged
-                .as_ref()
-                .is_some_and(|staged| staged.version == version && staged.asked)
-            || (self.early && state.candidate.as_deref() == Some(version))
+        let asked = || {
+            let staged = state.staged.as_ref();
+            staged.is_some_and(|staged| staged.version == version && staged.asked)
+        };
+        !state.withdrawn.iter().any(|it| it.version == version)
+            && (!newer(version, latest).unwrap_or(false)
+                || self.first == Some(version)
+                || asked()
+                || (self.early && state.candidate.as_deref() == Some(version)))
     }
 
     /// Why `tree` is not offered any more, as far as one look can tell; `None`
