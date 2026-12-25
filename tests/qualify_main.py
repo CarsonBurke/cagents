@@ -87,6 +87,7 @@ class QualifyMainWorkflowTests(unittest.TestCase):
         self.assertIn("github.event.workflow_run.conclusion == 'success'", text)
         self.assertIn("github.event.workflow_run.head_branch == 'main'", text)
         self.assertIn("github.event.workflow_run.head_repository.id == github.repository_id", text)
+        self.assertIn("github.event.workflow_run.event == 'workflow_run'", text)
         self.assertIn("github.event.workflow_run.display_title", text)
         non_comment = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
         self.assertNotIn("head_sha", non_comment)
@@ -120,6 +121,7 @@ class QualifyMainWorkflowTests(unittest.TestCase):
         for existing in (
             {"id": 10, "display_title": f"Qualify {COMMIT}", "status": "in_progress", "conclusion": None},
             {"id": 11, "display_title": f"Qualify {COMMIT}", "status": "queued", "conclusion": None},
+            {"id": 11, "display_title": f"Qualify {COMMIT}", "status": "waiting", "conclusion": None},
             {"id": 12, "display_title": f"Qualify {COMMIT}", "status": "completed", "conclusion": "success"},
         ):
             with self.subTest(existing=existing):

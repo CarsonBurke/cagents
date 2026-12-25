@@ -50,7 +50,7 @@ jobs:
           existing=$(gh api "repos/$REPOSITORY/actions/workflows/release.yml/runs?branch=main&event=workflow_dispatch&per_page=30" \
             | jq -r --arg title "Qualify $commit" '
                 [.workflow_runs[]
-                  | select(.display_title == $title and (.status == "queued" or .status == "in_progress" or .conclusion == "success"))]
+                  | select(.display_title == $title and (.status != "completed" or .conclusion == "success"))]
                 | .[0] | if . then "\(.id)\t\(.status)\t\(.conclusion // "-")" else empty end
               ')
           if [[ -n $existing ]]; then
