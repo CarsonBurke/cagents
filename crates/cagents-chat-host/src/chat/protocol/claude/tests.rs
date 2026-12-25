@@ -16003,6 +16003,38 @@ fn converted_chat_applies_configured_auto_before_its_first_prompt() {
 }
 
 #[test]
+fn a_chat_is_ready_once_it_shows_its_mode_and_models() {
+    let mut adapter = Claude::default();
+    let initialized = adapter.initialize().unwrap();
+    let step = adapter
+        .receive(reply(
+            initialized.writes[0]["request_id"].as_str().unwrap(),
+            json!({
+                "current_permission_mode": "plan",
+                "models": [{"value": "opus", "displayName": "Opus"}],
+            }),
+        ))
+        .unwrap();
+    let ready = step
+        .events
+        .iter()
+        .position(|event| *event == Event::Ready(true));
+    let (shown, later) = step.events.split_at(ready.unwrap());
+    assert!(shown.contains(&Event::PermissionMode(Some("plan".into()))));
+    assert!(
+        shown
+            .iter()
+            .any(|event| matches!(event, Event::Models { models, .. } if models.len() == 1))
+    );
+    assert!(!later.iter().any(|event| {
+        matches!(
+            event,
+            Event::PermissionMode(_) | Event::Models { .. } | Event::ActiveModel(_)
+        )
+    }));
+}
+
+#[test]
 fn auto_and_yolo_modes_are_advertised_and_sent_to_claude() {
     let mut adapter = Claude::default();
     let initialized = adapter.initialize().unwrap();

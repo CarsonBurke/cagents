@@ -891,7 +891,9 @@ impl Claude {
                             {
                                 self.schedule.restore_durable(&self.cwd, session);
                             }
+                            let before = step.events.len();
                             self.restore_next_setting(&mut step)?;
+                            let ready = step.events.split_off(before);
                             self.metadata(&response["response"], &mut step);
                             self.fast_mode_metadata(&response["response"], &mut step);
                             if let Some(mode) =
@@ -899,6 +901,9 @@ impl Claude {
                             {
                                 self.permission_mode(mode, false, &mut step);
                             }
+                            // Whoever waits until the chat is ready goes by
+                            // the mode and the models it shows then.
+                            step.events.extend(ready);
                             self.status(self.activity.is_busy(), "Claude connected", &mut step);
                             self.context_usage_stale = true;
                             for key in [
