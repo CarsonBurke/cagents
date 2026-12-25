@@ -2766,7 +2766,8 @@ other tests, and each always finishes. Commits that compile meanwhile wait: GitH
 keeps only the newest queued run of each kind, so it tests everything that landed
 before it. A failure therefore belongs to one of the commits after the last run
 that passed. After a commit that doesn't compile, `Rust` has a run whose jobs were
-all skipped.
+all skipped. Running `Rust compile` again for a commit starts the tests only while
+that commit is `main`'s newest, so that no older one is judged after a newer one.
 
 For each lane `Rust compile` checks and lints every target, then the executable as a
 release selects it, which its verdict calls `shipped`. It links no executable and

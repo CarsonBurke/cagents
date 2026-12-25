@@ -307,6 +307,19 @@ class Reading(GitHub):
         self.answers = [[f"runs/{run['id']}", 200, {}, json.dumps(run)]]
         self.assertEqual(self.read()[0][RUST]["passed"], self.commits[4])
 
+    def test_a_commits_newest_run_says_how_it_stands(self):
+        # `Rust compile` failed for want of a runner, ran again and passed.
+        here = {"event": "workflow_run", "head_sha": self.commits[1], "display_title": f"Rust at {self.commits[1]}"}
+        for older in ("skipped", "cancelled", "failure"):
+            for newest_first in (True, False):
+                with self.subTest(older=older, newest_first=newest_first):
+                    self.runs = []
+                    self.run_at(1, older, **here)
+                    self.run_at(2, "success", **here)
+                    self.runs.sort(key=lambda run: run["run_number"], reverse=newest_first)
+                    self.read()
+                    self.assertEqual(github_runs.rust(self.state), {self.commits[1]: {"number": 2, "result": "success"}})
+
     def test_a_cancelled_replaced_or_foreign_run_says_nothing(self):
         self.run_at(1, "failure")
         self.job(1)

@@ -37,15 +37,16 @@ permissions:
 
 concurrency:
   # A started main run finishes, and GitHub replaces one that is only queued
-  # with the newest. Runs of main take turns by number in two groups, so that
-  # while one tests, what landed since already compiles. A dispatched run waits
-  # for, and replaces, no other, and neither does one that has nothing to test
-  # because its commit didn't compile.
+  # with the newest. Runs of main go by number in two groups, so that while one
+  # tests, what landed since can already compile. Any other run, dispatched or
+  # with nothing to test, waits for no other and replaces none; the job's `if`
+  # below has the same condition.
   group: >-
-    rust-${{ github.event.workflow_run.conclusion != 'success' && github.run_id
-    || (endsWith(github.run_number, '0') || endsWith(github.run_number, '2') || endsWith(github.run_number, '4')
-    || endsWith(github.run_number, '6') || endsWith(github.run_number, '8')) && 'main-even'
-    || 'main-odd' }}
+    rust-${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    && (github.event.workflow_run.run_attempt == 1 || github.event.workflow_run.head_sha == github.sha)
+    && ((endsWith(github.run_number, '0') || endsWith(github.run_number, '2') || endsWith(github.run_number, '4')
+    || endsWith(github.run_number, '6') || endsWith(github.run_number, '8')) && 'main-even' || 'main-odd')
+    || github.run_id }}
 
 env:
   RUSTUP_TOOLCHAIN: 1.93.0
@@ -60,7 +61,11 @@ jobs:
   lane:
     name: Rust ${{ matrix.lane }}
     runs-on: ubuntu-24.04
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    # `Rust compile` run again for a commit main has left behind would put that
+    # commit after newer ones, so it is tested again only while it is the newest.
+    if: >-
+      github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+      && (github.event.workflow_run.run_attempt == 1 || github.event.workflow_run.head_sha == github.sha)
     timeout-minutes: 60
     env:
       TESTED: ${{ github.event.workflow_run.head_sha || github.sha }}

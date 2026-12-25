@@ -212,6 +212,10 @@ class Requests(unittest.TestCase):
         self.add(["host"], "completed", "failure", did=("Check out",))
         self.assertEqual(self.request("7", "--lanes", "cli,ui,host")[0], "cli,ui,host")
 
+    def test_a_run_of_main_is_not_taken_for_one_at_the_commit_it_is_listed_at(self):
+        self.add(["ui", "host"], "completed", "success", event="workflow_run", branch="main")
+        self.assertEqual(self.request("7", "--lanes", "ui,host")[0], "ui,host")
+
     def test_a_request_replaces_only_its_own_branchs_older_ones_that_have_not_started(self):
         self.add(["ui"], sha=self.OLD)                           # replaced
         self.add(["ui"], sha=self.OLD, branch="fix/other")       # another branch's
@@ -753,6 +757,11 @@ class Verdicts(unittest.TestCase):
 KEEPING = ["Pack the build output for later runs", "Keep the build output"]
 
 
+# That a run tests main: a push's commit compiled, and none after it was tested yet.
+OF_MAIN = ("github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' "
+           "&& (github.event.workflow_run.run_attempt == 1 || github.event.workflow_run.head_sha == github.sha)")
+
+
 def steps(workflow=WORKFLOW):
     """The WORKFLOW's steps, by name: each one's text."""
     return dict(re.findall(r"^      - name: (.+)\n((?:(?!      - name: ).*\n)*)", workflow, re.MULTILINE))
@@ -789,11 +798,8 @@ class Workflow(unittest.TestCase):
     def test_main_is_tested_at_each_commit_that_compiled_and_no_other(self):
         self.assertIn("  workflow_run:\n    workflows:\n      - Rust compile\n    types:\n      - completed\n    branches:\n      - main\n", WORKFLOW)
         self.assertTrue(COMPILE_WORKFLOW.startswith("name: Rust compile\n"))
-        # A run that has nothing to test must not replace one that waits.
-        self.assertEqual(re.findall(r"^    if: (.+)$", WORKFLOW, re.MULTILINE),
-                         ["github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' "
-                          "&& github.event.workflow_run.event == 'push'"])
-        self.assertIn("rust-${{ github.event.workflow_run.conclusion != 'success' && github.run_id\n", WORKFLOW)
+        [condition] = re.findall(r"^    if: >-\n((?:      .+\n)+)", WORKFLOW, re.MULTILINE)
+        self.assertEqual(" ".join(condition.split()), f"github.event_name == 'workflow_dispatch' || {OF_MAIN}")
 
     def test_every_job_tests_the_commit_its_run_is_named_after(self):
         self.assertIn("      TESTED: ${{ github.event.workflow_run.head_sha || github.sha }}\n", WORKFLOW)
@@ -941,11 +947,11 @@ class Workflow(unittest.TestCase):
                       steps()["Decide whether the lane has to run"])
 
     def test_landings_made_while_main_is_tested_share_the_next_run(self):
-        # Two groups, so that one run of main compiles while the other tests.
+        # Two groups, so that one run of main compiles while the other tests. One
+        # that has nothing to test is in neither, and so replaces none that waits.
         group = " ".join(re.search(r"^  group: >-\n((?:    .*\n)+)", WORKFLOW, re.MULTILINE)[1].split())
         even = " || ".join(f"endsWith(github.run_number, '{digit}')" for digit in "02468")
-        self.assertEqual(group, "rust-${{ github.event.workflow_run.conclusion != 'success' && github.run_id "
-                                f"|| ({even}) && 'main-even' || 'main-odd' }}}}")
+        self.assertEqual(group, f"rust-${{{{ {OF_MAIN} && (({even}) && 'main-even' || 'main-odd') || github.run_id }}}}")
         self.assertNotIn("cancel-in-progress", WORKFLOW)
 
     def test_a_job_waits_only_for_a_runner(self):

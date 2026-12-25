@@ -504,9 +504,11 @@ def note_rust(repository, runs, noted):
         # says nothing.
         result = ("running" if run["status"] == "in_progress" else
                   {"success": "success", **dict.fromkeys(FAILED, "failure")}.get(run["conclusion"]))
-        if result:
+        # A commit has another run once `Rust compile` ran again there.
+        number = noted.get(run["head_sha"], {}).get("number", 0)
+        if result and run["run_number"] >= number:
             noted[run["head_sha"]] = {"number": run["run_number"], "result": result}
-        elif run["status"] == "completed":
+        elif run["status"] == "completed" and run["run_number"] == number:
             noted.pop(run["head_sha"], None)
     return dict(sorted(noted.items(), key=lambda item: item[1]["number"])[-RUST_KEPT:])
 

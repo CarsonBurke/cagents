@@ -235,6 +235,8 @@ class Requests:
         One that was refused, or found nothing to do, has not run."""
         found = {}
         for run in self.runs(head_sha=sha):
+            if run["event"] == "workflow_run":
+                continue  # Listed at main's newest commit, whichever it tests.
             for lane, job in self.jobs(run).items():
                 passed = {step["name"] for step in job.get("steps") or [] if step["conclusion"] == "success"}
                 ran = passed >= RUST_STEPS if job["conclusion"] == "success" else PLAN_STEP in passed
