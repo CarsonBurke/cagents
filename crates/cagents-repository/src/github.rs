@@ -2377,6 +2377,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 // host's quota, exactly as for a successful request.
                 let headers =
                     &output.stdout[..output.stdout.len() - graphql_body(&output.stdout).len()];
+                polling::observed(&repository.authority(), headers);
                 match polling::classify(&String::from_utf8_lossy(headers), polling::now()) {
                     Some(limit) => polling::failed(
                         &repository.authority(),
@@ -2426,6 +2427,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             {
                 let headers =
                     &output.stdout[..output.stdout.len() - graphql_body(&output.stdout).len()];
+                polling::observed(&authority, headers);
                 let headers = String::from_utf8_lossy(headers);
                 // Titles in the data can say anything; only errors and headers
                 // speak of a limit.

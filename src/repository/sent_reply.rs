@@ -152,7 +152,8 @@ impl ReviewAnswer {
             | Self::PullRequestPage(_)
             | Self::ReviewRequestPage(_)
             | Self::ReviewRequestHistoryPage(_)
-            | Self::MatchedRemote(_)) => answer,
+            | Self::MatchedRemote(_)
+            | Self::Picture(_)) => answer,
         }
     }
 }

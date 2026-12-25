@@ -123,6 +123,13 @@ const ROW_ICON_WIDTH: f32 = 20.0;
 /// screen in the focused window, through the host's shared GitHub pacing.
 const REVIEW_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
+/// When a review's read counts as hung. It fetches the pull request's commits
+/// as well as asking GitHub, which in a large repository or over a slow
+/// connection takes longer than [`crate::live_read::ABANDON_AFTER`]. Each
+/// command it runs ends itself after two minutes, so this only catches a read
+/// that never comes back.
+const REVIEW_LOAD_LIMIT: Duration = Duration::from_secs(5 * 60);
+
 /// How many lines a pull request title may wrap to before it is elided.
 const SUMMARY_TITLE_LINES: usize = 3;
 
@@ -139,11 +146,30 @@ pub struct ReviewTarget {
     pub pull_request: Arc<PullRequest>,
 }
 
+/// Why a file isn't marked while the viewer shows another, or an earlier
+/// version of it.
+const NOT_UNDER_REVIEW: &str =
+    "The diff on screen isn’t the one under review. Choose a file to go back to it.";
+
+/// What a notice that background reads leave in place is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Pressed {
+    /// Check out pull request, or Steward.
+    Control,
+    /// The viewed mark of this file.
+    Mark(RepoPath),
+    /// The viewed marks of several files.
+    Marks,
+}
+
 /// Whether a file's local viewed mark matches GitHub's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewedSync {
     /// This file's remote viewed state has not been fetched.
     Unknown,
+    /// GitHub's list of the pull request's files, read to its end, doesn't
+    /// have this one, so it can't be marked there.
+    Unlisted,
     /// GitHub agrees with the mark shown.
     Settled,
     /// A mutation is in flight. The mark shown is the one last asked for,
@@ -160,6 +186,14 @@ pub struct ReviewFile {
     pub entry: DiffEntry,
     pub viewed: bool,
     pub sync: ViewedSync,
+}
+
+impl ReviewFile {
+    /// Whether the file is still to be marked viewed, or may be once its mark
+    /// is read.
+    fn is_to_view(&self) -> bool {
+        !self.viewed && self.sync != ViewedSync::Unlisted
+    }
 }
 
 /// Everything one load produces, so a stale load can be dropped whole.
@@ -453,9 +487,9 @@ pub enum Effect {
     Steward(crate::steward_ui::Command),
     /// Put what the person wrote about it in an agent's chat.
     AskAgent(AgentAsk),
-    /// Say that viewed marks on a pull request the person has left were
-    /// refused.
-    MarksRefused(String),
+    /// Say that something the person asked for was refused, where nothing in
+    /// the review may show it.
+    Refused(String),
 }
 
 /// What a person has to say to an agent about a pull request.
@@ -896,7 +930,7 @@ pub struct State {
     load_generation: u64,
     last_refresh: Option<Instant>,
     /// Monotonic start instant of the in-flight review load, used to abandon
-    /// hung loads after [`crate::live_read::ABANDON_AFTER`].
+    /// hung loads after [`REVIEW_LOAD_LIMIT`].
     load_started: Option<Instant>,
     /// When the review on show was asked for, by the clock on the wall. What
     /// was pushed later may not be in it.
@@ -954,6 +988,9 @@ pub struct State {
     collapsed_directories: BTreeSet<RepoPath>,
     selected: Option<RepoPath>,
     notice: Option<String>,
+    /// What was pressed and why it failed, for as long as `notice` says so: a
+    /// read in the background doesn't answer it. Any other notice ends it.
+    kept_notice: Option<(Pressed, String)>,
     /// Why the last read of a loaded review failed. It stays, beside the
     /// review read earlier, until a read succeeds.
     read_error: Option<String>,
@@ -1099,7 +1136,7 @@ impl State {
             unknown_paths: self
                 .files
                 .iter()
-                .filter(|file| file.sync == ViewedSync::Unknown)
+                .filter(|file| matches!(file.sync, ViewedSync::Unknown | ViewedSync::Unlisted))
                 .map(|file| file.entry.path.clone())
                 .collect(),
             selected: self.selected.clone(),
@@ -1142,7 +1179,7 @@ impl State {
         snapshot.drafts_changed = draft_version.is_some();
         snapshot.drafts_version = draft_version.clone();
         if let Some(version) = &draft_version {
-            self.drafts_saving(version.clone());
+            self.drafts_saving(version.clone(), snapshot.drafts_basis.clone());
         }
         let order = self.next_cache_order();
         let generation = self.generation;
@@ -1256,6 +1293,7 @@ impl State {
             notice: None,
             read_error: None,
             notice_survives_load: None,
+            kept_notice: None,
             effects: Vec::new(),
             syntax_theme: crate::settings::SyntaxTheme::default(),
         }
@@ -1353,16 +1391,15 @@ impl State {
     }
 
     /// The exact next monotonic instant this pane needs a wake — either to
-    /// abandon a stuck in-flight read after [`crate::live_read::ABANDON_AFTER`],
-    /// or to run its next cadence/catch-up read once the host's GitHub budget
-    /// allows it. Returns `None` when nothing is scheduled (e.g. unbound
-    /// pane or active discussion mutation).
+    /// abandon a stuck in-flight read (after `REVIEW_LOAD_LIMIT` for a review,
+    /// [`crate::live_read::ABANDON_AFTER`] for the browser's lists), or to run
+    /// its next cadence/catch-up read once the host's GitHub budget allows it.
+    /// Returns `None` when nothing is scheduled (e.g. unbound pane or active
+    /// discussion mutation).
     pub fn next_refresh_at(&mut self, now: Instant, wall_now: u64) -> Option<Instant> {
         if let Some(target) = &self.target {
             if self.refreshing || self.load == LoadState::Loading {
-                return self
-                    .load_started
-                    .map(|at| at + crate::live_read::ABANDON_AFTER);
+                return self.load_started.map(|at| at + REVIEW_LOAD_LIMIT);
             }
             let rereading_hidden =
                 self.pages.error.is_none() && self.hidden_revalidation_origin().is_some();
@@ -1433,7 +1470,40 @@ impl State {
     }
 
     pub fn report_checkout_error(&mut self, error: String) {
-        self.notice = Some(format!("Could not prepare PR checkout. {error}"));
+        self.keep_notice(
+            Pressed::Control,
+            format!("Could not prepare PR checkout. {error}"),
+        );
+    }
+
+    /// Says why what was pressed failed, until the person dismisses it, reads
+    /// the review again or presses it again.
+    fn keep_notice(&mut self, pressed: Pressed, said: String) {
+        self.notice = Some(said.clone());
+        self.kept_notice = Some((pressed, said));
+    }
+
+    /// Clears a notice that a newer read of the review answers.
+    fn clear_answered_notice(&mut self) {
+        if self.notice.as_ref() != self.kept_notice.as_ref().map(|(_, said)| said) {
+            self.notice = None;
+        }
+    }
+
+    /// Clears why marking `path` failed, now that it is marked again.
+    fn clear_mark_notice(&mut self, path: &RepoPath) {
+        let Some((pressed, said)) = &self.kept_notice else {
+            return;
+        };
+        let again = match pressed {
+            Pressed::Control => false,
+            Pressed::Mark(marked) => marked == path,
+            Pressed::Marks => true,
+        };
+        if again && self.notice.as_ref() == Some(said) {
+            self.notice = None;
+            self.kept_notice = None;
+        }
     }
 
     pub fn target(&self) -> Option<&ReviewTarget> {
@@ -1556,9 +1626,8 @@ pub struct AppliedRepositoryEffects {
     pub steward: Option<crate::steward_ui::Command>,
     /// What the person wants to ask an agent, if anything (last wins).
     pub ask_agent: Option<AgentAsk>,
-    /// Which viewed marks were refused after the person left, if any (last
-    /// wins).
-    pub marks_refused: Option<String>,
+    /// What was refused that the review may not show, if anything (last wins).
+    pub refused: Option<String>,
 }
 
 impl State {
@@ -1586,7 +1655,7 @@ impl State {
             merge: None,
             steward: None,
             ask_agent: None,
-            marks_refused: None,
+            refused: None,
         };
         // Before the file an effect opens is shown, or not, for them.
         runtime.set_discussed_files(self.discussed_files());
@@ -1627,7 +1696,7 @@ impl State {
                 Effect::Merge(asked) => applied.merge = Some(asked),
                 Effect::Steward(command) => applied.steward = Some(command),
                 Effect::AskAgent(ask) => applied.ask_agent = Some(ask),
-                Effect::MarksRefused(said) => applied.marks_refused = Some(said),
+                Effect::Refused(said) => applied.refused = Some(said),
             }
         }
         applied
@@ -1662,16 +1731,84 @@ impl State {
     ) -> (ActionTask, AppliedRepositoryEffects) {
         // Back goes to another file or version than the one this would mark.
         let task = if matches!(action, Action::MarkViewedAndAdvance) && self.is_left_in(runtime) {
-            self.notice = Some(
-                "The diff on screen isn’t the one under review. Choose a file to go back to it."
-                    .into(),
-            );
+            self.notice = Some(NOT_UNDER_REVIEW.into());
             ActionTask::none()
         } else {
-            self.update(action)
+            match self.step_past_changes(action, runtime) {
+                Some(action) => self.update(action),
+                None => ActionTask::none(),
+            }
         };
         let applied = self.apply_repository_effects(card, runtime);
         (task, applied)
+    }
+
+    /// Turns a step past the changes of the file `runtime` shows into opening
+    /// the file beside it, at the change nearest to the one left. Any other
+    /// action stays as it is. `None` while a comment on the file is half
+    /// written, which going on would leave out of sight.
+    fn step_past_changes(
+        &mut self,
+        action: Action,
+        runtime: &mut crate::repository_widget::RepositoryRuntime,
+    ) -> Option<Action> {
+        use crate::repository_widget::DiffStart;
+
+        let (forward, start) = match action {
+            Action::NextChange => (true, DiffStart::FirstChange),
+            Action::PreviousChange => (false, DiffStart::LastChange),
+            action => return Some(action),
+        };
+        let Some(next) = self.file_past_changes(runtime, forward) else {
+            return Some(action);
+        };
+        if let Some(path) = self.written_on(runtime.selected_path()) {
+            let said = format!(
+                "You’re writing a comment on {path}. Send or cancel it before going on to another file."
+            );
+            self.effects.push(Effect::Refused(said));
+            return None;
+        }
+        self.close_unwritten_comment();
+        let path = self.files[next].entry.path.clone();
+        runtime.open_at(path.as_path().to_owned(), start);
+        Some(Action::SelectFile(path))
+    }
+
+    /// Whether the next change, or with `forward` false the one before, is in
+    /// another file than the one `runtime` shows.
+    pub fn goes_past_changes(
+        &self,
+        runtime: &crate::repository_widget::RepositoryRuntime,
+        forward: bool,
+    ) -> bool {
+        self.file_past_changes(runtime, forward).is_some()
+    }
+
+    /// The file the next change is in, or with `forward` false the one
+    /// before, once the file `runtime` shows has none left that way. `None` at
+    /// the list's ends, and while the selected file is still to be opened.
+    fn file_past_changes(
+        &self,
+        runtime: &crate::repository_widget::RepositoryRuntime,
+        forward: bool,
+    ) -> Option<usize> {
+        // A shell can show a file of its own beside an open review.
+        if self.selected.is_none()
+            || self.opening_waits
+            || !runtime.reviews_pull_request()
+            || !runtime.ends_changes(forward)
+            || runtime.blocks_navigation()
+        {
+            return None;
+        }
+        // Back may have gone to another file than the selected one.
+        let path = runtime.selected_path()?;
+        let shown = self
+            .files
+            .iter()
+            .position(|file| file.entry.path.as_path() == path)?;
+        self.file_beside(Some(shown), forward)
     }
 
     /// Whether `runtime` shows another file or version than the selected one,
@@ -1754,10 +1891,12 @@ impl State {
                 if generation == self.generation
                     && let Some(version) = &draft_version
                 {
-                    match &result {
-                        Ok(kept) => self.draft_version_saved(version, *kept),
-                        Err(_) => self.drafts_not_saved(version),
-                    }
+                    let answer = match &result {
+                        Ok(true) => discussion_ui::DraftSaved::Kept,
+                        Ok(false) => discussion_ui::DraftSaved::Overtaken,
+                        Err(_) => discussion_ui::DraftSaved::Failed,
+                    };
+                    self.draft_save_answered(version, answer);
                 }
                 if generation == self.generation && order == self.cache_order {
                     match result {
@@ -2009,7 +2148,7 @@ impl State {
             Action::CatchUp => {
                 let now = Instant::now();
                 let (abandoned_review, abandoned_list, abandoned_search) =
-                    self.abandon_stuck_reads(now);
+                    self.abandon_stuck_reads(now, crate::live_read::ABANDON_AFTER);
                 // Abandoning pre-sleep reads before marking catch-up lets wake
                 // or reconnect replace a hung pre-sleep read right away without
                 // leaving a spurious timeout banner visible while catching up.
@@ -2163,6 +2302,8 @@ impl State {
                 self.next_unviewed();
                 if self.files.iter().all(|file| file.viewed) {
                     self.notice = Some("Every file is viewed.".into());
+                } else if !self.files.iter().any(ReviewFile::is_to_view) {
+                    self.notice = Some("Every file GitHub lists is viewed.".into());
                 }
                 task
             }
@@ -2182,12 +2323,12 @@ impl State {
             } => {
                 if sending != self.viewed.id() {
                     if shortfall.refused > 0 {
-                        self.refused_after_leaving(number, &shortfall.summary(total));
+                        self.refused_since(number, Pressed::Marks, shortfall.summary(total));
                     }
-                } else if !shortfall.is_empty() {
+                } else {
                     // One summary for the whole operation, replacing the
                     // notices of its batches.
-                    self.notice = Some(shortfall.summary(total));
+                    self.report_shortfall(&shortfall, total);
                 }
                 ActionTask::none()
             }
@@ -2202,6 +2343,7 @@ impl State {
                         (&self.target, &self.context, &self.range)
                     && context.head_oid == range.head.as_str()
                 {
+                    self.notice = None;
                     self.effects.push(Effect::Checkout(CheckoutTarget {
                         repository: target.worktree.clone(),
                         number: target.pull_request.number,
@@ -2759,6 +2901,7 @@ impl State {
             self.effects.push(Effect::CloseFile);
         }
         self.notice = None;
+        self.kept_notice = None;
         self.read_error = None;
     }
 
@@ -2766,16 +2909,17 @@ impl State {
         self.refresh_mode(true)
     }
 
-    /// Abandons any in-flight browser or review read that has hung past
-    /// [`crate::live_read::ABANDON_AFTER`] so Try again re-enables and later
-    /// cadence ticks can recover. Returns `(review, list, search)` flags for
-    /// which reads were abandoned.
-    fn abandon_stuck_reads(&mut self, now: Instant) -> (bool, bool, bool) {
+    /// Abandons an in-flight browser read that has hung past
+    /// [`crate::live_read::ABANDON_AFTER`], or a review read past
+    /// `review_limit`, so Try again re-enables and later cadence ticks can
+    /// recover. Returns `(review, list, search)` flags for which reads were
+    /// abandoned.
+    fn abandon_stuck_reads(&mut self, now: Instant, review_limit: Duration) -> (bool, bool, bool) {
         if self.target.is_some() {
             if (self.refreshing || self.load == LoadState::Loading)
-                && self.load_started.is_some_and(|at| {
-                    now.saturating_duration_since(at) >= crate::live_read::ABANDON_AFTER
-                })
+                && self
+                    .load_started
+                    .is_some_and(|at| now.saturating_duration_since(at) >= review_limit)
             {
                 self.cancellation.cancel();
                 self.cancellation = CancellationToken::new();
@@ -2805,7 +2949,7 @@ impl State {
     }
 
     fn refresh_if_due(&mut self, now: Instant) -> ActionTask {
-        let _ = self.abandon_stuck_reads(now);
+        let _ = self.abandon_stuck_reads(now, REVIEW_LOAD_LIMIT);
         if self.target.is_none()
             && self.source.as_ref().is_some_and(|source| {
                 self.api
@@ -2854,18 +2998,18 @@ impl State {
                 }))
     }
 
-    /// Reads the review again behind a notice saying it changed, so the
-    /// change itself answers the notice, which stays through that read. A
-    /// read already under way does instead.
+    /// Reads the review again after a press, behind a notice saying it
+    /// changed, so the change itself answers the notice, which stays through
+    /// that read. A read already under way does instead.
     fn reload_keeping_notice(&mut self) -> ActionTask {
         let task = if self.refreshing || self.load == LoadState::Loading {
             ActionTask::none()
         } else if self.load == LoadState::Ready
             && !self.discussion_is_busy()
-            && self.target.as_ref().is_some_and(|target| {
-                self.api
-                    .polling_ready(&target.repository.authority(), false)
-            })
+            && self
+                .target
+                .as_ref()
+                .is_some_and(|target| self.api.polling_ready(&target.repository.authority(), true))
         {
             self.refreshing = true;
             self.start_load()
@@ -2895,6 +3039,8 @@ impl State {
             }
             match (&mut self.load, notice) {
                 (LoadState::Failed(message), Some(notice)) => *message = notice,
+                // Nothing was read that would answer what is said.
+                (_, None) if !manual => {}
                 (_, notice) => self.notice = notice,
             }
             return ActionTask::none();
@@ -2905,7 +3051,11 @@ impl State {
             LoadState::Ready => self.refreshing = true,
             LoadState::Idle => return ActionTask::none(),
         }
-        self.notice = None;
+        if manual {
+            self.notice = None;
+        } else {
+            self.clear_answered_notice();
+        }
         self.start_load()
     }
 
@@ -2964,7 +3114,7 @@ impl State {
         self.cache_loading = false;
         self.cached_viewer = None;
         if self.notice_survives_load.take() != Some(self.load_generation) {
-            self.notice = None;
+            self.clear_answered_notice();
         }
         self.read_error = None;
         let entries_changed = self
@@ -2989,8 +3139,16 @@ impl State {
                 || previous.base_oid != loaded.context.base_oid
                 || previous.viewer != loaded.context.viewer
         });
-        if authority_changed {
-            self.keep_viewed_of(&loaded.context);
+        // The base branch moving on by itself leaves the files, their marks
+        // and the pages these came from as they were.
+        let revision = viewed::Revision::of(&loaded.context, &loaded.range);
+        let revision_changed = self
+            .context
+            .as_ref()
+            .zip(self.range.as_ref())
+            .is_none_or(|(context, range)| viewed::Revision::of(context, range) != revision);
+        if revision_changed {
+            self.keep_viewed_of(revision);
             self.pages = file_pages::Pages {
                 cursor: loaded.next_file_cursor.clone(),
                 offset: self.pages.offset,
@@ -3046,7 +3204,7 @@ impl State {
                 file.sync = ViewedSync::Pending;
             } else if let Some(answered) = self.viewed_after_load.get(&file.entry.path) {
                 (file.viewed, file.sync) = *answered;
-            } else if !authority_changed
+            } else if !revision_changed
                 && let Some((viewed, sync)) = previous.get(&file.entry.path)
                 && (*sync == ViewedSync::Pending || file.sync == ViewedSync::Unknown)
             {
@@ -3093,7 +3251,7 @@ impl State {
         self.invalidate_stale_existing_checkout();
         self.load = LoadState::Ready;
         self.land();
-        if self.files_truncated {
+        if self.files_truncated && self.notice.is_none() {
             self.notice = Some(
                 "GitHub listed only part of this pull request; viewed marks past that point are not shown."
                     .into(),
@@ -3147,12 +3305,12 @@ impl State {
     /// Selects the first file not viewed yet, from the one at `start` in the
     /// displayed ordering, collapsed folders included, and around once. Where
     /// it depends on marks not read yet it asks for those instead. False when
-    /// every file is viewed.
+    /// every file that can be is viewed.
     fn select_unviewed(&mut self, start: usize, select: fn(&mut Self, RepoPath)) -> bool {
         let files: Vec<usize> = self.rows.iter().filter_map(|row| row.file).collect();
         let next = (0..files.len())
             .map(|offset| files[(start + offset) % files.len()])
-            .find(|index| !self.files[*index].viewed);
+            .find(|index| self.files[*index].is_to_view());
         let Some(index) = next else {
             self.pages.seek_unviewed = false;
             self.pages.wanted = None;
@@ -3205,6 +3363,9 @@ impl State {
         self.pages.wanted = None;
         self.landing = None;
         self.selected = Some(path);
+        if self.notice.as_deref() == Some(NOT_UNDER_REVIEW) {
+            self.notice = None;
+        }
         self.reveal_selected_file();
         self.cache_dirty = true;
         Some(index)
@@ -3260,17 +3421,33 @@ impl State {
         if direction < 0 && self.shows_description() {
             return;
         }
-        let files: Vec<usize> = self.rows.iter().filter_map(|row| row.file).collect();
-        if files.is_empty() {
+        if self.files.is_empty() {
             return;
         }
         let current = self
             .selected
             .as_ref()
-            .and_then(|path| self.file_index(path))
-            .and_then(|index| files.iter().position(|file| *file == index));
+            .and_then(|path| self.file_index(path));
+        let Some(index) = self.file_beside(current, direction > 0) else {
+            if direction < 0 && self.description.is_some() {
+                self.leave_file();
+            }
+            return;
+        };
+        if self.selected.as_ref() == Some(&self.files[index].entry.path) {
+            return;
+        }
+        self.select_file(self.files[index].entry.path.clone());
+    }
+
+    /// The file after `current` in the tree, or with `forward` false the one
+    /// before, past the viewed ones while those are hidden. With no `current`,
+    /// the first or the last.
+    fn file_beside(&self, current: Option<usize>, forward: bool) -> Option<usize> {
+        let files: Vec<usize> = self.rows.iter().filter_map(|row| row.file).collect();
+        let current = current.and_then(|current| files.iter().position(|index| *index == current));
         let visible = |index: &&usize| !self.hide_viewed || !self.files[**index].viewed;
-        let next = if direction > 0 {
+        let next = if forward {
             files
                 .iter()
                 .skip(current.map_or(0, |position| position + 1))
@@ -3281,16 +3458,7 @@ impl State {
                 .rev()
                 .find(visible)
         };
-        let Some(&index) = next else {
-            if direction < 0 && self.description.is_some() {
-                self.leave_file();
-            }
-            return;
-        };
-        if self.selected.as_ref() == Some(&self.files[index].entry.path) {
-            return;
-        }
-        self.select_file(self.files[index].entry.path.clone());
+        next.copied()
     }
 
     /// The header row: which pull request is under review and the controls
@@ -3703,7 +3871,7 @@ impl State {
             icon_button(Icon::ChevronRight, "Next unviewed file")
                 .chord(chords.next_unviewed.clone())
                 .on_press_maybe(
-                    (!modal_open && self.files.iter().any(|file| !file.viewed))
+                    (!modal_open && self.files.iter().any(ReviewFile::is_to_view))
                         .then_some(Action::NextUnviewed),
                 )
                 .into(),
@@ -3719,11 +3887,8 @@ impl State {
         ])
         .align_y(Alignment::Center)
         .padding([0.0, space::M]);
-        let unknown = self
-            .files
-            .iter()
-            .filter(|file| file.sync == ViewedSync::Unknown)
-            .count();
+        let count = |sync: ViewedSync| self.files.iter().filter(|file| file.sync == sync).count();
+        let unknown = count(ViewedSync::Unknown);
         // Keep the scrollable in a stable child slot when pagination finishes
         // or fails. Moving it within the column discards its scroll state.
         let mut status = Vec::new();
@@ -3732,6 +3897,18 @@ impl State {
         }
         if unknown > 0 {
             status.push(design::caption(format!("{unknown} viewed states not loaded")).into());
+        }
+        match count(ViewedSync::Unlisted) {
+            0 => {}
+            1 => status.push(
+                design::caption("GitHub doesn’t list 1 file, so it can’t be marked viewed").into(),
+            ),
+            unlisted => status.push(
+                design::caption(format!(
+                    "GitHub doesn’t list {unlisted} files, so they can’t be marked viewed"
+                ))
+                .into(),
+            ),
         }
         if let Some(error) = &self.pages.error {
             status.push(design::caption(error).into());
@@ -3774,13 +3951,13 @@ impl State {
         }
     }
 
-    fn displayed_file_rows(&self, tallies: &[(usize, usize, usize)]) -> Vec<usize> {
+    fn displayed_file_rows(&self, tallies: &[Tally]) -> Vec<usize> {
         visible_review_rows(&self.rows, &self.collapsed_directories)
             .filter(|(index, row)| {
                 !self.hide_viewed
                     || match row.file {
                         Some(file) => !self.files[file].viewed,
-                        None => tallies[*index].0 != tallies[*index].1,
+                        None => tallies[*index].viewed != tallies[*index].total,
                     }
             })
             .map(|(index, _)| index)
@@ -3822,10 +3999,7 @@ impl State {
                     modal_open,
                     toggle_viewed,
                 ),
-                None => {
-                    let (viewed, total, unknown) = tallies[index];
-                    self.directory_row(row, viewed, total, unknown, modal_open)
-                }
+                None => self.directory_row(row, tallies[index], modal_open),
             };
             rows.push(crate::sticky_tree::Row {
                 depth: row.depth,
@@ -3945,14 +4119,15 @@ impl State {
                 .into(),
             );
         }
-        let loaded = file.sync != ViewedSync::Unknown;
+        let known = !matches!(file.sync, ViewedSync::Unknown | ViewedSync::Unlisted);
         trailing.push(viewed_control(
             &row.path,
-            loaded.then(|| file.viewed.into()),
-            match (loaded, file.viewed) {
-                (false, _) => "Viewed state not loaded",
-                (true, false) => "Mark viewed",
-                (true, true) => "Mark not viewed",
+            known.then(|| file.viewed.into()),
+            match (file.sync, file.viewed) {
+                (ViewedSync::Unknown, _) => "Viewed state not loaded",
+                (ViewedSync::Unlisted, _) => viewed::UNLISTED,
+                (_, false) => "Mark viewed",
+                (_, true) => "Mark not viewed",
             },
             // The shortcut marks the file the review shows.
             toggle_viewed.filter(|_| selected),
@@ -4006,12 +4181,13 @@ impl State {
     fn directory_row<'a>(
         &'a self,
         row: &'a Row,
-        viewed: usize,
-        total: usize,
-        unknown: usize,
+        tally: Tally,
         modal_open: bool,
     ) -> Element<'a, Action> {
-        let state = (unknown == 0).then(|| CheckState::of(viewed, total));
+        // The files GitHub lists are the ones the folder's mark is for.
+        let total = tally.total - tally.unlisted;
+        let markable = tally.unknown == 0 && total > 0;
+        let state = markable.then(|| CheckState::of(tally.viewed, total));
         let all_viewed = state == Some(CheckState::Checked);
         let collapsed = is_folded(&self.collapsed_directories, &row.path, &row.innermost);
         let content = widget::row::with_children(vec![
@@ -4054,7 +4230,7 @@ impl State {
                     "Mark folder viewed"
                 },
                 None,
-                (self.context.is_some() && !modal_open && total > 0 && unknown == 0).then(|| {
+                (self.context.is_some() && !modal_open && markable).then(|| {
                     self.fenced(Action::SetDirectoryViewed {
                         directory: row.path.clone(),
                         viewed: !all_viewed,
@@ -4976,12 +5152,22 @@ fn change_text_style(kind: &ChangeKind) -> fn(&cosmic::Theme) -> iced::widget::t
     }
 }
 
-/// Per row, `(viewed, total)` files beneath a directory; `(0, 0)` for files.
+/// How many files are beneath a directory, and how many of them are viewed,
+/// have a mark not read yet, or can't be marked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Tally {
+    viewed: usize,
+    total: usize,
+    unknown: usize,
+    unlisted: usize,
+}
+
+/// Per row, the files beneath a directory; none for files.
 ///
 /// One pass with a stack of open directories, so a tree of hundreds of files
 /// costs hundreds of steps per frame rather than directories times files.
-fn directory_tallies(rows: &[Row], files: &[ReviewFile]) -> Vec<(usize, usize, usize)> {
-    let mut tallies = vec![(0usize, 0usize, 0usize); rows.len()];
+fn directory_tallies(rows: &[Row], files: &[ReviewFile]) -> Vec<Tally> {
+    let mut tallies = vec![Tally::default(); rows.len()];
     let mut open: Vec<(usize, usize)> = Vec::new();
     for (index, row) in rows.iter().enumerate() {
         while open.last().is_some_and(|(_, depth)| *depth >= row.depth) {
@@ -4989,12 +5175,13 @@ fn directory_tallies(rows: &[Row], files: &[ReviewFile]) -> Vec<(usize, usize, u
         }
         match row.file {
             Some(file) => {
-                let viewed = usize::from(files[file].viewed);
+                let file = &files[file];
                 for (directory, _) in &open {
                     let tally = &mut tallies[*directory];
-                    tally.0 += viewed;
-                    tally.1 += 1;
-                    tally.2 += usize::from(files[file].sync == ViewedSync::Unknown);
+                    tally.viewed += usize::from(file.viewed);
+                    tally.total += 1;
+                    tally.unknown += usize::from(file.sync == ViewedSync::Unknown);
+                    tally.unlisted += usize::from(file.sync == ViewedSync::Unlisted);
                 }
             }
             None => open.push((index, row.depth)),
@@ -5671,6 +5858,11 @@ pub mod test_support {
 
     pub fn pull_request(number: u64) -> PullRequest {
         crate::github::fixture_pull_request(number)
+    }
+
+    /// What the review's notice says.
+    pub fn notice_text(state: &State) -> Option<&str> {
+        state.notice.as_deref()
     }
 
     /// Lists these pull requests, as if GitHub had just answered.

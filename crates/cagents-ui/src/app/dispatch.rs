@@ -78,9 +78,7 @@ impl Cagents {
         }
         if crate::device::is_remote() {
             match &message {
-                Message::GitUi(_) | Message::ProjectUi(project_ui::Action::AvatarLoaded { .. }) => {
-                    return ControlFlow::Break(Task::none());
-                }
+                Message::GitUi(_) => return ControlFlow::Break(Task::none()),
                 Message::ProjectUi(action) if project_ui::runs_in_device_window(action) => {}
                 Message::OpenRepository => {
                     self.chat_ui.awaiting_folder = None;
@@ -719,7 +717,7 @@ impl Cagents {
                 let task = self.repository_loaded(open_cards, project_id, generation, result);
                 self.remember_worktree_branches(project_id);
                 // A strip whose project's rows were still loading waits for them.
-                let followed = self.adopt_strip_cards_and_follow();
+                let followed = self.unasked(Self::adopt_strip_cards_and_follow);
                 match task {
                     std::ops::ControlFlow::Break(task) => {
                         return Task::batch([task, followed]);

@@ -134,11 +134,18 @@ impl Cagents {
         if self.pane_close_owned(card) {
             return Task::none();
         }
-        if !matches!(self.cards.get(&card), Some(CardRuntime::PullRequests(pane))
-            if pane.project(&self.sidebar_model) == Some(project)
-                && pane.review.selection_generation() == generation
-                && pane.review.checkout_target_is_current(&target))
+        let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
+            return Task::none();
+        };
+        if pane.project(&self.sidebar_model) != Some(project)
+            || pane.review.selection_generation() != generation
         {
+            return Task::none();
+        }
+        if !pane.review.checkout_target_is_current(&target) {
+            pane.review.report_checkout_error(
+                "The pull request changed while it was being prepared. Check it out again.".into(),
+            );
             return Task::none();
         }
         if self.window_exit.update_prepared {
@@ -274,6 +281,13 @@ mod tests {
             result: Err("the fixture preparation ended".into()),
         };
 
+        let notice = |app: &Cagents| match app.cards.get(&card) {
+            Some(CardRuntime::PullRequests(pane)) => {
+                test_support::notice_text(&pane.review).map(str::to_owned)
+            }
+            _ => panic!("review pane"),
+        };
+
         let first_generation = review(&mut app, 1);
         drop(app.update(checkout()));
         let first = app.preparing_pr_checkouts[&card];
@@ -286,6 +300,7 @@ mod tests {
         assert_eq!(app.preparing_pr_checkouts[&card], first);
         drop(app.update(finished(first, first_generation, 1)));
         assert!(!app.notices.has(NoticeKey::PrCheckout(card)));
+        assert_eq!(notice(&app), None, "it was for the review left behind");
 
         drop(app.update(checkout()));
         let second = app.preparing_pr_checkouts[&card];
@@ -297,6 +312,13 @@ mod tests {
         drop(app.update(finished(second, second_generation, 2)));
         assert!(!app.preparing_pr_checkouts.contains_key(&card));
         assert!(!app.notices.has(NoticeKey::PrCheckout(card)));
+        // What was prepared is no longer what this review is of.
+        assert_eq!(
+            notice(&app).as_deref(),
+            Some(
+                "Could not prepare PR checkout. The pull request changed while it was being prepared. Check it out again."
+            )
+        );
     }
 
     /// Preparing shows as work under way until it ends, however it ends:
