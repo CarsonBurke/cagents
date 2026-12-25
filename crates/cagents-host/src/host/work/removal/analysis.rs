@@ -1092,7 +1092,7 @@ fn analyze_with(
         return Ok(blocked(path, Blocker::Operation(operation)));
     }
     // Not a `Blocker`, which an app from before it couldn't read.
-    if !matches!(merge_autostash(&admin), Ok(None)) {
+    if merge_autostash(&admin)?.is_some() {
         return Err(ContentError::SetAside);
     }
     // Per-worktree refs live in the admin directory removal deletes.

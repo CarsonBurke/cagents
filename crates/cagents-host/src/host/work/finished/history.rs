@@ -8,6 +8,7 @@ use std::{
     collections::BTreeSet,
     ffi::OsString,
     fs, io,
+    os::unix::fs::FileTypeExt,
     path::{Path, PathBuf},
 };
 
@@ -142,21 +143,36 @@ pub(super) fn ensure_held(path: &Path, cancellation: &CancellationToken) -> Resu
     ))
 }
 
+/// Whether `name` is a part of the index that `core.splitIndex` keeps apart.
+/// Git reads it with the index, and fails without it.
+fn is_shared_index(name: &Path) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix("sharedindex."))
+        .is_some_and(|hash| id(hash.as_bytes()).is_some())
+}
+
 /// Something in `folder` of the Git directory `private` that isn't [`KNOWN`],
-/// by its path in there. Git leaves empty folders behind for refs and logs.
+/// by its path in there. Git leaves empty folders behind for refs and logs, and
+/// for `core.fsmonitor`, whose process listens on a socket.
 fn unknown_in(private: &Path, folder: &Path) -> io::Result<Option<PathBuf>> {
     for entry in fs::read_dir(private.join(folder))? {
         let entry = entry?;
         let kind = entry.file_type()?;
         let name = folder.join(entry.file_name());
         let unknown = if kind.is_dir()
-            && ["info", "logs", "refs"]
+            && ["fsmonitor--daemon", "info", "logs", "refs"]
                 .iter()
                 .any(|known| name.starts_with(known))
         {
             unknown_in(private, &name)?
         } else {
-            let known = kind.is_file() && KNOWN.iter().any(|known| name == Path::new(known));
+            let known = if kind.is_socket() {
+                name == Path::new("fsmonitor--daemon.ipc")
+            } else {
+                kind.is_file()
+                    && (is_shared_index(&name)
+                        || KNOWN.iter().any(|known| name == Path::new(known)))
+            };
             (!known).then_some(name)
         };
         if unknown.is_some() {

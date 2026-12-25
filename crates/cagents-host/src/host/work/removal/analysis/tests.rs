@@ -831,6 +831,19 @@ fn changes_that_a_merge_set_aside_block_until_they_are_in_the_stash() {
         "only here"
     );
     inspected().unwrap();
+
+    // That command does nothing about a damaged file, so another way is told.
+    let file = fixture.admin().join("MERGE_AUTOSTASH");
+    for damaged in ["", "damaged\n"] {
+        std::fs::write(&file, damaged).unwrap();
+        git(&fixture.worktree, &["merge", "--quit"]);
+        let error = inspected().unwrap_err().to_string();
+        assert!(error.contains("delete the file"), "{error}");
+        assert!(error.contains(file.to_str().unwrap()), "{error}");
+        assert!(!error.contains("merge --quit"), "{error}");
+        std::fs::remove_file(&file).unwrap();
+        inspected().unwrap();
+    }
 }
 
 #[test]

@@ -181,6 +181,51 @@ fn a_file_nobody_knows_in_its_git_directory_keeps_the_worktree() {
 }
 
 #[test]
+fn a_split_index_and_a_file_monitor_keep_no_worktree_but_what_looks_like_them_does() {
+    let fixture = Fixture::new();
+    git(&fixture.repository, &["config", "core.splitIndex", "true"]);
+    fs::write(fixture.worktree.join("file"), "content\n").unwrap();
+    git(&fixture.worktree, &["add", "file"]);
+    git(&fixture.worktree, &["update-index", "--split-index"]);
+    fixture.commit("a file");
+    let shared = fs::read_dir(&fixture.private)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .find(|name| name.starts_with("sharedindex."))
+        .unwrap();
+    // Bound where its path is short enough for any system.
+    let short = fixture.repository.with_file_name("s");
+    let _listener = std::os::unix::net::UnixListener::bind(&short).unwrap();
+    let socket = fixture.private.join("fsmonitor--daemon.ipc");
+    fs::rename(&short, &socket).unwrap();
+    let cookies = fixture.private.join("fsmonitor--daemon/cookies");
+    fs::create_dir_all(&cookies).unwrap();
+    assert_eq!(fixture.held(), Ok(()));
+
+    for name in [
+        "sharedindex.bak",
+        "sharedindex.",
+        &shared[..shared.len() - 1],
+        &format!("{shared}.bak"),
+        &format!("info/{shared}"),
+        "fsmonitor--daemon/notes.md",
+        "fsmonitor--daemon/cookies/notes.md",
+    ] {
+        let file = fixture.private.join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "").unwrap();
+        fixture.stays(&format!("{name} in Git's directory for it"));
+        fs::remove_file(file).unwrap();
+        assert_eq!(fixture.held(), Ok(()), "{name}");
+    }
+    fs::rename(&socket, fixture.private.join("other.ipc")).unwrap();
+    fixture.stays("other.ipc in Git's directory for it");
+    fs::remove_file(fixture.private.join("other.ipc")).unwrap();
+    fs::write(&socket, "a person's\n").unwrap();
+    fixture.stays("fsmonitor--daemon.ipc in Git's directory for it");
+}
+
+#[test]
 fn a_setting_or_an_operation_of_its_own_keeps_the_worktree() {
     let fixture = Fixture::new();
     let settings = fixture.private.join("config.worktree");
