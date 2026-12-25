@@ -817,9 +817,10 @@ pub(in crate::host) struct PendingRetainedSend {
 }
 
 /// Removes the launch that `claim` reserved for `agent` in an earlier daemon,
-/// given as its row's ID and source, where nothing of it exists: no helper on
-/// disk or on its way back, and no ownership of one. Returns whether it did;
-/// otherwise nothing has changed.
+/// given as its row's ID and source, where nothing of it still lives: no live
+/// or unproved helper on disk or on its way back, and no ownership of one
+/// except pending rows whose uninstalled helpers were proved gone. Returns
+/// whether it did; otherwise nothing has changed.
 fn forget_unstarted_launch(
     tx: &Transaction<'_>,
     agent: AgentId,
@@ -841,16 +842,43 @@ fn forget_unstarted_launch(
     if launch_source.id() != launch_sid || launch_source.proof().as_ref() != Some(&claim.proof()) {
         return Ok(false);
     }
-    let has_ownership: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM native_actor_ownerships
-             WHERE allocation = ?1 OR allocation IS NULL)",
-            [launch_sid.to_string()],
-            |row| row.get(0),
+    let ownership_rows: Vec<(String, Option<String>, String, bool)> = tx
+        .prepare(
+            "SELECT o.actor, o.allocation, o.ownership,
+                    EXISTS(SELECT 1 FROM native_actor_cursors c WHERE c.actor = o.actor)
+                    OR EXISTS(SELECT 1 FROM native_actor_retirements r WHERE r.actor = o.actor)
+                    OR EXISTS(SELECT 1 FROM console_relaunches l WHERE l.actor = o.actor)
+             FROM native_actor_ownerships o
+             WHERE o.allocation = ?1 OR o.allocation IS NULL",
         )
+        .map_err(|error| error.to_string())?
+        .query_map([launch_sid.to_string()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, bool>(3)?,
+            ))
+        })
+        .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
         .map_err(|error| error.to_string())?;
-    if has_ownership {
-        return Ok(false);
+    let mut forgotten_actors = Vec::with_capacity(ownership_rows.len());
+    for (actor_raw, allocation, ownership_raw, has_durable_history) in ownership_rows {
+        if allocation.is_none() || has_durable_history {
+            return Ok(false);
+        }
+        let Ok(owned) = decode::<super::NativeActorOwnership>(&ownership_raw) else {
+            return Ok(false);
+        };
+        if !owned.is_pending()
+            || owned.actor().to_string() != actor_raw
+            || owned.source().id != launch_sid
+            || owned.source().proof.as_ref() != Some(&claim.proof())
+            || !retained.abandoned_pending_actors.contains(&owned.actor())
+        {
+            return Ok(false);
+        }
+        forgotten_actors.push(actor_raw);
     }
     // Check authority BEFORE mutating: retire only an authority row carrying
     // the dead daemon's exact prior proof (preserving `session_lineages`), and
@@ -867,6 +895,20 @@ fn forget_unstarted_launch(
         let authority_source: HostedSession = decode(authority_raw)?;
         if authority_source.proof().as_ref() != Some(&claim.proof()) {
             return Ok(false);
+        }
+    }
+    for actor_raw in &forgotten_actors {
+        let removed = tx
+            .execute(
+                "DELETE FROM native_actor_ownerships WHERE actor = ?1
+                 AND NOT EXISTS(SELECT 1 FROM native_actor_cursors WHERE actor = ?1)
+                 AND NOT EXISTS(SELECT 1 FROM native_actor_retirements WHERE actor = ?1)
+                 AND NOT EXISTS(SELECT 1 FROM console_relaunches WHERE actor = ?1)",
+                [actor_raw],
+            )
+            .map_err(|error| error.to_string())?;
+        if removed != 1 {
+            return Err("A durable outcome still needs its exact actor census entry".into());
         }
     }
     tx.execute(
@@ -1596,6 +1638,137 @@ impl Registry {
         self.commit_without_sync(|tx| {
             Self::adopt_authenticated_agent_session_in(tx, retained, &successor, None)
         })
+    }
+
+    /// Read-only preflight matching [`Self::adopt_and_register_native_actor`]
+    /// so lineage, retired-agent, and console refusals fail before a new
+    /// helper commits installation and becomes detached from startup rollback.
+    pub(in crate::host) fn preflight_adopt_native_actor(
+        &self,
+        retained: &[HostedSession],
+        release_console: bool,
+        replacement: Option<&super::console_relaunch::ConsoleRelaunch>,
+        source: &crate::chat::Session,
+    ) -> Result<(), String> {
+        use crate::agent_execution::{same_chat_process, same_terminal_process};
+        let successor = HostedSession::Chat(source.clone());
+        if retained.is_empty() || retained.iter().any(|entry| entry.id() != successor.id()) {
+            return Err("Agent adoption requires exact same-session holder lineage".into());
+        }
+        if let Some(intent) = replacement {
+            super::console_relaunch::require_current(&self.db, intent)?;
+            if source.id != intent.source.id
+                || !source
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|terminal| intent.recognizes_target(terminal))
+                || intent.replacement_holder.is_none()
+            {
+                return Err(
+                    "The acknowledged console does not match its replacement intent".into(),
+                );
+            }
+        }
+        let authority: Option<String> = self
+            .db
+            .query_row(
+                "SELECT source FROM agent_authorities WHERE session_id = ?1",
+                [source.id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let recognizes = |stored: &HostedSession| {
+            same_authenticated_session(&successor, stored)
+                || retained
+                    .iter()
+                    .any(|expected| same_authenticated_session(expected, stored))
+        };
+        if let Some(authority) = &authority
+            && !recognizes(&decode::<HostedSession>(authority)?)
+        {
+            return Err("The issuing capability belongs to another session lineage".into());
+        }
+        let row: Option<String> = self
+            .db
+            .query_row(
+                "SELECT record FROM agents WHERE session_id = ?1 OR id = (SELECT agent FROM agent_launches WHERE session_id = ?1)",
+                [source.id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        if replacement.is_some() && row.is_none() {
+            return Err("The console replacement's agent binding disappeared".into());
+        }
+        if let Some(row) = row {
+            let agent: Agent = decode(&row)?;
+            if !is_live_agent(&self.db, agent.id)? {
+                return Err("A retired agent cannot regain process authority".into());
+            }
+            if replacement.is_some_and(|intent| {
+                agent.id != intent.agent || agent.console.as_ref() != Some(&intent.console)
+            }) {
+                return Err("The agent's console changed during its replacement".into());
+            }
+            if let Some(bound) = &agent.session {
+                let mut console_released = false;
+                if release_console
+                    && replacement.is_none()
+                    && let (Some(console), HostedSession::Chat(bound_chat)) =
+                        (&agent.console, bound)
+                {
+                    let issued = || {
+                        retained.iter().filter_map(|entry| match entry {
+                            HostedSession::Chat(chat) => Some(chat),
+                            HostedSession::Terminal(_) => None,
+                        })
+                    };
+                    let gave_up = source.terminal.is_none()
+                        && crate::agent_execution::console_agent(&console.launch) == Some(agent.id)
+                        && issued().any(|entry| same_chat_process(entry, bound_chat))
+                        && issued()
+                            .filter_map(|entry| entry.terminal.as_deref())
+                            .any(|had| same_terminal_process(had, console));
+                    if gave_up
+                        && super::console_relaunch::agent_console_relaunch_in(&self.db, agent.id)?
+                            .is_none()
+                    {
+                        console_released = true;
+                    }
+                }
+                if !console_released {
+                    if !recognizes(bound) {
+                        return Err("The durable agent belongs to another session lineage".into());
+                    }
+                    if let Some(console) = &agent.console {
+                        source
+                            .terminal
+                            .as_deref()
+                            .filter(|terminal| {
+                                terminal.id == console.id
+                                    && (terminal.launch == console.launch || replacement.is_some())
+                            })
+                            .ok_or(
+                                "The retained console does not match the durable provider pair",
+                            )?;
+                    }
+                }
+            } else {
+                let pending: String = self
+                    .db
+                    .query_row(
+                        "SELECT source FROM agent_launches WHERE agent = ?1",
+                        [agent.id.to_string()],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| error.to_string())?;
+                if !recognizes(&decode::<HostedSession>(&pending)?) {
+                    return Err("The private launch belongs to another session lineage".into());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Adopt an authenticated retained native actor's durable agent/authority
@@ -3378,6 +3551,12 @@ impl Registry {
         run_matches_expected_in(&self.db, run, expected_revision, expected_claim)
     }
 
+    /// Whether `run` ended `Interrupted` before its prompt was ever handed to a
+    /// provider.
+    pub(in crate::host) fn run_interrupted_before_send(&self, run: RunId) -> Result<bool, String> {
+        interrupted_before_send(&self.db, run)
+    }
+
     pub(in crate::host) fn execution_origin(
         &self,
         authority: &Authority,
@@ -3451,20 +3630,31 @@ impl Registry {
         &self,
         session: &crate::chat::Session,
     ) -> Result<Option<Authority>, String> {
+        let Some((authority, stored)) = self.authority_entry_for_session(session.id)? else {
+            return Ok(None);
+        };
+        let same = HostedSession::Chat(session.clone()).same_process(&stored);
+        Ok(same.then_some(authority))
+    }
+
+    /// The authority token and recorded session currently stored for
+    /// `session_id`, if any.
+    pub(in crate::host) fn authority_entry_for_session(
+        &self,
+        session_id: TerminalId,
+    ) -> Result<Option<(Authority, HostedSession)>, String> {
         let given: Option<(String, String)> = self
             .db
             .query_row(
                 "SELECT token, source FROM agent_authorities WHERE session_id = ?1",
-                [session.id.to_string()],
+                [session_id.to_string()],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(|error| error.to_string())?;
-        let Some((token, source)) = given else {
-            return Ok(None);
-        };
-        let same = HostedSession::Chat(session.clone()).same_process(&decode(&source)?);
-        Ok(same.then(|| Authority::session(token)))
+        given
+            .map(|(token, source)| Ok((Authority::session(token), decode(&source)?)))
+            .transpose()
     }
 
     /// The provider that an earlier daemon ran `session` in has ended. It is
@@ -6802,6 +6992,9 @@ pub(in crate::host) struct Retained {
     pub(in crate::host) occupied_sessions: BTreeSet<TerminalId>,
     /// Whether the holder directories were scanned without I/O error.
     pub(in crate::host) holder_scan_ok: bool,
+    /// Pending `native_actor_ownerships` actor UUIDs whose uninstalled helper
+    /// and provider were proved gone, so an unstarted launch can clear them.
+    pub(in crate::host) abandoned_pending_actors: BTreeSet<Uuid>,
     /// Verdicts from surviving `takes_once` helpers for prior-incarnation
     /// [`ClaimStage::SendingRetained`] claims, keyed by `(run, claim_id)`.
     pub(in crate::host) sending_verdicts: BTreeMap<(RunId, Uuid), RetainedSendVerdict>,
@@ -7088,6 +7281,7 @@ fn apply_run_update(
     settler: Settler,
 ) -> Result<Run, ExecutionError> {
     let id = run.id;
+    let was_accepted = run.state == State::Accepted;
     match update {
         Update::Started { provider_key } => {
             run.provider_key = Some(provider_key);
@@ -7294,17 +7488,29 @@ fn apply_run_update(
         .revision
         .checked_add(1)
         .ok_or("Agent run revision exhausted")?;
+    let interrupted_before_send = was_accepted
+        && run.state == State::Interrupted
+        && run.started_ms.is_none()
+        && run.provider_key.is_none();
     tx.execute(
         "UPDATE agent_runs SET state = ?2, revision = ?3, record = ?4,
-             request = CASE WHEN json_valid(request)
-                       THEN json_remove(request, '$.pre_launch_claim', '$.retained_send_attempt')
-                       ELSE request END
+             request = CASE WHEN json_valid(request) THEN
+                 CASE WHEN ?5 AND json_type(request, '$.pre_launch_claim') = 'object'
+                      THEN json_set(
+                          json_remove(request, '$.pre_launch_claim', '$.retained_send_attempt'),
+                          '$.prompt_unsent',
+                          json('true')
+                      )
+                      ELSE json_remove(request, '$.pre_launch_claim', '$.retained_send_attempt')
+                 END
+             ELSE request END
          WHERE id = ?1",
         params![
             id.to_string(),
             state_key(run.state),
             run.revision,
-            run_over_stored(tx, &run)?
+            run_over_stored(tx, &run)?,
+            interrupted_before_send,
         ],
     )?;
     super::automation_attention::stage(tx, &run)?;
@@ -7313,6 +7519,20 @@ fn apply_run_update(
         [],
     )?;
     Ok(run)
+}
+
+/// Whether `run` ended `Interrupted` while it still held a pre-send
+/// [`PreLaunchClaim`], proving its prompt was never handed to a provider.
+/// Kept beside the request, where older builds ignore it.
+pub(super) fn interrupted_before_send(db: &Connection, run: RunId) -> Result<bool, String> {
+    db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM agent_runs
+         WHERE id = ?1 AND state = 'interrupted'
+           AND json_valid(request)
+           AND json_type(request, '$.prompt_unsent') = 'true')",
+    )
+    .and_then(|mut query| query.query_row([run.to_string()], |row| row.get(0)))
+    .map_err(|error| error.to_string())
 }
 
 /// Whether `current` is `accepted` with only its provider-confirmed first

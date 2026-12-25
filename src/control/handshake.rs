@@ -109,6 +109,36 @@ impl ControlClient {
         client.daemon_status()
     }
 
+    /// Read status and any shutdown-wait detail on one connection without
+    /// sending any extra frame to a daemon that predates shutdown waiting.
+    pub fn inspect_daemon_with_waiting(
+        socket_path: &Path,
+    ) -> Result<(crate::terminal_ipc::DaemonStatus, Option<String>), ControlError> {
+        let mut client = match Self::connect(socket_path) {
+            Err(ControlError::UnsupportedVersion {
+                actual: protocol @ (266 | 267),
+            }) => Self::connect_with_policy(
+                socket_path,
+                |_| Ok(()),
+                HandshakePolicy::Correlated(protocol),
+            )?,
+            result => result?,
+        };
+        let status = client.daemon_status()?;
+        let waiting = if matches!(
+            status.shutdown,
+            Some(
+                crate::terminal_ipc::ShutdownState::Draining
+                    | crate::terminal_ipc::ShutdownState::CleanupFailed { .. }
+            )
+        ) {
+            client.daemon_shutdown_waiting().ok().flatten().flatten()
+        } else {
+            None
+        };
+        Ok((status, waiting))
+    }
+
     /// Let a blocking observer hand its owner the cancellation handle before
     /// the daemon handshake starts. Report pre-handshake capacity refusals so
     /// the observer can wait for a slot on the same socket.
