@@ -427,7 +427,11 @@ impl Network {
             .map(|tree| tree.version().to_owned());
         let again = match startup {
             StartupState::Restoring { .. } => SHORT_TICK,
-            _ if self.refused.as_ref().is_some_and(|refused| refused.retry) => HELD_UP_TICK,
+            _ if self.refused.as_ref().is_some_and(|refused| refused.retry)
+                || matches!(self.counted_try, Some(CountedTry::Uncount(_))) =>
+            {
+                HELD_UP_TICK
+            }
             StartupState::Ready | StartupState::Retained { .. } => TICK,
         };
         let state = self.install.state();
@@ -697,20 +701,20 @@ impl Network {
     /// Completes any pending put-off uncount on disk. Keeps retrying on
     /// `Error::Busy` so a concurrent installer lock never drops the uncount.
     fn flush_uncount(&mut self) {
-        let Some(CountedTry::Uncount(tree)) = self.counted_try.take() else {
+        let Some(CountedTry::Uncount(tree)) = &self.counted_try else {
             return;
         };
+        let tree = tree.clone();
         match self
             .install
             .lock()
             .and_then(|lock| self.install.uncount_try(&lock, &tree))
         {
-            Ok(()) => {}
-            Err(crate::install::Error::Busy) => {
-                self.counted_try = Some(CountedTry::Uncount(tree));
-            }
+            Ok(()) => self.counted_try = None,
+            Err(crate::install::Error::Busy) => {}
             Err(error) => {
                 tracing::warn!(%error, version = tree.version(), "can't uncount a put-off switch try");
+                self.counted_try = None;
             }
         }
     }

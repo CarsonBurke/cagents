@@ -728,13 +728,18 @@ fn put_offs_and_blocked_preflight_never_count_against_the_try_cap() {
     world.network.press("0.2.21", false, false).unwrap();
 
     // 1. Mid-warmup put-offs (e.g. an installer grabbed the launch fence while
-    //    the replacement warmed up) uncount the try on the next step, even
-    //    across simulated daemon restarts.
+    //    the replacement warmed up) uncount the try on the next step — even if
+    //    intervening step() wakeups ran while `coming.is_some()` and across
+    //    simulated daemon restarts.
     for round in 0..6 {
         let status = world.step();
         assert_eq!(status.here.updating, some("0.2.21"), "round {round}");
         assert_eq!(world.state().wanted.as_ref().unwrap().tries, 1);
         assert!(world.supervisor().wanted().is_some());
+        // Simulate the wakeup `Line::replace` sends while the replacement is
+        // still warming up (`coming.is_some()`).
+        let mid = world.step();
+        assert_eq!(mid.here.updating, some("0.2.21"), "mid round {round}");
         world.supervisor().is_put_off();
     }
     // Uncount the final put-off without starting another switch (unsupervised
