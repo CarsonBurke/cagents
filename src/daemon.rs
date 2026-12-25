@@ -1065,6 +1065,16 @@ pub(crate) fn running_executable() -> Result<Option<PathBuf>, PlatformError> {
 pub(crate) fn running_executable_at(
     paths: &RuntimePaths,
 ) -> Result<Option<PathBuf>, PlatformError> {
+    // The pinned owner answers for itself, so a successor to its pid cannot.
+    Ok(running_process_at(paths)?
+        .map(|process| process.executable())
+        .transpose()?)
+}
+
+/// Pins this instance's live, kernel-verified lock owner.
+pub(crate) fn running_process_at(
+    paths: &RuntimePaths,
+) -> Result<Option<PinnedProcess>, PlatformError> {
     let mut lock = match OpenOptions::new()
         .read(true)
         .custom_flags(LOCK_OPEN_FLAGS)
@@ -1074,11 +1084,7 @@ pub(crate) fn running_executable_at(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    let Some(process) = daemon_pidfd_from_lock(&mut lock, paths)? else {
-        return Ok(None);
-    };
-    // The pinned owner answers for itself, so a successor to its pid cannot.
-    Ok(Some(process.executable()?))
+    daemon_pidfd_from_lock(&mut lock, paths)
 }
 
 /// Authenticate the current socket against the daemon's exclusive lease before
