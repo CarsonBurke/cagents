@@ -475,41 +475,39 @@ The Source control, Files and Search views:
   ignored or hidden, which are otherwise left out. When there are more matches
   than are listed, or files too large to search, it says so.
 - **Source control** provides diffs, staging, commits, push/publish, fetch/pull, and
-  history. Its views are **Uncommitted** (staged, unstaged, and untracked files), **Branch**
-  (everything changed since the merge base with the default branch), and
-  **History** (commits, their changed files, and diffs against the first
-  parent, or the empty tree for an initial commit). Uncommitted and Branch show
-  their file counts.
-  The commit form has separate subject and optional description fields.
-  Drafts stay with their worktree when you navigate elsewhere. You can edit the
-  next draft while a commit runs; success clears only the submitted draft.
-  **Amend** fills an empty message with the last commit's. If the last commit
-  changes after you edit that message, untick **Amend** and tick it again to
-  amend the new one.
-  Beside push is **Fetch**, which asks the remote for new commits, or **Pull**
-  once there are some. If the branch has commits of its own too, Pull asks
-  whether to rebase or merge. When a push is refused because the remote has
-  commits you don't, the same choice appears under the error. Files both sides
-  changed show as conflicts, with **Continue** and **Abort**. Pulling never
-  stashes: Git won't rebase until your changes are committed, and won't merge
-  over a file you have changed. Pull also stops before replacing a file Git
-  ignores here with one the remote has started tracking. If you amended or
-  rebased commits that were already pushed, pulling would bring the old ones
-  back, so it isn't offered.
-  While a commit, push, pull or fetch runs, files you stage or unstage wait
-  their turn. **Cancel** stops it, though not yet in a worktree on another
-  device. A rebase or merge that a cancelled pull leaves half done is undone,
-  unless tracked files changed during a rebase, which undoing would reset.
-  `Ctrl+Enter` in either field does what the commit button says.
-  With a changed file focused, `Space` stages or unstages it and `Delete` asks
-  whether to discard its changes. The focus stays on that file while others come
-  and go, and moves to the next one when it leaves the list, from **Unstaged** on
-  to **Untracked**. At the end it moves to the one before, and once no file is
-  left to a heading. `Enter` opens the file's comparison and moves the focus
-  into it; `Escape` there returns to the file's row, or, after stepping to
-  another file or staging this one, to the row of the file now up. After a
-  discard, **Undo** in the panel puts the files back, except any changed since.
-  It stays until you use it, dismiss it or close the window.
+  history. Its views are **Uncommitted** (staged, unstaged, and untracked files),
+  **Branch** (everything changed since the merge base with the default branch), and
+  **History** (commits, their changed files, and diffs against the first parent, or
+  the empty tree for an initial commit). Uncommitted and Branch show their file
+  counts. The commit form has separate subject and optional description fields.
+  Drafts stay with their worktree when you navigate elsewhere. You can edit the next
+  draft while a commit runs; success clears only the submitted draft. **Amend**
+  fills an empty message with the last commit's. If the last commit changes after
+  you edit that message, untick **Amend** and tick it again to amend the new one.
+  Beside push is **Fetch**, which asks the remote for new commits, or **Pull** once
+  there are some. If the branch has commits of its own too, Pull asks whether to
+  rebase or merge. When a push is refused because the remote has commits you don't,
+  the same choice appears under the error. Files both sides changed show as
+  conflicts, with **Continue** and **Abort**. Pulling never stashes: Git won't
+  rebase until your changes are committed, and won't merge over a file you have
+  changed. Pull also stops before replacing a file Git ignores here with one the
+  remote has started tracking. If you amended or rebased commits that were already
+  pushed, pulling would bring the old ones back, so it isn't offered. While one Git
+  command runs in a worktree, another can't start there, but files you stage or
+  unstage during a push or fetch wait their turn. **Cancel** stops a commit, push,
+  pull or fetch, though not yet in a worktree on another device. A pull whose
+  commits have arrived gets ten seconds to finish joining them. After that, a rebase
+  or merge left half done is undone, unless tracked files changed during a rebase,
+  which undoing would reset. `Ctrl+Enter` in either field does what the commit
+  button says. With a changed file focused, `Space` stages or unstages it and
+  `Delete` asks whether to discard its changes. The focus stays on that file while
+  others come and go, and moves to the next one when it leaves the list, from
+  **Unstaged** on to **Untracked**. At the end it moves to the one before, and once
+  no file is left to a heading. `Enter` opens the file's comparison and moves the
+  focus into it; `Escape` there returns to the file's row, or, after stepping to
+  another file or staging this one, to the row of the file now up. After a discard,
+  **Undo** in the panel puts the files back, except any changed since. It stays
+  until you use it, dismiss it or close the window.
 
 File lists support **Tree** and **Flat** modes, and filters open from their
 search icons. Change rows color their status and line counts and swap them for
@@ -521,8 +519,8 @@ network drive, they can be a minute behind.
 
 Your title, description, branches and draft setting are kept, so you can correct
 what is wrong and try again. Often the branch isn't on GitHub yet: push it first.
-If GitHub's answer was lost, check there before you create it again, so you don't
-open it twice.
+If GitHub's answer was lost, check there, then tick **I checked GitHub; no pull request
+was created** to try again, so you don't open it twice.
 
 ## Pull request review
 
@@ -575,8 +573,8 @@ A file GitHub doesn't list can't be marked viewed; the list says how many there
 are, and **Next unviewed file** passes them over.
 
 If GitHub is unavailable, enter `#123` in the search and choose **Open #123** to
-read a pull request you opened before. You can't mark files or submit a review
-until GitHub answers again.
+read a pull request you opened lately; cagents keeps up to 32. You can't mark files
+or submit a review until GitHub answers again.
 
 - Choosing a file shows what the pull request changes in it. Your own files stay
   as they are.
@@ -743,7 +741,8 @@ branch & destination** in the dialog for just this one. Git ignores that folder
 in your clone, without a change to `.gitignore`.
 
 If cagents stops while a worktree is being made, it checks what was created when
-it starts again, and never repeats the command by itself. **Cancel** stops the
+it starts again, and never repeats the command by itself. If it can't tell what
+was created, look before you try again. **Cancel** stops the
 command but may leave files behind.
 
 ## Linear tickets from the CLI
@@ -935,8 +934,9 @@ or an agent's work. A card's column is the first of these that applies:
 | **Started** | Everything else: commits, changes, drafts and closed drafts |
 
 `cagents work pin BRANCH in-review` keeps a card in a column of your choice until
-`cagents work unpin BRANCH`; a worktree's path names a card too. The pin goes
-once the branch or worktree is gone, or its pull request has merged or closed.
+`cagents work unpin BRANCH`; a worktree's path names a card too. A branch's
+pin outlasts its worktree, and goes once the branch is gone or its pull request has
+merged or closed. A worktree's goes with the worktree.
 
 ### Notes to yourself about a branch
 
@@ -959,15 +959,15 @@ with that worktree. Agents can read your comments, and only you can write them.
 
 The session that last opened a card's pull request, pushed to its branch, or
 committed or edited files there holds it, and `HOLDER` names it, so that a remark
-can go to the agent that has the context. cagents reads this from what its
-sessions did; a subagent's work counts as its session's. Reviewing, checking out,
-merging or mentioning a pull request never changes who holds it. A session keeps
-what it holds after its agent exits, its tab closes or its account reaches a usage
-limit, until another session pushes or edits. Clearing a chat leaves its session
-`moved on`, with no memory of the work. `warm` and `cold` say whether the
-provider likely still has the chat's context cached. Each computer knows only its
-own sessions: `--device` asks a linked one. What a chat did is forgotten 180 days
-after it was last written to.
+can go to the agent that has the context. cagents reads this from what its sessions
+did; a subagent's work counts as its session's. Reviewing, checking out, merging or
+mentioning a pull request never changes who holds it. A session keeps what it holds
+after its agent exits, its tab closes or its account reaches a usage limit, until
+another session pushes or edits. Clearing a chat leaves its session `moved on`, with
+no memory of the work. `warm` and `cold` say whether the provider likely still has a
+chat's context cached; for a terminal cagents can't tell. Each computer knows only
+its own sessions: `--device` asks a linked one. What a chat did is forgotten 180
+days after it was last written to.
 
 `cagents work show` answers for one pull request or card, whether or not the
 board lists it. It takes a pull request's number in this project, its URL or
@@ -1016,8 +1016,9 @@ turn:
 An agent hears of a problem once at each commit. After two tries at the same
 problem, or six messages about one pull request within 24 hours, it needs you. Your
 own waiting message goes first, and so does a question it asked you. An agent at its
-usage limit is told once the limit is over. One you closed or stopped is left as it
-is until you write to it, and one that runs in a terminal is never told. When cagents
+usage limit is told once the limit is over. One you closed is left as it
+is until you write to it. One you stopped is left until it works again, and so are the
+agents it started. One that runs in a terminal is never told. When cagents
 can't tell for certain which agent a pull request belongs to, it tells nobody. Two
 computers with agents on the same pull request each count their own messages.
 
@@ -1058,7 +1059,8 @@ stands:
 
 A pull request's number works too: it is finished once merged.
 
-The command needs a signed-in `gh`. For its JSON and exit codes, see
+The command needs a signed-in `gh`. An answer is shared for two minutes, so a change on
+GitHub can take that long to show. For its JSON and exit codes, see
 [Finished issues for scripts](agent-execution.md#finished-issues).
 
 ### How the board stays current
@@ -1120,9 +1122,9 @@ still checking for merge conflicts. Work nobody touched for as long as makes a
 card **Stale** waits behind one line at the end of the list.
 
 The same place says when the agent was cut off, or is out of usage, and until when
-if the provider says. Press the mark at the row's agent, or `C` on the row, to open
-its chat and carry on. If there is nothing left to do, select the row and press
-**Mark as done**.
+if the provider says. Usage shows only for chats this window has loaded. Press the
+mark at the row's agent, or `C` on the row, to open its chat and carry on. If there
+is nothing left to do, select the row and press **Mark as done**.
 
 A **bold title** is work you haven't opened since it last changed. To make it
 regular without opening it, select it and press **Mark as read**.
@@ -1335,7 +1337,7 @@ of usage or signed out. If an account is set for the project, every new chat
 uses that one. With **Continue in the same chat**, the chat that is already
 there keeps the account it is on. Choose an account to keep every run on it. A line
 under the account says so where runs may still move, as they can for automations
-saved by an older cagents.
+saved by an older cagents; choose the account again there to keep every run on it.
 
 New automations are paused. **Enable…** and **Run now…** show what the
 automation will do, with the settings it was saved with, before confirmation; changing those settings or the schedule
@@ -1377,10 +1379,10 @@ automation, whose history says why, and where **Run now** makes up for it. A run
 that its own first command turned down sends none.
 
 **Run a command first** runs a shell command, the precheck, in the chosen
-directory. If it exits with zero, the prompt is sent; anything else skips the
-run, and so does running out of time. If cagents stops while the command runs,
+directory. If it exits with zero, the prompt is sent; any other exit skips the
+run. If it runs out of time, the run fails. If cagents stops while the command runs,
 the run is recorded as interrupted and isn't sent again. At most four such
-commands run at once; a run that is due meanwhile waits up to 15 minutes.
+commands run at once; a scheduled run that is due meanwhile waits up to 15 minutes.
 
 A run that finds too many agents at work isn't failed. It reads
 **Waiting for an agent slot** and starts when another run ends. Runs that come due
@@ -1404,7 +1406,8 @@ wherever it was stopped, and says what for:
 A run that could not start at all, with nothing sent to its agent, reads
 **Trying again** with the reason. It is tried again after 15 seconds, then after
 1, 5 and 15 minutes, and fails if none of those works. A run whose chat is
-busy with other work starts once it is free. If one waits for a minute, you get a
+busy with other work starts once it is free, and one that was refused before it was
+given an agent starts once it can. If one waits for a minute, you get a
 notification. A run that never could start, such as one whose instructions are too
 long, fails and pauses the automation.
 
@@ -1412,24 +1415,25 @@ If the automation's folder or account is gone, the run fails without a new agent
 channel, and the automation pauses until you fix it. After a folder was moved or
 deleted, choose where it runs under **Edit** and save it before you enable it.
 
-An automation runs only in the folder it was saved with. If a different folder
-is at that path, or a restart leaves cagents unable to tell that it is the same
-one, the automation pauses and its page says which. If the folder there is the right
-one, press **Use this folder and resume**. If you had paused the automation yourself,
-the button is **Use this folder** and leaves it paused. An automation that answers
-permission prompts stays on, but its runs fail until you press **Use this folder**.
-Agents can't confirm a folder.
+An automation runs only in the folder it was saved with. If a different folder is at
+that path, or a restart leaves cagents unable to tell that it is the same one, the
+automation pauses and its page says which. If the folder there is the right one,
+press **Use this folder and resume**. If it was paused for another reason, such as
+by you, press **Enable…**: the button there is **Use this folder**, which leaves it
+paused. An automation that answers permission prompts stays on, but its runs fail
+until you press **Use this folder**. Agents can't confirm a folder.
 
-A run moves to another account only where the automation's account is **Auto** and
-its project has no account of its own. Any other waits for the account you chose. To
+A run moves to another account only where the automation's account is **Auto**, or it
+was saved by an older cagents on your default account, and its project has no account
+of its own. Any other waits for the account you chose. To
 use another for a run yet to start, press **Cancel run**, choose Auto, then press
 **Run now…**. A run's page says which account it went to and why. A run that was
 stopped continues in the same chat with a short prompt saying what happened; its own
 prompt is never sent twice.
 
-Pausing or resuming an automation ends a run of it that is waiting. A run you
-start with **Run now…** while the automation is paused still goes on after its
-wait.
+Pausing or resuming an automation, or closing its project, ends a run of it that is
+waiting. A run you start with **Run now…** while the automation is paused still goes
+on after its wait.
 
 ### Keep one chat across runs
 
@@ -1442,8 +1446,8 @@ chat stays in run history, and in the window while its pane is open.
 **Never** keeps it for as long as it stays open. Changing it keeps the
 automation on.
 
-Subagents that a run leaves at work when it ends may go on for up to six
-hours, and the run's chat closes once they are done. One that only waits for
+Subagents that a run with a chat of its own leaves at work when it ends may go on for
+up to six hours, and the run's chat closes once they are done. One that only waits for
 something it started, such as a server, is stopped after an hour. Those of a run you
 stopped, or that failed, are stopped at once, where the provider can. If one is still
 there five minutes later, the automation pauses and names it.
@@ -1472,8 +1476,8 @@ chats stay.
 
 Opening the history starts nothing. **Open agent** opens a run's chat while it is
 live, and a finished one can still be read in the history. Clicking the alert of a
-finished run opens that run. Removing an automation prevents future runs; one
-under way still finishes.
+finished run opens that run. Removing an automation prevents future runs. If
+a run is under way or was interrupted, end or settle it first.
 
 ### Automations from the command line
 
@@ -1512,12 +1516,13 @@ cagents automation propose --request-id UUID --definition automation.json --wait
 ```
 
 The request appears in the chat that asked, above its message box, or above the
-terminal for an agent in one. The sidebar marks that chat as waiting for you, and
-you get one notification, unless you turned those off. **Review request** opens
-**Approve scheduled work?** with the prompt, schedule, directory, channel, account,
-model, permissions and any command it runs first. Hidden characters are written
-out, such as `\u{200b}`. **Approve and enable** creates the automation; **Decline**
-creates nothing. The agent is told which you chose.
+terminal for an agent in one. The sidebar marks that chat as waiting for you. If the
+chat isn't open, the request has its own row under its project. You get one
+notification, unless you turned those off. **Review request** opens **Approve
+scheduled work?** with the prompt, schedule, directory, channel, account, model,
+permissions and any command it runs first. Hidden characters are written out, such
+as `\u{200b}`. **Approve and enable** creates the automation; **Decline** creates
+nothing. The agent is told which you chose.
 
 ### Automations that answer permission prompts
 
@@ -1542,14 +1547,15 @@ You can answer a prompt at any time; if you answer first, the automation's answe
 dropped. A prompt has no time limit: when many arrive at once, they wait their turn.
 One is left for you when the automation can't tell what you'd want, when it asks
 about more than a run can read, such as a very large patch, when it was already
-waiting as you turned the automation on, and when its runs keep failing. After a
-failed run its prompts are tried again, waiting longer each time up to 25 minutes;
+waiting as you turned the automation on, and when its own runs keep failing while
+others are decided. After a failed run its prompts are tried again. While every run
+fails, as in an outage, they wait up to 25 minutes between tries until one works;
 you are notified of the first failure only. Each decision appears in the session's
-transcript, such as "Approved by Permission reviewer: …", and under
-**Decisions** on the automation's page, where selecting one opens its session. A
-waiting prompt says whether an automation will decide it or has left it for you, and
-offers **Turn off for this chat**; the chat's permissions menu has the same switch.
-Only you can change these settings.
+transcript, such as "Approved by Permission reviewer: …", and under **Decisions** on
+the automation's page, where selecting one opens its session. A waiting prompt says
+whether an automation will decide it or has left it for you, and offers **Turn off
+for this chat**, which also holds when you resume it; the chat's permissions menu
+has the same switch. Only you can change these settings.
 
 ```sh
 cagents automation session SESSION_ID off
@@ -1576,10 +1582,12 @@ Each merge starts an automation once, and only one from after you turned it on
 counts. A merge that arrives while its last run is still going waits for that run to
 finish. With no window open, a run may start up to about ten minutes after the
 merge. If the automation stops by itself, for example because its account was
-removed, it catches up once you enable it again; if you pause it yourself, merges
-meanwhile don't count. A merge whose run couldn't start isn't tried again; its
-history says why. Like one that answers prompts, it can't be run by hand, and only
-you can set one up.
+removed, it catches up once you enable it again. The merge it stopped at is tried
+again only if nothing had been sent for it and its first command wasn't cut off. If
+you pause the automation yourself, or move one that counts only its own project's
+merges to another project, merges meanwhile don't count. A merge whose run couldn't
+start isn't tried again; its history says why. Like one that answers prompts, it
+can't be run by hand, and only you can set one up.
 
 ### Automations that work through the steward queue
 
@@ -1615,14 +1623,15 @@ request says **Finished · not merged**. Hovering over a finished row shows the
 last thing its agent said, and what it had left running, which stops when the run's
 chat closes.
 
-Answer a run's question in its chat, or with `cagents agent requests` and
-`cagents agent answer`; other items go on meanwhile. An item waits while another
-agent is working in its worktree. A row that waits for more than its turn says
-**held up**, or **no automation on**, and hovering over it says why. While an
-item waits you can move it or take it off the queue; while an agent works on it,
+Answer a run's question in its chat, or with `cagents agent requests` and `cagents
+agent answer`; other items go on meanwhile, with at most 8 runs open. An item waits
+while another agent is working in its worktree or needs you there, and while
+subagents of the run before it are still at work. A row that waits for more than its
+turn says **held up**, or **no automation on**, and hovering over it says why. While
+an item waits you can move it or take it off the queue; while an agent works on it,
 choose **Stop its run** first. The queue is kept when cagents restarts. An item
-whose pull request merged or closed before its turn is marked finished without a run.
-Finished items stay listed for 30 days.
+whose pull request merged or closed before its turn is marked finished without a
+run. Finished items stay listed for 30 days.
 
 Turning the automation off, or changing it, leaves what waits in the queue. Like
 others that something starts, it can't be run by hand, and only you can set one
@@ -1653,10 +1662,11 @@ turn it on, edit it, run it or remove it like any automation you wrote.
   the **Tell me when a merged worktree still has my files** setting, it works with no window open.
 
 A built-in you haven't edited is improved by later versions of cagents. Once you
-edit its prompt or how it starts, it stays as you left it; its page notes when a
-newer default exists, and **Restore default…** opens the editor with the default
-filled in. A removed built-in isn't added back on its own: the Automations list
-offers **Add Permission reviewer** or **Add Merged worktree check**. The Permission
+edit anything but its account, where its runs are shown or its reuse time, it stays
+as you left it; its page notes when a newer default exists, and **Restore default…**
+opens the editor with the default filled in and those three kept, to review and
+save. A removed built-in isn't added back on its own: the Automations list offers
+**Add Permission reviewer** or **Add Merged worktree check**. The Permission
 reviewer answers in one chat until that has been idle for 30 minutes, then starts a
 new one; change that under **Start over when idle for**.
 
@@ -2077,7 +2087,8 @@ after its writers have stopped. Keep their paths relative to that home.
 To back up cagents' own list of chats, use SQLite's `.backup` command on the
 primary `sessions.sqlite3`, the `workspace-model.sqlite3` beside it, and each
 named-window `sessions.sqlite3` you use. Keep `daemon-upgrade/` with the backup
-when an update is unresolved. Provider homes also hold credentials: copy only the
+too: it can hold parts of a stopped chat that exist nowhere else. Don't copy it during
+an update. Provider homes also hold credentials: copy only the
 history files you intend to keep from them, and store the backup privately.
 [Where cagents keeps its files](configuration.md#files-and-directories)
 
@@ -2122,11 +2133,13 @@ draft continues the chat.
 ### A chat that was cut off
 
 If the computer lost power, or the agent or cagents' background service crashed,
-open the chat again. A card says that the agent was cut off or stopped
-unexpectedly, and names the commands that were running where that is known. **Check
-and continue** asks the agent to check what it had done, then carry on; nothing is
-asked of it until you press that. If you have a draft, sending it continues the
-chat instead, and **Add a check first** puts the same request in front of it.
+open the chat again. A card says that the agent was cut off or stopped unexpectedly,
+and names the commands that were running where that is known. **Check and continue**
+asks the agent to check what it had done, then carry on; nothing is asked of it
+until you press that, except that a chat with something scheduled runs again when
+that is due. The card says so, and **Scheduled** shows what. If you have a draft,
+sending it continues the chat instead, and **Add a check first** puts the same
+request in front of it.
 
 ## Messages, branches, and child agents
 
@@ -2161,10 +2174,10 @@ is already under way. Sent again, the message goes to the end of the queue,
 and the send key delivers it the way it was queued before.
 
 A message the agent already holds returns once the agent confirms that it was
-removed. If the agent started on it
-first, it stays the turn it became, the composer is left alone, and the chat
-says so. OMP can't give back a queued message, and one that is very long
-can be removed but not taken back.
+removed. If the agent started on it first, it stays the turn it became, the composer
+is left alone, and the chat says so. OMP can't give back a queued message, and one
+that is very long, or holds something the message box can't show, can be removed but
+not taken back.
 
 **Stop** also takes back everything waiting, so nothing you wrote before it
 starts work by itself: the messages return to the composer in the order you
@@ -2248,9 +2261,9 @@ says how `CLAUDE_CONFIG_DIR` and `CODEX_HOME` count.
 ### Antigravity's sign-in
 
 In cagents, Antigravity keeps its sign-in in a file under its account's home,
-`~/.gemini` for the first account, rather than in the desktop keyring. Agents then
-keep working after the computer starts without anyone logging in. This needs
-Antigravity 1.5.18 or later; with an older one, the sign-in prompt says to run
+`~/.gemini` for **Antigravity's own login**, rather than in the desktop keyring.
+Agents then keep working after the computer starts without anyone logging in. This
+needs Antigravity 1.5.18 or later; with an older one, the sign-in prompt says to run
 `agy update`.
 
 A sign-in that `agy` keeps in the keyring, such as one from a terminal outside
@@ -2301,9 +2314,10 @@ you use one, the Fable and Weekly rows show the new figures at the account's
 next usage check, or as soon as a chat on that account runs Fable.
 
 Proxy, certificate, and generic cloud variables remain available to the agent's
-tools, and cagents doesn't change your providers' own settings files. If you
-export a removed variable in a terminal later, that terminal refuses to switch to
-chat. To use such a credential, choose the provider's own login.
+tools. A credential helper in a provider's settings file, or an administrator's
+policy, still counts. If you export a removed variable in a terminal later, that
+terminal refuses to switch to chat. To use such a credential, choose the provider's
+own login.
 
 ## Updating provider CLIs
 
@@ -2368,8 +2382,8 @@ terminal and try again.
 - **OMP and Claude**: switching stops what the agent is doing, closes that side and
   goes on with the chat on the other. It asks first when work would stop, whether a
   turn is running, waiting for your answer, or has left something running in the
-  background. Unsent drafts and attachments block going back to the terminal, so
-  they aren't lost.
+  background. Unsent drafts, attachments and waiting commands block going back to the
+  terminal, so they aren't lost.
 - **Antigravity** switches the same way. A terminal offers **Switch to chat** only
   when it was started with `agy --conversation ID`, since `agy` doesn't
   otherwise say which chat it is in. On macOS a terminal can't switch. cagents
@@ -2531,17 +2545,16 @@ its tab; **Ctrl+Shift+Z** or **Resume chat** opens it again.
 still working. It asks first. A terminal that runs an agent follows the same
 rule while the agent is known to be working or waiting for you.
 
-A chat that loses its connection, as when the
-daemon restarts, keeps its draft and reconnects by itself. Its pane
-shows **Reconnecting** meanwhile, and **Reconnect now** skips the wait. A chat
-that still cannot reconnect keeps **Reconnect** and the reason, and one notice
-says how many chats came back and how many did not. No message is sent again. One
-that was queued behind the interrupted turn returns to the composer for you to
-send; where the agent has no queue of its own, it is sent once the chat is ready.
-A chat whose agent had already stopped is not started again by itself, nor is one
-started with `cagents agent spawn`. A window opened on another device
-reconnects by itself only the chats that device still runs; use **Reconnect**
-for the others.
+A chat that loses its connection, as when the daemon restarts, keeps its draft and
+reconnects by itself, starting its agent again if that went down too. Its pane shows
+**Reconnecting** meanwhile, and **Reconnect now** skips the wait. A chat that still
+cannot reconnect keeps **Reconnect** and the reason, and one notice says how many
+chats came back and how many did not. No message is sent again. One that was queued
+behind the interrupted turn returns to the composer for you to send; where the agent
+has no queue of its own, it is sent once the chat is ready. A chat whose agent had
+already stopped is not started again by itself, nor is one started with `cagents
+agent spawn`. A window opened on another device reconnects by itself only the chats
+that device still runs; use **Reconnect** for the others.
 
 In a long chat, use **Load earlier history** to go back and **New activity**, shown
 when something arrives below where you are reading, to jump to the latest.
@@ -2606,12 +2619,13 @@ dropped, a notice says how many. Closing the terminal deletes its output.
 - Closing the tab of an agent known to be working or waiting for you keeps the
   terminal: see
   [Chats in the background](#chats-in-the-background-closing-and-reconnecting).
-- Closing an idle shell needs no confirmation. One that is running something, in
-  front or in the background, asks first, as **End chat** does for a running
-  agent; Cancel or Escape keeps the pane. The close button and
-  `Ctrl+Shift+W` follow the same rule. **Don't ask again** turns confirmation off;
-  Settings → Closing & restarting →
-  **Closing a terminal that is running something** turns it back on.
+- Closing an idle shell needs no confirmation, nor does one that runs only a command
+  built into the shell. One that is running a program, in front or in the
+  background, asks first, and so does one cagents can't judge. **Close** has the
+  keyboard then, so **Enter** closes; Cancel or Escape keeps the pane. The close
+  button and `Ctrl+Shift+W` follow the same rule. **Don't ask again** turns
+  confirmation off; Settings → Closing & restarting → **Closing a terminal that is
+  running something** turns it back on.
 - When a terminal that may still be running can't be reached, Close asks
   **Close a terminal that may be running?**, unless confirmation is turned
   off. Confirming closes the pane and stops the terminal once the daemon
