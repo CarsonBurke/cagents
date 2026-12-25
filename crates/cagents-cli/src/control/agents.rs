@@ -1056,6 +1056,16 @@ enum Handle {
     Run(RunId),
 }
 
+/// Whether `handle` starts the ID of any of the caller's agents or their latest
+/// runs. One that starts several must be typed further, not looked up elsewhere.
+fn begins_one(summaries: &[Summary], handle: &str) -> bool {
+    let wanted = handle.trim().to_ascii_lowercase();
+    summaries.iter().any(|summary| {
+        summary.agent.id.to_string().starts_with(&wanted)
+            || summary.run.to_string().starts_with(&wanted)
+    })
+}
+
 /// Resolves a typed handle against the caller's agents and their latest
 /// runs: an exact name, a whole ID, or a prefix that names exactly one of
 /// them. `None` for
@@ -1437,15 +1447,11 @@ impl Session {
         if let Ok(Some(_)) = own {
             return self.agent(handle).map(Named::Agent);
         }
-        let wanted = handle.trim().to_ascii_lowercase();
-        let several = own.is_err()
-            && self.summaries()?.iter().any(|summary| {
-                summary.agent.id.to_string().starts_with(&wanted)
-                    || summary.run.to_string().starts_with(&wanted)
-            });
-        if !several {
-            let listed = members.insert(self.listed());
-            if let Some(named) = named_elsewhere(listed.clone(), handle)? {
+        if !begins_one(self.summaries()?, handle) {
+            if members.is_none() {
+                *members = Some(self.listed());
+            }
+            if let Some(named) = named_elsewhere(members.clone().unwrap_or_default(), handle)? {
                 return Ok(named);
             }
         }
@@ -1511,11 +1517,18 @@ impl Session {
 
     /// Pin the agent's standing run at resolution while continuing to observe
     /// its live activity. A whole ID outside the list names an older run.
-    fn wait_target(&mut self, handle: &str) -> Result<WaitTarget, AppError> {
+    /// Keeps in `members` the sessions it had to list.
+    fn wait_target(
+        &mut self,
+        handle: &str,
+        members: &mut Option<Vec<Member>>,
+    ) -> Result<WaitTarget, AppError> {
         let own = resolve(self.summaries()?, handle);
-        if !matches!(own, Ok(Some(_))) {
-            let listed = self.listed();
-            if let Some(member) = of_session(&listed, handle)? {
+        if !matches!(own, Ok(Some(_))) && !begins_one(self.summaries()?, handle) {
+            if members.is_none() {
+                *members = Some(self.listed());
+            }
+            if let Some(member) = of_session(members.as_deref().unwrap_or_default(), handle)? {
                 let Some(delegation) = &member.session.delegation else {
                     return Err(not_an_agent(handle, member));
                 };
@@ -2187,9 +2200,10 @@ pub(super) fn execute_with_context(
             let targets = if handles.is_empty() {
                 unfinished(session.summaries()?)
             } else {
+                let mut members = None;
                 handles
                     .iter()
-                    .map(|handle| session.wait_target(handle))
+                    .map(|handle| session.wait_target(handle, &mut members))
                     .collect::<Result<Vec<_>, _>>()?
             };
             if targets.is_empty() {
@@ -2567,8 +2581,9 @@ fn all_requests(session: &mut Session, all: bool) -> Result<CommandOutput, AppEr
 /// closed and what could not be.
 fn close(session: &mut Session, handles: &[String]) -> Result<CommandOutput, AppError> {
     let mut named: Vec<Named> = Vec::with_capacity(handles.len());
+    let mut members = None;
     for handle in handles {
-        let found = session.any_agent(handle)?;
+        let found = session.any_agent_among(handle, &mut members)?;
         if !named.iter().any(|known| known.id() == found.id()) {
             named.push(found);
         }
