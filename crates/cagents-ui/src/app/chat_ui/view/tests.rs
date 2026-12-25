@@ -19015,6 +19015,125 @@ fn the_effort_control_selects_a_level() {
     assert_eq!(effort_segment_label("medium"), "Med");
 }
 
+/// An ACP catalog with a dozen reasoning levels, or a long provider-defined
+/// label, switches from narrow segments to full-width scrollable rows inside
+/// the picker width so every level stays readable and selectable.
+#[test]
+fn large_or_long_reasoning_catalog_uses_full_width_rows() {
+    let target = Target {
+        card: CardId::new(),
+        generation: 1,
+    };
+
+    // 12 levels + Default (13 choices), including a long provider-defined label.
+    let levels: Vec<String> = (1..=11)
+        .map(|index| format!("Budget {index}"))
+        .chain([String::from("Extended deep analysis (32k budget)")])
+        .collect();
+    let dozen = chat::Model {
+        id: "acp-model".into(),
+        label: "ACP Model".into(),
+        reasoning: levels,
+    };
+    let mut control: Element<'_, Message> = widget::container(reasoning_control(
+        target,
+        &dozen,
+        Some("Budget 3"),
+        Some("Budget 2"),
+    ))
+    .width(design::MODEL_POPUP_WIDTH)
+    .into();
+    let target_id = card_control_id(target.card, "chat-reasoning-choice-1");
+    let (laid, messages) = PickerLayout::with_messages(&mut control, Some(&target_id));
+    assert_eq!(laid.description("Budget 2"), Some("Selected"));
+    assert_eq!(laid.description("Default (Budget 3)"), None);
+    assert!(
+        laid.names
+            .iter()
+            .any(|(name, _)| name == "Extended deep analysis (32k budget)"),
+        "{:?}",
+        laid.names
+    );
+    assert!(
+        messages.iter().any(|message| matches!(message,
+            Message::ChatUi(Action::Reasoning(actual, id, Some(effort)))
+                if *actual == target && id == "acp-model" && effort == "Budget 2")),
+        "{messages:?}"
+    );
+    // Every choice gets a full-width row on its own vertical slot (never < 22 px).
+    let choice_bounds: Vec<_> = std::iter::once(card_control_id(
+        target.card,
+        "chat-reasoning-choice-default",
+    ))
+    .chain(
+        (0..12)
+            .map(|index| card_control_id(target.card, &format!("chat-reasoning-choice-{index}"))),
+    )
+    .map(|id| {
+        laid.controls
+            .iter()
+            .find(|(found, _)| *found == id)
+            .unwrap_or_else(|| panic!("missing reasoning choice {id:?}"))
+            .1
+    })
+    .collect();
+    assert!(
+        choice_bounds.iter().all(|bounds| bounds.width >= 200.0),
+        "expected full-width rows, got {choice_bounds:?}"
+    );
+    assert!(
+        choice_bounds.windows(2).all(|pair| pair[1].y > pair[0].y),
+        "expected stacked rows, got {choice_bounds:?}"
+    );
+
+    // Even a small catalog switches to full-width rows when a label is too long
+    // for a horizontal segment.
+    let long_label = chat::Model {
+        id: "acp-long".into(),
+        label: "ACP Long".into(),
+        reasoning: ["Fast", "Extended reasoning budget"]
+            .map(str::to_owned)
+            .into(),
+    };
+    let mut control: Element<'_, Message> = widget::container(reasoning_control(
+        target,
+        &long_label,
+        None,
+        Some("Extended reasoning budget"),
+    ))
+    .width(design::MODEL_POPUP_WIDTH)
+    .into();
+    let long_id = card_control_id(target.card, "chat-reasoning-choice-1");
+    let (laid, messages) = PickerLayout::with_messages(&mut control, Some(&long_id));
+    assert_eq!(
+        laid.description("Extended reasoning budget"),
+        Some("Selected")
+    );
+    assert!(
+        messages.iter().any(|message| matches!(message,
+            Message::ChatUi(Action::Reasoning(actual, id, Some(effort)))
+                if *actual == target && id == "acp-long" && effort == "Extended reasoning budget")),
+        "{messages:?}"
+    );
+    let default_bounds = laid
+        .controls
+        .iter()
+        .find(|(found, _)| *found == card_control_id(target.card, "chat-reasoning-choice-default"))
+        .unwrap()
+        .1;
+    let long_bounds = laid
+        .controls
+        .iter()
+        .find(|(found, _)| *found == long_id)
+        .unwrap()
+        .1;
+    assert!(long_bounds.width >= 200.0, "{long_bounds:?}");
+    assert!(
+        long_bounds.y > default_bounds.y,
+        "{default_bounds:?} vs {long_bounds:?}"
+    );
+}
+
 /// The rail keeps the providers' own order whichever one the conversation
 /// is on, so an icon stays where the reader last found it.
 #[test]
