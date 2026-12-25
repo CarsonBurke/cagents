@@ -4451,15 +4451,6 @@ fn handler_failures_lead_with_what_happened_not_the_raw_error() {
         app.settings_ui.save_error.as_deref(),
         Some("Couldn't find where to keep your settings, so changes won't be saved.")
     );
-
-    let mut app = context_inspector_test_app(false);
-    drop(app.update(Message::NewWindowOpened {
-        saved: Err(String::new()),
-        result: Err(raw.to_owned()),
-    }));
-    let notice = latest_notice(&app);
-    assert_eq!(notice.message, "Couldn't open a new window. Try again.");
-    assert_eq!(notice.details.as_deref(), Some(raw));
 }
 
 /// Opening a worktree that removal holds says so; any other failure to hold
@@ -7749,6 +7740,58 @@ fn a_terminal_whose_connection_ended_raises_no_visibility_notice() {
         "{:?}",
         app.status.as_ref().map(|notice| &notice.message)
     );
+}
+
+/// Hiding the panes for another strip hides every terminal still shown,
+/// whether or not the strip counts it as on screen, as the switcher's preview
+/// isn't, and leaves one already hidden as it was. Showing the strip
+/// again shows only its own pane.
+#[test]
+fn hiding_for_another_strip_hides_every_terminal_still_shown() {
+    use crate::terminal_ipc::TerminalVisibility;
+
+    let (mut app, on_screen, directory) = live_agent_app("sh");
+    let mut others = Vec::new();
+    for _ in 0..2 {
+        let state = terminal_card_state();
+        let card = state.id;
+        let CardKind::Terminal(session) = &state.kind else {
+            unreachable!();
+        };
+        app.cards.insert(
+            card,
+            CardRuntime::Terminal(unconnected_surface(directory.path(), session.id)),
+        );
+        Arc::make_mut(&mut app.durable).cards.push(state);
+        others.push(card);
+    }
+    app.index_cards();
+    app.register_presence(on_screen, Exposure::Visible, Residency::Hot);
+    let [previewed, hidden] = others[..] else {
+        unreachable!();
+    };
+    let Some(CardRuntime::Terminal(surface)) = app.cards.get(&hidden) else {
+        unreachable!();
+    };
+    surface.hide().unwrap();
+    for card in [on_screen, previewed] {
+        assert_eq!(surface_visibility(&app, card), TerminalVisibility::Visible);
+    }
+
+    app.apply_workspace_surface_visibility(false);
+    for card in [on_screen, previewed, hidden] {
+        assert_eq!(surface_visibility(&app, card), TerminalVisibility::Hidden);
+    }
+    assert!(app.status.is_none());
+
+    app.apply_workspace_surface_visibility(true);
+    assert_eq!(
+        surface_visibility(&app, on_screen),
+        TerminalVisibility::Visible
+    );
+    for card in [previewed, hidden] {
+        assert_eq!(surface_visibility(&app, card), TerminalVisibility::Hidden);
+    }
 }
 
 /// A visibility failure names the same pane however the runtimes happen
@@ -20515,7 +20558,9 @@ fn a_diffs_stage_acts_on_its_own_worktree_whatever_the_panel_shows() {
             app.source_control_mutations
                 .get(worktree)
                 .map(|mutation| mutation.kind),
-            app.status.is_some(),
+            app.notices
+                .recent()
+                .any(|entry| entry.notice.message.contains("isn’t in an open project")),
         )
     };
     let hunk = |card, runtime: &RepositoryRuntime| RepositoryAction::StageHunk {
@@ -21859,6 +21904,30 @@ fn a_folder_another_user_owns_says_how_to_trust_it() {
         "Another user owns /srv/their app, so Git won't read it. If you trust it, run git config --global --add safe.directory '/srv/their app' in a terminal, then try again."
     );
     assert!(error.cause.unwrap().contains(diagnostic));
+}
+
+#[test]
+fn a_trust_command_is_offered_for_exactly_one_folder() {
+    for folder in ["/srv/*", "/srv/a*b"] {
+        let error = repository_load::discover_checkout_error(
+            Path::new(folder),
+            crate::project_location::DiscoverError::GitDiscoveryFailed {
+                directory: PathBuf::from(folder),
+                diagnostic: format!(
+                    "fatal: detected dubious ownership in repository at '{folder}'\n\
+                     To add an exception for this directory, call:\n\n\
+                     \tgit config --global --add safe.directory '{folder}'"
+                ),
+            },
+        );
+        assert_eq!(
+            error.summary,
+            format!(
+                "Another user owns {folder}, so Git won't read it. Open a copy that you own instead."
+            )
+        );
+        assert_eq!(error.cause, None);
+    }
 }
 
 /// Whoever owns the folder chose its name, which Git repeats.

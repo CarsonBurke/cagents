@@ -1746,6 +1746,44 @@ fn a_chat_shown_again_catches_up_with_what_it_missed() {
     }
 }
 
+/// The window follows what arrives, and would push out what a reader reads.
+/// One left at the first line of an answer takes it over with the first notch
+/// from there, whichever way, and further notches cost the model nothing.
+#[test]
+fn a_reader_left_at_an_answer_says_once_that_they_read_on() {
+    let long = "One line of a long answer.\n\n".repeat(80);
+    for (y, expected) in [(-40.0, Page::Newer), (40.0, Page::Earlier)] {
+        let mut reader = NativeReader::new(&[
+            said("before", chat::Role::Assistant, long.clone()),
+            said("prompt", chat::Role::User, "Why?"),
+            said("answer", chat::Role::Assistant, long.clone()),
+        ]);
+        reader.drain();
+        drop(reader.fresh_frame());
+        reader.lay_out();
+        let rest = reader.runtime().scroll_memory.resting();
+        assert_eq!(rest.expect("rests at its first line").message, "answer");
+
+        let mut frame = reader.frame();
+        let over = iced::mouse::Cursor::Available(frame.read().viewport.center());
+        let mut notch = || {
+            let wheel = iced::mouse::Event::WheelScrolled {
+                delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y },
+            };
+            let messages = frame.update(iced::Event::Mouse(wheel), over);
+            messages
+                .into_iter()
+                .filter_map(|message| match message {
+                    Message::ChatUi(Action::Scrolled(_, None, _, direction)) => direction,
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(notch(), [expected]);
+        assert!(notch().is_empty());
+    }
+}
+
 /// A reply or prompt shorter than its Copy and time keeps those on one line,
 /// as wide as they are drawn alone, rather than wrapping them into the
 /// message's own width over the message (#7686): a prompt's beneath it, at
@@ -7546,8 +7584,8 @@ fn fixture_accounts() -> ChatAccounts<'static> {
 }
 
 /// A draft says why it won't start on the reader's default only while Send
-/// may choose its account: one that names a skill or a command starts on the
-/// account it shows, and a started chat has its account already.
+/// may choose its account: one that is a command starts on the account it
+/// shows, and a started chat has its account already.
 #[test]
 fn a_draft_says_why_it_leaves_the_default_while_send_may_choose() {
     let (mut runtime, _handle) = furnished_runtime();
@@ -7566,7 +7604,7 @@ fn a_draft_says_why_it_leaves_the_default_while_send_may_choose() {
     for (draft, said) in [
         ("", accounts.rerouted),
         ("Fix the layout", accounts.rerouted),
-        ("/review the layout", None),
+        ("/review the layout", accounts.rerouted),
         ("/resume layout", None),
     ] {
         runtime.replace_draft(text_editor::Content::with_text(draft));
@@ -9799,6 +9837,108 @@ fn multistep_card_detail_stays_prepared_across_external_item_toggle() {
     );
 }
 
+/// A selection and Find take from an opened call what its detail draws, and
+/// not the parts it leaves out as already said or meant only for the model.
+#[test]
+fn an_opened_call_selects_only_what_it_draws() {
+    use chat::ToolStatus::{Failed, Succeeded};
+    let question = r#"{"questions":[{"question":"Which port?","options":[{"label":"8080"}]}]}"#;
+    let plan = r##"{"plan":"# Retry uploads"}"##;
+    let states = r#"{"thread-a":{"status":{"type":"completed"},"message":"Docs checked"}}"#;
+    for (provider, name, input, output, status, drawn) in [
+        (
+            Provider::Claude,
+            "AskUserQuestion",
+            question,
+            "Which port? 8080",
+            Succeeded,
+            (false, true),
+        ),
+        (
+            Provider::Claude,
+            "AskUserQuestion",
+            question,
+            "Skipped",
+            Succeeded,
+            (true, true),
+        ),
+        (
+            Provider::Claude,
+            "ExitPlanMode",
+            plan,
+            "Approved · auto-accept edits",
+            Succeeded,
+            (false, false),
+        ),
+        (
+            Provider::Claude,
+            "ExitPlanMode",
+            plan,
+            "You are not in plan mode.",
+            Failed,
+            (false, true),
+        ),
+        (
+            Provider::Claude,
+            "EnterPlanMode",
+            "{}",
+            "Entered plan mode. Explore the codebase first.",
+            Succeeded,
+            (false, false),
+        ),
+        (
+            Provider::Claude,
+            "EnterPlanMode",
+            "{}",
+            "Plan mode is unavailable.",
+            Failed,
+            (false, true),
+        ),
+        (
+            Provider::Codex,
+            "wait",
+            r#"{"timeout_ms":5000}"#,
+            states,
+            Succeeded,
+            (true, false),
+        ),
+    ] {
+        let item = chat::Item {
+            id: "call".into(),
+            role: chat::Role::Assistant,
+            content: ItemContent::Tool {
+                name: name.into(),
+                input: input.into(),
+                output: output.into(),
+                status,
+            },
+            started_at: None,
+            at: None,
+        };
+        let (runtime, _handle) = frame_cost::live_runtime_of(provider, std::slice::from_ref(&item));
+        let target = runtime.target;
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.cards
+            .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
+        // The row, and the call a card keeps folded beneath it.
+        drop(app.handle_chat_ui(Action::Toggle(target, "call".into())));
+        drop(app.handle_chat_ui(Action::Unfold(target, "call".into(), "call".into())));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        preparation::drain_fixture(runtime);
+        assert!(runtime.row_expanded(&item));
+        let cached = &runtime.cache[&item.id];
+        assert!(cached.tool_input.is_some() && cached.tool_output.is_some());
+        let mut catalog = selection::Source::default();
+        runtime.selection_item(&mut catalog, &item, turn::Slot::Card, true);
+        let blocks = catalog.build(None).search_blocks();
+        let holds = |path: u32| {
+            let identity = selection::logical_identity(&item.id, &[path]);
+            blocks.iter().any(|(block, _)| *block == identity)
+        };
+        assert_eq!((holds(4), holds(5)), drawn, "{name}: {output}");
+    }
+}
+
 #[test]
 fn report_outcomes_require_a_canonical_task_heading() {
     for (heading, title, outcome) in [
@@ -10229,6 +10369,218 @@ fn monitor_event_output_remains_visible_and_selectable_without_expanding() {
         catalog.build(None).retained_plain_bytes() > 0,
         "visible event has selection geometry"
     );
+}
+
+/// Text drawn with a place in the selection, in the order drawn.
+#[derive(Default)]
+struct PlacedInSelection(Vec<(u64, String)>);
+
+impl iced::advanced::widget::Operation for PlacedInSelection {
+    fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {
+        visit(self);
+    }
+    fn custom(
+        &mut self,
+        _: Option<&widget::Id>,
+        _: iced::Rectangle,
+        state: &mut dyn std::any::Any,
+    ) {
+        if let Some(prose) = state.downcast_ref::<selectable_prose::State>()
+            && let Some(logical) = &prose.logical
+        {
+            self.0.push((logical.identity, prose.plain.to_string()));
+        }
+    }
+}
+
+/// A delivered message's heading goes on beneath its row where it has more
+/// lines, or a first line longer than the row carries. Each is selected in
+/// its place above the message.
+#[test]
+fn an_opened_deliverys_heading_is_selected_as_drawn() {
+    let long = "long ".repeat(300);
+    let long = long.trim_end();
+    for (kind, summary, heading) in [
+        (
+            chat::DeliveryKind::Message,
+            "Suite passes\nTwo were slow\nOne was skipped".to_owned(),
+            vec!["Two were slow\nOne was skipped".to_owned()],
+        ),
+        (
+            chat::DeliveryKind::Message,
+            format!("{long}\nlater"),
+            vec!["later".to_owned(), format!("Message from tester: {long}")],
+        ),
+        (
+            chat::DeliveryKind::Notice,
+            long.to_owned(),
+            vec![long.to_owned()],
+        ),
+        (
+            chat::DeliveryKind::Message,
+            "Suite passes".to_owned(),
+            vec![],
+        ),
+    ] {
+        let mut item = frame_cost::transcript(1).remove(0);
+        item.id = "delivery".into();
+        item.content = ItemContent::Delivery {
+            kind,
+            from: "tester".into(),
+            sender: "tester-session".into(),
+            summary,
+            body: "All the details.".into(),
+        };
+        let (mut runtime, _handle) = frame_cost::live_runtime(&[item]);
+        let item = runtime.snapshot.items[0].clone();
+        let selected = |runtime: &Runtime| {
+            let mut catalog = selection::Source::default();
+            runtime.selection_item(&mut catalog, &item, turn::Slot::Prose, true);
+            catalog
+                .build(None)
+                .search_blocks()
+                .into_iter()
+                .map(|(identity, text)| (identity, text.to_string()))
+                .collect::<Vec<_>>()
+        };
+        assert!(selected(&runtime).is_empty(), "closed, it shows none of it");
+        runtime.expanded.edit().insert(item.id.clone());
+        let selected = selected(&runtime);
+        let mut expected = heading;
+        expected.push("All the details.".into());
+        assert_eq!(
+            selected.iter().map(|(_, text)| text).collect::<Vec<_>>(),
+            expected.iter().collect::<Vec<_>>()
+        );
+        let settings = design::markdown_settings(&cosmic::Theme::dark(), design::TEXT_TRANSCRIPT);
+        let renderer = crate::app::tests::headless_renderer();
+        let mut view = runtime.delivery_view(&item, &runtime.cache[&item.id], settings);
+        let (mut tree, node) = laid_out(&mut view, &renderer, iced::Size::new(600.0, 4000.0));
+        let drawn = operated(
+            &mut view,
+            &mut tree,
+            &node,
+            &renderer,
+            PlacedInSelection::default(),
+        );
+        assert_eq!(drawn.0, selected);
+    }
+}
+
+/// An open launch is selected as its detail draws it: a brief its agents
+/// share above their prompts, then what came back, but for the reason a
+/// refused launch gives, which its row says.
+#[test]
+fn an_open_launch_is_selected_as_drawn() {
+    use chat::ToolStatus::{Failed, Succeeded};
+    let audit = r#"{"description":"Audit","prompt":"Audit it."}"#;
+    let shared = r#"{"context":"Shared notes","tasks":[{"name":"Docs","agent":"task","task":"Write docs"},{"name":"Tests","agent":"task","task":"Write tests"}]}"#;
+    let refusal = "Agent type 'reviewer' not found";
+    for (provider, name, input, output, status, expected) in [
+        (
+            Provider::Claude,
+            "Agent",
+            audit,
+            refusal,
+            Failed,
+            vec!["Audit it."],
+        ),
+        (
+            Provider::Claude,
+            "Agent",
+            audit,
+            "All clear.",
+            Succeeded,
+            vec!["Audit it.", "All clear."],
+        ),
+        (
+            Provider::Omp,
+            "task",
+            shared,
+            "",
+            Succeeded,
+            vec!["Shared notes", "Write docs", "Write tests"],
+        ),
+    ] {
+        let item = chat::Item {
+            id: "launch".into(),
+            role: chat::Role::Assistant,
+            content: ItemContent::Tool {
+                name: name.into(),
+                input: input.into(),
+                output: output.into(),
+                status,
+            },
+            started_at: None,
+            at: None,
+        };
+        let (mut runtime, _handle) =
+            frame_cost::live_runtime_of(provider, std::slice::from_ref(&item));
+        runtime.expanded.edit().insert(item.id.clone());
+        let mut catalog = selection::Source::default();
+        runtime.selection_item(&mut catalog, &item, turn::Slot::Card, true);
+        let selected: Vec<_> = catalog
+            .build(None)
+            .search_blocks()
+            .into_iter()
+            .map(|(identity, text)| (identity, text.to_string()))
+            .collect();
+        assert_eq!(
+            selected.iter().map(|(_, text)| text).collect::<Vec<_>>(),
+            expected
+        );
+        let settings = design::markdown_settings(&cosmic::Theme::dark(), design::TEXT_TRANSCRIPT);
+        let renderer = crate::app::tests::headless_renderer();
+        let cached = &runtime.cache[&item.id];
+        let coordinated = cached.coordination.as_deref().expect("a launch");
+        let mut card = runtime.coordination_card(&item, cached, coordinated, settings);
+        let (mut tree, node) = laid_out(&mut card, &renderer, iced::Size::new(600.0, 4000.0));
+        let drawn = operated(
+            &mut card,
+            &mut tree,
+            &node,
+            &renderer,
+            PlacedInSelection::default(),
+        );
+        assert_eq!(drawn.0, selected);
+    }
+}
+
+/// A command that only waited for an agent draws the messages that arrived
+/// above its output, and leaves the agent's answer to the output.
+#[test]
+fn a_lone_waits_result_is_selected_in_its_output() {
+    let item = chat::Item {
+        id: "wait".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Command {
+            label: String::new(),
+            command: "cagents agent wait 1a2b3c4d".into(),
+            working_directory: "/project".into(),
+            action: chat::CommandAction::Run,
+            status: chat::ToolStatus::Succeeded,
+            exit_code: Some(0),
+            duration_ms: None,
+            output: "agent 1a2b3c4d (codex) run 5e6f7a8b Succeeded\n\nAll green.\n\n\n\
+                     Messages arrived while waiting:\n\nab12  from the user\n  hi\n\n\
+                     hint: `cagents reply ab12 MESSAGE` answers it; \
+                     `cagents agent wait 1a2b3c4d` waits again"
+                .into(),
+        },
+        started_at: None,
+        at: None,
+    };
+    let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
+    runtime.expanded.edit().insert(item.id.clone());
+    let coordinated = runtime.cache[&item.id].coordination.as_deref().unwrap();
+    assert!(!coordinated.is_card());
+    assert_eq!(coordinated.contents().count(), 2);
+    let mut catalog = selection::Source::default();
+    runtime.selection_item(&mut catalog, &item, turn::Slot::Card, true);
+    let blocks = catalog.build(None).search_blocks();
+    let holds = |said: &str| blocks.iter().any(|(_, text)| text.as_ref() == said);
+    assert!(holds("hi"));
+    assert!(!holds("All green."));
 }
 
 #[test]
@@ -13008,6 +13360,113 @@ fn a_question_is_split_only_where_the_provider_drew_a_boundary() {
     assert_eq!(
         question_and_context("```\ngit push --force\n```"),
         ("", "git push --force")
+    );
+}
+
+/// What a request in the conversation shows of `description`, above its
+/// answers.
+fn request_texts(description: &str) -> Vec<String> {
+    let (mut runtime, handle) = frame_cost::live_runtime(&[]);
+    publish_working(&mut runtime, &handle, |snapshot| {
+        snapshot.requests = vec![chat::Request {
+            kind: chat::RequestKind::Consent,
+            id: "asked".into(),
+            title: "Asked".into(),
+            description: description.into(),
+            fields: vec![],
+            actions: vec![choice("accept"), choice("decline")],
+            subject: None,
+        }];
+    });
+    let renderer = crate::app::tests::headless_renderer();
+    let mut element = runtime.requests_view(true, 960.0, 900.0, None);
+    let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(960.0, 900.0));
+    operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        TextsAndProse::default(),
+    )
+    .0
+}
+
+/// Only a language cagents writes is markup. Whatever else a fence's line
+/// says, and a fence around nothing, is shown as it was sent.
+#[test]
+fn a_request_shows_its_text_whole() {
+    for description in [
+        "Continue?\n```production\nok\n```",
+        "Continue?\n```sh then restart\nok\n```",
+        "Continue?\n```text production\n```",
+        "Continue?\n```sh\n```",
+        "Continue?\n```\n  \n```",
+        "Continue?\n```production\nok",
+        "Continue?\n```production\nok\n```\nThen:\n```sh\nls\n```",
+        "Continue?\n\n```production\nfirst\n\nsecond\n```",
+        "```production\nok\n```",
+    ] {
+        let shown = request_texts(description);
+        assert!(
+            shown.iter().any(|text| text == description),
+            "{description:?}: {shown:?}"
+        );
+    }
+}
+
+/// A block whose fence names a language cagents writes, or none, is set
+/// apart without its fence, and holds everything down to the last one.
+#[test]
+fn a_request_sets_its_fenced_block_apart() {
+    for (description, block) in [
+        ("Continue?\n\n```sh\nls -a\n```", "ls -a"),
+        ("Continue?\n```diff\n-old\n+new\n```", "-old\n+new"),
+        ("Continue?\n```text\nname: a\n```", "name: a"),
+        ("Continue?\n``` SH \r\nls -a\n```", "ls -a"),
+        ("Continue?\n```\nls -a\n```", "ls -a"),
+        ("Continue?\n```sh\nls -a", "ls -a"),
+        ("Continue?\n```sh\necho ```", "echo ```"),
+        ("Continue?\n```text\n  a:\n    b\n```", "  a:\n    b"),
+        ("Continue?\r\n```text\r\n\r\n  a\r\n```\r\n", "  a"),
+        (
+            "Continue?\n```sh\nls\n```\nThen:\n```production\nrm a\n```",
+            "ls\n```\nThen:\n```production\nrm a",
+        ),
+    ] {
+        let shown = request_texts(description);
+        for part in ["Continue?", block] {
+            assert!(
+                shown.iter().any(|text| text == part),
+                "{description:?}: {shown:?}"
+            );
+        }
+    }
+}
+
+/// What comes with an authorization page is written out as a request is.
+#[test]
+fn an_authorization_page_spells_out_its_instructions() {
+    let (mut runtime, handle) = frame_cost::live_runtime(&[]);
+    publish_working(&mut runtime, &handle, |snapshot| {
+        snapshot.open_url = Some((
+            "https://example.com/authorize".into(),
+            "Sign in\u{200b} to go on".into(),
+        ));
+    });
+    let renderer = crate::app::tests::headless_renderer();
+    let mut element = view_at(&runtime, 960.0);
+    let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(960.0, 900.0));
+    let shown = operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        TextsAndProse::default(),
+    )
+    .0;
+    assert!(
+        shown.iter().any(|text| text == "Sign in\\u{200b} to go on"),
+        "{shown:?}"
     );
 }
 

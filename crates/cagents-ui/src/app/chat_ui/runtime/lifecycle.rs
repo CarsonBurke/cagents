@@ -121,6 +121,17 @@ impl Runtime {
     pub(in crate::app) fn is_visible(&self) -> bool {
         self.visible.load(Ordering::Relaxed)
     }
+    /// This chat, where it is on screen with messages of the provider's
+    /// `conversation` that Find can go through.
+    pub(in crate::app) fn shows_conversation(&self, conversation: &str) -> Option<Target> {
+        (self.is_visible()
+            && self.session.launch.session_id.as_deref() == Some(conversation)
+            && self.selected_subagent.is_none()
+            && !self.awaiting_admission()
+            && !self.snapshot.items.is_empty()
+            && self.can_page())
+        .then_some(self.target)
+    }
 
     pub(in crate::app) fn set_disconnected(&mut self, disconnected: bool) {
         self.disconnected = disconnected;
@@ -168,10 +179,11 @@ impl Runtime {
         images::sync(self);
         let result = self.present();
         if visible {
+            let mut pass = TranscriptPass::Skipped;
             if changed {
                 // Times read while it was hidden may have moved on.
                 self.relabel_times(&crate::ui_controls::Calendar::now());
-                self.refresh();
+                pass = self.refresh_transcript();
                 if self.presentation_evicted
                     && (self.snapshot.error.is_some() || self.error.is_some())
                 {
@@ -181,10 +193,14 @@ impl Runtime {
                 }
                 self.observe_visible_limit();
             }
-            if rewarmed {
-                // Work that waited while hidden: items still loading when the
-                // chat hid, and a syntax theme changed meanwhile. Everything
-                // else is already prepared, so this only revisits the window.
+            if rewarmed
+                && (self.folded_report_unprepared()
+                    || pass == TranscriptPass::Skipped && self.owes_return_pass())
+            {
+                // Work that waited while hidden, such as items still loading
+                // when the chat hid or a syntax theme changed meanwhile.
+                // Everything else is already prepared, and what was published
+                // meanwhile was prepared as it was installed.
                 let snapshot = self.snapshot.clone();
                 drop(self.prepare_transcript_cache(&snapshot));
             }
@@ -428,7 +444,7 @@ impl Runtime {
         self.release_transcript_caches();
         self.held_results = Default::default();
         self.logical_prose.release();
-        Arc::make_mut(&mut self.snapshot).evict_transcript();
+        Snapshot::evict_shared_transcript(&mut self.snapshot);
         self.prose_layout = Arc::default();
         self.history.release_if_idle();
         tracing::trace!(target: "cagents::memory", process_id = std::process::id(), owner = "chat_runtime", chat_id = %self.session.id,
@@ -466,10 +482,7 @@ impl Runtime {
             {
                 *status = logical_prose::MissingPrefix::Unavailable;
             }
-            if self.visible.load(Ordering::Relaxed) {
-                let snapshot = self.snapshot.clone();
-                self.prepare_transcript_cache(&snapshot);
-            }
+            self.prepare_again();
         }
     }
 
@@ -560,10 +573,12 @@ impl Runtime {
     }
 
     pub(in crate::app) fn show(&mut self, visible: bool) {
+        let shown_already = self.is_visible();
         if let Err(error) = self.set_visible(visible) {
             self.error = Some(error);
         }
-        if visible {
+        // Coming into view already refreshed it.
+        if visible && shown_already {
             self.refresh();
         }
     }

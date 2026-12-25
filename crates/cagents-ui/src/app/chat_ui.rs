@@ -789,6 +789,9 @@ struct CapacityRoute {
     revision: u64,
     launch: chat::Launch,
     settings: SendSettings,
+    /// The skills the draft offered, which the chosen account's were
+    /// compared with.
+    skills: Vec<chat::Skill>,
     cancel: RouteCancel,
 }
 
@@ -1655,7 +1658,7 @@ impl State {
     /// is gone, so this holds nothing the reader is looking at; only work that
     /// replaces the daemon or the process hearing its answer waits for it.
     /// A stop parked while its computer is away waits for nothing here: it
-    /// is saved, and the next window resumes it.
+    /// is saved, and the next window offers it again.
     pub(super) fn closing_in_background(&self) -> bool {
         self.background_closes
             .values()
@@ -5502,4 +5505,12 @@ thread_local! { static REPORT_COLLAPSE_VISITS: std::cell::Cell<usize> = const { 
 #[cfg(test)]
 pub(super) fn report_collapse_visits() -> usize {
     REPORT_COLLAPSE_VISITS.with(std::cell::Cell::get)
+}
+#[cfg(test)]
+thread_local! { static TRANSCRIPT_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+/// How many times chats on this thread passed over their whole transcript to
+/// prepare its messages.
+#[cfg(test)]
+fn transcript_passes() -> usize {
+    TRANSCRIPT_PASSES.with(std::cell::Cell::get)
 }
