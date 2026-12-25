@@ -1939,6 +1939,9 @@ struct GhAuthAccount {
     scopes: Option<String>,
     #[serde(default)]
     git_protocol: Option<String>,
+    /// Why gh couldn't check the account, where it couldn't.
+    #[serde(default)]
+    error: Option<String>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -3434,6 +3437,18 @@ pub fn parse_auth_status(output: &[u8], host: &str) -> Result<GhAuthStatus, GitH
         .iter()
         .find(|account| account.active)
         .ok_or_else(|| GitHubError::NoActiveAccount(host.into()))?;
+    // Offline, gh reports the account as one it couldn't check. That says
+    // nothing about whether it is signed in.
+    let unreached = match (account.state.as_str(), account.error.as_deref()) {
+        ("timeout", _) => Some("the check of its account timed out"),
+        ("error", Some(error)) if is_connection_failure(error) => Some(error),
+        _ => None,
+    };
+    if let Some(why) = unreached {
+        return Err(GitHubError::Inspection(format!(
+            "error connecting to {host}: {why}"
+        )));
+    }
     let state = match account.state.as_str() {
         "success" => GhAuthState::Authenticated,
         "none" | "unauthenticated" => GhAuthState::Unauthenticated,

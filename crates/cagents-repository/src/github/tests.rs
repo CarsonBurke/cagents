@@ -554,6 +554,26 @@ fn auth_parser_uses_active_state_without_exposing_token_source() {
     assert_eq!(status.scopes.as_deref(), Some("repo"));
 }
 
+#[test]
+fn an_account_gh_could_not_check_offline_is_not_signed_out() {
+    let read = |account: &str| {
+        let output = format!(
+            r#"{{"hosts":{{"github.com":[{{"active":true,"host":"github.com","login":"octo",{account}}}]}}}}"#
+        );
+        parse_auth_status(output.as_bytes(), "github.com")
+    };
+    for account in [
+        r#""state":"error","error":"Get \"https://api.github.com/\": dial tcp 192.0.2.1:443: connect: network is unreachable""#,
+        r#""state":"timeout""#,
+    ] {
+        let unread = GitHubAvailability::from_error(read(account).unwrap_err());
+        assert!(unread.is_out_of_reach(), "{unread:?}");
+    }
+    let refused =
+        read(r#""state":"error","error":"HTTP 401: Bad credentials (https://api.github.com/)""#);
+    assert_eq!(refused.unwrap().state, GhAuthState::Invalid);
+}
+
 fn unsupported_auth_json() -> Result<ProcessOutput, ProcessFailure> {
     let mut output = failed(1, b"")?;
     output.stderr = b"unknown flag: --json\n\nUsage: gh auth status [flags]\n".to_vec();

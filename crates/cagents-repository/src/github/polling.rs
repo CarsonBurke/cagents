@@ -271,7 +271,13 @@ fn record_transient_failure(budget: &mut Budget, host: &str, unconnected: bool) 
             .bytes()
             .fold(now(), |n, b| n.wrapping_mul(31).wrapping_add(b as u64))
             % 11;
-        budget.due = now().saturating_add(delay.min(1800) + jitter);
+        let due = now().saturating_add(delay.min(1800) + jitter);
+        // What the host's own errors asked for still stands.
+        budget.due = if unconnected {
+            budget.due.max(due)
+        } else {
+            due
+        };
         budget.rate_limited = false;
     }
 }
@@ -1031,6 +1037,8 @@ Retry-After: 120
         for _ in 0..40 {
             failed(host, &failure("gh: Bad Gateway (HTTP 502)\n"));
         }
+        assert!(wait() > 1000);
+        failed(host, &failure("error connecting to api.github.com\n"));
         assert!(wait() > 1000);
         BUDGETS.lock().unwrap().remove(host);
     }

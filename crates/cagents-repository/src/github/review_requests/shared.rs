@@ -5,7 +5,8 @@
 use super::{HistoryPage, Page, scan::Scan, scan::Work};
 use crate::{
     github::{
-        GitHubError, GitHubRepoKey, GitHubService, PullRequestKey, Revalidation, polling, pr_status,
+        GitHubError, GitHubRepoKey, GitHubService, PullRequestKey, Revalidation,
+        is_connection_failure, polling, pr_status,
     },
     process::{
         CancellationToken, CommandSpec, ProcessExecutor, ProcessFailure, ProcessFailureKind,
@@ -148,6 +149,9 @@ impl Stored {
     ) -> (Vec<u64>, bool) {
         let mut observed = Vec::new();
         let mut finished_census = false;
+        let unconnected = reply
+            .as_ref()
+            .is_err_and(|error| is_connection_failure(&error.reported_detail()));
         let applied = reply.map_err(|error| error.to_string()).and_then(|reply| {
             let viewer = match &reply {
                 Reply::Page(page) => &page.viewer,
@@ -195,8 +199,16 @@ impl Stored {
                 self.record_error(error);
                 self.attention_scan_start = None;
                 observed.clear();
-                self.failures = self.failures.saturating_add(1);
-                self.page_due = completed.saturating_add(backoff(self.failures));
+                // One that never reached GitHub cost it nothing, and nothing
+                // says when the network is back but the next.
+                let wait = if unconnected {
+                    self.failures = self.failures.max(1);
+                    REFRESH
+                } else {
+                    self.failures = self.failures.saturating_add(1);
+                    backoff(self.failures)
+                };
+                self.page_due = completed.saturating_add(wait);
             } else {
                 self.error = None;
                 self.failures = 0;
@@ -1110,6 +1122,35 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(next.scan.viewer.unwrap().id, "alice");
+    }
+
+    #[test]
+    fn a_census_without_a_connection_is_tried_again_every_minute() {
+        let root = private_root();
+        let cancel = CancellationToken::new();
+        let poll = |at: u64, why: &str| {
+            poll_with(
+                root.path(),
+                "account",
+                &repository(),
+                &cancel,
+                || at,
+                |_, _| Err(GitHubError::Inspection(why.into())),
+                || Ok(()),
+                unprobed,
+            )
+            .unwrap()
+            .due
+        };
+        let mut at = 1000;
+        for _ in 0..10 {
+            let due = poll(at, "error connecting to api.github.com");
+            assert_eq!(due, at + REFRESH);
+            at = due;
+        }
+        // GitHub's own errors still wait longer each time.
+        let due = poll(at, "gh: Bad Gateway (HTTP 502)");
+        assert_eq!(due, at + 2 * REFRESH);
     }
 
     #[test]
