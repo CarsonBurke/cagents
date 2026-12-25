@@ -260,7 +260,7 @@ fn confirming_close_after_a_device_version_change_keeps_the_update_guidance() {
         Some("fixture-device"),
     );
     assert!(matches!(failure.outcome(), CloseOutcome::Kept(kept)
-        if kept.reason.contains("stop its cagents daemon")));
+        if kept.reason.contains("stop its background service")));
 }
 
 #[test]

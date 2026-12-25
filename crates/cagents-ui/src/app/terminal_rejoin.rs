@@ -522,12 +522,18 @@ impl Cagents {
         rejoins.answered.remove(&card);
     }
 
-    /// The daemon's health changed. One that answers again is asked for
-    /// what lost it; one that went away is looked at again soon, as the
-    /// terminals whose connections it dropped give up on them.
+    /// The daemon's health changed. One that answers again, or took another's
+    /// place, is asked at once for what lost it, and once more shortly after:
+    /// a terminal still trying its old connection gives up only then. One
+    /// that went away is looked at again soon for the same reason.
     pub(super) fn terminal_daemon_health_changed(&mut self, answered_again: bool) -> Task<Message> {
         if answered_again {
-            self.rejoin_lost_terminals_again()
+            let task = self.rejoin_lost_terminals_again();
+            if self.shows_terminals() {
+                Task::batch([task, self.arm_terminal_rejoin(AGAIN[0])])
+            } else {
+                task
+            }
         } else if self.daemon_out_of_reach() && self.terminal_recovery.rejoins.due.is_none() {
             self.arm_terminal_rejoin(AGAIN[0])
         } else {
@@ -551,16 +557,20 @@ impl Cagents {
         // given up yet: while the daemon stays away, or just after a wake,
         // look again, as long as the window shows a terminal at all.
         let woke = std::mem::take(&mut self.terminal_recovery.rejoins.woke);
-        let terminals =
-            self.durable.cards.iter().any(|state| {
-                state.existence.is_open() && matches!(state.kind, CardKind::Terminal(_))
-            });
-        if terminals
+        if self.shows_terminals()
             && (woke || self.daemon_out_of_reach() || self.terminals_lost_off_the_primary())
         {
             return Task::batch([task, self.arm_terminal_rejoin(AGAIN[1])]);
         }
         task
+    }
+
+    /// Whether the window has a terminal open at all.
+    fn shows_terminals(&self) -> bool {
+        self.durable
+            .cards
+            .iter()
+            .any(|state| state.existence.is_open() && matches!(state.kind, CardKind::Terminal(_)))
     }
 
     fn arm_terminal_rejoin(&mut self, after: Duration) -> Task<Message> {
@@ -928,9 +938,10 @@ mod tests {
             crate::daemon_health::State::Responsive,
         )));
         assert!(app.terminal_recovery.rejoins.in_flight.contains(&card));
-        assert_eq!(app.terminal_recovery.rejoins.due, None);
+        let last = app.terminal_recovery.rejoins.due.expect("one more look");
 
-        // It is back: nothing is left armed, nor on record.
+        // It is back: the look that follows finds nothing, and nothing is
+        // left armed, nor on record.
         let hosted = Peer::new(session.clone(), peer.handle.proof().unwrap());
         let started = StartedTerminal {
             handle: hosted.handle.clone().into(),
@@ -947,8 +958,54 @@ mod tests {
             app.cards.get(&card),
             Some(CardRuntime::Terminal(_))
         ));
+        drop(app.update(Message::TerminalRejoinDue(last)));
+        assert!(app.terminal_recovery.rejoins.in_flight.is_empty());
         assert_eq!(app.terminal_recovery.rejoins.due, None);
         assert!(app.terminal_recovery.rejoins.unreached.is_empty());
+    }
+
+    /// A terminal tries its old connection for some seconds after the daemon
+    /// is back, or another took its place. One that gives up only after the
+    /// window asked for the lost ones is still looked for, once.
+    #[test]
+    fn a_terminal_that_gives_up_after_the_daemon_is_back_is_looked_for() {
+        use crate::app::notification_ui::Action;
+        fn bind(app: &mut Cagents, id: &str) {
+            drop(app.update_notifications(Action::HostDisconnected));
+            drop(
+                app.update_notifications(Action::HostBound(HostSessionProof {
+                    host_session_id: crate::model::HostSessionId::new(id),
+                    boot_id: crate::model::BootId::new("boot"),
+                    host_incarnation: crate::model::HostIncarnation::new(id),
+                })),
+            );
+        }
+        for replaced_unseen in [false, true] {
+            let (mut app, card, peer) = fixture();
+            if replaced_unseen {
+                bind(&mut app, "first");
+                assert_eq!(app.terminal_recovery.rejoins.due, None);
+                bind(&mut app, "second");
+            } else {
+                unreachable(&mut app);
+                drop(app.update(Message::DaemonHealth(
+                    crate::daemon_health::State::Responsive,
+                )));
+            }
+            assert!(app.terminal_recovery.rejoins.in_flight.is_empty());
+
+            let (session, _) = lose(&mut app, card, &peer);
+            let due = app.terminal_recovery.rejoins.due.expect("one more look");
+            assert!(due <= Instant::now() + AGAIN[0]);
+            drop(app.update(Message::TerminalRejoinDue(due)));
+            refuse(
+                &mut app,
+                card,
+                &session,
+                Refused::Answered("fixture: not hosted".into()),
+            );
+            assert_eq!(app.terminal_recovery.rejoins.due, None, "then it stops");
+        }
     }
 
     /// A local window keeps Retry while its daemon is away, since Retry can
