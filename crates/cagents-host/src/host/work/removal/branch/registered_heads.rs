@@ -45,14 +45,38 @@ fn strip_line(bytes: &[u8]) -> &[u8] {
 fn path(bytes: &[u8]) -> &Path {
     Path::new(OsStr::from_bytes(bytes))
 }
-/// What to do about a linked worktree that isn't where Git recorded it. Not
-/// `git worktree prune`, which would forget every other missing worktree too.
-fn recover_worktree(place: &Path) -> String {
+/// The checkout's `.git` that a registered admin's `gitdir` names. Git writes a
+/// relative one with `worktree.useRelativePaths`. It is resolved by name alone,
+/// as the folder may be gone. One that leads through a link then differs from
+/// the real path Git lists, and is refused.
+fn backlink_target(admin: &Path, backlink: &[u8]) -> PathBuf {
+    let marker = path(strip_line(backlink));
+    if marker.is_absolute() {
+        marker.to_owned()
+    } else {
+        crate::host::work::conversations::normalize(&admin.join(marker))
+    }
+}
+/// Why a linked worktree isn't at `place`, where Git recorded it, and what to
+/// do. Removing one deletes its folder, so that is advised only without one.
+/// Not `git worktree prune`, which would forget every other missing worktree.
+fn misplaced_worktree(place: &Path) -> String {
+    let shown = place.display();
+    let gone = place
+        .symlink_metadata()
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    if !gone {
+        return format!(
+            "What is at {shown} doesn't match Git's record of a worktree there. Run \
+             `git worktree repair` in that folder, then delete the branch again."
+        );
+    }
     format!(
-        "If its folder was moved, run `git worktree repair` in it. If it is on a disk that isn't \
-         connected, connect the disk first. If it is gone for good, run \
-         `git worktree remove {}` in the project, which also drops anything staged there and any \
-         commits on no branch. Then delete the branch again.",
+        "The folder of the worktree at {shown} is gone. If it was moved, run \
+         `git worktree repair` in it. If it is on a disk that isn't connected, connect the disk \
+         first. If it is gone for good, run `git worktree remove {}` in the project; if it is \
+         locked, unlock it first. Removing it also drops anything staged there and any commits \
+         on no branch. Then delete the branch again.",
         shell_quote(&place.to_string_lossy())
     )
 }
@@ -201,22 +225,17 @@ impl RegisteredHeads {
                 let admin = result.root(admin)?;
                 result.heads.push(admin);
                 let backlink = result.file(admin, "gitdir")?;
-                let marker = path(strip_line(&backlink));
+                let marker = backlink_target(result.roots[admin].root.path(), &backlink);
                 let record = records
                     .iter()
                     .find(|record| !record.bare && record.path.join(".git") == marker)
                     .ok_or_else(|| {
-                        let recorded = result.roots[admin].root.path().join(marker);
-                        let place: &Path = if recorded.ends_with(".git") {
-                            recorded.parent().unwrap_or(&recorded)
+                        let place = if marker.ends_with(".git") {
+                            marker.parent().unwrap_or(&marker)
                         } else {
-                            &recorded
+                            marker.as_path()
                         };
-                        format!(
-                            "Git has a record of a worktree at {} but doesn't list it there. {}",
-                            place.display(),
-                            recover_worktree(place)
-                        )
+                        misplaced_worktree(place)
                     })?;
                 if !linked.insert(record.path.clone()) {
                     return Err(
@@ -320,11 +339,7 @@ impl RegisteredHeads {
                 "The project's folder at {} is gone. Put it back, then delete the branch again.",
                 record.path.display()
             ),
-            std::io::ErrorKind::NotFound => format!(
-                "The folder of the worktree at {} is gone. {}",
-                record.path.display(),
-                recover_worktree(&record.path)
-            ),
+            std::io::ErrorKind::NotFound => misplaced_worktree(&record.path),
             _ => io(error),
         })?;
         let checkout = self.root(root)?;

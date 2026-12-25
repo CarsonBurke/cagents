@@ -780,6 +780,7 @@ exec /usr/bin/git "$@"
             error.contains(&format!("`git worktree remove {quoted}`")),
             "{error}"
         );
+        assert!(error.contains("unlock it first"), "{error}");
         assert!(!error.contains("prune"), "{error}");
         assert_eq!(git(&repository, &["rev-parse", "refs/heads/topic"]), oid);
 
@@ -790,6 +791,89 @@ exec /usr/bin/git "$@"
         let error = delete().unwrap_err().to_string();
         assert!(error.contains(z.to_str().unwrap()), "{error}");
         remove(&z);
+        delete().unwrap();
+        assert!(git(&repository, &["branch", "--list", "topic"]).is_empty());
+    }
+
+    /// Links `checkout`, beside `repository`, and its admin by relative paths,
+    /// as `worktree.useRelativePaths` does. Written here, since Git before
+    /// 2.48 ignores that setting. Returns the admin's `gitdir` file.
+    #[cfg(target_os = "linux")]
+    fn link_relatively(checkout: &Path) -> std::path::PathBuf {
+        let admin = std::path::PathBuf::from(git(checkout, &["rev-parse", "--absolute-git-dir"]));
+        let id = admin.file_name().unwrap().to_str().unwrap();
+        let name = checkout.file_name().unwrap().to_str().unwrap();
+        fs::write(
+            checkout.join(".git"),
+            format!("gitdir: ../repo/.git/worktrees/{id}\n"),
+        )
+        .unwrap();
+        let backlink = admin.join("gitdir");
+        fs::write(&backlink, format!("../../../../{name}/.git\n")).unwrap();
+        backlink
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_worktree_with_relative_links_does_not_stop_deleting_another_branch() {
+        let directory = tempfile::tempdir().unwrap();
+        let (repository, y, z, oid) = registration_fixture(directory.path());
+        let delete = || {
+            delete_branch_checked_at(
+                &repository,
+                "topic",
+                true,
+                Some(&oid),
+                &CancellationToken::new(),
+            )
+        };
+        let backlink = link_relatively(&y);
+        let healthy = fs::read(&backlink).unwrap();
+        // One that names another worktree is still refused.
+        fs::write(&backlink, "../../../../Z/.git\n").unwrap();
+        let error = delete().unwrap_err().to_string();
+        assert!(!error.contains("git worktree remove"), "{error}");
+        assert_eq!(git(&repository, &["rev-parse", "refs/heads/topic"]), oid);
+
+        fs::write(&backlink, healthy).unwrap();
+        // A missing one is named by its place, not by its link.
+        let gone = directory.path().join("gone");
+        link_relatively(&z);
+        fs::rename(&z, &gone).unwrap();
+        let error = delete().unwrap_err().to_string();
+        let remove = format!("`git worktree remove {}`", z.display());
+        assert!(error.contains(&remove), "{error}");
+        fs::rename(&gone, &z).unwrap();
+
+        delete().unwrap();
+        assert!(git(&repository, &["branch", "--list", "topic"]).is_empty());
+        assert_eq!(git(&y, &["symbolic-ref", "HEAD"]), "refs/heads/y");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_worktree_that_is_still_there_is_never_advised_to_be_removed() {
+        let directory = tempfile::tempdir().unwrap();
+        let (repository, y, _, oid) = registration_fixture(directory.path());
+        let delete = || {
+            delete_branch_checked_at(
+                &repository,
+                "topic",
+                true,
+                Some(&oid),
+                &CancellationToken::new(),
+            )
+        };
+        let admin = std::path::PathBuf::from(git(&y, &["rev-parse", "--absolute-git-dir"]));
+        // It names the folder rather than the `.git` in it.
+        fs::write(admin.join("gitdir"), format!("{}\n", y.display())).unwrap();
+        let error = delete().unwrap_err().to_string();
+        assert!(error.contains(y.to_str().unwrap()), "{error}");
+        assert!(error.contains("`git worktree repair`"), "{error}");
+        assert!(!error.contains("git worktree remove"), "{error}");
+        assert_eq!(git(&repository, &["rev-parse", "refs/heads/topic"]), oid);
+
+        git(&y, &["worktree", "repair"]);
         delete().unwrap();
         assert!(git(&repository, &["branch", "--list", "topic"]).is_empty());
     }
