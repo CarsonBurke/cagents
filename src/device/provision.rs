@@ -24,7 +24,7 @@ use super::{
 };
 use crate::{
     control::{ControlClient, ControlError},
-    terminal_ipc::PROTOCOL_VERSION,
+    terminal_ipc::{OLDEST_PROTOCOL, PROTOCOL_VERSION},
     update::{UpdateError, UpdateJob, UpdatePhase},
 };
 
@@ -1161,13 +1161,11 @@ fn plan(
                 note: None,
             });
         }
-        Daemon::Stopped | Daemon::Unknown(_)
-            if remote.off_path && remote.protocol == Some(PROTOCOL_VERSION) =>
-        {
+        Daemon::Stopped | Daemon::Unknown(_) if remote.off_path && speaks_with(remote) => {
             return refuse(remote.missing_profile_message(device));
         }
-        Daemon::Stopped if remote.protocol == Some(PROTOCOL_VERSION) => {
-            // Its daemon starts with the next connection, at this protocol.
+        Daemon::Stopped if speaks_with(remote) => {
+            // Its daemon starts with the next connection, and can be used.
             return Ok(Plan {
                 action: Action::Nothing,
                 note: None,
@@ -1353,6 +1351,14 @@ fn newer<Build>(remote: &Remote, daemon: &Daemon<Build>) -> Option<u16> {
     .filter(|actual| *actual > PROTOCOL_VERSION)
 }
 
+/// Whether this computer can use the daemon that the device's own `cagents`
+/// would start.
+fn speaks_with(remote: &Remote) -> bool {
+    remote
+        .protocol
+        .is_some_and(|protocol| (OLDEST_PROTOCOL..=PROTOCOL_VERSION).contains(&protocol))
+}
+
 /// The release a device already usable from this computer runs, when it is
 /// older than `ours`. A stopped daemon's is the one its CLI would start.
 /// Builds of one release can't be told apart by age, and one that has a newer
@@ -1371,7 +1377,7 @@ fn usable_older<'a>(
     }
     match daemon {
         Daemon::Compatible(version) => version.as_deref(),
-        Daemon::Stopped if remote.protocol == Some(PROTOCOL_VERSION) => installed,
+        Daemon::Stopped if speaks_with(remote) => installed,
         _ => None,
     }
     .filter(|version| is_older_release(version, ours))

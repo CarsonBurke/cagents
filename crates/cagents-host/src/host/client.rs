@@ -95,7 +95,12 @@ fn read_handshake_frame(
     read_first(
         &mut HandshakeReader { stream, deadline },
         MAX_CLIENT_FRAME_BYTES,
-        Hello::decode,
+        // Read as every later one of the connection is: in the protocol the
+        // frame begins with.
+        |payload| {
+            let (protocol, _) = postcard::take_from_bytes::<u16>(payload)?;
+            crate::terminal_ipc::decoding_from(protocol, || Hello::decode(payload))
+        },
     )
 }
 
@@ -296,8 +301,18 @@ fn may_release_retention(request: &ClientRequest) -> bool {
     )
 }
 
+/// A frame in another protocol than its connection's, or one never served.
+fn unsupported(version: u16, protocol: Option<u16>) -> ProtocolError {
+    let expected = protocol.unwrap_or(PROTOCOL_VERSION);
+    ProtocolError::new(
+        ProtocolErrorCode::UnsupportedVersion,
+        format!("protocol version {version} is unsupported; expected {expected}"),
+        false,
+    )
+}
+
 /// Whether the peer process runs the `cagents` CLI, the only client this
-/// daemon serves at an older protocol.
+/// daemon serves from before `OLDEST_PROTOCOL`.
 fn peer_runs_cli(pid: u32) -> bool {
     crate::process::program_of(pid)
         .is_ok_and(|(executable, command_line)| is_cli_peer(&executable, &command_line))
@@ -478,8 +493,7 @@ fn serve_connection_inner<R: Into<Answer>>(
     let mut codec = FrameCodec::new(MAX_CLIENT_FRAME_BYTES);
     let mut connected = false;
     // The first frame's version is the connection's: this protocol's, or an
-    // older one this daemon still serves to the CLI of a chat carried across
-    // an update. Any other older client is refused as before.
+    // older one this daemon still serves (see `older_clients`).
     let mut protocol = None;
     let mut older = None;
     let mut negotiated = Capabilities::default();
@@ -498,6 +512,11 @@ fn serve_connection_inner<R: Into<Answer>>(
             match frame {
                 Ok(Some(RequestFrame::Baseline(envelope))) => (envelope, Ok(None), None, None),
                 Ok(Some(RequestFrame::Named(frame))) => {
+                    if protocol != Some(frame.version) {
+                        let error = unsupported(frame.version, protocol);
+                        let _ = push_error(&delivery, &host, frame.request_id, error);
+                        break;
+                    }
                     if !named::serve(
                         &host,
                         client_id,
@@ -552,7 +571,8 @@ fn serve_connection_inner<R: Into<Answer>>(
             {
                 fixture_peer = peer.pid;
             }
-            older = older_client(envelope.version).filter(|_| peer.pid.is_some_and(peer_runs_cli));
+            older = older_client(envelope.version)
+                .filter(|client| !client.only_cli() || peer.pid.is_some_and(peer_runs_cli));
             if let Some(client) = older {
                 delivery.speak_older(client);
             }
@@ -561,16 +581,13 @@ fn serve_connection_inner<R: Into<Answer>>(
             }
         }
         if protocol != Some(envelope.version) {
-            let expected = protocol.unwrap_or(PROTOCOL_VERSION);
-            let error = ProtocolError::new(
-                ProtocolErrorCode::UnsupportedVersion,
-                format!(
-                    "protocol version {} is unsupported; expected {expected}",
-                    envelope.version
-                ),
-                false,
-            );
-            let _ = push_error(&delivery, &host, envelope.request_id, error);
+            let error = unsupported(envelope.version, protocol);
+            let told = push_error(&delivery, &host, envelope.request_id, error);
+            // A newer client that still speaks this protocol greets once more
+            // in it: see `client_session::Greeting`.
+            if protocol.is_none() && envelope.version > PROTOCOL_VERSION && told.is_ok() {
+                continue;
+            }
             break;
         }
         if let Some(client) = older
@@ -614,7 +631,7 @@ fn serve_connection_inner<R: Into<Answer>>(
             // A client that resumes is answered only what it goes on with.
             let resumable =
                 Capabilities::only(Capability::DeviceIdentity).with(Capability::DaemonLeaving);
-            let capabilities = if older.is_none() && resume.is_empty() {
+            let capabilities = if resume.is_empty() {
                 let Ok(offer) = offer else {
                     let _ = push_error(
                         &delivery,
@@ -628,12 +645,13 @@ fn serve_connection_inner<R: Into<Answer>>(
                     );
                     break;
                 };
-                offer.map(|offer| Capabilities::supported().intersect(offer))
-            } else if older.is_none() {
-                offer.ok().flatten().map(|offer| resumable.intersect(offer))
+                offer.map(|offer| {
+                    let agreed = Capabilities::supported().intersect(offer);
+                    older.map_or(agreed, |client| client.may_name(agreed))
+                })
             } else {
-                // An offer shows that the client reads what follows a reply.
-                offer.ok().flatten().map(|_| Capabilities::default())
+                // Any offer shows that the client reads what follows a reply.
+                offer.ok().flatten().map(|offer| resumable.intersect(offer))
             };
             let device_id = capabilities
                 .filter(|capabilities| capabilities.contains(Capability::DeviceIdentity))

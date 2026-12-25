@@ -1,0 +1,11 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::WorktreeCreation"
+  },
+  "server": "Str",
+  "containers": {
+    "cagents::terminal::ipc::named::WorktreeCreation": {
+      "Newtype": "Str"
+    }
+  }
+}
