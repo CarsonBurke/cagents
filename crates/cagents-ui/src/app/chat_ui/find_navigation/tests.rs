@@ -2121,11 +2121,14 @@ fn a_search_moves_nobody_who_scrolled_since_they_asked() {
 /// it is shown again, unless they had gone elsewhere.
 #[test]
 fn a_chat_shown_again_goes_on_to_the_match_it_was_going_to() {
-    for scrolled in [false, true] {
+    for (resized, scrolled) in [(false, false), (true, false), (false, true)] {
         let (mut app, target, _handle) = searchable();
         drop(find_for_test(&mut app, target, "needle".into()));
         let runtime = app.chat_runtime_mut(target).unwrap();
         assert!(lands_on_for_test(runtime, "item-19"));
+        if resized {
+            runtime.find_navigation.guard().outdate();
+        }
         if scrolled {
             wheel_away(&mut app, target);
         }

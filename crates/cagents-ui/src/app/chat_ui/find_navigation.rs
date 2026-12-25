@@ -158,7 +158,8 @@ impl State {
     /// The transcript is no longer drawn. A reader on the way to a match is
     /// brought there once it is again.
     pub(super) fn hide(&mut self) {
-        if self.under_way() {
+        // One whose window was resized meanwhile is on the way all the same.
+        if self.pending.is_some() && !self.moved.load(Ordering::Acquire) {
             self.whole.return_to_match();
         }
         self.cancel_all();
@@ -2891,6 +2892,7 @@ impl Cagents {
     }
     pub(super) fn retry_find(&mut self, target: Target) -> Task<Message> {
         if let Some(runtime) = self.chat_runtime_mut(target) {
+            runtime.find_navigation.asked();
             runtime.find_navigation.cancel_all();
             runtime.restore_find_disclosures();
             if !runtime.find_matches.is_empty() {
