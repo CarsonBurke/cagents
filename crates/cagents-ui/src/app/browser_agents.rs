@@ -57,13 +57,6 @@ pub(super) struct State {
     /// edge its observer delivered after it, whichever is later. Edges
     /// arrive in order and each carries the list when it changes it. `None`
     /// before the window has a model from this registry.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        allow(
-            dead_code,
-            reason = "without the integrated browser no page loads, so nothing asks whose one is"
-        )
-    )]
     through: Option<u64>,
     /// The list as this window last applied it.
     seen: Vec<BrowserAgent>,
@@ -162,6 +155,11 @@ impl State {
     /// `sequence`.
     pub(super) fn known_through(&mut self, sequence: u64) {
         self.through = Some(self.through.map_or(sequence, |held| held.max(sequence)));
+    }
+
+    /// Whether the window has observed everything through `sequence`.
+    pub(super) fn knows_through(&self, sequence: u64) -> bool {
+        self.through.is_some_and(|held| held >= sequence)
     }
 
     /// The window joined another registry, whose edges are not this one's.

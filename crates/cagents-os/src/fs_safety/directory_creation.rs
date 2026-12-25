@@ -1375,12 +1375,9 @@ impl DirectoryStage {
             }
         }
         let outer = preparation.outer.as_ref().unwrap();
-        if let Err(error) = rename_exclusive(outer, OsStr::new("directory"), &parent, &name) {
-            let exists = error.kind() == io::ErrorKind::AlreadyExists;
-            return Err((
-                preparation.fail(ResolveError::io(&parent.path.join(&name), &error)),
-                exists,
-            ));
+        if let Err(error) = rename_new_between(outer, OsStr::new("directory"), &parent, &name) {
+            let exists = error.is_already_exists();
+            return Err((preparation.fail(error), exists));
         }
         // From here onward the published receipt must retain known identity even
         // when private outer cleanup fails.
@@ -1458,42 +1455,6 @@ fn existing_directory(root: &Root, relative: &Path) -> Result<Option<Root>, Reso
         Ok(existing) => Ok(Some(existing)),
         Err(error) if error.is_not_found() => Ok(None),
         Err(error) => Err(error),
-    }
-}
-fn rename_exclusive(source: &Root, from: &OsStr, destination: &Root, to: &OsStr) -> io::Result<()> {
-    let from = c_name(from)?;
-    let to = c_name(to)?;
-    // SAFETY: descriptors are retained and names are valid leaf C strings.
-    #[cfg(target_os = "linux")]
-    let status = unsafe {
-        libc::renameat2(
-            source.descriptor(),
-            from.as_ptr(),
-            destination.descriptor(),
-            to.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    #[cfg(target_os = "macos")]
-    let status = unsafe {
-        libc::renameatx_np(
-            source.descriptor(),
-            from.as_ptr(),
-            destination.descriptor(),
-            to.as_ptr(),
-            libc::RENAME_EXCL,
-        )
-    };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    return Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "exclusive directory publication unavailable",
-    ));
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
     }
 }
 fn unused_name(namespace: &Root) -> Result<OsString, ResolveError> {

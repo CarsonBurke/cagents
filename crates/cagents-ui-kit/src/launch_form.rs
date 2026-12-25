@@ -1,8 +1,13 @@
 //! The form sections shared by the editors that save agent work to start
-//! later, automations and saved commands: a titled section, and the model and
+//! later, automations and saved commands: a titled section, the model and
 //! reasoning effort chosen for a provider from the catalog the chat composer
-//! lists.
-use crate::{account::AccountId, agent::Provider, chat::Model, design::space};
+//! lists, and the permissions it can start with.
+use crate::{
+    account::AccountId,
+    agent::Provider,
+    chat::{Model, permission_mode},
+    design::space,
+};
 use cosmic::{Element, iced::Length, widget};
 use std::collections::BTreeMap;
 
@@ -44,6 +49,30 @@ pub enum ModelChoice {
     Default,
     Listed(String),
     Custom,
+}
+
+/// The permissions an agent of `provider` can start with, as a launch names
+/// them: the agent's own default first, as an empty one. Those of `kept`, the
+/// saved and the chosen one, stay offered when they aren't among them.
+pub fn permission_choices<'a>(
+    provider: Provider,
+    kept: impl IntoIterator<Item = &'a String>,
+) -> Vec<String> {
+    let mut choices = vec![String::new()];
+    choices.extend(permission_mode::unattended_modes(provider));
+    for mode in kept {
+        if choices.contains(mode) {
+            continue;
+        }
+        // Another spelling of one offered takes its place, so that what was
+        // saved stays as it was.
+        let meaning = permission_mode::meaning(provider, mode);
+        match choices.iter_mut().find(|choice| choice.as_str() == meaning) {
+            Some(choice) => choice.clone_from(mode),
+            None => choices.push(mode.clone()),
+        }
+    }
+    choices
 }
 
 /// A titled group of a form's fields on a raised surface, with a line under

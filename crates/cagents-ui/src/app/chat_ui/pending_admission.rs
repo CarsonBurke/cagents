@@ -138,6 +138,16 @@ fn editor_text(composer: &text_editor::Content) -> crate::editor_history::Excerp
     attachment_draft::excerpt(composer, 0, composer.line_count().saturating_sub(1))
 }
 
+/// Puts the caret at a byte of the text `composer` holds, on the line the
+/// editor has it on: a lone carriage return begins one too.
+pub(super) fn move_caret_to(composer: &mut text_editor::Content, offset: usize) {
+    let position = editor_text(composer).position(offset);
+    composer.move_to(text_editor::Cursor {
+        position,
+        selection: None,
+    });
+}
+
 /// Keeps placement on the original draft as an automatic queue receipt adds text.
 pub(super) fn keep_selection_after_insert(
     old: &text_editor::Content,
@@ -1250,6 +1260,14 @@ impl Cagents {
             }
         }
         self.stash_unsent_chat(card);
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) {
+            // They follow the conversation to the session that goes on with it.
+            for answer in &mut self.chat_ui.unsent_answers {
+                if answer.chat == runtime.session.id {
+                    answer.chat = session.id;
+                }
+            }
+        }
         if let Some(CardRuntime::Chat(runtime)) = self.cards.remove(&card)
             && let Some(draft) = self.chat_ui.drafts.get(&card)
             && let Some(selection) = RecoveredDraftSelection::capture(&runtime, session, draft)
@@ -1622,12 +1640,11 @@ impl Cagents {
             saved_copy = Some(retained);
             let position = self.workspace.order().position(|id| id == pane.id);
             if let Some(index) = position {
-                let card = WorkspaceCard::new(
+                let card = WorkspaceCard::from_saved(
                     retained,
-                    local_card.title,
-                    CardWidth::Fraction(local_card.width_fraction),
-                )
-                .expect("saved pane is valid");
+                    &local_card.title,
+                    local_card.width_fraction,
+                );
                 let update = self
                     .workspace
                     .add_card(card, index + 1, false)

@@ -305,6 +305,28 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_is_told_without_the_code_its_adapter_puts_above_it() {
+        use crate::chat::failure::{CodexErrorCode, codex_error_report};
+        let words = "Your workspace is out of credits.";
+        let report = codex_error_report(CodexErrorCode::UsageLimit, words.into());
+        assert_ne!(report, words);
+        let contexts = FrameContext::capture(&Snapshot::default()).project(
+            &[
+                Event::Error {
+                    message: report,
+                    fatal: false,
+                },
+                Event::TurnFinished {
+                    key: Some("turn".into()),
+                    outcome: Kind::Failed,
+                },
+            ],
+            &HashSet::new(),
+        );
+        assert_eq!(contexts[0].preview, words);
+    }
+
+    #[test]
     fn immutable_frame_context_stops_at_turn_boundaries_and_bounds_rich_copies() {
         let state = Snapshot::default();
         let text = |id: &str, text: &str| {

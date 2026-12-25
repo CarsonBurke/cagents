@@ -521,7 +521,7 @@ fn one_answering_in_every_project_moves_when_its_project_closes_and_stops_with_t
         (receipt.cause, receipt.enabled, receipt.revision),
         (LifecycleCause::Moved, true, after.revision)
     );
-    assert_eq!(receipt.cause.pause_reason(), None);
+    assert_eq!(receipt.cause.why_paused(None), None);
     assert!(registry.stranded_automations().unwrap().is_empty());
     assert!(
         registry
@@ -600,7 +600,7 @@ fn moving_an_every_project_automation_while_off_records_a_lifecycle_receipt() {
         (receipt.cause, receipt.enabled, receipt.revision),
         (LifecycleCause::Moved, false, after.revision)
     );
-    assert_eq!(receipt.cause.pause_reason(), None);
+    assert_eq!(receipt.cause.why_paused(None), None);
 }
 
 #[test]

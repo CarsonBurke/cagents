@@ -294,6 +294,7 @@ impl Cagents {
         self.validate_reopening_chat_panes();
         // Capture before alias or canonical removal can detach a pane. All
         // views in this snapshot share one final camera/visibility projection.
+        let front = self.workspace.focused();
         let viewport = self.workspace.capture_viewport_anchor();
         let presentation = matches!(projection, ViewProjection::Selected(_));
         debug_assert_eq!(
@@ -496,7 +497,8 @@ impl Cagents {
         // both that older descriptor and a pending local insertion overlay.
         // So does this window's own close: a card it closed stays closed
         // under its identity, whatever a view still lists. Storage holds its
-        // tombstone and would refuse it reopened (#2093, #2444).
+        // tombstone and would refuse it reopened (#2093, #2444). A chat a save
+        // only left out isn't closed here.
         self.index_cards();
         for view in &mut views {
             let closed: Vec<_> = view
@@ -529,6 +531,12 @@ impl Cagents {
                 .flat_map(|view| view.panes.iter().map(|pane| pane.id))
                 .collect::<HashSet<_>>()
         };
+        // A view read on its own can show where a pane went before the edit
+        // that took it out of the view it left. Shown in both, the pane would
+        // be published as moving back.
+        if !presentation && views.iter().map(|view| view.panes.len()).sum::<usize>() > owned.len() {
+            self.keep_newest_placements(&mut views);
+        }
         if let Some(topology) = topology {
             let adoptions = self.prepare_shared_aliases_in(&views, &owned, selected, topology);
             self.publish_adopted_seed_layouts(&mut views, &mut owned, selected, &adoptions);
@@ -650,7 +658,7 @@ impl Cagents {
         if !presentation {
             phase.mark("shared_project");
         }
-        tasks.push(self.finish_shared_viewport_projection(viewport));
+        tasks.push(self.finish_shared_viewport_projection(front, viewport));
         phase.mark(stage("selected_project", "shared_viewport"));
         self.shared_views.applying = false;
         // Capture after the active strip snapshot, then share this immutable
@@ -713,6 +721,31 @@ impl Cagents {
         tasks.push(self.attach_next_restored_agent());
         phase.mark(stage("selected_postlude", "shared_postlude"));
         Task::batch(tasks)
+    }
+
+    /// Leaves a pane that several `views` list only in the newest, when that
+    /// one was read after the last complete model. Every view's revision comes
+    /// from the registry's one clock.
+    fn keep_newest_placements(&self, views: &mut [View]) {
+        let mut newest = HashMap::new();
+        for view in views
+            .iter()
+            .filter(|view| self.shared_views.view_sequences.contains_key(&view.scope))
+        {
+            for pane in &view.panes {
+                newest
+                    .entry(pane.id)
+                    .and_modify(|held| *held = u64::max(*held, view.revision))
+                    .or_insert(view.revision);
+            }
+        }
+        for view in views {
+            view.panes.retain(|pane| {
+                newest
+                    .get(&pane.id)
+                    .is_none_or(|held| *held <= view.revision)
+            });
+        }
     }
 
     #[cfg(test)]

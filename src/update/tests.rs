@@ -1058,19 +1058,14 @@ fn installed_entry_admits_supported_sources_and_uses_the_candidate_worker() {
     const CASE: &str = "CAGENTS_TEST_INSTALLED_ENTRY_OWNER";
     const WINDOW_SLOT: &str = "CAGENTS_TEST_INSTALLED_ENTRY_WINDOW_SLOT";
     const WINDOW_READY: &str = "CAGENTS_TEST_INSTALLED_ENTRY_WINDOW_READY";
-    const WINDOW_RELEASE: &str = "CAGENTS_TEST_INSTALLED_ENTRY_WINDOW_RELEASE";
     let selector = thread::current().name().unwrap().to_owned();
     if std::env::var(CASE).as_deref() == Ok("window") {
         let slot = std::env::var(WINDOW_SLOT).unwrap();
         let ready = PathBuf::from(std::env::var_os(WINDOW_READY).unwrap());
-        let release = PathBuf::from(std::env::var_os(WINDOW_RELEASE).unwrap());
         let _lease = crate::instance::WindowLease::acquire(false, Some(&slot)).unwrap();
         fs::write(ready, b"ready").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while !release.exists() {
-            assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(5));
-        }
+        // Held until the parent closes the other end; see `Fixture`.
+        io::copy(&mut io::stdin().lock(), &mut io::sink()).unwrap();
         return;
     }
     if std::env::var_os(CASE).is_none() {
@@ -1119,19 +1114,20 @@ fn installed_entry_admits_supported_sources_and_uses_the_candidate_worker() {
         .mode(0o700)
         .create(socket.parent().unwrap())
         .unwrap();
+    /// A window or daemon that holds its lease until its standard input
+    /// closes, however long this test takes, and also once this process ends.
     struct Fixture {
         child: std::process::Child,
-        release: PathBuf,
     }
     impl Fixture {
         fn finish(&mut self) {
-            fs::write(&self.release, b"finish").unwrap();
+            drop(self.child.stdin.take());
             assert!(self.child.wait().unwrap().success());
         }
     }
     impl Drop for Fixture {
         fn drop(&mut self) {
-            let _ = fs::write(&self.release, b"finish");
+            drop(self.child.stdin.take());
             let _ = self.child.wait();
         }
     }
@@ -1148,17 +1144,16 @@ fn installed_entry_admits_supported_sources_and_uses_the_candidate_worker() {
         let executable = layout.version_root.join("bin/cagents-ui");
         fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
         let ready = root.join(format!("window-ready-{slot}"));
-        let release = root.join(format!("window-release-{slot}"));
         let child = Command::new(executable)
             .args(["--exact", &selector, "--nocapture", "--test-threads=1"])
             .env(CASE, "window")
             .env(WINDOW_SLOT, slot)
             .env(WINDOW_READY, &ready)
-            .env(WINDOW_RELEASE, &release)
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        let mut fixture = Fixture { child, release };
+        let mut fixture = Fixture { child };
         let deadline = Instant::now() + Duration::from_secs(5);
         while !ready.exists() {
             assert!(fixture.child.try_wait().unwrap().is_none());
@@ -1244,15 +1239,16 @@ fn installed_entry_admits_supported_sources_and_uses_the_candidate_worker() {
     // must never decode this unknown source's response DTO.
     other_reply.extend_from_slice(b"opaque-unqualified-source-dto");
     let script = root.join("source.py");
-    fs::write(&script, r#"
-import concurrent.futures,fcntl,json,os,socket,struct,sys,threading,time
+    fs::write(
+        &script,
+        r#"
+import concurrent.futures,fcntl,json,os,select,socket,struct,sys,threading
 from pathlib import Path
 c=json.loads(Path(sys.argv[1]).read_text());s=Path(c['socket']);lock=s.with_name('cagentsd.lock')
-deadline=time.monotonic()+15
 f=lock.open('x+');os.chmod(lock,0o600)
 if c['held']: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
 json.dump(dict(pid=os.getpid(),proof=c['proof']),f);f.flush();os.fsync(f.fileno())
-listener=socket.socket(socket.AF_UNIX);listener.bind(str(s));listener.listen(2);listener.settimeout(.05)
+listener=socket.socket(socket.AF_UNIX);listener.bind(str(s));listener.listen(2)
 Path(c['ready']).write_text(str(os.getpid()))
 count=0;impacts=0;counts=threading.Lock()
 def serve(stream, discovery):
@@ -1287,10 +1283,10 @@ try:
  # the observer's independent fresh owner-authentication connections.
  with concurrent.futures.ThreadPoolExecutor(max_workers=8) as workers:
   pending=[]
-  while not Path(c['release']).exists():
-   assert time.monotonic()<deadline
-   try: stream,_=listener.accept()
-   except TimeoutError: continue
+  while True:
+   # The parent closes standard input once it is done with this daemon.
+   if listener not in select.select([listener,sys.stdin],[],[])[0]: break
+   stream,_=listener.accept()
    assert len(pending)<c['connections'], 'unexpected source connection'
    # Each observation probes the wire version before authenticating an admitted source.
    pending.append(workers.submit(serve,stream,len(pending)%2==0))
@@ -1299,7 +1295,9 @@ try:
   assert impacts==int(c['impact_request'] is not None)
 finally:
  listener.close();f.close();s.unlink();lock.unlink()
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     let mut sequence = 0;
     let mut start = |executable: &Path,
                      current: bool,
@@ -1308,13 +1306,12 @@ finally:
                      impact: Option<(&[u8], Option<&[u8]>)>| {
         sequence += 1;
         let ready = root.join(format!("ready-{sequence}"));
-        let release = root.join(format!("release-{sequence}"));
         let config = root.join(format!("source-{sequence}.json"));
         fs::write(
             &config,
             serde_json::to_vec(&serde_json::json!({
                 "socket": socket, "proof": proof, "held": held,
-                "ready": ready, "release": release,
+                "ready": ready,
                 "discovery_connect": hex(&discovery_connect),
                 "authenticated_connect": hex(&authenticated_connect),
                 "reply": hex(if current { &current_reply } else { &other_reply }),
@@ -1327,10 +1324,10 @@ finally:
         .unwrap();
         let child = Command::new(executable)
             .args([script.as_os_str(), config.as_os_str()])
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut fixture = Fixture { child, release };
+        let mut fixture = Fixture { child };
         let deadline = Instant::now() + Duration::from_secs(5);
         while !ready.exists() {
             assert!(fixture.child.try_wait().unwrap().is_none());

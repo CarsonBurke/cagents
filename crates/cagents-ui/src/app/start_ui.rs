@@ -437,8 +437,7 @@ impl Cagents {
             .iter()
             .take(PROJECTS)
             .map(|project| {
-                let folder = crate::workspace_model::primary_checkout(&project.repository);
-                let path = crate::ui_controls::display_path(folder).into_owned();
+                let path = crate::ui_controls::display_path(project.folder()).into_owned();
                 let text = widget::column::with_children(vec![
                     crate::ui_controls::fade_text(project.name.as_str())
                         .width(Length::Fill)
@@ -705,26 +704,32 @@ impl Cagents {
                 button::secondary(label)
             }
         };
-        Some(match readiness {
-            Readiness::Ready
-            | Readiness::OutOfUsage
-            | Readiness::Checking
-            | Readiness::SelfManaged => return None,
-            Readiness::SignedOut { .. }
-            | Readiness::Unreported
-            | Readiness::Unconfirmed { signed_in_at: None } => {
-                let account = account()?;
-                let running = self.signing_in(&account);
+        let sign_in = || -> Option<Element<'_, Message>> {
+            let account = account()?;
+            let running = self.signing_in(&account);
+            Some(
                 button("Sign in")
                     .instead("Signing in…", running)
                     .name(format!("Sign in to {name}"))
                     .disabled_reason("Finish the sign-in that's open first")
                     .on_press_maybe((!running).then(|| Message::Start(Action::SignIn(account))))
-                    .into()
+                    .into(),
+            )
+        };
+        Some(match readiness {
+            Readiness::Ready
+            | Readiness::OutOfUsage
+            | Readiness::Checking
+            | Readiness::SelfManaged
+            | Readiness::Unreported => return None,
+            Readiness::SignedOut { .. } => sign_in()?,
+            // One whose first check failed may be signed out. Codex may also
+            // be working on a stored API key, which its sign-in deletes as it
+            // starts.
+            Readiness::Unconfirmed { signed_in_at: None } if provider != Provider::Codex => {
+                sign_in()?
             }
-            Readiness::Unconfirmed {
-                signed_in_at: Some(_),
-            } => {
+            Readiness::Unconfirmed { .. } => {
                 let account = account();
                 let ready = account
                     .as_ref()

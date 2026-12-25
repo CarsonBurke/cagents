@@ -1642,6 +1642,10 @@ pub struct Session {
     /// once it finished otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
+    /// What the agent is doing where `activity` alone would mislead. Show it
+    /// in place of `activity`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing: Option<Standing>,
     /// What a `waiting` session's request asks, when the computer can say
     /// in a line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1686,6 +1690,36 @@ pub enum Activity {
     /// It needs the person: an approval, a question, or its turn ended
     /// waiting for an answer.
     Waiting,
+    #[serde(other)]
+    Unknown,
+}
+
+/// What an agent is doing that [`Activity`] has no word for. `activity` keeps
+/// saying the nearest it has, for apps from before this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Standing {
+    /// Its provider is coming up.
+    Starting,
+    /// At work still, on a turn it was asked to stop.
+    Stopping,
+    /// Its work waits for something it runs in the background.
+    Background,
+    /// It finished and left something running.
+    LeftRunning,
+    /// It finished and runs again by itself.
+    Scheduled,
+    /// A usage limit stops it.
+    Limited,
+    /// Its last run went wrong, and it was not tried again since.
+    Failed,
+    /// Its provider ended by itself.
+    Crashed,
+    /// The computer or cagents went down while it was at work.
+    CutOff,
+    /// The computer lost touch with it. It may be at work all the same.
+    NotConnected,
+    /// `activity` says all this app can know.
     #[serde(other)]
     Unknown,
 }
@@ -1961,6 +1995,10 @@ pub struct ConversationState {
     /// [`Session::background`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
+    /// As [`Session::standing`], of what the conversation itself shows:
+    /// `starting`, `stopping`, or what goes on in the background.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing: Option<Standing>,
     /// A turn is running.
     pub busy: bool,
     /// The provider takes messages now.
@@ -1985,7 +2023,8 @@ pub struct ConversationState {
     /// Messages held until the running turn can take them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued: Vec<QueuedMessage>,
-    /// The plan the conversation is working to, newest only.
+    /// The plan the conversation is working to, newest only. Empty once a
+    /// later turn has put it away, as the desktop does.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plan: Vec<PlanStep>,
     /// Agents this conversation started.

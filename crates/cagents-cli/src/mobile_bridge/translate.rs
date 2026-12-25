@@ -17,7 +17,11 @@ use cagents_mobile_api as api;
 
 use super::pictures::Known;
 use cagents::{
-    agent::{ActivityState, Provider, background::Background},
+    agent::{
+        ActivityState, Provider,
+        background::Background,
+        standing::{Failure, Standing},
+    },
     agent_execution::{State, directory},
     chat::{
         self,
@@ -118,13 +122,14 @@ pub fn session(member: &directory::Member, name: &mut NameWorktree<'_>) -> api::
         activity: activity(entry.state),
         waiting_for: waiting_for(entry.state),
         background: background(entry.state, member.background.as_ref()),
+        standing: standing(member),
         request: member
             .request
             .as_ref()
             .filter(|_| entry.state.waits_on_user() && !member.exited)
             .map(request_summary),
         exited: member.exited,
-        failure: member.failure.clone(),
+        failure: member.failure.clone().filter(|_| !failure_over(member)),
         limit: member.limit.as_ref().map(|limit| api::SessionLimit {
             resets_at: limit
                 .resets_at
@@ -148,6 +153,22 @@ pub fn session(member: &directory::Member, name: &mut NameWorktree<'_>) -> api::
         }),
         watchable: entry.surface == directory::Surface::Chat && !member.exited,
         terminal_watchable: terminal_provider(member).is_some(),
+    }
+}
+
+/// Whether what went wrong is behind it: the person settled it, or a lifted
+/// limit left it there. A lost connection is no failure of the agent's. The
+/// daemon keeps no record of an automation's failures, so they stay said.
+fn failure_over(member: &directory::Member) -> bool {
+    let automation = member
+        .session
+        .delegation
+        .as_ref()
+        .is_some_and(|agent| matches!(agent.owner, directory::Owner::Automation(_)));
+    match member.standing {
+        Some(Standing::NotConnected) => true,
+        Some(Standing::Idle | Standing::Background) => !automation,
+        _ => false,
     }
 }
 
@@ -192,6 +213,63 @@ pub fn activity(state: ActivityState) -> api::Activity {
         | ActivityState::Approval
         | ActivityState::Question
         | ActivityState::Plan => api::Activity::Waiting,
+    }
+}
+
+/// What a session is doing where [`activity`] alone would mislead. What waits
+/// for the person comes first, and an exit is said by itself.
+fn standing(member: &directory::Member) -> Option<api::Standing> {
+    let state = member.session.state;
+    if state.waits_on_user() {
+        return None;
+    }
+    match member.shown()? {
+        directory::Shown::Exited => None,
+        directory::Shown::Limited => Some(api::Standing::Limited),
+        directory::Shown::Failed(failure) => Some(match failure {
+            Failure::Failed => api::Standing::Failed,
+            Failure::Crashed => api::Standing::Crashed,
+            Failure::CutOff => api::Standing::CutOff,
+        }),
+        directory::Shown::Starting => Some(api::Standing::Starting),
+        directory::Shown::Stopping => Some(api::Standing::Stopping),
+        directory::Shown::Reported(ActivityState::Unknown) => {
+            (member.standing == Some(Standing::NotConnected)).then_some(api::Standing::NotConnected)
+        }
+        directory::Shown::Reported(state) => in_background(state),
+    }
+}
+
+fn in_background(state: ActivityState) -> Option<api::Standing> {
+    match state {
+        ActivityState::Background => Some(api::Standing::Background),
+        ActivityState::LeftRunning => Some(api::Standing::LeftRunning),
+        ActivityState::Scheduled => Some(api::Standing::Scheduled),
+        ActivityState::Unknown
+        | ActivityState::Idle
+        | ActivityState::Working
+        | ActivityState::Waiting
+        | ActivityState::Approval
+        | ActivityState::Question
+        | ActivityState::Plan => None,
+    }
+}
+
+/// What a watched conversation itself shows of [`standing`].
+fn conversation_standing(snapshot: &chat::Snapshot, state: ActivityState) -> Option<api::Standing> {
+    let coming_up = !snapshot.ready
+        && !snapshot.busy
+        && !snapshot.exited
+        && snapshot.error.is_none()
+        && snapshot.read_only_reason.is_none();
+    if state.waits_on_user() {
+        None
+    } else if snapshot.stopping() {
+        Some(api::Standing::Stopping)
+    } else if coming_up {
+        Some(api::Standing::Starting)
+    } else {
+        in_background(state)
     }
 }
 
@@ -250,6 +328,7 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
         title: None,
         activity: activity(state),
         background: background(state, left.as_ref()),
+        standing: conversation_standing(snapshot, state),
         busy: snapshot.busy,
         ready: snapshot.ready || parked,
         can_attach_image: snapshot.capabilities.attachments,
@@ -275,18 +354,7 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
                 with_agent: message.delivery == chat::QueueDelivery::WithAgent,
             })
             .collect(),
-        plan: snapshot
-            .plan
-            .iter()
-            .map(|step| api::PlanStep {
-                text: step.text.clone(),
-                status: match step.status {
-                    chat::PlanState::Pending => api::PlanStatus::Pending,
-                    chat::PlanState::Active => api::PlanStatus::Active,
-                    chat::PlanState::Done => api::PlanStatus::Done,
-                },
-            })
-            .collect(),
+        plan: plan(snapshot),
         subagents: snapshot
             .subagents
             .iter()
@@ -313,15 +381,38 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
     }
 }
 
+/// The plan while the desktop pins it, and nothing once that puts it away.
+fn plan(snapshot: &chat::Snapshot) -> Vec<api::PlanStep> {
+    // One whose turn isn't known counts as the running turn's.
+    if snapshot.pinned_plan(snapshot.turn_generation).is_none() {
+        return Vec::new();
+    }
+    snapshot
+        .plan
+        .iter()
+        .map(|step| api::PlanStep {
+            text: step.text.clone(),
+            status: match step.status {
+                chat::PlanState::Pending => api::PlanStatus::Pending,
+                chat::PlanState::Active => api::PlanStatus::Active,
+                chat::PlanState::Done => api::PlanStatus::Done,
+            },
+        })
+        .collect()
+}
+
 /// A conversation's failure as the phone says it. A phone can't sign in to an
 /// account, so a rejected Claude login names where to, in place of the
 /// provider's terminal commands.
 fn failure_text(provider: Provider, message: &str) -> Cow<'_, str> {
+    if provider == Provider::Codex {
+        return Cow::Borrowed(codex_words(message));
+    }
     let login = (provider == Provider::Claude)
         .then(|| ClaudeLogin::parse(message))
         .flatten();
     let Some(login) = login else {
-        return Cow::Borrowed(message);
+        return Cow::Borrowed(chat::failure::reported_text(message));
     };
     let action = match login {
         ClaudeLogin::Expired | ClaudeLogin::SignedOut | ClaudeLogin::Refused => {
@@ -333,12 +424,48 @@ fn failure_text(provider: Provider, message: &str) -> Cow<'_, str> {
     Cow::Owned(format!("{}. {action}", login.summary()))
 }
 
+/// A Codex failure in its own words, without the code its adapter may put
+/// above them.
+fn codex_words(message: &str) -> &str {
+    chat::failure::codex_error_parts(message).map_or(message, |(_, words)| words)
+}
+
 /// The login `item` is Claude's own report of having refused.
 fn refused_login(provider: Provider, item: &chat::Item) -> Option<ClaudeLogin> {
     (provider == Provider::Claude)
         .then(|| chat::failure::provider_error_text(provider, item))
         .flatten()
         .and_then(ClaudeLogin::parse)
+}
+
+/// The login the standing `error` refuses, when `item` reports that same
+/// failure. The error carries a code the item's words lack, so it can know
+/// which login that was where they don't.
+fn login_of_error(
+    provider: Provider,
+    item: &chat::Item,
+    error: Option<&str>,
+) -> Option<ClaudeLogin> {
+    if provider != Provider::Claude {
+        return None;
+    }
+    let error = error?;
+    let words = chat::failure::provider_error_text(provider, item)?;
+    (words.trim() == chat::failure::reported_text(error).trim())
+        .then(|| ClaudeLogin::parse(error))
+        .flatten()
+}
+
+/// Has the notice `item` say that `login` was refused; whether it said
+/// otherwise.
+fn say_refused(item: &mut api::Item, login: ClaudeLogin) -> bool {
+    let api::ItemBody::Delivery { body, .. } = &mut item.body else {
+        return false;
+    };
+    let said = format!("{}.", login.summary());
+    let changed = *body != said;
+    *body = said;
+    changed
 }
 
 /// How a settled conversation's last turn ended, `outcome` as kept since
@@ -994,7 +1121,8 @@ impl Mirror {
         reset: bool,
     ) -> Option<api::ConversationUpdate> {
         let mut state = conversation_state(snapshot);
-        if let Some(message) = snapshot.error.as_deref() {
+        let error = snapshot.error.as_deref();
+        if let Some(message) = error {
             state.error = Some(failure_text(self.provider, message).into_owned());
         }
         let held_end = self.ended;
@@ -1029,6 +1157,10 @@ impl Mirror {
                     changed = pictures != held.pictures;
                     show_pictures(&mut current, pictures);
                 }
+                // The error can arrive after the item that reports it.
+                if let Some(login) = login_of_error(self.provider, source, error) {
+                    changed |= say_refused(&mut current, login);
+                }
                 if reset || changed {
                     items.push(current.clone());
                 }
@@ -1042,10 +1174,19 @@ impl Mirror {
             };
             let pictures = self.pictures.with(source, &self.place.directory, known);
             show_pictures(&mut current, pictures);
-            if let (Some(login), api::ItemBody::Delivery { body, .. }) =
-                (refused_login(self.provider, source), &mut current.body)
+            if let Some(login) = login_of_error(self.provider, source, error)
+                .or_else(|| refused_login(self.provider, source))
             {
-                *body = format!("{}.", login.summary());
+                say_refused(&mut current, login);
+            }
+            if self.provider == Provider::Codex
+                && chat::failure::provider_error_text(Provider::Codex, source).is_some()
+                && let api::ItemBody::Delivery { body, .. } = &mut current.body
+            {
+                let words = codex_words(body);
+                if words.len() < body.len() {
+                    *body = words.to_owned();
+                }
             }
             match held {
                 Some((_, held)) if !reset => {

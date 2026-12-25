@@ -128,7 +128,15 @@ pub(super) fn direct_completion_actor(
     let spec = ProcessSpec::from(&recipe);
     let mut initial = Step::default();
     let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
-    let handle = Handle::start(spec, Box::new(Echo(false)), initial, store, None, notify).unwrap();
+    let handle = Handle::start(
+        spec,
+        Box::new(Echo::default()),
+        initial,
+        store,
+        None,
+        notify,
+    )
+    .unwrap();
     (
         handle,
         chat::Launch {
@@ -4156,7 +4164,14 @@ fn native_restart_cannot_change_the_issued_account_environment() {
     );
 }
 
-struct Echo(bool);
+/// Echoes each command, and ends the turn a prompt started once it is
+/// interrupted, as a provider does.
+#[derive(Default)]
+struct Echo {
+    waiting: bool,
+    turn: bool,
+}
+
 #[test]
 fn automatic_handoff_fences_idle_state_and_confirms_the_same_conversation() {
     automatic_handoff(false);
@@ -4858,16 +4873,26 @@ impl Adapter for Echo {
     fn initialize(&mut self) -> Result<Step, String> {
         Ok(Step::default())
     }
-    fn command(&mut self, _: Command) -> Result<Step, String> {
+    fn command(&mut self, command: Command) -> Result<Step, String> {
+        let mut events = Vec::new();
+        match command {
+            Command::Prompt { .. } => self.turn = true,
+            Command::Interrupt if std::mem::take(&mut self.turn) => events.push(Event::Status {
+                busy: false,
+                detail: "Interrupted".into(),
+            }),
+            _ => {}
+        }
         Ok(Step {
             writes: vec![json!({"tick": true})],
+            events,
             ..Step::default()
         })
     }
     fn receive(&mut self, _: Value) -> Result<Step, String> {
-        self.0 = !self.0;
+        self.waiting = !self.waiting;
         Ok(Step {
-            events: vec![Event::Waiting(self.0)],
+            events: vec![Event::Waiting(self.waiting)],
             ..Step::default()
         })
     }
@@ -5014,7 +5039,7 @@ fn control_client_closes_chat_as(slow: bool, return_terminal: bool, provider: Pr
         if slow {
             Box::new(Interruptible) as Box<dyn Adapter>
         } else {
-            Box::new(Echo(false))
+            Box::new(Echo::default())
         },
         initial,
         store,
@@ -5435,7 +5460,7 @@ fn acknowledgement_race(before_rearm: bool) {
     let weak = Arc::downgrade(&host);
     let handle = Handle::start(
         spec,
-        Box::new(Echo(false)),
+        Box::new(Echo::default()),
         initial,
         store,
         None,

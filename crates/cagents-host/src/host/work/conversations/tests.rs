@@ -1772,7 +1772,7 @@ fn work_read_later_is_not_credited_to_what_is_checked_out_since() {
         by_subagent: false,
         origin: transcript::Origin {
             at_unix_ms: Some(at_unix_ms),
-            directory: None,
+            ..Default::default()
         },
     };
     let read = |found: Vec<transcript::Found>| {

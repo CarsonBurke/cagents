@@ -266,7 +266,7 @@ run = [
 [tasks."test:contracts"]
 description = "Test the focused vendored-crate contract packages alone, which test:ui also runs"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" help="Additional Cargo arguments, after --"'
-run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-gate test --locked -p cagents-iced-contracts -p cagents-cosmic-text-contracts "$@"'
+run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane test --locked -p cagents-iced-contracts -p cagents-cosmic-text-contracts "$@"'
 
 [tasks.test]
 description = "Test every target of the CLI, host and UI lanes, one lane after another"
@@ -307,11 +307,11 @@ run = [
 # Formatting -----------------------------------------------------------------
 
 [tasks.fmt]
-description = "Format Cargo roots and the Rust sources behind include! in place"
+description = "Format the Rust files changed since origin/main in place (-- --all: the whole workspace)"
 run = "scripts/check-format --write"
 
 [tasks."fmt:check"]
-description = "Check formatting without rewriting anything"
+description = "Check the formatting of the Rust files changed since origin/main (-- --all: the whole workspace)"
 run = "scripts/check-format"
 
 # What GitHub CI runs, except the Rust lanes, which test:cli, test:editor, test:ui and
@@ -319,7 +319,7 @@ run = "scripts/check-format"
 [tasks.ci]
 description = "Run the checks GitHub CI runs, except its Rust lanes: formatting, protocol contracts, bundled asset hashes and script suites"
 usage = 'arg "[unexpected]..." var=#true hide=#true'
-run = ['if [ -n "${usage_unexpected-}" ]; then echo "this task takes no arguments; pass them to one of the tasks it runs" >&2; exit 2; fi', { tasks = ["fmt:check", "check:protocol", "check:bundled", "test:scripts"] }]
+run = ['if [ -n "${usage_unexpected-}" ]; then echo "this task takes no arguments; pass them to one of the tasks it runs" >&2; exit 2; fi', { tasks = ["fmt:check --all", "check:protocol", "check:bundled", "test:scripts"] }]
 
 # Mobile ---------------------------------------------------------------------
 # The Android app in mobile/ builds with Gradle on the build host, as Rust

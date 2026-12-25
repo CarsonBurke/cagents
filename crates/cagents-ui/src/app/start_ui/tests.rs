@@ -115,6 +115,46 @@ fn an_agent_is_never_called_ready_before_it_answered() {
     assert!(!app.agent_ready());
 }
 
+/// Codex deletes a stored API key as its sign-in starts, so the page never
+/// offers that to someone whose agent may be working on one. After a check
+/// that failed, every other agent keeps its sign-in.
+#[test]
+fn a_codex_that_may_have_a_key_is_not_offered_a_sign_in() {
+    let app = app_with(&[(Provider::Codex, UsageStatus::Unavailable)]);
+    for provider in [Provider::Codex, Provider::Claude] {
+        for (readiness, offered) in [
+            (Readiness::SignedOut { again: false }, true),
+            (
+                Readiness::Unconfirmed { signed_in_at: None },
+                provider != Provider::Codex,
+            ),
+        ] {
+            let mut button = app
+                .agent_remedy(provider, readiness, false)
+                .expect("a way on");
+            let size = iced::Size::new(400.0, 100.0);
+            let labels: Vec<_> = accessible_nodes(&mut button, &headless_renderer(), size)
+                .iter()
+                .filter_map(|node| node.node().label().map(str::to_owned))
+                .collect();
+            assert_eq!(
+                labels.iter().any(|label| label.starts_with("Sign in to")),
+                offered,
+                "{provider:?} {readiness:?}: {labels:?}"
+            );
+        }
+    }
+    let (buttons, texts) = page(&app);
+    assert!(
+        !buttons.contains(&"Sign in to Codex".to_owned()),
+        "{buttons:?}"
+    );
+    assert!(
+        texts.contains(&"Installed, reports no sign-in".to_owned()),
+        "{texts:?}"
+    );
+}
+
 /// Presses Install for `provider` and answers the pane it opened.
 fn press_install(app: &mut Cagents, provider: Provider) -> CardId {
     let _ = app.update(Message::AccountUi(account_ui::Action::Install(provider)));

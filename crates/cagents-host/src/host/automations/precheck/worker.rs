@@ -652,7 +652,8 @@ pub(crate) fn entry() -> Option<Result<(), String>> {
                 let held_directory = crate::host::automations::target::reopen(
                     &request.directory,
                     &request.target_identity,
-                )?;
+                )
+                .map_err(|(why, _)| io::Error::other(why))?;
                 // This dedicated helper has no other threads and executes one
                 // command. Retain the exact checked object through shell spawn;
                 // replacing the old pathname cannot redirect the authorized work.

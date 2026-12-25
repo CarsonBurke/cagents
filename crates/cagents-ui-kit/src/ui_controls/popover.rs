@@ -1251,6 +1251,21 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
             .as_widget()
             .a11y_nodes(only_child(layout), &tree.children[0], cursor)
     }
+
+    fn drag_destinations(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &cosmic::Renderer,
+        destinations: &mut iced::advanced::clipboard::DndDestinationRectangles,
+    ) {
+        self.content.as_widget().drag_destinations(
+            &tree.children[0],
+            only_child(layout),
+            renderer,
+            destinations,
+        );
+    }
 }
 
 /// The layout of a wrapper's one child.

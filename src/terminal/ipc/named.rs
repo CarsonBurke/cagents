@@ -728,6 +728,21 @@ impl Operation for InterruptAgent {
     type Reply = crate::agent_execution::Interrupted;
 }
 
+/// Leaves a message as `Deliver` does, under an ID its sender chose, and only
+/// once: a sender whose answer was lost asks again with the same request, and
+/// is told of the message it left the first time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendOnce {
+    pub authority: crate::agent_execution::Authority,
+    pub id: crate::model::MessageId,
+    pub outgoing: crate::agent_execution::mailbox::Outgoing,
+}
+
+impl Operation for SendOnce {
+    const CAPABILITY: Capability = Capability::SendOnce;
+    type Reply = Recorded<crate::agent_execution::mailbox::Handed, { super::BACKGROUND_WORK }>;
+}
+
 /// Reads what each open agent whose status `authority` may read lost when it
 /// was cut off or crashed, in a line, until it works again or the person
 /// settles it. An agent's last run may have succeeded with a command still
@@ -752,6 +767,32 @@ pub struct AgentLost {
 impl Operation for AgentsLost {
     const CAPABILITY: Capability = Capability::AgentsLost;
     type Reply = AgentsLostReply;
+}
+
+/// Reads what each hosted agent is doing, decided by the daemon from
+/// everything it knows: what the provider reports, and whether the agent is
+/// starting, stopping, out of usage, failed or out of reach. See
+/// [`crate::agent::standing`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStandings {
+    pub authority: crate::agent_execution::Authority,
+}
+
+/// Every hosted agent, so that one left out is one the daemon says nothing
+/// of, never an idle one. As JSON, so an entry can gain fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStandingsReply(#[serde(with = "automation_reply_json")] pub Vec<AgentStanding>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStanding {
+    pub session: TerminalId,
+    /// A [`Standing::name`](crate::agent::standing::Standing::name).
+    pub standing: String,
+}
+
+impl Operation for AgentStandings {
+    const CAPABILITY: Capability = Capability::AgentStandings;
+    type Reply = AgentStandingsReply;
 }
 
 /// Starts a new agent as `Submit` does, on the defaults the person set for
@@ -1773,6 +1814,28 @@ impl Operation for WorktreeCreation {
     type Reply = String;
 }
 
+/// Hears of changes to files on the daemon's computer: a
+/// `crate::file_watch::Request` as JSON, answered by its `Reply` as JSON once
+/// something changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchFiles(pub String);
+
+impl Operation for WatchFiles {
+    const CAPABILITY: Capability = Capability::WatchFiles;
+    type Reply = String;
+}
+
+/// Searches a folder on the daemon's computer: a
+/// `crate::file_search::Request` as JSON, answered by its `Reply` as JSON.
+/// Closing the connection ends the search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchFiles(pub String);
+
+impl Operation for SearchFiles {
+    const CAPABILITY: Capability = Capability::SearchFiles;
+    type Reply = String;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2163,6 +2226,57 @@ mod tests {
     }
 
     #[test]
+    fn send_once_frames_match_the_recording() {
+        use crate::agent_execution::{
+            Lineage,
+            mailbox::{
+                Delivery, Handed, Handoff, Message, Outgoing, Party, Reach, Sent, State, To,
+            },
+        };
+        let id = crate::model::MessageId::from_uuid(uuid::Uuid::from_u128(1));
+        let body = "Which test fails?";
+        let lineage = Lineage(TerminalId::from_uuid(uuid::Uuid::from_u128(2)));
+        exchange_matches_its_recording(
+            330,
+            &SendOnce {
+                authority: Default::default(),
+                id,
+                outgoing: Outgoing {
+                    to: To::Session("reviewer".into()),
+                    body: body.into(),
+                    wait_ms: Some(90_000),
+                },
+            },
+            &Recorded(Handed {
+                delivery: Delivery {
+                    sent: Sent {
+                        message: Message {
+                            id,
+                            from: Party::user(),
+                            to: Party {
+                                lineage: Some(lineage),
+                                title: Some("Review".into()),
+                                ..Party::user()
+                            },
+                            reply_to: None,
+                            body: body.into(),
+                            wait_until_ms: Some(91_000),
+                            state: State::Pending,
+                            created_ms: 1_000,
+                        },
+                        reach: Reach::Conversation,
+                    },
+                    recipient: None,
+                    taken: None,
+                },
+                agent: Some(Handoff::Behind {
+                    agent: crate::model::AgentId::from_uuid(uuid::Uuid::from_u128(3)),
+                }),
+            }),
+        );
+    }
+
+    #[test]
     fn hosted_chat_frames_match_the_recording() {
         // The session's encoding follows the protocol, which is pinned here.
         let version = 330;
@@ -2230,6 +2344,7 @@ mod tests {
             retry: false,
             known: Some("item".into()),
             words: false,
+            message: None,
         });
         let framed =
             NamedEnvelope::new(319, 46, proof.clone(), ChatFind::CAPABILITY, &newest).unwrap();
@@ -2980,6 +3095,7 @@ mod tests {
             last_state: None,
             waiting: None,
             blocked: None,
+            paused_because: None,
             visibility: Visibility::Headfull,
             event: None,
             builtin: None,
@@ -4007,6 +4123,7 @@ mod tests {
                 tasks: Tasks::new([Task::new(None, "Build", true)]),
                 ..Background::default()
             }),
+            standing: None,
         }
     }
 
@@ -4096,6 +4213,34 @@ mod tests {
         }]);
         let response = NamedEnvelope::new(319, 47, proof, feature, &reply).unwrap();
         assert_eq!(response.decode_payload::<AgentsLostReply>().unwrap(), reply);
+        check_recorded_frames(feature, &framed, &response);
+    }
+
+    #[test]
+    fn agent_standings_frames_match_the_recording() {
+        use crate::agent::standing::{Failure, Standing};
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = AgentStandings::CAPABILITY;
+        let request = AgentStandings {
+            authority: crate::agent_execution::Authority::session(
+                "00000000-0000-0000-0000-000000000000".into(),
+            ),
+        };
+        let framed = NamedEnvelope::new(319, 47, proof.clone(), feature, &request).unwrap();
+        assert_eq!(framed.decode_payload::<AgentStandings>().unwrap(), request);
+        let reply = AgentStandingsReply(vec![AgentStanding {
+            session: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+            standing: Standing::Failed(Failure::CutOff).name().into(),
+        }]);
+        let response = NamedEnvelope::new(319, 47, proof, feature, &reply).unwrap();
+        assert_eq!(
+            response.decode_payload::<AgentStandingsReply>().unwrap(),
+            reply
+        );
         check_recorded_frames(feature, &framed, &response);
     }
 
@@ -4794,6 +4939,48 @@ mod tests {
     }
 
     #[test]
+    fn device_file_replace_frames_match_the_recording() {
+        use crate::device_service::{
+            editor::Saved,
+            file_replace::{Reply, Request},
+        };
+
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let revision = |inode| {
+            serde_json::from_value(serde_json::json!({
+                "device": 3, "inode": inode, "changed_seconds": 7, "changed_nanoseconds": 9,
+            }))
+            .unwrap()
+        };
+        let response = Reply::Replaced(Saved {
+            revision: Some(revision(5)),
+            durability_error: None,
+        });
+        assert_eq!(
+            recorded_exchange(
+                include_str!(
+                    "../../../tests/fixtures/wire-formats/capabilities/device.file.replace.v1.json"
+                ),
+                &proof,
+                Request::Replace {
+                    root: "/project".into(),
+                    path: "logo.png".into(),
+                    expected: crate::digest::sha256_hex("A"),
+                    revision: revision(4),
+                    staged: Some("/uploads/logo.png".into()),
+                    sha256: crate::digest::sha256_hex("B"),
+                },
+                response.clone(),
+            ),
+            response
+        );
+    }
+
+    #[test]
     fn device_editor_frames_match_the_recording() {
         use crate::device_service::editor::{Reply, Request, Saved};
 
@@ -5140,6 +5327,7 @@ mod tests {
                 }],
             }),
             background: None,
+            standing: None,
         };
         let feature = MobileSessions::CAPABILITY;
         assert_eq!(fixture["feature"], feature.name());
@@ -5723,11 +5911,11 @@ mod tests {
     }
 
     /// What a device window and the device's daemon say to each other about
-    /// worktrees.
+    /// worktrees and files.
     #[cfg(any(feature = "ui", feature = "host"))]
     #[test]
     fn device_work_frames_match_the_recordings() {
-        use crate::worktree_creation;
+        use crate::{file_search, file_watch, worktree_creation};
 
         json_exchanges_match_their_recording(
             WorktreeCreation,
@@ -5753,6 +5941,24 @@ mod tests {
                 r#"{"Operations":[{"Finished":{"report":{"operation_id":"00000000-0000-0000-0000-000000000007","generation":1,"request":null,"state":"created","outcome":null,"detail":"created","created_at_unix_ms":5},"setup_waits":true}}]}"#,
             ],
             |text| worktree_creation::Reply::decode(text)?.encode(),
+        );
+        json_exchanges_match_their_recording(
+            WatchFiles,
+            &[
+                r#"{"targets":[{"target":{"File":"/project/notes.md"},"seen":null},{"target":{"Folder":"/project"},"seen":{"At":"1"}},{"target":{"Checkout":"/project"},"seen":{"Unwatched":"too large"}}],"hold_seconds":120}"#,
+            ],
+            |text| file_watch::Request::decode(text)?.encode(),
+            &[r#"{"observed":[{"At":"2"},"Waiting",{"Unwatched":"too large"}]}"#],
+            |text| file_watch::Reply::decode(text)?.encode(),
+        );
+        json_exchanges_match_their_recording(
+            SearchFiles,
+            &[r#"{"Names":{"root":"/project","query":"plan","limit":200}}"#],
+            |text| file_search::Request::decode(text)?.encode(),
+            &[
+                r#"{"Names":{"paths":["src/plan.rs"],"hidden":3,"coverage":{"stopped":{"Entries":50000},"skipped_folders":false}}}"#,
+            ],
+            |text| file_search::Reply::decode(text)?.encode(),
         );
     }
 

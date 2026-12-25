@@ -253,6 +253,13 @@ impl Cagents {
         if chats.is_empty() {
             return Task::none();
         }
+        if asked == LimitWaitChange::Start {
+            for chat in &chats {
+                if let Some((card, _)) = self.session_card(*chat) {
+                    self.start_goes_first(card);
+                }
+            }
+        }
         let asking = &mut self.update_resume.waits.asking;
         asking.extend(chats.iter().map(|chat| (*chat, asked)));
         cosmic::task::future(async move {
@@ -271,7 +278,7 @@ impl Cagents {
         })
     }
 
-    pub(super) fn limit_waits_changed(&mut self, answer: Answer) {
+    pub(super) fn limit_waits_changed(&mut self, answer: Answer) -> Task<Message> {
         let Answer {
             chats,
             refused,
@@ -297,6 +304,11 @@ impl Cagents {
                 not_started_notice(&labels, why),
             ));
         }
+        let cards: Vec<_> = refused
+            .iter()
+            .filter_map(|(chat, _)| Some(self.session_card(*chat)?.0))
+            .collect();
+        Task::batch(cards.into_iter().map(|card| self.start_was_refused(card)))
     }
 
     pub(super) fn resting_label(&self, chat: TerminalId) -> String {

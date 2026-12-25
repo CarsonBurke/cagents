@@ -41,7 +41,7 @@ use std::{
 };
 
 use crate::{
-    agent::{ActivityState, Provider},
+    agent::{ActivityState, Provider, standing::Failure},
     agent_execution::Origin,
     chat::{
         Session,
@@ -606,6 +606,15 @@ struct Inner {
     going_on: BTreeSet<TerminalId>,
 }
 
+/// What the record adds to what a chat reports of itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Known {
+    /// How it went wrong, unless it goes on by itself.
+    pub(super) failure: Option<Failure>,
+    /// The turn it was in when last asked to stop.
+    pub(super) stopped: Option<u64>,
+}
+
 #[derive(Clone)]
 pub(super) struct Handle(Arc<Shared>);
 
@@ -681,6 +690,26 @@ impl Handle {
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.0.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What is on record of each chat, all read at one moment.
+    pub(super) fn known(&self) -> BTreeMap<TerminalId, Known> {
+        let inner = self.lock();
+        let mut known: BTreeMap<TerminalId, Known> = BTreeMap::new();
+        for (id, entry) in &inner.record.entries {
+            if !inner.going_on.contains(id)
+                && let Some(failure) = entry
+                    .fact(inner.record.booted_at)
+                    .as_ref()
+                    .and_then(Failure::of)
+            {
+                known.entry(*id).or_default().failure = Some(failure);
+            }
+        }
+        for (id, turn) in &inner.record.stopped {
+            known.entry(*id).or_default().stopped = Some(*turn);
+        }
+        known
     }
 
     fn write_loop(&self, mut store: store::Store) {
@@ -980,6 +1009,7 @@ impl Handle {
         };
         if changed {
             host.watchers().notifications_changed();
+            host.watchers().mobile_sessions_changed();
         }
         going_on
     }
@@ -989,6 +1019,7 @@ impl Handle {
             && self.change(|record| record.settle(&sessions))
         {
             host.watchers().notifications_changed();
+            host.watchers().mobile_sessions_changed();
         }
         self.reply(host)
     }
@@ -997,6 +1028,7 @@ impl Handle {
     pub(super) fn settle(&self, host: &SharedHost, seen: &[Seen]) -> Reply {
         if self.change(|record| record.settle_seen(seen)) {
             host.watchers().notifications_changed();
+            host.watchers().mobile_sessions_changed();
         }
         self.reply(host)
     }
@@ -1095,6 +1127,7 @@ pub(super) fn failed(host: &HostLock, session: &Session) {
         && unfinished.failed(session)
     {
         host.watchers().notifications_changed();
+        host.watchers().mobile_sessions_changed();
     }
 }
 
@@ -1106,6 +1139,8 @@ pub(super) fn turn_started(host: &HostLock, id: TerminalId, turn: u64) {
     {
         host.watchers().notifications_changed();
     }
+    // It also ends a stop asked of the turn before, which the record doesn't say.
+    host.watchers().mobile_sessions_changed();
 }
 
 /// Chat `id` was closed for good, rather than parked, replaced or ended with
@@ -1231,6 +1266,9 @@ pub(super) fn stopping(
     let stopping = chat
         .zip(unfinished.as_ref())
         .filter(|(chat, unfinished)| unfinished.stop(*chat, handle.turn_generation()));
+    if stopping.is_some() {
+        host.watchers().mobile_sessions_changed();
+    }
     if let Some(chat) = chat {
         ask_agent_to_stop(host, chat, true);
     }
@@ -1238,6 +1276,7 @@ pub(super) fn stopping(
     if matches!(interrupted, Err(Rejection::Refused(_))) {
         if let Some((chat, unfinished)) = stopping {
             unfinished.not_stopping(chat);
+            host.watchers().mobile_sessions_changed();
         }
         if let Some(chat) = chat {
             ask_agent_to_stop(host, chat, false);

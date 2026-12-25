@@ -255,6 +255,17 @@ fn a_clearing_plan_leaves_what_a_person_might_miss() {
         &["config", "--local", "--unset", DISPOSABLE],
     );
 
+    std::fs::write(landed.join("readme"), "half done\n").unwrap();
+    git(&landed, &["stash", "push", "-q"]);
+    assert_eq!(
+        stays("landed").as_deref(),
+        Some("it has changes stashed on its branch")
+    );
+    git(&landed, &["stash", "drop", "-q"]);
+    // A scan may have seen the unsaved file, which counts as recent work.
+    fixture.refresh();
+    assert_eq!(stays("landed"), None);
+
     let mut resident = Command::new("sleep")
         .arg("30")
         .current_dir(&landed)
@@ -354,8 +365,37 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
     std::fs::remove_file(&note).unwrap();
     age();
 
+    // Only the log of this worktree's HEAD knows this commit, and goes with it.
+    git(&landed, &["switch", "-q", "--detach"]);
+    git(&landed, &["commit", "-q", "--allow-empty", "-m", "an idea"]);
+    let idea = git(&landed, &["rev-parse", "HEAD"]);
+    git(&landed, &["switch", "-q", "landed"]);
+    age();
+    // A scan in between saw no branch in it.
+    fixture.refresh();
+    let error = stays(2, "on no branch or tag");
+    assert!(matches!(error, Stays::Lasting(_)));
+    git(&fixture.repository, &["branch", "idea", &idea]);
+
+    // Nothing goes that isn't written down first.
+    let state = crate::diagnostics::state_path().unwrap();
+    let log = state.with_file_name("deleted-worktrees.log");
+    assert!(!log.exists());
+    std::fs::create_dir_all(&log).unwrap();
+    stays(2, "can't be written down");
+    std::fs::remove_dir(&log).unwrap();
+
+    let head = git(&landed, &["rev-parse", "HEAD"]);
     let removed = remove(2).unwrap();
     assert_eq!(removed.path, landed);
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(
+        log.ends_with(&format!(
+            " deleting {landed:?}, branch \"landed\", last commit {head}\n"
+        )),
+        "{log}"
+    );
+    assert_eq!(log.lines().count(), 1);
     assert_eq!(removed.deleted_branch, None);
     assert!(!landed.exists());
     assert!(!fixture.worktrees().contains(".worktrees/landed"));

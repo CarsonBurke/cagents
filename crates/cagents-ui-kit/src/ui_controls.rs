@@ -83,8 +83,8 @@ pub use icon::{
 };
 pub use icon_button::{
     FOCUS_RING_REACH, IconButton, activity_button, control_style, counted, floating_control_style,
-    focus_ring, hover_fill, icon_button, outlined_control_style, pressed_fill, ring_clip,
-    segmented_controls, selected_fill, sunken_control_style, toolbar_actions,
+    focus_ring, focus_ring_within, hover_fill, icon_button, outlined_control_style, pressed_fill,
+    ring_clip, segmented_controls, selected_fill, sunken_control_style, toolbar_actions,
 };
 pub use labeled_controls::labeled_controls;
 pub use labelled::labelled;
@@ -124,7 +124,4 @@ pub use segmented::{
 };
 pub use select::Select;
 pub use shrinkable::shrinkable;
-pub use tabs::{
-    QUIET_TAB_UNDERLINE, QuietTab, TAB_END, TabEnd, ViewTab, nested_view_tabs, pill_tabs,
-    quiet_tab, quiet_tab_with_end, view_tab_height, view_tabs,
-};
+pub use tabs::{ViewTab, nested_view_tabs, pill_tabs, view_tab_height, view_tabs};

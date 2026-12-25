@@ -358,6 +358,18 @@ fn stop_working_chat() -> Opened {
     )
 }
 
+fn switch_working_chat() -> Opened {
+    let mut app = tests::context_inspector_test_app(false);
+    let card = chat_ui::tests::working_chat(&mut app, "working");
+    let opening = app.update(Message::ChatUi(chat_ui::Action::Switch(card)));
+    opened(
+        app,
+        opening,
+        id("dialog.chat-close.cancel"),
+        id("dialog.chat-close.confirm"),
+    )
+}
+
 fn stop_first_message() -> Opened {
     let mut app = tests::context_inspector_test_app(false);
     let card = chat_ui::tests::chat_sending_its_first_message(&mut app);
@@ -573,6 +585,7 @@ fn paste_multiple_lines() -> Opened {
 fn open(question: Question) -> Opened {
     match question {
         Question::StopWorkingChat => stop_working_chat(),
+        Question::SwitchWorkingChat => switch_working_chat(),
         Question::StopSendingFirstMessage => stop_first_message(),
         Question::DiscardUnsentMessage => discard_unsent_message(),
         Question::CloseActiveTerminal => terminal_close(terminal_close::CloseOutcome::Active),

@@ -854,17 +854,15 @@ impl AccountSelection {
                 .is_some_and(|reading| routing::fresh(reading.snapshot(), self.now))
     }
 
-    /// The models `account` last listed, or its provider's latest where it
-    /// has listed none.
+    /// The models `account` itself lists now. An older list, or another
+    /// account's, says nothing of what this one offers, so it can't take a
+    /// model away.
     pub(in crate::host) fn catalog(&self, account: &Account) -> Option<CatalogObservation> {
-        let cache = self.cache.as_ref()?;
-        let own = account
-            .cache_key()
-            .and_then(|key| cache.account_catalogs(self.now).remove(&key));
-        let latest = cache
-            .catalog_observations(self.now)
-            .remove(&account.provider);
-        CatalogObservation::for_account(own.as_ref(), latest.as_ref()).cloned()
+        self.cache
+            .as_ref()?
+            .account_catalogs(self.now)
+            .remove(&account.cache_key()?)
+            .filter(|catalog| catalog.is_current(self.now))
     }
 
     /// What each account's history says about its work, read only once
@@ -1196,12 +1194,18 @@ impl AccountSelection {
     }
 
     /// Whether `account` was read since `since`, in Unix milliseconds, and
-    /// was signed in then.
+    /// was signed in then. A Codex home that has moved from its login to an
+    /// API key wasn't: work held for the login shouldn't go on unasked where
+    /// each use is billed.
     pub(in crate::host) fn signed_in_since(&self, account: &Account, since: u64) -> bool {
         self.reading(account).is_some_and(|reading| {
             let snapshot = reading.snapshot();
             snapshot.observed_at > since
                 && probe::confirms_login(reading.identity(), snapshot.status)
+                && (account.provider != Provider::Codex
+                    || reading
+                        .identity()
+                        .is_some_and(|identity| identity.email.is_some()))
         })
     }
 
@@ -1680,6 +1684,35 @@ pub(in crate::host) mod tests {
             Store::installation().unwrap().update(change).unwrap();
         }
 
+        /// A probe of `account` listed `models` at `at`.
+        fn lists(account: &Account, models: &[&str], at: u64) {
+            let catalog = crate::account::cache::Catalog {
+                models: models
+                    .iter()
+                    .map(|id| crate::chat::Model {
+                        id: (*id).into(),
+                        label: (*id).into(),
+                        reasoning: Vec::new(),
+                    })
+                    .collect(),
+                observed_at: at,
+                default_model: None,
+                reasoning_defaults: Default::default(),
+            };
+            Cache::installation()
+                .unwrap()
+                .store_account_catalog(
+                    &account.cache_key().unwrap(),
+                    account.provider,
+                    None,
+                    crate::account::cache::CatalogObservation {
+                        probed: true,
+                        ..catalog.into()
+                    },
+                )
+                .unwrap();
+        }
+
         /// `account` reported `status` at `at`, a day before its allowance is
         /// back, with `used` of it spent and `spark` of what that model has.
         pub(in crate::host) fn reported(
@@ -1784,6 +1817,36 @@ pub(in crate::host) mod tests {
         );
         assert_eq!(reads(Some(accounts.now - 2 * hour)), other);
         assert_eq!(reads(Some(accounts.now - hour / 2)), None);
+    }
+
+    /// An automation held for its ChatGPT login doesn't go on by itself on an
+    /// API key put in the same home, where each use is billed.
+    #[test]
+    fn a_key_is_not_the_login_held_work_waits_for() {
+        if isolated("a_key_is_not_the_login_held_work_waits_for").is_none() {
+            return;
+        }
+        let accounts = Accounts::new();
+        let account = &accounts.default;
+        let back = || {
+            AccountSelection::installation()
+                .unwrap()
+                .signed_in_since(account, accounts.now - 1)
+        };
+        accounts.keep(account, UsageStatus::Ok, 0.0);
+        assert!(back());
+        Cache::installation()
+            .unwrap()
+            .store_account(
+                account,
+                Entry {
+                    identity: Some(crate::account::Identity::default()),
+                    snapshot: UsageSnapshot::state(UsageStatus::Unavailable, "", accounts.now + 1),
+                    inventory_observed_at: None,
+                },
+            )
+            .unwrap();
+        assert!(!back());
     }
 
     /// The reader's default takes new work for as long as it can, whatever
@@ -1940,6 +2003,30 @@ pub(in crate::host) mod tests {
         assert!(selection.refuses(&system, Some("gpt-5.5"), None));
     }
 
+    /// Only what an account's own probe listed within the day can take a
+    /// person's default model away from an agent that starts on it.
+    #[test]
+    fn only_an_accounts_own_recent_list_says_what_it_offers() {
+        if isolated("only_an_accounts_own_recent_list_says_what_it_offers").is_none() {
+            return;
+        }
+        const HOUR: u64 = 60 * 60 * 1_000;
+        let accounts = Accounts::new();
+        let Accounts { default, other, .. } = &accounts;
+        let listed = |account: &Account| {
+            AccountSelection::installation()
+                .unwrap()
+                .catalog(account)
+                .map(|catalog| catalog.models[0].id.clone())
+        };
+        Accounts::lists(other, &["theirs"], accounts.now);
+        assert_eq!(listed(default), None, "another account's says nothing");
+        Accounts::lists(default, &["old"], accounts.now - 25 * HOUR);
+        assert_eq!(listed(default), None, "nor does one a day old");
+        Accounts::lists(default, &["own"], accounts.now);
+        assert_eq!(listed(default).as_deref(), Some("own"));
+    }
+
     /// Work stays on the reader's default although it doesn't list the model
     /// asked for. Once that is out, an account that lists the model is
     /// preferred, and a chat whose other accounts lack it says so.
@@ -1952,33 +2039,8 @@ pub(in crate::host) mod tests {
         let spec = Accounts::spec(request);
         let accounts = Accounts::new();
         let Accounts { default, other, .. } = &accounts;
-        let lists = |account: &Account, models: &[&str]| {
-            let catalog = crate::account::cache::Catalog {
-                models: models
-                    .iter()
-                    .map(|id| crate::chat::Model {
-                        id: (*id).into(),
-                        label: (*id).into(),
-                        reasoning: Vec::new(),
-                    })
-                    .collect(),
-                observed_at: accounts.now,
-                default_model: None,
-                reasoning_defaults: Default::default(),
-            };
-            Cache::installation()
-                .unwrap()
-                .store_account_catalog(
-                    &account.cache_key().unwrap(),
-                    account.provider,
-                    None,
-                    crate::account::cache::CatalogObservation {
-                        probed: true,
-                        ..catalog.into()
-                    },
-                )
-                .unwrap();
-        };
+        let lists =
+            |account: &Account, models: &[&str]| Accounts::lists(account, models, accounts.now);
         let started = || {
             let spec = Spec {
                 model: Some("new".into()),

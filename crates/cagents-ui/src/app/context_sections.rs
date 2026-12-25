@@ -1620,8 +1620,8 @@ impl Cagents {
                 let state = self.card_state(card);
                 match state.map(|card| &card.kind) {
                     Some(CardKind::Browser(_)) => self.sidebar_state.active_worktree().cloned(),
-                    _ => state
-                        .and_then(super::worktree_ui::card_directory)
+                    _ => self
+                        .inspected_directory(card)
                         .and_then(|path| self.sidebar_model.worktree_at(path))
                         .or_else(|| self.sidebar_state.active_worktree().cloned()),
                 }
@@ -1738,7 +1738,7 @@ impl Cagents {
             );
         }
         let panel = (shows_panel && view != WorkspaceView::Search)
-            .then(|| self.workspace_panel_for(card, view, source, listed));
+            .then(|| self.workspace_panel_for(card, view, source, listed, digest.is_some()));
         if let Some(panel) = panel {
             if let Some((branch, about)) = panel.title {
                 // Work names a pull request by its title and number, so the
@@ -2028,6 +2028,7 @@ impl Cagents {
         view: WorkspaceView,
         source: Option<&'a sidebar::SourceControlModel>,
         listed: bool,
+        summarized: bool,
     ) -> sidebar::InspectorPanel<'a> {
         let scope = sidebar::PanelScope::Pane(card);
         let modal = self.modal_is_open();
@@ -2040,6 +2041,15 @@ impl Cagents {
                 scope,
                 modal,
             ),
+            WorkspaceView::SourceControl if listed && summarized => {
+                sidebar::summarized_git_inspector_panel_for(
+                    &self.sidebar_model,
+                    &self.sidebar_state,
+                    source,
+                    scope,
+                    modal,
+                )
+            }
             WorkspaceView::SourceControl if listed => sidebar::git_inspector_panel_for(
                 &self.sidebar_model,
                 &self.sidebar_state,

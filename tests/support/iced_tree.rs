@@ -195,3 +195,14 @@ fn changed_name_still_replaces_the_child_state() {
     assert!(!replacement.focused);
     assert_eq!(widget.constructed.get(), 3);
 }
+
+#[test]
+fn a_widget_whose_state_another_took_starts_afresh() {
+    let mut widget = counted(&[("repeated", 1), ("repeated", 2)]);
+    let mut tree = Tree::new(&widget as &dyn Widget<(), (), Renderer>);
+    // What extraction and the first widget's diff leave the second with.
+    tree.children[1].state = State::None;
+    tree.diff(&mut widget as &mut dyn Widget<(), (), Renderer>);
+    assert_eq!(tree.children[0].state.downcast_ref::<Remembered>().value, 1);
+    assert_eq!(tree.children[1].state.downcast_ref::<Remembered>().value, 2);
+}

@@ -165,6 +165,40 @@ fn any_file_or_an_oversized_image_goes_by_its_path_and_replays_as_the_file() {
     });
 }
 
+/// The images of one message share its frame, which can be no larger than the
+/// runtime writes.
+#[test]
+fn images_past_what_a_frame_holds_go_by_their_paths() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("screenshot.png");
+    let mut png = super::super::file_references::tests::PIXEL.to_vec();
+    png.resize(8 * 1024 * 1024, 0);
+    std::fs::write(&path, png).unwrap();
+    let mut adapter = Omp {
+        ready: true,
+        ..Default::default()
+    };
+    let sent = adapter
+        .command(Command::Prompt {
+            text: "Compare these".into(),
+            attachments: vec![chat::Attachment::file(path.clone()); 4],
+            mode: PromptMode::Send,
+        })
+        .unwrap();
+    let request = &sent.writes[0];
+    assert!(request.to_string().len() < 32 * 1024 * 1024);
+    assert_eq!(request["images"].as_array().unwrap().len(), 2);
+    let caption = super::super::file_references::caption(&path.canonicalize().unwrap()).unwrap();
+    assert_eq!(
+        request["message"]
+            .as_str()
+            .unwrap()
+            .matches(&caption)
+            .count(),
+        2
+    );
+}
+
 /// A prompt takes any number of stored images. Past those the image
 /// list captions, the rest go by their paths, each after the label the
 /// message names it by, and a replay restores each as that image.
@@ -392,6 +426,28 @@ fn referenced_image_array_mapping_restores_only_verified_retained_history() {
             "text-only provider history never manufactures image items"
         );
     });
+}
+
+/// Oh My Pi would hold a steered or queued message until something else
+/// started a turn, so one that arrives after its turn ended starts the next.
+#[test]
+fn a_message_for_a_turn_that_has_ended_starts_the_next_one() {
+    for mode in [PromptMode::Steer, PromptMode::Queue] {
+        let mut adapter = Omp {
+            ready: true,
+            session_id: Some("original".into()),
+            ..Default::default()
+        };
+        let sent = adapter
+            .command(Command::Prompt {
+                text: "next".into(),
+                attachments: Vec::new(),
+                mode,
+            })
+            .unwrap();
+        assert_eq!(sent.writes[0]["type"], "prompt", "{mode:?}");
+        assert!(adapter.follow_ups.is_empty(), "{mode:?}");
+    }
 }
 
 #[test]
@@ -7539,20 +7595,9 @@ fn omp_with_settings(directory: &std::path::Path, mode: &str) -> String {
              [ -n '{mode}' ] || exit 1\n\
              printf '{{\"key\":\"tools.approvalMode\",\"value\":\"%s\"}}' \"${{OMP_PROFILE:-{mode}}}\"\n"
     );
-    // A parallel test's fork can hold this process's writer open while
-    // the script runs, which fails with ETXTBSY; a short-lived shell owns
-    // the only one.
-    let installed = std::process::Command::new("/bin/sh")
-        .args([
-            "-c",
-            r#"[ -e "$1" ] || { umask 022; printf '%s' "$2" > "$1" && chmod 755 "$1"; }"#,
-            "install",
-        ])
-        .arg(&omp)
-        .arg(script)
-        .status()
-        .unwrap();
-    assert!(installed.success());
+    if !omp.exists() {
+        crate::test_fixture::write_script(&omp, &script).unwrap();
+    }
     omp.to_string_lossy().into_owned()
 }
 

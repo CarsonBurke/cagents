@@ -61,6 +61,8 @@
 #       when loading discussion, while the review context and files still load.
 #   home/.config/fixture-forge-comment-error  GitHub's words as it refuses a
 #       comment on a pull request.
+#   home/.config/fixture-forge-viewed-error  GitHub's words as it refuses to
+#       mark any file viewed or not viewed.
 #   home/.config/fixture-forge-comment-lost  The connection breaks as a comment
 #       on a pull request is sent, and GitHub doesn't get it.
 #   avatars/OWNER.image  Copied into the app's avatar cache, with a fresh
@@ -124,14 +126,18 @@ checks_jq='
           elif any($states[]; IN("PENDING", "QUEUED", "IN_PROGRESS", "REQUESTED", "WAITING", "EXPECTED")) then "PENDING"
           elif all($states[]; IN("SUCCESS", "NEUTRAL", "SKIPPED")) then "SUCCESS"
           else "ERROR" end;
+    def merge_state:
+        .mergeStateStatus // (if (.statusCheckRollup // [] | length > 0 and aggregate != "SUCCESS")
+            then "UNSTABLE" else "CLEAN" end);
     def contexts($from):
         {totalCount: length,
          pageInfo: {hasNextPage: (length > $from + 100),
              endCursor: (if length > $from + 100 then ($from + 100 | tostring) else null end)},
          nodes: (.[$from:$from + 100] | map(
             if .__typename == "CheckRun"
-            then del(.workflowName) + {checkSuite: (if .workflowName
-                then {workflowRun: {workflow: {name: .workflowName}}} else null end)}
+            then del(.workflowName, .event) + {checkSuite: (if .workflowName
+                then {workflowRun: ({workflow: {name: .workflowName}}
+                    + (if .event then {event} else {} end))} else null end)}
             else . end))};'
 browser_jq="$checks_jq"'
     def browser_row:
@@ -716,6 +722,15 @@ set_viewed() {
             | scan("(f[0-9]+):(?:un)?markFileAsViewed\\(input:\\{pullRequestId:\\$pr,path:(\"(?:[^\"\\\\]|\\\\.)*\")\\}\\)")
             | {field: .[0], path: (.[1] | fromjson)}]')
     fi
+    if [ -f "$config/fixture-forge-viewed-error" ]; then
+        refusal=$(cat -- "$config/fixture-forge-viewed-error")
+        ! "$include" || headers '200 OK' graphql
+        jq -nc --argjson marks "$marks" --arg message "$refusal" '
+            {data: ($marks | map({(.field): null}) | add),
+             errors: [$marks[] | {type: "FORBIDDEN", path: [.field], message: $message}]}'
+        printf 'gh: %s\n' "$refusal" >&2
+        exit 1
+    fi
     exec 9>>"$config/fixture-forge-create.lock"
     flock 9
     next=$(mktemp "$pull_requests.XXXXXX")
@@ -842,7 +857,7 @@ api() {
                 pageInfo: {hasNextPage: (($opened | length) > $from + $open),
                     endCursor: (($from + $open) | tostring)},
                 nodes: ($opened | .[$from:$from + $open] | map(identity + {
-                    body, mergeable, reviewDecision,
+                    body, mergeable, mergeStateStatus: merge_state, reviewDecision,
                     commits: {nodes: [{commit: {statusCheckRollup:
                         (if (.statusCheckRollup // [] | length) == 0 then null
                          else .statusCheckRollup | {state: aggregate, contexts: contexts(0)} end)}}]}}))}} as $page
@@ -915,10 +930,11 @@ api() {
                             with_entries(select(.key | startswith("fixture") | not))
                             | .__typename = "PullRequest"
                             | .headRepository.owner = .headRepositoryOwner
+                            | merge_state as $merge
                             | (.statusCheckRollup // []) as $rollup
                             | (if ($rollup | length) == 0 then null
                                else {state: ($rollup | aggregate)} end) as $state
-                            | if $listed then .commits = {nodes: [{commit: {statusCheckRollup:
+                            | if $listed then .mergeStateStatus = $merge | .commits = {nodes: [{commit: {statusCheckRollup:
                                 (if $state == null then null
                                  else $state + {contexts: ($rollup | contexts(0))} end)}}]}
                               else .headRef = {target: {oid: .headRefOid, statusCheckRollup: $state}} end

@@ -14,6 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod device_files;
 mod worktree_creation;
 mod worktree_deletion;
 

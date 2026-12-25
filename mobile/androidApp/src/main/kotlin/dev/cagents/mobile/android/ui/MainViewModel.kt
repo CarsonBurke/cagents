@@ -43,6 +43,7 @@ import dev.cagents.mobile.client.StepProblem
 import dev.cagents.mobile.client.WorkStarter
 import dev.cagents.mobile.client.WorkStep
 import dev.cagents.mobile.client.answerFailure
+import dev.cagents.mobile.client.atWork
 import dev.cagents.mobile.client.defaultMade
 import dev.cagents.mobile.client.describe
 import dev.cagents.mobile.client.mayHaveBeenDone
@@ -50,7 +51,6 @@ import dev.cagents.mobile.client.pairAgainToStartWork
 import dev.cagents.mobile.client.placeOf
 import dev.cagents.mobile.client.undone
 import dev.cagents.mobile.client.unknownOpHint
-import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.Feature
@@ -159,6 +159,9 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
     /** What is being sent to each conversation, outliving its screens. Made before moves are followed, which it follows too. */
     internal val outgoing = OutgoingMessages()
 
+    /** What is being written to each conversation, one for all the screens that show it. */
+    internal val chatDrafts = OpenChatDrafts(viewModelScope) { computer, session, scope -> ChatDraft(outgoing, graph.drafts, computer, session, scope) }
+
     /** The messages that weren't sent or may not have been, also from before the app last ended. */
     internal val unconfirmed = UnconfirmedMessages(
         graph.sends,
@@ -247,7 +250,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
 
     /** What Attention and the list of computers say of it. */
     internal val standing: StateFlow<Standing> by lazy {
-        val working = remote.map { state -> state.sessions.orEmpty().count { it.activity == Activity.Working && !it.exited } }.distinctUntilChanged()
+        val working = remote.map { state -> state.sessions.orEmpty().count { it.atWork } }.distinctUntilChanged()
         combine(name, link, away, attention, combine(working, attentionUnseen, ::Pair)) { name, link, away, attention, (working, unseen) ->
             Standing(id, name, link, away, attention, working, unseen)
         }.stateIn(viewModelScope, SharingStarted.Eagerly, Standing(id, name.value, link.value, false, attention.value, 0, false))
@@ -742,6 +745,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
             onStarted = ::followStart,
             keep = keep,
             onUsed = { agent, offered -> startedWith.write(settings.value.computerId, lastStart().then(agent, offered).encode()) },
+            about = target.about,
         )
     }
 

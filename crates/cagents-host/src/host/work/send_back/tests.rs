@@ -482,7 +482,7 @@ fn a_message_the_mailbox_kept_counts_though_a_restart_cut_its_send_short() {
         };
         let registry = agent_execution::registry(&fixture.daemon.host).unwrap();
         let mut registry = registry.lock().unwrap();
-        registry.keep_relayed_message(&message).unwrap();
+        registry.keep_message_once(&message).unwrap();
     }
     fixture.look(61);
     assert_eq!(fixture.message(7, Problem::Conflict), None);
@@ -584,7 +584,7 @@ fn a_message_that_waits_for_an_agent_that_ended_needs_the_person() {
             [agent.to_string()],
         )
         .unwrap();
-    let kept = registry.lock().unwrap().keep_relayed_message(&message);
+    let kept = registry.lock().unwrap().keep_message_once(&message);
     kept.unwrap();
 
     let look = |fixture: &mut Fixture, now| {
@@ -611,6 +611,29 @@ fn a_message_that_waits_for_an_agent_that_ended_needs_the_person() {
     assert_eq!(given, Ok(1));
     let (row, _) = look(&mut fixture, at(62));
     assert_eq!(row, Some(SendBack::Sent));
+}
+
+/// What it is told is the next try of an agent that failed. One whose helper
+/// is lost may have something running still, and takes no message.
+#[test]
+fn an_agent_that_failed_is_told_unless_nobody_can_reach_it() {
+    for lost in [false, true] {
+        let mut fixture = Fixture::new(conflicting());
+        let (chat, _helper) = fixture.daemon.scripted(FIRST);
+        let (agent, session) = fixture.agent(FIRST, &Origin::User, chat.clone());
+        fixture.pushes(session, FIRST, "me", "fix/login");
+        fixture.daemon.work.handed_over(agent);
+        let host = &fixture.daemon.host;
+        let source = host.lock().unwrap().chats[&session].current_session();
+        unfinished::failed(host, &source);
+        if lost {
+            chat.fixture_lose_helper();
+        }
+        assert_eq!(fixture.holder_state(), Standing::Failed);
+        fixture.look(61);
+        let told = fixture.message(7, Problem::Conflict).is_some();
+        assert_eq!(told, !lost);
+    }
 }
 
 /// An agent that works again reports to the one that started it, which would
@@ -670,7 +693,7 @@ fn a_damaged_message_holds_back_only_its_own_pull_request() {
     let registry = agent_execution::registry(&fixture.daemon.host).unwrap();
     let path = {
         let mut registry = registry.lock().unwrap();
-        registry.keep_relayed_message(&message).unwrap();
+        registry.keep_message_once(&message).unwrap();
         registry.path().to_owned()
     };
     let changed = rusqlite::Connection::open(path)

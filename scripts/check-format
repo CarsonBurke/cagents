@@ -1,29 +1,67 @@
 #!/bin/sh
-# rustfmt does not expand include! macros. Check their Rust sources explicitly
-# as well as Cargo's crate roots; never rewrite files while checking them.
-# --write formats the same files in place instead of checking them.
+# Checks the Rust files changed since origin/main, untracked ones included, or
+# the whole workspace with --all, as GitHub does on main. --write formats the
+# same files in place instead of checking them.
 set -u
 
-check=--check
-case $# in
-0) ;;
-1)
-    case $1 in
-    --write) check= ;;
+usage='Usage: scripts/check-format [--all] [--write]'
+check=--check all=
+for argument; do
+    case $argument in
+    --write) [ -n "$check" ] || { printf '%s\n' "$usage" >&2; exit 2; }; check= ;;
+    --all) [ -z "$all" ] || { printf '%s\n' "$usage" >&2; exit 2; }; all=1 ;;
     -h|--help)
-        printf '%s\n' 'Usage: scripts/check-format [--write]' \
-            'Check formatting of Cargo roots and Rust sources behind include!; --write formats them in place.'
+        printf '%s\n' "$usage" \
+            'Check formatting of the Rust files changed since origin/main; --all checks the whole workspace, --write formats in place.'
         exit 0
         ;;
-    *) printf 'check-format: unknown argument %s\n' "$1" >&2; exit 2 ;;
+    *) printf 'check-format: unknown argument %s\n' "$argument" >&2; exit 2 ;;
     esac
-    ;;
-*) printf '%s\n' 'Usage: scripts/check-format [--write]' >&2; exit 2 ;;
-esac
+done
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd) || exit
 cd "$root" || exit
 
+if [ -z "$all" ] && ! base=$(git merge-base origin/main HEAD 2>/dev/null); then
+    printf '%s\n' 'check-format: no origin/main to compare with, so the whole workspace is checked' >&2
+    all=1
+fi
+# A new formatter or configuration can change what every file should look like.
+if [ -z "$all" ] && ! git diff --quiet "$base" -- rust-toolchain.toml rustfmt.toml .rustfmt.toml; then
+    all=1
+fi
+
+if [ -z "$all" ]; then
+    output=$(mktemp) && errors=$(mktemp) || exit
+    trap 'rm -f "$output" "$errors"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    status=0
+    # The vendored packages keep their own formatting.
+    changed=$({
+        git -c core.quotePath=false diff --name-only --diff-filter=d "$base" -- '*.rs' ':(exclude)vendor/**' &&
+            git -c core.quotePath=false ls-files --others --exclude-standard -- '*.rs' ':(exclude)vendor/**'
+    }) || exit
+    # A file read from standard input is formatted alone: named, it would bring
+    # every module below it. That also reaches what only an include! names.
+    # Checked this way, rustfmt prints a difference but succeeds.
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        if ! rustfmt --edition 2024 ${check:+"$check"} <"$file" >"$output" 2>"$errors" ||
+            { [ -n "$check" ] && [ -s "$output" ]; }; then
+            cat "$output" "$errors" | sed "s|<stdin>|$file|" >&2
+            status=1
+        elif [ -z "$check" ] && ! cmp -s "$output" "$file"; then
+            cat "$output" >"$file" || status=1
+        fi
+    done <<EOF
+$changed
+EOF
+    exit "$status"
+fi
+
+# rustfmt does not expand include! macros. Check their Rust sources explicitly
+# as well as Cargo's crate roots; never rewrite files while checking them.
 # List workspace members explicitly so rustfmt does not visit the vendored
 # path dependencies as it would with --all. The formatter contract covers
 # these packages and the direct include inputs below.
@@ -48,6 +86,7 @@ set -- --edition 2024 ${check:+"$check"} \
     crates/cagents-host/src/host/model/automations/placement_tests.rs \
     crates/cagents-host/src/host/model/automations/slot_wait_tests.rs \
     crates/cagents-host/src/host/model/automations/steward_tests.rs \
+    crates/cagents-host/src/host/model/automations/stopped_tests.rs \
     crates/cagents-terminal-host/src/terminal/worker/bounded_input_tests.rs \
     crates/cagents-ui/src/app/home_admission_tests.rs \
     crates/cagents-ui/src/app/navigation_save_tests.rs \

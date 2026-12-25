@@ -199,6 +199,11 @@ pub(in crate::app) mod tests {
             Some(header)
         );
         assert_eq!(app.sidebar_keyboard_neighbor(idle, Named::ArrowDown), None);
+        assert_eq!(
+            app.sidebar_row_heading(active),
+            Some(sidebar::selection_row_focus_id(header))
+        );
+        assert_eq!(app.sidebar_row_heading(idle), None, "one not drawn");
         app.sidebar_state
             .apply(&SidebarAction::ToggleProject(project));
         assert_eq!(
@@ -222,7 +227,17 @@ pub(in crate::app) mod tests {
             drop(app.update(enter()));
             assert_eq!(app.sidebar_state.project_expanded(project), !expanded);
         }
+        // Unreadable, it still folds the rows it lists.
         app.sidebar_model.projects[0].unreachable = Some("Missing folder".into());
+        let expanded = app.sidebar_state.project_expanded(project);
+        drop(app.update(enter()));
+        assert_eq!(app.sidebar_state.project_expanded(project), !expanded);
+        assert!(!app.sidebar_model.projects[0].reloading);
+        // With no rows left, it reads the project again.
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.channels.clear();
+        durable.active_channel = None;
+        app.refresh_sidebar_channels();
         let expanded = app.sidebar_state.project_expanded(project);
         drop(app.update(enter()));
         assert_eq!(app.sidebar_state.project_expanded(project), expanded);
@@ -263,6 +278,33 @@ pub(in crate::app) mod tests {
             Some("/fieldnotes".into()),
             "the folder's root is where the user now works"
         );
+    }
+
+    /// Left and Right fold and unfold a project, which a search shows open
+    /// either way: a press there would fold it behind the person's back.
+    #[test]
+    fn arrows_on_a_searched_project_leave_its_fold_alone() {
+        use keyboard::key::Named;
+        let (mut app, project, _) = fixture();
+        drop(app.update(Message::Sidebar(SidebarAction::ToggleControls)));
+        drop(app.update(Message::Sidebar(SidebarAction::SearchChanged(
+            "channel".into(),
+        ))));
+        let row = SelectionRow::Project(project);
+        assert!(app.visible_sidebar_rows().contains(&row));
+        let expanded = app.sidebar_state.project_expanded(project);
+        for key in [Named::ArrowLeft, Named::ArrowRight] {
+            drop(app.update(Message::Sidebar(SidebarAction::NavigateRow { row, key })));
+            assert_eq!(app.sidebar_state.project_expanded(project), expanded);
+        }
+        drop(app.update(Message::Sidebar(
+            SidebarAction::SearchChanged(String::new()),
+        )));
+        drop(app.update(Message::Sidebar(SidebarAction::NavigateRow {
+            row,
+            key: Named::ArrowLeft,
+        })));
+        assert!(!app.sidebar_state.project_expanded(project));
     }
 
     #[test]
@@ -996,6 +1038,27 @@ impl Cagents {
             _ => return None,
         };
         rows.get(target).copied()
+    }
+
+    /// The control of the heading `row` is listed under: its project's, or that
+    /// of the Attention list's Working section.
+    pub(super) fn sidebar_row_heading(&self, row: SelectionRow) -> Option<widget::Id> {
+        let rows = self.visible_sidebar_rows();
+        let index = rows.iter().position(|candidate| *candidate == row)?;
+        let place = sidebar::pane_row_place(
+            &self.sidebar_model,
+            &self.sidebar_state,
+            self.projects_sidebar_mode() == SidebarMode::Compact,
+            row,
+        );
+        if place == Some(sidebar::PaneRowPlace::InProgress) {
+            return Some(sidebar::in_progress_focus_id());
+        }
+        rows[..index]
+            .iter()
+            .rev()
+            .find(|row| matches!(row, SelectionRow::Project(_)))
+            .map(|project| sidebar::selection_row_focus_id(*project))
     }
 
     /// The row the keyboard goes on to as the rows of `channels` leave the

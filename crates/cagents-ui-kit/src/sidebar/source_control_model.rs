@@ -595,6 +595,25 @@ pub struct BranchChangesModel {
 }
 
 impl BranchChangesModel {
+    /// What the diff of one of its files compares.
+    pub fn basis(&self) -> DiffBasis {
+        DiffBasis::MergeBaseToHead {
+            base_ref: self.base_ref.clone(),
+            head: self.head.clone(),
+            merge_base: self.merge_base.clone(),
+        }
+    }
+
+    /// Where `path` is, or would be, among the files the Branch view lists.
+    pub fn review_position(&self, path: &RepoPath) -> ReviewPosition<'_> {
+        let files: Vec<ReviewEntry<'_>> = (self.listed())
+            .map(|row| ReviewEntry::from(&row.entry))
+            .collect();
+        let paths: Vec<&RepoPath> = files.iter().map(|entry| entry.path).collect();
+        let at = tree_position(&paths, path);
+        ReviewPosition { files, at }
+    }
+
     /// The branch's changed files in the order the Branch view lists them,
     /// in a list as in a tree.
     pub fn listed(&self) -> impl Iterator<Item = &BranchChangeRow> {
@@ -724,6 +743,9 @@ pub struct SourceControlModel {
     pub unborn: bool,
     /// The push target when the branch already has an upstream.
     pub upstream: Option<PushTarget>,
+    /// The commit the same snapshot has there, which `tracking` and
+    /// `upstream_replaced` count to.
+    pub(super) upstream_oid: Option<Oid>,
     /// True when the branch has an upstream and is not ahead of it.
     pub up_to_date: bool,
     /// What `git status` measured the branch against, retained so an
@@ -749,6 +771,8 @@ pub struct SourceControlModel {
     pub(super) untracked_overflow: bool,
     /// See [`crate::repository::RepositorySnapshot::upstream_replaced`].
     pub upstream_replaced: u64,
+    /// See [`crate::repository::RepositorySnapshot::upstream_others`].
+    pub(super) upstream_others: Option<UpstreamOthers>,
     pub files: Vec<FileRow>,
     pub(super) ignored_directory_errors: BTreeMap<RepoPath, String>,
     pub(super) groups: Vec<ChangeGroup>,
@@ -764,6 +788,9 @@ pub struct SourceControlModel {
     pub branch_changes: BranchChanges,
     pub history: Vec<CommitRow>,
     pub commit_changes: Option<CommitChanges>,
+    /// A commit the panel has gone back from while a pane still steps through
+    /// its files.
+    pub(super) reviewed_commit: Option<CommitChanges>,
     /// False until a page has landed. Without it an empty `history` is
     /// indistinguishable from a branch that has no commits.
     pub history_loaded: bool,
@@ -1110,6 +1137,21 @@ pub(super) fn upstream_push_target(snapshot: &RepositorySnapshot) -> Option<Push
     })
 }
 
+/// The commit the checked-out branch's upstream was last seen at. `None` where
+/// a checkout during the read left the counts on another branch than the refs.
+pub(super) fn upstream_oid(snapshot: &RepositorySnapshot) -> Option<Oid> {
+    let head = snapshot.local_refs.iter().find(|record| record.head)?;
+    if head.name.as_str().strip_prefix("refs/heads/") != snapshot.status.branch() {
+        return None;
+    }
+    let upstream = head.upstream.as_ref()?;
+    snapshot
+        .remote_refs
+        .iter()
+        .find(|record| record.name == *upstream)
+        .map(|record| record.oid.clone())
+}
+
 /// The remote naming `refs/remotes/<remote>/<branch>`, taken from the
 /// configured remote names.
 ///
@@ -1161,10 +1203,13 @@ pub(super) fn conflict_label(conflict: ConflictKind) -> String {
 
 /// A widget-identity fragment for a repository path.
 ///
-/// The lossy display alone could collide between two paths that differ only in
-/// undecodable bytes, so the byte length disambiguates them.
+/// Two paths that differ only in undecodable bytes read the same, so such a
+/// path is named by its bytes, after a NUL no path can hold.
 pub(super) fn path_key(path: &RepoPath) -> String {
-    format!("{}#{}", path.display(), path.as_bytes().len())
+    match std::str::from_utf8(path.as_bytes()) {
+        Ok(path) => path.to_owned(),
+        Err(_) => format!("\0{:?}", path.as_bytes()),
+    }
 }
 
 /// A commit's time in full, on the clock the commit itself recorded, so a

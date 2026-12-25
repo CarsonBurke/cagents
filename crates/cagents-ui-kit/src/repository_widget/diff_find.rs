@@ -248,14 +248,49 @@ impl RepositoryRuntime {
             && self.basis_resolution.is_none()
             && self.current_disk_comparison().is_none()
             && self.working_diff_failure().is_none()
-            // A review shows the lines of a file whose changes are all hidden
-            // when they have discussions.
             && self.diff_model().is_some_and(|model| {
                 !model.is_empty()
-                    || (self.reviews_pull_request()
-                        && model.hidden_whitespace() > 0
-                        && !self.diff_page_shown.get())
+                    || (model.hidden_whitespace() > 0 && self.shows_unchanged_lines(model))
             })
+    }
+
+    /// Whether the lines of `model`, the comparison on screen, which shows no
+    /// change, are there rather than a page saying so. A review has discussions
+    /// on them, and keeps them where it has shown them for one. An empty file
+    /// has none to show.
+    pub(super) fn shows_unchanged_lines(&self, model: &DiffModel) -> bool {
+        model.line_counts != [0; 2]
+            && self.reviewed_file().is_some_and(|(number, path)| {
+                model.hidden_whitespace() == 0
+                    || self.discussed_files.contains(path)
+                    || self
+                        .kept_lines
+                        .as_ref()
+                        .is_some_and(|(kept, file)| *kept == number && file == path)
+            })
+    }
+
+    /// The pull request and file on screen, in a review.
+    fn reviewed_file(&self) -> Option<(u64, &Path)> {
+        let (DiffBasis::PullRequest { number, .. } | DiffBasis::PullRequestSince { number, .. }) =
+            &self.diff_basis
+        else {
+            return None;
+        };
+        Some((*number, self.selected_path()?))
+    }
+
+    /// Takes the files the review now has discussions in. Lines on screen for
+    /// one that has just ended stay until the reader leaves them.
+    pub(crate) fn set_discussed_files(&mut self, files: DiscussedFiles) {
+        let shown = self.diff_model().is_some_and(|model| {
+            model.is_empty() && model.hidden_whitespace() > 0 && self.shows_unchanged_lines(model)
+        });
+        self.kept_lines = self
+            .reviewed_file()
+            .filter(|_| shown)
+            .map(|(number, path)| (number, path.to_owned()));
+        self.discussed_files = files;
     }
 
     /// Whether a committed comparison is still being read. An open Find bar

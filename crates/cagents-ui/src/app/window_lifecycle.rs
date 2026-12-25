@@ -809,7 +809,9 @@ impl Cagents {
 
     pub(super) fn request_window_close(&mut self, window: window::Id) -> Task<Message> {
         let _ = crate::operation_recovery::note_close_blocked_shared(&self.operation_recovery);
-        if self.window_close_transient_blocker().is_some() {
+        if self.window_close_transient_blocker().is_some()
+            || self.unsent_changes_at_close().is_some()
+        {
             self.dialogs.automation_close_generation =
                 self.dialogs.automation_close_generation.wrapping_add(1);
             self.dialogs.transient_work_close = Some(window);
@@ -951,6 +953,7 @@ impl Cagents {
             return Task::none();
         }
         if self.window_close_transient_blocker().is_some()
+            || self.unsent_changes_at_close().is_some()
             || self.dirty_window_editors().next().is_some()
         {
             return self.request_window_close(save.window);
@@ -1009,6 +1012,7 @@ impl Cagents {
         // launcher waits for this process to release the window lease and
         // starts a fresh window.
         self.activation_rx.close();
+        self.external_opens.end_fetches();
         let reaped = self.lsp_ui.manager.begin_shutdown();
         let reap = cosmic::task::future(async move {
             reaped.await;
@@ -1429,7 +1433,7 @@ impl Cagents {
 
     pub(super) fn restore_pull_request_dialog(
         &mut self,
-        dialog: PullRequestDialog,
+        dialog: Box<PullRequestDialog>,
         generation: u64,
     ) -> Task<Message> {
         if generation != self.dialogs.pull_request_generation || self.dialogs.pull_request.is_some()
@@ -1445,7 +1449,7 @@ impl Cagents {
         }
         let covered = self.pull_request_restore_covered();
         let close_chrome = self.update_chrome(chrome_ui::Action::Close);
-        self.dialogs.pull_request = Some(dialog);
+        self.dialogs.pull_request = Some(*dialog);
         if covered {
             return close_chrome;
         }

@@ -39,11 +39,27 @@ pub(super) struct RecoveryState {
     pub(super) recovery_attempts: HashSet<TerminalId>,
     /// Restored ended terminals whose final screen the daemon was asked for.
     pub(super) retained_outputs: HashMap<TerminalId, terminal_end_ui::RetainedOutput>,
-    pub(super) pending_handoffs: HashMap<TerminalId, TerminalSession>,
+    /// Terminals whose handoff the daemon has yet to be told is saved, each
+    /// with the daemon that hosted it, or none once it ended.
+    pub(super) pending_handoffs: HashMap<TerminalId, Option<HostSessionProof>>,
+    /// The handoffs above recorded while an acknowledgement was under way. Its
+    /// flush may predate them, so its answer doesn't settle them.
+    pub(super) handoffs_since_commit: HashSet<TerminalId>,
     /// The handoffs above that a user's return to terminal started, with their
     /// cards, until a flush has saved them. Others are ordinary terminal starts.
     pub(super) unsaved_chat_returns: HashMap<TerminalId, CardId>,
     pub(super) handoff_commit_inflight: bool,
+}
+
+impl RecoveryState {
+    /// Records that `session` awaits a flush and then an acknowledgement.
+    pub(super) fn owe_handoff(&mut self, session: &TerminalSession) {
+        self.pending_handoffs
+            .insert(session.id, session.continuity.live_proof());
+        if self.handoff_commit_inflight {
+            self.handoffs_since_commit.insert(session.id);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -56,6 +72,7 @@ mod recovery_state_tests {
         assert!(state.recovery_attempts.is_empty());
         assert!(state.retained_outputs.is_empty());
         assert!(state.pending_handoffs.is_empty());
+        assert!(state.handoffs_since_commit.is_empty());
         assert!(state.unsaved_chat_returns.is_empty());
         assert!(!state.handoff_commit_inflight);
     }

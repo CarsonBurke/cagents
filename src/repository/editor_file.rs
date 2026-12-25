@@ -192,8 +192,8 @@ pub struct PublishedReplacement {
     pub durability_error: Option<String>,
 }
 
-/// Replaces the regular file at `path` beneath `root` with `content`,
-/// keeping its owner, mode, access ACL and extended attributes.
+/// Replaces the regular file at `path` beneath `root` with what `content`
+/// reads, keeping its owner, mode, access ACL and extended attributes.
 ///
 /// The replacement is written and synced privately beside the file, then
 /// `unchanged` is asked whether the file still holds what the caller
@@ -204,11 +204,10 @@ pub struct PublishedReplacement {
 pub fn publish_replacement(
     root: &Root,
     path: &Path,
-    content: &[u8],
+    mut content: impl std::io::Read,
     unchanged: impl FnOnce() -> Result<(), String>,
     sync_parent: impl FnOnce(&Root) -> std::io::Result<()>,
 ) -> Result<PublishedReplacement, String> {
-    use std::io::Write;
     let original = fs_safety::open_beneath(root, path).map_err(|error| error.to_string())?;
     let metadata = original.metadata().map_err(|error| error.to_string())?;
     let (parent, target) =
@@ -220,7 +219,7 @@ pub fn publish_replacement(
         // are installed, before writing any sensitive content.
         fs_safety::copy_ownership(&original, &file).map_err(|error| error.to_string())?;
         fs_safety::copy_access_acl(&original, &file).map_err(|error| error.to_string())?;
-        file.write_all(content).map_err(|error| error.to_string())?;
+        std::io::copy(&mut content, &mut file).map_err(|error| error.to_string())?;
         // Creation applies the umask and writing can clear set-ID bits.
         // Restore the exact source mode after writing, then its ACL because
         // chmod rewrites the ACL mask.
@@ -365,7 +364,7 @@ pub enum FileWriteOutcome {
 
 /// File bytes as base64 text in JSON, a third larger rather than the four
 /// times an array of numbers takes.
-mod base64_bytes {
+pub(super) mod base64_bytes {
     use base64::Engine;
     use serde::{Deserialize, Deserializer, Serializer};
 

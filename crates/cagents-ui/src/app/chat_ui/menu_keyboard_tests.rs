@@ -163,6 +163,78 @@ fn an_enter_pressed_twice_on_a_menu_row_sends_no_draft() {
     assert!(!runtime.composer_keys_rest(), "the next key is its own");
 }
 
+/// Find's Try again goes while it searches, and the next Enter is the
+/// field's rather than the message box's.
+#[test]
+fn searching_again_leaves_the_keyboard_in_the_find_field() {
+    for again in [
+        Action::FindRetry as fn(Target) -> Action,
+        Action::FindTryAgain,
+    ] {
+        let mut app = context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("session"));
+        let target = chat_runtime(&app, card).target;
+        app.chat_runtime_mut(target).unwrap().find = Some("needle".into());
+        let searched = app.handle_chat_ui(again(target));
+        let field = card_control_id(card, "chat-find");
+        assert!(crate::app::tests::task_focuses(searched, &field).0);
+    }
+}
+
+/// A choice in a footer picker gives the keyboard to the message, where the
+/// key that made it, pressed twice, sends nothing. A click makes the next key
+/// one of its own.
+#[test]
+fn a_key_that_chooses_in_a_footer_picker_twice_sends_no_draft() {
+    for clicked in [false, true] {
+        for picker in [
+            Action::AccountPicker as fn(Target, bool) -> Action,
+            Action::PermissionPicker,
+            Action::ModelPicker,
+        ] {
+            let (mut app, card) = draft(Provider::Codex);
+            let runtime = super::tests::chat_runtime_mut(&mut app, card);
+            runtime.replace_draft(text_editor::Content::with_text("Half a message"));
+            let target = runtime.target;
+            let composer = card_control_id(card, "chat-composer");
+            let mut window = Keyboard::new(&mut app);
+            if clicked {
+                window.click(&composer);
+            } else {
+                window.press(Named::Shift);
+            }
+            window.update(Message::ChatUi(picker(target, true)));
+            let runtime = chat_runtime(window.app, card);
+            let modes = &runtime.snapshot.capabilities.permission_modes;
+            let choice = if runtime.account_picker {
+                let account = crate::account::Account::system(Provider::Codex).id();
+                Action::ChooseAccount(target, account)
+            } else if runtime.permission_picker {
+                Action::PermissionMode(target, modes[0].clone())
+            } else {
+                assert!(runtime.model_picker.is_some());
+                Action::DraftModel(target, Provider::Codex, None)
+            };
+            // A picker the pointer opened gives back a keyboard it was given.
+            super::tests::chat_runtime_mut(window.app, card).picker_keyboard = true;
+            window.update(Message::ChatUi(choice));
+            assert_eq!(window.focused(), Some(composer));
+            assert_eq!(
+                chat_runtime(window.app, card).composer_keys_rest(),
+                !clicked
+            );
+            if clicked {
+                continue;
+            }
+
+            window.press(Named::Enter);
+            let runtime = chat_runtime(window.app, card);
+            assert_eq!(runtime.composer.text().trim_end(), "Half a message");
+            assert!(runtime.queued.is_none() && !window.app.chat_start_pending(card));
+        }
+    }
+}
+
 /// The list of projects takes the keyboard only from someone on it.
 #[test]
 fn a_project_list_opened_with_a_click_rings_no_choice() {
@@ -180,4 +252,52 @@ fn a_project_list_opened_with_a_click_rings_no_choice() {
     assert!(keyboard.app.dismiss_chat_picker());
     keyboard.update(open);
     assert!(chat_runtime(keyboard.app, card).picker_keyboard);
+}
+
+/// The pane given the keyboard last keeps it, in whichever order the tasks of
+/// one update run.
+#[test]
+fn the_pane_given_the_keyboard_last_keeps_it() {
+    let mut app = context_inspector_test_app(false);
+    let left = live_chat_for_provider(&mut app, Provider::Claude, Some("left"));
+    let right = live_chat_for_provider(&mut app, Provider::Codex, Some("right"));
+    drop(app.workspace.resize_viewport(1600.0));
+    let mut window = Keyboard::new(&mut app);
+    for (first, last) in [(left, right), (right, left)] {
+        let _ = window.app.workspace.focus(last);
+        let earlier = window.app.focus_pane_keyboard(first);
+        let later = window.app.focus_pane_keyboard(last);
+        window.run(Task::batch([later, earlier]));
+        assert_eq!(
+            window.focused(),
+            Some(card_control_id(last, "chat-composer"))
+        );
+    }
+}
+
+/// With one account, its shortcut shows it in the bar's popup, and Escape
+/// there goes back to the message rather than to the bar.
+#[test]
+fn escape_in_the_accounts_popup_a_chat_opened_returns_to_the_message() {
+    use crate::workspace_widget::GlobalShortcut;
+    let mut app = context_inspector_test_app(false);
+    let system = crate::account::Account::system(Provider::Codex).id();
+    app.account_ui.set_session_usage_fixture(&system, Some(0.4));
+    let card = draft_chat_for_provider(&mut app, Provider::Codex);
+    drop(app.workspace.resize_viewport(1600.0));
+    let composer = card_control_id(card, "chat-composer");
+    let mut window = Keyboard::new(&mut app);
+    for all_accounts in [false, true] {
+        window.focus(&composer);
+        window.update(Message::RunCommand(GlobalShortcut::ChatAccount));
+        if all_accounts {
+            window.update(Message::AccountUi(
+                crate::app::account_ui::Action::AccountList,
+            ));
+        }
+        assert!(window.app.accounts_popup_is_open());
+        window.press(Named::Escape);
+        assert!(!window.app.accounts_popup_is_open());
+        assert_eq!(window.focused(), Some(composer.clone()));
+    }
 }

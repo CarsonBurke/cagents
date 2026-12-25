@@ -9,6 +9,7 @@ import runpy
 import socket
 import threading
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -420,6 +421,13 @@ class CodexToolRowsFixture(unittest.TestCase):
             Path(second, "fixture-account-email").write_text("second@invalid\n")
             [own] = PEER["Scenario"]().request(read, str(second))
             self.assertEqual(own["result"]["account"]["email"], "second@invalid")
+            Path(second, "fixture-account-key").touch()
+            Path(second, "fixture-rate-limits.json").write_text("{}")
+            [key] = PEER["Scenario"]().request(read, str(second))
+            self.assertEqual(key["result"], {"account": {"type": "apiKey"}, "requiresOpenaiAuth": True})
+            [limits] = PEER["Scenario"]().request({"id": 1, "method": "account/rateLimits/read"}, str(second))
+            self.assertEqual(limits["error"]["code"], -32600)
+            Path(second, "fixture-account-key").unlink()
 
             original = PEER["Scenario"]()
             original.request({"id": 2, "method": "thread/start", "params": {}}, str(first))
@@ -1040,6 +1048,76 @@ class CodexToolRowsFixture(unittest.TestCase):
         self.assertEqual(scenario.latest["status"], "inProgress")
         self.assertEqual(scenario.child_latest["status"], "inProgress")
 
+    @contextmanager
+    def goals(self):
+        with tempfile.TemporaryDirectory(prefix="codex-goals-", dir="/var/tmp") as home:
+            for marker in ("fixture-goals", "fixture-web-rows"):
+                Path(home, marker).touch()
+            scenario = PEER["Scenario"]()
+
+            def ask(method, **params):
+                return self.publish(scenario, scenario.request({"id": 1, "method": f"thread/{method}", "params": {
+                    "threadId": scenario.thread, **params}}, home))
+            yield scenario, home, ask
+
+    def carry_on(self, scenario, home):
+        """Plays what a goal starts by itself up to its pause; returns the rest."""
+        frames = scenario.carry_on(home)
+        generations = scenario.playback(frames)
+        pause = next(index for index, frame in enumerate(frames) if "_sleep" in frame)
+        self.publish(scenario, frames[:pause], generations)
+        return frames[pause + 1:], generations
+
+    def test_goal_calls_answer_before_they_report_and_first_repeat_the_old_status(self):
+        with self.goals() as (scenario, _, ask):
+            def told(sent):
+                return [frame["params"]["goal"]["status"] for frame in sent[1:]]
+
+            self.assertEqual(ask("goal/get"), [{"id": 1, "result": {"goal": None}}])
+            self.assertEqual(ask("goal/clear"), [{"id": 1, "result": {"cleared": False}}])
+            self.assertTrue(ask("goal/set", status="paused")[0]["error"]["message"].endswith("no goal exists"))
+            for refused in ("", "x" * 4001):
+                self.assertIn("error", ask("goal/set", objective=refused)[0])
+            sent = ask("goal/set", objective="Fix the build", status="active")
+            self.assertEqual(sent[0]["result"]["goal"]["objective"], "Fix the build")
+            self.assertEqual(told(sent), ["active"])
+            self.assertEqual(told(ask("goal/set", status="paused")), ["active", "paused"])
+            self.assertEqual(ask("goal/get")[0]["result"]["goal"]["status"], "paused")
+            self.assertEqual(ask("resume")[1]["params"]["goal"]["status"], "paused")
+            sent = ask("goal/clear")
+            self.assertEqual(sent[0]["result"], {"cleared": True})
+            self.assertEqual(sent[1]["method"], "thread/goal/cleared")
+            self.assertEqual(ask("resume")[1]["method"], "thread/goal/cleared")
+
+    def test_an_active_goal_goes_on_after_an_interrupt_until_paused_and_ends_after_its_turns(self):
+        with self.goals() as (scenario, home, ask):
+            ask("goal/set", objective="Fix the build", status="active")
+            self.carry_on(scenario, home)
+            first = scenario.latest["id"]
+            self.assertEqual(scenario.carry_on(home), [])
+            self.publish(scenario, self.interrupt(scenario, scenario.thread, first))
+            self.carry_on(scenario, home)
+            self.assertNotEqual(scenario.latest["id"], first)
+            ask("goal/set", status="paused")
+            self.publish(scenario, self.interrupt(scenario, scenario.thread, scenario.latest["id"]))
+            self.assertEqual(scenario.carry_on(home), [])
+            ask("goal/set", status="active")
+            for _ in range(PEER["GOAL_TURNS"]):
+                self.publish(scenario, *self.carry_on(scenario, home))
+                self.assertEqual(scenario.latest["status"], "completed")
+            [report] = scenario.carry_on(home)
+            self.assertEqual(report["params"]["goal"]["status"], "complete")
+            self.assertEqual(scenario.carry_on(home), [])
+
+    def test_a_home_without_goals_answers_as_an_older_codex(self):
+        scenario = PEER["Scenario"]()
+        for method in ("set", "get", "clear"):
+            [reply] = scenario.request({"id": 1, "method": f"thread/goal/{method}", "params": {
+                "threadId": scenario.thread, "objective": "Fix the build"}}, "/private/codex")
+            self.assertEqual(reply["error"]["code"], -32600)
+            self.assertIn(f"unknown variant `thread/goal/{method}`, expected one of `",
+                          reply["error"]["message"])
+
     def test_optional_prediction_has_successful_response_and_correlated_absence(self):
         scenario = PEER["Scenario"]()
         replies = scenario.request({"id": 4, "method": "thread/prediction/request", "params": {
@@ -1238,6 +1316,37 @@ class CodexToolRowsFixture(unittest.TestCase):
                 self.assertTrue(done.wait(HANG_GUARD), "the server outlived its crash")
         self.assertEqual(endings, [asked])
         self.assertFalse(any(frame.get("method") == "turn/completed" for frame in sent))
+
+    def test_a_held_resume_is_reported_and_answers_once_released(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
+            held = Path(home, "fixture-hold-thread-resume")
+            held.touch()
+            with self.connected_peer(False, home) as (client, _done):
+                def ask(identifier, method, **params):
+                    client.sendall(PEER["transport"].frame(
+                        {"id": identifier, "method": method, "params": params}))
+
+                def heard():
+                    return PEER["transport"].receive(client, lambda _payload: None)
+
+                ask(1, "thread/start", cwd=home)
+                while (started := heard()).get("id") != 1:
+                    pass
+                thread = started["result"]["thread"]["id"]
+                ask(2, "thread/resume", threadId=thread)
+                deadline = time.monotonic() + HANG_GUARD
+                while held.read_text() != f"{thread}\n":
+                    self.assertLess(time.monotonic(), deadline, "the peer never reported the resume")
+                    time.sleep(0.01)
+                client.settimeout(0.05)
+                with self.assertRaises(TimeoutError):
+                    client.recv(1)
+                client.settimeout(HANG_GUARD)
+                held.unlink()
+                while (resumed := heard()).get("id") != 2:
+                    pass
+                self.assertEqual(resumed["result"]["thread"]["id"], thread)
 
     def test_never_confirm_close_does_not_hold_a_disconnected_peer(self):
         with self.connected_peer(True) as (client, done):

@@ -93,6 +93,7 @@ mod worker;
 use file_io::*;
 use terminal_review::*;
 pub use windows::reopen as reopen_update_windows;
+pub(crate) use windows::slots_to_reopen;
 #[cfg(feature = "ui")]
 #[doc(hidden)]
 pub use windows::{

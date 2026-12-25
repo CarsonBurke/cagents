@@ -286,6 +286,20 @@ class OfflineReviewCache(unittest.TestCase):
         self.assertEqual([error["path"] for error in answer["errors"]], [["f1"]])
         self.assertEqual(states(), {"docs/caching.md": "VIEWED", "src/cache.rs": "UNVIEWED"})
 
+        # While GitHub refuses, nothing changes and each file has the reason.
+        refusal = self.fixture / "home" / ".config" / "fixture-forge-viewed-error"
+        refusal.write_text("Marks are locked.\n")
+        status, answer = batch("markFileAsViewed", ["docs/caching.md", "src/cache.rs"])
+        self.assertEqual((status, answer["data"]), (1, {"f0": None, "f1": None}))
+        self.assertEqual([(error["path"], error["message"]) for error in answer["errors"]],
+                         [(["f0"], "Marks are locked."), (["f1"], "Marks are locked.")])
+        refused = mark("markFileAsViewed")
+        self.assertEqual((refused.returncode, refused.stderr), (1, "gh: Marks are locked.\n"))
+        self.assertEqual(states(), {"docs/caching.md": "VIEWED", "src/cache.rs": "UNVIEWED"})
+        refusal.unlink()
+        self.assertEqual(mark("markFileAsViewed").returncode, 0)
+        self.assertEqual(states()["src/cache.rs"], "VIEWED")
+
     def test_a_merge_is_refused_until_it_is_ready_and_then_shows_in_the_review(self):
         printed = json.loads(self.helper("--live").stdout)
         source = (GITHUB_SOURCE / "github" / "merging" / "acting.rs").read_text()

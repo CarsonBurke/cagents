@@ -1083,7 +1083,8 @@ async fn codex_sparse_quota_fails_without_publishing_a_replacement_after_late_mo
                         }
                     );
                     assert_eq!(catalog.unwrap().observed_at, 30);
-                    assert_eq!(identity.is_some(), account_kind == 0);
+                    // A key is a sign-in, though it names nobody.
+                    assert_eq!(identity.is_some(), matches!(account_kind, 0 | 2));
                 }
                 (_, other) => panic!("unexpected sparse-quota/account result: {other:?}"),
             }

@@ -49,6 +49,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
@@ -117,7 +118,13 @@ internal fun Composer(
         stopArmed = true
     }
     val focus = remember { FocusRequester() }
-    LaunchedEffect(watch.focusRequests) { if (watch.focusRequests > 0) runCatching { focus.requestFocus() } }
+    val window = LocalWindowInfo.current
+    LaunchedEffect(watch.wantsFocus) {
+        if (watch.wantsFocus) {
+            focus.focusIn(window)
+            watch.focused()
+        }
+    }
 
     val dictating = rememberDictating(watch, { watch.input }) { watch.input = it }
     DisposableEffect(watch, dictating) {

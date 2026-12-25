@@ -1114,10 +1114,13 @@ impl Cagents {
             conversation: Some(own).filter(named).or_else(|| {
                 // What the channel took from this conversation, which a pane
                 // saved before it was named never heard. One that has not
-                // begun gave it nothing: an earlier chat did.
+                // begun gave it nothing: an earlier chat did. Nor did one
+                // right of the agent the channel is named after.
                 leads
                     .filter(|channel| {
-                        !channel.title_source.is_given() && session.launch.session_id.is_some()
+                        !channel.title_source.is_given()
+                            && session.launch.session_id.is_some()
+                            && !self.agent_leads(channel, card.id)
                     })
                     .map(|channel| channel.title.as_str())
                     .filter(named)
@@ -1527,7 +1530,7 @@ impl Cagents {
         notice.with_key(key)
     }
 
-    fn is_terminal_card(&self, card: CardId) -> bool {
+    pub(super) fn is_terminal_card(&self, card: CardId) -> bool {
         matches!(
             self.card_state(card).map(|state| &state.kind),
             Some(CardKind::Terminal(_))

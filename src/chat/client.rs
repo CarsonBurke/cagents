@@ -48,6 +48,8 @@ use retirement::*;
 /// How long the agent's process may miss transcript reads before the reader
 /// shows that it is not responding.
 const UNANSWERED_GRACE: Duration = Duration::from_secs(15);
+/// Longer than the daemon gives a provider to open a saved conversation, so
+/// the reply says what happened; see `OPENING_SAVED` in the daemon's `chat`.
 const CHAT_ATTACH_TIMEOUT: Duration = Duration::from_secs(70);
 const CHAT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often one send asks for its account switch while what the conversation
@@ -440,6 +442,18 @@ struct Wire {
     /// with the hidden one when the chat was hidden again before that.
     waiting_finds: Vec<WaitingFind>,
 }
+impl Wire {
+    /// Writes one frame. An I/O error can leave part of it sent, which the
+    /// daemon would complete with the next frame's bytes, so the connection
+    /// ends there. Any other error comes before the first byte.
+    fn write_frame(&mut self, frame: &impl serde::Serialize) -> Result<(), ipc::FrameError> {
+        let written = self.codec.write(&mut self.stream, frame);
+        if matches!(written, Err(ipc::FrameError::Io(_))) {
+            let _ = self.stream.shutdown(Shutdown::Both);
+        }
+        written
+    }
+}
 struct WaitingFind {
     frame: ipc::named::NamedEnvelope,
     reply: FindReply,
@@ -493,9 +507,9 @@ struct AskedFind<'a> {
 }
 
 impl AskedFind<'_> {
-    fn wait(self) -> Result<Option<super::find::Found>, String> {
+    fn wait(self, timeout: Duration) -> Result<Option<super::find::Found>, String> {
         self.answer
-            .recv_timeout(Duration::from_secs(40))
+            .recv_timeout(timeout)
             .map_err(|_| "The search timed out".to_string())?
     }
 }
@@ -523,6 +537,7 @@ type FindPending = Arc<Mutex<BTreeMap<u64, FindReply>>>;
 type TextCopyPending =
     Arc<Mutex<BTreeMap<u64, crossbeam_channel::Sender<Result<super::TextCopyPage, String>>>>>;
 const TEXT_COPY_TIMEOUT: Duration = Duration::from_secs(40);
+const FIND_TIMEOUT: Duration = Duration::from_secs(40);
 
 struct TextCopyReservation<'a>(&'a AtomicUsize);
 
@@ -773,6 +788,8 @@ struct ReadState {
     /// a base the daemon's changes can follow.
     resync: bool,
     ahead: Ahead,
+    /// Whether the chat was hidden since the last answer taken in sight.
+    behind: bool,
 }
 /// One read made while the chat is hidden, for when it is shown. The daemon
 /// is told the chat is visible for just that long, as it answers no other
@@ -826,6 +843,21 @@ impl Reads {
             state.ahead = Ahead::No;
         }
         ended
+    }
+    fn fall_behind(&self) {
+        self.state().behind = true;
+    }
+    /// An answer arrived for a chat that is `visible`: what is held is what
+    /// there is, unless the answer could not be used. Returns whether it may
+    /// not have been until now.
+    fn catch_up(&self, visible: &AtomicBool) -> bool {
+        let mut state = self.state();
+        visible.load(Ordering::Acquire) && !state.resync && std::mem::take(&mut state.behind)
+    }
+    /// Whether the chat fell behind and no read is to tell what it missed.
+    fn left_behind(&self) -> bool {
+        let state = self.state();
+        state.behind && !state.due && state.pending.is_none()
     }
     /// Ask for one read of a hidden chat.
     fn ask_ahead(&self) {
@@ -921,35 +953,29 @@ fn write_request(
         _ => None,
     };
     let hidden = visibility == Some(false);
-    let Wire {
-        stream,
-        codec,
-        body_requested,
-        announced,
-        hidings,
-        waiting_finds,
-    } = wire;
-    codec
-        .write(
-            stream,
-            &ClientEnvelope {
-                version: PROTOCOL_VERSION,
-                request_id: id,
-                proof: Some(proof.clone()),
-                request,
-            },
-        )
-        .map_err(|e| e.to_string())?;
+    wire.write_frame(&ClientEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: id,
+        proof: Some(proof.clone()),
+        request,
+    })
+    .map_err(|error| match error {
+        // Found before any of it was written.
+        ipc::FrameError::InvalidLength { .. } | ipc::FrameError::Allocation { .. } => {
+            super::failure::delivery::OVERSIZED_INPUT.into()
+        }
+        error => error.to_string(),
+    })?;
     if let Some(visible) = visibility {
-        *announced = visible;
+        wire.announced = visible;
+        let waiting_finds = std::mem::take(&mut wire.waiting_finds);
         if visible {
-            for find in waiting_finds.drain(..) {
-                codec
-                    .write(stream, &find.frame.wire())
+            for find in waiting_finds {
+                wire.write_frame(&find.frame.wire())
                     .map_err(|e| e.to_string())?;
             }
         } else {
-            for find in waiting_finds.drain(..) {
+            for find in waiting_finds {
                 let _ = find
                     .reply
                     .try_send(Err(super::failure::cache_read::HIDDEN.into()));
@@ -957,10 +983,10 @@ fn write_request(
         }
     }
     if hidden {
-        *hidings += 1;
+        wire.hidings += 1;
     }
-    if hidden || !body_requested.load(Ordering::Acquire) {
-        codec.release_spare();
+    if hidden || !wire.body_requested.load(Ordering::Acquire) {
+        wire.codec.release_spare();
     }
     Ok(())
 }
@@ -1434,6 +1460,14 @@ impl ClientHandle {
         self.inner
             .publication
             .replace(snapshot, &self.inner.body_requested, false, false);
+        self.deliver_unchanged_for_test();
+    }
+
+    /// Deliver the reply that says nothing changed since what is held.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn deliver_unchanged_for_test(&self) {
+        self.inner.reads.catch_up(&self.inner.visible);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2687,7 +2721,12 @@ impl ClientHandle {
                         // the visible frame. The daemon announces a change
                         // for that frame too, and the read this makes finds
                         // nothing newer.
-                        Some(true) if std::mem::take(&mut fell_behind) => {
+                        // One shown again before the daemon heard it was
+                        // hidden ignored what was announced meanwhile.
+                        Some(true)
+                            if std::mem::take(&mut fell_behind)
+                                || visibility_reads.left_behind() =>
+                        {
                             visibility_reads.mark_due();
                         }
                         _ => {}
@@ -2967,11 +3006,15 @@ impl ClientHandle {
                             if resident != Some(true) && body_requested.load(Ordering::Acquire) {
                                 reads.resync();
                             }
-                            if shown() { wake(Wake::Changed); }
+                            if shown() { reads.catch_up(&visible); wake(Wake::Changed); }
                         } else if body_requested.load(Ordering::Acquire) && !publication.current.load().resident {
                             // A conditional read was already in flight at hide.
                             // Its unchanged response cannot hydrate an evicted base.
                             reads.resync();
+                        } else if reads.catch_up(&visible) {
+                            // Nothing was missed, which the surface can't tell
+                            // from an answer that is still to come.
+                            wake(Wake::Changed);
                         }
                         answered(false);
                     },
@@ -3009,7 +3052,7 @@ impl ClientHandle {
                         let resident = publication.current.load().resident;
                         if !accepted || (body_requested.load(Ordering::Acquire) && !resident) {
                             reads.resync();
-                        } else if shown() { wake(Wake::Changed); }
+                        } else if shown() { reads.catch_up(&visible); wake(Wake::Changed); }
                         answered(false);
                         let state = publication.current.load();
                         tracing::trace!(target: "cagents::memory", process_id = std::process::id(), owner = "chat_client", chat_id = %id,
@@ -3146,6 +3189,11 @@ impl ClientHandle {
         self.inner.alive.load(Ordering::Acquire)
     }
 
+    /// Whether a chat shown again may still hold what it held when it was
+    /// hidden: the read made for showing it has not been answered.
+    pub fn is_behind(&self) -> bool {
+        self.inner.reads.state().behind
+    }
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.inner.publication.current.load().snapshot.clone()
     }
@@ -3369,7 +3417,7 @@ impl ClientHandle {
         drop(place);
         let result = sent
             .map_err(|error| {
-                if uncertain {
+                if uncertain && error != super::failure::delivery::OVERSIZED_INPUT {
                     super::failure::delivery::LOST_DELIVERY_OUTCOME.into()
                 } else {
                     StartFailure::from(error)
@@ -3471,8 +3519,16 @@ impl ClientHandle {
         &self,
         request: &super::find::Request,
     ) -> Result<Option<super::find::Found>, String> {
+        self.find_within(request, FIND_TIMEOUT)
+    }
+    /// [`Self::find`], for someone who waits no longer than `timeout`.
+    pub fn find_within(
+        &self,
+        request: &super::find::Request,
+        timeout: Duration,
+    ) -> Result<Option<super::find::Found>, String> {
         match self.ask_find(request)? {
-            Some(asked) => asked.wait(),
+            Some(asked) => asked.wait(timeout),
             None => Ok(None),
         }
     }
@@ -3516,9 +3572,7 @@ impl ClientHandle {
             asked.waits_on = Some(&self.inner.wire);
             return Ok(Some(asked));
         }
-        let Wire { stream, codec, .. } = &mut *wire;
-        codec
-            .write(stream, &frame.wire())
+        wire.write_frame(&frame.wire())
             .map_err(|error| error.to_string())?;
         Ok(Some(asked))
     }
@@ -3693,9 +3747,7 @@ impl ClientHandle {
             )
             .map_err(|error| error.to_string())?;
             let mut wire = self.inner.wire.lock().unwrap_or_else(|p| p.into_inner());
-            let Wire { stream, codec, .. } = &mut *wire;
-            codec
-                .write(stream, &frame.wire())
+            wire.write_frame(&frame.wire())
                 .map_err(|error| error.to_string())
         })
         .map(|answer| answer == Answer::StopCameLate)
@@ -3773,6 +3825,9 @@ impl ClientHandle {
             return Err("Chat is disconnected".into());
         }
         let changed = self.inner.visible.swap(interested, Ordering::AcqRel) != interested;
+        if changed && !interested {
+            self.inner.reads.fall_behind();
+        }
         if interested || !retain_body {
             self.inner.reads.cancel_ahead();
         }
@@ -3920,10 +3975,11 @@ impl ClientHandle {
 /// Retire replay evidence only after every durable reference owned by this GUI
 /// has been replaced and saved. This never starts a daemon or a provider process.
 /// Retrying a lost acknowledgement is harmless.
+/// Each terminal comes with the live proof saved for it, if it has one.
 /// Results correspond to the input order. A rejected terminal does not block
 /// other receipts, and a missing daemon has no in-memory receipts to retire.
 pub fn acknowledge_terminal_handoffs(
-    terminals: &[crate::model::TerminalSession],
+    terminals: &[(TerminalId, Option<HostSessionProof>)],
 ) -> Vec<Result<(), String>> {
     if terminals.is_empty() {
         return Vec::new();
@@ -3937,7 +3993,7 @@ pub fn acknowledge_terminal_handoffs(
 
 fn acknowledge_terminal_handoffs_on(
     connection: Result<crate::control::ControlClient, crate::control::ControlError>,
-    terminals: &[crate::model::TerminalSession],
+    terminals: &[(TerminalId, Option<HostSessionProof>)],
 ) -> Vec<Result<(), String>> {
     use crate::control::ControlError;
 
@@ -3956,24 +4012,24 @@ fn acknowledge_terminal_handoffs_on(
     let mut connection_failure: Option<String> = None;
     terminals
         .iter()
-        .map(|terminal| {
+        .map(|(terminal, host)| {
             // Exited descriptors have no live proof; their saved UUID retires only
             // a matching receipt and never authorizes execution.
-            if let Some(expected) = terminal.continuity.live_proof() {
+            if let Some(expected) = host {
                 if !expected.is_complete() {
                     return Err(
                         "Terminal handoff acknowledgement has an incomplete daemon proof".into(),
                     );
                 }
                 // A different, proven daemon never held this in-memory receipt.
-                if &expected != client.proof() {
+                if expected != client.proof() {
                     return Ok(());
                 }
             }
             if let Some(error) = &connection_failure {
                 return Err(error.clone());
             }
-            match client.commit_terminal_handoff(terminal.id) {
+            match client.commit_terminal_handoff(*terminal) {
                 Ok(()) => Ok(()),
                 Err(error) => {
                     // A correlated refusal leaves the stream in step. Transport

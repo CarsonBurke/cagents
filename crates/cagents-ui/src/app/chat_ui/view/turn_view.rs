@@ -1556,7 +1556,9 @@ impl Runtime {
                 "Open Accounts",
                 Message::AccountUi(crate::app::account_ui::Action::OpenPane),
             ),
-            Replaced::Model { .. } => ("Change", action(Action::ModelPicker(target, true))),
+            Replaced::Model { .. } | Replaced::Effort { .. } => {
+                ("Change", action(Action::ModelPicker(target, true)))
+            }
             Replaced::Permission { used, .. } => (
                 if used.is_some() { "Change" } else { "Choose" },
                 action(Action::PermissionPicker(target, true)),
@@ -3088,22 +3090,23 @@ impl Runtime {
         TEXT_VIEWS.with(|built| built.set(built.get() + 1));
         let target = self.target;
         let prose_actions = |body| {
-            let (body, alignment) = if self.prose_continues(index, slot) {
+            let (body, place) = if self.prose_continues(index, slot) {
                 // Keep the same text measure even when a short fragment or
                 // a copy status needs less or more room than its body.
                 (
                     widget::container(body).width(Length::Fill).into(),
-                    Alignment::End,
+                    hover::Place::Beneath(Alignment::End),
                 )
             } else {
-                (body, Alignment::Start)
+                (body, hover::Place::Beside)
             };
             // Hovering reveals the copy and timestamp overlay cleanly without
             // keeping a persistent always-on copy icon or reserving dead air.
+            // It leaves the words beneath, which are read next, uncovered.
             message_actions(
                 body,
                 self.message_copy(item),
-                alignment,
+                place,
                 self.row_copy_note_shown(item),
             )
         };

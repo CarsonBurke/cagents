@@ -43,7 +43,7 @@ directories.workspace = true
 # already in the resolved graph through hashbrown.
 foldhash.workspace = true
 glob.workspace = true
-ignore = "0.4.25"
+ignore.workspace = true
 # Pure-Rust PDF rendering. The editor previews a PDF the same way it previews
 # an SVG, by rasterizing to RGBA off the UI thread, so a document in a
 # worktree opens in place instead of handing the reader to an external viewer.
@@ -75,7 +75,8 @@ pulldown-cmark.workspace = true
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 resvg = { version = "0.45.1", default-features = false, features = ["text"] }
-roxmltree = "0.20"
+# 0.21.2 stopped recursing into each element, which overflowed the stack.
+roxmltree = "0.21.3"
 jiff.workspace = true
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json.workspace = true

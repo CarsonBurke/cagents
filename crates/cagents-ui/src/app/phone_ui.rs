@@ -182,6 +182,10 @@ fn cannot(allowed: Option<&Allowed>) -> String {
     }
 }
 
+fn connect_question(name: &str) -> String {
+    format!("Allow “{name}” to connect?")
+}
+
 /// What the person is asked before a phone `allowed` this gets all of
 /// [`Allowed::asked`]: everything it doesn't have yet, so the question never
 /// names less than its answer gives.
@@ -1099,6 +1103,26 @@ impl Cagents {
         column(rows)
     }
 
+    /// The question of a phone that wants to connect, while the popover that
+    /// opened by itself to ask it leaves the keyboard elsewhere: what a screen
+    /// reader would otherwise not know is there.
+    pub(super) fn phone_question_that_came(&self) -> Option<String> {
+        if !self.phone_popover_open() || !self.chrome_ui.popup_opened_itself() {
+            return None;
+        }
+        match self.phone_ui.pairing.as_ref()? {
+            Pairing {
+                progress: Progress::Requested(request),
+                ending: false,
+                ..
+            } => Some(format!(
+                "{} Answer in Phone.",
+                connect_question(&request.name)
+            )),
+            _ => None,
+        }
+    }
+
     fn phone_pairing<'a>(&'a self, pairing: &'a Pairing) -> Element<'a, Message> {
         let busy = self.phone_ui.busy;
         match &pairing.progress {
@@ -1113,7 +1137,7 @@ impl Cagents {
                 ])
                 .spacing(space::S);
                 let mut asks: Vec<Element<'_, Message>> = vec![
-                    design::heading(format!("Allow “{}” to connect?", request.name)).into(),
+                    design::heading(connect_question(&request.name)).into(),
                     design::body(allows()).into(),
                     key_to_check(&request.key.fingerprint()),
                 ];
@@ -2006,7 +2030,15 @@ mod tests {
         drop(app.update_phone(Action::Tick));
         assert!(reading(&app));
         let ticks = app.update_phone(Action::Tick).units();
+        app.settings.show_status_bar = true;
+        assert_eq!(app.phone_question_that_came(), None);
         drop(read(&mut app, Ok(request(1))));
+        // The popover it opens leaves the keyboard elsewhere, so the status
+        // bar tells a screen reader.
+        assert_eq!(
+            app.phone_question_that_came().as_deref(),
+            Some("Allow “Pixel 9” to connect? Answer in Phone.")
+        );
         assert!(!reading(&app));
         assert_eq!(app.update_phone(Action::Tick).units(), ticks + 1);
         drop(read(&mut app, Ok(request(1))));
@@ -2021,6 +2053,7 @@ mod tests {
         let pairing = app.phone_ui.pairing.as_ref().unwrap();
         assert!(pairing.ending);
         assert_eq!(pairing.progress, request(1));
+        assert_eq!(app.phone_question_that_came(), None);
         assert_eq!(app.update_phone(Action::Allow).units(), 0);
         assert_eq!(app.phone_ui.joining, None);
     }

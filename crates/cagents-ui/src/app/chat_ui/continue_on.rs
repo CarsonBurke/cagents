@@ -438,6 +438,7 @@ impl Cagents {
                 cancelling: false,
             },
         );
+        self.start_goes_first(card);
         let context = transport::Context::capture();
         cosmic::task::future(async move {
             let activity = Activity::MoveChat;

@@ -21,6 +21,9 @@ const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 /// `PRAGMA user_version`. A catalog of another version is read again.
 pub(super) const SQLITE_FORMAT: i32 = 5;
 
+/// How long a catalog connection waits for another's lock.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub(super) enum LoadOutcome {
     /// Loaded from an up-to-date SQLite catalog.
     Sqlite(Vec<(PathBuf, Entry)>),
@@ -119,17 +122,17 @@ fn map_sql(error: rusqlite::Error) -> io::Error {
     io::Error::other(error)
 }
 
-fn open_read_only(path: &Path) -> io::Result<Connection> {
+fn open_read_only(path: &Path, busy_timeout: Duration) -> io::Result<Connection> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(map_sql)?;
-    conn.busy_timeout(Duration::from_secs(5)).map_err(map_sql)?;
+    conn.busy_timeout(busy_timeout).map_err(map_sql)?;
     Ok(conn)
 }
 
-fn open_writable(path: &Path) -> io::Result<Connection> {
+fn open_writable(path: &Path, busy_timeout: Duration) -> io::Result<Connection> {
     ensure_private_file(path)?;
     let conn = Connection::open_with_flags(
         path,
@@ -138,7 +141,7 @@ fn open_writable(path: &Path) -> io::Result<Connection> {
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(map_sql)?;
-    conn.busy_timeout(Duration::from_secs(5)).map_err(map_sql)?;
+    conn.busy_timeout(busy_timeout).map_err(map_sql)?;
     // Must be set before journal_mode = WAL initializes page 1 on a brand-new
     // database, otherwise SQLite locks page 1 to auto_vacuum = NONE.
     let page_count: i64 = conn
@@ -190,7 +193,7 @@ fn init_schema(conn: &Connection) -> io::Result<()> {
 }
 
 fn read_sqlite(path: &Path) -> io::Result<Vec<(PathBuf, Entry)>> {
-    let conn = open_read_only(path)?;
+    let conn = open_read_only(path, BUSY_TIMEOUT)?;
     let version: i32 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(map_sql)?;
@@ -515,6 +518,28 @@ pub(super) fn save_incremental(
     max_payload_bytes: u64,
     max_file_bytes: u64,
 ) -> io::Result<()> {
+    save_waiting(
+        path,
+        upserts,
+        deletes,
+        max_entries,
+        max_payload_bytes,
+        max_file_bytes,
+        BUSY_TIMEOUT,
+    )
+}
+
+/// [`save_incremental`], waiting up to `busy_timeout` for each lock another
+/// connection holds.
+pub(super) fn save_waiting(
+    path: &Path,
+    upserts: &[(PathBuf, Entry)],
+    deletes: &[PathBuf],
+    max_entries: usize,
+    max_payload_bytes: u64,
+    max_file_bytes: u64,
+    busy_timeout: Duration,
+) -> io::Result<()> {
     let mut legacy_entries = Vec::new();
     match classify_file(path, STORE_LIMIT) {
         FileKind::Missing => {}
@@ -538,7 +563,7 @@ pub(super) fn save_incremental(
         FileKind::Sqlite => {
             // Verify schema/integrity before mutating; if damaged or foreign
             // version, recreate cleanly.
-            let ok = open_read_only(path)
+            let ok = open_read_only(path, busy_timeout)
                 .and_then(|conn| {
                     let version: i32 = conn
                         .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -557,12 +582,12 @@ pub(super) fn save_incremental(
         }
     }
 
-    let mut conn = open_writable(path)?;
+    let mut conn = open_writable(path, busy_timeout)?;
     if init_schema(&conn).is_err() {
         drop(conn);
         let _ = std::fs::remove_file(path);
         remove_sqlite_sidecars(path);
-        conn = open_writable(path)?;
+        conn = open_writable(path, busy_timeout)?;
         init_schema(&conn)?;
     }
 

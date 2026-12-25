@@ -147,17 +147,17 @@ pub(super) fn call(
             }
         }
     }
-    let prompt = (!by_path)
-        .then(|| {
-            arguments["message"].as_str().map_or_else(
-                || {
-                    let parts = listed("items").filter_map(|part| part["text"].as_str());
-                    parts.collect::<Vec<_>>().join("\n")
-                },
-                str::to_owned,
-            )
-        })
-        .unwrap_or_default();
+    let prompt = if by_path {
+        String::new()
+    } else {
+        arguments["message"].as_str().map_or_else(
+            || {
+                let parts = listed("items").filter_map(|part| part["text"].as_str());
+                parts.collect::<Vec<_>>().join("\n")
+            },
+            str::to_owned,
+        )
+    };
     let mut read = read(json!({
         "type": "collabAgentToolCall",
         "tool": tool,

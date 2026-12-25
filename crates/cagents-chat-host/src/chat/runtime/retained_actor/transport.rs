@@ -438,6 +438,10 @@ pub struct Resident {
     /// The proxy found the helper's process gone. A helper never sets it.
     #[serde(skip)]
     pub helper_lost: bool,
+    /// The proxy lost its attachment, whether or not the helper lives on, so
+    /// nothing here says what the provider does. A helper never sets it.
+    #[serde(skip)]
+    pub attachment_lost: bool,
     changed: u64,
 }
 impl Resident {
@@ -920,6 +924,22 @@ impl RemoteActor {
         remote.launch_account_scope = scope;
         actor
     }
+    /// The helper opens the frames of mail and of what cagents itself sends,
+    /// as an installed one does. Only before the proxy is shared.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(in crate::chat::runtime) fn fixture_opens_frames(&mut self) {
+        let remote = Arc::get_mut(&mut self.0).expect("the fixture proxy is unshared");
+        let record = &mut remote.identity.record;
+        let build = record
+            .build
+            .get_or_insert_with(|| registry::BuildIdentity::current(Kind::Native));
+        for capability in [
+            crate::agent_execution::mailbox::EVIDENCE_CAPABILITY,
+            crate::agent_execution::mailbox::CAGENTS_FRAMES_CAPABILITY,
+        ] {
+            build.capabilities.push(capability.into());
+        }
+    }
     /// A fixture proxy whose helper socket is `socket`. The in-process peer
     /// authenticates, because the fixture names this process as its holder.
     #[cfg(any(test, feature = "test-support"))]
@@ -1004,6 +1024,7 @@ impl RemoteActor {
             waiting_attention: Some(super::journal::WaitingAttention::Unknown),
             legacy_waiting_settled: false,
             helper_lost: false,
+            attachment_lost: false,
             changed: 1,
         };
         Self(Arc::new(Remote {
@@ -1759,21 +1780,22 @@ impl RemoteActor {
             .spawn(move || {
                 if let Ok(mut child) = incoming.recv() {
                     let status = child.wait();
-                    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
-                    if let Some(observed) = reaped {
-                        let waited = status.as_ref().copied().map_err(ToString::to_string);
-                        let _ = observed.try_send(startup_observation::Event::Reaped(waited));
-                    }
-                    if let Ok(status) = status {
+                    if let Ok(status) = &status {
                         let mut progress =
                             watcher.progress.lock().unwrap_or_else(|p| p.into_inner());
                         progress.reaped = true;
-                        progress.exit = HelperExit::from_status(status);
+                        progress.exit = HelperExit::from_status(*status);
                         if progress.exit.is_some() {
                             progress.outcome = chat::protocol::LaunchOutcome::TeardownProved;
                         }
                         drop(progress);
                         crate::daemon::wake();
+                    }
+                    // Only now can who waits for it ask how it ended.
+                    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+                    if let Some(observed) = reaped {
+                        let waited = status.map_err(|error| error.to_string());
+                        let _ = observed.try_send(startup_observation::Event::Reaped(waited));
                     }
                     watcher.finished.notify_all();
                 }
@@ -2500,6 +2522,7 @@ impl RemoteActor {
             state.activity = crate::agent::ActivityState::Unknown;
             state.owns_work = true;
             state.helper_lost = dead;
+            state.attachment_lost = true;
             generation = state.generation;
         }
         for pending in &mut *self.0.pending.lock().unwrap_or_else(|p| p.into_inner()) {

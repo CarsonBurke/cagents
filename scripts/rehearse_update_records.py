@@ -1506,7 +1506,7 @@ def compare(before: dict, after: dict) -> list[dict]:
                 if a.get(field) != b.get(field):
                     # Provider activity may finish while we measure. Preserve
                     # the change in the report without calling idle a loss.
-                    healthy_state = field == "state" and str(b.get(field)).lower() in {"running", "idle", "working", "waiting", "succeeded"}
+                    healthy_state = field == "state" and str(b.get(field)).lower() in {"running", "idle", "working", "waiting", "succeeded", "starting", "stopping"}
                     resumed_id = name == "sessions" and field == "id"
                     # Titles follow live content: a shell's directory, a
                     # provider-named thread, the focused pane in a window's

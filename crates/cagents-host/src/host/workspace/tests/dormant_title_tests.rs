@@ -327,9 +327,13 @@ fn an_opening_read_names_the_channel_across_an_unrelated_view_edit() {
     let placeholder = crate::agent::Provider::Claude.chat_title();
     let chat = workspace.chat(placeholder);
     let id = workspace.channel("", Manual, vec![chat.clone()]);
-    let dormant = titles::refresh(&workspace.host, titles::Target::Channel(id))
-        .unwrap()
-        .expect("a dormant conversation with nothing kept");
+    let dormant = titles::refresh(
+        &workspace.host,
+        titles::Target::Channel(id),
+        &mut Default::default(),
+    )
+    .unwrap()
+    .expect("a dormant conversation with nothing kept");
     let (view, _) = snapshot_view(&workspace.host, id);
     let mut narrower = chat.clone();
     narrower.width_fraction = 0.5;
@@ -350,9 +354,13 @@ fn an_opening_read_names_the_channel_across_an_unrelated_view_edit() {
     assert!(snapshot_view(&workspace.host, id).0.revision > view.revision);
 
     let other = titles::Dormant::of_conversation(
-        titles::refresh(&workspace.host, titles::Target::Channel(id))
-            .unwrap()
-            .unwrap(),
+        titles::refresh(
+            &workspace.host,
+            titles::Target::Channel(id),
+            &mut Default::default(),
+        )
+        .unwrap()
+        .unwrap(),
         "another-conversation",
     );
     titles::name_dormant(&workspace.host, &other, "Another task".into()).unwrap();
@@ -620,8 +628,8 @@ fn settled_name(workspace: &Workspace, id: crate::model::ChannelId) -> String {
 }
 
 /// A channel without a chat is named by the first of its terminals whose
-/// agent has a name for its work, and follows that agent. A plain shell
-/// names nothing, and an agent further along renames nothing.
+/// agent has a name for its work, and follows that agent until it leaves. A
+/// plain shell names nothing, and an agent further along renames nothing.
 #[test]
 fn an_agent_in_a_terminal_names_a_channel_without_a_chat() {
     let workspace = Workspace::new();
@@ -662,7 +670,7 @@ fn an_agent_in_a_terminal_names_a_channel_without_a_chat() {
     // Its agent leaves its shell open, and the next one along takes over.
     calls_its_work(&workspace, first.id, "Fix the lexer");
     agent_runs(&workspace, first.id, false);
-    assert_eq!(settled_name(&workspace, id), "Fix the lexer");
+    assert_eq!(settled_name(&workspace, id), "Write the notes");
     calls_its_work(&workspace, second.id, "Send the notes");
     assert_eq!(settled_name(&workspace, id), "Send the notes");
 
@@ -699,6 +707,11 @@ fn a_terminals_own_title_names_its_channel() {
     reports(&workspace, terminal, titled("bash · elsewhere"));
     agent_runs(&workspace, terminal, true);
     agent_runs(&workspace, second, true);
+    let offers = || {
+        let titles = workspace.host.services().channel_titles().unwrap();
+        titles.offer(titles::Target::Channel(id));
+    };
+    offers();
     assert_eq!(settled_name(&workspace, id), "", "the shell's own title");
     reports(&workspace, terminal, titled("✳ Fix the parser"));
     assert_eq!(settled_name(&workspace, id), "Fix the parser");
@@ -716,13 +729,365 @@ fn a_terminals_own_title_names_its_channel() {
     reports(&workspace, terminal, titled("✳ Plan the release"));
     assert_eq!(settled_name(&workspace, id), "Plan the release");
 
-    // The next agent in the same terminal withdraws the last one's name, and
-    // finds the title it left.
+    // The agent leaves, and the next one along takes over. Another in the same
+    // terminal withdraws the last one's name, and finds the title it left.
     calls_its_work(&workspace, terminal, "Lexer");
     assert_eq!(settled_name(&workspace, id), "Lexer");
     reports(&workspace, terminal, titled("✳ Fix the lexer"));
     agent_runs(&workspace, terminal, false);
+    assert_eq!(settled_name(&workspace, id), "Write the notes");
     agent_runs(&workspace, terminal, true);
     calls_its_work(&workspace, terminal, "");
-    assert_eq!(settled_name(&workspace, id), "Lexer");
+    offers();
+    assert_eq!(settled_name(&workspace, id), "Write the notes");
+}
+
+/// A resident chat in which only `asked` was said, once the daemon knows it.
+fn resident_chat(workspace: &Workspace, asked: &str) -> (Pane, crate::chat::runtime::Handle) {
+    use crate::chat::{
+        Command, Event, Item, ItemContent, Phase, Role,
+        protocol::{Adapter, Step},
+    };
+
+    struct Asked(String);
+    impl Adapter for Asked {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![
+                    Event::OpeningHistoryComplete,
+                    Event::Item(Item {
+                        id: "first".into(),
+                        role: Role::User,
+                        content: ItemContent::Text {
+                            text: self.0.clone(),
+                            thinking: false,
+                            phase: Phase::Final,
+                        },
+                        started_at: None,
+                        at: None,
+                    }),
+                    Event::Ready(true),
+                ],
+                ..Default::default()
+            })
+        }
+
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+
+        fn receive(&mut self, _: serde_json::Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+
+    let (session, handle) =
+        install_title_chat(&workspace.host, &workspace.root, Asked(asked.into()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !handle
+        .conversation_naming()
+        .is_ok_and(|naming| naming.title() == Some((asked.into(), Prompt)))
+    {
+        assert!(Instant::now() < deadline, "the chat never had its name");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let pane = pane("Chat", CardKind::Chat(session), &workspace.root);
+    (pane, handle)
+}
+
+fn terminal_pane(workspace: &Workspace, title: &str, session: &TerminalSession) -> Pane {
+    pane(title, CardKind::Terminal(session.clone()), &workspace.root)
+}
+
+fn moves(workspace: &Workspace, id: crate::model::ChannelId, card: CardId, before: Option<CardId>) {
+    let (view, _) = snapshot_view(&workspace.host, id);
+    edit_delta(
+        &workspace.host,
+        1,
+        ModelEdit::ChangeView {
+            scope: Scope::Channel(id),
+            expected_revision: view.revision,
+            operation: uuid::Uuid::new_v4(),
+            change: crate::workspace_model::views::Change::Move { id: card, before },
+        },
+    )
+    .unwrap();
+}
+
+/// Makes this test's own process the agent last seen in `terminal`, or one
+/// that had its pid before and is gone.
+fn last_agent(workspace: &Workspace, terminal: TerminalId, exited: bool) {
+    let pid = i32::try_from(std::process::id()).unwrap();
+    let start = crate::daemon::holder_registry::Process::read(pid)
+        .unwrap()
+        .start;
+    let mut state = workspace.host.lock().unwrap();
+    state.terminals.get_mut(&terminal).unwrap().last_agent =
+        Some(crate::model::agent_recovery::AgentProcessIdentity {
+            pid,
+            start: start - u64::from(exited),
+        });
+}
+
+const ASKED: &str = "Fix the sidebar channel names";
+
+/// The leftmost agent names the channel, in a terminal or a chat, and the
+/// name follows a drag that changes which one that is. Moving a plain shell
+/// changes nothing.
+#[test]
+fn the_leftmost_agent_names_its_channel() {
+    let workspace = Workspace::new();
+    let (agent, _agent) = terminal(&workspace.host, &workspace.root, "sleep 30");
+    let (shell, _shell) = terminal(&workspace.host, &workspace.root, "sleep 30");
+    let (chat, handle) = resident_chat(&workspace, ASKED);
+    let [left, right] =
+        [&agent, &shell].map(|session| terminal_pane(&workspace, "Terminal", session));
+    let id = workspace.channel("", Manual, vec![left.clone(), chat.clone(), right.clone()]);
+    workspace.start_titler();
+    assert_eq!(settled_name(&workspace, id), ASKED, "beside plain shells");
+
+    agent_runs(&workspace, agent.id, true);
+    assert_eq!(settled_name(&workspace, id), ASKED, "it has no name yet");
+    calls_its_work(&workspace, agent.id, "Fix the parser");
+    assert_eq!(settled_name(&workspace, id), "Fix the parser");
+    moves(&workspace, id, right.id, Some(left.id));
+    assert_eq!(settled_name(&workspace, id), "Fix the parser");
+
+    // The chat's name is only its first request, a lesser source.
+    moves(&workspace, id, chat.id, Some(right.id));
+    assert_eq!(settled_name(&workspace, id), ASKED);
+    moves(&workspace, id, chat.id, None);
+    assert_eq!(settled_name(&workspace, id), "Fix the parser");
+    handle.close().unwrap();
+}
+
+/// An agent stopped with Ctrl-Z, or missed by one look, still names the
+/// channel. Once it has exited, the next agent does. A provider that names no
+/// conversation for a moment, as after `/clear`, takes no name away.
+#[test]
+fn a_terminals_agent_names_its_channel_until_it_exits() {
+    let workspace = Workspace::new();
+    let (agent, _agent) = terminal(&workspace.host, &workspace.root, "sleep 30");
+    let (chat, handle) = resident_chat(&workspace, ASKED);
+    let CardKind::Chat(session) = &chat.kind else {
+        unreachable!()
+    };
+    let terminal = terminal_pane(&workspace, "Terminal", &agent);
+    let id = workspace.channel("", Manual, vec![terminal, chat.clone()]);
+    workspace.start_titler();
+    let offers = |target| {
+        let titles = workspace.host.services().channel_titles().unwrap();
+        titles.offer(target);
+    };
+    let suggested = || {
+        edit_delta(
+            &workspace.host,
+            1,
+            ModelEdit::SuggestConversationTitle {
+                id,
+                card: chat.id,
+                expected_revision: snapshot_view(&workspace.host, id).0.revision,
+                title: ASKED.into(),
+                source: Prompt,
+            },
+        )
+    };
+    agent_runs(&workspace, agent.id, true);
+    calls_its_work(&workspace, agent.id, "Fix the parser");
+    assert_eq!(settled_name(&workspace, id), "Fix the parser");
+    assert!(
+        suggested().is_err(),
+        "a window can't name it after the chat"
+    );
+
+    // What its terminal is titled may be from the conversation it left.
+    let titled = crate::terminal::TerminalEvent::TitleChanged("✳ Read the code".into());
+    reports(&workspace, agent.id, titled);
+    calls_its_work(&workspace, agent.id, "");
+    offers(titles::Target::Channel(id));
+    assert_eq!(settled_name(&workspace, id), "Fix the parser");
+
+    last_agent(&workspace, agent.id, false);
+    agent_runs(&workspace, agent.id, false);
+    offers(titles::Target::Chat(session.id));
+    assert_eq!(settled_name(&workspace, id), "Fix the parser");
+    assert!(suggested().is_err(), "nor while the agent is stopped");
+
+    agent_runs(&workspace, agent.id, true);
+    last_agent(&workspace, agent.id, true);
+    agent_runs(&workspace, agent.id, false);
+    assert_eq!(settled_name(&workspace, id), ASKED);
+    assert!(suggested().is_ok());
+    handle.close().unwrap();
+}
+
+/// With no other agent to take over, a channel keeps the name of the one that
+/// left.
+#[test]
+fn a_channel_keeps_the_name_of_its_only_agent() {
+    let workspace = Workspace::new();
+    let (agent, _agent) = terminal(&workspace.host, &workspace.root, "sleep 30");
+    let pane = terminal_pane(&workspace, "Terminal", &agent);
+    let id = workspace.channel("", Manual, vec![pane]);
+    workspace.start_titler();
+    agent_runs(&workspace, agent.id, true);
+    calls_its_work(&workspace, agent.id, "Fix the parser");
+    assert_eq!(settled_name(&workspace, id), "Fix the parser");
+    agent_runs(&workspace, agent.id, false);
+    assert_eq!(settled_name(&workspace, id), "Fix the parser");
+}
+
+/// After the daemon starts again, a chat that is back before the agent left
+/// of it does not take the channel's name, whether the agent's terminal has
+/// not started yet or its provider has not said the name again.
+#[test]
+fn a_restart_leaves_a_channel_the_name_of_its_terminals_agent() {
+    let workspace = Workspace::new();
+    let (running, _running) = terminal(&workspace.host, &workspace.root, "sleep 30");
+    let mut waiting = running.clone();
+    waiting.id = TerminalId::new();
+    waiting.resume_hint = Some("{}".into());
+    let (first, first_handle) = resident_chat(&workspace, ASKED);
+    let (second, second_handle) = resident_chat(&workspace, ASKED);
+    let not_started = workspace.channel(
+        "Fix the parser",
+        Prompt,
+        vec![terminal_pane(&workspace, "Terminal", &waiting), first],
+    );
+    let unnamed = workspace.channel(
+        "Fix the lexer",
+        Prompt,
+        vec![terminal_pane(&workspace, "Fix the lexer", &running), second],
+    );
+    agent_runs(&workspace, running.id, true);
+    workspace.start_titler();
+    let titles = workspace.host.services().channel_titles().unwrap();
+    for id in [not_started, unnamed] {
+        titles.offer(titles::Target::Channel(id));
+    }
+    assert_eq!(settled_name(&workspace, not_started), "Fix the parser");
+    assert_eq!(settled_name(&workspace, unnamed), "Fix the lexer");
+    calls_its_work(&workspace, running.id, "Fix the scanner");
+    assert_eq!(settled_name(&workspace, unnamed), "Fix the scanner");
+    first_handle.close().unwrap();
+    second_handle.close().unwrap();
+}
+
+/// No agent, wherever it stands and whenever it leaves, changes a name the
+/// person or an agent gave the channel.
+#[test]
+fn a_terminals_agent_changes_no_given_name() {
+    let given: [fn(crate::model::ChannelId, String) -> ModelEdit; 2] = [
+        |id, title| ModelEdit::RetitleChannel { id, title },
+        |id, title| ModelEdit::AgentRetitleChannel { id, title },
+    ];
+    for rename in given {
+        let workspace = Workspace::new();
+        let (agent, _agent) = terminal(&workspace.host, &workspace.root, "sleep 30");
+        let (chat, handle) = resident_chat(&workspace, ASKED);
+        let left = terminal_pane(&workspace, "Terminal", &agent);
+        let id = workspace.channel("", Manual, vec![left.clone(), chat.clone()]);
+        writer(&workspace.host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .apply(&rename(id, "Release".into()))
+            .unwrap();
+        workspace.start_titler();
+        agent_runs(&workspace, agent.id, true);
+        calls_its_work(&workspace, agent.id, "Fix the parser");
+        assert_eq!(settled_name(&workspace, id), "Release");
+        moves(&workspace, id, chat.id, Some(left.id));
+        assert_eq!(settled_name(&workspace, id), "Release");
+        agent_runs(&workspace, agent.id, false);
+        assert_eq!(settled_name(&workspace, id), "Release");
+        handle.close().unwrap();
+    }
+}
+
+/// A chat is not called what the agent in a terminal left of it named their
+/// channel. Beside a plain shell the channel's title is its own.
+#[test]
+fn a_chat_does_not_take_the_title_a_terminals_agent_gave_its_channel() {
+    let workspace = Workspace::new();
+    let (shell, _shell) = terminal(&workspace.host, &workspace.root, "sleep 30");
+    let mut agent = shell.clone();
+    agent.id = TerminalId::new();
+    agent.resume_hint = Some("{}".into());
+    for (session, listed) in [(agent, None), (shell, Some("Fix the parser"))] {
+        let chat = workspace.chat("");
+        let left = terminal_pane(&workspace, "Terminal", &session);
+        workspace.channel("Fix the parser", Prompt, vec![left, chat.clone()]);
+        assert_eq!(listed_name(&workspace, &chat, None).as_deref(), listed);
+    }
+}
+
+/// A title that stood in a terminal before its agent arrived is the shell's,
+/// or that of a program that left. It takes no name from a chat, nor from
+/// another terminal's agent, whatever makes the daemon look again.
+#[test]
+fn an_agent_does_not_name_its_channel_after_an_earlier_title() {
+    let workspace = Workspace::new();
+    let provider = crate::model::ChannelTitleSource::Provider;
+    let titled = |title: &str| crate::terminal::TerminalEvent::TitleChanged(title.to_owned());
+    let (beside_chat, _first) = terminal(&workspace.host, &workspace.root, "sleep 30");
+    let (beside_agent, _second) = terminal(&workspace.host, &workspace.root, "sleep 30");
+    let (other, _other) = terminal(&workspace.host, &workspace.root, "sleep 30");
+    let (chat, handle) = resident_chat(&workspace, ASKED);
+    let with_chat = workspace.channel(
+        "Plan the release",
+        provider,
+        vec![terminal_pane(&workspace, "Terminal", &beside_chat), chat],
+    );
+    let with_agent = workspace.channel(
+        "",
+        Manual,
+        [&beside_agent, &other]
+            .map(|session| terminal_pane(&workspace, "Terminal", session))
+            .to_vec(),
+    );
+    workspace.start_titler();
+    agent_runs(&workspace, other.id, true);
+    calls_its_work(&workspace, other.id, "Write the notes");
+    assert_eq!(settled_name(&workspace, with_agent), "Write the notes");
+
+    for (channel, session, name) in [
+        (with_chat, &beside_chat, "Plan the release"),
+        (with_agent, &beside_agent, "Write the notes"),
+    ] {
+        reports(&workspace, session.id, titled("Release checklist"));
+        agent_runs(&workspace, session.id, true);
+        let titles = workspace.host.services().channel_titles().unwrap();
+        titles.offer(titles::Target::Channel(channel));
+        assert_eq!(settled_name(&workspace, channel), name);
+
+        // What the agent itself sets does name it.
+        reports(&workspace, session.id, titled("✳ Fix the parser"));
+        assert_eq!(settled_name(&workspace, channel), "Fix the parser");
+    }
+    handle.close().unwrap();
+}
+
+/// Another agent started in the same terminal does not hold the name the last
+/// one gave: the chat's shows until the new one has its own.
+#[test]
+fn a_new_agent_does_not_keep_the_last_ones_name() {
+    let workspace = Workspace::new();
+    let (agent, _agent) = terminal(&workspace.host, &workspace.root, "sleep 30");
+    let (chat, handle) = resident_chat(&workspace, ASKED);
+    let left = terminal_pane(&workspace, "Terminal", &agent);
+    let id = workspace.channel("", Manual, vec![left, chat]);
+    workspace.start_titler();
+    last_agent(&workspace, agent.id, true);
+    agent_runs(&workspace, agent.id, true);
+    calls_its_work(&workspace, agent.id, "Fix the parser");
+    assert_eq!(settled_name(&workspace, id), "Fix the parser");
+
+    // The titler looks only once the next agent is there.
+    last_agent(&workspace, agent.id, false);
+    calls_its_work(&workspace, agent.id, "");
+    let titles = workspace.host.services().channel_titles().unwrap();
+    titles.offer(titles::Target::Channel(id));
+    assert_eq!(settled_name(&workspace, id), ASKED);
+    handle.close().unwrap();
 }

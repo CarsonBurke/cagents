@@ -29,6 +29,7 @@ fn counted_wire_firing() -> Firing {
         }),
         account: None,
         said: None,
+        stopped_by: None,
     }
 }
 #[test]
@@ -80,6 +81,7 @@ fn the_account_a_run_went_to_is_saved_but_leaves_the_positional_layout_alone() {
         let firing = Firing {
             account: Some(used),
             said: Some("Labelled 4 issues.".into()),
+            stopped_by: Some(StartProblem::Folder),
             ..without.clone()
         };
         let described = firing.describe_account(|_| "Spare".into());
@@ -90,6 +92,80 @@ fn the_account_a_run_went_to_is_saved_but_leaves_the_positional_layout_alone() {
         assert_eq!(sent, postcard::to_allocvec(&without).unwrap());
         assert_eq!(postcard::from_bytes::<Firing>(&sent).unwrap(), without);
     }
+}
+
+#[test]
+fn what_stopped_a_run_in_a_newer_version_still_reads() {
+    let mut saved = serde_json::to_value(counted_wire_firing()).unwrap();
+    saved["stopped_by"] = "something_newer".into();
+    let firing: Firing = serde_json::from_value(saved).unwrap();
+    assert_eq!(firing.stopped_by, Some(StartProblem::Other));
+}
+
+/// The doubts about a folder are read back from these words, by clients from
+/// a refusal and by the daemon from runs saved before. Reworded, the words
+/// here must still be recognized.
+#[test]
+fn what_is_said_of_a_folder_in_doubt_is_read_back() {
+    const UNCONFIRMED: &str = "cagents can't tell whether its folder is still the same one, which can happen after a restart. If it's the right folder, confirm it to let the automation run.";
+    const DIFFERENT: &str = "A different folder is now where its folder was. If it's the right folder, confirm it to let the automation run.";
+    const UNUSABLE: &str = "cagents couldn't use its folder: it may have been moved, deleted or replaced. Check it under Edit and save it again, then enable the automation.";
+    const REPLACED: &str =
+        "Automation target was replaced; review and save its target again before running";
+    let mut firing = counted_wire_firing();
+    for (words, saved, doubt) in [
+        (
+            UNCONFIRMED,
+            "folder_unconfirmed",
+            StartProblem::FolderUnconfirmed,
+        ),
+        (DIFFERENT, "folder_different", StartProblem::FolderDifferent),
+    ] {
+        assert_eq!(serde_json::to_value(doubt).unwrap(), saved);
+        assert_eq!(
+            LifecycleCause::StartPaused.why_paused(Some(doubt)),
+            Some(words)
+        );
+        for private in ["device", "inode", "fingerprint", "target"] {
+            assert!(!words.contains(private));
+        }
+        let refusal = format!("Couldn't change automations.\n{words}");
+        assert_eq!(StartProblem::folder_doubt(&refusal), Some(doubt));
+        assert!(!StartProblem::was_folder_doubt(&refusal));
+        assert!(StartProblem::blames_folder(words));
+        firing.diagnostic = Some(words.into());
+        assert_eq!(firing.folder_doubt(), Some(doubt));
+        firing.diagnostic = Some(format!("The first command printed: {words}"));
+        assert_eq!(firing.folder_doubt(), None);
+    }
+
+    assert_eq!(
+        serde_json::to_value(StartProblem::Folder).unwrap(),
+        "folder"
+    );
+    assert_eq!(StartProblem::Folder.why_paused(), UNUSABLE);
+    assert_eq!(StartProblem::folder_doubt(UNUSABLE), None);
+    assert!(StartProblem::blames_folder(UNUSABLE));
+    assert!(!StartProblem::blames_folder(
+        StartProblem::Account.why_paused()
+    ));
+
+    // An earlier version didn't tell the two apart, nor record either.
+    assert!(StartProblem::was_folder_doubt(REPLACED));
+    firing.diagnostic = Some(REPLACED.into());
+    for stopped_by in [None, Some(StartProblem::Folder)] {
+        firing.stopped_by = stopped_by;
+        assert_eq!(
+            firing.start_problem(),
+            Some(StartProblem::FolderUnconfirmed)
+        );
+    }
+    firing.diagnostic = Some("Automation target cannot be used: not found".into());
+    assert_eq!(firing.start_problem(), Some(StartProblem::Folder));
+    assert_eq!(
+        CONFIRM_ENABLING,
+        "Confirm unattended execution before enabling this automation"
+    );
 }
 
 #[test]

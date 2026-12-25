@@ -1,0 +1,48 @@
+//! What a Codex error says, and what its code adds where the words leave open
+//! what kind of failure it is.
+use super::*;
+use crate::chat::failure::{CodexErrorCode, codex_error_report};
+
+/// The words of a login whose plan leaves Codex out, which Codex gives the
+/// code of a spent limit. Neither a reset nor waiting ends that.
+const NOT_INCLUDED: &str = "To use Codex with your ChatGPT plan";
+
+/// The words of an `error` notification's or a failed turn's `error`.
+pub(super) fn error_message(error: &Value) -> String {
+    error["message"]
+        .as_str()
+        .map_or_else(|| error.to_string(), str::to_owned)
+}
+
+/// `error` as the conversation keeps it: its words and further details, under
+/// its code where that alone says what kind of failure it is.
+pub(super) fn error_report(error: &Value) -> String {
+    let mut text = error_message(error);
+    if let Some(details) = error["additionalDetails"].as_str().map(str::trim)
+        && !details.is_empty()
+        && !text.contains(details)
+    {
+        text.push_str("\n\n");
+        text.push_str(details);
+    }
+    match error_code(&error["codexErrorInfo"]) {
+        Some(code) if !text.starts_with(NOT_INCLUDED) => codex_error_report(code, text),
+        _ => text,
+    }
+}
+
+/// What `codexErrorInfo` says for certain about the account and its model. A
+/// run can move to another account on it, so what another account may not mend
+/// keeps only its words: a rate limit passes within the minute, a budget set
+/// for an API key, project or organization has no reset, and the server that
+/// answers 401 may have been given another provider's key.
+fn error_code(info: &Value) -> Option<CodexErrorCode> {
+    match info.as_str()? {
+        "usageLimitExceeded" => Some(CodexErrorCode::UsageLimit),
+        "serverOverloaded" | "flexUnavailable" | "policyCapacityUnavailable" => {
+            Some(CodexErrorCode::Overloaded)
+        }
+        "unauthorized" => Some(CodexErrorCode::Unauthorized),
+        _ => None,
+    }
+}

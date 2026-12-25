@@ -1152,9 +1152,9 @@ pub struct Interrupted {
     pub next: Option<RunId>,
 }
 
-/// The diagnostic of a follow-up accepted while its owner could have no agent
-/// slot more. It waits, unsent, holding none, and the diagnostic goes once it
-/// takes one. The daemon knows such a run by exactly this text.
+/// The diagnostic of a run accepted while every agent slot was taken. It
+/// waits, unsent, holding none, and the diagnostic goes once it takes one. The
+/// daemon knows such a run by exactly this text.
 pub const WAITS_FOR_SLOT: &str =
     "Not sent yet: no agent slot is free for its owner. It starts once one is.";
 

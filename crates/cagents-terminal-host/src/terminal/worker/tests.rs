@@ -613,7 +613,8 @@ fn a_shell_location_title_gives_way_to_the_foreground_command() {
     // and its builtin read keeps it there until the worker drops.
     let (mut worker, events) = capture_worker_for(LaunchRecipe {
         unset_environment: Default::default(),
-        program: "/bin/sh".into(),
+        // A Mac's /bin/sh becomes bash, and is named so.
+        program: "/bin/bash".into(),
         arguments: vec!["-c".into(), "printf ready; IFS= read -r release".into()],
         working_directory: working.clone(),
         environment: BTreeMap::new(),
@@ -666,7 +667,7 @@ fn a_shell_location_title_gives_way_to_the_foreground_command() {
         "{shown:?}"
     );
     let fallback = worker.display_title.clone();
-    assert_eq!(fallback, "sh · billing-service");
+    assert_eq!(fallback, "bash · billing-service");
     worker.process_output(b"\x1b]2;main.rs - VIM\x07".to_vec());
     assert_eq!(titles(&events), vec!["main.rs - VIM".to_owned()]);
     worker.process_output(format!("\x1b]2;cargo build {}\x07", canonical.display()).into_bytes());
@@ -691,7 +692,7 @@ fn a_recognized_agent_replaces_the_shells_title() {
     agent_sleep_fixture(&executable);
     let (mut worker, events) = capture_worker_for(LaunchRecipe {
         unset_environment: Default::default(),
-        program: "/bin/sh".into(),
+        program: "/bin/bash".into(),
         arguments: vec![
             "-c".into(),
             "printf ready; read line; exec \"$AGENT\" 10".into(),
@@ -722,15 +723,19 @@ fn a_recognized_agent_replaces_the_shells_title() {
     };
     // The shell's location title, which the agent never replaces.
     worker.process_output(format!("\x1b]2;{}\x07", working.display()).into_bytes());
-    assert_eq!(worker.display_title, "sh · casmi");
-    // As bash and zsh write it; `sh · casmi` still names the shell.
+    assert_eq!(worker.display_title, "bash · casmi");
+    // As bash and zsh write it; `bash · casmi` still names the shell.
     let located = format!("\x1b]2;marvin@fw16: {}\x07", working.display());
     worker.process_output(located.clone().into_bytes());
     worker.write_pty(b"start\n", "fixture input");
     let deadline = Instant::now() + Duration::from_secs(3);
     while worker.agent_process.is_none() {
         worker.observe_foreground();
-        assert!(Instant::now() < deadline, "the agent was never recognized");
+        assert!(
+            Instant::now() < deadline,
+            "the agent was never recognized; {}",
+            foreground_evidence(&worker)
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(worker.display_title, "claude · casmi");
@@ -3186,7 +3191,11 @@ fn fresh_omp_activity_does_not_require_a_resumable_session() {
     });
     let deadline = Instant::now() + Duration::from_secs(3);
     while worker.observe_agent_process().is_none() {
-        assert!(Instant::now() < deadline, "PTY foreground never became OMP");
+        assert!(
+            Instant::now() < deadline,
+            "PTY foreground never became OMP; {}",
+            foreground_evidence(&worker)
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
     // Only Linux verifies OMP's synthetic /dev/pts marker. Darwin should
@@ -3377,7 +3386,8 @@ fn activity_application_rejects_replaced_processes_and_expired_results() {
         }
         assert!(
             Instant::now() < startup_deadline,
-            "PTY foreground never became Claude"
+            "PTY foreground never became Claude; {}",
+            foreground_evidence(&worker)
         );
         std::thread::sleep(Duration::from_millis(1));
     };
@@ -4780,6 +4790,38 @@ fn agent_process_edges_wake_even_when_the_activity_scalar_is_unchanged() {
     worker.run();
 }
 
+/// Whoever hears that an agent arrived reads its process at once, to tell
+/// later whether it exited or only left the foreground.
+#[test]
+fn an_agents_process_is_published_before_its_activity() {
+    let (mut worker, _events) = capture_worker();
+    let published = Arc::clone(&worker.published);
+    let (held, holds) = crossbeam_channel::bounded(1);
+    let reader = std::thread::spawn(move || {
+        // No event leaves the worker while this is held.
+        let _observer = published.event_observer.lock().unwrap();
+        held.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while published.agent_process.lock().unwrap().is_none() {
+            if std::time::Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    });
+    holds.recv().unwrap();
+    worker.adopt_agent_process(Some(AgentProcess {
+        pid: 1,
+        start: 2,
+        provider: crate::agent::Provider::Claude,
+        launch: worker.launch.clone(),
+        recovery: worker.launch.clone(),
+    }));
+    assert!(reader.join().unwrap());
+    worker.run();
+}
+
 #[test]
 fn foreground_sampling_discovers_shell_exec_without_a_process_group_change() {
     let directory = tempdir().unwrap();
@@ -4802,7 +4844,8 @@ fn foreground_sampling_discovers_shell_exec_without_a_process_group_change() {
         worker.observe_foreground();
         assert!(
             std::time::Instant::now() < deadline,
-            "unchanged foreground group hid shell exec"
+            "unchanged foreground group hid shell exec; {}",
+            foreground_evidence(&worker)
         );
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -4815,6 +4858,46 @@ fn foreground_sampling_discovers_shell_exec_without_a_process_group_change() {
     worker.run();
 }
 
+/// A program that writes its title over its arguments, where Darwin reads them
+/// from, no longer shows which conversation or options it was started with. It
+/// is neither an agent nor some other program, but unknown.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_agent_that_renames_its_process_is_unknown() {
+    use crate::model::agent_recovery::observed_program;
+
+    let directory = tempdir().unwrap();
+    let executable = directory.path().join("claude");
+    agent_sleep_fixture(&executable);
+    let (mut worker, _) = capture_worker_for(LaunchRecipe {
+        unset_environment: Default::default(),
+        program: executable.to_str().unwrap().into(),
+        arguments: vec!["10".into(), "rename".into()],
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let group = loop {
+        let renamed = worker.foreground_group().filter(|group| {
+            crate::process::inspect::arguments(group.unsigned_abs())
+                .is_ok_and(|read| read.arguments.first().is_some_and(|name| name == b"claude"))
+        });
+        if let Some(group) = renamed {
+            break group;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the agent never renamed itself; {}",
+            foreground_evidence(&worker)
+        );
+        thread::sleep(Duration::from_millis(1));
+    };
+    let start = crate::process::table::record(group).unwrap().start.unwrap();
+    assert_eq!(observed_program(group, start), None);
+    assert!(worker.observe_agent_process().is_none());
+    worker.run();
+}
+
 #[cfg(target_os = "linux")]
 fn agent_sleep_fixture(path: &std::path::Path) {
     symlink("/bin/sleep", path).unwrap();
@@ -4822,12 +4905,32 @@ fn agent_sleep_fixture(path: &std::path::Path) {
 
 #[cfg(target_os = "macos")]
 fn agent_sleep_fixture(path: &std::path::Path) {
-    // Give the stand-in an inspectable provider environment. The protected
-    // system sleep binary does not expose the environment on Darwin.
-    fs::copy("/bin/sleep", path).unwrap();
-    let result = std::process::Command::new("/usr/bin/codesign")
-        .args(["--force", "--sign", "-"])
-        .arg(path)
+    // Darwin hides the environment of its own sleep, and kills a copy signed
+    // here: system programs are arm64e, which only Apple may sign. Rust links
+    // with the system compiler, so one is present to build a stand-in. Given
+    // a second argument it renames itself `claude`, as Node does for
+    // `process.title`: over its arguments, with NULs for the rest.
+    const SOURCE: &str = r#"
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+int main(int argc, char **argv) {
+    double seconds = argc > 1 ? atof(argv[1]) : 0;
+    struct timespec left = {(time_t)seconds, (long)((seconds - (time_t)seconds) * 1e9)};
+    if (argc > 2) {
+        char title[] = "claude";
+        char *end = argv[argc - 1] + strlen(argv[argc - 1]);
+        memset(argv[0], 0, end - argv[0]);
+        memcpy(argv[0], title, sizeof title);
+    }
+    return nanosleep(&left, NULL);
+}
+"#;
+    let source = tempfile::Builder::new().suffix(".c").tempfile().unwrap();
+    fs::write(source.path(), SOURCE).unwrap();
+    let result = std::process::Command::new("/usr/bin/cc")
+        .arg("-o")
+        .args([path, source.path()])
         .output()
         .unwrap();
     assert!(
@@ -4835,6 +4938,27 @@ fn agent_sleep_fixture(path: &std::path::Path) {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+}
+
+/// What the kernel says holds the terminal's foreground, for a test whose
+/// agent was not recognized. It counts the environment rather than showing it.
+fn foreground_evidence(worker: &Worker) -> String {
+    let Some(group) = worker.foreground_group() else {
+        return "no foreground group".into();
+    };
+    let program = crate::process::program_of(group.unsigned_abs())
+        .map(|(path, arguments)| (path, String::from_utf8_lossy(&arguments).into_owned()));
+    #[cfg(target_os = "linux")]
+    let kernel = fs::read_to_string(format!("/proc/{group}/stat"));
+    #[cfg(target_os = "macos")]
+    let kernel = (
+        crate::process::table::record(group)
+            .map(|record| (record.name(), record.bsd.pbsi_status, record.session)),
+        crate::process::inspect::arguments(group.unsigned_abs())
+            .map(|read| (read.arguments.len(), read.environment.len())),
+        crate::process::inspect::working_directory(group.unsigned_abs()),
+    );
+    format!("group {group}: program {program:?}, kernel {kernel:?}")
 }
 
 #[test]
@@ -5518,6 +5642,48 @@ fn control_c_interrupts_whatever_keyboard_protocol_the_shell_left_behind() {
     }
 }
 
+/// Alt is a chord on every device. The window has already taken it off a
+/// character that a Mac's Option typed, which is then text whichever keyboard
+/// protocol the program asked for.
+#[test]
+fn alt_is_a_chord_on_every_device() {
+    let mut terminal = Terminal::new(TerminalOptions {
+        cols: 80,
+        rows: 24,
+        max_scrollback: 100,
+    })
+    .unwrap();
+    let mut encoder = KeyEncoder::new().unwrap();
+    let mut encode = |terminal: &Terminal<'_>, key, text, unshifted, alt| {
+        let mut input = key_input(KeyAction::Press, key, text, unshifted);
+        input.modifiers.alt = alt;
+        String::from_utf8(encode_key_input(terminal, &mut encoder, input).unwrap()).unwrap()
+    };
+    let character = TerminalKey::Character;
+    for (protocol, chord) in [
+        (&b""[..], "\x1bp"),
+        (b"\x1b[=1u", "\x1b[112;3u"),
+        (b"\x1b[=5u", "\x1b[112;3u"),
+    ] {
+        terminal.vt_write(protocol);
+        assert_eq!(
+            encode(&terminal, character('p'), Some("p"), Some('p'), true),
+            chord,
+            "{protocol:?}"
+        );
+        assert_eq!(
+            encode(&terminal, character('8'), Some("{"), Some('8'), false),
+            "{",
+            "{protocol:?}"
+        );
+        assert_eq!(
+            encode(&terminal, TerminalKey::ArrowLeft, None, None, true),
+            "\x1b[1;3D",
+            "{protocol:?}"
+        );
+    }
+}
+
 #[test]
 fn control_c_interrupts_on_a_non_latin_layout() {
     let mut terminal = Terminal::new(TerminalOptions {
@@ -5582,6 +5748,47 @@ fn control_backspace_kills_words_only_in_legacy_encoding() {
         encode_key_input(&terminal, &mut encoder, input).unwrap(),
         b"\x1b[127;5u"
     );
+}
+
+/// Shells and agents delete a word on Alt+Backspace, a Mac's Option too. The
+/// widget hands Backspace over without the U+007F macOS types for it.
+#[test]
+fn backspace_keeps_its_modifiers_in_every_protocol() {
+    let mut terminal = Terminal::new(TerminalOptions {
+        cols: 80,
+        rows: 24,
+        max_scrollback: 100,
+    })
+    .unwrap();
+    let mut encoder = KeyEncoder::new().unwrap();
+    let alt = KeyModifiers {
+        alt: true,
+        ..KeyModifiers::default()
+    };
+    let shift = KeyModifiers {
+        shift: true,
+        ..KeyModifiers::default()
+    };
+    for (protocol, with_alt, with_shift) in [
+        (&b""[..], &b"\x1b\x7f"[..], &b"\x7f"[..]),
+        (b"\x1b[=1u", b"\x1b[127;3u", b"\x1b[127;2u"),
+        (b"\x1b[=5u", b"\x1b[127;3u", b"\x1b[127;2u"),
+    ] {
+        terminal.vt_write(protocol);
+        for (modifiers, expected) in [
+            (KeyModifiers::default(), &b"\x7f"[..]),
+            (alt, with_alt),
+            (shift, with_shift),
+        ] {
+            let mut input = key_input(KeyAction::Press, TerminalKey::Backspace, None, None);
+            input.modifiers = modifiers;
+            assert_eq!(
+                encode_key_input(&terminal, &mut encoder, input).unwrap(),
+                expected,
+                "{protocol:?} {modifiers:?}"
+            );
+        }
+    }
 }
 
 #[test]

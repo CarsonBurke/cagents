@@ -3578,3 +3578,20 @@ fn delayed_scroll_feedback_does_not_interrupt_camera_but_manual_scroll_does() {
     assert!(!workspace.camera().is_animating());
     assert_eq!(workspace.camera().offset(), manual_offset);
 }
+
+#[test]
+fn a_saved_pane_opens_whatever_its_title_and_width_say() {
+    let id = CardId::new();
+    let card = WorkspaceCard::from_saved(id, "Notes", 0.4);
+    assert_eq!(
+        card,
+        WorkspaceCard::new(id, "Notes", CardWidth::Fraction(0.4)).unwrap()
+    );
+    let unreadable = WorkspaceCard::from_saved(id, " \u{7}\n", 0.4);
+    assert_eq!(unreadable.accessible_name, "Pane");
+    assert_eq!(unreadable.width, CardWidth::Fraction(0.4));
+    for width in [f32::NAN, f32::INFINITY, 0.0, -1.0] {
+        let card = WorkspaceCard::from_saved(id, "Notes", width);
+        assert_eq!(card.width, CardWidth::Fraction(0.5));
+    }
+}
