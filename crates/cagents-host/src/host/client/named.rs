@@ -127,8 +127,6 @@ pub(super) fn serve(
             false,
         ))
     });
-    #[cfg(all(test, target_os = "linux"))]
-    super::explicit_authority_server_tests::observe_named(client_id, &frame, &result);
     match result {
         Ok((reply, extras)) => {
             #[cfg(feature = "development")]
