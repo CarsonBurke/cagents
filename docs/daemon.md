@@ -649,7 +649,8 @@ you want to keep. 0.2.19 opens the same windows, but erases text it has no
 place for:
 
 - Unsent text of closed chats, except the 32 most recent in each window.
-- An unsent pull request comment, once you open that pull request again.
+- Unsent text in the box beneath a pull request's description, once you open
+  that pull request again.
 - Unsent text in an extra window of another computer that has been closed for
   an hour, the next time a window opens.
 
