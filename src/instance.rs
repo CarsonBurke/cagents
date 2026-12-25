@@ -324,15 +324,16 @@ fn sweep_dead_device_files_in(runtime: &Path, min_age: Duration) -> io::Result<u
         if !meta.is_file() || meta.uid() != uid {
             continue;
         }
-        if !min_age.is_zero() {
-            let old_enough = meta
-                .modified()
-                .ok()
-                .and_then(|modified| now.duration_since(modified).ok())
-                .is_some_and(|age| age >= min_age);
-            if !old_enough {
-                continue;
-            }
+        let old_enough = |meta: &fs::Metadata| {
+            min_age.is_zero()
+                || meta
+                    .modified()
+                    .ok()
+                    .and_then(|modified| now.duration_since(modified).ok())
+                    .is_some_and(|age| age >= min_age)
+        };
+        if !old_enough(&meta) {
+            continue;
         }
         // Only sweep when both locks are absent or unheld. The screen's comes
         // first: the window it opens may be taking the slot lock now.
@@ -348,8 +349,10 @@ fn sweep_dead_device_files_in(runtime: &Path, min_age: Duration) -> io::Result<u
             continue;
         };
         // Hold the identity file exclusively before unlinking so concurrent
-        // readers cannot observe a half-removed file.
+        // readers cannot observe a half-removed file. A window that closed for
+        // an update since its age was read has made it new again.
         if let Ok(Some(file)) = open_owned_lock_if_exists(&path)
+            && file.metadata().is_ok_and(|meta| old_enough(&meta))
             && let Ok(_id_lock) = owned_file_lock(file, libc::LOCK_EX | libc::LOCK_NB)
             && fs::remove_file(&path).is_ok()
         {
@@ -1169,6 +1172,25 @@ pub fn window_database_path(slot: &str) -> io::Result<PathBuf> {
             .join(slot)
             .join("sessions.sqlite3")
     })
+}
+
+/// Marks what window `slot` saved as in use from now. A device window holds
+/// none of its locks until its device has answered, and the cleanup of closed
+/// ones goes by when each was last used.
+pub fn mark_window_opening(slot: &str) -> io::Result<()> {
+    mark_window_opening_at(&window_database_path(slot)?)
+}
+
+pub(crate) fn mark_window_opening_at(database: &Path) -> io::Result<()> {
+    let Some(directory) = database.parent() else {
+        return Ok(());
+    };
+    match File::open(directory) {
+        Ok(directory) => directory.set_modified(std::time::SystemTime::now()),
+        // It has saved nothing yet.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 pub fn window_database_paths() -> io::Result<Vec<PathBuf>> {
