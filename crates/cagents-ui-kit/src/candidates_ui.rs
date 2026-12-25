@@ -13,6 +13,7 @@
 
 pub mod git;
 mod list;
+mod outbox;
 pub mod page;
 mod rows;
 pub mod selection;
@@ -373,6 +374,10 @@ pub enum Action {
     ReadSelected,
     /// The daemon's answer to that.
     MarkedRead(Result<(), String>),
+    /// Copies a comment that didn't surely arrive on work no longer listed.
+    CopyComment(uuid::Uuid),
+    /// Drops it.
+    DiscardComment(uuid::Uuid),
     /// Whether the daemon remembered a look at work the person opened.
     LookKept(Result<(), String>),
     /// Puts the selected rows in the steward queue.
@@ -469,6 +474,8 @@ pub enum Effect {
     ConfirmDismiss(Vec<Candidate>),
     /// Open this agent's chat.
     OpenChat(TerminalId),
+    /// Put this text on the clipboard.
+    Copy(String),
     /// Tell the daemon the person is done with what these chats left.
     Settle(Vec<TerminalId>),
     /// Remember that the person opened this work. Nothing answers it.
@@ -602,6 +609,8 @@ pub struct State {
     /// What was written on each candidate's page and not sent, while the
     /// page is not shown.
     unsent: HashMap<CandidateId, page::Unsent>,
+    /// Comments sent to the agents that made pull requests.
+    outbox: outbox::Outbox,
     /// Whether the window can read the candidates' Git repositories: not
     /// while it shows another device's projects.
     local: bool,
@@ -633,6 +642,7 @@ impl State {
             // Answers to the pages of before name visits that stay outdated.
             visit: self.visit,
             unsent,
+            outbox: std::mem::take(&mut self.outbox),
             halts: std::mem::take(&mut self.halts),
             steward: self.steward.take(),
             ..Self::default()
@@ -845,6 +855,7 @@ impl State {
             }
         }
         self.unread = unread;
+        self.settle_comments();
         // Once is enough: where that read fails, the next is on schedule.
         if unasked && !self.unasked {
             self.list.owe(Instant::now());
@@ -1361,6 +1372,17 @@ impl State {
             }
         }
         match action {
+            Action::CopyComment(id) => self
+                .outbox
+                .unsent()
+                .find(|comment| comment.id == id)
+                .map(|comment| Effect::Copy(comment.text.clone()))
+                .into_iter()
+                .collect(),
+            Action::DiscardComment(id) => {
+                self.forget_comment(id);
+                Vec::new()
+            }
             Action::Query(query) => {
                 self.menu = None;
                 // The keyboard goes on from the first row that matches, and
@@ -1715,6 +1737,9 @@ impl State {
     /// Why the window can't go yet: feedback is on its way. What isn't sent
     /// is saved with the window ([`Self::unsent_feedback`]).
     pub fn close_blocker(&self) -> Option<&'static str> {
+        if self.outbox.is_sending() {
+            return Some("Wait for your comment on a pull request to be sent.");
+        }
         let sending = self.page.as_ref().is_some_and(Page::is_sending)
             || self.unsent.values().any(page::Unsent::is_sending);
         sending.then_some("Wait for your feedback on a candidate to be sent.")
@@ -1724,7 +1749,9 @@ impl State {
     /// go with it.
     pub fn unsent_blocker(&self) -> Option<&'static str> {
         match self.unsent_feedback().len() {
-            0 => None,
+            0 => self.outbox.has_unsent().then_some(
+                "Your comment on a pull request didn’t arrive, or may not have. Look at it in Candidates or discard it.",
+            ),
             1 => Some("Your feedback on a candidate isn’t sent. Send it or discard it."),
             _ => Some("Your feedback on several candidates isn’t sent. Send it or discard it all."),
         }
@@ -1748,6 +1775,7 @@ impl State {
             return false;
         }
         self.unsent.clear();
+        self.outbox.discard_unsent();
         if let Some(page) = &mut self.page {
             page.discard_unsent();
         }

@@ -129,6 +129,28 @@ pub struct UnconfirmedFeedback {
     pub failure: Option<String>,
 }
 
+/// A comment a person sent the agent that made a pull request, as their
+/// window saves it until they know what came of it. The daemon never sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentComment {
+    pub id: Uuid,
+    /// The pull request's address.
+    pub pull_request: String,
+    pub text: String,
+    pub outcome: CommentOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CommentOutcome {
+    /// Its answer is still to come.
+    Sending,
+    /// It didn't arrive, for this reason, and can be sent again.
+    NotSent(String),
+    /// It may have arrived: its answer was lost, for this reason. Only the
+    /// person can say whether to send it again.
+    Unsure(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FeedbackDelivery {
     Pending,

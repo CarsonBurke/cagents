@@ -2126,7 +2126,8 @@ fn every_saved_chat_field_says_whether_it_holds_what_was_typed() {
 fn unsent_feedback_and_command_text_survive_a_restart() {
     use crate::{
         candidates::{
-            Feedback, FeedbackDestination, InlineComment, UnconfirmedFeedback, UnsentFeedback,
+            CommentOutcome, Feedback, FeedbackDestination, InlineComment, SentComment,
+            UnconfirmedFeedback, UnsentFeedback,
         },
         commands::{RunRequest, SubjectKind, UnsentRun},
         model::{UnsentCommit, UnsentText},
@@ -2160,6 +2161,20 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
                 }),
             },
         )]),
+        comments: vec![
+            SentComment {
+                id: uuid::Uuid::from_u128(5),
+                pull_request: "https://github.com/o/r/pull/7".into(),
+                text: "Split this function".into(),
+                outcome: CommentOutcome::NotSent("no agent".into()),
+            },
+            SentComment {
+                id: uuid::Uuid::from_u128(6),
+                pull_request: "https://github.com/o/r/pull/8".into(),
+                text: "Rename this".into(),
+                outcome: CommentOutcome::Sending,
+            },
+        ],
         runs: BTreeMap::from([(
             command,
             UnsentRun {

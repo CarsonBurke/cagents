@@ -2168,6 +2168,10 @@ pub struct UnsentText {
     /// Feedback, by the candidate it is on.
     #[serde(default)]
     pub feedback: BTreeMap<crate::candidates::CandidateId, crate::candidates::UnsentFeedback>,
+    /// Comments sent to the agents of pull requests that didn't arrive, or
+    /// that nobody has said did.
+    #[serde(default)]
+    pub comments: Vec<crate::candidates::SentComment>,
     /// What saved commands were to run on and with, by the command.
     #[serde(default)]
     pub runs: BTreeMap<Uuid, crate::commands::UnsentRun>,
@@ -2196,6 +2200,7 @@ pub struct UnsentText {
 impl UnsentText {
     pub fn is_empty(&self) -> bool {
         self.feedback.is_empty()
+            && self.comments.is_empty()
             && self.runs.is_empty()
             && self.commits.is_empty()
             && self.device_commits.is_empty()

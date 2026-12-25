@@ -32,6 +32,7 @@ impl Cagents {
         let (chat, chat_picture) = self.unsent_quick_chat();
         crate::model::UnsentText {
             feedback: self.candidates_ui.unsent_feedback(),
+            comments: self.candidates_ui.unsent_comments(),
             runs: self.palette.unsent_runs(),
             commits: self.sidebar_state.unsent_commits(),
             device_commits: self.device_ui.unsent_commits(),
@@ -46,6 +47,7 @@ impl Cagents {
     pub(super) fn restore_unsent_text(&mut self, mut unsent: crate::model::UnsentText) {
         self.restore_quick_chat(&mut unsent);
         self.candidates_ui = crate::candidates_ui::State::with_unsent_feedback(unsent.feedback);
+        self.candidates_ui.restore_comments(unsent.comments);
         self.palette.restore_unsent_runs(unsent.runs);
         self.sidebar_state.restore_unsent_commits(unsent.commits);
         self.device_ui.restore_unsent_commits(unsent.device_commits);

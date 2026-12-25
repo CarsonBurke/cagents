@@ -435,6 +435,7 @@ impl Cagents {
                 )
             }
             Effect::Page(effect) => self.candidate_page_effect(effect),
+            Effect::Copy(text) => iced::clipboard::write(text).map(cosmic::Action::App),
             Effect::OpenChat(chat) => {
                 self.handle_chat_ui(chat_ui::Action::OpenSession(chat.to_string()))
             }
