@@ -35,6 +35,7 @@ mod automations;
 mod candidates;
 mod channels;
 mod chat;
+mod closing;
 mod commands;
 mod compact;
 mod completions;
@@ -3275,7 +3276,7 @@ fn channel_command_names_one(command: &ChannelCommand) -> bool {
     let named = |handle: &Option<Handle<ChannelId>>| matches!(handle, Some(Handle::Named(_)));
     match command {
         ChannelCommand::Move { to, .. } => named(to),
-        ChannelCommand::Close { channel_id } => matches!(channel_id, Handle::Named(_)),
+        ChannelCommand::Close { channel_id, .. } => matches!(channel_id, Handle::Named(_)),
         ChannelCommand::Rename { channel, .. } => named(channel),
         ChannelCommand::Order {
             channel,
@@ -3492,13 +3493,28 @@ fn project_output(
 /// project is read again. Without `--yes`, a channel that appeared is refused
 /// and named as if it had been there all along; with it, the close is retried,
 /// so the report still names exactly what went.
+///
+/// The project's chats and terminals stop first, as [`closing`] stops a
+/// channel's: the daemon would leave them running where nothing shows them.
 fn close_project(
     client: &mut ControlClient,
     repository: PathBuf,
     confirmed: bool,
 ) -> Result<CommandOutput, AppError> {
+    let mut closing = closing::Closing::new(Authority::from_environment(), confirmed);
+    remove_project(client, &mut closing, repository, confirmed).map_err(|error| closing.told(error))
+}
+
+fn remove_project(
+    client: &mut ControlClient,
+    closing: &mut closing::Closing,
+    repository: PathBuf,
+    confirmed: bool,
+) -> Result<CommandOutput, AppError> {
+    use cagents::workspace_model::views::Scope;
+
     let mut attempt = 0;
-    let (project, channels) = loop {
+    let (project, channels, left) = loop {
         let model = client.read_workspace_model().map_err(protocol_error)?;
         let project = model.project(&repository).cloned();
         let mut channels = model
@@ -3512,27 +3528,59 @@ fn close_project(
             .iter()
             .filter(|channel| !channel.internal)
             .collect::<Vec<_>>();
-        if !shown.is_empty() && !confirmed {
-            let listed = shown
-                .iter()
-                .map(|channel| channel_line(channel))
-                .collect::<Vec<_>>()
-                .join("\n");
+        let closes = |scope: &Scope| match scope {
+            Scope::Channel(id) => channels.iter().any(|channel| channel.id == *id),
+            Scope::Worktree {
+                repository: owner, ..
+            } => *owner == repository,
+        };
+        // Sessions can only be in a view of the project.
+        let found = if channels.is_empty() && !model.views.iter().any(|view| closes(&view.scope)) {
+            closing::Found::default()
+        } else {
+            closing.find(client, &model, closes)?
+        };
+        found.may_stop("project")?;
+        let running = found.running();
+        if !confirmed && !(shown.is_empty() && running.is_empty()) {
+            let mut effects = Vec::new();
+            let mut listed = Vec::new();
+            let mut details = json!({ "channels": shown });
+            if !shown.is_empty() {
+                effects.push(format!(
+                    "deletes {} channel(s) in every window",
+                    shown.len()
+                ));
+                listed.extend(shown.iter().map(|channel| channel_line(channel)));
+            }
+            if !running.is_empty() {
+                effects.push(format!(
+                    "stops {} session(s) that may still be running in it",
+                    running.len()
+                ));
+                listed.push(closing::lines(&running));
+                details["sessions"] = json!(running);
+            }
             return Err(AppError {
                 kind: "confirmation",
                 message: format!(
-                    "closing `{}` deletes {} channel(s) in every window; pass --yes to confirm:\n{listed}",
+                    "closing `{}` {}; pass --yes to confirm:\n{}",
                     repository.display(),
-                    shown.len(),
+                    effects.join(" and "),
+                    listed.join("\n"),
                 ),
-                details: Some(json!({ "channels": shown })),
+                details: Some(details),
             });
+        }
+        if !found.stop.is_empty() {
+            closing.stop(client, found, "project")?;
+            continue;
         }
         match client.edit_workspace_model(ModelEdit::CloseConfirmedProject {
             repository: repository.clone(),
             channels: channels.iter().map(|channel| channel.id).collect(),
         }) {
-            Ok(_) => break (project, channels),
+            Ok(_) => break (project, channels, found.left),
             Err(ControlError::Remote {
                 code: ProtocolErrorCode::ViewConflict,
                 ..
@@ -3554,7 +3602,7 @@ fn close_project(
         )
         .collect::<Vec<_>>()
         .join("\n");
-    Ok(CommandOutput {
+    let mut output = CommandOutput {
         command: "project.close",
         data: json!({
             "repository": repository,
@@ -3563,7 +3611,9 @@ fn close_project(
             "channels": channels,
         }),
         human,
-    })
+    };
+    closing.report(&left, &mut output);
+    Ok(output)
 }
 
 /// One project per line: its checkout, which `project close` takes, and name.
@@ -3657,6 +3707,7 @@ enum ResolvedChannel {
     },
     Close {
         channel_id: ChannelId,
+        confirmed: bool,
     },
     Rename {
         channel: Option<ChannelId>,
@@ -3757,8 +3808,9 @@ impl ResolveChannel for ChannelCommand {
                     .transpose()?,
                 limit,
             },
-            Self::Close { channel_id } => ResolvedChannel::Close {
+            Self::Close { channel_id, yes } => ResolvedChannel::Close {
                 channel_id: id(channel_id)?,
+                confirmed: yes,
             },
             Self::Rename {
                 channel: Some(channel),
@@ -3898,16 +3950,10 @@ fn channel_output(
                 human,
             })
         }
-        ResolvedChannel::Close { channel_id } => {
-            client
-                .edit_workspace_model(ModelEdit::DeleteChannel { id: channel_id })
-                .map_err(protocol_error)?;
-            Ok(CommandOutput {
-                command: "channel.close",
-                data: json!({ "channel_id": channel_id, "closed": true }),
-                human: format!("closed {channel_id}"),
-            })
-        }
+        ResolvedChannel::Close {
+            channel_id,
+            confirmed,
+        } => closing::close_channel(client, Authority::from_environment(), channel_id, confirmed),
     }
 }
 
