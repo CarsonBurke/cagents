@@ -1713,7 +1713,11 @@ fn a_hidden_pane_whose_terminal_closed_waits_for_the_strip() {
     }));
     assert!(app.workspace.is_hidden(card), "it stays out of sight");
     assert!(app.card_state(card).unwrap().existence.is_open());
-    assert!(app.status.is_none(), "{:?}", app.status);
+    assert!(
+        !app.notice_stands(NoticeKey::CloseKept(card)),
+        "{:?}",
+        super::super::tests::last_notice(&app)
+    );
 
     let _ = app.workspace.cancel_close(other);
     drop(app.settle_close_queue());
@@ -2053,7 +2057,12 @@ fn ended_panes_closed_together_each_wait_their_turn() {
     drop(app.update(Message::CommitClose(first)));
     assert!(!app.card_state(first).unwrap().existence.is_open());
     assert_eq!(app.terminal_close_state.completed_release, Some(second));
-    assert!(app.status.is_none(), "neither pane was refused");
+    for card in [first, second] {
+        assert!(
+            !app.notice_stands(NoticeKey::CloseKept(card)),
+            "neither pane was refused"
+        );
+    }
 }
 
 /// The message that starts a pane would be dropped behind a dialog, and the

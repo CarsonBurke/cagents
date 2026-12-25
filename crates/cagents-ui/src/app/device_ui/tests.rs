@@ -734,12 +734,9 @@ fn saved_device_reload_failure_keeps_selection_and_allows_retry() {
     );
 }
 
-/// What the window last reported. An update files its report among the
-/// notices as it ends, except for a message refused before it was handled.
+/// What the window last reported.
 fn last_notice(app: &Cagents) -> Option<&str> {
-    let refused = app.status.as_ref();
-    let notice = refused.or_else(|| Some(&app.notices.recent().next()?.notice))?;
-    Some(notice.message.as_str())
+    super::super::tests::last_notice(app).map(|notice| notice.message.as_str())
 }
 
 /// A device window's Files lists the device's checkout with its Git
@@ -6507,6 +6504,7 @@ fn a_lost_project_waits_on_the_outage_and_recovers_by_itself() {
     // Lost before the window notices the outage: as far as it knows, the
     // device answers, so the failure is the project's.
     app.status = None;
+    app.notices.clear();
     lose(&mut app, website, 3);
     assert_eq!(
         stand_in(&app, website).as_deref(),
@@ -6517,12 +6515,12 @@ fn a_lost_project_waits_on_the_outage_and_recovers_by_itself() {
     // notice saying the same is withdrawn.
     drop(app.update(away()));
     assert_eq!(stand_in(&app, website).as_deref(), Some("waiting: studio"));
-    assert!(app.status.is_none(), "{:?}", app.status);
+    assert_eq!(last_notice(&app), None);
     // A read lost during the outage waits from the start, and raises no
     // notice beside the banner; the probe losing it again changes nothing.
     lose(&mut app, notes, 3);
     assert_eq!(stand_in(&app, notes).as_deref(), Some("waiting: studio"));
-    assert!(app.status.is_none(), "{:?}", app.status);
+    assert_eq!(last_notice(&app), None);
     lose(&mut app, notes, 4);
     assert_eq!(stand_in(&app, notes).as_deref(), Some("waiting: studio"));
     // One project had been failing on its own before the outage.
