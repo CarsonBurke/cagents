@@ -241,7 +241,9 @@ impl State {
                 let can_load = resolved.authenticated
                     && matches!(
                         availability,
-                        GitHubAvailability::Failed { .. } | GitHubAvailability::RateLimited { .. }
+                        GitHubAvailability::Failed { .. }
+                            | GitHubAvailability::DeviceDisconnected { .. }
+                            | GitHubAvailability::RateLimited { .. }
                     );
                 OwnerKey::from_repository(&resolved.key)
                     .filter(|owner| can_load || previous == Some(owner))

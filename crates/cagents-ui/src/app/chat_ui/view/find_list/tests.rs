@@ -499,3 +499,95 @@ fn author_column_fits_listed_authors_and_omits_when_absent() {
     assert_eq!(runtime.find_columns(900.0).author, None);
     assert!(runtime.find_list_view(900.0, 900.0).is_some());
 }
+
+#[test]
+fn time_column_omits_when_absent_and_untimed_rows_reclaim_its_room() {
+    use iced::advanced::{layout, widget::Tree};
+
+    const STAMP: u64 = 1_760_000_000_000;
+
+    // Saved Claude history items with `at: None` or `at: Some(0)` omit the time column.
+    let mut untimed_zero = said("prompt-0", chat::Role::User, "Find needle in untimed row");
+    untimed_zero.at = Some(0);
+    let untimed_none = said(
+        "answer-0",
+        chat::Role::Assistant,
+        "Another needle without time",
+    );
+    let (mut app, target, _handle) = mounted_chat(&[untimed_zero, untimed_none]);
+    drop(app.open_find(target));
+    drop(find_navigation::find_for_test(
+        &mut app,
+        target,
+        "needle".into(),
+    ));
+    let runtime = app.chat_runtime(target).unwrap();
+    assert_eq!(runtime.find_navigation.whole.len(), 2);
+    assert_eq!(runtime.find_columns(900.0).time, None);
+
+    // Mixed chat (earlier untimed saved row + newer timed live row): the time
+    // column is reserved for the timed row, while the untimed row omits the
+    // blank cell and gives its passage the reclaimed width.
+    let untimed_old = said(
+        "old-0",
+        chat::Role::Assistant,
+        "Earlier needle without time",
+    );
+    let mut timed_new = said("new-1", chat::Role::User, "Newer needle with time");
+    timed_new.at = Some(STAMP);
+    let (mut app, target, _handle) = mounted_chat(&[untimed_old, timed_new]);
+    drop(app.open_find(target));
+    drop(find_navigation::find_for_test(
+        &mut app,
+        target,
+        "needle".into(),
+    ));
+    let runtime = app.chat_runtime(target).unwrap();
+    let expected_time = design::caption_width_bound("yesterday 00:00");
+    assert_eq!(runtime.find_columns(900.0).time, Some(expected_time));
+    assert_eq!(runtime.find_columns(TIMED - 1.0).time, None);
+
+    let columns = runtime.find_columns(900.0);
+    let calendar = crate::ui_controls::Calendar::now();
+    let renderer = crate::app::tests::headless_renderer();
+    let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 100.0));
+    let hit_cells = |hit: &find_navigation::whole::Hit| -> Vec<f32> {
+        let mut row = runtime.find_row(hit, false, columns, &calendar);
+        let mut tree = Tree::new(row.as_widget());
+        let node = row.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        // button -> container -> row -> cells
+        node.children()[0].children()[0]
+            .children()
+            .iter()
+            .map(|child| child.size().width)
+            .collect()
+    };
+    let newest = runtime
+        .find_navigation
+        .whole
+        .listed(0)
+        .expect("timed newest hit");
+    let oldest = runtime
+        .find_navigation
+        .whole
+        .listed(1)
+        .expect("untimed oldest hit");
+    let timed_widths = hit_cells(newest);
+    let untimed_widths = hit_cells(oldest);
+    assert_eq!(
+        timed_widths.len(),
+        3,
+        "author + passage + time: {timed_widths:?}"
+    );
+    assert_eq!(
+        untimed_widths.len(),
+        2,
+        "author + passage only: {untimed_widths:?}"
+    );
+    let reclaimed = untimed_widths[1] - timed_widths[1];
+    assert!(
+        (reclaimed - (expected_time + design::list::GAP)).abs() <= 1.0,
+        "expected untimed passage to reclaim ~{}, got {reclaimed} ({timed_widths:?} vs {untimed_widths:?})",
+        expected_time + design::list::GAP
+    );
+}

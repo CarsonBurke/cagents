@@ -216,14 +216,12 @@ impl Cagents {
             && self.chat_card_runtime_mut(target).is_some_and(|runtime| {
                 runtime.session == checkpoint.source
                     && !runtime.disconnected
-                    && runtime.commands.is_idle()
+                    && runtime.commands.only_reads_history()
                     && !runtime.choosing_attachments()
                     && runtime.attachment_inserts.count() == 0
                     && runtime.handle().is_some_and(|handle| {
                         let snapshot = handle.snapshot();
-                        handle.is_connected()
-                            && runtime.is_saved_history_snapshot(&snapshot)
-                            && !snapshot.history_loading
+                        handle.is_connected() && runtime.is_saved_history_snapshot(&snapshot)
                     })
             });
         if let Err(error) = result {
@@ -262,6 +260,58 @@ impl Cagents {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::chat_ui::tests::{
+        answer_start, chat_runtime, chat_runtime_mut, live_app_for, publish, sent, write,
+    };
+
+    struct LocalSavedReader {
+        _root: tempfile::TempDir,
+        app: Cagents,
+        card: CardId,
+        target: Target,
+        source: chat::Session,
+        handle: Arc<ClientHandle>,
+    }
+
+    fn local_saved_history_reader() -> LocalSavedReader {
+        let (mut app, card, _) = live_app_for(Provider::Claude, Some("saved-claude-find"));
+        let root = tempfile::tempdir().unwrap();
+        let (writer, _) = crate::session::SessionRuntime::open(
+            root.path().join("state.sqlite3"),
+            crate::model::BootId::new("history-resume-loading"),
+        )
+        .unwrap();
+        app.session = Some(writer);
+        let mut source = chat_runtime(&app, card).session.clone();
+        source.native_continuity = chat::NativeContinuity::ReconnectOnly;
+        source.terminal = None;
+        app.replace_chat_conversation(card, source.clone());
+        app.retain_local_pane(card);
+        Arc::make_mut(&mut app.durable)
+            .history_chat_readers
+            .insert(card, SavedHistoryChat::Reading(source.id));
+        let target = chat_runtime(&app, card).target;
+        let snapshot = Snapshot {
+            session_id: source.launch.session_id.clone(),
+            exited: true,
+            has_earlier: true,
+            read_only_reason: Some(chat::ReadOnlyReason::NOT_STARTED.into()),
+            ..Default::default()
+        };
+        let handle = Arc::new(ClientHandle::fixture(source.clone(), snapshot.clone()));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.session = source.clone();
+        runtime.connection = Connection::Live(handle.clone());
+        runtime.snapshot = Arc::new(snapshot);
+        LocalSavedReader {
+            _root: root,
+            app,
+            card,
+            target,
+            source,
+            handle,
+        }
+    }
 
     #[test]
     fn only_a_person_can_recreate_a_reader_where_the_daemon_may_not_start_unasked() {
@@ -299,5 +349,95 @@ mod tests {
                 connect(RestoreExisting, true)
             );
         }
+    }
+
+    #[test]
+    fn checkpointed_history_resume_proceeds_while_earlier_history_loads() {
+        // Explicit Resume while LoadEarlier is in flight and history_loading is true.
+        let mut reader = local_saved_history_reader();
+        drop(reader.app.chat_send(reader.target, Command::LoadEarlier, false));
+        publish(&mut reader.app, reader.target, &reader.handle, |snapshot| {
+            snapshot.history_loading = true;
+        });
+        assert!(!chat_runtime(&reader.app, reader.card).commands.is_idle());
+        let save = reader.app.handle_chat_ui(Action::ResumeSaved(reader.target));
+        assert!(matches!(
+            reader.app.chat_ui.phases.get(&reader.card),
+            Some(Phase::SavingHistoryResume(_))
+        ));
+        let checkpoint = crate::app::tests::task_app_message(save);
+        drop(reader.app.dispatch(checkpoint));
+        let attempt = reader
+            .app
+            .chat_ui
+            .attempt(reader.card)
+            .expect("resume starts despite earlier-history read");
+        assert_eq!(attempt.intent, chat::Intent::Start);
+        assert_eq!(attempt.session, reader.source);
+
+        // Sending a message while history_loading flips true during the checkpoint save.
+        let mut reader = local_saved_history_reader();
+        write(&mut reader.app, reader.card, "Carry on now");
+        let save = reader
+            .app
+            .handle_chat_ui(Action::Submit(reader.target, PromptMode::Send));
+        assert!(matches!(
+            reader.app.chat_ui.phases.get(&reader.card),
+            Some(Phase::SavingHistoryResume(_))
+        ));
+        publish(&mut reader.app, reader.target, &reader.handle, |snapshot| {
+            snapshot.history_loading = true;
+        });
+        let checkpoint = crate::app::tests::task_app_message(save);
+        drop(reader.app.dispatch(checkpoint));
+        let attempt = reader
+            .app
+            .chat_ui
+            .attempt(reader.card)
+            .expect("send-to-resume starts even if history_loading flips true mid-save");
+        assert_eq!(attempt.intent, chat::Intent::Start);
+        let started = attempt.target;
+        answer_start(
+            &mut reader.app,
+            started,
+            Ok(Arc::new(ClientHandle::fixture(
+                reader.source.clone(),
+                Snapshot {
+                    ready: true,
+                    session_id: reader.source.launch.session_id.clone(),
+                    ..Default::default()
+                },
+            ))),
+        );
+        assert_eq!(
+            sent(&reader.app, reader.card).as_deref(),
+            Some("Carry on now")
+        );
+    }
+
+    #[test]
+    fn checkpointed_history_resume_rolls_back_when_file_chooser_opens_mid_save() {
+        let _admission = attachment_draft::test_admission();
+        let mut reader = local_saved_history_reader();
+        let save = reader.app.handle_chat_ui(Action::ResumeSaved(reader.target));
+        assert!(matches!(
+            reader.app.chat_ui.phases.get(&reader.card),
+            Some(Phase::SavingHistoryResume(_))
+        ));
+        let ticket = chat_runtime_mut(&mut reader.app, reader.card)
+            .begin_attachment_choice()
+            .unwrap();
+        let checkpoint = crate::app::tests::task_app_message(save);
+        drop(reader.app.dispatch(checkpoint));
+        assert!(reader.app.chat_ui.attempt(reader.card).is_none());
+        assert_eq!(
+            reader.app.durable.history_chat_readers.get(&reader.card),
+            Some(&SavedHistoryChat::Reading(reader.source.id))
+        );
+        drop(
+            reader
+                .app
+                .update(Message::ChatUi(Action::Attached(ticket, Ok(None)))),
+        );
     }
 }

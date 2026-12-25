@@ -204,7 +204,12 @@ fn a_device_projects_owner_picture_follows_the_devices_github_read() {
                 remotes: None,
             })
         };
-        read(&mut app, Err("The device stopped answering".into()));
+        read(
+            &mut app,
+            Err(crate::device_service::ReaderError::TransportDrop(
+                "The device stopped answering".into(),
+            )),
+        );
         assert!(app.project_ui.avatar_projects.is_empty());
 
         read(&mut app, ready());
@@ -224,7 +229,12 @@ fn a_device_projects_owner_picture_follows_the_devices_github_read() {
         assert!(shown(&app));
         read(&mut app, ready());
         assert!(shown(&app));
-        read(&mut app, Err("The device stopped answering".into()));
+        read(
+            &mut app,
+            Err(crate::device_service::ReaderError::TransportDrop(
+                "The device stopped answering".into(),
+            )),
+        );
         assert!(shown(&app));
     });
 }
@@ -6550,7 +6560,6 @@ fn project_close_dialog_lists_agents_working_in_it_from_other_projects_channels(
             Vec::new(),
         ),
     ];
-    app.refresh_worktree_paths();
 
     let make_agent = |name: &str, channel: ChannelId, closed: bool| crate::agent_execution::Agent {
         name: Some(name.into()),
@@ -6597,7 +6606,7 @@ fn project_close_dialog_lists_agents_working_in_it_from_other_projects_channels(
                 id: chan_x,
                 repository: repo_x.clone(),
                 title: "X Main".into(),
-                title_source: crate::model::ChannelTitleSource::Default,
+                title_source: crate::model::ChannelTitleSource::Manual,
                 ordinal: 1,
                 checkout: None,
                 internal: false,
@@ -6607,7 +6616,7 @@ fn project_close_dialog_lists_agents_working_in_it_from_other_projects_channels(
                 id: chan_y,
                 repository: repo_y.clone(),
                 title: "Integration".into(),
-                title_source: crate::model::ChannelTitleSource::User,
+                title_source: crate::model::ChannelTitleSource::Manual,
                 ordinal: 1,
                 checkout: None,
                 internal: false,

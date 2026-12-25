@@ -263,6 +263,9 @@ fn start_publishing_inner(
         .transpose()?;
     // One whose helper was killed leaves a record that reads as an owner.
     retained_actor::release_ended_startups(host, &session, false).map_err(retryable_unavailable)?;
+    if !session.native_continuity.retains_provider() {
+        retained_actor::forget_lost_startups(host, &session);
+    }
     // A helper may have committed installation before host publication failed.
     // Recover its durable outbox through authenticated adoption before asking
     // an unexposed startup guard to retire it without a semantic consumer.
@@ -586,10 +589,12 @@ fn start_publishing_inner(
     }
     let allocator = host.proof().clone();
     let listeners = host.codex_listeners();
-    let lost_daemon_reopen = source.is_none()
-        && direct_resume.is_none()
-        && restart_launch.is_none()
-        && native_recovery::lost_daemon_chat(host, &requested_source, &allocator);
+    let held_from_lost_daemon =
+        if source.is_none() && direct_resume.is_none() && restart_launch.is_none() {
+            native_recovery::lost_daemon_chat(host, &requested_source, &allocator)
+        } else {
+            None
+        };
     let owned = source.is_none() && listeners.claim(&mut session, &allocator);
     let owned_socket = owned.then(|| {
         session
@@ -1797,7 +1802,7 @@ fn start_publishing_inner(
             } else if let Some(original) = &parked_codex {
                 confirm_reopened_conversation(host, &handle, &session)
                     .and_then(|()| require_codex_idle_policy(original, &handle))
-            } else if lost_daemon_reopen {
+            } else if held_from_lost_daemon.is_some() {
                 // Publish neither the replacement nor its prior descriptor
                 // until the provider has answered for the exact conversation.
                 confirm_reopened_conversation(host, &handle, &session)
@@ -1851,6 +1856,25 @@ fn start_publishing_inner(
                     .map_err(retryable_unavailable)?
             {
                 aliases.push(crate::agent_execution::HostedSession::Chat(finished));
+            }
+            // An earlier daemon ran the provider itself, with no helper to take
+            // up again, so what its agent holds ended with it. A daemon that runs
+            // the provider itself settles that once the chat is published
+            // (`follow_restart`); a helper takes the agent over as it is.
+            if let Some(held) = &held_from_lost_daemon {
+                let ended = crate::agent_execution::HostedSession::Chat(held.clone());
+                super::super::agent_execution::registry(host)
+                    .map_err(retryable_unavailable)?
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .stop_agent_process(&ended, super::super::agent_execution::now())
+                    .map_err(retryable_unavailable)?;
+                aliases.push(ended);
+                // As its pane saved it, with the conversation's name.
+                aliases.push(crate::agent_execution::HostedSession::Chat(Session {
+                    proof: held.proof.clone(),
+                    ..requested_source.clone()
+                }));
             }
             session = retained_actor::publish_authenticated_source_for_start(
                 host,
@@ -1994,6 +2018,9 @@ fn start_publishing_inner(
             Err(error) => {
                 drop(state);
                 drop(publication_store);
+                if !remote {
+                    let _ = record.handle().close();
+                }
                 return Err(error);
             }
         };
@@ -2163,6 +2190,12 @@ fn start_publishing_inner(
             record.carry_subscribers(previous, installed_handle.observe_next_update());
         }
         let retired = state.chats.insert(id, record);
+        // The agent holds it already, before the provider has opened the
+        // conversation. If that fails, the agent stays, to be resumed.
+        if remote && held_from_lost_daemon.is_some() {
+            let work = state.chat_work(id, execution_instance);
+            state.idle_adoptions.insert(id, work);
+        }
         if let Some(previous) = &retired {
             host.exited_queue_archive()
                 .forget_resident(previous.execution_instance());
