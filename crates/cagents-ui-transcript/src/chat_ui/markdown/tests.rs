@@ -53,6 +53,15 @@ fn tex_delimiters_are_typeset_and_copy_as_written() {
         )]
     );
     assert_eq!(
+        answer("The policy \\(\\pi(a|s)\\) maximizes."),
+        [(
+            "The policy \\pi(a|s) maximizes.".to_owned(),
+            "The policy \\(\\pi(a|s)\\) maximizes.".to_owned(),
+            1,
+            false
+        )]
+    );
+    assert_eq!(
         answer("The sum\n\\[\n\\sum_{i=1}^n i\n\\]\nis quadratic."),
         [
             ("The sum".to_owned(), "The sum".to_owned(), 0, false),
@@ -1246,11 +1255,124 @@ fn native_model_matches_pinned_markdown_semantics() {
 }
 
 #[test]
+fn every_header_cell_is_strong_whatever_is_strong_in_it() {
+    let source = "| **A** | B `c` | d **e** f |\n|---|---|---|\n| 1 | **2** 3 | 4 |\n";
+    let content = Content::parse(source);
+    let [Item::Table { columns, rows }] = content.items() else {
+        panic!("a table");
+    };
+    let strong = |cell: &[Item]| match cell {
+        [Item::Paragraph(text)] => text
+            .spans
+            .iter()
+            .map(|span| span.run.attributes.strong)
+            .collect::<Vec<_>>(),
+        other => panic!("expected a cell of text: {other:?}"),
+    };
+    assert_eq!(columns.len(), 3);
+    for column in columns {
+        assert!(strong(&column.header).iter().all(|strong| *strong));
+    }
+    assert_eq!(strong(&rows[0].cells[0]), [false]);
+    assert_eq!(strong(&rows[0].cells[1]), [true, false]);
+
+    // Pull request descriptions and file previews are read by the widget's.
+    let content = original::Content::parse(source);
+    let [original::Item::Table { columns, .. }] = content.items() else {
+        panic!("a table");
+    };
+    for column in columns {
+        let [original::Item::Paragraph(text)] = column.header.as_slice() else {
+            panic!("expected a cell of text");
+        };
+        assert!(text.runs().all(|run| run.strong));
+    }
+}
+
+/// A block straight under a tight list item's text follows that text, which
+/// has no end of its own there, however the answer arrives.
+#[test]
+fn a_block_under_a_list_items_text_leaves_the_text_above_it() {
+    for (source, expected) in [
+        (
+            "- Results:\n  | Case | Time |\n  |---|---|\n  | a | 1 s |\n",
+            vec![
+                "paragraph Results:",
+                "table",
+                "column None",
+                "paragraph Case",
+                "column None",
+                "paragraph Time",
+                "row",
+                "cell",
+                "paragraph a",
+                "cell",
+                "paragraph 1 s",
+                "/table",
+            ],
+        ),
+        (
+            "- Step one\n  ### Details\n  more\n",
+            vec!["paragraph Step one", "heading H3 Details", "paragraph more"],
+        ),
+        (
+            "- Before\n  ***\n  after\n",
+            vec!["paragraph Before", "rule", "paragraph after"],
+        ),
+        (
+            "- See ![plot](p.png)\n  # Next\n",
+            vec!["paragraph See ", "image p.png  plot", "heading H1 Next"],
+        ),
+        (
+            "- Sum: $$x^2$$\n  ```\n  code\n  ```\n",
+            vec!["paragraph Sum:", "paragraph x^2", "code None code\n"],
+        ),
+        (
+            "- Sum: $$x^2$$\n  | H |\n  |---|\n",
+            vec![
+                "paragraph Sum:",
+                "paragraph x^2",
+                "table",
+                "column None",
+                "paragraph H",
+                "/table",
+            ],
+        ),
+    ] {
+        let mut item = vec!["list None", "bullet"];
+        item.extend(expected);
+        item.extend(["/bullet", "/list"]);
+        assert_eq!(
+            native_outline(Content::parse(source).items()),
+            item,
+            "{source:?}"
+        );
+        let mut streamed = Content::new();
+        let mut previous = 0;
+        for end in (1..=source.len()).filter(|end| source.is_char_boundary(*end)) {
+            streamed.push_str(&source[previous..end]);
+            assert_eq!(
+                native_outline(streamed.items()),
+                native_outline(Content::parse(&source[..end]).items()),
+                "{:?}",
+                &source[..end]
+            );
+            previous = end;
+        }
+    }
+}
+
+#[test]
 fn partial_table_rows_keep_their_header_context_at_every_utf8_boundary() {
     for source in [
         "| alpha | beta |\n| :--- | ---: |\n| a | **b** |\n| | empty |\n",
         "| H | B |\n|---|---|\n| V | W |\n\nOutside table.\n",
         "| H | B |\n|---|---|\n| V | W |\n  \nOutside table.\n",
+        "| H | B |\n|---|---|\n|\nnot a row |\n|\n",
+        "- | H | B |\n  |---|---|\n  | V | W |\n  | X | Y |\n",
+        "> | H | B |\n> |---|---|\n> | V | W |\n",
+        "```\n| H |\n|---|\n| a || b |\n```\n",
+        "Both a || b and |x|\n|y|\n",
     ] {
         let mut streamed = Content::new();
         let mut previous = 0;
@@ -1263,6 +1385,41 @@ fn partial_table_rows_keep_their_header_context_at_every_utf8_boundary() {
                 &source[..end]
             );
             previous = end;
+        }
+    }
+}
+
+/// The row a table is about to get is not text under it, in a list and a
+/// quote too, and a `|` anywhere else is the text's own.
+#[test]
+fn only_a_started_table_row_is_left_out() {
+    let plain = |source: &str| paragraph_text(&Content::parse(source)).plain().to_string();
+    for source in ["bounded by |x|", "in bash that is ||", "|"] {
+        assert_eq!(plain(source), source);
+        let mut streamed = Content::new();
+        for character in source.chars() {
+            streamed.push_str(character.encode_utf8(&mut [0; 4]));
+        }
+        assert_eq!(paragraph_text(&streamed).plain().as_ref(), source);
+    }
+    assert_eq!(
+        native_outline(Content::parse("```\na |").items()),
+        ["code None a |"]
+    );
+    for prefix in ["", "> ", "  "] {
+        let mut table = format!("{prefix}| H |\n{prefix}|---|\n{prefix}| V |");
+        if prefix == "  " {
+            table.replace_range(..1, "-");
+        }
+        let whole = native_outline(Content::parse(&table).items());
+        assert!(whole.contains(&"paragraph V".to_owned()));
+        for started in ["|", "| "] {
+            let source = format!("{table}\n{prefix}{started}");
+            assert_eq!(
+                native_outline(Content::parse(&source).items()),
+                whole,
+                "{source:?}"
+            );
         }
     }
 }
