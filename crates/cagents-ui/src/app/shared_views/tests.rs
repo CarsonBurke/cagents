@@ -6568,6 +6568,39 @@ fn shared_layout_echo_preserves_observed_terminal_exit() {
 }
 
 #[test]
+fn an_end_the_registry_reports_first_is_seen_then() {
+    let (mut app, channel, _, mut pane) = fixture();
+    pane.kind = CardKind::Terminal(fresh_terminal_session(
+        LaunchRecipe::shell(PathBuf::from("/repo")).unwrap(),
+    ));
+    let mut view = View::empty(channel);
+    view.panes.push(pane.clone());
+    app.workspace_model.views = vec![view.clone()];
+    let owned = HashSet::from([pane.id]);
+    drop(app.project_shared_view(&view, &owned));
+    app.cards.insert(pane.id, CardRuntime::Completed);
+    app.set_residency(pane.id, Residency::Hibernated);
+    assert!(app.terminal_recovery.ends_seen.is_empty());
+
+    let CardKind::Terminal(incoming) = &mut view.panes[0].kind else {
+        panic!()
+    };
+    incoming.continuity = TerminalContinuity::Exited {
+        last_exit: terminal_exit(0, None),
+    };
+    let terminal = incoming.id;
+    drop(app.project_shared_view(&view, &owned));
+    let seen = app.terminal_recovery.ends_seen.get(&terminal).copied();
+    assert!(seen.is_some());
+    // Projected again, it is the same end.
+    drop(app.project_shared_view(&view, &owned));
+    assert_eq!(
+        app.terminal_recovery.ends_seen.get(&terminal).copied(),
+        seen
+    );
+}
+
+#[test]
 fn shared_projection_does_not_turn_hydrating_prior_exit_into_a_settled_end() {
     let (mut app, channel, _, mut pane) = fixture();
     pane.kind = CardKind::Terminal(fresh_terminal_session(
