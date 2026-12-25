@@ -1810,10 +1810,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     };
     #[cfg(not(target_os = "macos"))]
     let proof = daemon::new_host_session_proof()?;
-    // The lock outlives every daemon but not the runtime directory, which a
-    // reboot removes: without it no daemon of this instance ran this boot.
-    let first_this_boot = fs::symlink_metadata(&paths.lock)
-        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    let first_this_boot = paths.is_unserved();
     let acquire_runtime = |inherited| {
         #[cfg(target_os = "macos")]
         if let Some(ready) = &ready_admission {

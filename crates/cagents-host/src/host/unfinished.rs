@@ -1122,6 +1122,35 @@ impl Handle {
         self.change(|record| record.restored(hosted));
     }
 
+    /// The chat was at work when a daemon ended that kept no record of it.
+    /// [`Self::restored`] settles whether it survived.
+    #[cfg(target_os = "linux")]
+    pub(super) fn was_at_work(
+        &self,
+        id: TerminalId,
+        provider: Provider,
+        conversation: Option<String>,
+    ) {
+        let entry = Entry {
+            provider,
+            conversation,
+            state: State::Underway {
+                working: true,
+                stopping: false,
+            },
+            failed: false,
+            settled: false,
+            commands: Vec::new(),
+            changed_at: now(),
+        };
+        self.change(|record| {
+            // One that did knows better.
+            if !record.entries.contains_key(&id) {
+                record.put(id, entry);
+            }
+        });
+    }
+
     /// The chat's provider is gone, and `asked` says whether that was meant.
     #[must_use = "a change is announced to the windows"]
     pub(super) fn ended(&self, id: TerminalId, asked: bool, at_exit: Option<AtExit>) -> bool {

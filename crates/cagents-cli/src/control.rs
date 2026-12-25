@@ -426,7 +426,8 @@ fn connect_existing_daemon_client() -> Result<ControlClient, AppError> {
 /// [`terminal::connect_ready_daemon`], failing as a CLI command reports a
 /// daemon that would not start or could not be reached.
 fn connect_ready_daemon_client() -> Result<ControlClient, AppError> {
-    terminal::connect_ready_daemon()
+    announce_package_upgrade();
+    terminal::past_update(terminal::connect_ready_daemon)
         .map(|ready| ready.client.outlasting(&ready.socket))
         .map_err(|error| match error {
             terminal::HostedTerminalStartError::Connect(error) => {
@@ -434,6 +435,22 @@ fn connect_ready_daemon_client() -> Result<ControlClient, AppError> {
             }
             error => AppError::new("daemon_start", error),
         })
+}
+
+/// Says why this command takes longer and windows close, if it is the first
+/// after a package manager put this version over a running one.
+fn announce_package_upgrade() {
+    // A command uses that one's service as long as it can.
+    let unusable = || {
+        !cagents::device::is_remote()
+            && daemon_socket_path().is_ok_and(|socket| ControlClient::connect(&socket).is_err())
+    };
+    if human_output() && cagents::update::package_upgrade_waits() && unusable() {
+        eprintln!(
+            "Switching to cagents {}. Open windows close and open again.",
+            cagents::version()
+        );
+    }
 }
 
 fn daemon_missing(error: &io::Error) -> bool {
@@ -1338,7 +1355,9 @@ fn routes_to_staged_owner(command: &TopCommand) -> bool {
     #[cfg(target_os = "linux")]
     if matches!(
         command,
-        TopCommand::FinishUpdateHandoff | TopCommand::TakeOverUpdate { .. }
+        TopCommand::FinishPackageUpgrade
+            | TopCommand::FinishUpdateHandoff
+            | TopCommand::TakeOverUpdate { .. }
     ) {
         return false;
     }
@@ -1613,6 +1632,16 @@ fn execute_with_model_context(
             })
         }
         #[cfg(target_os = "linux")]
+        TopCommand::FinishPackageUpgrade => {
+            let finished = cagents::update::run_package_upgrade()
+                .map_err(|error| AppError::new("update", error))?;
+            Ok(CommandOutput {
+                command: "update.finish_package",
+                data: json!({ "finished": finished }),
+                human: String::new(),
+            })
+        }
+        #[cfg(target_os = "linux")]
         TopCommand::FinishUpdateHandoff => {
             cagents::update::finish_linux_update_handoff()
                 .map_err(|error| AppError::new("update", error))?;
@@ -1650,8 +1679,12 @@ fn launch_ui(
     // comes forward first, as it always has.
     let follow_placement =
         !new_window && !cagents::device::is_remote() && !cagents::device::local_chosen();
+    // The windows open now are of the version this one was installed over, and
+    // the one that starts replaces them.
+    let replaces_windows = cagents::update::package_upgrade_waits();
     if follow_placement
         && slot.is_none()
+        && !replaces_windows
         && instance::activate_running_ui().map_err(|error| AppError::new("launch", error))?
     {
         return Ok(already_running_ui_output());
@@ -1677,7 +1710,10 @@ fn launch_ui(
         Some(slot) => instance::activate_window(slot),
         None => instance::activate_running_ui(),
     };
-    if !new_window && activate().map_err(|error| AppError::new("launch", error))? {
+    if !new_window
+        && !replaces_windows
+        && activate().map_err(|error| AppError::new("launch", error))?
+    {
         return Ok(already_running_ui_output());
     }
     // A screen already says why this device window did not open, and offers
@@ -2759,7 +2795,19 @@ fn stop_daemon_at(
     no_wait: bool,
     timeout: Duration,
 ) -> Result<CommandOutput, AppError> {
-    let mut client = match ControlClient::connect(socket) {
+    let mut reached = ControlClient::connect(socket);
+    if matches!(reached, Err(ControlError::UnsupportedVersion { .. }))
+        && !cagents::device::is_remote()
+    {
+        // Only this version's service can say what a stop would end.
+        announce_package_upgrade();
+        if cagents::update::finish_package_upgrade()
+            .map_err(|error| AppError::new("update", error))?
+        {
+            reached = ControlClient::connect(socket);
+        }
+    }
+    let mut client = match reached {
         Ok(client) => client,
         Err(ControlError::Connect(error)) if daemon_missing(&error) => {
             confirm_daemon_absent(socket)?;
