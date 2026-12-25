@@ -354,6 +354,32 @@ fn same_scope(
     }
 }
 
+/// Whether a later version wrote this row for a provider this one doesn't
+/// have. Nothing this version runs can be the same conversation, so among the
+/// rows of a boot, which are read to find that one, it says nothing.
+pub(super) fn names_unknown_provider(encoded: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(encoded).is_ok_and(|row| {
+        let provider = &row.get("pending").unwrap_or(&row)["source"]["launch"]["provider"];
+        provider.is_string() && crate::agent::Provider::deserialize(provider).is_err()
+    })
+}
+
+/// The pane and helper such a row names. An inspection of what still runs has
+/// to count that helper, whatever it runs.
+pub(in crate::host) fn unknown_providers_owner(
+    encoded: &str,
+) -> Option<(crate::model::TerminalId, Record)> {
+    if !names_unknown_provider(encoded) {
+        return None;
+    }
+    let row: serde_json::Value = serde_json::from_str(encoded).ok()?;
+    let row = row.get("pending").unwrap_or(&row);
+    Some((
+        crate::model::TerminalId::deserialize(&row["source"]["id"]).ok()?,
+        Record::deserialize(&row["owner"]).ok()?,
+    ))
+}
+
 pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     tx.execute_batch("CREATE TABLE IF NOT EXISTS native_actor_ownerships(actor TEXT PRIMARY KEY, ownership TEXT NOT NULL) STRICT; CREATE TABLE IF NOT EXISTS native_actor_retirements(actor TEXT PRIMARY KEY REFERENCES native_actor_ownerships(actor), receipt TEXT NOT NULL) STRICT;")
         .map_err(|error| error.to_string())
@@ -743,7 +769,7 @@ impl Registry {
         if !(1..=128).contains(&limit) {
             return Err("Retained actor census page must contain between one and 128 rows".into());
         }
-        let after = after.map(|id| id.to_string()).unwrap_or_default();
+        let mut after = after.map(|id| id.to_string()).unwrap_or_default();
         let (sql, key) = match census {
             #[cfg(test)]
             ActorCensus::Every => (
@@ -757,24 +783,42 @@ impl Registry {
             ActorCensus::Boot(boot) => (CENSUS_PAGE_BY_BOOT, Some(boot.to_string())),
         };
         let mut statement = self.db.prepare_cached(sql).map_err(read_error)?;
-        let rows = statement
-            .query_map(params![after, limit as i64, key], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(read_error)?;
-        rows.map(|row| {
-            let (actor, encoded) = row.map_err(read_error)?;
-            if encoded.len() > MAX_RECEIPT_BYTES {
-                return Err("Stored actor census exceeds its metadata bound".into());
+        loop {
+            let rows = statement
+                .query_map(params![after, limit as i64, key], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+                .map_err(read_error)?;
+            let Some((last, _)) = rows.last() else {
+                return Ok(Vec::new());
+            };
+            after.clone_from(last);
+            let mut page = Vec::with_capacity(rows.len());
+            for (actor, encoded) in rows {
+                if encoded.len() > MAX_RECEIPT_BYTES {
+                    return Err("Stored actor census exceeds its metadata bound".into());
+                }
+                let ownership: NativeActorOwnership = match serde_json::from_str(&encoded) {
+                    Ok(ownership) => ownership,
+                    Err(_)
+                        if matches!(census, ActorCensus::Boot(_))
+                            && names_unknown_provider(&encoded) =>
+                    {
+                        continue;
+                    }
+                    Err(error) => return Err(SetupError::Invalid(error.to_string())),
+                };
+                if ownership.actor.to_string() != actor || ownership.actor.is_nil() {
+                    return Err("Stored actor census key changed its identity".into());
+                }
+                page.push(ownership);
             }
-            let ownership: NativeActorOwnership = serde_json::from_str(&encoded)
-                .map_err(|error| SetupError::Invalid(error.to_string()))?;
-            if ownership.actor.to_string() != actor || ownership.actor.is_nil() {
-                return Err("Stored actor census key changed its identity".into());
+            // Callers take an empty page for the end of the census.
+            if !page.is_empty() {
+                return Ok(page);
             }
-            Ok(ownership)
-        })
-        .collect()
+        }
     }
 
     /// The most recently registered ownership of allocation `terminal` by an
@@ -924,7 +968,11 @@ impl Registry {
             .optional()
             .map_err(|e| e.to_string())?;
         if let Some(existing) = existing {
-            if existing != encoded {
+            // Another version may have written it, and in other words.
+            if serde_json::from_str::<NativeActorRetirement>(&existing)
+                .map_err(|e| e.to_string())?
+                != receipt
+            {
                 return Err(
                     "Retained actor retirement changed an already committed exact proof".into(),
                 );
@@ -1623,10 +1671,63 @@ pub(super) mod tests {
                 .commit_native_actor_retirement(actor, &owner, &source, Ok(&scope), None)
                 .unwrap();
             add(&registry, "native_actor_retirements", "receipt", actor);
+            registry
+                .commit_native_actor_retirement(actor, &owner, &source, Ok(&scope), None)
+                .unwrap();
             let retired = registry.native_actor_retirement(actor).unwrap().unwrap();
             assert_eq!(retired.is_pending(), pending);
             assert_eq!(retired.owner(), &owner);
         }
+    }
+
+    /// Going back leaves the helpers of a provider only the later version has.
+    /// They hide neither the end of the census nor whoever comes after them.
+    #[test]
+    fn a_provider_only_a_later_version_has_costs_no_other_row() {
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let mut registry = Registry::at(&directory.path().join("registry")).unwrap();
+        let mut rows = std::iter::repeat_with(|| fixture(directory.path()))
+            .take(4)
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|(actor, ..)| actor.to_string());
+        for (index, (actor, owner, source, scope)) in rows.iter().enumerate() {
+            if index == 1 {
+                registry.register_pending_native_actor_ownership(*actor, owner, source, Ok(scope))
+            } else {
+                registry.register_native_actor_ownership(*actor, owner, source, Ok(scope))
+            }
+            .unwrap();
+        }
+        for (actor, ..) in &rows[..3] {
+            registry
+                .db
+                .execute(
+                    "UPDATE native_actor_ownerships
+                     SET ownership=replace(ownership,'\"provider\":\"Claude\"','\"provider\":\"Later\"')
+                     WHERE actor=?1",
+                    [actor.to_string()],
+                )
+                .unwrap();
+        }
+        let boot = &rows[0].1.boot;
+        for limit in [1, 2, 128] {
+            let page = registry
+                .native_actor_ownership_page(None, limit, ActorCensus::Boot(boot))
+                .unwrap();
+            assert_eq!(page.len(), 1);
+            assert_eq!(page[0].actor(), rows[3].0);
+            assert!(
+                registry
+                    .native_actor_ownership_page(Some(rows[3].0), limit, ActorCensus::Boot(boot))
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        // Its own pane's rows are asked for by name, and must be read.
+        assert!(matches!(
+            registry.native_actor_ownership_page(None, 128, ActorCensus::Allocation(rows[0].2.id)),
+            Err(SetupError::Invalid(_))
+        ));
     }
 
     #[test]

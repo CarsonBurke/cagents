@@ -300,7 +300,9 @@ impl LocalHandle {
         }));
         let visible = Arc::new(AtomicBool::new(false));
         let observe_next = Arc::new(AtomicBool::new(true));
-        let record_observer = spec.followed.then(|| Arc::new(AtomicBool::new(false)));
+        let record_observer = spec
+            .followed
+            .then(|| Arc::new(super::RecordObserver::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let completed = Arc::new(AtomicBool::new(false));
         let exited_recovery_queue = Arc::new(Mutex::new(None));
@@ -527,12 +529,17 @@ impl LocalHandle {
                         let child = if actor.native_holder.is_some() {
                             Ok(None)
                         } else {
-                            spawn_provider(
-                                &spec,
-                                &actor.stop,
-                                scope_wake,
-                                actor.adapter.needs_private_temp(),
-                            )
+                            actor
+                                .adapter
+                                .place_private_files(&mut spec.arguments)
+                                .and_then(|()| {
+                                    spawn_provider(
+                                        &spec,
+                                        &actor.stop,
+                                        scope_wake,
+                                        actor.adapter.needs_private_temp(),
+                                    )
+                                })
                         };
                         let child = child.and_then(|child| {
                             if let Some(child) = &child {
@@ -1681,6 +1688,17 @@ impl LocalHandle {
             .permission_mode
             .clone()
     }
+    /// See [`Handle::delegation_restrictions`](super::Handle::delegation_restrictions).
+    pub(super) fn delegation_restrictions(
+        &self,
+    ) -> Vec<crate::agent_execution::permission::Restriction> {
+        self.0
+            .provider_policy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .delegation_restrictions
+            .clone()
+    }
     pub(crate) fn waiting_content(&self) -> Option<crate::notifications::Content> {
         let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         super::super::notification::waiting_content(state.title.as_deref(), state.open_requests())
@@ -1698,14 +1716,34 @@ impl LocalHandle {
     /// follows the conversation without presenting it; `again` names items
     /// to serve once more. See [`store::Unread`].
     pub fn unread(&self, again: &[String]) -> Result<(store::Unread, bool), String> {
+        self.follow(|store| store.unread(again))
+    }
+    /// [`Self::unread`], for a follower in another process that `received`
+    /// so many reads; see [`Store::unread_after`].
+    pub(super) fn unread_after(
+        &self,
+        received: u64,
+        again: &[String],
+    ) -> Result<(store::Unread, bool), String> {
+        self.follow(|store| store.unread_after(received, again))
+    }
+    fn follow(
+        &self,
+        read: impl FnOnce(&mut Store) -> Result<store::Unread, String>,
+    ) -> Result<(store::Unread, bool), String> {
         // Arm before reading, so a write racing this read still signals.
         if let Some(observer) = &self.0.record_observer {
-            observer.store(true, Ordering::Release);
+            observer.arm();
         }
         let mut store = self.0.store.lock().unwrap_or_else(|p| p.into_inner());
-        let unread = store.unread(again)?;
+        let unread = read(&mut store)?;
         let busy = self.0.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
         Ok((unread, busy))
+    }
+    /// How often the record changed for a follower that had read it.
+    pub(super) fn record_changes(&self) -> u64 {
+        let observer = self.0.record_observer.as_ref();
+        observer.map_or(0, |observer| observer.changes())
     }
     /// What the leading pending request asks ([`crate::chat::leading_request`]),
     /// in a line, with one-tap answers as the provider reads each action,
@@ -2264,6 +2302,34 @@ impl LocalHandle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .claude_settings()
+    }
+    /// None too where the provider ended in a mode it had not confirmed.
+    pub(super) fn stopped_antigravity_settings(
+        &self,
+    ) -> Option<super::super::protocol::acp::antigravity::ResumeSettings> {
+        let policy = self
+            .0
+            .stopped_continuity
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .antigravity_policy()?;
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        Some(super::super::protocol::acp::antigravity::ResumeSettings {
+            policy,
+            model: state.selected_model.clone(),
+            reasoning: state.reasoning.clone(),
+        })
+    }
+    /// Whether the provider runs under permission rules of its own, which it
+    /// can be started with again, rather than under the account's.
+    pub(super) fn preserves_tool_rules(&self) -> bool {
+        self.0
+            .provider_policy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .antigravity_startup
+            .as_ref()
+            .is_some_and(|policy| policy.preserves_tool_rules())
     }
     /// When the latest turn and its delegated work finished, in daemon Unix
     /// milliseconds; absent while a turn runs or before the first one ends.

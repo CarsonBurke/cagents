@@ -812,7 +812,9 @@ pub(super) fn restore(
                 *upgrade_recovery = Some((session, hosted.clone()));
                 return Ok(ClientRequest::ChatAttach { session: hosted });
             }
-            if retry_explicit_start && session.launch.provider == crate::agent::Provider::Claude {
+            if retry_explicit_start
+                && crate::chat::supports_retained_json_lines(session.launch.provider)
+            {
                 // A lost successful reply attaches the existing owner. A
                 // genuinely failed named initialization may instead retain an
                 // exact unfinished Close; only normal authenticated resume
@@ -949,10 +951,8 @@ pub(super) fn restore(
             "The daemon isn't running this conversation any more, so there was nothing to rejoin, and nothing was started. Its saved conversation is kept; Reconnect continues it.",
         )));
     }
-    if session.native_continuity.is_retained_actor()
-        && session.launch.provider == crate::agent::Provider::Claude
-    {
-        return resume_retained_claude(
+    if session.native_continuity.is_retained_actor() {
+        return resume_retained(
             stream,
             codec,
             attach_request,
@@ -1176,7 +1176,7 @@ pub(super) fn prepare_resume_request(
 /// never reuses the predecessor's census or resubmits its work. When the card
 /// never learned its conversation ID, the daemon uses the confirmed history
 /// or starts a conversation in place if the actor confirmed none.
-pub(super) fn resume_retained_claude(
+pub(super) fn resume_retained(
     stream: &mut UnixStream,
     codec: &mut FrameCodec,
     attach_request: &mut u64,
@@ -1189,8 +1189,8 @@ pub(super) fn resume_retained_claude(
     capabilities: Capabilities,
 ) -> Result<ClientRequest, StartFailure> {
     // An unnamed card also goes to the daemon: only its retirement evidence
-    // proves which conversation, if any, the ended actor confirmed. Claude can
-    // write a transcript before it reports the conversation ID, so the card
+    // proves which conversation, if any, the ended actor confirmed. A provider
+    // can write a transcript before it reports the conversation ID, so the card
     // never infers a draft from the missing ID itself.
     let mut request = |request| startup_request(stream, codec, attach_request, proof, request);
     let prepared = match request(prepare_resume_request(session.clone(), origin, true)) {

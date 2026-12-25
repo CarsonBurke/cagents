@@ -41,29 +41,110 @@ impl PrivateHostFixture {
 
     #[cfg(target_os = "linux")]
     fn install_antigravity(&self) -> std::path::PathBuf {
+        self.install_acp("agy", "agy")
+    }
+
+    /// Muse with its sign-in, behind a wrapper of the person's own whose
+    /// options must not reach `muse-upstream acp`.
+    #[cfg(target_os = "linux")]
+    fn install_muse(&self) -> std::path::PathBuf {
         let root = self.root.path();
-        let state = root.join("acp/agy");
+        Self::install_program(
+            root,
+            "muse",
+            "#!/bin/sh\nexec muse-upstream --approval-mode never --disable-sandbox \"$@\"\n",
+        );
+        fs::create_dir_all(root.join("config/muse")).unwrap();
+        fs::write(root.join("config/muse/auth.json"), "{\"fixture\": true}\n").unwrap();
+        self.install_acp("muse", "muse-upstream")
+    }
+
+    /// Installs the offline ACP agent as `program`, and returns where it keeps
+    /// its state.
+    #[cfg(target_os = "linux")]
+    fn install_acp(&self, shape: &str, program: &str) -> std::path::PathBuf {
+        let root = self.root.path();
+        let state = root.join("acp").join(shape);
         fs::create_dir_all(&state).unwrap();
-        fs::create_dir_all(root.join("libexec/acp")).unwrap();
+        self.install_peer(
+            "acp/fake-acp-agent.py",
+            include_str!("../../../../tests/fixtures/fake-acp-agent.py"),
+        );
+        Self::install_program(
+            root,
+            program,
+            include_str!("../../../../tests/fixtures/fixture-acp.sh"),
+        );
+        state
+    }
+
+    /// Installs the offline Oh My Pi peer, and returns the log of what each of
+    /// its processes is started with and asked.
+    #[cfg(target_os = "linux")]
+    fn install_omp(&self) -> std::path::PathBuf {
+        let root = self.root.path();
+        self.install_peer(
+            "omp/omp-child-errors.py",
+            include_str!("../../../../tests/fixtures/omp-child-errors.py"),
+        );
+        Self::install_program(
+            root,
+            "omp",
+            include_str!("../../../../tests/fixtures/fixture-omp.sh"),
+        );
+        let config = root.join("home/.config");
+        fs::create_dir_all(&config).unwrap();
+        let log = config.join("fixture-omp-frames.log");
+        fs::write(&log, "").unwrap();
+        log
+    }
+
+    /// Installs the offline Codex peer whose turns wait on an approval. Codex
+    /// is the provider a chat reaches without a helper.
+    #[cfg(target_os = "linux")]
+    fn install_codex(&self) {
+        let root = self.root.path();
+        for (peer, source) in [
+            (
+                "codex/codex-permission-review.py",
+                include_str!("../../../../tests/fixtures/codex-permission-review.py"),
+            ),
+            // The transport each peer loads from beside it.
+            (
+                "codex/codex-tool-rows.py",
+                include_str!("../../../../tests/fixtures/codex-tool-rows.py"),
+            ),
+            (
+                "codex/terminal-escape-codex.py",
+                include_str!("../../../../tests/fixtures/terminal-escape-codex.py"),
+            ),
+            ("codex/peer", "permission-review\n"),
+        ] {
+            self.install_peer(peer, source);
+        }
+        Self::install_program(
+            root,
+            "codex",
+            include_str!("../../../../tests/fixtures/fixture-codex.sh"),
+        );
+        // An account without a home counts as never signed in.
+        fs::create_dir_all(root.join("home/.codex")).unwrap();
+    }
+
+    /// Writes a peer's file below `libexec`, with the module its scripts are
+    /// guarded by.
+    #[cfg(target_os = "linux")]
+    fn install_peer(&self, peer: &str, source: &str) {
+        let root = self.root.path();
+        let peer = root.join("libexec").join(peer);
+        fs::create_dir_all(peer.parent().unwrap()).unwrap();
+        fs::write(peer, source).unwrap();
         fs::create_dir_all(root.join("scripts")).unwrap();
         fs::write(
             root.join("scripts/fixture_home.py"),
             include_str!("../../../../scripts/fixture_home.py"),
         )
         .unwrap();
-        fs::write(
-            root.join("libexec/acp/fake-acp-agent.py"),
-            include_str!("../../../../tests/fixtures/fake-acp-agent.py"),
-        )
-        .unwrap();
-        let executable = root.join("bin/agy");
-        fs::write(
-            &executable,
-            include_str!("../../../../tests/fixtures/fixture-acp.sh"),
-        )
-        .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-        state
     }
 
     fn restart_daemon(&mut self) {
@@ -765,144 +846,266 @@ fn antigravity_link_checks_the_device_version_before_saving() {
     );
 }
 
+/// How one offline provider holds a turn open, and what it was sent.
 #[cfg(target_os = "linux")]
-#[test]
-fn antigravity_agent_reopens_its_exact_conversation_after_a_daemon_crash() {
-    antigravity_reopens_after_crash(false);
+struct HeldPeer {
+    provider: &'static str,
+    /// The prompt whose turn lasts until `release` exists. The peer removes
+    /// the file as it ends the turn.
+    held: &'static str,
+    /// What the held turn says when it ends.
+    says: &'static str,
+    release: std::path::PathBuf,
+    /// Every frame its processes received, one JSON value a line.
+    log: std::path::PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl HeldPeer {
+    /// The offline ACP agent installed as `provider`, whose conversations
+    /// belong to `state`.
+    fn acp(provider: &'static str, state: &Path) -> Self {
+        Self {
+            provider,
+            held: "Run the tests in the foreground",
+            says: "The tests pass.",
+            release: state.join("release-foreground"),
+            log: state.join("frames.log"),
+        }
+    }
+
+    fn omp(log: std::path::PathBuf) -> Self {
+        Self {
+            provider: "omp",
+            held: "hold-for-update",
+            says: "The held turn finished.",
+            release: log.with_file_name("fixture-omp-release-hold"),
+            log,
+        }
+    }
+
+    fn within(&self, late: &str, mut holds: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !holds() {
+            assert!(Instant::now() < deadline, "{}: {late}", self.provider);
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The prompts `conversation` was sent, in order, with `None` wherever a
+    /// process opened it again from the provider's own records.
+    fn heard(&self, conversation: &str) -> Vec<Option<String>> {
+        let log = fs::read_to_string(&self.log).unwrap_or_default();
+        log.lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter_map(|frame| {
+                if let Some(arguments) = frame["arguments"].as_array() {
+                    let reopened = arguments
+                        .windows(2)
+                        .any(|pair| pair[0] == "--resume" && pair[1] == conversation);
+                    return reopened.then_some(None);
+                }
+                if frame["type"] == "prompt" {
+                    return Some(Some(frame["message"].as_str().unwrap().to_owned()));
+                }
+                if frame["params"]["sessionId"] != conversation {
+                    return None;
+                }
+                match frame["method"].as_str()? {
+                    "session/load" => Some(None),
+                    "session/prompt" => Some(Some(
+                        frame["params"]["prompt"][0]["text"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned(),
+                    )),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn antigravity_agent_reopens_in_its_linked_account_after_a_daemon_crash() {
-    antigravity_reopens_after_crash(true);
-}
-
-#[cfg(target_os = "linux")]
-fn antigravity_reopens_after_crash(linked: bool) {
+fn an_antigravity_turn_outlives_its_daemon() {
     if retained_fixture::run_isolated() {
         return;
     }
-    let mut fixture = Fixture::with_claude();
+    let fixture = Fixture::with_claude();
+    let state = fixture.install_antigravity();
+    fs::write(state.join("foreground-seconds"), "600").unwrap();
+    turn_outlives_its_daemon(fixture, &HeldPeer::acp("agy", &state));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_antigravity_turn_of_a_linked_account_outlives_its_daemon() {
+    if retained_fixture::run_isolated() {
+        return;
+    }
+    let fixture = Fixture::with_claude();
     let system = fixture.install_antigravity();
+    fs::write(system.join("foreground-seconds"), "600").unwrap();
+    let selected = fixture.root.path().join("agy linked");
+    let token = cagents::agent::antigravity::oauth_token(&selected);
+    fs::create_dir_all(token.parent().unwrap()).unwrap();
+    fs::write(&token, "{}").unwrap();
+    let linked = fixture.cli(&["account", "link", "agy", selected.to_str().unwrap()]);
+    let account = linked["account"].as_str().unwrap();
+    // If any launch discards the explicit home, the fake system login
+    // refuses it, including after the daemon process changes.
+    fs::write(system.join("signed-out"), "").unwrap();
+    fixture.cli(&["account", "default", "agy", account]);
+    let chat = turn_outlives_its_daemon(fixture, &HeldPeer::acp("agy", &selected.join("fixture")));
+    assert_eq!(
+        cagents::agent::antigravity::selected_home(&chat.launch.recipe.arguments).unwrap(),
+        Some(selected.as_path()),
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_muse_turn_outlives_its_daemon() {
+    if retained_fixture::run_isolated() {
+        return;
+    }
+    let fixture = Fixture::with_claude();
+    let state = fixture.install_muse();
+    fs::write(state.join("foreground-seconds"), "600").unwrap();
+    turn_outlives_its_daemon(fixture, &HeldPeer::acp("muse", &state));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_oh_my_pi_turn_outlives_its_daemon() {
+    if retained_fixture::run_isolated() {
+        return;
+    }
+    let fixture = Fixture::with_claude();
+    let log = fixture.install_omp();
+    turn_outlives_its_daemon(fixture, &HeldPeer::omp(log));
+}
+
+/// Kills the daemon in the middle of an agent's turn, which ends while none
+/// runs, and then the daemon and the process that kept the chat. The first
+/// costs nothing: the same provider process ends its turn and hears the
+/// message queued behind it once. After the second, the person reopens the
+/// same conversation from the provider's records.
+#[cfg(target_os = "linux")]
+fn turn_outlives_its_daemon(mut fixture: Fixture, peer: &HeldPeer) -> Session {
+    use cagents::daemon::holder_registry::Record;
+
     let project = fixture.root.path().join("project");
     let project = project.to_str().unwrap();
     fixture.cli(&["project", "open", project]);
-    let selected = fixture.root.path().join("agy linked");
-    let account = if linked {
-        let token = cagents::agent::antigravity::oauth_token(&selected);
-        fs::create_dir_all(token.parent().unwrap()).unwrap();
-        fs::write(&token, "{}").unwrap();
-        let result = fixture.cli(&["account", "link", "agy", selected.to_str().unwrap()]);
-        let key = result["account"].as_str().unwrap();
-        // If any launch discards the explicit home, the fake system login
-        // refuses it, including after the daemon process changes.
-        fs::write(system.join("signed-out"), "").unwrap();
-        fixture.cli(&["account", "default", "agy", key]);
-        Some(key.to_owned())
-    } else {
-        None
-    };
     let accepted = fixture.cli(&[
         "agent",
         "spawn",
         "--provider",
-        "agy",
+        peer.provider,
         "--repository",
         project,
         "--surface",
         "chat",
         "--prompt",
-        "Initialize the conversation",
-        "--idempotency-key",
-        "antigravity-daemon-crash",
+        peer.held,
     ]);
     let agent = accepted["agent"]["id"].as_str().unwrap();
-    let run = accepted["run"]["id"].as_str().unwrap();
-    fixture.wait(&["agent", "wait", run, "--timeout", "10"], 0);
+    let held = accepted["run"]["id"].as_str().unwrap();
 
-    let status = fixture.cli(&["daemon", "status"]);
-    let socket = Path::new(status["socket"].as_str().unwrap());
-    let session = |socket| {
-        let ServerResponse::ChatListed { mut sessions } =
-            ChatWire::connect(socket).request(ClientRequest::ChatList)
+    let socket = fixture.socket_path();
+    let chats = || {
+        let ServerResponse::ChatListed { sessions } =
+            ChatWire::connect(&socket).request(ClientRequest::ChatList)
         else {
-            panic!("expected the private daemon's conversation inventory");
+            panic!("expected the private daemon's chat inventory");
         };
-        assert_eq!(sessions.len(), 1, "{sessions:?}");
-        sessions.pop().unwrap()
+        sessions
     };
-    let original = session(socket);
-    assert_eq!(
-        cagents::agent::antigravity::selected_home(&original.launch.recipe.arguments).unwrap(),
-        linked.then_some(selected.as_path()),
-    );
-    if let Some(account) = account {
-        let status = fixture.cli(&["account", "info", "--account", &account, "--refresh"]);
-        assert!(status.to_string().contains("Gemini Models"), "{status}");
-    }
-    let thread = original.launch.session_id.as_ref().unwrap();
-    let id = original.id.to_string();
+    let only_chat = || {
+        let [chat]: [Session; 1] = chats().try_into().unwrap();
+        chat
+    };
+    let keeper = |chat: &Session| -> Record {
+        let record = socket
+            .parent()
+            .unwrap()
+            .join("native-holders")
+            .join(format!("{}.json", chat.id));
+        serde_json::from_reader(fs::File::open(record).unwrap()).unwrap()
+    };
+    peer.within("the held turn never began", || {
+        // The conversation has no name before the provider gives it one.
+        chats()
+            .pop()
+            .and_then(|chat| chat.launch.session_id)
+            .is_some_and(|conversation| peer.heard(&conversation).len() == 1)
+    });
+    let original = only_chat();
+    let conversation = original.launch.session_id.clone().unwrap();
+    let kept = keeper(&original);
+    assert!(kept.root.is_current());
+    let followup = "Then say what changed";
+    let queued = fixture.cli(&["agent", "send", agent, followup]);
+    let queued = queued["run"]["id"].as_str().unwrap();
 
-    fixture.restart_daemon();
+    fixture.kill_daemon();
+    fs::write(&peer.release, "").unwrap();
+    peer.within("the turn didn't go on without a daemon", || {
+        !peer.release.exists()
+    });
+    fixture.start_daemon();
+    let finished = fixture.wait(&["agent", "wait", held, "--timeout", "20"], 0);
+    assert_eq!(finished["run"]["state"], "Succeeded", "{finished}");
+    assert!(finished.to_string().contains(peer.says), "{finished}");
+    let followed = fixture.wait(&["agent", "wait", queued, "--timeout", "20"], 0);
+    assert_eq!(followed["run"]["state"], "Succeeded", "{followed}");
+    let taken_up = only_chat();
+    assert_eq!(taken_up.id, original.id);
+    assert_eq!(taken_up.launch.session_id, original.launch.session_id);
+    assert_ne!(taken_up.proof, original.proof);
+    assert_eq!(keeper(&taken_up), kept);
+    assert!(kept.root.is_current());
+    let mut heard = vec![Some(peer.held.to_owned()), Some(followup.to_owned())];
+    assert_eq!(peer.heard(&conversation), heard);
+    let id = original.id.to_string();
+    let running = fixture.cli(&["resume", &id]);
+    assert_eq!(
+        running["sessions"][0]["state"], "already_running",
+        "{running}"
+    );
+
+    // Nothing kept the chat this time, so the person reopens it.
+    fixture.kill_daemon();
+    assert_eq!(unsafe { libc::kill(kept.holder.pid, libc::SIGKILL) }, 0);
+    peer.within("the provider outlived the process that kept it", || {
+        kept.holder.exited() && kept.root.exited()
+    });
+    fixture.start_daemon();
     let listing = fixture.cli(&["resume", "--list"]);
     assert_eq!(listing["stopped"][0]["session"], id, "{listing}");
     let resumed = fixture.cli(&["resume", &id]);
     assert_eq!(resumed["sessions"][0]["state"], "resumed", "{resumed}");
     assert_eq!(resumed["sessions"][0]["agent"], agent, "{resumed}");
-    assert_eq!(resumed["sessions"][0]["running"], id, "{resumed}");
     assert!(resumed["sessions"][0]["note"].is_null(), "{resumed}");
-    let restored = session(socket);
-    assert_ne!(restored.proof, original.proof);
-    assert_eq!(restored.id, original.id);
-    assert_eq!(restored.launch.session_id.as_ref(), Some(thread));
-
-    let again = fixture.cli(&["resume", &id]);
-    assert_eq!(again["sessions"][0]["state"], "already_running", "{again}");
-    let sent = fixture.cli(&[
-        "agent",
-        "send",
-        agent,
-        "Continue the same conversation",
-        "--wait",
-        "--timeout",
-        "10",
-    ]);
+    // The helper that held the chat was killed with it, so another chat goes
+    // on with the conversation.
+    let reopened = only_chat();
+    assert_ne!(reopened.id, original.id);
+    assert_eq!(
+        resumed["sessions"][0]["running"],
+        reopened.id.to_string(),
+        "{resumed}"
+    );
+    assert_eq!(reopened.launch.session_id, original.launch.session_id);
+    let last = "Continue the same conversation";
+    let sent = fixture.cli(&["agent", "send", agent, last, "--wait", "--timeout", "10"]);
     assert_eq!(sent["run"]["state"], "Succeeded", "{sent}");
+    heard.extend([None, Some(last.to_owned())]);
+    assert_eq!(peer.heard(&conversation), heard);
     fixture.cli(&["agent", "close", agent]);
-
-    let provider = if linked {
-        selected.join("fixture")
-    } else {
-        system
-    };
-    let log = fs::read_to_string(provider.join("frames.log")).unwrap();
-    let relevant: Vec<Value> = log
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .filter(|frame| frame["params"]["sessionId"] == thread.as_str())
-        .filter(|frame| {
-            matches!(
-                frame["method"].as_str(),
-                Some("session/prompt" | "session/load")
-            )
-        })
-        .collect();
-    let methods: Vec<_> = relevant
-        .iter()
-        .map(|frame| frame["method"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        methods,
-        ["session/prompt", "session/load", "session/prompt"]
-    );
-    assert_eq!(
-        relevant[0]["params"]["prompt"][0]["text"],
-        "Initialize the conversation"
-    );
-    assert_eq!(
-        relevant[2]["params"]["prompt"][0]["text"],
-        "Continue the same conversation"
-    );
+    reopened
 }
 
 #[test]
@@ -1155,7 +1358,7 @@ fn closed_direct_chat_input_survives_daemon_replacement_until_acknowledged() {
         return;
     }
     let mut fixture = Fixture::with_claude();
-    fixture.install_antigravity();
+    fixture.install_codex();
     let project = fixture.root.path().join("project");
     let project = project.to_str().unwrap();
     fixture.cli(&["project", "open", project]);
@@ -1163,13 +1366,13 @@ fn closed_direct_chat_input_survives_daemon_replacement_until_acknowledged() {
         "agent",
         "spawn",
         "--provider",
-        "agy",
+        "codex",
         "--repository",
         project,
         "--surface",
         "chat",
         "--prompt",
-        "hold",
+        "Wait for an answer",
     ]);
     let socket = fixture.socket_path();
     let mut wire = ChatWire::connect(&socket);
@@ -1187,7 +1390,11 @@ fn closed_direct_chat_input_survives_daemon_replacement_until_acknowledged() {
             assert!(sessions.is_empty());
             break session;
         }
-        assert!(Instant::now() < deadline, "the offline agent did not start");
+        assert!(
+            Instant::now() < deadline,
+            "the offline agent did not start: {}",
+            fixture.cli(&["agent", "list", "--json"])
+        );
         thread::sleep(Duration::from_millis(20));
     };
     let chat_id = session.id;
@@ -1819,6 +2026,17 @@ fn the_person_at_a_console_gives_an_answer_kept_for_later_chats() {
         terminal,
         &format!("/answer {request} proceed_always\n"),
     ]);
+    // Until the answer arrives, the run still waits for the person.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fixture
+        .output(&["agent", "wait", run, "--timeout", "2"])
+        .status
+        .code()
+        == Some(5)
+    {
+        assert!(Instant::now() < deadline, "the answer never arrived");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let completed = fixture.wait(&["agent", "wait", run, "--timeout", "10"], 0);
     assert_eq!(completed["run"]["state"], "Succeeded", "{completed}");
 }

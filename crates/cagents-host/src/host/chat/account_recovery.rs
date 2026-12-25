@@ -954,6 +954,11 @@ pub(in crate::host) fn reopened_unnamed_login(
     stopped_login::reopened_unnamed(&host.lock().unwrap_or_else(|p| p.into_inner()), id)
 }
 
+/// Whether [`reopened_unnamed_login`] can still find this chat.
+pub(in crate::host) fn may_be_named(host: &SharedHost, id: TerminalId) -> bool {
+    stopped_login::may_be_named(&host.lock().unwrap_or_else(|p| p.into_inner()), id)
+}
+
 /// Park only when a normal Codex resume can rebuild the same physical home
 /// from the saved recipe and daemon environment, without per-start overrides.
 pub(super) fn require_reproducible_codex_account(
