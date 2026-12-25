@@ -1194,7 +1194,10 @@ lookup for a checked-out branch whose pull request someone else opened. While
 a board is being read, listings refresh every 30 seconds; otherwise every 10
 minutes, enough to keep merges and pins current. Failures back off, and a
 project without a GitHub remote is asked again hourly. `--fresh` reuses a scan
-or listing from the last five seconds.
+or listing from the last five seconds. It, and a merge made in cagents, also ask
+sooner about checked-out branches with someone else's pull request or none: one
+batch of up to 50, leaving out those whose pull request merged at the commit
+checked out.
 
 Before, a project past the budget re-read every worktree's status every
 120 s and a covered one every 10 minutes, and the publisher reassembled a

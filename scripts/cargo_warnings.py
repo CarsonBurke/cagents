@@ -37,10 +37,12 @@ class WorkspaceUnreadable(ValueError):
     pass
 
 
-def workspace_packages(checkout):
+def workspace_packages(checkout, vendored=False):
     """Names of the packages in the workspace at `checkout`: its `[workspace]
-    members` and its root package. Raises WorkspaceUnreadable when the
-    manifests cannot be read; Cargo then reports the problem itself."""
+    members` and its root package. A member under `vendor/`, there so a lane can
+    run its tests, is still vendored and counts only with `vendored`. Raises
+    WorkspaceUnreadable when the manifests cannot be read; Cargo then reports
+    the problem itself."""
     checkout = Path(checkout)
     try:
         manifest = tomllib.loads((checkout / "Cargo.toml").read_text())
@@ -48,6 +50,8 @@ def workspace_packages(checkout):
         for member in manifest.get("workspace", {}).get("members", ["."]):
             for directory in glob.glob(member, root_dir=checkout):
                 member_manifest = checkout / directory / "Cargo.toml"
+                if Path(directory).parts[:1] == ("vendor",) and not vendored:
+                    continue
                 if member_manifest.exists():
                     names.add(tomllib.loads(member_manifest.read_text())["package"]["name"])
         if "package" in manifest:
