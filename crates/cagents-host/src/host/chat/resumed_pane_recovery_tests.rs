@@ -166,9 +166,13 @@ impl RecoveryFixture {
     }
 
     fn restart(&self, label: &str) -> (SharedHost, HostSessionProof) {
+        self.restart_in_boot(label, "boot")
+    }
+
+    fn restart_in_boot(&self, label: &str, boot: &str) -> (SharedHost, HostSessionProof) {
         let proof = HostSessionProof {
             host_session_id: HostSessionId::new(label),
-            boot_id: BootId::new("boot"),
+            boot_id: BootId::new(boot),
             host_incarnation: HostIncarnation::new(label),
         };
         let mut state = HostState::new(proof.clone());
@@ -333,8 +337,9 @@ fn restart_with_live_confirmed_successor_adopts_plain_chat_pane() {
 
     attach_and_close(&host, &recovered);
     // Resume (S2 -> S3), New Chat, and Close all succeed on the repaired pane.
+    let (rebooted_host, _) = fixture.restart_in_boot("after-reboot", "next-boot");
     let ServerResponse::ChatResumePrepared { session: next } = process(
-        &host,
+        &rebooted_host,
         1,
         ClientRequest::ChatPrepareResume { source: recovered },
     )
@@ -342,7 +347,7 @@ fn restart_with_live_confirmed_successor_adopts_plain_chat_pane() {
         panic!("expected next resume");
     };
     let ServerResponse::ChatAttached { session: next, .. } = process(
-        &host,
+        &rebooted_host,
         1,
         ClientRequest::ChatStart {
             session: next,
@@ -355,15 +360,25 @@ fn restart_with_live_confirmed_successor_adopts_plain_chat_pane() {
         panic!("expected next start");
     };
     assert_eq!(
-        fixture.model(&host).views[0].panes[0].kind,
+        fixture.model(&rebooted_host).views[0].panes[0].kind,
         CardKind::Chat(next.clone())
     );
-    process(&host, 1, ClientRequest::ChatClose { chat_id: next.id }).unwrap();
+    process(
+        &rebooted_host,
+        1,
+        ClientRequest::ChatClose { chat_id: next.id },
+    )
+    .unwrap();
 
     let fresh = next.fresh_start().unwrap();
-    crate::host::workspace::edit(&host, 1, fixture.update_edit(&host, &next, &fresh)).unwrap();
-    crate::host::workspace::edit(&host, 1, fixture.remove_edit(&host)).unwrap();
-    assert!(fixture.model(&host).views[0].panes.is_empty());
+    crate::host::workspace::edit(
+        &rebooted_host,
+        1,
+        fixture.update_edit(&rebooted_host, &next, &fresh),
+    )
+    .unwrap();
+    crate::host::workspace::edit(&rebooted_host, 1, fixture.remove_edit(&rebooted_host)).unwrap();
+    assert!(fixture.model(&rebooted_host).views[0].panes.is_empty());
 }
 
 #[test]

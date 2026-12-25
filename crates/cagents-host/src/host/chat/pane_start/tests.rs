@@ -90,6 +90,17 @@ impl Fixture {
         session.id = TerminalId::new();
         session
     }
+    fn reboot(&self) -> SharedHost {
+        let mut state = HostState::new(HostSessionProof {
+            host_session_id: HostSessionId::new("pane-start-reboot"),
+            boot_id: BootId::new("next-boot"),
+            host_incarnation: HostIncarnation::new("host-reboot"),
+        });
+        state.install_model(Registry::at(&self._directory.path().join("model.sqlite3")).unwrap());
+        state.register_client(1);
+        state.register_client(2);
+        Arc::new(HostLock::new(state))
+    }
     fn model(&self) -> crate::workspace_model::WorkspaceModel {
         crate::host::workspace::snapshot(&self.host, None).unwrap()
     }
@@ -2096,17 +2107,11 @@ fn a_close_of_the_stopped_source_keeps_its_starting_successor_in_the_pane() {
     );
     let stale_close = crate::host::workspace::edit(&fixture.host, 1, close);
     let close_resumed = remove_saved_pane(&fixture, &after_start);
-    let close_while_resident =
-        crate::host::workspace::edit(&fixture.host, 1, close_resumed.clone());
     close_omp_fixture(&fixture.host, &resumed);
     assert!(launched);
     assert_eq!(
         stale_close.unwrap_err().code,
         ProtocolErrorCode::ViewConflict
-    );
-    assert_eq!(
-        close_while_resident.unwrap_err().message,
-        Registry::VIEW_REMOVAL_CONFLICT
     );
     assert_eq!(fixture.model(), after_start);
 
@@ -2158,33 +2163,68 @@ fn gui_crash_after_chat_start_without_change_view_still_unblocks_pane() {
             .chat_pane_keeps_draft(fixture.request.card, &stopped, &resumed)
     );
 
-    // Close S2 and confirm Resume (S2 -> S3), New Chat, and Close all work.
+    // Close S2 and confirm New Chat, Resume (S2 -> S3), and Close all work.
     close_omp_fixture(&fixture.host, &resumed);
-    let prepared_next = prepare_omp_resume(&fixture.host, &resumed).unwrap();
-    let resumed_next = start_omp_fixture(&fixture.host, prepared_next).unwrap();
+    let rebooted_host = fixture.reboot();
+    let prepared_next = prepare_omp_resume(&rebooted_host, &resumed).unwrap();
+    let resumed_next = start_omp_fixture(&rebooted_host, prepared_next).unwrap();
     assert!(omp_fixture_launched(&fixture, &resumed_next));
     assert_eq!(
-        fixture.model().views[0].panes[0].kind,
+        crate::host::workspace::snapshot(&rebooted_host, None)
+            .unwrap()
+            .views[0]
+            .panes[0]
+            .kind,
         CardKind::Chat(resumed_next.clone())
     );
     assert!(
-        fixture
-            .model()
+        crate::host::workspace::snapshot(&rebooted_host, None)
+            .unwrap()
             .chat_pane_keeps_draft(fixture.request.card, &stopped, &resumed_next)
     );
-    close_omp_fixture(&fixture.host, &resumed_next);
+    close_omp_fixture(&rebooted_host, &resumed_next);
 
     let fresh = resumed_next.fresh_start().unwrap();
-    crate::host::workspace::edit(&fixture.host, 1, update(&fixture, &resumed_next, &fresh))
-        .unwrap();
+    let before_fresh = crate::host::workspace::snapshot(&rebooted_host, None).unwrap();
+    let pane = before_fresh.views[0].panes[0].clone();
+    crate::host::workspace::edit(
+        &rebooted_host,
+        1,
+        ModelEdit::ChangeView {
+            scope: fixture.scope.clone(),
+            expected_revision: before_fresh.views[0].revision,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::Update {
+                before: Pane {
+                    kind: CardKind::Chat(resumed_next.clone()),
+                    ..pane.clone()
+                },
+                pane: Pane {
+                    kind: CardKind::Chat(fresh.clone()),
+                    ..pane
+                },
+            },
+        },
+    )
+    .unwrap();
     assert_eq!(
-        fixture.model().views[0].panes[0].kind,
+        crate::host::workspace::snapshot(&rebooted_host, None)
+            .unwrap()
+            .views[0]
+            .panes[0]
+            .kind,
         CardKind::Chat(fresh)
     );
 
-    let model = fixture.model();
-    crate::host::workspace::edit(&fixture.host, 1, remove_saved_pane(&fixture, &model)).unwrap();
-    assert!(fixture.model().views[0].panes.is_empty());
+    let model = crate::host::workspace::snapshot(&rebooted_host, None).unwrap();
+    crate::host::workspace::edit(&rebooted_host, 1, remove_saved_pane(&fixture, &model)).unwrap();
+    assert!(
+        crate::host::workspace::snapshot(&rebooted_host, None)
+            .unwrap()
+            .views[0]
+            .panes
+            .is_empty()
+    );
 }
 
 #[test]

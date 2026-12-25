@@ -962,8 +962,10 @@ mod tests {
 
         // 2. Unstarted Fresh draft guard: never overwrite a fresh draft.
         {
-            let (_dir, mut registry, _card, scope, stopped) =
-                plain_chat_fixture(crate::agent::Provider::Claude, Some("fresh-thread"));
+            let (_dir, mut registry, _card, scope, stopped) = plain_chat_fixture(
+                crate::agent::Provider::Claude,
+                Some("11111111-1111-4111-8111-111111111111"),
+            );
             let started_id = TerminalId::new();
             registry
                 .prepare_chat_successor(started_id, &stopped, None, |_| false)

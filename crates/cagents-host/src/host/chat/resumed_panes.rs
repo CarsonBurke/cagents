@@ -14,11 +14,11 @@ struct SettlingGuard {
 impl SettlingGuard {
     fn acquire(id: TerminalId, instance: uuid::Uuid) -> Option<Self> {
         let key = (id, instance);
-        IN_FLIGHT_SETTLERS
+        let inserted = IN_FLIGHT_SETTLERS
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(key)
-            .then_some(Self { key })
+            .insert(key);
+        inserted.then(|| Self { key })
     }
 }
 
@@ -355,6 +355,6 @@ fn retire_if_still_pending(host: &SharedHost, id: TerminalId, target: CloseTarge
         return;
     }
     if let Err(error) = close_captured(host, target) {
-        tracing::warn!(chat = %id, %error, "{context}");
+        tracing::warn!(chat = %id, ?error, "{context}");
     }
 }

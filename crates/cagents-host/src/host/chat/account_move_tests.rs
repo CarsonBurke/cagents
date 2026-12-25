@@ -1444,7 +1444,7 @@ fn windows_keep_what_is_typed_through_an_account_change() {
         let watcher = {
             let mut state = chat.host.lock().unwrap();
             let queue = state.register_client(2);
-            state.watch_model(2).unwrap();
+            state.watchers_state.subscribe_model(2);
             queue
         };
         let (response, _) = chat.run(|_| {});
