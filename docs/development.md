@@ -1217,20 +1217,41 @@ tell nobody when they fail. For each of the Rust, Rust compile, Script contracts
 Script contracts, more, Mobile app and Deploy website to GitHub Pages workflows whose
 newest finished run failed, it keeps an issue titled **Main GitHub sentinel:
 WORKFLOW failed**, with a link to the run, the commits since the last run that
-passed, the jobs and steps that failed, and their failed tests or errors. A later
+passed, the jobs and steps that failed, and their failed tests or errors. Under
+`Likely (changed a file or test named below):` come first up to five of those
+commits that changed a file the compiler names or a line with a failed test's
+name, counted for each lane from the last commit that lane passed at. The issues on fw16's own checks
+and tests have them too. There are none when no commit did, as when a change
+elsewhere broke the test. Editing an issue notifies nobody, so an error or a
+failed test that turns up while the issue is open also gets one comment, with
+the commits likely to have caused it. A failure the issue has had before gets
+none unless its lane has passed on a later commit since, whichever run, lane or line it is in now; nor does one in a log without a
+verdict, unless it is a Python test. For
+Rust and Rust compile, whose lanes end up to half an hour apart, it does so once
+the first job fails, says that the run hasn't finished, and updates the issue as
+more jobs fail and when the run ends. What a run says before its end clears no
+lane and closes no issue. A later
 run that passes closes it; a cancelled or replaced run changes nothing, and
 neither does a push that a workflow doesn't run for, such as one that leaves the
 website alone. It reads at the start of a tick and while a lane or a
 release's tests run, at most once
-in five minutes, with one conditional request that covers every workflow and one
-more for a failed run's jobs and each failed job's log. When GitHub limits
+in two minutes, with one conditional request that covers every workflow and one
+more for a failed run's jobs and each failed job's log. While a Rust or Rust
+compile run goes on, it also reads its jobs, as conditionally and as often, and
+the log of each that failed once. When GitHub limits
 requests, it waits as long as the answer says. What it last read is in
 `github-runs.json` in the state directory. See `scripts/github_runs.py`. The
 Rust workflow's issue lists each lane whose code failed, and `scripts/land-pr`
 [holds landings into those](#landing-a-pull-request). A lane stopped by
 something else, such as a full disk or a step that ran out of time before any
 test had failed, is named only in what the run said. It holds no landing unless
-its code had failed before: a lane that failed holds them until it passes.
+its code had failed before: a lane that failed holds them until it passes. Where
+the run the issue names hasn't judged a lane, the list has the commit the lane
+failed at, and a fix that landed after that commit counts. A lane whose tests
+did not compile says so. One that failed only for warnings is listed as
+`warnings only` and holds no landing, though the issue stays open until it
+passes; warnings in the code as it ships do hold them, as `Rust compile` can't
+tell those from an error without a file.
 
 When GitHub has said nothing for four hours, the sentinel opens **Main GitHub
 sentinel: no word on main**: either its runs could not be read, or no Rust run
@@ -3458,14 +3479,18 @@ Otherwise `scripts/gh-test-sentinel` reads them all through the same shared
 cache and REST cooldown as `scripts/gh-pr-status`. Every local caller shares
 one read of each per two minutes, after a search that finds its number
 once. If a touched lane is failing, the landing is refused (exit 5), naming the
-lanes, the failing commit and the issue. The lanes, not the issue's state,
+lanes, the failing commit and the issue, for every issue that holds it. The lanes, not the issue's state,
 decide, and the sentinel clears the list when every lane passes. Until
 that retest, a lane counts as fixed when a commit on `main` after the failing
-one, and in the PR's merge base, says it repairs the issue and
-touches that lane; the landing goes ahead with a note.
+one says it repairs the issue and touches that lane, whether or not the PR's
+branch has it; the landing goes ahead with a note. So does one that says `This
+reverts commit SHA` or `Reverts OWNER/REPO#N` of a commit the issue names as
+`Likely`; reverting another commit doesn't. A fix that was itself reverted since doesn't count. Where a lane of `Rust failed`
+only did not compile, what repairs `Rust compile failed` counts too: that run
+ends sooner, and the fix may land before the other issue opens.
 
 The landing also goes ahead when the PR description or one of its commits says,
-outside code, that it repairs the issue (`Repairs #3839`); a line
+outside code, that it repairs the issue (`Repairs #3839`) or reverts such a commit; a line
 only in the description is added to the squash message, so later landings see
 the fix. `--allow-red-main` lands a change that cannot make those failures
 worse. A sentinel that cannot be read, a report last read more than a day ago,

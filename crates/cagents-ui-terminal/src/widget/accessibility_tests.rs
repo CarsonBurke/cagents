@@ -900,3 +900,84 @@ fn a_drag_tells_the_program_which_button_is_held() {
         ]
     );
 }
+
+/// A program that selects or resizes by dragging gets the pointer's place along
+/// the nearest edge while it is outside, wherever it goes there, and a hover
+/// outside stays the app's.
+#[test]
+fn a_drag_out_of_the_grid_follows_the_pointer_along_its_edge() {
+    use cagents::terminal::MouseAction as Did;
+    let peer = Peer::new();
+    let renderer = renderer();
+    let mut widget = widget(
+        &peer,
+        "dragged-out-card",
+        ReviewInputBarrier::default(),
+        true,
+        false,
+    );
+    widget.snapshot_override = Some(Arc::new(RenderSnapshot {
+        generation: 1,
+        rows: 10,
+        columns: 40,
+        scroll: ScrollSnapshot {
+            mouse_tracking: true,
+            ..Default::default()
+        },
+        ..RenderSnapshot::empty()
+    }));
+    let geometry = widget.geometry(Rectangle::with_size(Size::new(640.0, 320.0)));
+    let inside = Point::new(60.0, 80.0);
+    let (column, row) = geometry.cell_at(Point::new(
+        inside.x - geometry.grid_bounds.x,
+        inside.y - geometry.grid_bounds.y,
+    ));
+    let (right, bottom) = (geometry.columns - 1, geometry.rows - 1);
+    let mut tree = Tree::new(&widget as &dyn Widget<Message, Theme, Renderer>);
+    let mut at = |event, position| {
+        dispatch_at(
+            &mut widget,
+            &mut tree,
+            &renderer,
+            Event::Mouse(event),
+            position,
+        );
+    };
+    let moved = |position| mouse::Event::CursorMoved { position };
+    at(mouse::Event::ButtonPressed(IcedMouseButton::Left), inside);
+    let below = Point::new(60.0, 4000.0);
+    at(moved(below), below);
+    let sideways = Point::new(4000.0, 4000.0);
+    at(moved(sideways), sideways);
+    let above = Point::new(-4000.0, -4000.0);
+    at(mouse::Event::ButtonReleased(IcedMouseButton::Left), above);
+    at(moved(below), below);
+
+    let sent: Vec<_> = peer
+        .fence()
+        .into_iter()
+        .filter_map(|request| match request {
+            ClientRequest::Mouse { input, .. } => {
+                assert!(input.x >= 0.0 && input.x < input.screen_width as f32);
+                assert!(input.y >= 0.0 && input.y < input.screen_height as f32);
+                Some((
+                    input.action,
+                    (
+                        (input.x / input.cell_width as f32) as u16,
+                        (input.y / input.cell_height as f32) as u16,
+                    ),
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            (Did::Press, (column, row)),
+            (Did::Motion, (column, bottom)),
+            (Did::Motion, (right, bottom)),
+            (Did::Release, (0, 0)),
+        ]
+    );
+}

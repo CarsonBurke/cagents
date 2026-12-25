@@ -97,12 +97,9 @@ impl Cagents {
 
     fn activate_focused_sidebar_row(&mut self, row: SelectionRow) -> Task<Message> {
         let activation = match Current::find(&self.sidebar_model, row) {
-            Some(Current::Project(project)) => Activation::project_heading(
-                project,
-                self.sidebar_state
-                    .worktree_display(project.id)
-                    .shows_checkouts(),
-            ),
+            Some(Current::Project(project)) => {
+                Activation::project_heading(project, self.sidebar_state.listed_under(project))
+            }
             Some(current) => Some(Activation::open(current)),
             None => None,
         };

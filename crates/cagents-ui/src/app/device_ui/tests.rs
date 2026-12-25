@@ -1522,7 +1522,7 @@ fn device_checkout_reads_verify_saved_paths_and_fall_back_to_the_key() {
 }
 
 #[test]
-fn picking_a_linked_checkout_does_not_replace_a_known_device_primary() {
+fn picking_a_linked_checkout_does_not_replace_a_known_primary() {
     use crate::device_service::{Navigation, NavigationWorktree};
     let external = Path::new("/device/external");
     let metadata = external.join(".git");
@@ -5357,7 +5357,7 @@ impl ListedProject {
             Vec::new(),
             Vec::new(),
         );
-        project.device_primary = Some(main.clone());
+        project.primary = Some(main.clone());
         project.worktrees = vec![SidebarWorktree::from_repository(
             &WorktreeRecord {
                 id: crate::repository::stable_worktree_id(&main),
