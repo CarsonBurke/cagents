@@ -1467,16 +1467,26 @@ fn a_running_turn_its_agent_takes_messages_into_has_them_steered_in() {
 }
 
 /// What cagents itself says is never put into a running turn, alone or with
-/// a message that is.
+/// a message that is, and holds back no message written after it.
 #[test]
 fn a_message_from_cagents_waits_for_the_turn_to_end() {
+    for older in [false, true] {
+        a_message_from_cagents_waits(older);
+    }
+}
+
+fn a_message_from_cagents_waits(older: bool) {
     let mut fixture = Delivering::new(&["First"]);
     let _chats = fixture.records_chats();
     let told = Message {
         id: MessageId::new(),
         from: Party::cagents(),
         body: "Pull request #7 conflicts with main".into(),
-        created_ms: fixture.messages[0].created_ms + 1,
+        created_ms: if older {
+            fixture.messages[0].created_ms - 1
+        } else {
+            fixture.messages[0].created_ms + 1
+        },
         ..fixture.messages[0].clone()
     };
     let registry = fixture.registry.clone();

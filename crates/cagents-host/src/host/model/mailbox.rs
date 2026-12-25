@@ -874,6 +874,8 @@ impl Registry {
         ))
     }
 
+    /// What cagents itself sent is in a line of its own: it can have to wait
+    /// for a turn to end that another's message may join.
     pub(crate) fn delivery_heads(
         &self,
         now: u64,
@@ -884,7 +886,9 @@ impl Registry {
                 "SELECT {COLUMNS}, exact_recipient FROM messages WHERE rowid IN (
                      SELECT message_rowid FROM (
                          SELECT m.rowid AS message_rowid, row_number() OVER (
-                             PARTITION BY m.recipient_lineage, m.exact_recipient, {RETURNED}
+                             PARTITION BY m.recipient_lineage, m.exact_recipient, {RETURNED},
+                                 m.sender_lineage IS NULL AND m.sender_session IS NULL
+                                     AND m.sender_title IS ?2
                              ORDER BY m.created_ms, m.rowid
                          ) AS position
                          FROM messages m INDEXED BY messages_pending
@@ -897,7 +901,7 @@ impl Registry {
             ))
             .map_err(|error| error.to_string())?;
         let messages = statement
-            .query_map([now as i64], |row| {
+            .query_map(params![now as i64, Party::cagents().title], |row| {
                 let exact = row
                     .get::<_, Option<String>>(12)?
                     .map(|id| {
