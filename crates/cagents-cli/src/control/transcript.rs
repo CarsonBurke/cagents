@@ -391,19 +391,21 @@ fn daemon_mismatch(daemon: &str, command: &str) -> Option<String> {
             .map(|part| part.parse().ok())
             .collect()
     };
-    let remedy = match release(daemon)
-        .zip(release(command))
-        .map(|(daemon, command)| daemon.cmp(&command))
-    {
-        _ if daemon == command => return None,
-        Some(std::cmp::Ordering::Greater) => {
-            "Run the cagents that came with the background service, or update this one"
-        }
-        _ => "Restart cagents so the background service updates, then retry",
-    };
-    Some(format!(
-        "The running cagents background service is version {daemon}, but this command is {command}. {remedy}."
-    ))
+    let state = format!(
+        "The running cagents background service is version {daemon}, but this command is {command}."
+    );
+    Some(
+        match release(daemon)
+            .zip(release(command))
+            .map(|(daemon, command)| daemon.cmp(&command))
+        {
+            _ if daemon == command => return None,
+            Some(std::cmp::Ordering::Greater) => format!(
+                "{state} Run the cagents that came with the background service, or update this one."
+            ),
+            _ => older_service(&state),
+        },
+    )
 }
 
 #[cfg(test)]
@@ -423,7 +425,7 @@ mod tests {
                 daemon_mismatch(daemon, command),
                 Some(format!(
                     "The running cagents background service is version {daemon}, but this command is \
-                    {command}. Restart cagents so the background service updates, then retry."
+                    {command}."
                 ))
             );
         }

@@ -74,7 +74,7 @@ fn show(file: &Path, title: Option<&str>) -> Result<CommandOutput, AppError> {
         .ok_or_else(|| {
             AppError::new(
                 "unsupported",
-                "The running cagents background service predates pages in chats. Restart cagents to update it.",
+                older_service("The running cagents background service predates pages in chats."),
             )
         })?;
     Ok(CommandOutput {

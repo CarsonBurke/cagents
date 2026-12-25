@@ -2036,7 +2036,9 @@ fn baseline_operation(listed: Selection, answerers: bool) -> Result<Operation, A
         Selection::Scope(scope) => Ok(Operation::SessionsWithPlacement(scope)),
         Selection::Channel(_) if answerers => Err(AppError::new(
             "unsupported",
-            "The running cagents background service predates listing a channel's permission-answering agents. Restart cagents to update it.",
+            older_service(
+                "The running cagents background service predates listing a channel's permission-answering agents.",
+            ),
         )),
         Selection::Channel(channel) => Ok(Operation::Members(channel)),
     }

@@ -297,6 +297,12 @@ fn control_daemon_client() -> Result<ControlClient, AppError> {
     connect_ready_daemon_client()
 }
 
+/// `state`, which says that the background service is older than this command,
+/// and then what updates it.
+fn older_service(state: &str) -> String {
+    cagents::device_service::selected_older_service(state)
+}
+
 /// A daemon that answered but would not connect. One speaking another
 /// protocol is told apart, since a command it lacks fails the same way and
 /// the fix is to make the pair match, not to retry.
@@ -305,9 +311,9 @@ fn daemon_connection_error(error: ControlError) -> AppError {
         return AppError::new("daemon_connection", error);
     };
     let message = if actual < PROTOCOL_VERSION {
-        format!(
-            "The running cagents background service is older than this cagents command (protocol {actual}; it needs {PROTOCOL_VERSION}). Restart cagents so the background service updates, then run the command again"
-        )
+        older_service(&format!(
+            "The running cagents background service is older than this cagents command (protocol {actual}; it needs {PROTOCOL_VERSION})."
+        ))
     } else {
         format!(
             "The running cagents background service is newer than this cagents command (protocol {actual}; it speaks {PROTOCOL_VERSION}). Run the cagents that came with the background service, or update this one"

@@ -241,7 +241,7 @@ impl Daemon {
             Ok(Some(plan)) => Ok(plan),
             Ok(None) => Err(Unplanned::Failed(AppError::new(
                 "unsupported",
-                "The running background service is older than this command. Restart cagents to update it",
+                older_service("The running background service is older than this command."),
             ))),
             Err(ControlError::Remote { code, message, .. }) if of_one_worktree(code) => {
                 Err(Unplanned::Stays(message))
