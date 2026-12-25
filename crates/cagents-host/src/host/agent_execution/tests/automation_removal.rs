@@ -383,6 +383,37 @@ fn an_agent_lost_with_its_helper_is_released_once_nothing_of_it_runs() {
     assert!(lost.host.lock().unwrap().chat_spawning.is_empty());
 }
 
+/// A chat that is opening, as for a window that shows it, is settled once it
+/// has opened, rather than reported as one that can't be.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_agent_whose_chat_is_opening_is_settled_after_that() {
+    if isolated("host::agent_execution::tests::automation_removal::an_agent_whose_chat_is_opening_is_settled_after_that").is_some() {
+        return;
+    }
+    let mut lost = lost_with_its_helper(State::Failed);
+    lost.end_helper();
+    let agent = lost.run.agent;
+    let agent = registry(&lost.host).unwrap().lock().unwrap().agent(agent);
+    let Some(HostedSession::Chat(source)) = agent.unwrap().session else {
+        unreachable!()
+    };
+    let release =
+        || reconcile_agent_run_under_control(&lost.host, &lost.run, AutomationRelease::Fresh);
+    lost.host
+        .lock()
+        .unwrap()
+        .chat_spawning
+        .insert(source.id, source.clone());
+    assert_eq!(release().unwrap(), Reconciliation::Busy);
+    let mut state = lost.host.lock().unwrap();
+    assert!(state.clear_chat_reservation(&source), "it goes on opening");
+    drop(state);
+
+    assert_eq!(release().unwrap(), Reconciliation::Idle);
+    assert!(lost.host.lock().unwrap().chat_spawning.is_empty());
+}
+
 /// One cut off mid-work is closed instead, by an automation that goes on
 /// after that.
 #[cfg(target_os = "linux")]
