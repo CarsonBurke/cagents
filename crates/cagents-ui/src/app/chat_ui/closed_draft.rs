@@ -153,7 +153,7 @@ impl Runtime {
         self.commands.is_idle()
             && self.queued.is_none()
             && self.followups.is_empty()
-            && self.recalling.is_empty()
+            && !self.awaits_recall()
             && self.history.set_aside().is_empty()
             && !self.choosing_attachments()
             && self.attachment_inserts.count() == 0

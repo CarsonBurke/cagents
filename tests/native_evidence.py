@@ -5084,6 +5084,28 @@ class RemoteEvidence(unittest.TestCase):
         self.assertEqual(self.git(self.remote_repository, "for-each-ref", "refs/native-evidence/"), "")
         self.assertTrue((self.task / "shots" / "after-home.webp").exists())
 
+    def test_only_the_tasks_own_records_of_missing_checkouts_are_dropped(self) -> None:
+        repository = self.remote_repository
+        # Somebody's worktree whose folder is gone, with staged work: its
+        # record holds the only trace of it.
+        folder = repository / ".worktrees/theirs"
+        self.git(repository, "worktree", "add", "-q", "--detach", str(folder))
+        (folder / "staged").touch()
+        self.git(folder, "add", "staged")
+        shutil.rmtree(folder)
+        theirs = repository / ".git/worktrees/theirs/index"
+        checkout = self.checkout("after", {"src.rs": "\n"})
+        self.run_tool("build", "after", str(checkout))
+        ours = repository / ".worktrees/cev-mytask-after"
+        shutil.rmtree(ours)
+        self.run_tool("build", "after", str(checkout))
+        self.assertTrue((ours / "src.rs").exists())
+        self.assertTrue(theirs.exists())
+        shutil.rmtree(ours)
+        self.run_tool("clean")
+        self.assertNotIn("cev-mytask", self.git(repository, "worktree", "list"))
+        self.assertTrue(theirs.exists())
+
     def test_clean_if_idle_leaves_a_running_session_and_cleans_once_it_stops(self) -> None:
         checkout = self.checkout("after", {"src.rs": "\n"})
         self.run_tool("build", "after", str(checkout))

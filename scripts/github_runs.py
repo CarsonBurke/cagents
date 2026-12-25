@@ -52,15 +52,20 @@ WORKFLOWS = {
     ".github/workflows/script-contracts-more.yml": "Script contracts, more",
     ".github/workflows/mobile.yml": "Mobile app",
     ".github/workflows/pages.yml": "Deploy website to GitHub Pages",
+    ".github/workflows/macos.yml": "macOS behavior",
 }
 TITLES = {path: f"Main GitHub sentinel: {name} failed" for path, name in WORKFLOWS.items()}
 QUIET_TITLE = "Main GitHub sentinel: no word on main"
 RUST, COMPILES = ".github/workflows/rust.yml", ".github/workflows/rust-compile.yml"
 # What a job of theirs is called before its lane.
 LANE_JOBS = {RUST: "Rust ", COMPILES: "Compile "}
-# Whose runs on main count when started by hand or by a release as well as by a
-# push: each builds and deploys main as it then is.
-DISPATCHED = {".github/workflows/pages.yml"}
+# What starts the runs on main that count, where that isn't a push alone. The
+# website's and the Mac's are of main as it then is: the website's also by hand
+# or for a release, and the Mac's each night or by hand. `Rust compile` starts
+# Rust's at the commit it compiled; a push did before that.
+EVENTS = {RUST: ("push", "workflow_run"),
+          ".github/workflows/pages.yml": ("push", "workflow_dispatch"),
+          ".github/workflows/macos.yml": ("schedule", "workflow_dispatch")}
 # The steps of its jobs that fail for the code, when no log says why.
 CODE_STEPS = {"Build and lint", "Test", "Check and lint every target", "Check the executable as it ships"}
 # The files a push may change without a Rust run, as `Rust compile` has them.
@@ -91,19 +96,21 @@ ERROR_LINES = 12
 
 
 class Refused(Exception):
-    """GitHub did not answer; ask again no sooner than `retry_at`."""
+    """GitHub did not answer, or with no more than `body`; ask again no sooner than `retry_at`."""
 
-    def __init__(self, message, retry_at=0):
+    def __init__(self, message, retry_at=0, body=""):
         super().__init__(message)
         self.retry_at = retry_at
+        self.body = body
 
 
-def ask(path, *options):
-    """GitHub's answer to a read of PATH: its status, headers and body."""
+def ask(path, *options, limited=LIMITED, **more):
+    """GitHub's answer to a request for PATH, a read unless OPTIONS say otherwise: its status, headers and body.
+    One limited without saying until when is not repeated for the seconds LIMITED."""
     try:
         # A log has terminal escape sequences, which gh otherwise refuses.
         result = subprocess.run(["gh", "api", "--include", "--allow-escape-sequences", *options, path],
-                                capture_output=True, timeout=TIMEOUT)
+                                capture_output=True, timeout=TIMEOUT, **more)
     except subprocess.TimeoutExpired as error:
         raise Refused(f"{path} was not answered in {TIMEOUT} seconds") from error
     head, _, body = result.stdout.decode(errors="replace").replace("\r\n", "\n").partition("\n\n")
@@ -114,7 +121,7 @@ def ask(path, *options):
         raise Refused(result.stderr.decode(errors="replace").strip() or f"gh api exited {result.returncode}")
     status = int(status[1])
     if status in (403, 429):
-        raise Refused(f"{path}: HTTP {status}", limited_until(headers, body))
+        raise Refused(f"{path}: HTTP {status}", limited_until(headers, body, limited), body)
     return status, headers, body
 
 
@@ -123,14 +130,14 @@ def unless_still(etag):
     return ["-H", f"If-None-Match: {etag}"] if etag else []
 
 
-def limited_until(headers, body):
+def limited_until(headers, body, limited):
     """When a refused request may be repeated, as GitHub's answer says."""
     now = time.time()
     if (after := headers.get("retry-after", "")).isdecimal():
         return now + int(after)
     if headers.get("x-ratelimit-remaining") == "0" and headers.get("x-ratelimit-reset", "").isdecimal():
         return int(headers["x-ratelimit-reset"])
-    return now + LIMITED if "rate limit" in body.lower() else 0
+    return now + limited if "rate limit" in body.lower() else 0
 
 
 def fetch(path):
@@ -267,7 +274,7 @@ def step_lines(lines):
             # A suite whose tests passed says on the next line why it failed.
             if index + 1 < len(lines) and lines[index + 1].startswith(f"{suite[1]} reads "):
                 found.append(f"  {lines[index + 1]}")
-    return (found or tests or node_lines(lines) or [line for line in lines if ERROR.match(line)]
+    return (found or tests or node_lines(lines) or [line for line in lines if ERROR.match(line) or FAILED_RUST_TEST.match(line)]
             or [line for line in lines if line.strip()][-LINES_SHOWN:])
 
 
@@ -492,8 +499,7 @@ def tested(run):
 
 def on_main(repository, runs, path):
     """The RUNS of main's own workflow at PATH: a branch can hold any version of one."""
-    events = ("push", *(["workflow_dispatch"] if path in DISPATCHED else []), *(["workflow_run"] if path == RUST else []))
-    return [run for run in runs if run["path"] == path and run["event"] in events and run["head_branch"] == "main"
+    return [run for run in runs if run["path"] == path and run["event"] in EVENTS.get(path, ("push",)) and run["head_branch"] == "main"
             and (run.get("head_repository") or {}).get("full_name") == repository]
 
 

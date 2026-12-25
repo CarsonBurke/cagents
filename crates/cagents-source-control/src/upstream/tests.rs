@@ -624,3 +624,293 @@ fn a_cancelled_fetch_changes_nothing() {
     );
     assert_eq!(fixture.tracking(), (0, 0));
 }
+
+/// Adds a repository with a commit of its own at `folder`, which may have
+/// files already.
+fn nest(folder: &Path) {
+    std::fs::create_dir_all(folder).unwrap();
+    git(folder, &["init", "--quiet"]);
+    git(
+        folder,
+        &["commit", "--quiet", "--allow-empty", "-m", "nested"],
+    );
+}
+
+/// A pull that is refused for the repository at `named`, and goes through
+/// once that is moved away as the refusal says.
+fn refused_until_moved(fixture: &Fixture, how: PullHow, named: &str) {
+    let before = fixture.subjects();
+    let outcome = fixture.pull(how);
+    let MutationOutcome::NotApplied {
+        failure: MutationFailure::Rejected { reason },
+    } = outcome
+    else {
+        panic!("{how:?} {named}: {outcome:?}");
+    };
+    assert!(
+        reason.contains(&format!("could delete {named}, a Git repository")),
+        "{reason}"
+    );
+    assert_eq!(fixture.subjects(), before);
+    assert_eq!(fixture.operation(), None);
+    let moved = fixture.work.with_file_name("moved");
+    std::fs::rename(fixture.work.join(named), moved).unwrap();
+    let outcome = fixture.pull(how);
+    assert!(
+        matches!(outcome, MutationOutcome::Applied { .. }),
+        "{how:?} {named}: {outcome:?}"
+    );
+}
+
+/// Git deletes a folder whole for a file that takes its place, and the
+/// repository in it with it.
+#[test]
+fn a_pull_does_not_delete_a_repository_in_a_folder_it_replaces() {
+    for how in [PullHow::FastForward, PullHow::Merge, PullHow::Rebase] {
+        for (nested, named) in [("lib", "lib/.git"), ("lib/inner", "lib/inner")] {
+            let fixture = Fixture::new();
+            std::fs::create_dir(fixture.source.join("lib")).unwrap();
+            fixture.advance("lib/a", "a\n");
+            assert!(matches!(
+                fixture.pull(PullHow::FastForward),
+                MutationOutcome::Applied { .. }
+            ));
+            if how != PullHow::FastForward {
+                commit(&fixture.work, "ours", "ours\n");
+            }
+            std::fs::write(fixture.work.join(".git/info/exclude"), "inner\n").unwrap();
+            nest(&fixture.work.join(nested));
+            git(&fixture.source, &["rm", "--quiet", "-r", "lib"]);
+            fixture.advance("lib", "a file\n");
+            refused_until_moved(&fixture, how, named);
+            assert!(fixture.work.join("lib").is_file());
+        }
+    }
+}
+
+#[test]
+fn a_pull_does_not_delete_a_submodule_it_replaces_with_a_file() {
+    for how in [PullHow::FastForward, PullHow::Merge, PullHow::Rebase] {
+        let fixture = Fixture::new();
+        nest(&fixture.source.join("lib"));
+        git(&fixture.source, &["add", "lib"]);
+        git(&fixture.source, &["commit", "--quiet", "-m", "submodule"]);
+        git(&fixture.source, &["push"]);
+        assert!(matches!(
+            fixture.pull(PullHow::FastForward),
+            MutationOutcome::Applied { .. }
+        ));
+        if how != PullHow::FastForward {
+            commit(&fixture.work, "ours", "ours\n");
+        }
+        nest(&fixture.work.join("lib"));
+        git(&fixture.source, &["rm", "--quiet", "--cached", "lib"]);
+        std::fs::remove_dir_all(fixture.source.join("lib")).unwrap();
+        fixture.advance("lib", "a file\n");
+        refused_until_moved(&fixture, how, "lib");
+        assert!(fixture.work.join("lib").is_file());
+    }
+}
+
+/// A commit of the branch's own can put the file there for a moment.
+#[test]
+fn a_rebase_does_not_delete_a_repository_for_a_file_that_a_later_commit_replaced() {
+    for how in [PullHow::Merge, PullHow::Rebase] {
+        let fixture = Fixture::new();
+        commit(&fixture.work, "lib", "a file\n");
+        git(&fixture.work, &["rm", "--quiet", "lib"]);
+        std::fs::create_dir(fixture.work.join("lib")).unwrap();
+        commit(&fixture.work, "lib/a", "a\n");
+        nest(&fixture.work.join("lib"));
+        fixture.advance("theirs", "theirs\n");
+        if how == PullHow::Rebase {
+            refused_until_moved(&fixture, how, "lib/.git");
+        } else {
+            let outcome = fixture.pull(how);
+            assert!(
+                matches!(outcome, MutationOutcome::Applied { .. }),
+                "{outcome:?}"
+            );
+            assert!(fixture.work.join("lib/.git").exists());
+        }
+    }
+}
+
+/// Git leaves the repository in place then.
+#[test]
+fn a_pull_that_keeps_the_folder_of_a_repository_goes_through() {
+    for submodule in [false, true] {
+        let fixture = Fixture::new();
+        std::fs::create_dir(fixture.source.join("lib")).unwrap();
+        fixture.advance("lib/a", "a\n");
+        assert!(matches!(
+            fixture.pull(PullHow::FastForward),
+            MutationOutcome::Applied { .. }
+        ));
+        nest(&fixture.work.join("lib"));
+        if submodule {
+            git(&fixture.source, &["rm", "--quiet", "-r", "lib"]);
+            nest(&fixture.source.join("lib"));
+            git(&fixture.source, &["add", "lib"]);
+            git(&fixture.source, &["commit", "--quiet", "-m", "submodule"]);
+            git(&fixture.source, &["push"]);
+        } else {
+            fixture.advance("lib/a", "changed\n");
+        }
+        let outcome = fixture.pull(PullHow::FastForward);
+        assert!(
+            matches!(outcome, MutationOutcome::Applied { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(fixture.tracking(), (0, 0));
+        assert!(fixture.work.join("lib/.git").exists());
+    }
+}
+
+/// Git shows nothing of what is in the folder of a submodule that isn't
+/// checked out.
+#[test]
+fn a_pull_does_not_delete_files_in_a_submodule_that_is_not_checked_out() {
+    for how in [PullHow::FastForward, PullHow::Merge, PullHow::Rebase] {
+        for submodule in ["lib", "lib/inner"] {
+            let fixture = Fixture::new();
+            nest(&fixture.source.join(submodule));
+            git(&fixture.source, &["add", submodule]);
+            git(&fixture.source, &["commit", "--quiet", "-m", "submodule"]);
+            git(&fixture.source, &["push"]);
+            assert!(matches!(
+                fixture.pull(PullHow::FastForward),
+                MutationOutcome::Applied { .. }
+            ));
+            if how != PullHow::FastForward {
+                commit(&fixture.work, "ours", "ours\n");
+            }
+            let mine = fixture.work.join(submodule).join("mine");
+            std::fs::write(&mine, "mine\n").unwrap();
+            git(&fixture.source, &["rm", "--quiet", "-r", "--cached", "lib"]);
+            std::fs::remove_dir_all(fixture.source.join("lib")).unwrap();
+            fixture.advance("lib", "a file\n");
+
+            let before = fixture.subjects();
+            let outcome = fixture.pull(how);
+            let MutationOutcome::NotApplied {
+                failure: MutationFailure::Rejected { reason },
+            } = outcome
+            else {
+                panic!("{how:?} {submodule}: {outcome:?}");
+            };
+            assert!(
+                reason.contains(&format!("could delete the files in {submodule}, ")),
+                "{reason}"
+            );
+            assert_eq!(fixture.subjects(), before);
+            assert_eq!(fixture.operation(), None);
+
+            std::fs::rename(&mine, fixture.work.with_file_name("moved")).unwrap();
+            let outcome = fixture.pull(how);
+            assert!(
+                matches!(outcome, MutationOutcome::Applied { .. }),
+                "{how:?} {submodule}: {outcome:?}"
+            );
+            assert!(fixture.work.join("lib").is_file());
+        }
+    }
+}
+
+/// A commit after HEAD that adds this many files, whose names alone are more
+/// than a command may print by default. None of them is on the disk.
+fn commit_much(worktree: &Path) -> (String, usize) {
+    const FILES: usize = 5000;
+    let run = |arguments: &[&str], input: String| {
+        let service = service();
+        let output = service
+            .run_checked(
+                &service
+                    .git_read(worktree, arguments.iter().copied())
+                    .stdin(input),
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let blob = run(&["hash-object", "-w", "--stdin"], String::new());
+    let files = (0..FILES).map(|file| format!("100644 blob {blob}\t{file}\n"));
+    let mut tree = run(&["mktree"], files.collect());
+    let folder = "folder".repeat(40);
+    for _ in 0..15 {
+        tree = run(&["mktree"], format!("040000 tree {tree}\t{folder}\n"));
+    }
+    let commit = run(
+        &["commit-tree", &tree, "-p", "HEAD", "-m", "much"],
+        String::new(),
+    );
+    (commit, FILES)
+}
+
+/// Failing to read these would leave no way to pull, or out of what a pull
+/// left stopped.
+#[test]
+fn a_commit_with_very_many_files_can_be_looked_through() {
+    let fixture = Fixture::new();
+    let work = &fixture.work;
+    let service = service();
+    let cancel = CancellationToken::new();
+    let (much, files) = commit_much(work);
+    for how in [PullHow::FastForward, PullHow::Merge] {
+        let written = written_by_joining(&service, work, &much, how, &cancel).unwrap();
+        assert_eq!(written.len(), files, "{how:?}");
+    }
+
+    let sequencer = work.join(".git/sequencer");
+    std::fs::create_dir(&sequencer).unwrap();
+    std::fs::write(
+        sequencer.join("todo"),
+        format!("pick {much} stopped\npick {much} later\n"),
+    )
+    .unwrap();
+    let kind = OperationKind::CherryPick;
+    let written = replaced_folders::written_by_later_steps(&service, work, kind, &cancel).unwrap();
+    assert_eq!(written.len(), files);
+
+    git(work, &["update-ref", "HEAD", &much]);
+    let written =
+        written_by_joining(&service, work, "origin/main", PullHow::Rebase, &cancel).unwrap();
+    // And the one of the branch that the commit has taken out.
+    assert_eq!(written.len(), files + 1);
+    let kind = OperationKind::Merge;
+    let written = replaced_folders::put_back_by_abort(&service, work, kind, &cancel).unwrap();
+    assert_eq!(written.len(), files);
+}
+
+/// The user can tell Git to leave out what a first commit has.
+#[test]
+fn the_files_of_a_first_commit_count_whatever_the_settings() {
+    let fixture = Fixture::new();
+    let work = &fixture.work;
+    let service = service();
+    let cancel = CancellationToken::new();
+    git(work, &["config", "log.showRoot", "false"]);
+    git(work, &["checkout", "--quiet", "--orphan", "other"]);
+    commit(work, "lib", "a file\n");
+    let has_lib = |files: &[Written]| {
+        files
+            .iter()
+            .any(|file| file.path.as_path() == Path::new("lib"))
+    };
+    let rebased =
+        written_by_joining(&service, work, "origin/main", PullHow::Rebase, &cancel).unwrap();
+    assert!(has_lib(&rebased));
+
+    let head = String::from_utf8(git_output(work, &["rev-parse", "HEAD"])).unwrap();
+    let head = head.trim();
+    let sequencer = work.join(".git/sequencer");
+    std::fs::create_dir(&sequencer).unwrap();
+    std::fs::write(
+        sequencer.join("todo"),
+        format!("pick {head} stopped\npick {head} later\n"),
+    )
+    .unwrap();
+    let kind = OperationKind::CherryPick;
+    let picked = replaced_folders::written_by_later_steps(&service, work, kind, &cancel).unwrap();
+    assert!(has_lib(&picked));
+}
