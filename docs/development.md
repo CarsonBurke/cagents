@@ -2830,10 +2830,10 @@ commit is `main`'s newest, so that no older one is judged after a newer one.
 When a lane doesn't compile, the others are tested all the same, in a run titled
 `Rust at COMMIT, where it compiles`, so that a broken `main` still hears of its
 failed tests. The job of the lane that doesn't compile ends at once and says so,
-which fails the run: it never counts as a pass of `main`, or stands in for a run of
-every lane. These runs go one at a time beside the others and replace only each
-other. A lane that fails for warnings alone, or only as a release selects it, is
-tested.
+which fails the run, so that it neither passes `main` nor stands in for a run of
+every lane. A lane that fails for warnings alone, or only as a release selects it,
+is tested. These runs go one at a time beside the others and replace only each
+other.
 
 For each lane `Rust compile` checks and lints every target, then the executable as a
 release selects it, which its verdict calls `shipped`. It links no executable and

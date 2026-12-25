@@ -132,6 +132,14 @@ class GitHub(unittest.TestCase):
 
 
 class Reading(GitHub):
+    def test_a_run_github_could_not_start_is_no_pass(self):
+        self.run_at(1, "success")
+        self.run_at(2, "startup_failure")
+        self.lanes(2)
+        entry = self.read()[0][RUST]
+        self.assertEqual(entry["detail"].splitlines()[-1], "No job failed: GitHub could not start the run.")
+        self.assertEqual(entry["passed"], self.commits[1])
+
     def test_a_failed_run_says_what_failed_and_what_changed_since_the_last_pass(self):
         self.run_at(0, "success")
         self.run_at(1, "success")
@@ -959,13 +967,24 @@ class WhereItCompiles(GitHub):
     def test_a_failed_test_stands_until_its_lane_is_tested_again(self):
         self.run_at(0, "failure")
         self.lanes(0, cli="success", host=self.failed("host", "b::two"), ui=self.failed("ui", "a::one"))
-        self.partly(1)
-        self.lanes(1, cli="success", host=self.UNTESTED, ui="success")
-        entry = self.read()[0][RUST]
-        self.assertEqual(entry["failed_at"], {"host": self.commits[0]})
-        self.assertIsNotNone(entry["detail"])
-        self.run_at(2, "success")
+        for number in (1, 2):
+            self.partly(number)
+            self.lanes(number, cli="success", host=self.UNTESTED, ui="success")
+            entry = self.read()[0][RUST]
+            self.assertEqual((entry["failed_at"], list(entry["found"])), ({"host": self.commits[0]}, ["test b::two"]))
+            self.assertEqual(entry["detail"].splitlines()[-4:], ["Rust host: not tested, as it does not compile there", "",
+                                                                 "Failed before in a lane not tested since:", "  test b::two"])
+        self.run_at(3, "success")
         self.assertIsNone(self.read()[0][RUST]["detail"])
+
+    def test_one_that_passes_tested_every_lane(self):
+        # As where all that `Rust compile` found were warnings.
+        self.run_at(0, "failure")
+        self.lanes(0, cli="success", ui=self.failed("ui", "a::one"))
+        self.partly(1, "success")
+        entry = self.read()[0][RUST]
+        self.assertEqual((entry["detail"], entry["passed"]), (None, self.commits[1]))
+        self.assertEqual(github_runs.rust(self.state)[self.commits[1]], {"number": 1, "result": "success"})
 
     def test_one_says_nothing_before_an_earlier_run_of_every_lane_has(self):
         self.run_at(0, "success")

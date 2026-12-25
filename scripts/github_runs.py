@@ -23,9 +23,9 @@ only for a push that touches what they cover: no other push has a run, and what
 the last one said stands, also once GitHub's list no longer reaches it.
 
 Where a lane doesn't compile, a Rust run tests the others and fails that lane's
-job at once. Such a run never passes. It adds to what the newest one of every lane
-said, and is judged after it, whichever ends first. While no lane is known to fail
-its tests it leaves nothing to say, as `Rust compile` tells of the one untested.
+job at once. It adds to what the newest one of every lane said, and is judged after
+it, whichever ends first. While no lane is known to fail its tests it leaves nothing
+to say, as `Rust compile` tells of the one untested.
 
 Beside them, `rust` keeps by commit how the Rust workflow's runs stand; see
 `rust`. `going` has the runs on main that had yet to end, by their IDs, so that
@@ -434,16 +434,19 @@ def returned(checkout, seen_at, entry):
                               capture_output=True).returncode
 
 
+def listed(entries):
+    """What each of ENTRIES says failed, a line for each."""
+    more = [f"and {len(entries) - LINES_SHOWN} more"] if len(entries) > LINES_SHOWN else []
+    return [*(entry["says"][:LINE_CHARACTERS] for entry in entries[:LINES_SHOWN]), *more]
+
+
 def remark(checkout, found):
     """What to say of the things FOUND failing that an issue on them didn't have."""
     said = []
     for run in dict.fromkeys(entry["run"] for entry in found.values()):
         entries = [entry for entry in found.values() if entry["run"] == run]
         likely = suspects(checkout, entries[0]["sha"], [(entry["passed"], tuple(entry["search"])) for entry in entries])
-        lines = [*likely, *([""] if likely else []), *(entry["says"][:LINE_CHARACTERS] for entry in entries[:LINES_SHOWN])]
-        if len(entries) > LINES_SHOWN:
-            lines.append(f"and {len(entries) - LINES_SHOWN} more")
-        text = "\n".join(lines).replace("```", "'''")
+        text = "\n".join([*likely, *([""] if likely else []), *listed(entries)]).replace("```", "'''")
         said.append(f"New in GitHub's {run}:\n\n```text\n{text}\n```")
     return "\n\n".join(said)
 
@@ -480,18 +483,21 @@ def failure(checkout, repository, run, jobs, before, logs):
     lane_passed = before.get("lane_passed") or {}
     bring(checkout, sha)
     named = {finding.same: {"says": finding.says, "search": [*finding.search], "passed": lane_passed.get(lane, passed),
-                            "sha": sha, "run": f"{link_to(run)} at `{sha}`"} for lane, finding in found}
+                            "lane": lane, "sha": sha, "run": f"{link_to(run)} at `{sha}`"} for lane, finding in found}
+    untested = [lane for lane, how in lanes.items() if how == "untested"]
+    stay = {same: entry for same, entry in (before.get("found") or {}).items() if entry.get("lane") in untested}
+    if stay:
+        said_of += ["", "Failed before in a lane not tested since:", *(f"  {line}" for line in listed([*stay.values()]))]
     likely = suspects(checkout, sha, [(lane_passed.get(lane, passed), finding.search) for lane, finding in found])
     # What failed can be long, and an issue keeps only the start.
     detail = [f"Run {run['run_number']}, attempt {run['run_attempt']}, at {sha}" + (", not finished" if going else ""), "",
               *likely, *([""] if likely else []), *commits_since(checkout, passed, sha), "", *said_of]
     stands = lanes_after(before, now, green.union(now["warned"]))
-    entry = {"sha": sha, "detail": "\n".join(detail), **stands, "found": named, "lane_passed": lane_passed | dict.fromkeys(sorted(green), sha),
+    entry = {"sha": sha, "detail": "\n".join(detail), **stands, "found": stay | named, "lane_passed": lane_passed | dict.fromkeys(sorted(green), sha),
              "opening": f"GitHub's {link_to(run)} of main failed at `{sha}`.{' It has not finished, so more may fail.' if going else ''}"
                         f"{compare} This closes once a later run passes."}
     # Why a lane does not compile is the other workflow's to say.
-    untested = [lane for lane, how in lanes.items() if how == "untested"]
-    if len(untested) == sum(job["conclusion"] in FAILED for job in jobs) and not (stands["lanes"] or stands["warned"]):
+    if untested and len(untested) == sum(job["conclusion"] in FAILED for job in jobs) and not (stands["lanes"] or stands["warned"]):
         entry |= {"detail": None, "recovery": f"GitHub's {link_to(run)} passed at `{sha}` in the lanes that compile there."}
     return entry
 
@@ -506,11 +512,11 @@ def judge(checkout, repository, run, before, logs):
 
 
 def tested(run):
-    """RUN with the commit it tests, and whether only some lanes compile there. GitHub
-    lists a Rust run that `Rust compile` started at main's newest commit, and its
-    title has the one that was checked."""
+    """RUN with the commit it tests, and whether it may leave lanes out: a pass tested them
+    all, as where one failed only for warnings. GitHub lists a Rust run that `Rust compile`
+    started at main's newest commit, and its title has the one that was checked."""
     if run["path"] == RUST and run["event"] == "workflow_run" and (at := RUN_TITLE.fullmatch(run["display_title"])):
-        return run | {"head_sha": at[1], "partly": bool(at[2])}
+        return run | {"head_sha": at[1], "partly": bool(at[2]) and run["conclusion"] != "success"}
     return run
 
 
