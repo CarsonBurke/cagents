@@ -11,6 +11,7 @@
 //! PREFIX/next                     verified, tried out and waiting
 //! PREFIX/state.json               what else is worth remembering
 //! PREFIX/start                    starts `current`, or else `previous`
+//! PREFIX/entries/                 what the menu and the login start it with
 //! ```
 //!
 //! Every change here is one rename, and a process or a computer that stops
@@ -21,6 +22,8 @@
 mod collect;
 #[cfg(test)]
 mod cut;
+#[cfg(target_os = "linux")]
+mod entries;
 mod layout;
 mod list;
 mod select;
@@ -28,6 +31,8 @@ pub mod signature;
 mod start;
 mod state;
 
+#[cfg(target_os = "linux")]
+pub use entries::Desktop;
 pub use layout::{Install, Lock, Tree};
 pub use list::{Digest, Entry, FileList, LIST_NAME, Part, Patch, Pieces, Span};
 pub use start::{CANNOT_RUN, cannot_run};

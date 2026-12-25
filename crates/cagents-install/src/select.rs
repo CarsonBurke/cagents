@@ -44,9 +44,7 @@ impl Install {
         }
         self.sync()?;
         // It may have failed before, on a day the disk was full.
-        self.update_state(lock, |state| {
-            state.failed.retain(|failed| failed.tree != tree.name());
-        })?;
+        self.update_state(lock, |state| state.worked(tree))?;
         Ok(())
     }
 
@@ -63,14 +61,16 @@ impl Install {
             self.remove(PREVIOUS)?;
             self.point(CURRENT, tree)?;
         }
-        self.sync()
+        self.sync()?;
+        self.update_state(lock, |state| state.worked(tree))?;
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Withdrawn, cut, layout::tests::Fixture};
+    use crate::{Wanted, Withdrawn, cut, layout::tests::Fixture};
     use std::fs;
 
     fn versions(install: &Install) -> (String, Option<String>) {
@@ -197,8 +197,22 @@ mod tests {
         install.set_next(&lock, Some(&trees[2])).unwrap();
         install.select(&lock, &trees[1]).unwrap();
         assert_eq!(versions(install), are("0.2.21", Some("0.2.20")));
+        // Also one that somebody went back from.
+        let refuse = install.refuse(&lock, &trees[2], "you went back", None);
+        refuse.unwrap();
+        install.set_next(&lock, Some(&trees[0])).unwrap();
+        install
+            .update_state(&lock, |state| {
+                state.wanted = Some(Wanted {
+                    version: "0.2.22".into(),
+                    ..Wanted::default()
+                });
+            })
+            .unwrap();
         install.select(&lock, &trees[2]).unwrap();
         assert_eq!(versions(install), are("0.2.22", None));
+        assert!(install.state().failed.is_empty());
+        assert_eq!(install.state().wanted, None);
         assert!(install.next().unwrap().is_none());
     }
 

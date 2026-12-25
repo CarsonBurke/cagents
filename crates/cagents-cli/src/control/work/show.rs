@@ -7,7 +7,7 @@ use super::super::{
     format, human_output, older_service, protocol_error, sessions,
 };
 use super::{
-    Daemon,
+    Daemon, format_project,
     holders::{doing, holder_json, met_cache},
     item_argument, pull_request_conflicts, pull_request_standing,
 };
@@ -67,12 +67,7 @@ pub(super) fn show(
 fn show_all_command(program: &str, subject: &str, project: Option<&Path>) -> String {
     let mut command = format!("{program} work show");
     if let Some(project) = project {
-        let project = project.display().to_string();
-        let separator = if project.starts_with('-') { '=' } else { ' ' };
-        command.push_str(&format!(
-            " --project{separator}{}",
-            format::shell_word(&project)
-        ));
+        command.push_str(&format_project(&project.display().to_string()));
     }
     if subject.starts_with('-') {
         command.push_str(" --limit 0 -- ");
