@@ -326,7 +326,7 @@ windows change to the new version by themselves and keep your drafts. One with u
 text in a file does so once you have saved it. [Linked computers](devices.md) follow; one
 that is off does so when it's back.
 
-If the new version doesn't work on your computer, the one before it comes back by
+If the new version doesn't work in its first minute, the one before it comes back by
 itself and a notice says why. To go back yourself, press **Back to 0.2.20** beside the
 version in About. It is there as long as cagents still has that version.
 

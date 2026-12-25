@@ -504,9 +504,13 @@ A full upgrade replaces the daemon without ending its terminals: each one is
 carried across, processes, screen and scrollback intact. Native chats, and
 terminals a chat owns, are resumed in new processes. `cagents daemon upgrade` works this
 way, and saves and closes the windows first. The verified installer's `--restart-daemon`
-does it at once, without a review. The app's button and `cagents update` don't: they
-start the new version beside the daemon that runs, which then lets it take over
-(see [Updating](installation.md#updating)).
+does it at once, without a review.
+
+The app's button and `cagents update` normally go another way: they start the new version
+beside the daemon that runs, and terminals and chats go on in the processes they have (see
+[Updating](installation.md#updating)). `cagents update` still replaces the daemon as
+described here from a version the installer put beside the running one, or if the daemon
+can't be replaced while it runs.
 
 Given that option, the installer first checks, before switching any executable,
 that the old installed CLI advertises `daemon prepare-upgrade`, calls it with
