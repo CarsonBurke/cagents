@@ -65,6 +65,7 @@ impl PrivateDaemon {
         let log = root.path().join("daemon.log");
         let child = Command::new(env!("CARGO_BIN_EXE_cagentsd"))
             .env(cagents::account::probe::login_path::ADOPTED_ENV, "1")
+            .env(cagents::daemon::supervision::SUPERVISOR_ENV, "off")
             .env("HOME", &home)
             .env("XDG_RUNTIME_DIR", &runtime)
             .env("XDG_STATE_HOME", root.path().join("state"))

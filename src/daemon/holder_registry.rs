@@ -328,9 +328,13 @@ impl OriginalRole {
     }
 }
 
+pub fn directory_in(runtime_directory: &Path, kind: Kind) -> PathBuf {
+    runtime_directory.join(kind.directory_name())
+}
+
 pub fn directory(kind: Kind) -> Result<PathBuf, String> {
     crate::daemon::RuntimePaths::discover()
-        .map(|paths| paths.directory.join(kind.directory_name()))
+        .map(|paths| directory_in(&paths.directory, kind))
         .map_err(|error| error.to_string())
 }
 
@@ -360,6 +364,38 @@ pub fn typed(directory: &Path, terminal: TerminalId) -> PathBuf {
 
 #[cfg(feature = "host")]
 const TYPED: &str = "typed";
+
+/// Suffix for terminal close-freeze recovery journals written beside holder
+/// records while processes are held in `SIGSTOP`.
+pub const FROZEN_NOTE: &str = "frozen";
+
+/// Whether `name` names a terminal close-freeze recovery journal:
+/// `<terminal-id>.<16-lowercase-hex>.frozen` or `anon.<16-lowercase-hex>.frozen`.
+pub fn is_frozen_journal_name(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let Some(rest) = name
+        .strip_suffix(FROZEN_NOTE)
+        .and_then(|prefix| prefix.strip_suffix('.'))
+    else {
+        return false;
+    };
+    let Some((prefix, nonce)) = rest.rsplit_once('.') else {
+        return false;
+    };
+    let valid_nonce = nonce.len() == 16
+        && nonce
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    if !valid_nonce {
+        return false;
+    }
+    prefix == "anon"
+        || prefix
+            .parse::<TerminalId>()
+            .is_ok_and(|id| id.to_string() == prefix)
+}
 
 #[cfg(feature = "host")]
 pub use crate::descriptor::{socket_fits, with_socket_address};
@@ -807,7 +843,8 @@ fn previous_boot_entry(directory: &crate::fs_safety::Root, name: &Path) -> Optio
         && name
             .extension()
             .is_some_and(|extension| extension == EXIT_NOTE || extension == TYPED);
-    if !staging && !discovery && !note {
+    let frozen_journal = is_frozen_journal_name(name.as_os_str());
+    if !staging && !discovery && !note && !frozen_journal {
         return None;
     }
 
@@ -816,7 +853,7 @@ fn previous_boot_entry(directory: &crate::fs_safety::Root, name: &Path) -> Optio
     if !private_regular_file(&metadata) || metadata.nlink() != 1 {
         return None;
     }
-    if staging || note {
+    if staging || note || frozen_journal {
         return Some(metadata);
     }
     // Decodable records can still describe historical execution. I/O errors
@@ -1305,12 +1342,24 @@ mod tests {
             write_private(&note, b"note");
             let ledger = typed(&directory, TerminalId::new());
             write_private(&ledger, b"typed");
+            let frozen = directory.join(format!(
+                "{}.0123456789abcdef.{FROZEN_NOTE}",
+                TerminalId::new()
+            ));
+            let anon_frozen = directory.join(format!("anon.fedcba9876543210.{FROZEN_NOTE}"));
+            write_private(&frozen, b"v1 old-boot - - - 1 2\n");
+            write_private(&anon_frozen, b"v1 old-boot - - - 1 2\n");
             let receipt = directory.join("retained.closed");
             let unrelated = directory.join(".cagents-tmp-foreign");
             write_private(&receipt, b"receipt");
             write_private(&unrelated, b"other");
             let link = directory.join(".cagents-tmp-0123456789abcdef0123456789abcdef");
             std::os::unix::fs::symlink(&receipt, &link).unwrap();
+            let frozen_link = directory.join(format!(
+                "{}.aaaaaaaaaaaaaaaa.{FROZEN_NOTE}",
+                TerminalId::new()
+            ));
+            std::os::unix::fs::symlink(&receipt, &frozen_link).unwrap();
             let observe = || {
                 observe_records(
                     &directory,
@@ -1328,9 +1377,12 @@ mod tests {
             assert!(!staging.exists());
             assert!(!note.exists());
             assert!(!ledger.exists());
+            assert!(!frozen.exists());
+            assert!(!anon_frozen.exists());
             assert_eq!(read(&old).unwrap().boot, previous.boot_id);
             assert_eq!(fs::read(&unrelated).unwrap(), b"other");
             assert!(link.is_symlink());
+            assert!(frozen_link.is_symlink());
             assert_eq!(fs::read(&receipt).unwrap(), b"receipt");
             assert_eq!(
                 observe().unwrap_err().kind(),
@@ -2310,6 +2362,63 @@ mod tests {
         assert!(!current.is_outdated());
         current.build.as_mut().unwrap().capabilities.clear();
         assert!(current.is_outdated());
+    }
+
+    #[test]
+    fn frozen_journal_names_are_validated_and_ignored_by_discovery() {
+        let id = TerminalId::new();
+        for valid in [
+            format!("{id}.0123456789abcdef.{FROZEN_NOTE}"),
+            format!("anon.fedcba9876543210.{FROZEN_NOTE}"),
+        ] {
+            assert!(
+                is_frozen_journal_name(std::ffi::OsStr::new(&valid)),
+                "{valid}"
+            );
+            assert!(
+                !is_discovery_record(std::ffi::OsStr::new(&valid)),
+                "{valid}"
+            );
+        }
+        for invalid in [
+            format!("{id}.0123456789ABCDEF.{FROZEN_NOTE}"),
+            format!("{id}.0123456789abcde.{FROZEN_NOTE}"),
+            format!("{id}.0123456789abcdef0.{FROZEN_NOTE}"),
+            format!(
+                "{}.0123456789abcdef.{FROZEN_NOTE}",
+                id.to_string().to_uppercase()
+            ),
+            format!("other.0123456789abcdef.{FROZEN_NOTE}"),
+            format!("0123456789abcdef.{FROZEN_NOTE}"),
+            format!("{id}.extra.0123456789abcdef.{FROZEN_NOTE}"),
+            "anon.0123456789abcdef.json".to_owned(),
+            format!("{id}.{FROZEN_NOTE}"),
+        ] {
+            assert!(
+                !is_frozen_journal_name(std::ffi::OsStr::new(&invalid)),
+                "{invalid}"
+            );
+        }
+
+        let directory = crate::test_fixture::tempdir_with_prefix("holder-frozen-").unwrap();
+        let directory = directory.path();
+        let live = record();
+        live.create(directory).unwrap();
+        fs::write(
+            directory.join(format!("{}.0123456789abcdef.{FROZEN_NOTE}", live.terminal)),
+            b"v1 boot - - - 1 2\n",
+        )
+        .unwrap();
+        fs::write(
+            directory.join(format!("anon.fedcba9876543210.{FROZEN_NOTE}")),
+            b"v1 boot - - - 1 2\n",
+        )
+        .unwrap();
+        let entries = observed_directory(directory).unwrap().unwrap();
+        let discovered: Vec<PathBuf> = discovery_paths(entries)
+            .collect::<io::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(discovered, vec![live.path(directory)]);
     }
 
     #[test]
