@@ -573,11 +573,16 @@ impl Cagents {
                 self.update_work_ui(crate::work_ui::Action::OpenDestination(card, destination))
             }
             None => {
-                let said = match title {
-                    Some(title) => nothing_to_open(&title, !self.git_is_here(&card.project)),
-                    None => "That work isn’t in Candidates any more.".to_owned(),
-                };
-                self.status = Some(TransientNotice::success(Raised::Asked, said));
+                self.status = Some(match title {
+                    Some(title) => TransientNotice::warning(
+                        Raised::Asked,
+                        nothing_to_open(&title, !self.git_is_here(&card.project)),
+                    ),
+                    None => TransientNotice::success(
+                        Raised::Asked,
+                        "That work isn’t in Candidates any more.",
+                    ),
+                });
                 Task::none()
             }
         }
@@ -612,13 +617,19 @@ impl Cagents {
         if self.status.is_none() {
             self.status = if in_front(self) == before {
                 // A refused one leaves the window where it was, elsewhere.
-                let shown = self.active_workspace.as_deref() == Some(path.as_path());
-                Some(worktree_stayed(&path, shown))
+                Some(worktree_stayed(&path, self.has_worktree_in_front(&path)))
             } else {
                 said
             };
         }
         opened
+    }
+
+    /// Whether the window is on the worktree at `path`, which it may have
+    /// come to by another path, as through a symbolic link.
+    fn has_worktree_in_front(&self, path: &Path) -> bool {
+        (self.active_workspace.as_deref())
+            .is_some_and(|front| self.known_worktree_roots.is_same_directory(front, path))
     }
 
     /// Opens what the branch of `card` changes in the pane its project's pull
@@ -1058,20 +1069,23 @@ impl Cagents {
     }
 }
 
-/// Why pressing the row of the work called `title` opens nothing: it has no
-/// worktree, and what its branch changes can't be told, as Git is on another
-/// computer or has nothing to compare it with.
+/// What to say when pressing the row of the work called `title` opens nothing,
+/// as it has no worktree and Git here can't tell what its branch changes. The
+/// reason is known only where that is because Git is on another computer.
 fn nothing_to_open(title: &str, elsewhere: bool) -> String {
-    let why = if elsewhere {
-        "what it changes can be read only on its own computer"
+    if elsewhere {
+        format!(
+            "“{title}” has no worktree to open, and what it changes can be read only on its own \
+             computer."
+        )
     } else {
-        "its project has no main branch to compare it with"
-    };
-    format!("“{title}” has no worktree to open, and {why}.")
+        format!("“{title}” couldn’t be opened. It has no worktree.")
+    }
 }
 
 /// What to say when opening the worktree at `path` changed nothing on screen:
-/// it was `shown` already, or it could not be opened.
+/// it was `shown` already, or it could not be opened, for a reason nothing
+/// told.
 fn worktree_stayed(path: &Path, shown: bool) -> TransientNotice {
     let name = path.file_name().unwrap_or(path.as_os_str());
     let name = name.to_string_lossy();
@@ -1083,9 +1097,7 @@ fn worktree_stayed(path: &Path, shown: bool) -> TransientNotice {
     } else {
         TransientNotice::warning(
             Raised::Asked,
-            format!(
-                "The worktree “{name}” didn’t open. Its folder may have been moved or deleted."
-            ),
+            format!("The worktree “{name}” couldn’t be opened."),
         )
     }
 }
@@ -1903,8 +1915,15 @@ mod tests {
         );
         assert_eq!(
             worktree_stayed(Path::new("/repo/zoom"), false).message,
-            "The worktree “zoom” didn’t open. Its folder may have been moved or deleted."
+            "The worktree “zoom” couldn’t be opened."
         );
+        // The window can have come to it through a link.
+        let link = Path::new("/links/repo");
+        assert!(app.has_worktree_in_front(Path::new("/repo")));
+        assert!(!app.has_worktree_in_front(link));
+        let forms = HashMap::from([(link.to_owned(), Some("/repo".into()))]);
+        app.known_worktree_roots.seed_canonical_paths(&forms);
+        assert!(app.has_worktree_in_front(link));
 
         let card = CardRef {
             project: "/repo".into(),
@@ -1919,8 +1938,7 @@ mod tests {
         assert!(app.git_is_here(Path::new("/repo")));
         assert_eq!(
             nothing_to_open("Keep the zoom", false),
-            "“Keep the zoom” has no worktree to open, and its project has no main branch to \
-             compare it with."
+            "“Keep the zoom” couldn’t be opened. It has no worktree."
         );
         assert_eq!(
             nothing_to_open("Keep the zoom", true),
