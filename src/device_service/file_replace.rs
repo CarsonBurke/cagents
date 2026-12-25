@@ -10,6 +10,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "ui")]
+use super::copy_edits::Reason;
 use super::editor::Saved;
 use crate::{fs_safety::FileRevision, terminal_ipc::capabilities::Capability};
 
