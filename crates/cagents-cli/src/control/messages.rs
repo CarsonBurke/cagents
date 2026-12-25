@@ -8,7 +8,9 @@ use cagents::agent_execution::{
     },
 };
 use cagents::control::grammar::messages::*;
-use cagents::control::transcript_output::{Arrival, arrival_phrase, receipt_recipient_label};
+use cagents::control::transcript_output::{
+    Arrival, CHAT_REOPENED, arrival_phrase, receipt_recipient_label,
+};
 #[cfg(test)]
 use cagents::control::transcript_output::{read_messages, read_sent_line};
 
@@ -365,7 +367,7 @@ fn delivery_lines(handed: &Handed) -> String {
             start,
             cagents::agent_execution::Start::Sent { resumed: true }
         ) {
-            lines.push("Its chat had stopped, so cagents reopened it to take the message.".into());
+            lines.push(CHAT_REOPENED.into());
         }
         lines.push(format!(
             "It runs as run {} of agent {}.",

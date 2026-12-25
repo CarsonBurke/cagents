@@ -33,6 +33,8 @@ fn read_placed_in(named: &str) -> Option<PlacedIn> {
         title: Some(serde_json::from_str(title).ok()?),
     })
 }
+/// What a sent line's recipient needed first, on a line of its own after it.
+pub const CHAT_REOPENED: &str = "Its chat had stopped, so cagents reopened it to take the message.";
 /// The heading of the messages that ended a wait early.
 pub const ARRIVED: &str = "Messages arrived while waiting:";
 /// What a failed wait for an accepted run says of it, after why it failed:

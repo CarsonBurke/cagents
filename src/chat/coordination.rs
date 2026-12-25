@@ -937,11 +937,13 @@ fn is_notice(line: &str) -> bool {
 /// `control::messages`), and so the send's rather than the next
 /// invocation's.
 fn sent_note(line: &str) -> bool {
-    const NOTES: [&str; 7] = [
+    const NOTES: [&str; 8] = [
         "It runs as run ",
         "It ran as run ",
         "It went to agent ",
         "Run ",
+        crate::control::transcript_output::CHAT_REOPENED,
+        // As saved chats have it.
         "Its conversation had stopped",
         "But ",
         "Session ",
@@ -2880,6 +2882,23 @@ mod tests {
         assert!(
             read.iter()
                 .all(|step| step.outcome.receipt.is_some() && step.outcome.error.is_none())
+        );
+    }
+
+    #[test]
+    fn a_send_keeps_the_note_that_it_reopened_a_chat() {
+        let sent = format!(
+            "Sent 11111111 to session aaaaaaaa; that agent started a run with it now\n{}\nIt runs as run 5e6f7a8b\n",
+            crate::control::transcript_output::CHAT_REOPENED
+        );
+        let read = steps(
+            "cagents send a hi; cagents inbox",
+            &format!("{sent}No messages\n"),
+        );
+        assert_eq!(
+            read[1].sequence.as_ref().unwrap().output.start,
+            sent.len(),
+            "the note is the send's"
         );
     }
 
