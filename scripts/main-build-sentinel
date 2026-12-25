@@ -130,7 +130,7 @@ TEST_PASS_COOLDOWN = 60 * 60
 TEST_PASS_YIELD_LIMIT = 2 * 60 * 60
 # Cargo exits 101 when a test fails or the code does not compile. Any other
 # status, such as the disk guard's refusal or a kill, says nothing about the
-# commit, so it leaves no verdict and the lane is tested again.
+# commit, so it leaves no verdict and the lane is checked or tested again.
 CODE_FAILURE = 101
 DEFERRED = 124
 # A busy build host gets two chances to run the pass opportunistically.
@@ -394,6 +394,23 @@ def failed_lanes(result):
     return [lane for lane, status in result["lanes"].items() if status or warnings.get(lane)]
 
 
+def unjudged(statuses):
+    """Those of a check's lanes whose status says nothing about the commit.
+    scripts/check-lane-isolation exits 1 for what it finds."""
+    return {lane: status for lane, status in statuses.items()
+            if status not in (0, 1 if lane == ISOLATION else CODE_FAILURE)}
+
+
+def refuse_stopped(lanes):
+    """Ends the tick if any of these unjudged LANES was stopped rather than deferred.
+    The message says the same each time, as the issue on it is edited when it changes."""
+    for lane, status in lanes.items():
+        if status != DEFERRED:
+            raise RuntimeError(f"the {lane} check ended with status {status}, which says nothing about main's code, as when "
+                               "the disk is full or the build is killed. It is checked again until it gives an answer. "
+                               f"The newest logs/*-{lane}.log in the sentinel's state directory says why.")
+
+
 def checkout_changes(checkout):
     status = git(checkout, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
     # Keep the root build cache even if a checked revision does not ignore it.
@@ -511,7 +528,8 @@ def checkout_commit(repository, sha, name="main-build-sentinel"):
 
 def check_commit(repository, directory, sha, lanes, completed=None, *, yielding=True):
     """Checks out `sha` in the sentinel's worktree and checks each of `lanes`
-    the commit has; returns their exit statuses and warning counts."""
+    the commit has, up to one that gives no answer; returns their exit statuses
+    and warning counts."""
     checkout = checkout_commit(repository, sha)
     (directory / "logs").mkdir(exist_ok=True)
     statuses, warnings = completed if completed is not None else ({}, {})
@@ -551,7 +569,7 @@ def check_commit(repository, directory, sha, lanes, completed=None, *, yielding=
         print(f"main-build-sentinel: {sha} {lane}", flush=True)
         statuses[lane], warnings[lane] = beside_github(repository, directory, check_lane, command, checkout, environment,
                                                        log, warnings_log, packages)
-        if statuses[lane] == DEFERRED:
+        if unjudged(statuses):
             break
     return statuses, warnings
 
@@ -574,6 +592,11 @@ def bisect(repository, directory, state):
                 bounds["deferrals"] = min(MAX_BUILD_DEFERRALS, bounds.get("deferrals", 0) + 1)
                 save(path, state)
                 return
+            stopped = unjudged(statuses)
+            search["stopped"] = bool(stopped)
+            if stopped:
+                save(path, state)
+                refuse_stopped(stopped)
             fails = failed_lanes({"lanes": statuses, "warnings": warnings})
             bounds["bad" if fails else "good"] = middle
             save(path, state)
@@ -1887,8 +1910,12 @@ def tick_locked(repository, directory, github_repository):
         busy = (state.get("pending") or state.get("bisect") or state.get("tests_pending") or checking)
         if not main_fetch_due(state) and not busy:
             return
-        # A check yet to run a lane moves on to the newest commit.
-        if not busy or (busy is checking and not checking.get("lanes") and main_fetch_due(state)):
+        # A check yet to run a lane moves on to the newest commit. So does work
+        # stopped outside the code: what stops it may be in the commit's own
+        # scripts, which only a later commit mends.
+        if not busy or (main_fetch_due(state) and (
+                busy.get("stopped") if busy is state.get("bisect") else
+                busy is checking and (checking.get("stopped") or not checking.get("lanes")))):
             queue_tip(repository, directory, state)
         while state.get("pending") or state.get("queue"):
             if not state.get("pending"):
@@ -1913,15 +1940,16 @@ def tick_locked(repository, directory, github_repository):
                     # Nothing else compiles main as it ships or for macOS, so
                     # this takes its place in the queue at once.
                     statuses, warnings = check_commit(repository, directory, sha, CHECKS, yielding=False, **options)
-                if DEFERRED in statuses.values():
-                    deferred = [lane for lane, status in statuses.items() if status == DEFERRED]
-                    for lane in deferred:
+                if unanswered := unjudged(statuses):
+                    for lane in unanswered:
                         del statuses[lane]
                         warnings.pop(lane, None)
                     state["background_checks"] = {
                         "sha": sha, "lanes": statuses, "warnings": warnings,
+                        "stopped": any(status != DEFERRED for status in unanswered.values()),
                     }
                     save(path, state)
+                    refuse_stopped(unanswered)
                     return
                 state.pop("background_checks", None)
                 state["pending"] = {"sha": sha, "lanes": statuses, "warnings": warnings}

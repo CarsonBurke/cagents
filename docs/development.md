@@ -1172,6 +1172,15 @@ share one budget for those tails, at most 5,000 characters each, so the body
 stays under GitHub's limit when many lanes fail together; room a short tail
 doesn't use goes to the longer ones.
 
+A check whose status isn't Cargo's 0 or 101, such as the disk guard's refusal or
+a kill, says nothing about the code. The same goes for an isolation check that
+ends with anything but 0 or 1. It opens no compilation issue and decides
+no step of a bisection. The tick ends there, before the
+tests, and opens the watcher error issue described below, which names the lane
+and the status. Later ticks keep
+the lanes that finished and check that one again, on a newer commit once there is
+one: what stopped it may be the commit's own scripts.
+
 Once the newest checked commit compiles, the sentinel starts its release
 prebuild. The watcher starts another automatic test run at least an hour
 after its last reported run finished. During that hour it still checks the

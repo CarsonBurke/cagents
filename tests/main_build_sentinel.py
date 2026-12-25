@@ -129,6 +129,13 @@ with open(os.environ['SENTINEL_CALLS'], 'a') as out:
 if os.environ.get('SENTINEL_DEFER_CHECK') == lane or (
         os.environ.get('CAGENTS_BUILD_YIELD') == '1' and os.environ.get('SENTINEL_YIELD_CHECK') == lane):
     sys.exit(124)
+stopped, _, how = os.environ.get('SENTINEL_STOP_CHECK', '').partition(':')
+if stopped == lane:
+    # A refusal by its status, or a kill by its signal, with another reason each time.
+    print(f'build-disk-guard: refusing to build: {os.getpid()} KiB free', file=sys.stderr, flush=True)
+    if how.startswith('-'):
+        os.kill(os.getpid(), -int(how))
+    sys.exit(int(how))
 def diagnostic(package_id, level, text):
     print(json.dumps({'reason': 'compiler-message', 'package_id': package_id,
                       'message': {'level': level, 'message': text,
@@ -768,6 +775,78 @@ if Path('warning-' + lane).exists():
         self.now += 120
         self.tick()
         self.assertNotEqual(json.loads(path.read_text())["checked"], self.first)
+
+    def refused_tick(self, stop, wait=120):
+        """A tick that a check stopped as STOP says, as LANE:STATUS, ends."""
+        lane, _, status = stop.partition(":")
+        self.now += wait
+        with (patch.dict(os.environ, SENTINEL_STOP_CHECK=stop),
+              self.assertRaisesRegex(RuntimeError, f"the {lane} check ended with status {status},")):
+            self.tick()
+
+    def issues(self):
+        """The calls that opened, changed or closed an issue: each one's kind, and the title of a new one."""
+        return [(entry[1], *(entry[3:4] if entry[1] == "create" else ())) for entry in self.recorded()
+                if entry[0] == "issue" and entry[1] != "list"]
+
+    def test_a_check_stopped_outside_the_code_blames_no_commit_and_is_checked_again(self):
+        for _ in range(2):
+            self.refused_tick("ui:2")
+        state = self.saved()
+        self.assertNotIn("checked", state)
+        self.assertNotIn("pending", state)
+        self.assertEqual(state["background_checks"]["lanes"], {"daemon": 0})
+        self.assertFalse((self.state / "issue.md").exists())
+        self.assertEqual(self.recorded_tests(), [])
+        # One issue, on the watcher, that a second refusal leaves as it is.
+        self.assertEqual(self.issues(), [("create", sentinel.WATCHER_TITLE)])
+        # Killed, which Python tells by a negative status and a shell by one over 128.
+        for status in ("-9", "143"):
+            self.refused_tick(f"ui:{status}")
+        self.assertNotIn(sentinel.TITLE, str(self.recorded()))
+        self.now += 120
+        self.tick()
+        self.assertEqual(self.saved()["last_good"], self.first)
+        self.assertNotIn("background_checks", self.saved())
+        self.assertEqual(self.issues()[-1], ("close",))
+        checks = [entry[1] for entry in self.recorded() if len(entry) == 4 and entry[0] == self.first]
+        self.assertEqual(checks, ["daemon", *["ui"] * 5, *list(sentinel.LANES)[2:]])
+
+    def test_a_commit_whose_own_scripts_stop_its_check_gives_way_to_a_later_one(self):
+        self.tick()
+        self.commit("break the gate")
+        self.refused_tick("ui:2")
+        mended = self.commit("mend the gate")
+        self.now += 120
+        self.tick()
+        self.assertEqual(self.saved()["last_good"], mended)
+
+    def test_a_check_stopped_while_bisecting_moves_no_bound_and_keeps_no_commit_from_its_check(self):
+        self.tick()
+        commits = [self.commit("merge one"), self.commit("bad daemon merge", broken="daemon"),
+                   self.commit("merge three"), self.commit("merge four")]
+        real = sentinel.check_commit
+
+        def full(repository, directory, sha, lanes, *args, **options):
+            # Only the bisection's one lane meets the full disk.
+            with patch.dict(os.environ, SENTINEL_STOP_CHECK="daemon:2" if lanes == ["daemon"] else ""):
+                return real(repository, directory, sha, lanes, *args, **options)
+
+        bounds = {"daemon": {"good": -1, "bad": 3}}
+        with patch.object(sentinel, "check_commit", full):
+            for _ in range(2):
+                self.now += 120
+                with self.assertRaisesRegex(RuntimeError, "the daemon check ended with status 2,"):
+                    self.tick()
+                self.assertEqual(self.saved()["bisect"]["lanes"], bounds)
+                self.assertEqual(self.saved()["checked"], commits[-1])
+                commits.append(self.commit("merge while the disk is full"))
+        self.now += 120
+        self.tick()
+        self.assertNotIn("bisect", self.saved())
+        [comment] = [entry[4] for entry in self.recorded()
+                     if entry[:2] == ["issue", "comment"] and "Bisected" in entry[4]]
+        self.assertIn(f"- `{commits[1]}` (bad daemon merge): daemon", comment)
 
     def test_an_automatic_test_pass_resumes_and_an_exact_request_runs_at_normal_priority(self):
         with patch.dict(os.environ, SENTINEL_YIELD_TEST="host"):
@@ -2314,6 +2393,24 @@ print('check-lane-isolation: 6 lanes resolve only their own graphs')
         self.tick()
         self.assertTrue(any(entry[:3] == ["issue", "comment", "42"] and f"Recovered at `{fixed}`" in entry[4]
                             for entry in self.recorded()))
+
+    def test_a_killed_isolation_check_found_no_leak(self):
+        self.tick()
+        self.with_isolation_check()
+        script = self.origin / "scripts/check-lane-isolation"
+        finds = script.read_text()
+        script.write_text("#!/bin/sh\nkill -KILL $$\n")
+        self.commit("a check that is killed")
+        self.now += 120
+        with self.assertRaisesRegex(RuntimeError, "the isolation check ended with status -9,"):
+            self.tick()
+        self.assertEqual(self.saved()["checked"], self.first)
+        self.assertFalse((self.state / "issue.md").exists())
+        script.write_text(finds)
+        fixed = self.commit("a check that ends")
+        self.now += 120
+        self.tick()
+        self.assertEqual(self.saved()["last_good"], fixed)
 
     def test_a_leak_is_bisected_like_a_lane_to_the_commit_that_made_it(self):
         self.tick()
