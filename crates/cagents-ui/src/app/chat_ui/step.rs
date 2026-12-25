@@ -2308,6 +2308,16 @@ mod tests {
             hover_opens_tooltip(&mut header),
             "shortened file step row must open its full-path tooltip on hover"
         );
+        let unshortened = super::super::disclosure::Headline::Path {
+            verb: "Read".into(),
+            path: "/etc/hosts".into(),
+            full_path: Some("/etc/hosts".into()),
+        };
+        assert_eq!(
+            unshortened.tooltip(),
+            None,
+            "a path tooltip repeating the path shown says nothing"
+        );
 
         let (run_runtime, _run_handle) =
             super::super::view::prepared_runtime_for_test(std::slice::from_ref(&run_item));

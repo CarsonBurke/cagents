@@ -291,6 +291,19 @@ pub enum HostError {
     /// shown to be this computer's.
     #[error("{}", crate::terminal::HostedTerminalStartError::UpdateFromAnotherBoot)]
     UpdateFromAnotherBoot,
+    /// Only a newer release can use the shared workspace store.
+    #[error("{why} (schema {schema})", why = crate::terminal::HostedTerminalStartError::NewerStore, schema = .0)]
+    NewerStore(u32),
+}
+
+impl HostError {
+    /// What the daemon exits with, by which who started it can tell why.
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::NewerStore(_) => daemon::NEWER_STORE_EXIT,
+            _ => 1,
+        }
+    }
 }
 
 impl From<PlatformError> for HostError {
@@ -1674,7 +1687,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                 .workspace_candidate
                 .as_ref()
                 .is_some_and(|path| path.canonicalize().is_ok_and(|path| path == executable)));
-    let _lease = acquire_runtime(admission.lease.take())?;
+    let lease = acquire_runtime(admission.lease.take())?;
     // The lease excludes daemons only in this runtime directory. Before this
     // daemon restores, publishes or saves anything, it also claims the saved
     // data, which a daemon in another runtime directory may already serve.
@@ -1711,6 +1724,16 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
         },
     };
+    // Before anything is adopted or written. Without its projects and agents
+    // cagents would look emptied, where the release that saved them has them.
+    match model::Registry::newer_schema() {
+        Ok(None) => {}
+        Ok(Some(schema)) => return Err(HostError::NewerStore(schema)),
+        // Opening it says why, and repairs it where that helps.
+        Err(error) => {
+            tracing::warn!(%error, "could not read which releases can use the workspace store")
+        }
+    }
     // Drop before saved_state_claim so a successor cannot publish into the
     // shared directory while this daemon is still reclaiming it.
     let recovered_archives = saved_state_claim
@@ -1740,7 +1763,10 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             |dirs| dirs.data_dir().to_path_buf(),
         );
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-    let mut state = HostState::new(proof);
+    let mut state = HostState::new(crate::model::DaemonRun {
+        proof,
+        turn: lease.turn(),
+    });
     if saved_state_claim.is_some() {
         // Only other computers need the ID, and they refuse a daemon that
         // reports none. Everything on this one opens without it.

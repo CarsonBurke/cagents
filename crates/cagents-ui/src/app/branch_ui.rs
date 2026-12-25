@@ -562,6 +562,34 @@ impl Cagents {
             return (Task::none(), None);
         };
         let origin = path.as_path().to_owned();
+        if area == ChangeArea::Conflict
+            && let Some(card) = self.repository_editing(&key.canonical_path, path.as_path())
+            && let Some(action) = match self.cards.get(&card) {
+                Some(CardRuntime::Repository(runtime)) if runtime.has_conflicted_document() => {
+                    Some(if runtime.can_edit_conflicts() {
+                        RepositoryAction::EditConflicts { card }
+                    } else {
+                        RepositoryAction::ApplyMarkdownMode {
+                            card,
+                            preview: false,
+                        }
+                    })
+                }
+                _ => None,
+            }
+        {
+            self.pending_panel_open = None;
+            self.input_focus.reviewed = None;
+            let focus = self.reveal_repository_pane(card);
+            self.note_comparison_opener(card, path.as_path(), &basis, opener);
+            if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
+                runtime.review_origins.insert(origin, area);
+            }
+            return (
+                Task::batch([focus, cosmic::task::message(Message::Repository(action))]),
+                Some(card),
+            );
+        }
         let (task, card) =
             self.open_diff_card(key, path, basis.clone(), true, opener, move |card| {
                 RepositoryAction::OpenWorkingDiff { card, file, basis }
