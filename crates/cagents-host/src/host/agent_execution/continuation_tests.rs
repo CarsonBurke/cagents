@@ -3732,6 +3732,44 @@ impl Limited {
     }
 }
 
+/// What a later version marked is neither said to go on here nor started, and
+/// that holds where only the agent of the waiting conversation is marked.
+#[test]
+fn a_wait_marked_for_a_newer_version_is_left_to_it() {
+    if isolated("host::agent_execution::continuation::tests::a_wait_marked_for_a_newer_version_is_left_to_it").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    agent.waiting_run();
+    let chat = &agent.chat;
+    let waiting = chat.wait().unwrap();
+    registry(&chat.host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .hold_for_newer(&agent.agent.to_string());
+    let request = |change| LimitWaits {
+        chats: vec![waiting.session.id],
+        change,
+    };
+    assert!(plan(&chat.host, &request(None)).unwrap().waits.is_empty());
+    let refused = plan(&chat.host, &request(Some(LimitWaitChange::Start))).unwrap_err();
+    assert!(refused.message.contains("newer version"), "{refused:?}");
+    // One of no run goes by the agent too.
+    chat.change_wait(|wait| wait.run = None);
+    chat.reset_passed(RECHECK);
+    let prompts = chat.prompts().len();
+    for _ in 0..3 {
+        chat.look_now();
+        chat.scan();
+    }
+    eventually("the look ending", || {
+        !chat.continuations().continuations().moving()
+    });
+    assert_eq!(chat.prompts().len(), prompts);
+    assert!(chat.wait().is_some());
+}
+
 /// An agent someone asked for, whose account runs out during its second run.
 struct LimitedAgent {
     chat: Limited,

@@ -32,6 +32,17 @@ pub(super) fn waits_for_newer(db: &Connection, run: RunId) -> Result<bool, Execu
 }
 
 impl Registry {
+    /// Marks a run or an agent, by its ID, as a later version would.
+    #[cfg(test)]
+    pub(in crate::host) fn hold_for_newer(&self, subject: &str) {
+        self.db
+            .execute(
+                "INSERT INTO holds(subject, feature) VALUES (?1, 'a later one')",
+                [subject],
+            )
+            .unwrap();
+    }
+
     /// Whether nothing of `agent` starts before a later version is back.
     pub(in crate::host) fn agent_waits_for_newer(&self, agent: AgentId) -> Result<bool, String> {
         self.db
