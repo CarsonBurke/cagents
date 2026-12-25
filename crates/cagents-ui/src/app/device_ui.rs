@@ -140,6 +140,9 @@ pub(super) struct State {
     worktree_source: Option<WorktreeSource>,
     /// A channel's Recreate worktree that the device is carrying out.
     recreating: Option<Recreating>,
+    /// One the device was asked for and didn't answer, as when the connection
+    /// was lost: the next listing of its project says whether it was made.
+    unanswered_recreation: Option<Recreating>,
     commit_message: String,
     commit_message_edited: bool,
     /// The folder `commit_message` was typed for.
@@ -533,8 +536,32 @@ struct Recreating {
     /// the device.
     branch: Option<String>,
     path: PathBuf,
-    /// The device made it; the project is being read again to show it.
+    /// The device made it, or didn't answer; the project is being read again
+    /// to show it.
     reloading: bool,
+}
+
+impl Recreating {
+    fn name(&self) -> String {
+        self.path
+            .file_name()
+            .map_or_else(
+                || self.path.to_string_lossy(),
+                |name| name.to_string_lossy(),
+            )
+            .into_owned()
+    }
+
+    fn made_notice(&self) -> TransientNotice {
+        let name = self.name();
+        TransientNotice::success(
+            Raised::Asked,
+            match &self.branch {
+                Some(branch) => format!("Recreated the {name} worktree on {branch}."),
+                None => format!("Recreated the {name} worktree."),
+            },
+        )
+    }
 }
 
 /// Whether a device refused to create a worktree because its starting branch
@@ -627,6 +654,7 @@ impl Default for State {
             worktree_branch: String::new(),
             worktree_source: None,
             recreating: None,
+            unanswered_recreation: None,
             commit_message: String::new(),
             commit_message_edited: false,
             commit_directory: PathBuf::new(),
@@ -984,6 +1012,7 @@ impl Cagents {
         self.device_project_reread(project_id);
         let stale = self.device_ui.probe.predates_return(project_id);
         let task = self.device_project_read_settled(project_id, result);
+        self.settle_unanswered_recreation(project_id);
         // Whatever this read found, its row says what it waits for, or
         // stops saying so. A read sent before the device came back, on the
         // connection the outage took, leaves it waiting for the probe's next
@@ -1560,12 +1589,15 @@ impl Cagents {
                 branch: missing.branch.clone(),
             },
         };
-        self.device_ui.recreating = Some(Recreating {
+        let recreating = Recreating {
             project_id: project.id,
             branch: missing.branch,
             path: missing.path,
             reloading: false,
-        });
+        };
+        self.device_ui.unanswered_recreation = None;
+        self.resolve_notice(NoticeKey::DeviceRecreate(recreating.path.clone()));
+        self.device_ui.recreating = Some(recreating);
         self.start_device_operation(operation, DirectoryRead::default())
     }
 
@@ -1591,31 +1623,20 @@ impl Cagents {
     /// channel doesn't offer Recreate again in between. A worktree the device
     /// refused to check out where it was can still be made on a new branch
     /// in the project's managed folder, so that dialog opens, saying why. A
-    /// device that didn't answer leaves Recreate to be tried again.
+    /// device that didn't answer may have made it all the same, and Recreate
+    /// would then find its folder in the way, so its project is read again to
+    /// tell, now or once the device is back.
     fn device_worktree_recreated(
         &mut self,
         mut recreating: Recreating,
         result: Result<Reply, crate::device_service::Unanswered>,
     ) -> Task<Message> {
         use crate::device_service::Unanswered;
-        let name = recreating
-            .path
-            .file_name()
-            .map_or_else(
-                || recreating.path.to_string_lossy(),
-                |name| name.to_string_lossy(),
-            )
-            .into_owned();
+        let name = recreating.name();
         let device = crate::device::selected().map(|device| device.name.as_str());
         let error = match result {
             Ok(Reply::WorktreeCreated { .. }) => {
-                self.status = Some(TransientNotice::success(
-                    Raised::Asked,
-                    match &recreating.branch {
-                        Some(branch) => format!("Recreated the {name} worktree on {branch}."),
-                        None => format!("Recreated the {name} worktree."),
-                    },
-                ));
+                self.status = Some(recreating.made_notice());
                 let Some(project) = self.sidebar_model.project(recreating.project_id) else {
                     return Task::none();
                 };
@@ -1639,13 +1660,22 @@ impl Cagents {
                     TransientNotice::warning(
                         Raised::Asked,
                         format!(
-                            "{} didn't recreate {name}. Try again.",
+                            "{} didn't say whether it recreated {name}. This updates once it \
+                             answers.",
                             device.unwrap_or("The device")
                         ),
                     )
-                    .with_cause(error.trim()),
+                    .with_details(error.trim())
+                    .with_key(NoticeKey::DeviceRecreate(recreating.path.clone())),
                 );
-                return Task::none();
+                let Some(project) = self.sidebar_model.project(recreating.project_id) else {
+                    return Task::none();
+                };
+                let (repository, project_id) = (project.repository.clone(), project.id);
+                recreating.reloading = true;
+                self.device_ui.unanswered_recreation = Some(recreating.clone());
+                self.device_ui.recreating = Some(recreating);
+                return self.repository_load_task(repository, Some(project_id), false);
             }
             Err(Unanswered::Outdated(notice)) => {
                 // It says to update the device, or make it on a new branch.
@@ -1702,6 +1732,41 @@ impl Cagents {
         {
             self.device_ui.recreating = None;
         }
+    }
+
+    /// Says how a Recreate the device didn't answer went, once it has listed
+    /// the project's worktrees again. A read that failed leaves it open.
+    fn settle_unanswered_recreation(&mut self, project_id: ProjectId) {
+        let Some(project) = self
+            .sidebar_model
+            .project(project_id)
+            .filter(|project| project.unreachable.is_none())
+        else {
+            return;
+        };
+        let Some(recreating) = self
+            .device_ui
+            .unanswered_recreation
+            .take_if(|recreating| recreating.project_id == project_id)
+        else {
+            return;
+        };
+        let made =
+            worktree_ui::listed_worktree(project, &self.known_worktree_roots, &recreating.path)
+                .is_some();
+        let notice = if made {
+            recreating.made_notice()
+        } else {
+            TransientNotice::warning(
+                Raised::Asked,
+                format!(
+                    "{} didn't recreate {}. Try again.",
+                    crate::device::selected().map_or("The device", |device| device.name.as_str()),
+                    recreating.name()
+                ),
+            )
+        };
+        self.status = Some(notice.with_key(NoticeKey::DeviceRecreate(recreating.path)));
     }
 
     /// The device's new-branch worktree dialog for a removed worktree, in a

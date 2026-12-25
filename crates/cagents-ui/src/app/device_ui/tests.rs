@@ -2985,21 +2985,68 @@ fn device_recreate_and_open_folder_stay_on_the_device() {
     assert!(!app.recreating_device_worktree(&linked));
     load(&mut app, reload + 2, vec![row(&main, "main")]);
 
-    // A device that doesn't answer leaves Recreate to be tried again,
-    // with no dialog.
+    // A device that doesn't answer may have made it all the same: its
+    // project is read again to tell, with no dialog and no Recreate until
+    // then, since one more would find the folder in its way.
+    let said = |app: &Cagents| {
+        app.notices
+            .recent()
+            .find(|entry| entry.notice.key == Some(NoticeKey::DeviceRecreate(linked.clone())))
+            .map(|entry| entry.notice.message.clone())
+    };
+    let unanswered = |app: &mut Cagents| {
+        drop(app.update(Message::Device(Action::Recreated {
+            path: linked.clone(),
+            result: Err(Unanswered::Unreached(
+                "recreate-test isn't reachable right now.".into(),
+            )),
+        })));
+    };
+    let read = |app: &mut Cagents, result: Result<Vec<_>, ReadFailure>| {
+        let generation = app.repository_load.generations[&project_id];
+        drop(app.update(Message::DeviceProjectLoaded {
+            project_id,
+            generation,
+            result: result.map(|worktrees| crate::device_service::Navigation {
+                repository: main.join(".git"),
+                worktrees,
+            }),
+        }));
+    };
     recreate(&mut app);
-    reply(
-        &mut app,
-        Err(Unanswered::Unreached(
-            "recreate-test isn't reachable right now.".into(),
-        )),
-    );
+    let asked = app.repository_load.generations[&project_id];
+    unanswered(&mut app);
     assert!(!app.device_ui.open);
     assert!(!app.device_ui.busy);
+    let open = "recreate-test didn't say whether it recreated reporting. This updates once it \
+                answers.";
+    assert_eq!(said(&app).as_deref(), Some(open));
+    assert_ne!(app.repository_load.generations[&project_id], asked);
+    assert_eq!(controls(&app), waiting);
+    // It wasn't made, so Recreate is offered again.
+    read(&mut app, Ok(vec![row(&main, "main")]));
     assert_eq!(
-        app.status.as_ref().map(|notice| notice.message.as_str()),
+        said(&app).as_deref(),
         Some("recreate-test didn't recreate reporting. Try again.")
     );
+    assert_eq!(controls(&app), offered);
+    // It was made, which the first read with the device back tells.
+    recreate(&mut app);
+    assert_eq!(said(&app), None);
+    unanswered(&mut app);
+    read(&mut app, Err(disconnected("reset")));
+    assert_eq!(said(&app).as_deref(), Some(open));
+    read(
+        &mut app,
+        Ok(vec![row(&main, "main"), row(&linked, "feat/reporting")]),
+    );
+    assert_eq!(
+        said(&app).as_deref(),
+        Some("Recreated the reporting worktree on feat/reporting.")
+    );
+    assert_eq!(app.missing_checkout(channel), None);
+    let generation = app.repository_load.generations[&project_id];
+    load(&mut app, generation + 1, vec![row(&main, "main")]);
     assert_eq!(controls(&app), offered);
 
     // Any other refusal, such as the branch being checked out elsewhere,
