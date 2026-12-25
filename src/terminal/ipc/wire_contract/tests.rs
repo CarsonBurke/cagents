@@ -1288,3 +1288,65 @@ fn conversation_pull_request_changed_files_is_omitted_for_older_clients_and_pres
     assert_eq!(following, 9);
     assert_eq!(decoded, row);
 }
+
+/// The daemon's occupancy blocker on a removal plan is omitted for older peers,
+/// decoded as absent from older daemons, and preserved on the current protocol.
+#[test]
+fn removal_plan_blocker_is_omitted_for_older_peers_and_preserved_for_current() {
+    use crate::{
+        terminal_ipc::REMOVAL_PLAN_BLOCKERS,
+        work::RemovalPlan,
+        worktree_content::{Inspection, Verdict},
+    };
+
+    let plan = RemovalPlan {
+        project: "/repo/.git".into(),
+        project_name: "repo".into(),
+        item: "feat/metrics".into(),
+        inspection: Inspection {
+            path: "/repo/.worktrees/feat-metrics".into(),
+            branch: Some("feat/metrics".into()),
+            head: Some("1".repeat(40)),
+            verdict: Verdict::CommitsKept,
+            landed_in: None,
+            staged: 0,
+            modified: 0,
+            untracked: 0,
+            untracked_bytes: 0,
+            filtered: Vec::new(),
+            nested: Vec::new(),
+            ignored: Vec::new(),
+            ignored_total: 0,
+            token: Some("tok-1".into()),
+        },
+        merged_pull_request: None,
+        blocker: Some(
+            "A chat is running in this worktree (7584e428, metrics). \
+             Close it with `cagents agent close 99998888`, then try again."
+                .into(),
+        ),
+    };
+    let older = REMOVAL_PLAN_BLOCKERS - 1;
+    let older_bytes = encoding_for(older, || postcard::to_stdvec(&(&plan, 9u32))).unwrap();
+    let current_bytes = postcard::to_stdvec(&(&plan, 9u32)).unwrap();
+    assert!(
+        older_bytes.len() < current_bytes.len(),
+        "older protocol must omit trailing blocker"
+    );
+
+    let (decoded_older, following): (RemovalPlan, u32) =
+        decoding_from(older, || postcard::from_bytes(&older_bytes)).unwrap();
+    assert_eq!(following, 9);
+    assert_eq!(
+        decoded_older,
+        RemovalPlan {
+            blocker: None,
+            ..plan.clone()
+        }
+    );
+
+    let (decoded_current, following): (RemovalPlan, u32) =
+        postcard::from_bytes(&current_bytes).unwrap();
+    assert_eq!(following, 9);
+    assert_eq!(decoded_current, plan);
+}
