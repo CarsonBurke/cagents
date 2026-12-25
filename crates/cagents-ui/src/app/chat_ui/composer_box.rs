@@ -800,15 +800,18 @@ impl Cagents {
             }
             action => action,
         };
-        let sent = if let Some(reading) = &mut self.quick_chat.reading {
-            reading.send = Some(action);
-            let id = reading.id;
-            cosmic::task::future(async move {
-                tokio::time::sleep(PICTURE_WAIT).await;
-                Message::QuickChat(BoxAction::WaitedForPicture(id))
-            })
-        } else {
-            self.handle_chat_ui(action)
+        let sent = match &mut self.quick_chat.reading {
+            // One that an earlier message waits for is that message's: the
+            // clipboard wasn't read again for this one.
+            Some(reading) if reading.send.is_none() => {
+                reading.send = Some(action);
+                let id = reading.id;
+                cosmic::task::future(async move {
+                    tokio::time::sleep(PICTURE_WAIT).await;
+                    Message::QuickChat(BoxAction::WaitedForPicture(id))
+                })
+            }
+            _ => self.handle_chat_ui(action),
         };
         Some(Task::batch([placed, sent]))
     }
@@ -949,7 +952,7 @@ impl Cagents {
             ) => return Some((self.open_chat_control(control), Projection::Full)),
             _ => {}
         }
-        if let Some(task) = self.chat_picker_key(event) {
+        if let Some(task) = self.chat_menu_key(event, captured) {
             return Some((task, Projection::Full));
         }
         if let Some(answer) = self.pane_image_key(event, captured) {

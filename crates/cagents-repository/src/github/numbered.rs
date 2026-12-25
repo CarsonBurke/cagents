@@ -152,8 +152,8 @@ impl<E: ProcessExecutor> GitHubService<E> {
         self.read_numbered(repository, numbers, false, timeout, cancellation)
     }
 
-    /// As [`Self::view_numbered`], with every check of each pull request, the
-    /// first sentence of its description and one request per
+    /// As [`Self::view_numbered`], with every check of each pull request, what
+    /// its description opens with and one request per
     /// [`PULL_REQUEST_CHECKS_BATCH`] numbers. It always asks GitHub: a shared
     /// answer may be from a read that listed no checks.
     pub fn view_numbered_with_checks(
@@ -641,7 +641,10 @@ mod tests {
             assert_eq!(checks[0].state.0, "FAILURE");
             // Answers are held and shared, so of a description only what a
             // card says of it.
-            assert_eq!(found.summary.as_deref(), Some("What it does."));
+            assert_eq!(
+                found.summary.as_deref(),
+                Some("What it does. The rest of it.")
+            );
             assert_eq!(found.body, None);
             assert_eq!(found.created_at.as_deref(), Some("2025-12-31T00:00:00Z"));
         }
