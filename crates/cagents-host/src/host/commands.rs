@@ -19,10 +19,14 @@ use crate::{
 mod accounts;
 mod context;
 
+/// The automations that run a command go on with the person's change to it
+/// only where the caller `names_followers`. An older one never said that they
+/// would, so each asks at its next run instead.
 pub(super) fn manage(
     host: &SharedHost,
     authority: &Authority,
     operation: Request,
+    names_followers: bool,
 ) -> Result<Response, RunError> {
     let (origin, session) = caller(host, authority)?;
     let owner = match origin {
@@ -110,6 +114,7 @@ pub(super) fn manage(
         Request::Create { .. } | Request::Edit { .. } | Request::Remove { .. }
     );
     let proposals_changed = matches!(&operation, Request::ResolveProposal { .. });
+    let followed_ms = names_followers.then(agent_execution::now);
     let response = match operation {
         Request::List { after, limit } => registry.commands(after, limit).map(Response::Listed),
         Request::Show { id } => registry
@@ -130,7 +135,7 @@ pub(super) fn manage(
             revision,
             definition,
         } if owner.is_none() => registry
-            .edit_command(request, id, revision, definition)
+            .edit_followed_command(request, id, revision, definition, followed_ms)
             .map(|command| Response::Command(Box::new(command))),
         Request::Remove { id, revision } if owner.is_none() => {
             registry.remove_command(id, revision)?;
@@ -158,7 +163,8 @@ pub(super) fn manage(
             revision,
             approved,
         } if owner.is_none() => {
-            let proposal = registry.resolve_command_proposal(id, revision, approved)?;
+            let proposal =
+                registry.resolve_followed_command(id, revision, approved, followed_ms)?;
             commands_changed = matches!(proposal.state, ProposalState::Approved { .. });
             Ok(Response::Proposal(Box::new(proposal)))
         }

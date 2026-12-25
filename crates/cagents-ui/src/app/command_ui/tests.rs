@@ -169,8 +169,15 @@ fn only_the_newest_read_says_which_automations_run_a_command() {
     let mut app = app();
     let command = uuid::Uuid::new_v4();
     let answer = |names: &[&str]| {
-        let names: Vec<_> = names.iter().map(|&name| name.to_owned()).collect();
-        Arc::new(Ok(Users::from([(command, names)])))
+        let followers: Vec<_> = names
+            .iter()
+            .map(|&name| Follower {
+                name: name.to_owned(),
+                enabled: true,
+                wont_start: None,
+            })
+            .collect();
+        Arc::new(Ok(Users::from([(command, followers)])))
     };
     let _ = app.read_command_users();
     let first = app.commands.users_read;
@@ -183,7 +190,7 @@ fn only_the_newest_read_says_which_automations_run_a_command() {
     assert_eq!(app.commands.users(command), None);
     let newest = app.commands.users_read;
     let _ = app.update_commands(Action::Users(newest, answer(&["Nightly"])));
-    assert_eq!(app.commands.users(command).unwrap(), ["Nightly"]);
+    assert_eq!(app.commands.users(command).unwrap()[0].name, "Nightly");
 
     let _ = app.read_command_users();
     let failed = Arc::new(Err("daemon down".into()));

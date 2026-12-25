@@ -208,6 +208,92 @@ pub(super) fn close_project(
     Ok(())
 }
 
+/// Ends every run under way for `why`, once what a damaged registry said of
+/// some is lost: which of them already ran can't be told any more. With
+/// `pause`, what started them is lost as well, so each automation waits for
+/// the person to turn it on again, from then on. Each is left as one they can
+/// turn on, edit and remove.
+pub(super) fn end_after_damage(
+    tx: &Transaction<'_>,
+    why: &str,
+    pause: bool,
+    now_ms: u64,
+) -> Result<(), String> {
+    // The state's column has it as JSON.
+    tx.execute(
+        "UPDATE automation_firings SET state = '\"interrupted\"', record = json_set(record,
+             '$.state', 'interrupted', '$.finished_ms', ?1, '$.diagnostic', ?2)
+         WHERE state IN ('\"prechecking\"', '\"accepted\"', '\"running\"', '\"waiting\"')",
+        params![now_ms, why],
+    )
+    .and_then(|_| {
+        tx.execute(
+            "UPDATE automation_firings
+                 SET record = json_set(record, '$.release_pending', json('false'))
+             WHERE json_extract(record, '$.release_pending') = 1",
+            [],
+        )
+    })
+    .map_err(|error| error.to_string())?;
+    let records = tx
+        .prepare("SELECT record FROM automations WHERE deleted_ms IS NULL")
+        .map_err(|error| error.to_string())?
+        .query_map([], |row| row.get::<_, String>(0))
+        .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+        .map_err(|error| error.to_string())?;
+    for record in records {
+        let mut automation: Automation = decode(&record)?;
+        automation.active_firing = None;
+        automation.also_active.clear();
+        // Only the run that did it, which is let go of, could lift it.
+        automation.blocked = None;
+        if let Some(agent) = automation.reuse_agent
+            && !row_exists(tx, "SELECT 1 FROM agents WHERE id=?1", [agent.to_string()])?
+        {
+            automation.reuse_agent = None;
+        }
+        if !row_exists(
+            tx,
+            "SELECT 1 FROM automation_revisions WHERE automation=?1 AND revision=?2",
+            params![automation.id.to_string(), automation.execution_revision],
+        )? {
+            tx.execute(
+                "INSERT INTO automation_revisions(automation,revision,definition,target_identity)
+                 VALUES(?1,?2,?3,?4)",
+                params![
+                    automation.id.to_string(),
+                    automation.execution_revision,
+                    encode(&automation.definition)?,
+                    encode(&TargetIdentity::from(automation.target_identity.clone()))?
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        let paused = pause && automation.enabled;
+        if paused {
+            automation.enabled = false;
+            automation.next = None;
+            automation.updated_ms = now_ms;
+        }
+        write_automation(tx, &automation)?;
+        if paused {
+            automation_merges::disarm(tx, automation.id)?;
+            automation_audit::record(tx, &automation, LifecycleCause::Disabled, None)?;
+        }
+    }
+    Ok(())
+}
+
+fn row_exists(
+    tx: &Transaction<'_>,
+    query: &str,
+    of: impl rusqlite::Params,
+) -> Result<bool, String> {
+    tx.prepare_cached(query)
+        .and_then(|mut statement| statement.exists(of))
+        .map_err(|error| error.to_string())
+}
+
 /// Whether an event in any project starts `automation`, such as one that
 /// answers the prompts of every project's agents, so it belongs to no single
 /// project.
@@ -2323,6 +2409,10 @@ impl Registry {
                 summary.last_state = Some(firing.state);
             }
         }
+        if summary.enabled && summary.command.is_some() {
+            let automation = read_automation(&self.db, summary.id)?;
+            summary.wont_start = wont_start(&self.db, &automation.definition)?;
+        }
         if !summary.enabled {
             summary.paused_because = self.why_paused(
                 summary.id,
@@ -2856,7 +2946,10 @@ pub(super) fn set_enabled_in(
         }
         // Kept with it for what can't follow a command, such as an older
         // version. `require_shown_command` held it to what the person read.
-        fill_in_command(tx, &mut automation.definition, None)?;
+        fill_in_command(tx, &mut automation.definition, None).map_err(|refused| match refused {
+            Unfilled::Command(why) => format!("{why} {FIX_COMMAND}"),
+            Unfilled::Failed(error) => error,
+        })?;
     }
     // A start claimed while it was last enabled is void. A run started by hand
     // meanwhile isn't: what it may do is what is being enabled.
@@ -4065,7 +4158,7 @@ fn accept_firing(
         let current = &automation.definition.command;
         current
             .as_ref()
-            .is_some_and(|current| current.same_run_as(choice))
+            .is_some_and(|current| current.id == choice.id)
     });
     let instructions = match followed {
         Some(choice) => match command_instructions(tx, choice, &launch.target.directory)? {
@@ -4076,7 +4169,7 @@ fn accept_firing(
                     firing.trigger,
                     crate::automations::Trigger::Manual { .. }
                 ) {
-                    (firing.agreed_command != Some(now.revision)).then(|| {
+                    (!run_agreed(tx, firing, choice, &now, &launch.target.directory)?).then(|| {
                         (
                             format!(
                                 "The saved command \"{}\" was changed while this run waited to start, so it didn't. Read what it says now, then run it again.",
@@ -4109,7 +4202,7 @@ fn accept_firing(
                     tx,
                     automation,
                     firing,
-                    why,
+                    format!("{why} {FIX_COMMAND}"),
                     Some(StartProblem::Command),
                     now_ms,
                 )?;
@@ -4252,8 +4345,28 @@ fn accept_firing(
     }
 }
 
+/// What to do about a saved command an automation can't run.
+const FIX_COMMAND: &str = "Fix that under Edit, then enable it again.";
+
+/// Why [`fill_in_command`] did nothing.
+pub(super) enum Unfilled {
+    /// The command can't run in the automation as it is.
+    Command(String),
+    Failed(String),
+}
+
+impl From<Unfilled> for String {
+    fn from(refused: Unfilled) -> Self {
+        match refused {
+            Unfilled::Command(why) | Unfilled::Failed(why) => why,
+        }
+    }
+}
+
 /// A saved command as an automation's run would follow it now.
 pub(super) struct CommandNow {
+    /// Whether it asks for an input.
+    asks: bool,
     pub(super) name: String,
     pub(super) revision: u64,
     instructions: String,
@@ -4304,24 +4417,121 @@ pub(super) fn command_instructions(
         }
         Err(error) => return Err(error.to_string()),
     };
-    let (revision, definition) = (command.revision, command.definition);
+    Ok(rendered(command, choice, directory))
+}
+
+/// What `command` tells an agent in `directory` to do, given what `choice`
+/// answers it.
+fn rendered(
+    command: crate::commands::Command,
+    choice: &CommandChoice,
+    directory: &std::path::Path,
+) -> Result<CommandNow, String> {
+    let definition = command.definition;
+    match definition.render_unattended(
+        directory,
+        choice.input.as_deref(),
+        choice.question.as_deref(),
+    ) {
+        Ok(instructions) => Ok(CommandNow {
+            asks: definition.input_label.is_some(),
+            name: definition.name,
+            revision: command.revision,
+            instructions,
+        }),
+        Err(why) => Err(format!(
+            "The saved command \"{}\" can't run: {why}.",
+            definition.name
+        )),
+    }
+}
+
+/// Whether the command a run started by hand waited to follow still says what
+/// it did when the run was asked for. As for [`still_agreed`], a new name
+/// changes nothing.
+fn run_agreed(
+    db: &Connection,
+    firing: &Firing,
+    choice: &CommandChoice,
+    now: &CommandNow,
+    directory: &std::path::Path,
+) -> Result<bool, String> {
+    let Some(agreed) = firing.agreed_command else {
+        return Ok(false);
+    };
+    if agreed == now.revision {
+        return Ok(true);
+    }
+    let agreed =
+        super::commands::read_revision(db, choice.id, agreed).map_err(|error| error.to_string())?;
+    Ok(agreed
+        .and_then(|command| rendered(command, choice, directory).ok())
+        .is_some_and(|said| said.instructions == now.instructions))
+}
+
+/// Why the next run of an enabled automation won't start on its command as it
+/// is now, and what to do about it.
+fn wont_start(db: &Connection, definition: &Definition) -> Result<Option<String>, String> {
+    let Some(choice) = &definition.command else {
+        return Ok(None);
+    };
     Ok(
-        match definition.render_unattended(
-            directory,
-            choice.input.as_deref(),
-            choice.question.as_deref(),
-        ) {
-            Ok(instructions) => Ok(CommandNow {
-                name: definition.name,
-                revision,
-                instructions,
-            }),
-            Err(why) => Err(format!(
-                "The saved command \"{}\" can't run: {why}.",
-                definition.name
+        match command_instructions(db, choice, &definition.agent.target.directory)? {
+            Err(why) => Some(format!("{why} {FIX_COMMAND}")),
+            Ok(now) if still_agreed(db, definition, &now)? => None,
+            Ok(now) => Some(format!(
+                "The saved command \"{}\" was changed since this automation was agreed to. Read what it says now, then pause it and enable it again.",
+                now.name
             )),
         },
     )
+}
+
+/// Has the enabled automations that run `command` go on with what it says
+/// now, which the person who changed it knows, in the transaction that changes
+/// it. Nothing else about them changes: their next time stays, and what they
+/// have under way goes on. One the command can't run in as it is now keeps
+/// what it had, and [`wont_start`] says why.
+pub(super) fn follow_command(
+    tx: &Transaction<'_>,
+    command: Uuid,
+    now_ms: u64,
+) -> Result<(), String> {
+    let records = tx
+        .prepare_cached(
+            "SELECT record FROM automations WHERE deleted_ms IS NULL AND enabled=1
+             AND json_extract(record,'$.definition.command.id')=?1",
+        )
+        .and_then(|mut query| {
+            query
+                .query_map([command.to_string()], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(|error| error.to_string())?;
+    for record in records {
+        let mut automation: Automation = decode(&record)?;
+        let mut definition = automation.definition.clone();
+        match fill_in_command(tx, &mut definition, None) {
+            Ok(()) => {}
+            Err(Unfilled::Command(_)) => continue,
+            Err(Unfilled::Failed(error)) => return Err(error),
+        }
+        if definition == automation.definition {
+            continue;
+        }
+        automation.definition = definition;
+        automation.revision = automation
+            .revision
+            .checked_add(1)
+            .ok_or("Automation revision overflow")?;
+        automation.updated_ms = now_ms;
+        let target_identity =
+            read_target_identity(tx, automation.id, automation.execution_revision)?;
+        write_revision(tx, &automation, &target_identity)?;
+        write_automation(tx, &automation)?;
+        automation_audit::record(tx, &automation, LifecycleCause::Edited, None)?;
+    }
+    Ok(())
 }
 
 /// Has `definition`, read for a reply, hold what the saved command it runs is
@@ -4389,7 +4599,7 @@ pub(super) fn fill_in_command(
     db: &Connection,
     definition: &mut Definition,
     saved: Option<&Definition>,
-) -> Result<(), String> {
+) -> Result<(), Unfilled> {
     let Some(choice) = &mut definition.command else {
         return Ok(());
     };
@@ -4403,7 +4613,14 @@ pub(super) fn fill_in_command(
         definition.prompt.clone_from(&saved.prompt);
         return Ok(());
     }
-    let now = command_instructions(db, choice, &definition.agent.target.directory)??;
+    let now = command_instructions(db, choice, &definition.agent.target.directory)
+        .map_err(Unfilled::Failed)?
+        .map_err(Unfilled::Command)?;
+    if !now.asks {
+        // Kept, it would answer whatever the command asks for later.
+        choice.input = None;
+        choice.question = None;
+    }
     choice.name = now.name;
     choice.revision = Some(now.revision);
     definition.prompt = now.instructions;

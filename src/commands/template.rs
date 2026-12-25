@@ -202,17 +202,17 @@ impl Definition {
         if let Some(label) = asks {
             if input.is_none() {
                 return Err(format!(
-                    "it asks for \"{label}\", and the automation has nothing for that. Fill it in under Edit"
+                    "it asks for \"{label}\", and the automation has nothing for that"
                 ));
             }
             // An answer to another question isn't one to this.
             if question != Some(label) {
                 return Err(match question {
                     Some(question) => format!(
-                        "it now asks for \"{label}\", and the automation has an answer only for \"{question}\". Fill in \"{label}\" under Edit"
+                        "it now asks for \"{label}\", and the automation has an answer only for \"{question}\""
                     ),
                     None => format!(
-                        "it now asks for \"{label}\", which it didn't when the automation was saved. Fill it in under Edit"
+                        "it now asks for \"{label}\", which it didn't when the automation was saved"
                     ),
                 });
             }

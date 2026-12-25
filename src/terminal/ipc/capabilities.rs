@@ -94,6 +94,11 @@ pub enum Capability {
     WatchFiles,
     SearchFiles,
     SendOnce,
+    ChatReopens,
+    /// Whoever changes a saved command on this connection is told which
+    /// automations follow it, so the daemon has those go on with the change.
+    /// Such a client asks nothing more, so there is no request for it.
+    CommandFollowers,
 }
 
 impl Capability {
@@ -179,6 +184,8 @@ impl Capability {
         Self::WatchFiles,
         Self::SearchFiles,
         Self::SendOnce,
+        Self::ChatReopens,
+        Self::CommandFollowers,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -266,6 +273,8 @@ impl Capability {
             Self::WatchFiles => "device.files.watch.v1",
             Self::SearchFiles => "device.files.search.v1",
             Self::SendOnce => "agent.send_once.v1",
+            Self::ChatReopens => "chat.reopens.v1",
+            Self::CommandFollowers => "command.followers.v1",
         }
     }
 

@@ -111,9 +111,14 @@ pub(super) fn why_paused(
         (false, true) if held => None,
         (false, true) => Some(crate::automations::NOTHING_HOLDS_IT),
         _ if pause.cause == LifecycleCause::StartPaused => {
-            let Some(stopped_by) = current_start_problem(db, &pause)? else {
+            let Some(run) = stopped_run(db, &pause)? else {
                 return Ok(None);
             };
+            let stopped_by = run.start_problem();
+            // What is wrong with a saved command only the run says.
+            if stopped_by == Some(StartProblem::Command) && run.diagnostic.is_some() {
+                return Ok(run.diagnostic);
+            }
             pause.cause.why_paused(stopped_by)
         }
         _ => pause.cause.why_paused(None),
@@ -136,13 +141,9 @@ fn ran_since(db: &Connection, pause: &LifecycleEvent) -> Result<bool, String> {
     .map_err(|error| error.to_string())
 }
 
-/// What kept the run named by `pause` from starting, itself None for a run
-/// from before that was recorded. None if the run is gone from the history, or
-/// the automation no longer runs what it ran then.
-fn current_start_problem(
-    db: &Connection,
-    pause: &LifecycleEvent,
-) -> Result<Option<Option<StartProblem>>, String> {
+/// The run named by `pause`, which couldn't start. None if it is gone from the
+/// history, or the automation no longer runs what it ran then.
+fn stopped_run(db: &Connection, pause: &LifecycleEvent) -> Result<Option<Firing>, String> {
     let Some(firing) = pause.firing else {
         return Ok(None);
     };
@@ -157,11 +158,7 @@ fn current_start_problem(
         .optional()
         .map_err(|error| error.to_string())?;
     record
-        .map(|record| {
-            serde_json::from_str::<Firing>(&record)
-                .map(|firing| firing.start_problem())
-                .map_err(|error| error.to_string())
-        })
+        .map(|record| serde_json::from_str(&record).map_err(|error| error.to_string()))
         .transpose()
 }
 

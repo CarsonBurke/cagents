@@ -152,6 +152,9 @@ pub enum Action {
         generation: u64,
         result: Arc<Result<Proposal, String>>,
     },
+    /// Automations that don't go on with a change to a command just approved,
+    /// and why.
+    LeftBehind(String),
 }
 
 /// What decides `proposal`. Approving one that runs a saved command agrees to
@@ -1782,16 +1785,6 @@ impl Cagents {
                     Some(Proposal::Automation(automation)) => Some(decision(automation, approved)),
                     _ => None,
                 };
-                // The review named the automations that follow a changed command.
-                let told = match &state.proposal {
-                    Some(Proposal::Command(proposal)) => match proposal.change {
-                        crate::commands::Change::Edit { command, .. } => {
-                            self.commands.users(command).map(<[String]>::to_vec)
-                        }
-                        crate::commands::Change::Create => None,
-                    },
-                    _ => None,
-                };
                 state.deciding = true;
                 state.error = None;
                 let generation = state.generation;
@@ -1804,7 +1797,7 @@ impl Cagents {
                                 revision,
                                 approved,
                             };
-                            return match context.change_command(request, told.as_deref())? {
+                            return match context.command(request)? {
                                 crate::commands::Response::Proposal(proposal) => {
                                     Ok(Proposal::Command(proposal))
                                 }
@@ -1893,6 +1886,15 @@ impl Cagents {
                                 "Command request declined; no command was saved",
                             ),
                         });
+                        let changed = match receipt {
+                            Proposal::Command(command) if refresh_commands => {
+                                match command.change {
+                                    crate::commands::Change::Edit { command, .. } => Some(command),
+                                    crate::commands::Change::Create => None,
+                                }
+                            }
+                            _ => None,
+                        };
                         let id = receipt.id();
                         state.available.retain(|offered| offered.id() != id);
                         self.reproject_automation_requests();
@@ -1901,6 +1903,7 @@ impl Cagents {
                             Task::batch([
                                 close,
                                 self.update_commands(super::command_ui::Action::Changed),
+                                changed.map_or_else(Task::none, left_behind),
                             ])
                         } else {
                             close
@@ -1941,6 +1944,10 @@ impl Cagents {
                         Task::batch([focus, reread])
                     }
                 }
+            }
+            Action::LeftBehind(why) => {
+                self.status = Some(TransientNotice::warning(Raised::Asked, shown_line(why)));
+                Task::none()
             }
             Action::Reread { generation, result } => {
                 let state = &mut self.automation_approval;
@@ -2204,6 +2211,30 @@ impl Cagents {
 
 fn approval_control_id(generation: u64, role: &str) -> widget::Id {
     widget::Id::new(format!("automation-approval.{generation}.{role}"))
+}
+
+/// Says which automations don't go on with `command`, which was just changed.
+fn left_behind(command: uuid::Uuid) -> Task<Message> {
+    let read = move || {
+        let users = super::command_ui::read_users()?;
+        let users = users.get(&command).map(Vec::as_slice).unwrap_or_default();
+        Ok::<_, String>(crate::commands::Followers::of(Some(users)).wont_start())
+    };
+    iced::Task::future(async move {
+        tokio::task::spawn_blocking(read)
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()))
+    })
+    .then(|why| match why {
+        Ok(Some(why)) => Task::done(cosmic::Action::App(Message::AutomationApproval(
+            Action::LeftBehind(why.replace('\n', " ")),
+        ))),
+        Ok(None) => Task::none(),
+        Err(error) => {
+            tracing::debug!(%error, "could not tell which automations follow a command");
+            Task::none()
+        }
+    })
 }
 
 fn approval_focus(generation: u64, index: usize) -> Task<Message> {

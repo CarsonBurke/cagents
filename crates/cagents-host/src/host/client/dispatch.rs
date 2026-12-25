@@ -122,7 +122,7 @@ pub(super) fn process_admitted_request(
         ClientRequest::Candidates { authority, request } => {
             work::candidates(host, shared, authority, request)
         }
-        ClientRequest::Work(request) => work::process(host, shared, request),
+        ClientRequest::Work(request) => work::process(host, client_id, shared, request),
         ClientRequest::WatchDeviceStats => device::watch_stats(host, client_id, shared),
         ClientRequest::WatchWork => work::watch(host, client_id, shared),
         ClientRequest::WatchConversationPullRequests { conversation } => {
@@ -135,7 +135,7 @@ pub(super) fn process_admitted_request(
         ClientRequest::Command {
             authority,
             operation,
-        } => agents::command(host, authority, operation),
+        } => agents::command(host, client_id, authority, operation),
         ClientRequest::RetiredPermissionReviewer => Err(ProtocolError::new(
             ProtocolErrorCode::InvalidRequest,
             crate::terminal_ipc::RETIRED_PERMISSION_REVIEWER,

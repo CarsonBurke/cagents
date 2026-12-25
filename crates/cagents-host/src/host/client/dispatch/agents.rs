@@ -24,10 +24,12 @@ pub(super) fn automation(
 
 pub(super) fn command(
     host: &SharedHost,
+    client_id: ClientId,
     authority: crate::agent_execution::Authority,
     operation: crate::commands::Request,
 ) -> Result<RequestOutcome, ProtocolError> {
-    let response = crate::host::commands::manage(host, &authority, operation)
+    let names_followers = host.client_standing().names_followers(client_id);
+    let response = crate::host::commands::manage(host, &authority, operation, names_followers)
         .unwrap_or_else(crate::commands::Response::Refused);
     Ok((ServerResponse::Command(response), Vec::new(), false))
 }

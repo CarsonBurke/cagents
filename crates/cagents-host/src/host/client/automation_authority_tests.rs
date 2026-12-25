@@ -166,3 +166,24 @@ fn framed_automation_authority_denials_are_permission_denied_and_business_errors
     drop(client);
     server.join().unwrap();
 }
+
+/// A client that says which automations follow a changed command is known by
+/// what it offers as it connects, and only while it stays connected.
+#[test]
+fn a_client_that_names_the_followers_of_a_command_is_known_while_connected() {
+    let proof = HostSessionProof {
+        host_session_id: HostSessionId::new("command-followers"),
+        boot_id: BootId::new("fixture-boot"),
+        host_incarnation: HostIncarnation::new("fixture-incarnation"),
+    };
+    let host = Arc::new(HostLock::new(HostState::new(proof)));
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let served = Arc::clone(&host);
+    let server = thread::spawn(move || serve(peer, 1, served));
+    assert!(!host.client_standing().names_followers(1));
+    let client = ControlClient::from_stream(stream).unwrap();
+    assert!(host.client_standing().names_followers(1));
+    drop(client);
+    server.join().unwrap();
+    assert!(!host.client_standing().names_followers(1));
+}

@@ -605,6 +605,19 @@ impl Operation for ChatSettle {
     type Reply = ChatUnfinishedReply;
 }
 
+/// Says that the person can resume `chat` after this connection closes it, as
+/// after an update. Without it a close is for good, and ends the
+/// conversation's schedule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatReopens {
+    pub chat: TerminalId,
+}
+
+impl Operation for ChatReopens {
+    const CAPABILITY: Capability = Capability::ChatReopens;
+    type Reply = ();
+}
+
 /// Reads what each chat was last asked and last said, as far as it changed;
 /// see [`crate::chat::latest`]. As JSON, so an exchange can gain fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1800,7 +1813,7 @@ impl NamedEnvelope {
             request_id,
             proof,
             name: capability.name().to_owned(),
-            payload: postcard::to_allocvec(&payload)?,
+            payload: postcard::to_stdvec(&payload)?,
         })
     }
 
@@ -2035,6 +2048,17 @@ mod tests {
                 settled: vec![session],
                 ..Reply::default()
             }),
+        );
+    }
+
+    #[test]
+    fn chat_reopens_frames_match_the_recording() {
+        exchange_matches_its_recording(
+            330,
+            &ChatReopens {
+                chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+            },
+            &(),
         );
     }
 
@@ -3139,6 +3163,7 @@ mod tests {
             waiting: None,
             blocked: None,
             paused_because: None,
+            wont_start: None,
             visibility: Visibility::Headfull,
             event: None,
             command: None,
@@ -3742,7 +3767,7 @@ mod tests {
             serde_json::to_value(&outcome).unwrap(),
             serde_json::json!({"Failed": "Claude Code could not read usage just now"})
         );
-        let sent = postcard::to_allocvec(&AccountCheckReply(AccountChecked::new(outcome.clone())));
+        let sent = postcard::to_stdvec(&AccountCheckReply(AccountChecked::new(outcome.clone())));
         let AccountCheckReply(read) = postcard::from_bytes(&sent.unwrap()).unwrap();
         assert_eq!(read.into_outcome(), outcome);
     }
@@ -4014,7 +4039,7 @@ mod tests {
             (crate::device_trust::RelayReach::Hooked, 3u8),
         ] {
             let reply = RelayReply::Replied { reach, waits: true };
-            let encoded = postcard::to_allocvec(&reply).unwrap();
+            let encoded = postcard::to_stdvec(&reply).unwrap();
             assert_eq!(encoded, vec![3, wire_index, 1]);
             assert_eq!(postcard::from_bytes::<RelayReply>(&encoded).unwrap(), reply);
         }

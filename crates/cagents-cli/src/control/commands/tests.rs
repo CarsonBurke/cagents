@@ -6,8 +6,7 @@ use cagents::{
     model::{AgentId, RunId},
 };
 
-/// Answers requests, and keeps what the automations were last told to follow.
-struct Stub<F>(F, Option<(Uuid, u64)>);
+struct Stub<F>(F);
 
 impl<F> Transport for Stub<F>
 where
@@ -21,14 +20,17 @@ where
         Ok(Vec::new())
     }
 
-    fn automations_running(&mut self, _command: Uuid) -> Option<Vec<String>> {
-        Some(vec!["Nightly".into(), "Weekly".into()])
-    }
-
-    /// "Weekly" is held up by something else.
-    fn follow(&mut self, command: Uuid, revision: u64) -> Option<Vec<String>> {
-        self.1 = Some((command, revision));
-        Some(vec!["Weekly".into()])
+    fn automations_running(&mut self, _command: Uuid) -> Option<Vec<Follower>> {
+        let follower = |name: &str, enabled, wont_start: Option<&str>| Follower {
+            name: name.into(),
+            enabled,
+            wont_start: wont_start.map(str::to_owned),
+        };
+        Some(vec![
+            follower("Nightly", true, None),
+            follower("Weekly", true, Some("It asks for \"Part\".")),
+            follower("Paused", false, None),
+        ])
     }
 }
 
@@ -37,7 +39,7 @@ fn execute_with(
     project_path: impl FnOnce(Option<PathBuf>) -> Result<PathBuf, AppError>,
     send: impl FnMut(Request, Option<Instant>) -> Result<Response, AppError>,
 ) -> Result<CommandOutput, AppError> {
-    super::execute_with(command, project_path, &mut Stub(send, None))
+    super::execute_with(command, project_path, &mut Stub(send))
 }
 
 fn arguments(args: &[&str]) -> CommandCommand {
@@ -766,10 +768,11 @@ fn a_changed_command_names_the_automations_that_follow_it() {
     }
 }
 
-/// Changing a command, or approving a change to it, has the automations that
-/// run it follow what it says from then on, and names the ones that don't.
+/// After a command is changed, or a change to it approved, the ones that can't
+/// go on with it are named, with the reason. A paused one is neither said to
+/// follow nor to be kept from it.
 #[test]
-fn the_automations_of_a_command_follow_the_change_a_person_makes() {
+fn a_changed_command_names_the_automations_that_do_not_follow_it() {
     use cagents::{agent_execution::Lineage, commands::Proposal, model::TerminalId};
 
     let command = saved(Uuid::from_u128(1));
@@ -807,35 +810,39 @@ fn the_automations_of_a_command_follow_the_change_a_person_makes() {
             approved.clone(),
             true,
         ),
-        // An agent's edit only asks, and reading a decision makes none.
+        // An agent's edit only asks.
         (
             vec!["edit", &id, "--revision", "3", "--definition", path],
             decided(ProposalState::Pending),
             false,
         ),
-        (vec!["proposals", &id], approved, false),
+        (vec!["proposals", &id], approved, true),
         (
             vec!["reject", &id, "--revision", "1"],
             decided(ProposalState::Declined),
             false,
         ),
     ] {
-        let mut stub = Stub(
-            |_: Request, _: Option<Instant>| Ok::<_, AppError>(reply.clone()),
-            None,
-        );
-        let output = super::execute_with(arguments(&words), |_| unreachable!(), &mut stub).unwrap();
-        assert_eq!(stub.1, changed.then_some((command.id, 4)), "{words:?}");
+        let output = execute_with(
+            arguments(&words),
+            |_| unreachable!(),
+            |_, _| Ok(reply.clone()),
+        )
+        .unwrap();
+        let follows = output
+            .human
+            .contains("The automation “Nightly” will follow");
+        let kept = output
+            .human
+            .contains("The automation “Weekly” won't start by itself. It asks for \"Part\".");
+        assert_eq!(kept, changed, "{words:?}");
+        assert!(follows || !changed, "{words:?}");
+        assert!(!output.human.contains("“Paused”"), "{words:?}");
         if changed {
-            assert!(
-                output
-                    .human
-                    .contains("The automation “Nightly” will follow")
-            );
-            assert!(output.human.contains("The automation “Weekly” won't start"));
-            assert_eq!(output.data["automations_waiting"], json!(["Weekly"]));
-        } else {
-            assert!(output.data.get("automations_waiting").is_none());
+            let told = &output.data["automations"];
+            assert_eq!(told[0]["wont_start"], Value::Null);
+            assert_eq!(told[1]["wont_start"], "It asks for \"Part\".");
+            assert_eq!(told[2]["enabled"], false);
         }
     }
 }
