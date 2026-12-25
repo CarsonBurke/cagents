@@ -5207,6 +5207,26 @@ fn unsent_messages_of_every_project_are_one_press_away() {
     assert!(app.resume_ui.holds_unsent());
 }
 
+/// In its last week the preview says until when an unsent message is kept.
+#[test]
+fn an_unsent_message_says_when_it_goes_in_its_last_week() {
+    const DAY: i64 = 24 * 60 * 60 * 1000;
+    let now = unix_millis();
+    let kept = |days_ago: i64| crate::model::KeptChatDraft {
+        text: "Ask about the invoice".into(),
+        closed_at_unix_ms: now - days_ago * DAY,
+        ..Default::default()
+    };
+    let ends = |drafts: &[&crate::model::KeptChatDraft]| {
+        let unsent = unsent::Unsent::of(drafts, false, Vec::new()).unwrap();
+        unsent.ends(now)
+    };
+    let (new, old) = (kept(1), kept(27));
+    assert_eq!(ends(&[&new]), None);
+    assert!(ends(&[&old]).is_some());
+    assert_eq!(ends(&[&new, &old]), ends(&[&old]), "the first to go");
+}
+
 /// Delete, with nothing typed, throws an unsent message away: a chat never
 /// started leaves the list, any other loses its mark. Undo brings back each in
 /// turn, and only leaving the list lets go of them.

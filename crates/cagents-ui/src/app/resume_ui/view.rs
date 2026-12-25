@@ -653,7 +653,13 @@ impl Cagents {
     /// The preview's account of the chosen conversation, a line each, for a
     /// panel too narrow to show it beside the list.
     fn resume_details<'a>(&'a self, row: &'a Row, now: i64) -> Element<'a, Message> {
-        let mut about = resume_identity(row);
+        // First, as the end of a long line fades out.
+        let ends = row.unsent.as_ref().and_then(|unsent| unsent.ends(now));
+        let mut about: Vec<_> = ends
+            .map(|day| format!("Kept until {day}"))
+            .into_iter()
+            .collect();
+        about.extend(resume_identity(row));
         about.extend(resume_facts(row, now));
         let mut lines: Vec<Element<'a, Message>> = vec![
             FadeText::caption(about.join(" · "))
@@ -776,7 +782,7 @@ impl Cagents {
             workspace_switcher::rule(Length::Fill, Length::Fixed(design::BORDER_WIDTH)),
             crate::interaction::overflow_fade_y(
                 widget::scrollable(
-                    widget::container(self.resume_said(row))
+                    widget::container(self.resume_said(row, now))
                         .padding(design::with_vertical_rail(Padding::new(space::M)))
                         .width(Length::Fill),
                 )
@@ -849,25 +855,31 @@ impl Cagents {
     }
 
     /// What the chosen chat had not sent, then how its conversation went.
-    fn resume_said<'a>(&'a self, row: &'a Row) -> Element<'a, Message> {
+    fn resume_said<'a>(&'a self, row: &'a Row, now: i64) -> Element<'a, Message> {
         let Some(unsent) = &row.unsent else {
             return self.resume_conversation(row);
         };
-        if row.never_started() {
-            return unsent_text(unsent);
+        let ends = unsent.ends(now).map(|day| format!("Kept until {day}"));
+        // The row says that it was not sent. This tells it from the
+        // conversation below it.
+        let wrote = (!row.never_started()).then(|| "You wrote".to_owned());
+        let about: Vec<_> = wrote.into_iter().chain(ends).collect();
+        let mut parts: Vec<Element<'a, Message>> = Vec::new();
+        if !about.is_empty() {
+            parts.push(
+                design::caption(about.join(" · "))
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .into(),
+            );
         }
-        widget::column::with_children(vec![
-            // The row says that it was not sent. This tells it from the
-            // conversation below it.
-            design::caption("You wrote")
-                .class(cosmic::theme::Text::Custom(design::muted_text))
-                .into(),
-            unsent_text(unsent),
-            self.resume_conversation(row),
-        ])
-        .spacing(space::M)
-        .width(Length::Fill)
-        .into()
+        parts.push(unsent_text(unsent));
+        if !row.never_started() {
+            parts.push(self.resume_conversation(row));
+        }
+        widget::column::with_children(parts)
+            .spacing(space::M)
+            .width(Length::Fill)
+            .into()
     }
 
     /// How the conversation went, as its pane shows it: the reader's first
