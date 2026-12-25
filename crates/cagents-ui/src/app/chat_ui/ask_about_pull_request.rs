@@ -7,6 +7,7 @@ use crate::{
         request_failure::Activity,
         work_ui::transport::{Context, Purpose},
     },
+    chat::quotation::Quoted,
     pull_request_review::{Action as ReviewAction, AgentAsk, ReviewTarget, discussion_ui},
     repository_widget::AskedLines,
     work::{
@@ -62,10 +63,14 @@ impl Cagents {
         })
     }
 
-    /// The same for `quote`, lines of the pull request selected on `card`,
-    /// for [`Self::put_lines_in_agents_chat`]. Asked again before that is
-    /// known, they still go there once.
-    pub(super) fn ask_agent_about_lines(&mut self, card: CardId, quote: String) -> Task<Message> {
+    /// The same for `quote`, of lines, a discussion or the failed checks of the
+    /// pull request on `card`, for [`Self::put_lines_in_agents_chat`]. Asked
+    /// again before that is known, it still goes there once.
+    pub(in crate::app) fn ask_agent_about_quote(
+        &mut self,
+        card: CardId,
+        quote: String,
+    ) -> Task<Message> {
         let focused = self.workspace.focused();
         let elsewhere = self.card_elsewhere_device(card).is_some();
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
@@ -77,12 +82,13 @@ impl Cagents {
         if pane.asking_about.iter().any(|asked| asked.quote == quote) {
             return Task::none();
         }
+        let asked = Quoted::in_quote(&quote);
         pane.asking_about.push(AskedLines {
             quote: quote.clone(),
             file: pane.runtime.selected_path().map(Path::to_owned),
             opener: None,
         });
-        self.status = Some(ask_about_lines::finding_chat(card));
+        self.status = Some(ask_about_lines::finding_chat(card, asked));
         let work = (!elsewhere).then(|| pull_request_work(pull_request(&target)));
         cosmic::task::future(async move {
             let work = match work {
@@ -102,9 +108,10 @@ impl Cagents {
 
     /// Puts `quote` in the chat [`Self::chat_working_on`] the pull request, in
     /// the chat this window opened for it while that chat stays open and can
-    /// take a message, or else in a new one. Whoever went to another pane since
-    /// is not taken from it, and whoever went on to another file there keeps
-    /// reading it. Nothing is sent.
+    /// take a message, or else in a new one, and a notice says so when it isn't
+    /// the first and nothing else is on its way. Whoever went to another pane
+    /// since is not taken from it, and whoever went on to another file there
+    /// keeps reading it. Nothing is sent.
     pub(in crate::app) fn put_lines_in_agents_chat(
         &mut self,
         card: CardId,
@@ -127,13 +134,20 @@ impl Cagents {
             self.resolve_notice(NoticeKey::AskedLines(card));
         }
         let key = PullRequestChatKey::of(&target);
-        let chat = self.pull_request_chat(&target, workers);
+        let working = self.chat_working_on(&target, workers);
+        let found = working.is_some();
+        let chat = working.or_else(|| self.remembered_pull_request_chat(&target));
         let to = chat.as_ref().map(|(chat, _)| *chat);
         if !still_there || self.went_on(focused, to) {
+            let (what, again) = match Quoted::in_quote(&quote) {
+                Quoted::Lines => ("lines were", "Select them there to ask again."),
+                Quoted::Discussion => ("discussion was", "Ask again there."),
+                Quoted::Checks => ("failed checks were", "Ask again there."),
+            };
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
                 format!(
-                    "You left pull request #{} before its lines were added to a chat. Select them there to ask again.",
+                    "You left pull request #{} before its {what} added to a chat. {again}",
                     target.pull_request.number
                 ),
             ));
@@ -150,10 +164,17 @@ impl Cagents {
             let (chat, opened) = self.draft_new_chat_at(target.worktree, &quote);
             if let Some(chat) = chat {
                 self.remember_pull_request_chat(key, chat);
+                if !waiting {
+                    self.say_where_quoted(chat, &quote, "a new chat".to_owned());
+                }
             }
             return opened;
         };
-        self.quote_in_open_chat(chat, &session, quote)
+        let quoted = self.quote_in_open_chat(chat, &session, quote.clone());
+        if !found && !waiting {
+            self.say_where_quoted(chat, &quote, self.pane_name(chat));
+        }
+        quoted
     }
 
     /// The open chat to route a pull request's questions or quoted lines to:
@@ -694,6 +715,147 @@ mod tests {
         );
     }
 
+    const THREAD: &str = "About src/a.rs:6, in a discussion on pull request #7:\n\n```text\nann wrote:\n> Why?\n```\n\n";
+
+    /// A discussion waits folded above what is written there, and unsent.
+    #[test]
+    fn a_discussion_goes_to_the_chat_that_made_the_pull_request() {
+        let (mut app, card, ask) = asking("");
+        let (folder, runtime) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        app.worktree_protections
+            .use_fixture_runtime(runtime.path().to_owned());
+        let maker = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("maker"));
+        let other = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("other"));
+        write(&mut app, maker, "First this.");
+        app.workspace.focus(card).unwrap();
+        let workers = [session(&app, maker)];
+        drop(app.put_lines_in_agents_chat(card, Some(card), THREAD.into(), ask.target, &workers));
+        let runtime = chat_runtime(&app, maker);
+        let quotes = runtime.composer.quotes();
+        assert!(matches!(quotes, [quote] if quote.subject() == Quoted::Discussion));
+        assert_eq!(runtime.composer.words().trim_end(), "First this.");
+        assert!(runtime.commands.is_idle(), "nothing is sent");
+        assert_eq!(chat_runtime(&app, other).composer.text().trim(), "");
+        assert_eq!(chats(&app), 2);
+    }
+
+    #[test]
+    fn failed_checks_begin_a_new_chat_when_no_chat_made_it() {
+        const CHECKS: &str = "About 1 check that didn't pass, in the failed checks of pull request #7:\n\n```text\nCI / test: failed\n```\n\n";
+        let (mut app, card, ask) = asking("");
+        let folder = tempfile::tempdir().unwrap();
+        let other = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("other"));
+        app.workspace.focus(card).unwrap();
+        let workers = [TerminalId::new()];
+        drop(app.put_lines_in_agents_chat(card, Some(card), CHECKS.into(), ask.target, &workers));
+        assert_eq!(chat_runtime(&app, other).composer.text().trim(), "");
+        assert_eq!(chats(&app), 2);
+        let opened = app
+            .durable
+            .cards
+            .iter()
+            .find(|card| matches!(card.kind, CardKind::Chat(_)) && card.id != other)
+            .expect("a new chat")
+            .id;
+        let runtime = chat_runtime(&app, opened);
+        assert!(runtime.is_draft(), "nothing is started");
+        let quotes = runtime.composer.quotes();
+        assert!(matches!(quotes, [quote] if quote.subject() == Quoted::Checks));
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|notice| notice.message.starts_with("The failed checks are in"))
+        );
+    }
+
+    /// The chat last used in the same folder can be about anything, so what is
+    /// asked begins a chat of its own, and what follows joins it.
+    #[test]
+    fn whatever_is_asked_next_joins_the_chat_begun_for_its_pull_request() {
+        let (mut app, card, ask) = asking("");
+        let folder = tempfile::tempdir().unwrap();
+        let beside = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("beside"));
+        let target = ReviewTarget {
+            worktree: folder.path().to_owned(),
+            ..ask.target
+        };
+        assert_eq!(app.chat_beside(card, folder.path()), Some(beside));
+        app.workspace.focus(card).unwrap();
+        let checks = "About 1 check that didn't pass, in the failed checks of pull request #7:\n\n```text\nCI / test: failed\n```\n\n";
+        let to = |app: &mut Cagents, quote: &str| {
+            let focused = app.workspace.focused();
+            drop(app.put_lines_in_agents_chat(card, focused, quote.into(), target.clone(), &[]));
+        };
+        let said = |app: &Cagents, what: &str| {
+            let notice = app.status.as_ref().expect("a notice");
+            notice.message.starts_with(what)
+        };
+
+        to(&mut app, THREAD);
+        assert!(said(&app, "The discussion is in"));
+        to(
+            &mut app,
+            "About src/a.rs:6, in pull request #7:\n\n```rs\nlet a;\n```\n\n",
+        );
+        to(&mut app, checks);
+        assert!(said(&app, "The failed checks are in"));
+        assert_eq!(chats(&app), 2);
+        assert!(chat_runtime(&app, beside).composer.quotes().is_empty());
+        let opened = app.workspace.focused().expect("the new chat is shown");
+        assert_eq!(chat_runtime(&app, opened).composer.quotes().len(), 3);
+
+        // Sending empties its message box, and it is still the chat for the
+        // next, also after another pull request on the same page.
+        let runtime = chat_runtime_mut(&mut app, opened);
+        while runtime.change_quotes(|composer| composer.remove_quote(0)) {}
+        let eight = ReviewTarget {
+            worktree: folder.path().to_owned(),
+            ..review::target(8)
+        };
+        drop(app.apply_pull_request_review(card, ReviewAction::Open(eight.clone())));
+        app.workspace.focus(card).unwrap();
+        let other = checks.replace("#7", "#8");
+        drop(app.put_lines_in_agents_chat(card, Some(card), other, eight, &[]));
+        assert_eq!(chats(&app), 3);
+        assert!(chat_runtime(&app, opened).composer.quotes().is_empty());
+        drop(app.apply_pull_request_review(card, ReviewAction::Open(target.clone())));
+        app.workspace.focus(card).unwrap();
+        to(&mut app, THREAD);
+        assert_eq!(chat_runtime(&app, opened).composer.quotes().len(), 1);
+        assert_eq!(chats(&app), 3);
+    }
+
+    #[test]
+    fn a_discussion_goes_nowhere_once_the_person_left() {
+        let (mut app, card, ask) = asking("");
+        let folder = tempfile::tempdir().unwrap();
+        let maker = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("maker"));
+        let other = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("other"));
+        let workers = [session(&app, maker)];
+        app.workspace.focus(card).unwrap();
+        let said = |app: &Cagents| {
+            let notice = app.status.as_ref().expect("a notice");
+            notice.message.to_string()
+        };
+        drop(app.ask_agent_about_quote(card, THREAD.into()));
+        assert_eq!(
+            said(&app),
+            "Finding the chat that worked on this pull request…"
+        );
+        drop(app.workspace.focus(other));
+        drop(app.put_lines_in_agents_chat(card, Some(card), THREAD.into(), ask.target, &workers));
+        assert_eq!(app.workspace.focused(), Some(other));
+        assert_eq!(chat_runtime(&app, maker).composer.text().trim(), "");
+        assert_eq!(
+            said(&app),
+            "You left pull request #7 before its discussion was added to a chat. Ask again there."
+        );
+        let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&card) else {
+            panic!("a pull request pane");
+        };
+        assert!(pane.asking_about.is_empty(), "it can be asked about again");
+    }
+
     /// Whoever is on the next file by the time the chat is found keeps
     /// reading it.
     #[test]
@@ -1048,7 +1210,9 @@ mod tests {
         drop(app.put_lines_in_agents_chat(card, Some(card), SECOND.into(), ask.target, &[]));
         assert!(!app.notice_stands(NoticeKey::AskedLines(card)));
         assert!(
-            app.status.is_none(),
+            app.status
+                .as_ref()
+                .is_some_and(|notice| notice.message.starts_with("The lines are in")),
             "the second quote is not discarded with a left-PR warning"
         );
         let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&card) else {
