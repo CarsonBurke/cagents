@@ -69,7 +69,12 @@ impl Fixture {
     }
 
     fn settle(&self) {
-        settle(&self.repository, &CancellationToken::new()).unwrap();
+        settle(&self.repository, &self.log(), &CancellationToken::new()).unwrap();
+    }
+
+    /// Where the daemon writes what it deletes.
+    fn log(&self) -> PathBuf {
+        self.worktree.with_file_name("deleted-worktrees.log")
     }
 
     /// What Git prints in the repository.
@@ -222,6 +227,45 @@ fn a_deletion_that_was_cut_short_neither_strands_its_worktree_nor_is_told_of() {
     fixture.remove();
     assert_eq!(fixture.told(), Vec::<String>::new());
     fixture.restore(&kept);
+}
+
+/// The log said that it goes, and nobody was left to say that it didn't.
+#[test]
+fn the_log_says_that_a_worktree_stayed_when_the_daemon_stopped() {
+    let fixture = Fixture::new();
+    let head = fixture.read(&["rev-parse", "feature"]);
+    let head = head.trim_end();
+    let path = &fixture.worktree;
+    let deleting = |path: &Path, commit: &str| {
+        format!(
+            "2026-12-24T00:00:00Z deleting {path:?}, branch \"feature\", last commit {commit}\n"
+        )
+    };
+    let settled = |before: &str| {
+        std::fs::write(fixture.log(), before).unwrap();
+        fixture.save(true);
+        fixture.settle();
+        assert_eq!(fixture.refs(FINISHED_REFS), Vec::<String>::new());
+        let log = std::fs::read_to_string(fixture.log()).unwrap();
+        log.strip_prefix(before).unwrap().to_owned()
+    };
+    let other = path.with_file_name("feature-2");
+    let before = deleting(path, head) + &deleting(&other, head);
+    let told = settled(&before);
+    let failed = format!("could not delete {path:?}: ");
+    assert_eq!(told.lines().count(), 1, "{told}");
+    assert!(told.contains(&failed), "{told}");
+    // Once is enough, and what an earlier worktree there was on says nothing.
+    assert_eq!(settled(&(before + &told)), "");
+    assert_eq!(settled(&deleting(path, &"0".repeat(40))), "");
+    assert_eq!(settled(&deleting(&other, head)), "");
+
+    // Until that can be written, it is tried again.
+    std::fs::remove_file(fixture.log()).unwrap();
+    std::fs::create_dir(fixture.log()).unwrap();
+    let record = fixture.save(true);
+    fixture.settle();
+    assert_eq!(fixture.refs(FINISHED_REFS), [record]);
 }
 
 #[test]
