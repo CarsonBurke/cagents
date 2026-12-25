@@ -1390,10 +1390,9 @@ fn decide_removal(
     } else {
         Keep::Nothing
     };
-    plan.permits(keep, arguments.delete_branch)
-        .map_err(|reason| {
-            AppError::new("work_removal_refused", format!("{described}\n\n{reason}"))
-        })?;
+    if let Some(refusal) = refused_plan(plan, &described, keep, arguments.delete_branch) {
+        return Err(AppError::new("work_removal_refused", refusal));
+    }
     let token = match (arguments.token.as_deref(), plan.inspection.token.as_deref()) {
         (Some(expected), Some(current)) if expected != current => {
             return Err(AppError::new(
@@ -1566,6 +1565,21 @@ fn snapshots_output(
         data,
         human,
     }
+}
+
+/// What to print instead of removing, when `keep` and `delete_branch` don't
+/// allow it. A blocked worktree's plan already says why.
+fn refused_plan(
+    plan: &RemovalPlan,
+    described: &str,
+    keep: Keep,
+    delete_branch: bool,
+) -> Option<String> {
+    let reason = plan.permits(keep, delete_branch).err()?;
+    Some(match plan.inspection.verdict {
+        Verdict::Blocked(_) => described.to_owned(),
+        _ => format!("{described}\n\n{reason}"),
+    })
 }
 
 /// The plan's verdict, then what it counted and what removal deletes.
