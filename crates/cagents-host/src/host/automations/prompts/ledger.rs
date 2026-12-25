@@ -7,7 +7,7 @@
 //! seen, and each owner has at most one turn, a firing, at a time. What is
 //! settled is settled for every owner: no prompt is decided twice.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use uuid::Uuid;
 
@@ -49,7 +49,13 @@ struct Tracked {
     own_failures: usize,
     /// Whether a turn has worked since the last of them.
     others_decided: bool,
+    /// Whether it was already given back by [`Ledger::decide_anew`].
+    decided_anew: bool,
 }
+
+/// The messages of a session, by ID, that an automation was shown with a
+/// prompt.
+pub(super) type Shown = BTreeSet<String>;
 
 /// One firing deciding some of its automation's prompts.
 #[derive(Debug, Clone, PartialEq)]
@@ -58,6 +64,8 @@ pub(super) struct Turn {
     /// Each prompt with how the reply names it, as it was when the turn
     /// started.
     pub(super) prompts: Vec<(String, Key, chat::Request)>,
+    /// What each prompt's session had said by then.
+    pub(super) shown: BTreeMap<Key, Shown>,
 }
 
 /// Whether an automation may still answer a prompt it was asked about.
@@ -168,6 +176,7 @@ impl Ledger {
                 failed_ms: 0,
                 own_failures: 0,
                 others_decided: false,
+                decided_anew: false,
             });
         }
         newly_settled
@@ -292,6 +301,22 @@ impl Ledger {
             return false;
         }
         self.prompts.get_mut(key).expect("current").reviewing = false;
+        true
+    }
+
+    /// Gives a prompt back to its automation to decide on what its session
+    /// says now, as when the person wrote there meanwhile. Only once, so that
+    /// it doesn't go round while they keep writing: false after that, or when
+    /// it no longer waits on a turn.
+    pub(super) fn decide_anew(&mut self, key: &Key, request: &chat::Request) -> bool {
+        if !self.is_current(key, request) {
+            return false;
+        }
+        let tracked = self.prompts.get_mut(key).expect("current");
+        if std::mem::replace(&mut tracked.decided_anew, true) {
+            return false;
+        }
+        tracked.reviewing = false;
         true
     }
 

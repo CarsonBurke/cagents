@@ -56,6 +56,7 @@ fn start_at(ledger: &mut Ledger, owner: Uuid, now_ms: u64) -> Turn {
     let turn = Turn {
         firing: Uuid::new_v4(),
         prompts,
+        shown: BTreeMap::new(),
     };
     ledger.begin(owner, turn.clone(), now_ms);
     turn
@@ -82,6 +83,33 @@ fn the_persons_answer_first_drops_the_automations() {
     // An answered prompt is not reported as left for the person.
     assert!(ledger.observe(nothing(), none(), 7_000).is_empty());
     assert!(!ledger.is_active());
+}
+
+#[test]
+fn a_prompt_goes_back_to_be_decided_anew_only_once() {
+    let session = TerminalId::new();
+    let prompt = request("r1", "Push");
+    let shown = || to_a([(session, prompt.clone())]);
+    let mut ledger = Ledger::default();
+    ledger.observe(shown(), none(), 0);
+    let turn = start(&mut ledger, A);
+    let (_, key, expected) = &turn.prompts[0];
+    ledger.end_turn(A);
+    assert!(ledger.decide_anew(key, expected));
+    assert!(!ledger.decide_anew(key, expected), "it waits on no turn");
+    assert!(ledger.is_active());
+
+    // A failed run in between, or another look at the sessions, gives it no
+    // further chance.
+    start(&mut ledger, A);
+    ledger.end_turn(A);
+    assert!(ledger.retry(key, expected, 0));
+    ledger.observe(shown(), none(), 1_000);
+    let later = 60 * 60 * 1000;
+    assert_eq!(start_at(&mut ledger, A, later).prompts.len(), 1);
+    ledger.end_turn(A);
+    assert!(!ledger.decide_anew(key, expected));
+    assert_eq!(ledger.claim(key, expected, later), Claim::Current);
 }
 
 #[test]

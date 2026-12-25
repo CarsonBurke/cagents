@@ -1436,10 +1436,6 @@ fn a_reader_away_from_the_end_keeps_their_window_as_the_turn_grows() {
     assert_eq!(following.items.last().unwrap().id, "row-999");
 }
 
-/// A reader who scrolls up within a message too long for one window, at
-/// the end of the conversation, keeps the part they are reading. Rebuilt
-/// around that message, the window went back to its start and ended
-/// inside it, so newer history was left unloaded below the reader.
 #[test]
 fn the_newest_rows_are_read_while_the_window_stays_with_its_reader() {
     let shown = |window: &Window| {
@@ -1514,6 +1510,10 @@ fn the_newest_rows_are_read_while_the_window_stays_with_its_reader() {
     assert_eq!((store.pending_earlier, store.pending_pivot), waiting);
 }
 
+/// A reader who scrolls up within a message too long for one window, at
+/// the end of the conversation, keeps the part they are reading. Rebuilt
+/// around that message, the window went back to its start and ended
+/// inside it, so newer history was left unloaded below the reader.
 #[test]
 fn a_seek_within_a_long_newest_message_holds_the_window_shown() {
     let mut store = Store::at(std::env::temp_dir()).unwrap();
