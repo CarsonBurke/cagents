@@ -203,7 +203,15 @@ impl Git<'_> {
         to: &str,
         filter: Option<&str>,
     ) -> Result<Vec<Vec<u8>>, ContentError> {
-        let mut arguments = vec!["diff-tree", "-r", "-z", "--name-only", "--no-renames"];
+        let mut arguments = vec![
+            "diff-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            "--no-renames",
+            // A submodule can ask to be left out of a diff.
+            "--ignore-submodules=none",
+        ];
         arguments.extend(git_read::PLAIN_DIFF);
         arguments.extend(filter);
         arguments.extend([from, to]);

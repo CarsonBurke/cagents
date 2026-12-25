@@ -535,6 +535,46 @@ fn a_checked_out_submodule_is_beyond_a_snapshot() {
     assert_eq!(inspection.nested, ["sub/"]);
 }
 
+/// The project can ask Git to leave a submodule out of what it compares.
+#[test]
+fn a_staged_submodule_commit_is_unsaved_though_the_submodule_is_ignored() {
+    let fixture = Fixture::new();
+    let point = || {
+        let entry = format!("160000,{},sub", fixture.head());
+        git(
+            &fixture.worktree,
+            &["update-index", "--add", "--cacheinfo", &entry],
+        );
+    };
+    write(
+        &fixture.worktree,
+        ".gitmodules",
+        "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n\tignore = all\n",
+    );
+    git(&fixture.worktree, &["add", ".gitmodules"]);
+    point();
+    git(&fixture.worktree, &["commit", "-q", "-m", "a submodule"]);
+    std::fs::create_dir(fixture.worktree.join("sub")).unwrap();
+    let head = fixture.head();
+    git(&fixture.repository, &["merge", "-q", "--ff-only", &head]);
+    assert_eq!(fixture.inspect().staged, 0);
+
+    point();
+    let inspection = fixture.inspect();
+    assert_eq!(inspection.staged, 1);
+    assert!(
+        matches!(
+            inspection.verdict,
+            Verdict::Unsaved {
+                uncommitted: true,
+                ..
+            }
+        ),
+        "{:?}",
+        inspection.verdict
+    );
+}
+
 /// `git submodule deinit` empties the folder, while the submodule's own
 /// repository, with commits that may be nowhere else, stays in the worktree's
 /// record and goes with it.

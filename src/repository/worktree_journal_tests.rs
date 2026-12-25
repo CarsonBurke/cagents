@@ -544,6 +544,116 @@ fn work_that_came_into_a_missing_worktrees_record_since_stops_its_replacement() 
     assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
 }
 
+/// Why no worktree on foo is made at `destination`.
+fn refusal(fixture: &Fixture, destination: &Path) -> String {
+    fixture
+        .service
+        .resolve_worktree_request(
+            &input_at(fixture, "foo", destination),
+            &CancellationToken::new(),
+        )
+        .unwrap_err()
+        .to_string()
+}
+
+/// Whoever locks it says that it isn't gone.
+#[test]
+fn a_missing_worktree_locked_since_the_request_is_not_replaced() {
+    let mut fixture = Fixture::new();
+    let (destination, admin) = missing_worktree(&mut fixture, |_, _| {});
+    let original = fixture.request.operation_id;
+    fixture.resolve(input_at(&fixture, "foo", &destination));
+    assert!(fixture.request.replaces_missing);
+    let path = destination.to_str().unwrap();
+    fixture.git(&["worktree", "lock", path]);
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(
+        report.state,
+        WorktreeOperationState::NotCreated,
+        "{report:?}"
+    );
+    assert!(report.detail.contains("git worktree unlock"), "{report:?}");
+    assert!(admin.join("locked").exists() && !destination.exists());
+    assert!(fixture.holds(original), "nothing was replaced");
+
+    fixture.git(&["worktree", "unlock", path]);
+    fixture.request.operation_id = OperationId::new();
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+}
+
+/// The project can ask Git to leave a submodule out of what it compares.
+#[test]
+fn a_creation_replaces_no_missing_worktree_with_a_staged_submodule_commit() {
+    let mut fixture = Fixture::new();
+    let (destination, _) = missing_worktree(&mut fixture, |fixture, worktree| {
+        let git = |arguments: &[&str]| fixture.git(&[&["-C", worktree][..], arguments].concat());
+        fs::write(
+            Path::new(worktree).join(".gitmodules"),
+            "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n\tignore = all\n",
+        )
+        .unwrap();
+        git(&["add", ".gitmodules"]);
+        let point = || {
+            let entry = format!("160000,{},sub", git(&["rev-parse", "HEAD"]));
+            git(&["update-index", "--add", "--cacheinfo", &entry]);
+        };
+        point();
+        git(&["commit", "-m", "a submodule"]);
+        point();
+    });
+    let error = refusal(&fixture, &destination);
+    assert!(error.contains("still keeps staged changes"), "{error}");
+}
+
+/// A path that was only announced to Git has no content in the record.
+#[test]
+fn a_path_only_meant_to_be_added_is_not_staged() {
+    let mut fixture = Fixture::new();
+    let (destination, _) = missing_worktree(&mut fixture, |fixture, worktree| {
+        fs::write(Path::new(worktree).join("new.txt"), "not staged\n").unwrap();
+        fixture.git(&["-C", worktree, "add", "--intent-to-add", "new.txt"]);
+    });
+    fixture.resolve(input_at(&fixture, "foo", &destination));
+    assert!(fixture.request.replaces_missing);
+}
+
+/// Git makes and copies some settings itself. Another is somebody's.
+#[test]
+fn a_creation_replaces_no_missing_worktree_with_settings_of_its_own() {
+    let mut fixture = Fixture::new();
+    let (destination, admin) = missing_worktree(&mut fixture, |fixture, worktree| {
+        fixture.git(&["-C", worktree, "sparse-checkout", "set", "kept"]);
+    });
+    let own = admin.join("config.worktree");
+    assert!(own.exists());
+    fixture.resolve(input_at(&fixture, "foo", &destination));
+
+    let own = own.to_str().unwrap();
+    fixture.git(&["config", "--file", own, "core.hooksPath", "hooks"]);
+    let error = refusal(&fixture, &destination);
+    assert!(
+        error.contains("still keeps the setting core.hookspath"),
+        "{error}"
+    );
+    fixture.git(&["config", "--worktree", "core.hooksPath", "hooks"]);
+    fixture.resolve(input_at(&fixture, "foo", &destination));
+}
+
+/// Deleting a worktree changes the folder it was in, and unmounting its disk
+/// doesn't change the mount point.
+#[test]
+fn a_creation_replaces_no_worktree_in_an_unchanged_mount_point() {
+    let mut fixture = Fixture::new();
+    let (destination, _) = missing_worktree(&mut fixture, |_, _| {});
+    let folder = fs::File::open(destination.parent().unwrap()).unwrap();
+    folder.set_modified(std::time::UNIX_EPOCH).unwrap();
+    let error = refusal(&fixture, &destination);
+    assert!(error.contains("a disk that isn't connected"), "{error}");
+    folder.set_modified(std::time::SystemTime::now()).unwrap();
+    fixture.resolve(input_at(&fixture, "foo", &destination));
+}
+
 #[test]
 fn replacing_a_missing_worktree_saves_commits_it_moved_away_from() {
     let mut fixture = Fixture::new();

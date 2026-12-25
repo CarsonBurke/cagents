@@ -71,50 +71,105 @@ pub fn record_loss(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
+    if let Some(setting) = own_setting(admin, cancellation)? {
+        return Ok(Some(format!("the setting {setting}")));
+    }
     // `git worktree add --no-checkout` leaves no index, so nothing staged.
     if !admin.join("index").try_exists()? {
         return Ok(None);
     }
-    let head = git(&["rev-parse", "--verify", "--quiet", "HEAD"]);
-    let staged = if answer(&head, cancellation)?.is_some() {
-        let differs = git(&["diff-index"])
-            .args(git_read::PLAIN_DIFF)
-            .args(["--cached", "--quiet", "HEAD"]);
-        answer(&differs, cancellation)?.is_none()
-    } else {
-        // Without a commit to compare with, everything in the index is staged.
-        !checked(&git(&["ls-files", "--cached"]), cancellation)?.is_empty()
-    };
-    Ok(staged.then(|| "staged changes".into()))
+    // Without a commit it compares with nothing. A file that is only meant to
+    // be added has no content to lose, and Git leaves it out. A submodule can
+    // ask to be left out, but its staged commit would go all the same.
+    let staged = git(&["diff"]).args(git_read::PLAIN_DIFF).args([
+        "--cached",
+        "--quiet",
+        "--ignore-submodules=none",
+    ]);
+    let nothing = answer(&staged, cancellation)?.is_some();
+    Ok((!nothing).then(|| "staged changes".into()))
 }
 
-/// Whether `folder` is there, or was deleted rather than being on a disk that
-/// isn't connected: what is left of its path ends inside the folder that holds
-/// the repository `common`, which is there.
+/// A setting that somebody gave the worktree at `admin` alone. Git writes some
+/// itself for a sparse checkout, whose patterns are chosen again as easily,
+/// and gives a new worktree a copy of the main one's.
+fn own_setting(
+    admin: &Path,
+    cancellation: &CancellationToken,
+) -> Result<Option<String>, ContentError> {
+    const SPARSE: [&[u8]; 3] = [
+        b"core.sparsecheckout",
+        b"core.sparsecheckoutcone",
+        b"index.sparse",
+    ];
+    // Each a name, a newline and the value, and NUL after it.
+    let settings = |file: PathBuf| {
+        if !file.try_exists()? {
+            return Ok(Vec::new());
+        }
+        let list = git_command(admin)
+            .args(["config", "--null", "--list", "--file"])
+            .arg(file);
+        checked(&list, cancellation)
+    };
+    let own = settings(admin.join("config.worktree"))?;
+    if own.is_empty() {
+        return Ok(None);
+    }
+    let main = settings(admin.join("../../config.worktree"))?;
+    Ok(own
+        .split(|byte| *byte == 0)
+        .filter(|setting| !setting.is_empty())
+        .filter(|setting| {
+            !main
+                .split(|byte| *byte == 0)
+                .any(|copied| copied == *setting)
+        })
+        .filter_map(|setting| setting.split(|byte| *byte == b'\n').next())
+        .find(|name| !SPARSE.contains(name))
+        .map(|name| String::from_utf8_lossy(name).into_owned()))
+}
+
+/// `folder`, or what is left of its path if it was deleted rather than being
+/// on a disk that isn't connected: that ends inside the folder that holds the
+/// repository `common`, which is there.
 ///
-/// A disk mounted inside that folder leaves its mount point behind, so its
-/// worktrees pass for deleted. Only a mount table names a disk that isn't
-/// mounted, and not every one. What Git's record alone holds is still checked.
-fn is_there_or_deleted(folder: &Path, common: &Path) -> bool {
+/// A disk leaves its mount point behind, which [`changed_since`] tells from the
+/// folder that held a worktree.
+fn left_of(folder: &Path, common: &Path) -> Option<PathBuf> {
     if folder.is_dir() {
-        return true;
+        return Some(folder.to_owned());
     }
     // A link to nowhere is still there, and leads elsewhere.
-    let nearest = folder.ancestors().find(|ancestor| {
-        !matches!(
-            ancestor.symlink_metadata(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound
-        )
-    });
-    let Some(nearest) = nearest.and_then(|nearest| nearest.canonicalize().ok()) else {
-        return false;
-    };
-    common.canonicalize().is_ok_and(|common| {
-        common.ends_with(".git")
-            && common
-                .parent()
-                .is_some_and(|checkout| nearest.is_dir() && nearest.starts_with(checkout))
-    })
+    let nearest = folder
+        .ancestors()
+        .find(|ancestor| {
+            !matches!(
+                ancestor.symlink_metadata(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            )
+        })?
+        .canonicalize()
+        .ok()?;
+    let common = common.canonicalize().ok()?;
+    let checkout = common.parent().filter(|_| common.ends_with(".git"))?;
+    (nearest.is_dir() && nearest.starts_with(checkout)).then_some(nearest)
+}
+
+/// Whether anything was made in or deleted from `folder` itself since Git made
+/// the record `admin`. If not, the worktree wasn't deleted from there, and the
+/// folder is the mount point of a disk that isn't connected.
+///
+/// Such a mount point passes for the folder of a deleted worktree if something
+/// else changed in it since. Only a mount table names a disk that isn't
+/// mounted, and not every one. What Git's record alone holds is still checked.
+fn changed_since(folder: &Path, admin: &Path) -> bool {
+    let changed = |path: &Path| path.metadata().and_then(|found| found.modified());
+    // Git writes this file once, when it makes the worktree.
+    matches!(
+        (changed(folder), changed(&admin.join("commondir"))),
+        (Ok(folder), Ok(made)) if folder >= made
+    )
 }
 
 /// A worktree whose folder is gone, and what would go with Git's record of it
@@ -146,30 +201,46 @@ impl MissingWorktree {
         cancellation: &CancellationToken,
     ) -> Result<Self, String> {
         let path = record.path.display();
-        if let Some(parent) = record.path.parent()
-            && !is_there_or_deleted(parent, common)
-        {
-            return Err(format!(
+        let parent = record.path.parent().unwrap_or(&record.path);
+        let left = left_of(parent, common).ok_or_else(|| {
+            format!(
                 "The folder {parent}, which held the worktree at {path}, can't be found. If it is \
                  on a disk that isn't connected, the worktree is still there: connect the disk \
                  first. {elsewhere} If you deleted {parent}, make it again as an empty folder, \
                  then try again.",
                 parent = parent.display()
+            )
+        })?;
+        let gone = format!("The folder of the worktree at {path} is gone");
+        let quoted = shell_word(&record.path.to_string_lossy());
+        // Git would refuse too, but only once the new worktree has begun.
+        if record.lock.locked {
+            return Err(format!(
+                "{gone}, but it is locked, as one is whose disk isn't always connected. \
+                 {elsewhere} If you deleted the folder, run `git worktree unlock {quoted}`, then \
+                 try again."
             ));
         }
-        let gone = format!("The folder of the worktree at {path} is gone");
-        let discard = format!(
-            "`git worktree remove {}`",
-            shell_word(&record.path.to_string_lossy())
-        );
+        let discard = format!("`git worktree remove {quoted}`");
         let unreadable = |reason: String| {
-            format!("{gone}, and Git's record of it can't be read{reason}. {elsewhere}")
+            format!(
+                "{gone}, and Git's record of it can't be read{reason}. {elsewhere} To discard \
+                 the record, run {discard}."
+            )
         };
         service
             .refuse_losing_detached_commits(repository, record, cancellation)
             .map_err(|refusal| format!("{gone}. {elsewhere} {refusal}"))?;
         let admin = crate::workspace_model::registered_linked_worktree(common, &record.path)
             .ok_or_else(|| unreadable(String::new()))?;
+        if !changed_since(&left, &admin) {
+            return Err(format!(
+                "{gone}, but {left} hasn't changed since the worktree was made, so it wasn't \
+                 deleted from there. If it is on a disk that isn't connected, connect the disk \
+                 first. {elsewhere} To discard Git's record of it, run {discard}.",
+                left = left.display()
+            ));
+        }
         if let Some(work) =
             record_loss(&admin, cancellation).map_err(|error| unreadable(format!(": {error}")))?
         {

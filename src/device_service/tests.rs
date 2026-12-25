@@ -1292,9 +1292,23 @@ fn a_removal_refuses_edits_git_was_told_to_ignore() {
         assert!(error.starts_with(file), "{error}");
         std::fs::write(checkout.join(file), "committed\n").unwrap();
     }
+    // Nor files whose times differ from the index, though the person's Git is
+    // set to name those.
+    git_output(root, &["config", "diff.autoRefreshIndex", "false"]);
+    check_removable_worktree(root, &checkout).unwrap();
     // Neither does a file that isn't there, as in a sparse checkout.
     std::fs::remove_file(checkout.join("skipped")).unwrap();
     check_removable_worktree(root, &checkout).unwrap();
+
+    // A folder in its place goes with what is in it.
+    std::fs::create_dir_all(root.join(".git/info")).unwrap();
+    std::fs::write(root.join(".git/info/exclude"), "mine\n").unwrap();
+    std::fs::create_dir(checkout.join("skipped")).unwrap();
+    std::fs::write(checkout.join("skipped/mine"), "only here\n").unwrap();
+    let status = ["status", "--porcelain", "--untracked-files=all"];
+    assert_eq!(git_output(&checkout, &status), b"");
+    let error = check_removable_worktree(root, &checkout).unwrap_err();
+    assert!(error.starts_with("skipped was edited"), "{error}");
 }
 
 /// The snapshots there are, once everything that no ref holds is dropped.

@@ -780,11 +780,13 @@ Its uncommitted changes are saved first, and you can
 
 A new worktree can take the place of one whose folder is gone. Commits that only
 the old one still knew are saved in a snapshot first. If Git still keeps changes
-you staged there, an unfinished merge or rebase, or a checked-out commit on no
-branch, nothing is made: give the new worktree another name, or run
-`git worktree repair` in the old folder if you only moved it. Nor is anything
-made while the folder that held the old worktree is missing too, unless it was
-inside the project, as its disk may not be connected.
+you staged there, an unfinished merge or rebase, settings you gave that worktree
+alone, or a checked-out commit on no branch, nothing is made: give the new
+worktree another name, or run `git worktree repair` in the old folder if you
+only moved it. Which folders a sparse checkout showed isn't kept; choose them
+again. Nor is anything made while the old worktree is locked, or may be on a
+disk that isn't connected: the folder that held it is missing too and wasn't
+inside the project, or hasn't changed since the worktree was made.
 
 ### Names and locations for new worktrees
 
