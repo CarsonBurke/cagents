@@ -343,7 +343,7 @@ pub(super) fn begin_chat_command(
             }
             delivery => delivery.settle(),
         }
-    } else if gives_work {
+    } else if gives_work || matches!(command, chat::Command::SendQueuedNow) {
         sending = Sending::note(host, client, chat_id, &command);
         begin().and_then(|work| {
             let result = handle.try_command(command);

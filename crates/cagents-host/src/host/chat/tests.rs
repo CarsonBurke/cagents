@@ -238,6 +238,34 @@ fn only_what_the_person_writes_lifts_their_stop() {
     handle.close().unwrap();
 }
 
+#[test]
+fn send_queued_now_passes_through_chat_input_admission_and_work_fence() {
+    let directory = tempfile::tempdir().unwrap();
+    let host = completion_wake_host();
+    let chat = TerminalId::new();
+    let (handle, launch) = direct_completion_actor("exec /bin/cat", directory.path(), |_| {});
+    completion_wake_record(&host, chat, uuid::Uuid::new_v4(), handle.clone(), launch);
+    {
+        let mut state = host.lock().unwrap();
+        let instance = state.chats[&chat].execution_instance();
+        let work = state.chat_work(chat, instance);
+        state.idle_adoptions.insert(chat, work);
+        state.account_moves.insert(chat, TerminalId::new());
+    }
+
+    let refused = attached_command(&host, 1, chat, Command::SendQueuedNow).unwrap_err();
+    assert!(
+        refused.message.contains("changing accounts"),
+        "expected account-move admission refusal, got: {refused:?}"
+    );
+    assert!(host.lock().unwrap().idle_adoptions[&chat].is_idle());
+
+    host.lock().unwrap().account_moves.remove(&chat);
+    attached_command(&host, 1, chat, Command::SendQueuedNow).unwrap();
+    assert!(!host.lock().unwrap().idle_adoptions[&chat].is_idle());
+    handle.close().unwrap();
+}
+
 fn completion_wait_until(mut ready: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !ready() {
