@@ -113,6 +113,7 @@ mod routing;
 mod settings_persistence;
 mod source_control_binding;
 mod streams;
+mod succession;
 mod terminal_launch;
 mod window_frame;
 mod window_lifecycle;
@@ -135,6 +136,7 @@ use projection_state::*;
 use repository_load::*;
 use routing::*;
 use streams::*;
+pub use succession::window_of;
 use terminal_launch::*;
 pub(super) use terminal_launch::{Relaunch, fresh_terminal_session, terminal_relaunch_plan};
 pub use terminal_launch::{RestoredAgentAttachment, StartedTerminal, TerminalStartIntent};
@@ -523,6 +525,7 @@ pub struct Cagents {
     settings: AppSettings,
     settings_persistence: settings_persistence::State,
     window_exit: window_lifecycle::ExitState,
+    succession: succession::State,
     /// Tracks whether a desktop shell theme change has landed that open
     /// document pages were not rendered for yet.
     document_tone: crate::theme::DocumentToneSync,
@@ -1051,10 +1054,13 @@ impl Cagents {
                 bootstrap: Self::fixture_bootstrap(),
                 window_view: None,
                 pull_request_memory: Default::default(),
+                succession: None,
                 carried: Default::default(),
             });
         }
-        let strict = first_frame_probe || instance::ui_launch_handshake_requested();
+        // Where its files stay as they are, a window that can't use them
+        // doesn't open.
+        let strict = !repair || instance::ui_launch_handshake_requested();
         let mut bootstrap = Self::bootstrap(strict, repair)?;
         let saved = bootstrap.session.as_ref().map_or(Ok(None), |session| {
             session
@@ -1123,6 +1129,7 @@ impl Cagents {
             bootstrap,
             window_view,
             pull_request_memory,
+            succession: None,
             carried,
         })
     }
@@ -1771,6 +1778,7 @@ impl Application for Cagents {
             session_recovery: session_recovery::State::default(),
             settings_persistence: settings_persistence::State::new(&settings),
             window_exit: window_lifecycle::ExitState::default(),
+            succession: succession::State::new(startup.succession),
             document_tone: crate::theme::DocumentToneSync::default(),
             settings,
             #[cfg(target_os = "linux")]
@@ -2168,6 +2176,7 @@ impl Application for Cagents {
             ),
             part!("document tone", self.document_tone_subscription()),
             part!("update", self.update_subscription()),
+            part!("succession", self.succession.subscription()),
             part!("window moves", self.window_moves_subscription()),
             #[cfg(target_os = "linux")]
             part!("chrome popup", self.chrome_popup_subscription()),
@@ -2645,6 +2654,10 @@ impl Application for Cagents {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let main = self.core.main_window_id();
+        let Some(message) = self.succession.admits(message, main) else {
+            return Task::none();
+        };
         let _trace = crate::ui_trace::update(&message);
         let key_arrived = matches!(message, Message::KeyEvent { .. });
         // Against the interest the filter read: what the last update

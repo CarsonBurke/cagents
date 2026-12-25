@@ -151,6 +151,11 @@ impl Downloads {
         Some(self.0.remove(index))
     }
 
+    /// Whether the browser has to live on for one of them.
+    pub(super) fn under_way(&self) -> bool {
+        self.0.iter().any(|download| download.stage.under_way())
+    }
+
     /// Drops every download row (cancelling any in-flight reservation via RAII
     /// and releasing reserved cache directories).
     pub(super) fn clear(&mut self) {

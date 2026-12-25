@@ -95,7 +95,15 @@ where
     let settings = program.settings();
     let window_settings = program.window();
 
-    let event_loop = EventLoop::new().expect("Create event loop");
+    let mut event_loop = EventLoop::builder();
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::EventLoopBuilderExtMacOS as _;
+        event_loop.with_activate_ignoring_other_apps(
+            !runtime::window::opens_in_background(),
+        );
+    }
+    let event_loop = event_loop.build().expect("Create event loop");
 
     #[cfg(wayland_platform)]
     let is_wayland =
@@ -1263,15 +1271,18 @@ async fn run_instance<P>(
                 );
                 let _ = ui_caches.remove(&id);
 
+                // X11 window managers disregard what a window asked for before
+                // it was shown.
+                let maximize_when_shown =
+                    maximized && platform_specific::is_x11();
                 if make_visible {
                     window.raw.set_visible(true);
-                    // X11 window managers disregard what a window asked for
-                    // before it was shown.
-                    if maximized && platform_specific::is_x11() {
+                    if maximize_when_shown {
                         window.raw.set_maximized(true);
                     }
                 } else {
                     window.visibility.withhold();
+                    window.maximize_when_shown = maximize_when_shown;
                 }
                 x11_visibility.watch(id, window.raw.as_ref());
 
@@ -1736,6 +1747,9 @@ async fn run_instance<P>(
                         let appears = window.visibility.presented();
                         if appears {
                             window.raw.set_visible(true);
+                            if window.maximize_when_shown {
+                                window.raw.set_maximized(true);
+                            }
                         }
                         // X11 drops what is drawn before a window is mapped,
                         // so its picture comes with the next frame.
@@ -1854,6 +1868,10 @@ async fn run_instance<P>(
                             window.request_draw();
                         } else if window.visibility.skips_frames() {
                             window.pause_for_visibility();
+                            // Such as one that X11 maps behind a screen locker.
+                            if !window.visibility.is_withheld() {
+                                runtime::frame::presented(id);
+                            }
                         }
                         if let Some(obscured) =
                             window.visibility.take_reported_obscured()

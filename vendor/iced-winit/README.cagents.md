@@ -431,7 +431,8 @@ windows: a toplevel is on the screen from its first frame on. A window opened
 with it off now has its surface and renderer made and draws nothing until
 `window::set_mode` shows it, and it then appears with its first frame, on every
 platform. The window that takes over from another version's opens this way, so
-that making the graphics device is over before it is asked to appear. The
+that making the graphics device is over before it is asked to appear. On X11 it
+asks to be maximized then, as window managers disregard that before. The
 `window_visibility` contract covers the rule. Remove this when the pinned
 dependency can hold back a window's first frame.
 

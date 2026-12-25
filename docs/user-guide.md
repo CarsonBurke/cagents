@@ -1045,7 +1045,7 @@ problem, its reason and the projects it affects.
 cagents work                      # this project, the newest 10 cards of each column
 cagents work --all                # every open project
 cagents work --project redact     # one project, by name or path
-cagents work --column in-review   # one column
+cagents work --column in-review   # one column (active, started/in-progress, in-review, landed, stale)
 cagents work --limit 0            # every card
 cagents work --fresh              # rescan and poll GitHub first, up to 30 s
 cagents work --json               # the cards listed, as JSON, with their projects and scope
@@ -1081,7 +1081,8 @@ or an agent's work. A card's column is the first of these that applies:
 | **In review** | An open pull request that is not a draft; the card shows its checks and review |
 | **Started** | Everything else: commits, changes, drafts and closed drafts |
 
-`cagents work pin BRANCH in-review` keeps a card in a column of your choice until
+`cagents work pin BRANCH in-review` keeps a card in a column of your choice
+(`active`, `started` or `in-progress`, `in-review`, `landed` or `stale`) until
 `cagents work unpin BRANCH`; a worktree's path names a card too. A branch's
 pin outlasts its worktree, and goes once the branch is gone or its pull request has
 merged or closed. A worktree's goes with the worktree. Where several pull

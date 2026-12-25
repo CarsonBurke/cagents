@@ -4910,6 +4910,16 @@ serves is the most, 2 s after a strike, and a command may take that much longer 
 twice what it took before. Updates from 0.2.19 are timed without a limit.
 `--report FILE` keeps every number, `--keep` the private user's files.
 
+`scripts/prove-network` presses Update on one of three linked private users, each
+with a release installed and a service of its own, and puts something in the way:
+a computer that sleeps or has no service, a new version that doesn't start here or
+there, and the way back. It takes two to three minutes for each of its scenarios,
+which `--help` lists.
+
+```sh
+scripts/prove-network --install RELEASE_DIR --feed FEED [SCENARIO ...]
+```
+
 ## Troubleshooting
 
 | Symptom | What to do |
