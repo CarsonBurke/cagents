@@ -141,6 +141,13 @@ pub(super) fn answer(
                 started_here: false,
             })
         }
+        // `request.open.is_none()` intentionally evaluates with
+        // `explicit_retry = true` (so `inspect` still checks `require_ready()`
+        // and reports absence via `Relaunch` -> `Ok(None)`), so `AlreadyClosed`
+        // only arrives for an automatic open (`open.explicit_retry == false`).
+        RecoveryPlan::AlreadyClosed { .. } => {
+            return Err(unavailable(recovery::TERMINAL_ALREADY_CLOSED).into());
+        }
         RecoveryPlan::Relaunch {
             id,
             recipe,
