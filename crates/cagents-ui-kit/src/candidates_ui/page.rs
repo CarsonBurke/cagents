@@ -405,6 +405,12 @@ pub enum Action {
     },
     Discarded(bool, Result<Box<Candidate>, String>),
     OpenPullRequest,
+    /// Open an existing pull request for this candidate in the review pane
+    /// when possible, or on GitHub otherwise.
+    ViewPullRequest {
+        number: Option<u64>,
+        url: String,
+    },
     OpenChannel,
     ChannelReady(Result<Box<Candidate>, String>),
     OpenSession(TerminalId),
@@ -529,6 +535,13 @@ pub enum Effect {
     /// Open the pull request dialog for the candidate's worktree, filled in
     /// from it.
     CreatePullRequest(Box<Candidate>),
+    /// Open an existing pull request for this candidate in the review pane
+    /// when possible, or on GitHub otherwise.
+    OpenPullRequest {
+        project: Option<PathBuf>,
+        number: Option<u64>,
+        url: String,
+    },
     OpenUrl(String),
 }
 
@@ -1314,6 +1327,21 @@ impl Page {
                 Some(candidate) => vec![Effect::CreatePullRequest(Box::new(candidate.clone()))],
                 None => Vec::new(),
             },
+            Action::ViewPullRequest { number, url } => {
+                let number = number.or_else(|| {
+                    crate::github_identity::PullRequestKey::from_url(&url)
+                        .ok()
+                        .map(|key| key.number)
+                });
+                vec![Effect::OpenPullRequest {
+                    project: self
+                        .candidate
+                        .as_ref()
+                        .map(|candidate| candidate.project.clone()),
+                    number,
+                    url,
+                }]
+            }
             Action::OpenChannel => match self.candidate.as_ref().and_then(|c| c.channel) {
                 Some(channel) => vec![Effect::OpenChannel(channel)],
                 None if !self.ensuring_channel => {

@@ -27,6 +27,7 @@ use crate::{
         chat::Availability,
         model::{AccountRoute, AutomationsChanged, Claimed, Registry, SlotRetry},
         state::{HostLock, SharedHost},
+        torture_fault,
     },
 };
 
@@ -722,6 +723,10 @@ impl Handle {
                 return Ok(());
             }
         };
+        torture_fault::hit_if(
+            claim.accepted.is_some() || claim.definition.precheck.is_some(),
+            torture_fault::AUTOMATION_AFTER_CLAIM_BEFORE_LAUNCH,
+        );
         if let Some(accepted) = claim.accepted {
             let result = dispatch_run(host, &claim.definition, accepted, directory);
             if result.is_err() {

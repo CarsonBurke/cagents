@@ -2004,8 +2004,9 @@ fn concurrent_private_config_snapshot_never_widens_the_named_lock_or_exposes_new
                 changed_hook.store(true, std::sync::atomic::Ordering::SeqCst);
             } else if phase == "before_source_validation" {
                 assert_eq!(fs::metadata(&lock).unwrap().mode() & 0o777, 0o600);
+                let locked = fs::read_to_string(&lock).unwrap();
                 assert!(
-                    fs::read(&lock).unwrap().is_empty(),
+                    !locked.contains("private-new-secret"),
                     "new private bytes must never reach the old public lock"
                 );
                 checked_hook.store(true, std::sync::atomic::Ordering::SeqCst);

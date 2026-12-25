@@ -1,6 +1,6 @@
 //! A pane close is accepted once its receipt exists. Provider teardown and
 //! its outcome outlive the submitting socket and the window that owned it.
-use super::{CloseTarget, Session, SharedHost, close_captured, close_retained_from_pane};
+use super::{CloseTarget, Session, SharedHost, close_for_good, close_retained_from_pane};
 use crate::{
     agent_execution::{HostedSession, same_chat_process},
     model::TerminalId,
@@ -452,14 +452,18 @@ fn capture(host: &SharedHost, source: &Session) -> Result<Option<CloseTarget>, S
         .map_err(|error| error.message)
 }
 
-fn stop(host: &SharedHost, source: &Session, target: Option<CloseTarget>) -> Result<(), String> {
+pub(super) fn stop(
+    host: &SharedHost,
+    source: &Session,
+    target: Option<CloseTarget>,
+) -> Result<(), String> {
     let retired_source = target
         .as_ref()
         .map_or(source, |target| &target.source)
         .clone();
     let was_resident = target.is_some();
     if let Some(target) = target {
-        close_captured(host, target).map_err(|error| error.message)?;
+        close_for_good(host, target).map_err(|error| error.message)?;
     }
 
     // The ordinary close ends the resident actor and its pair. A reopened
@@ -481,7 +485,10 @@ fn stop(host: &SharedHost, source: &Session, target: Option<CloseTarget>) -> Res
         || source.owned_codex_listener.is_some()
         || source.native_continuity.retains_provider();
     if agent_remains || (!was_resident && may_be_retained) {
-        close_retained_from_pane(host, &retired_source)?;
+        super::super::unfinished::ask_agent_to_stop(host, source.id, true);
+        close_retained_from_pane(host, &retired_source).inspect_err(|_| {
+            super::super::unfinished::ask_agent_to_stop(host, source.id, false);
+        })?;
     }
     super::super::agent_execution::continuation::closed_for_good(host, source.id);
     Ok(())
