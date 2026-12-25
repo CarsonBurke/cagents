@@ -335,13 +335,15 @@ impl Runtime {
                 continue;
             };
             if !field_value::takes_typed(field)
-                && !saved
-                    .values
-                    .iter()
-                    .all(|value| field_value::offers(field, value))
+                && (saved.typed.is_some()
+                    || !saved
+                        .values
+                        .iter()
+                        .all(|value| field_value::offers(field, value)))
             {
                 // A pick that isn't offered means nothing here. Words wait
-                // until the question goes, for the message box.
+                // until the question goes, for the message box, also when
+                // they read like an option: nobody picked it.
                 if saved.typed.is_some() {
                     self.saved_answers.push(saved);
                 }
@@ -1282,7 +1284,7 @@ pub(super) mod tests {
                     ..field("report", &offered, false)
                 };
             });
-            assert_eq!(answer(&app, card, "report"), picked);
+            assert_eq!(value(&app, card, "report").chosen, picked);
             assert_eq!(answer(&app, card, "why"), ["It has the trace"]);
         }
 
@@ -1301,6 +1303,79 @@ pub(super) mod tests {
             "It has the trace\nThen tidy up"
         );
         assert_eq!(chat_composer_note_for_test(&app, card), Some(QUESTION_GONE));
+    }
+
+    /// Types a word that reads just like an option as the only answer begun,
+    /// and gives back what was asked.
+    fn type_an_option(app: &mut Cagents, card: CardId) -> Vec<chat::Request> {
+        let target = chat_runtime(app, card).target;
+        for (field, text) in [("report", "first"), ("why", "")] {
+            drop(app.update(Message::ChatUi(Action::Field(
+                target,
+                "1".into(),
+                field.into(),
+                text.into(),
+            ))));
+        }
+        chat_runtime(app, card).snapshot.requests.clone()
+    }
+
+    /// Asks `requests` again with nothing but the options to answer the first
+    /// field. The word typed for it is no pick, and goes to the message box
+    /// once the question ends.
+    fn assert_word_waits_beside_options(
+        app: &mut Cagents,
+        card: CardId,
+        mut requests: Vec<chat::Request>,
+    ) {
+        requests[0].fields[0].choices_only = true;
+        let mut snapshot = (*chat_runtime(app, card).snapshot).clone();
+        snapshot.generation += 1;
+        snapshot.requests = requests;
+        show_chat_snapshot_for_test(app, card, snapshot);
+        assert_eq!(value(app, card, "report"), FieldValue::default());
+        assert_eq!(begun_values(app), values(&[("first", false)]));
+
+        end_question(app, card);
+        assert_eq!(
+            chat_runtime(app, card).unsent_text().trim_end(),
+            "first\nThen tidy up"
+        );
+        assert_eq!(chat_composer_note_for_test(app, card), Some(QUESTION_GONE));
+    }
+
+    #[test]
+    fn a_word_typed_like_an_option_is_not_picked_when_only_options_are_left() {
+        let (mut app, card) = begun();
+        let requests = type_an_option(&mut app, card);
+        assert_word_waits_beside_options(&mut app, card, requests);
+    }
+
+    /// The same where the window closed before the question came back.
+    #[test]
+    fn a_word_typed_like_an_option_is_not_picked_after_a_restart() {
+        let (mut app, card) = begun();
+        let requests = type_an_option(&mut app, card);
+        let saved = serde_json::to_string(&app.persistent_workspace().unsent_text).unwrap();
+
+        app.stash_unsent_chat(card);
+        let mut runtime = match app.cards.remove(&card) {
+            Some(CardRuntime::Chat(runtime)) => runtime,
+            _ => unreachable!("the chat is open"),
+        };
+        runtime.replace_draft(text_editor::Content::new());
+        runtime.answers.clear();
+        let mut snapshot = (*runtime.snapshot).clone();
+        snapshot.generation += 1;
+        snapshot.requests.clear();
+        let handle = runtime.handle().unwrap();
+        handle.replace_snapshot_for_test(snapshot.clone());
+        runtime.snapshot = Arc::new(snapshot);
+        app.restore_unsent_text(serde_json::from_str(&saved).unwrap());
+        app.restore_saved_draft(card, &mut runtime);
+        app.cards.insert(card, CardRuntime::Chat(runtime));
+
+        assert_word_waits_beside_options(&mut app, card, requests);
     }
 
     /// The agent goes idle without the question.
