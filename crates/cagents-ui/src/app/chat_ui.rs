@@ -3838,7 +3838,8 @@ impl Queued {
 /// provider keeps no queue of its own.
 ///
 /// Each stays its own entry so one can be revised or dropped without the
-/// others; they are sent together, as one prompt, when the turn ends.
+/// others; they are sent together, as one prompt, when the turn ends. A
+/// command goes by itself: see [`Runtime::next_followups`].
 struct Followup {
     id: u64,
     text: String,
@@ -3879,6 +3880,15 @@ impl Followup {
             resumes_work: false,
         }
     }
+}
+
+/// Whether `text` is one of the provider's commands. The provider reads one
+/// only where a message begins, and takes all that follows for its arguments.
+fn is_command(text: &str, snapshot: &Snapshot) -> bool {
+    matches!(
+        slash_invocation(text, snapshot),
+        Some(SlashInvocation::Command(_))
+    )
 }
 
 /// Held follow-ups as the one prompt they are sent as: their text in order,
