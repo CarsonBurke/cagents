@@ -1244,12 +1244,17 @@ pub(super) fn apply_with_chat_source(
         // retire their source placement without closing its identity.
         write_from(transaction, &stored, &view, recorder)?;
         for (pane, previous) in followed {
+            let crate::model::CardKind::Chat(current) = pane.kind else {
+                continue;
+            };
             // Lets the window keep what it has for the pane it wrote.
-            if let crate::model::CardKind::Chat(current) = &pane.kind
-                && current.id != previous
-            {
+            if current.id != previous {
                 resumed_pane::record_succession(transaction, pane.id, previous, current.id, true)?;
             }
+            // The edit names the pane as it was asked for, so subscribers
+            // have to read the view rather than apply it.
+            recorder.chat_transfer_source =
+                Some(Box::new(ChatTransferSource { previous, current }));
         }
         if let ModelEdit::ChangeView {
             change: Change::UpdateTerminalSource { pane, worker, .. },
