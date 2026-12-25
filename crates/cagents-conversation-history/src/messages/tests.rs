@@ -393,8 +393,8 @@ fn a_transcript_replaced_while_it_waits_to_be_read_is_read_once() {
     assert_eq!(read(&store, &accounts, 1), 0);
 }
 
-/// A file system can have another number after a restart, which changes every
-/// stamp and nothing that was said.
+/// An update can tell the versions of a file apart by something else, which
+/// changes every stamp and nothing that was said.
 #[test]
 fn a_transcript_that_was_not_written_to_is_not_read_again() {
     let root = tempfile::tempdir().unwrap();
@@ -449,30 +449,23 @@ fn a_deleted_conversation_is_forgotten_but_not_one_out_of_reach() {
 
     // What is left of the way to one on a disk that isn't mounted is on
     // another file system than it was.
-    let on = |change: &str| {
-        rusqlite::Connection::open(&store)
-            .unwrap()
-            .execute(
-                &format!("UPDATE transcripts SET device = device {change}"),
-                [],
-            )
-            .unwrap();
-    };
-    on("+ 1");
+    rusqlite::Connection::open(&store)
+        .unwrap()
+        .execute("UPDATE transcripts SET device = device + 1", [])
+        .unwrap();
     let away = root.path().join("away");
     std::fs::rename(root.path().join("claude"), &away).unwrap();
     read(&store, &accounts, STRETCH);
     assert_eq!(found(&store, "secret-plan").len(), 2);
     std::fs::rename(&away, root.path().join("claude")).unwrap();
 
-    // One still there tells the number its file system has now.
+    // One still there tells the number its file system has now, and isn't
+    // read again for it.
     std::fs::remove_file(&paths[1]).unwrap();
-    read(&store, &accounts, STRETCH);
+    assert_eq!(read(&store, &accounts, STRETCH), 0);
     assert_eq!(found(&store, "secret-plan"), [id(2)]);
 
-    on("- 1");
-
-    // All of the history can go at once.
+    // That number is kept, so all of the history can go at once.
     std::fs::remove_dir_all(root.path().join("claude")).unwrap();
     read(&store, &accounts, STRETCH);
     assert!(found(&store, "secret-plan").is_empty());

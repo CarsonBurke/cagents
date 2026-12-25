@@ -26,7 +26,7 @@ fn a_created_job_is_described_and_runs_next_at_its_time() {
     let mut schedule = Schedule::default();
     let job = create(&mut schedule, "*/5  * * * *", true);
     assert_eq!(job.cron, "*/5 * * * *");
-    assert_eq!(job.description, "Every 5 minutes");
+    assert_eq!(job.description, "Every 5 min");
     assert_eq!(job.id.len(), 8);
     assert!(!job.durable);
     let next = job.next_at.unwrap();
@@ -37,6 +37,22 @@ fn a_created_job_is_described_and_runs_next_at_its_time() {
     let once = create(&mut schedule, "0 0 1 1 *", false);
     assert_eq!(once.expires_at, None);
     assert_ne!(once.id, job.id);
+}
+
+#[test]
+fn a_job_is_described_by_when_it_really_runs() {
+    let mut schedule = Schedule::default();
+    for (cron, recurring, description) in [
+        // Minutes 0 and 45, not every 45 minutes.
+        ("*/45 * * * *", true, "*/45 * * * *"),
+        ("*/90 * * * *", true, "Every hour"),
+        ("0 */5 * * *", true, "0 */5 * * *"),
+        ("0 */2 * * *", true, "Every 2 h"),
+        ("30 14 * * *", false, "30 14 * * *"),
+    ] {
+        let job = create(&mut schedule, cron, recurring);
+        assert_eq!(job.description, description, "{cron}");
+    }
 }
 
 #[test]
@@ -380,9 +396,12 @@ mod service {
             protocol::{Adapter, ProcessSpec, Step},
             runtime::Update,
         },
-        host::chat::tests::{attached_command, completion_wake_host, completion_wake_record},
+        host::chat::{
+            background_close::Journal,
+            tests::{attached_command, completion_wake_host, completion_wake_record},
+        },
         model::LaunchRecipe,
-        terminal_ipc::{ClientRequest, ServerResponse},
+        terminal_ipc::{ChatCloseOutcome, ClientRequest, ServerResponse},
     };
     use serde_json::{Value, json};
     use std::{
@@ -1772,6 +1791,166 @@ mod service {
         assert!(fixture.schedule(&chat).is_empty());
         let reopened = store::Store::open(&fixture.directory.path().join(FILE_NAME)).unwrap();
         assert!(reopened.load().unwrap().is_empty());
+    }
+
+    /// The person ends the chat from its pane. Its loop must not start a turn
+    /// once they open the conversation again to read it.
+    #[test]
+    fn ending_a_chat_from_its_pane_drops_its_schedule() {
+        let fixture = Fixture::new();
+        let chat = fixture.chat(true, false);
+        fixture.authority(&chat);
+        fixture.due_wakeup(&chat, "keep looping");
+        assert!(!fixture.schedule(&chat).is_empty());
+
+        let gate = Arc::clone(&fixture.host.lock().unwrap().control_gate);
+        let (journal, _retry) =
+            Journal::start(fixture.directory.path().join("receipts"), Arc::clone(&gate));
+        let receipt = uuid::Uuid::new_v4();
+        journal
+            .begin(
+                &fixture.host,
+                receipt,
+                chat.session.clone(),
+                gate.shared().retain(Arc::clone(&gate)),
+                || false,
+            )
+            .unwrap();
+        let outcome = loop {
+            match journal.read(receipt).unwrap() {
+                ChatCloseOutcome::Pending => {}
+                outcome => break outcome,
+            }
+        };
+        assert_eq!(outcome, ChatCloseOutcome::Finished(Ok(())));
+
+        fixture.tick();
+        assert!(fixture.schedule(&chat).is_empty());
+        let reopened = store::Store::open(&fixture.directory.path().join(FILE_NAME)).unwrap();
+        assert!(reopened.load().unwrap().is_empty());
+    }
+
+    /// The computer restarted, and the person deletes the channel that still
+    /// shows the chat.
+    #[test]
+    fn closing_a_chat_that_no_longer_runs_drops_its_schedule() {
+        let fixture = Fixture::new();
+        let chat = fixture.chat(true, false);
+        fixture.due_wakeup(&chat, "keep looping");
+        fixture.exit(&chat);
+        fixture.host.lock().unwrap().chats.remove(&chat.id);
+        let mut session = chat.session.clone();
+        session.native_continuity = chat::NativeContinuity::retained_actor_for(Provider::Claude);
+        session.proof.as_mut().unwrap().boot_id = crate::model::BootId::new("earlier-boot");
+
+        crate::host::client::process_request(
+            &fixture.host,
+            1,
+            ClientRequest::ChatCloseRetained { session },
+        )
+        .unwrap();
+        fixture.tick();
+        assert!(fixture.schedule(&chat).is_empty());
+    }
+
+    /// The computer restarted, and the person closes the terminal pane that
+    /// still shows the agent's conversation.
+    #[test]
+    fn closing_a_lost_chat_from_its_terminal_pane_drops_its_schedule() {
+        use crate::{
+            agent_execution::{Destination, Origin, Spec, Submit, Surface, Target},
+            close_proof::RetainedCloseRequest,
+            device_service::Operation,
+            model::{TerminalContinuity, TerminalExit, TerminalSession},
+            workspace_model::{ModelEdit, removal::TerminalCleanupAuthority},
+        };
+        let fixture = Fixture::new();
+        let root = fixture.directory.path().to_owned();
+        let chat = fixture.chat(true, false);
+        fixture.exit(&chat);
+        let mut conversation = chat.session.clone();
+        conversation.native_continuity =
+            chat::NativeContinuity::retained_actor_for(Provider::Claude);
+        conversation.proof.as_mut().unwrap().boot_id = crate::model::BootId::new("earlier-boot");
+        let registry = agent_execution::registry(&fixture.host).unwrap();
+        fixture
+            .host
+            .services()
+            .set_workspace_registry(Some(registry.clone()));
+        {
+            let mut registry = registry.lock().unwrap();
+            registry
+                .apply(&ModelEdit::OpenProject {
+                    repository: root.clone(),
+                    name: "Fixture".into(),
+                    kind: crate::model::ProjectKind::Folder,
+                })
+                .unwrap();
+            let request = Submit {
+                name: None,
+                destination: Destination::New(Spec {
+                    provider: Provider::Claude,
+                    account: None,
+                    target: Target {
+                        repository: root.clone(),
+                        directory: root.clone(),
+                        placement: None,
+                    },
+                    surface: Surface::Chat,
+                    model: None,
+                    permission_mode: None,
+                    reasoning_effort: None,
+                }),
+                prompt: "Fixture".into(),
+                idempotency_key: "lost-chat".into(),
+            };
+            let agent = registry
+                .submit_agent(&Origin::User, &request, 1)
+                .unwrap()
+                .agent;
+            registry
+                .bind_agent(agent.id, None, HostedSession::Chat(conversation.clone()))
+                .unwrap();
+        }
+        fixture.due_wakeup(&chat, "keep looping");
+        let source = TerminalSession {
+            id: chat.id,
+            launch: conversation.launch.recipe.clone(),
+            owned_codex_listener: None,
+            predecessor: None,
+            recovery_origin: None,
+            resume_hint: None,
+            transcript_path: None,
+            continuity: TerminalContinuity::Exited {
+                last_exit: TerminalExit {
+                    code: Some(0),
+                    signal: None,
+                    occurred_at_unix_ms: 1,
+                },
+            },
+        };
+        let basis = {
+            let mut state = fixture.host.lock().unwrap();
+            state.chats.remove(&chat.id);
+            state.recovery_socket = Some(root.join("daemon.sock"));
+            state.terminal_removal_basis(&source).unwrap()
+        };
+
+        crate::host::client::process_request(
+            &fixture.host,
+            1,
+            ClientRequest::DeviceOperation {
+                operation: Operation::CloseTerminalRetained(Box::new(RetainedCloseRequest {
+                    source,
+                    authority: TerminalCleanupAuthority::Local,
+                    basis,
+                    conversation: Box::new(conversation),
+                })),
+            },
+        )
+        .unwrap();
+        fixture.tick();
+        assert!(fixture.schedule(&chat).is_empty());
     }
 
     #[test]

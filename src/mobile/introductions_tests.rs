@@ -193,6 +193,7 @@ fn network() -> Network {
         host_key: Some(host_key(8)),
         tailscale: Tailscale::NotInstalled,
         lan: vec!["192.168.1.30".into()],
+        maybe_blocked: Vec::new(),
         blocked: Vec::new(),
         only_tailscale: false,
     }

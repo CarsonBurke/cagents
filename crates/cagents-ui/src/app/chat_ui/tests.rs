@@ -17068,6 +17068,45 @@ fn waiting_device_paste(
     job
 }
 
+/// While a device window has yet to send something of this computer, wherever
+/// the chat it is for went, it holds back the deletion of worktrees here.
+#[test]
+fn a_device_window_holds_what_it_has_yet_to_send() {
+    if !on_fixture_device("a_device_window_holds_what_it_has_yet_to_send") {
+        return;
+    }
+    let _admission = attachment_draft::test_admission();
+    let (mut app, card, target) = draft_app();
+    assert!(!app.holds_local_files());
+    let _job = waiting_device_paste(&mut app, target);
+    assert!(app.holds_local_files(), "it is on its way");
+
+    let Some(CardRuntime::Chat(runtime)) = app.cards.remove(&card) else {
+        panic!("chat fixture");
+    };
+    assert!(!app.holds_local_files());
+    app.chat_ui.parked.insert(card, runtime);
+    assert!(app.holds_local_files(), "its chat is parked");
+    let runtime = app.chat_ui.parked.remove(&card).unwrap();
+    app.chat_ui
+        .unsent_attachments
+        .insert(card, runtime.attachment_inserts.left_unsent().unwrap());
+    assert!(app.holds_local_files(), "its chat is being replaced");
+    app.chat_ui.unsent_attachments.clear();
+    assert!(!app.holds_local_files());
+    app.chat_ui
+        .kept_attachments
+        .insert(card, runtime.attachment_inserts.left_unsent().unwrap());
+    assert!(app.holds_local_files(), "its chat closed and can reopen");
+    app.chat_ui.kept_attachments.clear();
+    app.cards.insert(card, CardRuntime::Chat(runtime));
+
+    drop(app.update(Message::ChatUi(Action::CancelAttachmentTransfers(target))));
+    assert!(app.holds_local_files(), "it is kept to be sent again");
+    drop(app.update(Message::ChatUi(Action::DiscardUnsentAttachments(target))));
+    assert!(!app.holds_local_files());
+}
+
 /// A device that can't be reached, or that stops taking an image partway,
 /// fails its transfer within the transfer's bounds. The 0% caption goes,
 /// the draft stays as written, and the image stays beside it to send again
@@ -19221,13 +19260,15 @@ fn a_device_window_stages_any_dropped_or_chosen_file() {
             "the drop ends the hover"
         );
     };
+    app.status = None;
+    app.notices.clear();
     for loading in 1..=2 {
         dropped(&mut app, "file:///fixture/local.txt\r\n");
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.attachment_inserts.count(), loading);
         assert_eq!(runtime.composer_note(), None);
         assert!(runtime.composer.text().is_empty());
-        assert!(app.status.is_none());
+        assert_eq!(crate::app::tests::last_notice(&app), None);
     }
     // One past the two that load at once goes in only as far as the device
     // can use it: its link, and no path on this computer.
@@ -37842,7 +37883,7 @@ fn chat_copy_clipboard_action(task: Task<Message>) -> iced::runtime::clipboard::
         })
 }
 
-fn assert_chat_copy_task_writes(task: Task<Message>, expected: &str) {
+pub(super) fn assert_chat_copy_task_writes(task: Task<Message>, expected: &str) {
     let contents = clipboard_text(iced::runtime::Action::Clipboard(
         chat_copy_clipboard_action(task),
     ));
@@ -44818,6 +44859,55 @@ fn held_prompts_with_inconclusive_saved_history_wait_for_provider_publication() 
             let runtime = chat_runtime(&app, card);
             assert!(runtime.commands.in_flight().is_none());
             assert!(runtime.followups_wait_for_reader());
+        }
+    }
+}
+
+/// A window that goes away between a held command and what was written after
+/// it leaves only that to send, whether or not it saved that the command went.
+#[test]
+fn a_held_command_and_what_follows_it_are_each_sent_once() {
+    let goal = "/goal resume";
+    for went in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some("reopened"));
+        let target = chat_runtime(&app, card).target;
+        let mut said = vec![("u-1", "Start")];
+        show_said(&mut app, card, &said, |_| {});
+        let mut held = held_after(&app, card, "u-1", &[goal, "also run the tests"]);
+        for prompt in &mut held {
+            prompt.unsent = true;
+        }
+        if went {
+            said.push(("u-2", goal));
+        }
+        show_said(&mut app, card, &said, |snapshot| {
+            snapshot.commands = vec![chat::SlashCommand {
+                name: "goal".into(),
+                description: String::new(),
+            }];
+        });
+        app.chat_ui.held_for_update.insert(card, held);
+        drop(app.dispatch_queued(target));
+        let sent = chat_runtime(&app, card)
+            .commands
+            .in_flight()
+            .and_then(|pending| pending.sent.clone());
+        let saved = app.persistent_workspace();
+        let left: Vec<_> = saved
+            .chat_update_held
+            .get(&card)
+            .into_iter()
+            .flatten()
+            .map(|prompt| prompt.text.as_str())
+            .collect();
+        if went {
+            assert_eq!(sent.as_deref(), Some("also run the tests"));
+            assert!(left.is_empty());
+        } else {
+            assert_eq!(sent.as_deref(), Some(goal));
+            assert_eq!(saved.chat_unconfirmed[&card][0].text, goal);
+            assert_eq!(left, ["also run the tests"]);
         }
     }
 }
