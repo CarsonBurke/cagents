@@ -118,20 +118,16 @@ pub fn validate_recovery_parent(
             "Recovery parent must be on the original source mount",
         ));
     }
-    validate_recovery_ancestry(parent, source_identity, known_roots, &[])
+    validate_recovery_ancestry(parent, source_identity, known_roots)
 }
 
 fn validate_recovery_ancestry(
     start: &Root,
     source_identity: (u64, u64),
     known_roots: &[Arc<Root>],
-    current_roots: &[Arc<Root>],
 ) -> io::Result<()> {
     let mut excluded = HashSet::from([source_identity]);
     for root in known_roots.iter() {
-        excluded.insert(identity(root)?);
-    }
-    for root in current_roots {
         excluded.insert(identity(root)?);
     }
     if excluded.len() > MAX_EXCLUDED_ROOTS {
@@ -224,32 +220,15 @@ impl RecoveryPlacement {
     /// and retry. Failure retains the old authority; it never authorizes a new
     /// root or replacement path. Callers must preserve typed creation failures.
     pub fn validate(&self) -> io::Result<()> {
-        self.validate_against_roots(&[])
-    }
-    /// Include a fresh held negative census without replacing original roots.
-    pub fn validate_against_roots(&self, current_roots: &[Arc<Root>]) -> io::Result<()> {
-        self.validate_from_root(&self.parent, current_roots)
+        self.validate_from_root(&self.parent)
     }
     /// Check the actual retained Published holding before payload writes, file
     /// acquisition/publication and retry. Its original outside parent remaining
     /// safe does not prove that this directory has not moved into a checkout.
     pub fn validate_payload_root(&self, payload: &Root) -> io::Result<()> {
-        self.validate_payload_against_roots(payload, &[])
+        self.validate_from_root(payload)
     }
-    /// Include additional held roots when checking an existing payload.
-    pub fn validate_payload_against_roots(
-        &self,
-        payload: &Root,
-        current_roots: &[Arc<Root>],
-    ) -> io::Result<()> {
-        self.validate_from_root(payload, current_roots)
-    }
-    fn validate_from_root(&self, start: &Root, current_roots: &[Arc<Root>]) -> io::Result<()> {
-        if current_roots.len() > MAX_EXCLUDED_ROOTS {
-            return Err(unsupported(
-                "The current recovery root census exceeds its bounded inspection.",
-            ));
-        }
+    fn validate_from_root(&self, start: &Root) -> io::Result<()> {
         if identity(&self.source)? != self.source_identity
             || identity(&self.parent)? != self.parent_identity
             || mount_identity(&self.source)? != self.source_mount
@@ -266,7 +245,7 @@ impl RecoveryPlacement {
                 "The retained recovery payload is not on the captured source mount; this step was refused.",
             ));
         }
-        validate_recovery_ancestry(start, self.source_identity, &self.excluded, current_roots)
+        validate_recovery_ancestry(start, self.source_identity, &self.excluded)
     }
     /// The consumer's original effect Root must match the captured source;
     /// borrowing a safe placement for another source does not transfer consent.

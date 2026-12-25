@@ -1257,61 +1257,11 @@ fn prepare_private_stage(
 /// use a separately qualified fixed-mount command boundary for such programs.
 #[derive(Debug)]
 #[must_use = "retain the staged directory until publication or explicit cleanup"]
-pub struct DirectoryStage {
+struct DirectoryStage {
     preparation: DirectoryPreparation,
     identity: Metadata,
 }
 impl DirectoryStage {
-    pub fn directory(&self) -> &Root {
-        self.preparation.payload.as_ref().expect("prepared payload")
-    }
-    pub fn initial_metadata(&self) -> &Metadata {
-        &self.identity
-    }
-    pub fn identity(&self) -> (u64, u64) {
-        (self.identity.dev(), self.identity.ino())
-    }
-    /// A failed/canceled operation retains its nonempty payload for explicit
-    /// recovery; retry_cleanup removes only empty original internal entries.
-    pub fn into_preparation(self) -> DirectoryPreparation {
-        self.preparation
-    }
-    /// Publishes into the same exact retained destination parent. No-clobber
-    /// failures return live staging authority when contents cannot be removed.
-    /// Ancestor spelling verification and directory fsync remain caller duties.
-    pub fn publish_new(
-        self,
-        root: &Root,
-        relative: &Path,
-    ) -> Result<DirectoryPublication, DirectoryCreateError> {
-        let destination = (|| -> Result<_, ResolveError> {
-            let (parent, name) = open_parent_beneath(root, relative)?;
-            let expected = self
-                .preparation
-                .namespace
-                .directory
-                .metadata()
-                .map_err(|e| ResolveError::io(&self.preparation.namespace.directory.path, &e))?;
-            let actual = parent
-                .metadata()
-                .map_err(|e| ResolveError::io(&parent.path, &e))?;
-            if (expected.dev(), expected.ino()) != (actual.dev(), actual.ino()) {
-                return Err(ResolveError::message(
-                    &parent.path,
-                    "staged directory publication requires the original exact parent; no cross-filesystem or inheritance fallback",
-                ));
-            }
-            namespace_protected(&self.preparation.namespace.directory)
-                .map_err(|e| ResolveError::io(&self.preparation.namespace.directory.path, &e))?;
-            Ok((parent, name))
-        })();
-        let (parent, name) = match destination {
-            Ok(destination) => destination,
-            Err(error) => return Err(self.preparation.fail(error)),
-        };
-        self.publish_to(parent, name, |_, _| {})
-            .map_err(|(error, _)| error)
-    }
     fn publish_to(
         self,
         parent: Root,
@@ -1425,22 +1375,6 @@ impl DirectoryStage {
             removed: false,
         })
     }
-}
-
-/// Prepare a payload using the exact parent's native mkdir inheritance. No
-/// requested public name is created. Unsupported ownership policy fails
-/// explicitly; there is no unverified staging fallback.
-pub fn stage_directory_in_namespace(
-    namespace: &DirectoryNamespace,
-    mode: u32,
-) -> Result<DirectoryStage, DirectoryCreateError> {
-    prepare_private_stage(namespace, mode, |_, _| {})?.ok_or_else(|| {
-        ResolveError::message(
-            &namespace.directory.path,
-            "private directory staging could not preserve actual parent gid/SGID",
-        )
-        .into()
-    })
 }
 
 fn restore_directory_mode(directory: &Root, mode: u32) -> io::Result<()> {
@@ -2569,78 +2503,15 @@ mod tests {
     }
 
     #[test]
-    fn private_stage_is_populated_before_exclusive_publication() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = Root::open(dir.path()).unwrap();
-        let namespace = DirectoryNamespace::acquire(&root).unwrap();
-        let stage = stage_directory_in_namespace(&namespace, 0o755).unwrap();
-        let original = stage.identity();
-        assert!(!dir.path().join("target").exists());
-        fs::write(
-            stage.directory().path.join("owned"),
-            b"completed private operation",
-        )
-        .unwrap();
-        let publication = stage.publish_new(&root, Path::new("target")).unwrap();
-        assert_eq!(publication.identity(), original);
-        assert_eq!(
-            fs::read(dir.path().join("target/owned")).unwrap(),
-            b"completed private operation"
-        );
-        assert!(publication.publication_error().is_none());
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
-    }
-    #[test]
-    fn occupied_stage_destination_retains_nonempty_original_without_overwrite() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = Root::open(dir.path()).unwrap();
-        let namespace = DirectoryNamespace::acquire(&root).unwrap();
-        let stage = stage_directory_in_namespace(&namespace, 0o755).unwrap();
-        fs::write(stage.directory().path.join("owned"), b"private data").unwrap();
-        fs::create_dir(dir.path().join("target")).unwrap();
-        fs::write(dir.path().join("target/foreign"), b"foreign data").unwrap();
-        let mut failure = stage.publish_new(&root, Path::new("target")).unwrap_err();
-        let mut preparation = failure.take_recovery().unwrap();
-        assert!(
-            preparation.retry_cleanup().is_err(),
-            "nonempty private data requires explicit recovery"
-        );
-        assert_eq!(
-            fs::read(preparation.payload.as_ref().unwrap().path.join("owned")).unwrap(),
-            b"private data"
-        );
-        assert_eq!(
-            fs::read(dir.path().join("target/foreign")).unwrap(),
-            b"foreign data"
-        );
-    }
-    #[test]
-    fn private_stage_refuses_changed_parent_and_retains_nonempty_data() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = Root::open(dir.path()).unwrap();
-        let namespace = DirectoryNamespace::acquire(&root).unwrap();
-        let stage = stage_directory_in_namespace(&namespace, 0o755).unwrap();
-        fs::write(stage.directory().path.join("owned"), b"private data").unwrap();
-        fs::create_dir(dir.path().join("other")).unwrap();
-        let other = Root::open(&dir.path().join("other")).unwrap();
-        let mut error = stage.publish_new(&other, Path::new("target")).unwrap_err();
-        assert!(!dir.path().join("other/target").exists());
-        let preparation = error.take_recovery().unwrap();
-        assert!(!preparation.is_resolved());
-        assert_eq!(
-            fs::read(preparation.payload.as_ref().unwrap().path.join("owned")).unwrap(),
-            b"private data"
-        );
-    }
-
-    #[test]
     fn mode_restore_failure_keeps_published_identity_and_explicit_retry() {
         let dir = tempfile::tempdir().unwrap();
         let root = Root::open(dir.path()).unwrap();
         let namespace = DirectoryNamespace::acquire(&root).unwrap();
-        let stage = stage_directory_in_namespace(&namespace, 0o700).unwrap();
-        set_directory_permissions(stage.directory(), 0).unwrap();
-        let original = stage.identity();
+        let stage = prepare_private_stage(&namespace, 0o700, |_, _| {})
+            .unwrap()
+            .unwrap();
+        set_directory_permissions(stage.preparation.payload.as_ref().unwrap(), 0).unwrap();
+        let original = (stage.identity.dev(), stage.identity.ino());
         let mut receipt = stage
             .publish_to_with_restore(
                 root.try_clone().unwrap(),
@@ -2674,8 +2545,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = Root::open(dir.path()).unwrap();
         let namespace = DirectoryNamespace::acquire(&root).unwrap();
-        let stage = stage_directory_in_namespace(&namespace, 0o700).unwrap();
-        set_directory_permissions(stage.directory(), 0).unwrap();
+        let stage = prepare_private_stage(&namespace, 0o700, |_, _| {})
+            .unwrap()
+            .unwrap();
+        set_directory_permissions(stage.preparation.payload.as_ref().unwrap(), 0).unwrap();
         let mut receipt = stage
             .publish_to_with_restore(
                 root.try_clone().unwrap(),

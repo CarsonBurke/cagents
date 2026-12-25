@@ -690,8 +690,8 @@ mod directory_creation;
 pub(crate) use directory_creation::fixture_directory_preparation_failure;
 pub use directory_creation::{
     DirectoryCreateError, DirectoryCreation, DirectoryNamespace, DirectoryPreparation,
-    DirectoryPublication, DirectoryRecovery, DirectoryStage, create_directory_beneath,
-    create_directory_in_namespace, stage_directory_in_namespace,
+    DirectoryPublication, DirectoryRecovery, create_directory_beneath,
+    create_directory_in_namespace,
 };
 pub use directory_creation::{
     OwnedPrivateSibling, PrivateSiblingCreateError, SaveSiblingDurability, StickyParent,
