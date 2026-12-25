@@ -231,11 +231,16 @@ pub(in crate::host::model) fn downgrade(tx: &Transaction<'_>) -> Result<(), Stri
 
 /// A run can be cut off rather than stopped at a limit, unless it was asked to
 /// stop first, and an agent keeps the permission mode it had.
+///
+/// The daemon before this kept neither a stop nor a mode, so a run under way
+/// may have been asked to stop, or to do less than the agent was started
+/// with. If its process is lost it ends, as it did there, rather than go on.
 pub(in crate::host::model) fn migrate_cuts(tx: &Transaction<'_>) -> Result<(), String> {
     tx.execute_batch(
         "ALTER TABLE agent_run_limits ADD COLUMN cut INTEGER NOT NULL DEFAULT 0;
          ALTER TABLE agent_policies ADD COLUMN permission_mode TEXT;
-         ALTER TABLE agent_runs ADD COLUMN stop_asked INTEGER NOT NULL DEFAULT 0;",
+         ALTER TABLE agent_runs ADD COLUMN stop_asked INTEGER NOT NULL DEFAULT 0;
+         UPDATE agent_runs SET stop_asked = 1 WHERE state IN ('running', 'waiting');",
     )
     .map_err(|error| error.to_string())
 }
