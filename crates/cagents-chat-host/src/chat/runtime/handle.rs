@@ -1328,7 +1328,8 @@ impl Handle {
         }
     }
 
-    /// Whether the provider ended without cagents asking it to.
+    /// Whether the chat ended without cagents asking it to. Also true where it
+    /// only lost its connection, and the server still runs.
     pub fn ended_by_itself(&self) -> bool {
         match &self.0 {
             Owner::Local(local) => local.ended_by_itself(),
@@ -1336,9 +1337,8 @@ impl Handle {
         }
     }
 
-    /// Whether a server that ended by itself, and whose holder is released,
-    /// may have left work that starts as soon as the conversation is open
-    /// again.
+    /// Whether a server that ended by itself may have left work that starts as
+    /// soon as the conversation is open again.
     pub fn may_begin_when_reopened(&self) -> bool {
         match &self.0 {
             Owner::Local(local) => local.may_begin_when_reopened(),

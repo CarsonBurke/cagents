@@ -767,6 +767,11 @@ impl HostState {
             // is back. This can go once opening it names the sandbox and the
             // approvals, and pauses its goal.
             && !record.handle().may_begin_when_reopened()
+            // Nor can it be given a mode where the last one isn't known.
+            && !super::super::agent_execution::continuation::ended_mode_unknown(
+                &record.session(),
+                &record.handle(),
+            )
             && !record.returning_terminal()
             && !self.native_closing.contains_key(&id)
             && (reconnects(&record.session().native_continuity)

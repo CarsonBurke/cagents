@@ -5396,5 +5396,7 @@ fn a_chat_whose_provider_ended_goes_on_in_the_narrower_of_shown_and_chosen() {
     assert_eq!(keeps(wide, narrow).as_deref(), narrow);
     assert_eq!(keeps(narrow, wide).as_deref(), narrow);
     assert_eq!(keeps(None, narrow), None);
+    // It asks before more, but may write.
+    assert_eq!(keeps(Some("untrusted/workspace-write"), narrow), None);
     assert_eq!(keeps(Some("unheard/of"), narrow), None);
 }

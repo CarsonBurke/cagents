@@ -306,7 +306,7 @@ impl LocalHandle {
         ));
         let unanswered_mode = Arc::new(Mutex::new(None));
         let may_begin = Arc::new(AtomicBool::new(false));
-        let holder_released = Arc::new(AtomicBool::new(false));
+        let server_gone = Arc::new(AtomicBool::new(false));
         let draining = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
         let provider_policy = Arc::new(Mutex::new(ProviderPolicy::of(adapter.as_ref())));
@@ -373,7 +373,7 @@ impl LocalHandle {
             stopped_continuity: stopped_continuity.clone(),
             unanswered_mode: unanswered_mode.clone(),
             may_begin: may_begin.clone(),
-            holder_released: holder_released.clone(),
+            server_gone: server_gone.clone(),
             draining: draining.clone(),
             failure: failure.clone(),
             worker: Mutex::new(None),
@@ -660,6 +660,7 @@ impl LocalHandle {
                     && actor.native_holder.as_mut().is_some_and(|holder| {
                         #[cfg(target_os = "linux")]
                         if matches!(holder.retire_after_transport_loss(), Ok(NativeExit::Exited)) {
+                            server_gone.store(true, Ordering::Release);
                             return true;
                         }
                         // Everything the server sent has been read by now. A
@@ -670,7 +671,7 @@ impl LocalHandle {
                                 .release_ended(holder, retain_cleanup_receipt.load(Ordering::Acquire))
                             {
                                 Ok(()) => {
-                                    holder_released.store(true, Ordering::Release);
+                                    server_gone.store(true, Ordering::Release);
                                     true
                                 }
                                 Err(error) => {
@@ -767,6 +768,9 @@ impl LocalHandle {
                         *retained_native.lock().unwrap_or_else(|p| p.into_inner()) = Some(holder);
                         false
                     } else {
+                        if unexpected_loss {
+                            server_gone.store(true, Ordering::Release);
+                        }
                         true
                     }
                 } else {
@@ -1981,6 +1985,8 @@ impl LocalHandle {
         worker: std::sync::MutexGuard<'_, Option<JoinHandle<()>>>,
         ended: Option<(String, String)>,
     ) {
+        // However it was found: a release whose answer was lost counts too.
+        self.0.server_gone.store(true, Ordering::Release);
         self.0
             .retained_native
             .lock()
@@ -2057,7 +2063,6 @@ impl LocalHandle {
                     // Its answer settles the chat, also where work it spared
                     // runs on. That can be used only once.
                     Ok(()) => {
-                        handle.0.holder_released.store(true, Ordering::Release);
                         handle.publish_lost_exit(worker, Some(ended));
                         crate::daemon::wake();
                     }
@@ -2093,7 +2098,13 @@ impl LocalHandle {
     }
 
     pub(super) fn may_begin_when_reopened(&self) -> bool {
-        self.0.holder_released.load(Ordering::Acquire) && self.0.may_begin.load(Ordering::Acquire)
+        // Read first: it ends only once the other is set.
+        #[cfg(target_os = "linux")]
+        let settling = self.native_exit_pending();
+        #[cfg(not(target_os = "linux"))]
+        let settling = false;
+        (settling || self.0.server_gone.load(Ordering::Acquire))
+            && self.0.may_begin.load(Ordering::Acquire)
     }
 
     pub(super) fn stopped_claude_settings(
