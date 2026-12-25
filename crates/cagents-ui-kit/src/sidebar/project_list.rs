@@ -3970,7 +3970,7 @@ fn status_of<Message: Clone + 'static>(
                 let tip = match failure {
                     _ if !alone => Cow::Owned(summary.description()),
                     Some(failure) => Cow::Borrowed(failure.label()),
-                    None => Cow::Borrowed(state.look().label),
+                    None => Cow::Borrowed(summary.label(state)),
                 };
                 crate::interaction::tooltip(indicator, tip)
             }
