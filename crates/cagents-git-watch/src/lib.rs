@@ -549,7 +549,15 @@ impl Project {
                 change.topology = true;
                 change.membership = true;
             }
-            let common = path.strip_prefix(&self.common_dir).ok();
+            // A checkout kept inside the repository's own directory, as in
+            // `repo.git/main`, holds a person's files, not Git's.
+            let common = path.strip_prefix(&self.common_dir).ok().filter(|_| {
+                !self.worktrees.iter().any(|worktree| {
+                    worktree.root != self.common_dir
+                        && worktree.root.starts_with(&self.common_dir)
+                        && path.starts_with(&worktree.root)
+                })
+            });
             if common.is_some_and(common_metadata_noise) {
                 continue;
             }

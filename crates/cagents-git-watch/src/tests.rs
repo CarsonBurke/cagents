@@ -1653,6 +1653,34 @@ fn metadata_bursts_ignore_locks_but_keep_real_rename_destinations() {
 }
 
 #[test]
+fn a_checkout_inside_a_bare_repository_keeps_its_own_lock_files() {
+    let mut project = project(Path::new("/repo"));
+    let common = project.common_dir.clone();
+    project.worktrees.remove(0);
+    let main = &mut project.worktrees[0];
+    main.root = common.join("main");
+    main.git_dir = common.join("worktrees/main");
+    main.census = census(&["Cargo.lock", "logs/today.txt"]);
+    let (id, root) = (main.id, main.root.clone());
+    for path in ["Cargo.lock", "logs/today.txt"] {
+        let change = project.change(&modified(root.join(path))).unwrap();
+        assert_eq!(change.worktrees, BTreeSet::from([id]), "{path}");
+        assert!(!change.membership && !change.topology, "{path}");
+    }
+    for path in [
+        "index.lock",
+        "logs/HEAD",
+        "worktrees/main/index.lock",
+        "worktrees/main/logs/HEAD",
+    ] {
+        assert!(
+            project.change(&modified(common.join(path))).is_none(),
+            "{path}"
+        );
+    }
+}
+
+#[test]
 fn metadata_status_and_topology_keep_their_original_worktree_scope() {
     use notify::event::{CreateKind, RemoveKind};
 
