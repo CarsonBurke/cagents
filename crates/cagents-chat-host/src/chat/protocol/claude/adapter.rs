@@ -115,7 +115,10 @@ impl Adapter for Claude {
         }
         if self.idle_result_deadline().is_some_and(|at| at <= now) {
             self.idle_result = None;
-            if let Some(step) = self.expire_idle_prompt() {
+            if let Some(step) = self
+                .expire_idle_prompt()
+                .or_else(|| self.expire_hand_over())
+            {
                 return Some(step);
             }
         }
@@ -147,15 +150,19 @@ impl Adapter for Claude {
         if !self.async_input {
             return None;
         }
+        // One Claude Code lost may have run. The reader decides on it, as on
+        // any message an ended chat gives back; nothing sends it again.
         let proved: Vec<_> = self
-            .held
+            .shown_missing
             .iter()
-            .map(|held| &held.input)
+            .filter_map(|id| self.submissions.get(id))
+            .map(|submission| &submission.input)
+            .chain(self.held.iter().map(|held| &held.input))
             .chain(
                 self.queued
                     .iter()
                     .filter_map(|message| self.submissions.get(&message.id))
-                    .filter(|submission| submission.admitted)
+                    .filter(|submission| submission.admitted || submission.missing)
                     .map(|submission| &submission.input),
             )
             .map(QueuedInput::recovery)
@@ -168,7 +175,7 @@ impl Adapter for Claude {
                 && self
                     .submissions
                     .values()
-                    .all(|submission| submission.courier)))
+                    .all(|submission| submission.courier || submission.missing)))
         .then_some(proved)
     }
     fn refresh_visible_context(&mut self, observed: &dyn Fn() -> bool) -> Option<Step> {

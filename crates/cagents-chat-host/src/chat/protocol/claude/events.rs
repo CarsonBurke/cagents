@@ -357,6 +357,7 @@ impl Claude {
                 usage,
                 context_usage_stale,
                 submissions,
+                shown_missing,
                 queued,
                 attached_files,
                 awaiting_courier,
@@ -463,10 +464,10 @@ impl Claude {
         for (id, submission) in std::mem::take(&mut self.submissions) {
             if submission.courier {
                 self.drop_courier_steer(submission.admitted, submission.released, "cleared", step);
-            } else if submission.hold.is_some() {
+            } else if submission.hold.is_some() && !submission.missing {
                 let place = self.queued.iter().position(|queued| queued.id == id);
                 stopped.push((place.unwrap_or(usize::MAX), submission));
-            } else if submission.deferred.is_some() {
+            } else if submission.deferred.is_some() || submission.missing {
                 // Claude Code's queue outlives the conversation, and what
                 // the person wrote behind `/clear` starts the next one.
                 self.submissions.insert(id, submission);
@@ -500,6 +501,7 @@ impl Claude {
         step.events.push(Event::Reset {
             reason: "Claude reset the conversation".into(),
         });
+        self.show_missing_messages(step);
         if !self.held.is_empty() || !self.queued.is_empty() {
             self.publish_held(step);
         }
@@ -596,8 +598,13 @@ impl Claude {
             ),
             _ => false,
         };
+        // Idle after a turn that made way opens nothing: it says that nothing
+        // has followed.
+        let idle_in_hand_over =
+            self.hand_over.is_some() && kind == "system" && string(&frame, "state") == "idle";
         if !child
             && reports_activity
+            && !idle_in_hand_over
             && frame["command_uuid"]
                 .as_str()
                 .is_some_and(|id| self.retired_prompts.iter().any(|retired| retired == id))
@@ -608,6 +615,18 @@ impl Claude {
             && !child
             && (!self.matches_turn_command(&frame) || !self.new_root_result(frame["uuid"].as_str()))
         {
+            return Ok(step);
+        }
+        if kind == "result"
+            && !child
+            && self.hand_over.is_some()
+            && !self.turn_start.is_started()
+            && frame["command_uuid"].as_str().is_none_or(str::is_empty)
+            && cut_short(&frame)
+        {
+            // The turn that made way has been settled as one Claude Code left
+            // without a result, which this is, late. The messages it made way
+            // for have yet to start.
             return Ok(step);
         }
         if frame["parent_tool_use_id"].is_null() {
@@ -750,6 +769,7 @@ impl Claude {
                         || response["response"]["cancelled"] == false)
                     && let Some(id) = request["message_uuid"].as_str()
                 {
+                    self.lost_in_hand_over(id);
                     if request["_cagents_hold"] == true {
                         // A Stop asked, not the reader: the message was no
                         // longer waiting.
@@ -1267,6 +1287,8 @@ impl Claude {
                 }
                 self.turn_visible_content = false;
                 self.retire_turn_submission(&mut step);
+                // What Claude Code lost while this turn ran won't start now.
+                self.show_missing_messages(&mut step);
                 // The turn made way for messages the person asked to send now.
                 // How it ended is that request's doing, not a failure or a
                 // stop of theirs, and the turn it made way for carries on
@@ -1357,7 +1379,7 @@ impl Claude {
                 if had_turn || frame["uuid"].as_str().is_some() {
                     TurnBoundary::Settled.publish(&mut step.events);
                 }
-                self.hand_over = handing_over.then(|| format!("claude:{result_id}"));
+                self.hand_over = handing_over.then(|| HandOver::new(format!("claude:{result_id}")));
                 if !handing_over && (had_turn || frame["uuid"].as_str().is_some()) {
                     use crate::notifications::Kind;
                     let key = Some(format!("claude:{result_id}"));
@@ -1560,6 +1582,17 @@ impl Claude {
                             }
                         }
                     } else if matches!(state, "started" | "completed") || dropped {
+                        if !dropped
+                            && self.submissions.get(id).is_some_and(|submission| {
+                                submission.missing && submission.deferred.is_none()
+                            })
+                        {
+                            // It went after all.
+                            step.events.push(Event::ItemsRemoved {
+                                ids: vec![chat::may_not_have_gone_id(id)],
+                            });
+                            self.shown_missing.retain(|shown| shown != id);
+                        }
                         if matches!(state, "started" | "completed")
                             && self.submissions.contains_key(id)
                         {
@@ -1603,7 +1636,9 @@ impl Claude {
                             self.status(true, WORKING, &mut step);
                         }
                         self.queued.retain(|message| message.id != id);
-                        if self.queued.is_empty() {
+                        // A turn that is running, as one that compacts first,
+                        // settles with its own ending.
+                        if self.queued.is_empty() && !self.turn_start.is_started() {
                             self.finish_hand_over(&mut step);
                         }
                         if dropped && self.turn_start.is_submitted(id) {
@@ -1652,6 +1687,9 @@ impl Claude {
                                 }));
                             }
                         }
+                    }
+                    if self.hand_over.is_none() {
+                        self.show_missing_messages(&mut step);
                     }
                     step.events.push(self.queue_listing());
                     self.settle_send_now(&mut step);
