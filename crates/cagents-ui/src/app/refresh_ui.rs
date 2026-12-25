@@ -141,6 +141,8 @@ pub(super) struct State {
     pub(super) occluded: Option<bool>,
     pub(super) source_generation: u64,
     pub(super) source_cancel: Option<CancellationToken>,
+    /// The bound worktree's last read failed, though rows may still show.
+    pub(super) source_failed: bool,
     pub(super) source_reload: SourceReload,
     pub(super) device_source_poll: source_control_ui::DeviceSourcePoll,
     pub(super) device_source_watch: device_source_watch::DeviceSourceWatch,
@@ -2084,6 +2086,43 @@ mod tests {
         app.device_source_activity(true);
         assert_eq!(app.refresh_ui.source_reload.due(), Some(due));
 
+        // A read that failed is no news from the device, so coming back to
+        // the window tries it again at once, in either pane.
+        let second = ActiveWorktreeKey {
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: "/remote/second".into(),
+            ..key
+        };
+        app.inspector_sources.store_demoted(
+            second.clone(),
+            SourceControlModel::loading(second.clone()),
+            false,
+        );
+        drop(app.secondary_source_snapshot_task(second.clone()));
+        let request = app.inspector_sources.entries[&second].generation;
+        drop(app.secondary_source_control_loaded(second, request, Err("Lost it".into())));
+        let waits = app.inspector_sources.read_due().unwrap();
+        assert!(waits > Instant::now() + Duration::from_secs(20));
+        app.device_source_activity(true);
+        assert!(app.inspector_sources.read_due().unwrap() <= Instant::now());
+        assert_eq!(app.refresh_ui.source_reload.due(), Some(due));
+        app.inspector_sources.entries.clear();
+
+        drop(app.update_refresh(Action::SourceReload(due)));
+        let request = app.refresh_ui.source_generation;
+        drop(app.source_control_loaded(key.clone(), request, Err("Lost it".into())));
+        assert!(app.refresh_ui.device_source_watch.reports());
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        assert!(due > Instant::now() + Duration::from_secs(20));
+        assert!(due <= Instant::now() + Duration::from_secs(30));
+        app.device_source_activity(true);
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        assert!(due <= Instant::now());
+        drop(app.update_refresh(Action::SourceReload(due)));
+        finish(&mut app);
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        assert!(due > Instant::now() + Duration::from_secs(4 * 60));
+
         version.store(2, Ordering::SeqCst);
         watch.receiver().recv_blocking().unwrap();
         drop(app.update_refresh(Action::DeviceSourceChanged(watch.id())));
@@ -2121,8 +2160,11 @@ mod tests {
             canonical_path: "/remote/second".into(),
             ..first
         };
-        app.inspector_sources
-            .store_demoted(key.clone(), SourceControlModel::loading(key.clone()));
+        app.inspector_sources.store_demoted(
+            key.clone(),
+            SourceControlModel::loading(key.clone()),
+            false,
+        );
         let read = |app: &mut Cagents, result: Result<SourceControlRead, String>| {
             let request = app.inspector_sources.entries[&key].generation;
             drop(app.secondary_source_control_loaded(key.clone(), request, result));
@@ -2189,6 +2231,52 @@ mod tests {
         assert!(!app.inspector_sources.take_model(&key).unwrap().1);
     }
 
+    /// The pane the window is bound to keeps its rows as another does, and
+    /// shows the failure only where Files would wait for a tree instead.
+    #[test]
+    fn the_bound_panes_device_changes_outlast_a_failed_read() {
+        use super::super::context_sections::{Action as ContextAction, WorkspaceView};
+
+        if !in_a_device_window(
+            "app::refresh_ui::tests::the_bound_panes_device_changes_outlast_a_failed_read",
+        ) {
+            return;
+        }
+        let digest = crate::repository::SnapshotDigest::fixture(1);
+        let (mut app, _, key) = showing_device_changes(digest);
+        let shown = app.sidebar_model.source_control.clone().unwrap();
+        let lose = |app: &mut Cagents| {
+            let request = app.refresh_ui.source_generation;
+            let lost = "Lost the connection to poll-test.";
+            drop(app.source_control_loaded(key.clone(), request, Err(lost.into())));
+        };
+        app.status = None;
+        drop(app.source_control_snapshot_task(key.clone()));
+        lose(&mut app);
+        assert_eq!(app.sidebar_model.source_control.as_ref(), Some(&shown));
+        assert!(app.status.is_none(), "nobody asked for that read");
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        assert!(due > Instant::now() + Duration::from_secs(20));
+
+        // Asked for by a person, a failure is said, and the rows stay.
+        drop(app.reload_source_control(&key));
+        lose(&mut app);
+        assert_eq!(app.sidebar_model.source_control.as_ref(), Some(&shown));
+        let told = app.status.take().expect("a person asked for this one");
+        assert!(told.message.starts_with("Couldn't refresh"));
+
+        // Files has no tree to show until a read builds it.
+        let snapshot = Arc::clone(shown.source_snapshot().unwrap());
+        app.sidebar_model.source_control = Some(
+            SourceControlModel::build(key.clone(), &snapshot, sidebar::FileTree::Deferred)
+                .built_from(snapshot, Some(digest)),
+        );
+        drop(app.handle_context_section(ContextAction::Show(WorkspaceView::Files)));
+        lose(&mut app);
+        let source = app.sidebar_model.source_control.as_ref().unwrap();
+        assert_eq!(source.failure(), Some("Lost the connection to poll-test."));
+    }
+
     /// Without rows to keep, a failure is what the pane shows, and it is
     /// still tried again.
     #[test]
@@ -2205,8 +2293,11 @@ mod tests {
             canonical_path: "/remote/second".into(),
             ..first
         };
-        app.inspector_sources
-            .store_demoted(key.clone(), SourceControlModel::loading(key.clone()));
+        app.inspector_sources.store_demoted(
+            key.clone(),
+            SourceControlModel::loading(key.clone()),
+            false,
+        );
         drop(app.secondary_source_snapshot_task(key.clone()));
         let request = app.inspector_sources.entries[&key].generation;
         drop(app.secondary_source_control_loaded(key.clone(), request, Err("Lost it".into())));

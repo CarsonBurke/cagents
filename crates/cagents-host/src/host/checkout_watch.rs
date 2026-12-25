@@ -32,6 +32,10 @@ const RETRY_FIRST: Duration = Duration::from_secs(5);
 /// an agent makes its worktree again. That is one look at the folder.
 const RETRY_GONE: Duration = Duration::from_secs(10);
 
+/// How long after its folder was last gone a checkout that can't be read may
+/// still be being made, and is tried again every [`RETRY_FIRST`].
+const REMAKING: Duration = Duration::from_secs(60);
+
 /// How often a checkout is told of while only files Git doesn't track change,
 /// such as an ignored log beside tracked ones. Reading a checkout again takes
 /// Git a while and mostly finds nothing new then.
@@ -69,6 +73,9 @@ struct Checkout {
     due: Option<Instant>,
     losses: u32,
     lost_at: Instant,
+    /// When its folder was last found gone, or its watch lost, which a
+    /// removed folder takes with it.
+    gone_at: Option<Instant>,
     asked_at: Instant,
     waiting: BTreeMap<uuid::Uuid, SyncSender<()>>,
 }
@@ -85,6 +92,7 @@ impl Checkout {
             due: Some(now),
             losses: 0,
             lost_at: now,
+            gone_at: None,
             asked_at: now,
             waiting: BTreeMap::new(),
         }
@@ -110,6 +118,9 @@ impl Checkout {
             self.losses = 0;
         }
         self.lost_at = now;
+        if recoverable {
+            self.gone_at = Some(now);
+        }
         self.losses = self.losses.saturating_add(1);
         let first = recoverable && self.losses == 1;
         let wait = if first {
@@ -125,8 +136,23 @@ impl Checkout {
 
     /// Its folder isn't there, so there is nothing to watch until it is.
     fn gone(&mut self, reason: String, now: Instant) {
+        self.gone_at = Some(now);
         self.due = Some(now + RETRY_GONE);
         self.watched = Some(Err(reason));
+    }
+
+    /// Its folder is there and Git can't say what to watch of it. Git may
+    /// not have finished making it again yet.
+    fn unreadable(&mut self, reason: String, now: Instant) {
+        if self
+            .gone_at
+            .is_some_and(|at| now.saturating_duration_since(at) < REMAKING)
+        {
+            self.due = Some(now + RETRY_FIRST);
+            self.watched = Some(Err(reason));
+        } else {
+            self.lose(reason, false, now);
+        }
     }
 
     fn notify(&self) {
@@ -302,7 +328,7 @@ fn settle(shared: &Mutex<State>, woken: &mpsc::Receiver<()>) {
         };
         if let Some((root, previous)) = due {
             let planned = plan(&root, previous.as_deref());
-            lock(shared).planned(&root, planned);
+            lock(shared).planned(&root, planned, Instant::now());
             continue;
         }
         let woke = match next {
@@ -360,10 +386,16 @@ impl State {
             .min()
     }
 
-    fn planned(&mut self, root: &Path, planned: Result<git_watch::Project, Unplanned>) {
+    fn planned(
+        &mut self,
+        root: &Path,
+        planned: Result<git_watch::Project, Unplanned>,
+        now: Instant,
+    ) {
         let Some(checkout) = self.checkouts.get_mut(root) else {
             return;
         };
+        let known = checkout.observed();
         match planned {
             Ok(planned) => {
                 // The monitor answers each registration, and one that fails
@@ -376,9 +408,8 @@ impl State {
                 self.configure();
             }
             Err(Unplanned::Gone) => {
-                let known = checkout.observed();
                 let reason = format!("{} is not there.", root.display());
-                checkout.gone(reason, Instant::now());
+                checkout.gone(reason, now);
                 if checkout.observed() != known {
                     checkout.notify();
                 }
@@ -388,8 +419,10 @@ impl State {
                 }
             }
             Err(Unplanned::Failed(error)) => {
-                checkout.lose(error, false, Instant::now());
-                checkout.notify();
+                checkout.unreadable(error, now);
+                if checkout.observed() != known {
+                    checkout.notify();
+                }
             }
         }
     }
@@ -594,18 +627,60 @@ mod tests {
             checkouts: BTreeMap::from([(root.clone(), checkout)]),
         };
         for look in 0..40 {
-            let before = Instant::now();
-            state.planned(&root, Err(Unplanned::Gone));
+            let now = Instant::now();
+            state.planned(&root, Err(Unplanned::Gone), now);
             let checkout = &state.checkouts[&root];
             assert!(matches!(checkout.observed(), Observed::Unwatched(_)));
-            let due = checkout.due.expect("it is looked for again");
-            assert!(due >= before + RETRY_GONE && due <= Instant::now() + RETRY_GONE);
+            assert_eq!(checkout.due, Some(now + RETRY_GONE));
             // Its window is told once, not at every look.
             assert_eq!(woken.try_recv().is_ok(), look == 0);
         }
 
         std::fs::create_dir(&root).unwrap();
         assert!(!matches!(plan(&root, None), Err(Unplanned::Gone)));
+    }
+
+    /// Git makes a worktree's folder before it can say what is in it. One
+    /// found in between is tried again soon, but not for ever.
+    #[test]
+    fn a_checkout_found_before_git_finished_making_it_again_is_tried_again_soon() {
+        let root = PathBuf::from("/work/remade");
+        let (wake, woken) = mpsc::sync_channel(1);
+        let start = Instant::now();
+        let mut checkout = Checkout::new(start);
+        checkout.waiting.insert(uuid::Uuid::new_v4(), wake);
+        let mut state = State {
+            running: None,
+            checkouts: BTreeMap::from([(root.clone(), checkout)]),
+        };
+        let unfinished = || Err(Unplanned::Failed("not a Git checkout".into()));
+        state.planned(&root, Err(Unplanned::Gone), start);
+        assert!(woken.try_recv().is_ok());
+
+        let mut now = start + RETRY_GONE;
+        let mut tries = 0;
+        while now < start + REMAKING {
+            state.planned(&root, unfinished(), now);
+            // Its window is told once, not at every try.
+            assert_eq!(woken.try_recv().is_ok(), tries == 0);
+            assert_eq!(state.checkouts[&root].due, Some(now + RETRY_FIRST));
+            now += RETRY_FIRST;
+            tries += 1;
+        }
+        assert_eq!(tries, 10);
+        state.planned(&root, unfinished(), now);
+        assert_eq!(state.checkouts[&root].due, Some(now + RETRY_LAST));
+
+        // One removed and made again at once takes only its watch with it.
+        let mut checkout = Checkout::new(now);
+        checkout.lose("no watch".into(), true, now);
+        checkout.unreadable("not a Git checkout".into(), now);
+        assert_eq!(checkout.due, Some(now + RETRY_FIRST));
+
+        // One that was never gone keeps the ordinary pace.
+        let mut checkout = Checkout::new(now);
+        checkout.unreadable("not a Git checkout".into(), now);
+        assert_eq!(checkout.due, Some(now + RETRY_LAST));
     }
 
     #[test]

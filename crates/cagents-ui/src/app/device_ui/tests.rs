@@ -1066,13 +1066,32 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
         .expect("returning searches again");
     drop(app.update_refresh(super::super::refresh_ui::Action::SourceReload(due)));
     assert!(app.refresh_ui.source_cancel.is_some());
-    // A search that lost the device says so rather than showing no
-    // matches.
-    drop(app.update(Message::DirectoryFilesLoaded {
-        key: key.clone(),
-        request: app.refresh_ui.source_generation,
-        result: Err("Lost the connection to fw16 while listing this folder.".into()),
-    }));
+    // What it found stays when the device can't be asked again, which is
+    // tried again in a while.
+    let lose = |app: &mut Cagents| {
+        drop(app.update(Message::DirectoryFilesLoaded {
+            key: key.clone(),
+            request: app.refresh_ui.source_generation,
+            result: Err("Lost the connection to fw16 while listing this folder.".into()),
+        }));
+    };
+    let found = app.sidebar_model.source_control.clone();
+    lose(&mut app);
+    assert_eq!(app.sidebar_model.source_control, found);
+    let due = app.refresh_ui.source_reload.due().expect("tried again");
+    assert!(due > Instant::now() + Duration::from_secs(20));
+    assert!(due <= Instant::now() + Duration::from_secs(30));
+    // A search that lost the device says so rather than showing what
+    // another one found.
+    drop(
+        app.update(Message::Sidebar(SidebarAction::FilesQueryChanged {
+            key: key.clone(),
+            query: "tod".into(),
+        })),
+    );
+    let due = app.refresh_ui.source_reload.due().expect("searched");
+    drop(app.update_refresh(super::super::refresh_ui::Action::SourceReload(due)));
+    lose(&mut app);
     let failed = app.sidebar_model.source_control.as_ref().unwrap();
     assert!(matches!(
         &failed.data_state,
