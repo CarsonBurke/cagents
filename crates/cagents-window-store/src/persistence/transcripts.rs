@@ -965,13 +965,32 @@ impl TranscriptListing {
         owners: &TranscriptOwners,
         retention: TranscriptRetention,
     ) -> TranscriptPruneReport {
+        self.prune_with_grace(owners, retention, Duration::ZERO)
+    }
+
+    pub(crate) fn prune_with_grace(
+        self,
+        owners: &TranscriptOwners,
+        retention: TranscriptRetention,
+        grace: Duration,
+    ) -> TranscriptPruneReport {
         let mut report = TranscriptPruneReport {
             refused: self.refused,
             ..TranscriptPruneReport::default()
         };
+        let now = SystemTime::now();
         let mut evictable = Vec::new();
         for transcript in self.candidates {
             if owners.resident.contains(&transcript.name) {
+                report.retained_bytes += transcript.bytes;
+                report.retained += 1;
+                continue;
+            }
+            if !grace.is_zero()
+                && !now
+                    .duration_since(transcript.modified)
+                    .is_ok_and(|age| age >= grace)
+            {
                 report.retained_bytes += transcript.bytes;
                 report.retained += 1;
                 continue;

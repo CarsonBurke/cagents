@@ -1188,6 +1188,26 @@ fn the_bar_toggles_its_popover_and_escape_closes_it_first() {
     assert!(app.account_key_event(&escape()).is_none());
 }
 
+/// Pressed again, the bar's control closes its popover and keeps the
+/// keyboard (#9081).
+#[test]
+fn closing_the_accounts_popover_by_its_control_keeps_the_keyboard_there() {
+    use crate::app::tests::Keyboard;
+    use cosmic::iced::keyboard::key::Named;
+    let mut app = context_inspector_test_app(false);
+    app.settings.show_status_bar = true;
+    let id = signed_out(&mut app);
+    // Opening it asks the provider for its usage: nothing here does.
+    drop(app.update(Message::AccountUi(Action::Popover(Some(id)))));
+    let mut keyboard = Keyboard::new(&mut app);
+    let control = widget::Id::new(BAR_CONTROL_ID);
+    assert!(keyboard.app.accounts_popup_is_open());
+    keyboard.focus(&control);
+    keyboard.press(Named::Enter);
+    assert!(!keyboard.app.accounts_popup_is_open());
+    assert_eq!(keyboard.focused(), Some(control));
+}
+
 /// The accounts popup is a chrome popup: the one popup open at a time,
 /// which a press beyond it or another popup closes, and which closes
 /// once no account is left to show.
@@ -2090,7 +2110,9 @@ fn a_login_change_is_confirmed_against_the_registry_on_disk() {
     );
     let mut adopted = app.account_ui.registry.clone();
     adopted.adopt_identity(key, &changed);
-    let _ = app.update(Message::AccountUi(Action::RegistryLoaded(Ok(adopted))));
+    let _ = app.update(Message::AccountUi(Action::RegistryLoaded(Ok(Box::new(
+        adopted,
+    )))));
     assert_eq!(login_changes_noticed(&app), 0);
     let state = app.account_ui.account(&id).unwrap();
     assert_eq!(app.account_ui.login_conflict(state), None);
@@ -2104,7 +2126,9 @@ fn a_login_change_is_confirmed_against_the_registry_on_disk() {
     let _ = app.update(reply);
     assert_eq!(app.account_ui.login_changes_unconfirmed.len(), 1);
     let on_disk = app.account_ui.registry.clone();
-    let _ = app.update(Message::AccountUi(Action::RegistryLoaded(Ok(on_disk))));
+    let _ = app.update(Message::AccountUi(Action::RegistryLoaded(Ok(Box::new(
+        on_disk,
+    )))));
     assert_eq!(login_changes_noticed(&app), 1);
     let reply = signed_in_as(&mut app, &id, "other@example.com");
     let _ = app.update(reply);
@@ -5492,6 +5516,66 @@ fn a_busy_refusal_of_a_removal_keeps_the_account() {
     );
 }
 
+/// The actions of an account go as its removal begins, and hand the keyboard
+/// to the row beside it, which has it still once the account is gone.
+#[test]
+fn a_removal_hands_the_keyboard_to_the_account_beside_it() {
+    use crate::app::tests::Keyboard;
+    let mut app = context_inspector_test_app(false);
+    for key in [25, 26, 27] {
+        app.account_ui.add_managed_fixture(Provider::Codex, key);
+    }
+    let rows = table::row_ids_for_test(&app.account_ui, Provider::Codex);
+    let [first, second, third] = &rows[..] else {
+        panic!("the accounts added are listed");
+    };
+    drop(app.update(Message::AccountUi(Action::OpenPane)));
+    drop(app.workspace.resize_viewport(1600.0));
+    let mut keyboard = Keyboard::new(&mut app);
+    for (removed, beside) in [(second, third), (third, first)] {
+        keyboard.focus(&table::menu_id(removed));
+        drop(
+            keyboard
+                .app
+                .remove_account_via(removed.clone(), |_| unreachable!("the task isn't run")),
+        );
+        assert_eq!(keyboard.focused(), Some(table::menu_id(beside)));
+    }
+    let mut remaining = keyboard.app.account_ui.registry.clone();
+    let key = keyboard
+        .app
+        .account_ui
+        .account(third)
+        .and_then(|state| state.account.registry_key())
+        .expect("a managed account");
+    remaining.unregister(key).unwrap();
+    drop(keyboard.app.update(Message::AccountUi(Action::Removed {
+        id: third.clone(),
+        result: Ok(Box::new((remaining, None))),
+    })));
+    assert_eq!(keyboard.focused(), Some(table::menu_id(first)));
+}
+
+/// A row that goes, as the last account is removed, hands the keyboard to Add
+/// account rather than leaving it nowhere.
+#[test]
+fn a_removed_account_hands_the_keyboard_to_add_account() {
+    use crate::app::tests::Keyboard;
+    let mut app = context_inspector_test_app(false);
+    let account = app.account_ui.add_managed_fixture(Provider::Codex, 24);
+    let mut remaining = app.account_ui.registry.clone();
+    remaining.unregister(uuid::Uuid::from_u128(24)).unwrap();
+    drop(app.update(Message::AccountUi(Action::OpenPane)));
+    drop(app.workspace.resize_viewport(1600.0));
+    let mut keyboard = Keyboard::new(&mut app);
+    keyboard.focus(&table::menu_id(&account));
+    drop(keyboard.app.update(Message::AccountUi(Action::Removed {
+        id: account,
+        result: Ok(Box::new((remaining, None))),
+    })));
+    assert_eq!(keyboard.focused(), Some(table::add_id()));
+}
+
 #[test]
 fn removing_an_account_counts_the_cards_open_on_it() {
     let mut app = context_inspector_test_app(false);
@@ -7441,7 +7525,11 @@ fn an_accounts_pane_coming_back_into_view_reads_what_a_return_would() {
     app.settings.show_status_bar = false;
     app.active_workspace = Some("/repo".into());
     let registry = app.account_ui.registry.clone();
-    drop(app.update(Message::AccountUi(Action::RegistryLoaded(Ok(registry)))));
+    drop(
+        app.update(Message::AccountUi(Action::RegistryLoaded(Ok(Box::new(
+            registry,
+        ))))),
+    );
     app.refresh_ui.focused = true;
     let installed = BTreeMap::from([(Provider::Codex, true), (Provider::Claude, true)]);
     let _ = app.update(Message::AccountUi(Action::OpenPane));
@@ -7690,7 +7778,11 @@ fn opening_and_returning_to_accounts_rediscovers_without_starting_a_probe_first(
     // Startup's authoritative registry read admits automatic probes
     // before the window is focused.
     let registry = app.account_ui.registry.clone();
-    drop(app.update(Message::AccountUi(Action::RegistryLoaded(Ok(registry)))));
+    drop(
+        app.update(Message::AccountUi(Action::RegistryLoaded(Ok(Box::new(
+            registry,
+        ))))),
+    );
     assert!(app.account_ui.registry_ready);
     app.refresh_ui.focused = true;
     let before = app.account_ui.discovery_generation;
@@ -7838,7 +7930,11 @@ fn queued_check_now_starts_when_the_running_account_is_forgotten() {
                 result: Ok(Box::new((registry, None))),
             })));
         } else {
-            drop(app.update(Message::AccountUi(Action::RegistryLoaded(Ok(registry)))));
+            drop(
+                app.update(Message::AccountUi(Action::RegistryLoaded(Ok(Box::new(
+                    registry,
+                ))))),
+            );
             if another_refresh {
                 let claude = Account::system(Provider::Claude).id();
                 drop(app.update(Message::AccountUi(Action::Refresh(claude.clone()))));
@@ -8147,7 +8243,9 @@ fn stale_startup_and_replaced_home_discovery_cannot_reverse_current_presence() {
     changed
         .link(Provider::Codex, key, replacement, None, None, 2)
         .unwrap();
-    let _ = app.update(Message::AccountUi(Action::RegistryLoaded(Ok(changed))));
+    let _ = app.update(Message::AccountUi(Action::RegistryLoaded(Ok(Box::new(
+        changed,
+    )))));
     assert_ne!(app.account_ui.account(&id).unwrap().owner, old_owner);
     // Equal generation cannot override the complete captured account/home owner vector.
     let _ = app.update(Message::AccountUi(Action::Located {
@@ -8192,9 +8290,9 @@ fn stale_startup_and_replaced_home_discovery_cannot_reverse_current_presence() {
         .unwrap();
     let current_registry = store.load().unwrap();
     assert!(current_registry.revision() > old_registry.revision());
-    let _ = app.update(Message::AccountUi(Action::RegistryLoaded(Ok(
+    let _ = app.update(Message::AccountUi(Action::RegistryLoaded(Ok(Box::new(
         current_registry.clone(),
-    ))));
+    )))));
     let current_owner = app.account_ui.account(&id).unwrap().owner;
     let _ = app.update(Message::AccountUi(Action::Loaded(Box::new(Loaded {
         generation: old_generation,
@@ -8694,7 +8792,9 @@ fn a_manual_refresh_survives_account_changes_during_its_discovery() {
     // Another account's removal lands before this discovery answers.
     let mut changed = app.account_ui.registry.clone();
     changed.unregister(removed_key);
-    let _ = app.update(Message::AccountUi(Action::RegistryLoaded(Ok(changed))));
+    let _ = app.update(Message::AccountUi(Action::RegistryLoaded(Ok(Box::new(
+        changed,
+    )))));
     assert_ne!(owners, app.account_ui.discovery_owners());
     let _ = app.update(Message::AccountUi(Action::Located {
         generation,
@@ -10446,6 +10546,47 @@ fn cancelling_an_existing_home_returns_the_keyboard_to_add_account() {
     keyboard.update(Message::AccountUi(Action::LinkStart(Provider::Codex)));
     assert_eq!(keyboard.focused(), Some(table::link_id()));
     keyboard.update(Message::AccountUi(Action::LinkCancel));
+    assert!(keyboard.app.account_ui.table.link.is_none());
+    assert_eq!(keyboard.focused(), Some(table::add_id()));
+}
+
+/// Escape in the pane's rename or link form returns the keyboard to the
+/// control that opened it, as Cancel does, and closes a menu before a rename.
+/// A pane typed in beside it keeps the keyboard.
+#[test]
+fn escape_in_an_account_form_returns_the_keyboard() {
+    use crate::app::tests::{Keyboard, task_focuses};
+    use cosmic::iced::keyboard::key::Named;
+    let mut app = context_inspector_test_app(false);
+    let account = app.account_ui.add_managed_fixture(Provider::Codex, 23);
+    drop(app.update(Message::AccountUi(Action::OpenPane)));
+    drop(app.workspace.resize_viewport(1600.0));
+
+    app.account_ui.table.menu = Some(account.clone());
+    app.account_ui.table.rename = Some((account.clone(), "Work".into()));
+    drop(app.account_key_event(&escape()));
+    assert_eq!(app.account_ui.table.menu, None);
+    assert!(app.account_ui.table.rename.is_some());
+    let task = app
+        .account_key_event(&escape())
+        .expect("a rename answers Escape");
+    assert_eq!(app.account_ui.table.rename, None);
+    assert_eq!(
+        task_focuses(task, &table::menu_id(&account)),
+        (false, true),
+        "the pane typed in keeps the keyboard"
+    );
+
+    let mut keyboard = Keyboard::new(&mut app);
+    keyboard.update(Message::AccountUi(Action::Rename(account.clone())));
+    assert_eq!(keyboard.focused(), Some(table::rename_id()));
+    keyboard.press(Named::Escape);
+    assert_eq!(keyboard.app.account_ui.table.rename, None);
+    assert_eq!(keyboard.focused(), Some(table::menu_id(&account)));
+
+    keyboard.update(Message::AccountUi(Action::LinkStart(Provider::Codex)));
+    assert_eq!(keyboard.focused(), Some(table::link_id()));
+    keyboard.press(Named::Escape);
     assert!(keyboard.app.account_ui.table.link.is_none());
     assert_eq!(keyboard.focused(), Some(table::add_id()));
 }

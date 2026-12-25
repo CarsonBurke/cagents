@@ -171,9 +171,12 @@ impl RepositoryRuntime {
             diff_viewport: ListViewport::default(),
             pending_diff_anchor: None,
             pending_diff_source: None,
+            pending_reviewed_line: None,
             opens_at: None,
             pending_start: None,
             diff_layout_revision: 0,
+            annotation_measures: 0,
+            diff_scrolls: Cell::new(0),
             review_line_anchor: None,
             diff_horizontal: 0.0,
             diff_scroll_seen: Cell::new(None),
@@ -199,6 +202,7 @@ impl RepositoryRuntime {
             restored_navigation: None,
             pending_editor_navigation: None,
             pending_line: None,
+            pending_conflict_open: None,
             pending_match: None,
             trail: trail::Trail::default(),
             pending_editor_focus: None,
@@ -444,8 +448,11 @@ impl RepositoryRuntime {
         // A saved place names a row that is about to be another.
         let other = 1 - self.diff_mode_index();
         self.viewports.diff[other] = None;
+        if self.viewports.diff.iter().all(Option::is_none) {
+            self.viewports.diff_basis = None;
+        }
         for (_, anchors) in &mut self.retained_viewports {
-            anchors.diff = [None; 2];
+            anchors.clear_diff();
         }
         // So does one still waiting, unless it is above the rows. The rows on
         // screen are at it, and are followed to the next ones.
@@ -4773,6 +4780,7 @@ impl RepositoryRuntime {
     /// drains, and leak that session.
     pub(super) fn push_lsp_close(&mut self) {
         self.pending_diff_source = None;
+        self.pending_reviewed_line = None;
         self.push_lsp_close_notification();
         // The buffer the strip was searching is going away, and a strip left
         // mounted over the next one would hold it in search mode while
@@ -5450,6 +5458,27 @@ impl RepositoryRuntime {
             || matches!(&self.document, DocumentState::Editable(document) if document.durability_warning().is_some())
     }
 
+    /// What this editor has to finish before the window's process can be
+    /// replaced by another. Unsaved text is no reason where its copy brings it
+    /// back.
+    pub fn restart_blocker(&self) -> Option<&'static str> {
+        if self.is_saving() || self.reload_holds_edits() {
+            Some("Wait for the open file to be saved or read before updating.")
+        } else if self.has_editor_recovery() {
+            Some(
+                "A file change didn't finish. Wait for it, or choose Retry file recovery, before updating this window.",
+            )
+        } else if self.has_durability_warning() {
+            Some(
+                "The disk didn't confirm the last save of the open file. Save it again before updating.",
+            )
+        } else if self.edits_end_with_process() {
+            Some("Save or discard open editor changes before updating.")
+        } else {
+            None
+        }
+    }
+
     /// Whether abandoning the editor buffer is sufficient to release every
     /// repository navigation fence.
     ///
@@ -5698,15 +5727,13 @@ impl RepositoryRuntime {
     }
 
     /// Whether the buffer can only be saved over something it was not read
-    /// from. A file that is gone, one a link merely stopped leading to, or
-    /// one unchanged since a crash holds nothing newer than the buffer knows
-    /// of.
+    /// from. A file that is gone, or one a link merely stopped leading to,
+    /// holds nothing newer than the buffer knows of.
     pub fn save_replaces_disk(&self) -> bool {
         let DocumentState::Editable(document) = &self.document else {
             return false;
         };
         document.conflict
-            && !document.recovered_over_its_own_file()
             && match document.disk_problem {
                 Some(DiskProblem::Deleted) => false,
                 Some(DiskProblem::Relinked { .. }) => {
@@ -5727,19 +5754,20 @@ impl RepositoryRuntime {
         }
     }
 
-    /// That the file on disk is newer than the text [`Self::closing_save`]
-    /// writes over it, unless [`Self::save_error`] says so already.
+    /// That the file on disk is another version than the text
+    /// [`Self::closing_save`] writes over it, mostly a newer one, unless
+    /// [`Self::save_error`] says so already.
     pub fn newer_on_disk(&self) -> Option<&'static str> {
-        match &self.document {
-            DocumentState::Editable(document)
-                if self.save_replaces_disk()
-                    && document.disk_version.is_some()
-                    && !document.save_was_refused_for_newer() =>
-            {
-                Some(NEWER_ON_DISK)
-            }
-            _ => None,
-        }
+        let DocumentState::Editable(document) = &self.document else {
+            return None;
+        };
+        let version = document.disk_version.as_ref()?;
+        (self.save_replaces_disk() && !document.save_was_refused_for_newer()).then_some(
+            match version.origin {
+                DiskVersionOrigin::Recovered => OTHER_ON_DISK,
+                DiskVersionOrigin::Changed | DiskVersionOrigin::Undone => NEWER_ON_DISK,
+            },
+        )
     }
 }
 

@@ -2915,6 +2915,134 @@ fn an_approval_states_what_it_asks_in_parts() {
     assert_eq!(main, None);
 }
 
+/// Claude Code repeats a command's description in both the request envelope
+/// and `input.description` (and may repeat it in `decision_reason`); the
+/// approval card and fallback description state each distinct line once,
+/// in order.
+#[test]
+fn a_bash_approval_deduplicates_repeated_descriptions() {
+    let asked = |description: &str, decision_reason: &str, input: Value| {
+        let mut raw = approval("p", "Bash", input);
+        raw["request"]["description"] = json!(description);
+        raw["request"]["decision_reason"] = json!(decision_reason);
+        let step = Claude::default().receive(raw).unwrap();
+        let request = requested(&step).clone();
+        (*request.subject.unwrap(), request.description)
+    };
+
+    // Identical `request.description` and `input.description` appear once.
+    let (subject, description) = asked(
+        "Force-push rebased branch",
+        "",
+        json!({
+            "command": "git push --force-with-lease origin feat/rate-limits",
+            "description": "Force-push rebased branch",
+        }),
+    );
+    assert_eq!(subject.reason, "Force-push rebased branch");
+    assert_eq!(
+        description,
+        "Force-push rebased branch\n\n```sh\ngit push --force-with-lease origin feat/rate-limits\n```"
+    );
+
+    // Distinct `request.description`, `decision_reason`, and `input.description`
+    // all stay, in order.
+    let (subject, description) = asked(
+        "Publish branch",
+        "Not in the allow list",
+        json!({
+            "command": "git push --force-with-lease origin feat/rate-limits",
+            "description": "Force-push rebased branch",
+        }),
+    );
+    assert_eq!(
+        subject.reason,
+        "Publish branch\nNot in the allow list\nForce-push rebased branch"
+    );
+    assert_eq!(
+        description,
+        "Publish branch\nNot in the allow list\nForce-push rebased branch\n\n```sh\ngit push --force-with-lease origin feat/rate-limits\n```"
+    );
+}
+
+/// Matching `decision_reason` and trimmed whitespace variants are also
+/// deduplicated across `Bash` and other tools, even when another line sits
+/// between repeats.
+#[test]
+fn an_approval_deduplicates_matching_decision_reason_and_non_adjacent_repeats() {
+    let asked = |tool: &str, description: &str, decision_reason: &str, input: Value| {
+        let mut raw = approval("p", tool, input);
+        raw["request"]["description"] = json!(description);
+        raw["request"]["decision_reason"] = json!(decision_reason);
+        let step = Claude::default().receive(raw).unwrap();
+        let request = requested(&step).clone();
+        (*request.subject.unwrap(), request.description)
+    };
+
+    // `request.description` and `input.description` match even with a
+    // distinct `decision_reason` between them and surrounding whitespace.
+    let (subject, description) = asked(
+        "Bash",
+        "  Force-push rebased branch  ",
+        "Not in the allow list",
+        json!({
+            "command": "git push --force-with-lease origin feat/rate-limits",
+            "description": "Force-push rebased branch\n",
+        }),
+    );
+    assert_eq!(
+        subject.reason,
+        "Force-push rebased branch\nNot in the allow list"
+    );
+    assert_eq!(
+        description,
+        "Force-push rebased branch\nNot in the allow list\n\n```sh\ngit push --force-with-lease origin feat/rate-limits\n```"
+    );
+
+    // All three identical (after trimming and stripping ANSI escapes from
+    // `decision_reason`) collapse to a single line.
+    let (subject, description) = asked(
+        "Bash",
+        "Force-push rebased branch",
+        "\u{1b}[31mForce-push rebased branch\u{1b}[0m",
+        json!({
+            "command": "git push --force-with-lease origin feat/rate-limits",
+            "description": "Force-push rebased branch",
+        }),
+    );
+    assert_eq!(subject.reason, "Force-push rebased branch");
+    assert_eq!(
+        description,
+        "Force-push rebased branch\n\n```sh\ngit push --force-with-lease origin feat/rate-limits\n```"
+    );
+
+    // Non-Bash tools also avoid repeating `request.description` when
+    // `decision_reason` matches it.
+    let (subject, description) = asked(
+        "Edit",
+        "Update config",
+        "Update config",
+        json!({"file_path": "src/app.rs", "old_string": "let a = 1;", "new_string": "let a = 2;"}),
+    );
+    assert_eq!(subject.reason, "Update config");
+    assert_eq!(
+        description,
+        "Update config\nsrc/app.rs\n\n```diff\n@@ -1,1 +1,1 @@\n-let a = 1;\n+let a = 2;\n```"
+    );
+
+    let (subject, description) = asked(
+        "WebFetch",
+        "Fetch release notes",
+        "Fetch release notes",
+        json!({"url": "https://example.com"}),
+    );
+    assert_eq!(subject.reason, "Fetch release notes");
+    assert_eq!(
+        description,
+        "Fetch release notes\n\n```text\nurl: https://example.com\n```"
+    );
+}
+
 /// What a patch can't show of an edit, an argument this version doesn't
 /// know and a path only Claude Code names are on the card and in the
 /// description alike.
@@ -4117,15 +4245,15 @@ fn a_courier_steer_joins_the_running_turn_outside_the_persons_queue() {
         .unwrap();
     assert!(matches!(adapter.take_courier_steer(), Some(Err(_))));
 
-    // A turn being stopped or answering a correlated run takes none, and
-    // only a prompt is steered.
+    // A turn being stopped takes none, one answering a correlated run does,
+    // and only a prompt is steered.
     next_turn(&mut adapter);
     assert!(adapter.courier_steers());
     adapter.interruption = Some(StopProgress::Pending);
     assert!(!adapter.courier_steers());
     adapter.interruption = None;
     adapter.execution = Some(crate::model::RunId::new());
-    assert!(!adapter.courier_steers());
+    assert!(adapter.courier_steers());
     adapter.execution = None;
     assert!(adapter.courier_steer(Command::SendQueuedNow).is_err());
     // The person's own steer still joins their queue.
@@ -4133,6 +4261,87 @@ fn a_courier_steer_joins_the_running_turn_outside_the_persons_queue() {
         .send_prompt("mine".into(), Vec::new(), PromptMode::Steer)
         .unwrap();
     assert_eq!(adapter.queued.len(), 1);
+}
+
+/// Another session's message joins the turn that answers a run, or starts the
+/// next where that ends first: either way the run ends with its own turn.
+#[test]
+fn a_courier_message_leaves_a_run_to_its_own_turn() {
+    use crate::{agent_execution::ProviderEvent, notifications::Kind};
+    let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
+    let finished = |step: &Step| {
+        step.events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Execution {
+                    run,
+                    event: ProviderEvent::Finished { outcome },
+                } => Some((*run, *outcome)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    for taken_in_turn in [true, false] {
+        let mut adapter = Claude {
+            ready: true,
+            async_input: true,
+            ..Default::default()
+        };
+        let run = crate::model::RunId::new();
+        let started = adapter
+            .command_for_run(
+                run,
+                Command::Prompt {
+                    text: "the run's".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Send,
+                },
+            )
+            .unwrap();
+        let prompt = started
+            .writes
+            .iter()
+            .find(|frame| frame["type"] == "user")
+            .unwrap()["uuid"]
+            .clone();
+        assert!(!adapter.courier_steers(), "Claude has yet to start it");
+        assert!(adapter.takes_courier_steers());
+        adapter.receive(lifecycle(&prompt, "started")).unwrap();
+        adapter
+            .receive(stream(json!({"type":"message_start","message":{"id":"m"}})))
+            .unwrap();
+        let message = adapter
+            .courier_steer(Command::Prompt {
+                text: "[Message from Release notes]".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Steer,
+            })
+            .unwrap()
+            .writes[0]["uuid"]
+            .clone();
+        adapter.receive(lifecycle(&message, "queued")).unwrap();
+        if taken_in_turn {
+            let taken = adapter.receive(lifecycle(&message, "started")).unwrap();
+            assert!(finished(&taken).is_empty());
+            assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
+        }
+        assert_eq!(adapter.execution, Some(run));
+        let ended = adapter
+            .receive(json!({"type":"result","uuid":"r","subtype":"success","is_error":false}))
+            .unwrap();
+        assert_eq!(finished(&ended), [(run, Kind::Succeeded)]);
+        assert_eq!(adapter.execution, None);
+        assert_eq!(adapter.activity.is_busy(), !taken_in_turn);
+        if !taken_in_turn {
+            adapter.receive(lifecycle(&message, "started")).unwrap();
+            assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
+            let own = adapter
+                .receive(json!({"type":"result","uuid":"r2","subtype":"success","is_error":false}))
+                .unwrap();
+            assert!(finished(&own).is_empty(), "that turn answers no run");
+            assert!(!adapter.activity.is_busy());
+        }
+    }
 }
 
 #[test]
@@ -6017,7 +6226,11 @@ fn questions_use_exact_question_keys_and_string_multiselect() {
         panic!("question request");
     };
     assert_eq!(request.kind, chat::RequestKind::Question);
-    assert_eq!(request.title, "Claude questions");
+    assert_eq!(request.title, "Claude question");
+    assert_eq!(
+        request.description,
+        crate::chat::CLAUDE_SINGLE_QUESTION_WAITING
+    );
     assert!(!request.description.contains("```"));
     // The header is the field's short label and the question its body, as
     // Codex's fields have them, so the question reads as what is asked.
@@ -6033,7 +6246,7 @@ fn questions_use_exact_question_keys_and_string_multiselect() {
             .iter()
             .map(|choice| choice.label.as_str())
             .collect::<Vec<_>>(),
-        vec!["Submit answers", "Skip question"]
+        vec!["Submit answer", "Skip question"]
     );
     assert!(
         adapter
@@ -6132,6 +6345,8 @@ fn skipping_several_questions_is_named_for_them_all() {
     let Event::Request(request) = &requested.events[0] else {
         panic!("question request");
     };
+    assert_eq!(request.title, "Claude questions");
+    assert_eq!(request.description, crate::chat::CLAUDE_QUESTION_WAITING);
     assert_eq!(
         request
             .actions
@@ -14308,7 +14523,7 @@ fn notification_questions_use_real_claude_prompts_across_pending_requests() {
             content.request,
             Some(crate::notifications::RequestType::Question)
         );
-        assert!(!content.preview.contains("waiting for your answers"));
+        assert!(!content.preview.contains("waiting for your answer"));
     }
 }
 
@@ -14851,6 +15066,7 @@ fn a_refused_model_restore_uses_the_launch_model_and_delivers_the_prompt() {
         session_id: uuid::Uuid::new_v4().to_string(),
         resumed: true,
         settings: saved.clone(),
+        limits: serde_json::Map::new(),
     };
     let session_id = identity.session_id.clone();
     let mut adapter = Claude {
@@ -14956,6 +15172,7 @@ fn restored_settings_keep_what_a_project_that_is_off_forbids() {
             session_id: uuid::Uuid::new_v4().to_string(),
             resumed: true,
             settings: saved,
+            limits: serde_json::Map::new(),
         }),
         ..Claude::default()
     };
@@ -15911,6 +16128,29 @@ fn auto_and_yolo_modes_are_advertised_and_sent_to_claude() {
                 .contains(&Event::PermissionMode(Some(mode.into())))
         );
     }
+    let ask = |adapter: &mut Claude, mode: &str| {
+        let step = adapter
+            .command(Command::SetPermissionMode { mode: mode.into() })
+            .unwrap();
+        let id = step.writes[0]["request_id"].clone();
+        move |adapter: &mut Claude| {
+            adapter
+                .receive(json!({"type":"control_response", "response":{
+                    "subtype":"error", "request_id":id, "error":"no"
+                }}))
+                .unwrap()
+                .events
+        }
+    };
+    let first = ask(&mut adapter, "plan");
+    let last = ask(&mut adapter, "manual");
+    let refused = |mode: &str| Event::PermissionModeRefused(mode.into());
+    assert!(!first(&mut adapter).contains(&refused("plan")));
+    assert!(last(&mut adapter).contains(&refused("manual")));
+
+    let during = ask(&mut adapter, "plan");
+    adapter.activity.start_turn();
+    assert!(!during(&mut adapter).contains(&refused("plan")));
 }
 
 #[test]

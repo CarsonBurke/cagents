@@ -159,12 +159,31 @@ pub(super) fn create_history_ending(
     create_inner(launch, None, true, Reading::Ending(bytes))
 }
 
+pub(super) fn transcript_length(launch: &Launch) -> u64 {
+    let id = launch.session_id.as_deref().unwrap_or_default();
+    History::locate(launch, id)
+        .ok()
+        .and_then(|(config, cwd)| History::length(&config, &cwd, id))
+        .unwrap_or_default()
+}
+
+/// [`create_history_ending`], whose reader reads the rest of the conversation
+/// once it is asked for a page before that end.
+pub(super) fn create_history_page(
+    launch: &Launch,
+    bytes: u64,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
+    create_inner(launch, None, true, Reading::EndingFirst(bytes))
+}
+
 /// How much of a resumed conversation's transcript to read.
 #[derive(Clone, Copy)]
 enum Reading {
     Whole,
     /// About this many of its last bytes.
     Ending(u64),
+    /// The same, and the rest once it is asked for.
+    EndingFirst(u64),
     /// None of it, once it is known to be there, when a provider resumes it.
     None,
 }
@@ -252,6 +271,10 @@ pub struct PreparedIdentity {
     resumed: bool,
     #[serde(default)]
     settings: ResumeSettings,
+    /// What the original adapter was [restricted](super::Adapter::restrict) to.
+    /// The helper builds its own adapter, which knows of it from here only.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    limits: serde_json::Map<String, Value>,
 }
 impl PreparedIdentity {
     fn resuming(launch: &Launch, settings: ResumeSettings) -> Result<Self, super::SetupError> {
@@ -263,6 +286,7 @@ impl PreparedIdentity {
             session_id,
             resumed: true,
             settings,
+            limits: serde_json::Map::new(),
         })
     }
     fn validate(&self, launch: &Launch) -> Result<(), String> {
@@ -293,6 +317,16 @@ pub struct ResumeSettings {
 impl ResumeSettings {
     pub(crate) fn is_empty(&self) -> bool {
         self.model.is_none() && self.permission_mode.is_none() && self.flags.is_empty()
+    }
+
+    pub fn permission_mode(&self) -> Option<&str> {
+        self.permission_mode.as_deref()
+    }
+
+    /// These with `mode` as the permission mode the next process opens in.
+    pub fn in_permission_mode(mut self, mode: String) -> Self {
+        self.permission_mode = Some(mode);
+        self
     }
 
     /// These with `limits` added to the lists they replace, which would
@@ -395,10 +429,14 @@ pub fn create_with_resume_settings(
 
 pub(crate) fn create_prepared(
     launch: &Launch,
-    identity: PreparedIdentity,
+    mut identity: PreparedIdentity,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     identity.validate(launch)?;
-    create_inner(launch, Some(identity), false, Reading::Whole).map_err(|error| error.to_string())
+    let limits = std::mem::take(&mut identity.limits);
+    let (spec, mut adapter) = create_inner(launch, Some(identity), false, Reading::Whole)
+        .map_err(|error| error.to_string())?;
+    adapter.restrict(&limits);
+    Ok((spec, adapter))
 }
 
 fn create_inner(
@@ -446,6 +484,7 @@ fn create_inner(
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
         resumed: launch.session_id.is_some(),
         settings: ResumeSettings::default(),
+        limits: serde_json::Map::new(),
     });
     let session_id = identity.session_id.clone();
     let transcripts = match &transcript {
@@ -465,9 +504,13 @@ fn create_inner(
                 }
                 // A reader with no provider is all that will show it.
                 Reading::Whole | Reading::None => None,
-                Reading::Ending(bytes) => Some(bytes),
+                Reading::Ending(bytes) | Reading::EndingFirst(bytes) => Some(bytes),
             };
-            History::open(&config, &cwd, id, saved_root, ending).map(Some)
+            let mut history = History::open(&config, &cwd, id, saved_root, ending)?;
+            if let (Reading::EndingFirst(_), Some(ending)) = (reading, &mut history.ending) {
+                ending.goes_on = true;
+            }
+            Ok(Some(history))
         })
         .transpose()
     {
@@ -1837,6 +1880,7 @@ struct Claude {
     context_result_window: Option<u64>,
     context_usage_stale: bool,
     history: Option<History>,
+    history_rest: history_rest::HistoryRest,
     /// Why a resumed conversation's saved history could not be read. The
     /// provider still resumes it; the transcript says what is missing.
     history_error: Option<String>,
@@ -1965,6 +2009,25 @@ fn session_permission_suggestions(request: &Value) -> Option<Value> {
     Some(Value::Array(scoped))
 }
 
+/// Appends `sentence` (trimmed) to `lines` when it is non-empty and not
+/// already present, keeping the first-seen order.
+fn push_unique_sentence<'a>(lines: &mut Vec<&'a str>, sentence: &'a str) {
+    let sentence = sentence.trim();
+    if !sentence.is_empty() && !lines.contains(&sentence) {
+        lines.push(sentence);
+    }
+}
+
+/// Non-empty trimmed sentences from `sentences`, without repeats and in
+/// first-seen order.
+fn unique_sentences<'a>(sentences: &[&'a str]) -> Vec<&'a str> {
+    let mut lines = Vec::new();
+    for &sentence in sentences {
+        push_unique_sentence(&mut lines, sentence);
+    }
+    lines
+}
+
 /// SDK permission reasons can carry ANSI escapes. Keep them plain on every surface.
 /// What a permission request asks, as the surface sets it: the sentences
 /// Claude Code gave, then what would be done as a fenced block.
@@ -1982,11 +2045,7 @@ fn permission_description(
     sentences: &[&str],
     place: Option<&str>,
 ) -> String {
-    let mut question: Vec<&str> = sentences
-        .iter()
-        .map(|sentence| sentence.trim())
-        .filter(|sentence| !sentence.is_empty())
-        .collect();
+    let mut question = unique_sentences(sentences);
     let changes = super::claude_edits::changes(name, input);
     let notes = if changes.is_some() {
         let mut notes = edit_notes(name, input);
@@ -2018,7 +2077,7 @@ fn permission_description(
         (None, "Bash") if !string(input, "command").is_empty() => {
             // Claude's own account of the command, where it gave one, then
             // what else the command is asked with.
-            question.push(string(input, "description").trim());
+            push_unique_sentence(&mut question, string(input, "description"));
             question.extend(notes.iter().map(String::as_str));
             question.retain(|sentence| !sentence.is_empty());
             ("sh", string(input, "command").to_owned())
@@ -2058,11 +2117,7 @@ fn permission_subject(
     } else {
         "A Claude subagent"
     };
-    let mut reason: Vec<&str> = sentences
-        .iter()
-        .map(|sentence| sentence.trim())
-        .filter(|sentence| !sentence.is_empty())
-        .collect();
+    let mut reason = unique_sentences(sentences);
     let mut subject = chat::Subject {
         allows: Some("allow".into()),
         refuses: Some(chat::DENY.into()),
@@ -2081,8 +2136,7 @@ fn permission_subject(
         subject.literal = string(input, "command").to_owned();
         subject.notes = bash_notes(input);
         subject.notes.extend(place.map(str::to_owned));
-        reason.push(string(input, "description").trim());
-        reason.retain(|sentence| !sentence.is_empty());
+        push_unique_sentence(&mut reason, string(input, "description"));
     } else {
         subject.heading = format!("{agent} wants to use {name}");
         if !crate::chat::readable::is_empty(&input.to_string()) {
@@ -4077,6 +4131,7 @@ mod blocked_calls;
 mod events;
 mod history;
 mod history_branches;
+mod history_rest;
 mod history_scan;
 #[cfg(test)]
 mod history_tests;

@@ -39,6 +39,9 @@ fn source_label(source: &str) -> &str {
     }
 }
 
+/// Ends the turn that a mode chosen meanwhile waits for.
+pub(super) const STOP_TURN_CONTROL: &str = "chat-permission-stop";
+
 pub(super) fn retry_draft(denial: &chat::PermissionDenial) -> Option<String> {
     let input = denial.tool_input.as_ref()?;
     Some(chat::quotation::retry(&denial.tool_name, input))
@@ -57,8 +60,12 @@ pub(super) fn notice(snapshot: &Snapshot) -> Option<String> {
     }
 }
 
-fn page_control_id(card: CardId, page: Page) -> widget::Id {
+pub(super) fn page_control_id(card: CardId, page: Page) -> widget::Id {
     card_control_id(card, &format!("chat-permission-page-{page:?}"))
+}
+
+pub(super) fn mode_control_id(card: CardId, mode: &str) -> widget::Id {
+    card_control_id(card, &format!("chat-permission-mode-{mode}"))
 }
 
 fn denial_control_id(card: CardId, tool: &str, retry: bool) -> widget::Id {
@@ -109,25 +116,72 @@ impl Runtime {
                 }
                 controls.push(denial_control_id(card, &denial.tool_use_id, false));
             }
-            if !self.permission_change_waits_for_turn() {
-                controls.extend(
-                    self.snapshot
-                        .capabilities
-                        .permission_modes
-                        .iter()
-                        .map(|mode| card_control_id(card, &format!("chat-permission-mode-{mode}"))),
-                );
+            if self.permission_mode_from_next_turn().is_some() && !self.commands.stopping() {
+                controls.push(card_control_id(card, STOP_TURN_CONTROL));
             }
+            controls.extend(
+                self.snapshot
+                    .capabilities
+                    .permission_modes
+                    .iter()
+                    .filter(|mode| self.permission_mode_refusal(mode).is_none())
+                    .map(|mode| mode_control_id(card, mode)),
+            );
         }
         controls
     }
+
     /// What went wrong with this conversation's permissions, of the errors it
     /// reports. The others, such as a turn that failed, the chat itself says.
     fn permission_error(&self) -> Option<&str> {
+        let known = self.commands.permission_error();
         self.reported_errors().find(|error| {
             chat::failure::permission::is_reported(error)
-                || self.commands.permission_error() == Some(*error)
+                || known.is_some() && known == chat::failure::without_mode_notice(error)
         })
+    }
+
+    /// Where the keyboard lands in `ring` when no permission mode in `ring`
+    /// is currently active: the first actionable control in the order the
+    /// popover shows them, so a pending approval, then a blocked-tool action,
+    /// then the first enabled permission mode.
+    /// Returns `None` when only popover chrome (such as Close or Make default)
+    /// is enabled, leaving the caller to fall back to the start of `ring`.
+    pub(super) fn first_permission_choice(&self, ring: &[widget::Id]) -> Option<usize> {
+        let card = self.target.card;
+        for request in self
+            .snapshot
+            .requests
+            .iter()
+            .filter(|request| request.kind == chat::RequestKind::Approval)
+        {
+            let request_card = self.request_cards.get(&request.id);
+            for choice in view::ordered_answers(request) {
+                let id = view::answer_control_id(self.target, request_card, choice);
+                if let Some(index) = ring.iter().position(|control| *control == id) {
+                    return Some(index);
+                }
+            }
+        }
+        for denial in self.snapshot.permission_denials.iter().rev() {
+            for retry in [true, false] {
+                if retry && denial.tool_input.is_none() {
+                    continue;
+                }
+                let id = denial_control_id(card, &denial.tool_use_id, retry);
+                if let Some(index) = ring.iter().position(|control| *control == id) {
+                    return Some(index);
+                }
+            }
+        }
+        self.snapshot
+            .capabilities
+            .permission_modes
+            .iter()
+            .find_map(|mode| {
+                let id = mode_control_id(card, mode);
+                ring.iter().position(|control| *control == id)
+            })
     }
     /// The conversation's permissions popover. `prompt_answering` says
     /// which automation answers its approvals, as the transcript's prompts
@@ -276,7 +330,7 @@ impl Runtime {
                     tool_title::Title::unread(&denial.tool_name).label
                 ))
                 .into(),
-                view::body(if denial.reason.is_empty() {
+                view::copied_body(if denial.reason.is_empty() {
                     format!(
                         "{} did not provide a denial reason.",
                         self.session.launch.provider.label()
@@ -294,10 +348,12 @@ impl Runtime {
                     // component fill of the surface it sits on.
                     widget::container(crate::interaction::overflow_fade_y(
                         widget::scrollable(
-                            widget::container(view::body(
+                            widget::container(view::copied_body(
                                 self.denial_input(&denial.tool_use_id, input).to_string(),
                             ))
-                            .padding(design::with_vertical_rail(iced::Padding::ZERO)),
+                            .padding(design::with_vertical_rail(
+                                iced::Padding::new(view::FOCUS_RING_ROOM),
+                            )),
                         )
                         .direction(iced::widget::scrollable::Direction::Vertical(
                             design::scrollbar(),
@@ -363,37 +419,63 @@ impl Runtime {
                         .into(),
                 );
             }
-            let waits_for_turn = self.permission_change_waits_for_turn();
-            if waits_for_turn {
+            let provider = self.session.launch.provider;
+            let next = self.permission_mode_from_next_turn();
+            if let Some(next) = next {
+                // A draft puts Send in the place of the composer's Stop.
+                let stop = crate::ui_controls::button::quiet("Stop this turn")
+                    .id(card_control_id(target.card, STOP_TURN_CONTROL))
+                    .on_press_maybe(
+                        (enabled && !self.commands.stopping())
+                            .then(|| action(Action::Interrupt(target))),
+                    );
                 content.push(
                     widget::container(
-                        design::caption(self.permission_change_turn_refusal()).width(Length::Fill),
+                        widget::row::with_children(vec![
+                            design::caption(chat::permission_mode::from_the_next_turn(
+                                provider,
+                                snapshot.permission_mode.as_deref(),
+                                next,
+                            ))
+                            .width(Length::Fill)
+                            .into(),
+                            stop.into(),
+                        ])
+                        .spacing(space::S)
+                        .align_y(Alignment::Center),
                     )
                     .padding([0.0, design::POPOVER_ROW_INSET_X])
                     .into(),
                 );
             }
+            let limits = self
+                .turn_under_way()
+                .then(|| chat::permission_mode::turn_limits(provider, snapshot))
+                .flatten();
+            if let Some(limits) = limits {
+                content.push(
+                    widget::container(design::caption(limits).width(Length::Fill))
+                        .padding([0.0, design::POPOVER_ROW_INSET_X])
+                        .into(),
+                );
+            }
             let chosen = self.chosen_permission_mode();
             let modes = snapshot.capabilities.permission_modes.iter().map(|mode| {
                 let current = chosen == Some(mode.as_str());
-                crate::ui_controls::option_row(chat::permission_mode::label(
-                    self.session.launch.provider,
-                    mode,
-                ))
-                .description(chat::permission_mode::description(
-                    self.session.launch.provider,
-                    mode,
-                ))
-                .id(card_control_id(
-                    target.card,
-                    &format!("chat-permission-mode-{mode}"),
-                ))
-                .selected(current)
-                .on_press_maybe(
-                    (enabled && !waits_for_turn)
-                        .then(|| action(Action::PermissionMode(target, mode.clone()))),
-                )
-                .into()
+                let ends = next.is_some() && snapshot.permission_mode.as_ref() == Some(mode);
+                crate::ui_controls::option_row(chat::permission_mode::label(provider, mode))
+                    .description(if ends {
+                        chat::permission_mode::UNTIL_TURN_ENDS
+                    } else {
+                        chat::permission_mode::description(provider, mode)
+                    })
+                    .id(mode_control_id(target.card, mode))
+                    .selected(current)
+                    .on_press_maybe(
+                        (enabled && self.permission_mode_refusal(mode).is_none())
+                            .then(|| action(Action::PermissionMode(target, mode.clone()))),
+                    )
+                    .into()
             });
             content.push(crate::ui_controls::pointer_moves_focus(
                 widget::column::with_children(modes.collect::<Vec<_>>())
@@ -523,11 +605,12 @@ impl Runtime {
             for rule in &settings.rules {
                 let mut row = vec![
                     widget::column::with_children(vec![
-                        view::body(format!("{} · {}", rule.behavior.as_str(), rule.rule)),
+                        view::copied_body(format!("{} · {}", rule.behavior.as_str(), rule.rule)),
                         design::caption(source_label(&rule.source))
                             .class(cosmic::theme::Text::Custom(design::muted_text))
                             .into(),
                     ])
+                    .padding([0.0, view::FOCUS_RING_ROOM])
                     .width(Length::Fill)
                     .into(),
                 ];
@@ -591,11 +674,12 @@ impl Runtime {
             for entry in &settings.environment {
                 let mut row = vec![
                     widget::column::with_children(vec![
-                        view::body(entry.text.as_str()),
+                        view::copied_body(entry.text.as_str()),
                         design::caption(source_label(&entry.source))
                             .class(cosmic::theme::Text::Custom(design::muted_text))
                             .into(),
                     ])
+                    .padding([0.0, view::FOCUS_RING_ROOM])
                     .width(Length::Fill)
                     .into(),
                 ];
@@ -672,6 +756,11 @@ impl Cagents {
     }
 }
 
+/// Tall enough for all six Claude Code permission modes, page tabs, and the
+/// stacked default footer to sit visible without slicing the footer button,
+/// while still bounding long rule or denial lists cleanly.
+const PERMISSIONS_POPOVER_MAX_HEIGHT: f32 = 500.0;
+
 fn permissions_surface(
     content: Vec<Element<'_, Message>>,
     width: f32,
@@ -680,7 +769,7 @@ fn permissions_surface(
     widget::container(crate::ui_controls::popover_scroll(
         widget::column::with_children(content).spacing(design::POPOVER_SECTION_GAP),
         card_control_id(card, "chat-permissions-scroll"),
-        440.0,
+        PERMISSIONS_POPOVER_MAX_HEIGHT,
         space::XXS,
     ))
     .width(crate::ui_controls::scrolling_width(
@@ -692,6 +781,41 @@ fn permissions_surface(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The scroll area around each text cuts off what is drawn outside its
+    /// content, and a focus ring stands off the text.
+    #[test]
+    fn the_focus_ring_around_what_is_copied_by_key_is_whole() {
+        use super::super::test_support::text_rings;
+
+        let (mut runtime, _handle) = view::tests::furnished_runtime();
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.permission_denials.push(denial());
+        snapshot.permissions = Some(chat::PermissionSettings {
+            rules: vec![chat::PermissionRule {
+                behavior: chat::PermissionBehavior::Allow,
+                rule: "Bash(npm test)".into(),
+                source: "userSettings".into(),
+            }],
+            environment: vec![chat::PermissionEnvironment {
+                text: "Source control: github.com/my-org".into(),
+                source: "userSettings".into(),
+            }],
+        });
+        // A block's reason and input, a rule and a fact about the setup.
+        for (page, texts) in [(Page::Blocked, 2), (Page::Rules, 1), (Page::Environment, 1)] {
+            runtime.permissions_form.page = page;
+            let mut element = runtime.permissions_view(true, 520.0, None, None);
+            let rings = text_rings(&mut element, iced::Size::new(520.0, 2000.0));
+            assert_eq!(rings.len(), texts, "{page:?}: {rings:?}");
+            for (ring, content) in rings {
+                assert!(
+                    ring.is_within(&content),
+                    "{page:?}: {ring:?} in {content:?}"
+                );
+            }
+        }
+    }
 
     fn denial() -> chat::PermissionDenial {
         chat::PermissionDenial {
@@ -770,6 +894,19 @@ mod tests {
             snapshot.error = Some(refused.into());
         });
         assert!(shows(&app, refused));
+        // The daemon can add that the chat still waits for its mode, which
+        // doesn't make a turn's failure one of permissions.
+        let waits = format!(
+            "This chat's permission mode should be Plan, and isn't yet. {}",
+            chat::failure::MODE_UNTAKEN
+        );
+        for (reported, shown) in [(refused, true), (overloaded, false)] {
+            let both = format!("{reported}\n{waits}");
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.error = Some(both.clone());
+            });
+            assert_eq!(shows(&app, &both), shown, "{both}");
+        }
 
         // A change nobody answered, or a press of Load settings, until
         // something else fails the same way.
@@ -857,6 +994,45 @@ mod tests {
         assert_eq!(
             notice(&snapshot).as_deref(),
             Some("Linear: get issue blocked")
+        );
+    }
+
+    /// All six Claude Code permission modes, the mode/rules/auto-context tabs,
+    /// and the stacked default footer fit inside [`PERMISSIONS_POPOVER_MAX_HEIGHT`]
+    /// without slicing the Make default button at the bottom of the popover.
+    #[test]
+    fn claude_permission_modes_and_default_footer_fit_without_clipping() {
+        use super::super::make_default::{DefaultFooter, DefaultPart, Press};
+        use super::super::test_support::laid_out;
+
+        let (mut runtime, _handle) = view::tests::furnished_runtime();
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.capabilities.permission_modes = vec![
+            "default".into(),
+            "acceptEdits".into(),
+            "auto".into(),
+            "plan".into(),
+            "dontAsk".into(),
+            "bypassPermissions".into(),
+        ];
+        snapshot.permissions = Some(chat::PermissionSettings {
+            rules: Vec::new(),
+            environment: Vec::new(),
+        });
+        let footer = DefaultFooter {
+            part: DefaultPart::PermissionMode,
+            text: "New Claude Code chats start with what you used last.".into(),
+            warns: false,
+            press: Some(Press::Make),
+        };
+        let renderer = crate::app::tests::headless_renderer();
+        let mut element = runtime.permissions_view(true, 520.0, None, Some(footer));
+        let (_tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 900.0));
+        // Outer container -> max_height container -> overflow_fade_y -> scrollable -> inner content.
+        let viewport_height = node.bounds().height;
+        assert!(
+            viewport_height < PERMISSIONS_POPOVER_MAX_HEIGHT,
+            "all six Claude modes and stacked default footer should fit without scrolling: height={viewport_height}"
         );
     }
 }

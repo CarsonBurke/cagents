@@ -55,7 +55,7 @@ fn only_the_person_reads_and_changes_which_projects_chats_here_trust() {
                 .iter()
                 .map(|(project, trusted)| {
                     let answer = InForce {
-                        trusted: *trusted,
+                        trusted: Some(*trusted),
                         off_with: None,
                     };
                     ((*project).to_owned(), answer)

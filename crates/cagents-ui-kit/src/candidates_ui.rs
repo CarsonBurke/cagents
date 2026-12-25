@@ -1644,23 +1644,62 @@ impl State {
             }
             Action::Answer(visit, action) => {
                 // Feedback sent from a page since left and opened again is
-                // still on its way there.
-                let awaited = matches!(&action, page::Action::Sent(id, _)
-                    if self.page.as_ref().is_some_and(|page| page.awaits(*id)));
-                if awaited || self.page_visit() == Some(visit) {
-                    return self.update(Action::Page(action));
+                // still on its way there, and a completed mutation of the
+                // candidate still shown belongs on it too.
+                let same_visit = self.page_visit() == Some(visit);
+                let same_page = self.page.as_ref().is_some_and(|page| match &action {
+                    page::Action::Sent(id, _) => page.awaits(*id),
+                    page::Action::Discarded(_, Ok(candidate))
+                    | page::Action::ChannelReady(Ok(candidate)) => page.id() == candidate.id,
+                    _ => false,
+                });
+                if same_visit || same_page {
+                    let mut effects = self.update(Action::Page(action));
+                    // Leaving the page that asked cancels auto-opening its
+                    // channel even if the same candidate was opened again.
+                    if !same_visit {
+                        effects.retain(|effect| {
+                            !matches!(effect, Effect::Page(page::Effect::OpenChannel(_)))
+                        });
+                    }
+                    return effects;
                 }
-                // The page that asked is gone. Only what the person asked to
-                // happen beyond it still does: the worktree a dismissal was
-                // to delete, or word that the dismissal or feedback failed.
+                // The page that asked is gone. Keep the list current with any
+                // change the daemon completed, and still carry out what the
+                // person asked to happen beyond the page: deleting a
+                // dismissed candidate's worktree, or saying that a change
+                // failed. Do not open a channel once the page was left, so a
+                // late reply never pulls the person from where they moved.
                 match action {
-                    page::Action::Discarded(true, Ok(candidate)) if !candidate.worktree_gone => {
-                        vec![Effect::Page(page::Effect::DeleteWorktree(
-                            candidate.worktree,
-                        ))]
+                    page::Action::Discarded(delete_worktree, Ok(candidate)) => {
+                        let held = self.holds(Instant::now());
+                        let worktree = (delete_worktree && !candidate.worktree_gone)
+                            .then(|| candidate.worktree.clone());
+                        self.selection.remove(&rows::card(&candidate));
+                        self.replace(*candidate);
+                        self.reread(held);
+                        self.list.cancel();
+                        let mut effects: Vec<Effect> = worktree
+                            .map(|path| Effect::Page(page::Effect::DeleteWorktree(path)))
+                            .into_iter()
+                            .collect();
+                        effects.extend(self.read());
+                        effects
                     }
                     page::Action::Discarded(_, Err(error)) => vec![Effect::Notice {
                         text: "The candidate couldn’t be dismissed.".to_owned(),
+                        details: Some(design::failure_cause(&error).to_owned()),
+                        warning: true,
+                    }],
+                    page::Action::ChannelReady(Ok(candidate)) => {
+                        let held = self.holds(Instant::now());
+                        self.replace(*candidate);
+                        self.reread(held);
+                        self.list.cancel();
+                        self.read().into_iter().collect()
+                    }
+                    page::Action::ChannelReady(Err(error)) => vec![Effect::Notice {
+                        text: "The channel couldn’t be opened.".to_owned(),
                         details: Some(design::failure_cause(&error).to_owned()),
                         warning: true,
                     }],
@@ -1679,6 +1718,14 @@ impl State {
                 let Some(page) = &mut self.page else {
                     return Vec::new();
                 };
+                let discarded = match &action {
+                    page::Action::Discarded(_, Ok(candidate)) => Some(rows::card(candidate)),
+                    _ => None,
+                };
+                let mutated = matches!(
+                    &action,
+                    page::Action::Discarded(_, Ok(_)) | page::Action::ChannelReady(Ok(_))
+                );
                 let effects = page.update(action, self.local);
                 // The page's candidate is the list's, newer.
                 let newer = page
@@ -1692,11 +1739,23 @@ impl State {
                 if let Some(sessions) = page.sessions_changed() {
                     self.sessions = sessions;
                 }
-                if let Some(candidate) = newer {
-                    self.replace(candidate);
-                    self.reread(self.holds(Instant::now()));
+                let held = self.holds(Instant::now());
+                if let Some(card) = discarded {
+                    self.selection.remove(&card);
                 }
-                effects.into_iter().map(Effect::Page).collect()
+                if let Some(candidate) = newer {
+                    if candidate.state == CandidateState::Discarded {
+                        self.selection.remove(&rows::card(&candidate));
+                    }
+                    self.replace(candidate);
+                    self.reread(held);
+                }
+                let mut effects: Vec<Effect> = effects.into_iter().map(Effect::Page).collect();
+                if mutated {
+                    self.list.cancel();
+                    effects.extend(self.read());
+                }
+                effects
             }
             Action::Work(action) => vec![Effect::Work(action)],
         }
@@ -2554,18 +2613,13 @@ fn author<'a>(candidate: &Candidate, sessions: &'a [Session]) -> Option<&'a Sess
 /// The name a candidate's author goes by: its session's title while the
 /// daemon lists it.
 fn author_name(candidate: &Candidate, sessions: &[Session]) -> Option<String> {
-    candidate.author.as_ref()?;
-    Some(
-        author(candidate, sessions)
-            .and_then(|session| {
-                session
-                    .title
-                    .clone()
-                    .filter(|title| !title.trim().is_empty())
-                    .or_else(|| session.provider.map(|provider| provider.label().to_owned()))
-            })
-            .unwrap_or_else(|| "An agent".to_owned()),
-    )
+    author(candidate, sessions).and_then(|session| {
+        session
+            .title
+            .clone()
+            .filter(|title| !title.trim().is_empty())
+            .or_else(|| session.provider.map(|provider| provider.label().to_owned()))
+    })
 }
 
 /// A candidate's state, as a glyph in its tone and the word it reads as.

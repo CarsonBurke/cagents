@@ -1,4 +1,5 @@
 mod interruption;
+mod wait_wakeup;
 
 use super::*;
 use crate::control::transcript_output::{Arrival, arrival_phrase};
@@ -290,6 +291,8 @@ fn courier_requeues_a_claim_if_a_request_arrives_after_its_idle_scan() {
         limits: Mutex::default(),
         replanned: Mutex::default(),
         yielding: Mutex::default(),
+        readers: Mutex::default(),
+        started_ms: 0,
         continuations: Default::default(),
         scanned_generation: Mutex::new(None),
         scanned: Condvar::new(),
@@ -459,6 +462,8 @@ fn courier_keeps_delivery_after_actor_step_fails_with_queued_input() {
         limits: Mutex::default(),
         replanned: Mutex::default(),
         yielding: Mutex::default(),
+        readers: Mutex::default(),
+        started_ms: 0,
         continuations: Default::default(),
         scanned_generation: Mutex::new(None),
         scanned: Condvar::new(),
@@ -553,6 +558,8 @@ fn retained_idle_uncertainty_keeps_the_courier_claim_and_explicit_refusal_requeu
             limits: Mutex::default(),
             replanned: Mutex::default(),
             yielding: Mutex::default(),
+            readers: Mutex::default(),
+            started_ms: 0,
             continuations: Default::default(),
             scanned_generation: Mutex::new(None),
             scanned: Condvar::new(),
@@ -752,6 +759,8 @@ fn courier_survives_prune_and_delivery_panics_and_stops() {
         limits: Mutex::default(),
         replanned: Mutex::default(),
         yielding: Mutex::default(),
+        readers: Mutex::default(),
+        started_ms: 0,
         continuations: Default::default(),
         scanned_generation: Mutex::new(None),
         scanned: Condvar::new(),
@@ -862,6 +871,8 @@ fn atomic_account_cache_replacement_wakes_the_courier() {
         limits: Mutex::default(),
         replanned: Mutex::default(),
         yielding: Mutex::default(),
+        readers: Mutex::default(),
+        started_ms: 0,
         continuations: Default::default(),
         update_runtime: None,
         scanned_generation: Mutex::new(None),
@@ -946,6 +957,8 @@ fn empty_courier_waits_for_an_event_instead_of_the_fallback_tick() {
         limits: Mutex::default(),
         replanned: Mutex::default(),
         yielding: Mutex::default(),
+        readers: Mutex::default(),
+        started_ms: 0,
         continuations: Default::default(),
         scanned_generation: Mutex::new(None),
         scanned: Condvar::new(),
@@ -1242,6 +1255,8 @@ impl Delivering {
             limits: Mutex::default(),
             replanned: Mutex::default(),
             yielding: Mutex::default(),
+            readers: Mutex::default(),
+            started_ms: 0,
             continuations: Default::default(),
             scanned_generation: Mutex::new(None),
             scanned: Condvar::new(),
@@ -1386,7 +1401,8 @@ fn candidate_feedback_follows_the_resumed_author_as_user_text_once() {
     let id = uuid::Uuid::new_v4();
     let text = "Please simplify this.\n\nCandidate d5823; src/lib.rs:4";
     let feedback = FeedbackText::plain(text);
-    let send = || super::super::candidates::deliver_author(&fixture.host, &author, id, &feedback);
+    let send =
+        || super::super::candidates::deliver_author(&fixture.host, &author, None, id, &feedback);
     let message = MessageId::from_uuid(id);
     assert_eq!(send().unwrap(), FeedbackDelivery::Sent { message });
     // The author's conversation resumes in a new session, as a daemon
@@ -1424,6 +1440,7 @@ fn candidate_feedback_follows_the_resumed_author_as_user_text_once() {
     let new_feedback = super::super::candidates::deliver_author(
         &fixture.host,
         &author,
+        None,
         uuid::Uuid::new_v4(),
         &FeedbackText::plain("Another comment"),
     );
@@ -1877,6 +1894,7 @@ fn an_accepted_delivery_survives_a_busy_confirmation_write() {
             &fixture.registry,
             Some(&fixture.courier),
             claim,
+            |_| Vec::new(),
             || false
         ),
         HandOver::Given
@@ -1895,6 +1913,64 @@ fn an_accepted_delivery_survives_a_busy_confirmation_write() {
         .unwrap()
         .recover_conversation_claims(uuid::Uuid::new_v4())
         .unwrap();
+    assert_eq!(fixture.states(), fixture.all(State::Delivered));
+}
+
+/// A service stopped after a chat took a message and before it noted that, so
+/// the next one gives the chat that message again, together with a new one.
+#[test]
+fn a_message_the_chat_already_has_stays_delivered_and_the_others_go_back() {
+    let fixture = Delivering::new(&["Had", "New"]);
+    let claim = |ids: &[MessageId]| {
+        fixture
+            .registry
+            .lock()
+            .unwrap()
+            .deliver_messages(
+                ids,
+                fixture.session,
+                super::super::now(),
+                fixture.courier.0.claim_epoch,
+            )
+            .unwrap()
+    };
+    let ids = [fixture.messages[0].id, fixture.messages[1].id];
+    let refused = || Err(Rejection::Refused(chat::runtime::ALREADY_TAKEN.into()));
+    let edges = || fixture.courier.0.state.lock().unwrap().generation;
+    let before = edges();
+    let handed = answered(
+        refused(),
+        &fixture.registry,
+        Some(&fixture.courier),
+        claim(&ids),
+        |_| vec![ids[0]],
+        || false,
+    );
+    assert!(matches!(handed, HandOver::Waits));
+    assert_ne!(edges(), before, "the new message goes at once");
+    let states: Vec<State> = fixture
+        .states()
+        .into_iter()
+        .map(|(state, _)| state)
+        .collect();
+    assert_eq!(states, [State::Delivered, State::Pending]);
+
+    let handed = answered(
+        refused(),
+        &fixture.registry,
+        Some(&fixture.courier),
+        claim(&ids),
+        |claimed| {
+            assert_eq!(
+                claimed.ids,
+                ids[1..],
+                "a settled message isn't claimed again"
+            );
+            claimed.ids.clone()
+        },
+        || false,
+    );
+    assert!(matches!(handed, HandOver::Given));
     assert_eq!(fixture.states(), fixture.all(State::Delivered));
 }
 
@@ -1919,6 +1995,7 @@ fn an_accepted_handover_does_not_wait_for_the_registry_lock() {
                 &fixture.registry,
                 Some(&fixture.courier),
                 claim,
+                |_| Vec::new(),
                 || false,
             );
             let _ = send.send(handed);
@@ -2529,13 +2606,19 @@ fn a_sender_learns_how_its_message_reached_the_conversation() {
     fixture.actor.set_state("busy");
     let message = &fixture.messages[0];
     assert_eq!(
-        fixture.courier.hand_now(&fixture.host, message).unwrap(),
+        fixture
+            .courier
+            .hand_now(&fixture.host, message, None)
+            .unwrap(),
         None,
         "a turn that cannot be steered keeps it waiting"
     );
     fixture.actor.set_state("steerable");
     assert_eq!(
-        fixture.courier.hand_now(&fixture.host, message).unwrap(),
+        fixture
+            .courier
+            .hand_now(&fixture.host, message, None)
+            .unwrap(),
         Some((fixture.session, Taken::Steered))
     );
     assert_eq!(fixture.states(), fixture.all(State::Delivered));
@@ -2657,7 +2740,10 @@ fn a_sender_waits_briefly_for_a_steer_its_provider_takes_at_the_turns_next_step(
     fixture.actor.set_state("steer-late");
     let message = fixture.messages[0].clone();
     let started = Instant::now();
-    let handed = fixture.courier.hand_now(&fixture.host, &message).unwrap();
+    let handed = fixture
+        .courier
+        .hand_now(&fixture.host, &message, None)
+        .unwrap();
     assert!(
         started.elapsed() < SENDING_WAIT + Duration::from_secs(1),
         "{:?}",
@@ -2687,7 +2773,10 @@ fn a_sender_whose_message_a_courier_pass_took_first_is_told_it_was_handed_over()
         .unwrap()
         .deliver_message(message.id, fixture.session, super::super::now())
         .unwrap();
-    let handed = fixture.courier.hand_now(&fixture.host, &message).unwrap();
+    let handed = fixture
+        .courier
+        .hand_now(&fixture.host, &message, None)
+        .unwrap();
     assert_eq!(handed, Some((fixture.session, Taken::Unconfirmed)));
     assert_eq!(told(&message, handed), HANDED);
     assert_eq!(fixture.actor.prompt_count(), 0);
@@ -2703,7 +2792,10 @@ fn a_sender_whose_message_a_courier_pass_took_first_is_told_it_was_handed_over()
         .unwrap()
         .deliver_message(message.id, fixture.session, super::super::now())
         .unwrap();
-    let handed = fixture.courier.hand_now(&fixture.host, &message).unwrap();
+    let handed = fixture
+        .courier
+        .hand_now(&fixture.host, &message, None)
+        .unwrap();
     assert_eq!(handed, Some((fixture.session, Taken::Unconfirmed)));
     assert_eq!(told(&message, handed), HANDED);
     assert_eq!(fixture.actor.prompt_count(), 1);
@@ -2727,7 +2819,10 @@ fn a_sender_is_told_of_no_arrival_the_courier_would_not_give() {
             clients: BTreeSet::new(),
         },
     );
-    let handed = fixture.courier.hand_now(&fixture.host, &message).unwrap();
+    let handed = fixture
+        .courier
+        .hand_now(&fixture.host, &message, None)
+        .unwrap();
     assert_eq!(handed, None);
     assert_eq!(
         told(&message, handed),
@@ -2741,7 +2836,10 @@ fn a_sender_is_told_of_no_arrival_the_courier_would_not_give() {
     fixture.actor.set_state("steerable");
     fixture.hold_followups(true);
     assert_eq!(
-        fixture.courier.hand_now(&fixture.host, &message).unwrap(),
+        fixture
+            .courier
+            .hand_now(&fixture.host, &message, None)
+            .unwrap(),
         None
     );
     assert!(fixture.actor.steered_texts().is_empty());
@@ -2756,7 +2854,10 @@ fn a_sender_is_told_of_no_arrival_the_courier_would_not_give() {
         crate::chat::runtime::courier_tests::RequestRaceFixture::with_input_failure(true),
     );
     let message = fixture.messages[0].clone();
-    let handed = fixture.courier.hand_now(&fixture.host, &message).unwrap();
+    let handed = fixture
+        .courier
+        .hand_now(&fixture.host, &message, None)
+        .unwrap();
     assert_eq!(handed, Some((fixture.session, Taken::Unconfirmed)));
     assert_eq!(told(&message, handed), HANDED);
     assert_eq!(fixture.actor.prompt_count(), 1);
@@ -2973,6 +3074,94 @@ fn mail_for_a_linked_computers_session_reaches_it_while_that_computer_relays() {
     assert!(relayed.message.wait_until_ms.is_some());
 }
 
+/// The message is tried again on every pass, so whoever can do something about
+/// it hears it once: a retry says nothing new.
+#[test]
+fn whoever_can_help_is_told_once_that_a_parked_conversation_stays_shut() {
+    use crate::agent_execution::HostedSession;
+
+    let name = "host::agent_execution::mailbox::tests::whoever_can_help_is_told_once_that_a_parked_conversation_stays_shut";
+    if super::super::tests::isolated(name).is_some() {
+        return;
+    }
+    let (host, request, path) = super::super::tests::fixture();
+    let store = registry(&host).unwrap();
+    let (lead, sender) = (Lineage(TerminalId::new()), Lineage(TerminalId::new()));
+    let child = TerminalId::new();
+    let agent = {
+        let mut store = store.lock().unwrap();
+        let origin = Origin::Child { parent: lead };
+        let agent = store.submit_agent(&origin, &request, 1).unwrap().agent.id;
+        let recipe = crate::model::LaunchRecipe::shell(path.with_file_name("project")).unwrap();
+        let session = HostedSession::Chat(chat::Session {
+            id: child,
+            proof: None,
+            terminal: None,
+            native_continuity: Default::default(),
+            owned_codex_listener: None,
+            launch: chat::Launch {
+                provider: crate::agent::Provider::Claude,
+                recipe,
+                session_id: None,
+                draft_model: None,
+            },
+        });
+        store.bind_agent(agent, None, session).unwrap();
+        agent
+    };
+    let party = |lineage| Party {
+        lineage,
+        ..Party::user()
+    };
+    let told = |from: Option<Lineage>, recipient: Lineage| {
+        let message = Message {
+            id: MessageId::new(),
+            from: party(from),
+            to: party(Some(recipient)),
+            reply_to: None,
+            body: "Continue".into(),
+            wait_until_ms: None,
+            state: State::Pending,
+            created_ms: super::super::now(),
+        };
+        let kept = || {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            let mut rows = db
+                .prepare("SELECT id, recipient_lineage, body FROM messages")
+                .unwrap();
+            rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .unwrap()
+                .collect::<Result<Vec<(String, Option<String>, String)>, _>>()
+                .unwrap()
+        };
+        let before = kept();
+        for _ in 0..2 {
+            tell_it_stays_shut(&store, &message, recipient).unwrap();
+        }
+        let mut new = kept();
+        new.retain(|row| !before.contains(row));
+        assert_eq!(new.len(), 1, "it is said once");
+        let (_, recipient, body) = new.remove(0);
+        (recipient, body)
+    };
+
+    // The agent that started it can close it, whoever sent the message.
+    let close = format!("`cagents agent close {agent}`");
+    for from in [None, Some(lead), Some(sender)] {
+        let (recipient, body) = told(from, Lineage(child));
+        assert_eq!(recipient, Some(lead.to_string()));
+        assert!(body.contains(&close), "{body}");
+    }
+    // Nobody started this one, so its sender hears that no answer comes.
+    let chat = Lineage(TerminalId::new());
+    let (recipient, body) = told(Some(sender), chat);
+    assert_eq!(recipient, Some(sender.to_string()));
+    assert!(body.contains("Go on without its answer"), "{body}");
+    let (recipient, body) = told(None, chat);
+    assert_eq!(recipient, None);
+    assert!(body.contains("open it again from Resume"), "{body}");
+}
+
 /// A linked computer is told of the sessions here over the relay it proved,
 /// beside any mail but no more often than the pace, and no more once it is forgotten, even while it waits.
 #[test]
@@ -3110,4 +3299,110 @@ fn changes_to_the_sessions_are_counted_apart_from_mail() {
     posted.wait_past_either(sessions, far);
     posted.wait_past(before.mail, far);
     assert!(started.elapsed() < Duration::from_secs(30));
+}
+
+/// A relayed reply whose peer has no readable label in `device-trust.json`
+/// (blank, whitespace-only, or concurrently forgotten) names `"another computer"`,
+/// never the peer's internal UUID.
+#[test]
+fn a_relayed_reply_without_a_peer_label_names_another_computer() {
+    use crate::{
+        device_trust::{LinkKey, Relay, RelayReply, Request, peer_lineage, relay_proof},
+        host::device_trust,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let host = crate::host::service::test_host();
+    assert!(host.lock().unwrap().install_model(
+        crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap()
+    ));
+    let store = registry(&host).unwrap();
+    let trust = directory.path().join("device-trust.json");
+    let (peer, key) = (uuid::Uuid::new_v4(), LinkKey::generate().unwrap());
+    let (laptop, here) = (Lineage(TerminalId::new()), Lineage(TerminalId::new()));
+    let linked = peer_lineage(peer, laptop);
+    let party = |lineage| Party {
+        lineage: Some(lineage),
+        session: None,
+        title: None,
+        device: None,
+    };
+    let original = Message {
+        id: MessageId::new(),
+        from: party(here),
+        to: party(linked),
+        reply_to: None,
+        body: "Found it in parse()".into(),
+        wait_until_ms: None,
+        state: State::Pending,
+        created_ms: super::super::now(),
+    };
+    {
+        let mut store = store.lock().unwrap();
+        store.note_peer_lineage(peer, laptop, linked, 1).unwrap();
+        store.post_message(&original).unwrap();
+    }
+
+    let peer_uuid = peer.to_string();
+    let mut client: crate::host::state::ClientId = 80;
+    let mut authenticate_and_reply = |label: &str, forget_after_auth: bool| {
+        client += 1;
+        let _delivery = host.lock().unwrap().register_client(client);
+        device_trust::process_at(
+            &trust,
+            Request::RegisterPeer {
+                peer,
+                label: label.into(),
+                key: key.clone(),
+            },
+        )
+        .unwrap();
+        let nonce = device_trust::challenge(&host, client).unwrap();
+        assert_eq!(
+            relay::serve_at(
+                &trust,
+                &host,
+                client,
+                Relay::Authenticate {
+                    peer,
+                    proof: relay_proof(&key, &nonce, peer),
+                },
+            )
+            .unwrap(),
+            RelayReply::Authenticated
+        );
+        if forget_after_auth {
+            device_trust::process_at(&trust, Request::ForgetPeer { peer }).unwrap();
+        }
+        let id = MessageId::new();
+        let replied = relay::serve_at(
+            &trust,
+            &host,
+            client,
+            Relay::Reply {
+                id,
+                lineage: laptop,
+                title: Some("Lead".into()),
+                reply_to: original.id,
+                body: "Thanks, fixing it".into(),
+                wait_ms: None,
+            },
+        )
+        .unwrap();
+        assert!(matches!(replied, RelayReply::Replied { .. }), "{replied:?}");
+        let reply = store.lock().unwrap().message(id).unwrap().unwrap();
+        assert_eq!(
+            reply.from.device.as_deref(),
+            Some("another computer"),
+            "label={label:?}, forget_after_auth={forget_after_auth}"
+        );
+        let framed = crate::agent_execution::mailbox::frame(&reply, super::super::now());
+        assert!(framed.contains("; sent from another computer"), "{framed}");
+        assert!(!framed.contains(&peer_uuid), "{framed}");
+    };
+
+    authenticate_and_reply("", false);
+    authenticate_and_reply("   ", false);
+    authenticate_and_reply("; []", false);
+    authenticate_and_reply("laptop", true);
 }

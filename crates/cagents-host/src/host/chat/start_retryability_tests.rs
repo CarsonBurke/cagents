@@ -323,6 +323,41 @@ fn executable_permission_repair_retries_the_same_saved_conversation() {
     assert!(host.lock().unwrap().chats.is_empty());
 }
 
+/// Reconnect or Send, pressed while the conversation's saved page still opens,
+/// starts it: neither admission nor publication takes the reader for a start.
+#[test]
+fn a_saved_conversation_starts_while_its_page_is_still_opening() {
+    #[cfg(target_os = "linux")]
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let Some(root) = isolated("a_saved_conversation_starts_while_its_page_is_still_opening") else {
+        return;
+    };
+    write_omp_fixture(&root.join("bin/omp"), "/usr/bin/python3");
+    fs::set_permissions(root.join("bin/omp"), fs::Permissions::from_mode(0o700)).unwrap();
+    let source = session(&root, Provider::Omp, vec![]);
+    let (host, proof) = setup(&root, "start-beside-reader");
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let _wire = super::retained_admission_tests::HostClientWire::start_native(&host, &proof);
+    let mut reader = source.clone();
+    reader.id = TerminalId::new();
+    let opening = capacity::Reservation::for_history(&host, &reader)
+        .unwrap()
+        .unwrap();
+    let client = connect(&source, chat::Intent::Start).unwrap();
+    wait_for_ready(&host, &source, &client);
+    assert!(opening.holds(&host.lock().unwrap(), reader.id));
+    assert_eq!(
+        fs::read_to_string(root.join("launches")).unwrap(),
+        format!("{THREAD}\n")
+    );
+    client.close().unwrap();
+    drop(opening);
+    assert!(host.lock().unwrap().chat_spawning.is_empty());
+}
+
 #[test]
 fn codex_recipe_thread_conflict_is_blocked_without_launching_a_provider() {
     #[cfg(target_os = "linux")]
@@ -550,7 +585,7 @@ fn an_unretired_owner_from_another_boot_does_not_block_resume() {
     assert_eq!(refusal.code, ProtocolErrorCode::TerminalUnavailable);
     assert_eq!(
         refusal.message,
-        "Another registered Claude owner has no completed retirement"
+        "Another registered owner has no completed retirement"
     );
 }
 

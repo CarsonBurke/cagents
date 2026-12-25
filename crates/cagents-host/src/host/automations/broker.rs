@@ -21,12 +21,15 @@ use super::{
     service, sign_in_notices,
 };
 use crate::{
-    automations::{Automation, Firing, FiringState, SessionMode, StartProblem, Trigger},
+    automations::{
+        AWAITING_RETRY, Automation, Firing, FiringState, SessionMode, StartProblem, Trigger,
+    },
     host::{
         agent_execution::{self, continuation::Routed},
         chat::Availability,
         model::{AccountRoute, AutomationsChanged, Claimed, Registry, SlotRetry},
         state::{HostLock, SharedHost},
+        torture_fault,
     },
 };
 
@@ -653,8 +656,9 @@ impl Handle {
         // this newly committed firing must also see its launch custody. No
         // registry or launching lock is held over validation or process I/O.
         let launching = (claim.created
-            && claim.firing.state == FiringState::Prechecking
-            && claim.definition.precheck.is_some())
+            && ((claim.firing.state == FiringState::Prechecking
+                && claim.definition.precheck.is_some())
+                || claim.accepted.is_some()))
         .then(|| {
             self.0
                 .launching
@@ -722,6 +726,10 @@ impl Handle {
                 return Ok(());
             }
         };
+        torture_fault::hit_if(
+            claim.accepted.is_some() || claim.definition.precheck.is_some(),
+            torture_fault::AUTOMATION_AFTER_CLAIM_BEFORE_LAUNCH,
+        );
         if let Some(accepted) = claim.accepted {
             let result = dispatch_run(host, &claim.definition, accepted, directory);
             if result.is_err() {
@@ -1336,6 +1344,15 @@ impl Handle {
             .collect();
         let mut waiting = BTreeMap::new();
         for firing in accepted {
+            if self
+                .0
+                .launching
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&firing.id)
+            {
+                continue;
+            }
             let Some(run) = firing.run else {
                 continue;
             };
@@ -1391,6 +1408,11 @@ impl Handle {
         let instant = Instant::now();
         let next = match seen {
             Some(seen) if !seen.starting => Some(seen),
+            None if firing.waits_for() != Some(AWAITING_RETRY) => Some(Unsent {
+                failures: 0,
+                retry: instant,
+                starting: false,
+            }),
             seen => Unsent::failed(seen, instant),
         };
         let Some(next) = next else {

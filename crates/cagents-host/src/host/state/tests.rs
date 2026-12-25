@@ -201,9 +201,12 @@ fn startup_state_is_answered_while_startup_recovery_refuses_other_requests() {
             ServerResponse::StartupState(state) => state,
             response => panic!("unexpected startup state response: {response:?}"),
         };
-    let assert_recovery_hold = || {
+    let set_capacity = || {
         let request = ClientRequest::ChatCapacitySet { limit: 1 };
-        let refusal = crate::host::client::process_request(&host, 0, request).unwrap_err();
+        crate::host::client::process_request(&host, 0, request).map(drop)
+    };
+    let assert_recovery_hold = || {
+        let refusal = set_capacity().unwrap_err();
         assert_eq!(refusal.code, ProtocolErrorCode::StartupRecoveryHeld);
         assert!(!refusal.retryable);
     };
@@ -212,7 +215,10 @@ fn startup_state_is_answered_while_startup_recovery_refuses_other_requests() {
     let custody = TerminalId::new();
     host.lock().unwrap().startup_custody.insert(custody);
     assert_eq!(inspect(), StartupState::Restoring { awaiting: 1 });
-    assert_recovery_hold();
+    // That ends by itself, so whoever asks may ask again.
+    let refusal = set_capacity().unwrap_err();
+    assert_eq!(refusal.code, ProtocolErrorCode::TerminalUnavailable);
+    assert!(refusal.retryable);
 
     let detail = "Upgrade restore retained original ownership: fixture restore failed";
     host.lock().unwrap().retain_startup_recovery(detail.into());
@@ -3662,6 +3668,60 @@ fn a_stop_refused_for_native_work_names_confirmation_unless_emptiness_was_demand
         );
         assert!(!state.shutting_down());
     }
+}
+
+/// A page being opened to read takes no chat slot, but stopping or updating
+/// the daemon would still cut it off.
+#[test]
+fn an_opening_reader_holds_back_a_stop_and_an_update() {
+    use crate::update::impact::Policy;
+
+    let mut state = test_host();
+    let reader = crate::chat::fresh_session(
+        crate::agent::Provider::Claude,
+        TerminalId::new(),
+        "/var/tmp".into(),
+        &crate::account::Account::system(crate::agent::Provider::Claude),
+    )
+    .unwrap();
+    state.chat_spawning.hold(
+        reader.id,
+        reader.clone(),
+        crate::host::chat::capacity::Holder::Reader,
+    );
+    assert_eq!(
+        state.shutdown(
+            ShutdownOperation::Stop {
+                require_empty: false,
+                expected_generation: None,
+            },
+            Instant::now()
+        ),
+        ShutdownOutcome::ConfirmationRequired { current_count: 1 }
+    );
+    assert_eq!(
+        state.shutdown(empty_stop(), Instant::now()),
+        ShutdownOutcome::EmptyRequired { current_count: 1 }
+    );
+    assert!(!state.shutting_down());
+
+    let waits = |impact: &crate::update::impact::DaemonImpact| {
+        impact
+            .blockers
+            .iter()
+            .any(|blocker| blocker.contains("starting sessions"))
+    };
+    let impact = state.upgrade_impact(Policy::WhenIdle).unwrap();
+    assert!(waits(&impact), "{impact:?}");
+    // Still open when the update commits, the page holds that back too.
+    let refused = state
+        .validate_upgrade_capability(&impact.capability, Instant::now())
+        .unwrap_err();
+    assert!(refused.contains("still starting"), "{refused}");
+
+    state.chat_spawning.remove(&reader.id);
+    let impact = state.upgrade_impact(Policy::WhenIdle).unwrap();
+    assert!(!waits(&impact), "{impact:?}");
 }
 
 #[test]

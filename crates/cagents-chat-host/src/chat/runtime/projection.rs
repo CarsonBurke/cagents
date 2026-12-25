@@ -311,6 +311,7 @@ pub(super) fn apply_projected_event(
         Event::HistoryRecovered => {}
         Event::InterruptMode(mode) => state.interrupt_mode = Some(mode),
         Event::BranchPoints(points) => state.branch_points = points,
+        Event::ForkMade(fork) => state.fork_made = Some(fork),
         Event::Forked(id) => state.forked = Some(id),
         Event::Reset { reason } => {
             state.parent_turn_active = false;
@@ -324,6 +325,7 @@ pub(super) fn apply_projected_event(
             state.prompt_suggestion = None;
             state.branch_points.clear();
             state.forked = None;
+            state.fork_made = None;
             state.interrupt_mode = None;
             state.queued_messages.clear();
             state.queue_removals.clear();
@@ -355,6 +357,9 @@ pub(super) fn apply_projected_event(
             state.plan.clear();
             state.plan_turn = None;
             state.permission_mode = None;
+            state.next_permission_mode = None;
+            state.refused_permission_mode = None;
+            state.left_to_do = None;
             state.permissions = None;
             state.permission_denials.clear();
         }
@@ -399,7 +404,21 @@ pub(super) fn apply_projected_event(
         | Event::LoginRecovered { .. }
         | Event::LoginVerificationFailed { .. } => {}
         Event::Capabilities(value) => state.capabilities = value,
-        Event::PermissionMode(mode) => state.permission_mode = mode,
+        Event::PermissionMode(mode) => {
+            // The one it stays in says nothing of the one it refused.
+            if mode != state.permission_mode {
+                state.refused_permission_mode = None;
+            }
+            state.permission_mode = mode;
+        }
+        Event::NextPermissionMode(mode) => {
+            if mode.is_some() {
+                state.refused_permission_mode = None;
+            }
+            state.next_permission_mode = mode;
+        }
+        Event::PermissionModeRefused(mode) => state.refused_permission_mode = Some(mode),
+        Event::LeftToDo(left) => state.left_to_do = Some(left),
         Event::PermissionSettings(settings) => state.permissions = Some(settings),
         Event::PermissionDenied(mut denial) => {
             if let Some(previous) = state

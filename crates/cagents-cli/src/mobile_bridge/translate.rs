@@ -336,6 +336,7 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
         error: snapshot.error.clone(),
         read_only: snapshot.read_only_reason.clone(),
         has_earlier: snapshot.has_earlier,
+        has_later: snapshot.has_later,
         loading_earlier: snapshot.history_loading,
         model: snapshot.selected_model.clone(),
         requests: snapshot.requests.iter().map(request).collect(),
@@ -372,7 +373,7 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
         controls: Some(controls(snapshot)),
         send_now: snapshot.send_now.map(send_now),
         reasoning: snapshot.reasoning.clone(),
-        permission_mode: snapshot.permission_mode.clone(),
+        permission_mode: snapshot.permission_mode_ahead().map(str::to_owned),
         fast_mode: snapshot
             .capabilities
             .fast_mode
@@ -528,10 +529,20 @@ fn fast_mode(mode: Option<&chat::FastMode>) -> api::FastMode {
     }
 }
 
+/// The permission mode the running turn keeps while another, which the state
+/// names, follows it.
+fn mode_until_turn_ends(snapshot: &chat::Snapshot) -> Option<&str> {
+    snapshot
+        .permission_mode
+        .as_deref()
+        .filter(|now| snapshot.busy && snapshot.permission_mode_ahead() != Some(*now))
+}
+
 /// What the conversation offers to switch to and run. A list the provider
 /// doesn't let the person choose from is left empty.
 pub fn catalog(snapshot: &chat::Snapshot, provider: Provider) -> api::Catalog {
     let capabilities = &snapshot.capabilities;
+    let ends = mode_until_turn_ends(snapshot);
     api::Catalog {
         models: if capabilities.model_selection {
             snapshot
@@ -555,7 +566,11 @@ pub fn catalog(snapshot: &chat::Snapshot, provider: Provider) -> api::Catalog {
             .map(|mode| api::PermissionMode {
                 id: mode.clone(),
                 label: chat::permission_mode::label(provider, mode).into(),
-                description: chat::permission_mode::description(provider, mode).into(),
+                description: if ends == Some(mode.as_str()) {
+                    chat::permission_mode::UNTIL_TURN_ENDS.into()
+                } else {
+                    chat::permission_mode::description(provider, mode).into()
+                },
             })
             .collect(),
         commands: snapshot
@@ -1167,6 +1182,30 @@ fn notice(notice: &notifications::Notice) -> api::Notice {
     }
 }
 
+/// The row that stands for the messages after those shown. An app that offers
+/// a way back to them itself shows that in its place.
+const NEWER_MESSAGES: &str = "cagents:newer-messages";
+
+fn newer_messages(snapshot: &chat::Snapshot) -> chat::Item {
+    let over = (snapshot.exited && !parked(snapshot)) || snapshot.read_only_reason.is_some();
+    chat::Item {
+        started_at: None,
+        id: NEWER_MESSAGES.into(),
+        role: chat::Role::System,
+        content: chat::ItemContent::Text {
+            text: if over {
+                "Newer messages aren't shown here."
+            } else {
+                "Newer messages aren't shown here. Send a message to go back to them."
+            }
+            .into(),
+            thinking: false,
+            phase: Default::default(),
+        },
+        at: None,
+    }
+}
+
 /// What a phone holds of one conversation, so that each publication becomes
 /// the smallest update that brings it up to date.
 #[derive(Debug)]
@@ -1238,11 +1277,15 @@ impl Mirror {
                 .catalog
                 .as_ref()
                 .is_some_and(|held| held.made(snapshot));
-        let order: Vec<String> = snapshot.items.iter().map(|item| item.id.clone()).collect();
+        let newer = snapshot
+            .has_later
+            .then(|| Arc::new(newer_messages(snapshot)));
+        let shown = || snapshot.items.iter().chain(&newer);
+        let order: Vec<String> = shown().map(|item| item.id.clone()).collect();
         let mut items = Vec::new();
         let mut appends = Vec::new();
         let mut next = HashMap::with_capacity(snapshot.items.len());
-        for source in &snapshot.items {
+        for source in shown() {
             let held = self.items.remove(&source.id);
             if let Some((held_source, held)) = &held
                 && Arc::ptr_eq(held_source, source)
@@ -1334,6 +1377,7 @@ struct CatalogSource {
     model_selection: bool,
     models: Vec<chat::Model>,
     permission_modes: Vec<String>,
+    mode_until_turn_ends: Option<String>,
     commands: Vec<chat::SlashCommand>,
     skills: Vec<chat::Skill>,
 }
@@ -1344,6 +1388,7 @@ impl CatalogSource {
             model_selection: snapshot.capabilities.model_selection,
             models: snapshot.models.clone(),
             permission_modes: snapshot.capabilities.permission_modes.clone(),
+            mode_until_turn_ends: mode_until_turn_ends(snapshot).map(str::to_owned),
             commands: snapshot.commands.clone(),
             skills: snapshot.skills.clone(),
         }
@@ -1354,6 +1399,7 @@ impl CatalogSource {
         self.model_selection == snapshot.capabilities.model_selection
             && self.models == snapshot.models
             && self.permission_modes == snapshot.capabilities.permission_modes
+            && self.mode_until_turn_ends.as_deref() == mode_until_turn_ends(snapshot)
             && self.commands == snapshot.commands
             && self.skills == snapshot.skills
     }

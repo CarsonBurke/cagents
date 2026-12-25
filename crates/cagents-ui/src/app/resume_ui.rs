@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod arrive;
 mod discard;
 mod heard;
+mod kept;
 mod unsent;
 mod view;
 
@@ -108,6 +109,12 @@ pub(super) struct State {
     results: crate::interaction::ListScroll,
     /// The row the reader chose. With no choice, highlight the best match.
     selected: Option<usize>,
+    /// What the reader chose in the window's last process, until it is
+    /// listed.
+    returning: Option<kept::Chosen>,
+    /// Whether the listing began before this window had read which accounts
+    /// there are.
+    accounts_unread: bool,
     /// The conversation listed first, and since when.
     top: Option<(CardId, std::time::Instant)>,
     /// Where the chat last picked opens, until it has.
@@ -171,12 +178,16 @@ impl State {
             .and_then(|&index| self.rows.get(index))
     }
 
-    fn selected_index(&self) -> usize {
-        self.selected.unwrap_or_default()
+    fn selected_index(&self) -> Option<usize> {
+        if self.awaits_returning() {
+            return None;
+        }
+        let index = self.selected.unwrap_or(0);
+        (index < self.visible.len()).then_some(index)
     }
 
     fn selected_row(&self) -> Option<&Row> {
-        self.row_at(self.selected_index())
+        self.row_at(self.selected_index()?)
     }
 
     /// Capture the choice before changing the rows that `visible` indexes.
@@ -446,9 +457,10 @@ impl Row {
 }
 
 /// How far beyond where it was opened the picker lists conversations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Reach {
     Worktree,
+    #[default]
     Project,
     Everywhere,
     /// What was never sent, wherever its chat ran. Offered only while there
@@ -470,8 +482,10 @@ impl Reach {
 }
 
 /// Where the picker was opened from: a project, and the worktree in it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub(super) struct Scope {
+    #[serde(deserialize_with = "sidebar::known_or_default")]
     pub(super) reach: Reach,
     pub(super) project: String,
     /// The project's repository and worktrees, as configured and as their
@@ -480,7 +494,8 @@ pub(super) struct Scope {
     pub(super) worktree: Option<WorktreeScope>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub(super) struct WorktreeScope {
     pub(super) label: String,
     pub(super) roots: Vec<PathBuf>,
@@ -830,6 +845,43 @@ pub(super) fn same_conversation(a: &chat::Session, b: &chat::Session) -> bool {
         && a.launch.recipe.working_directory == b.launch.recipe.working_directory
         && conversation_home(a.launch.provider, &a.launch.recipe)
             == conversation_home(b.launch.provider, &b.launch.recipe)
+}
+
+/// The chat of the closed pane `closed`, as Resume would open it.
+pub(super) fn closed_chat(closed: &CardState) -> Option<SavedConversation> {
+    let CardKind::Chat(session) = &closed.kind else {
+        return None;
+    };
+    Some(SavedConversation {
+        card: closed.id,
+        title: closed.title.clone(),
+        session: session.clone(),
+        open: false,
+        updated_at_unix_ms: 0,
+    })
+}
+
+/// The chat of `agent` as a closed saved conversation, when its provider
+/// conversation ID is known so Resume can reopen it.
+pub(super) fn saved_chat_of_agent(
+    agent: &crate::agent_execution::Agent,
+    title: String,
+) -> Option<SavedConversation> {
+    let Some(crate::agent_execution::HostedSession::Chat(session)) = &agent.session else {
+        return None;
+    };
+    session
+        .launch
+        .session_id
+        .as_deref()
+        .filter(|id| !id.is_empty())?;
+    Some(SavedConversation {
+        card: CardId::from_uuid(agent.id.as_uuid()),
+        title,
+        session: session.clone(),
+        open: false,
+        updated_at_unix_ms: 0,
+    })
 }
 
 /// What makes two listings the same conversation: its provider, its ID, and
@@ -1237,11 +1289,14 @@ impl Cagents {
         let step = ListStep::pressed_in_field(event, state.query.is_empty())?;
         state.selected = view::ROWS.step(
             step,
-            Some(state.selected_index()),
+            state.selected_index(),
             state.visible.len(),
             state.results.view_or(view::FIRST_VIEW),
             Ends::Stop,
         );
+        if state.selected.is_some() {
+            state.returning = None;
+        }
         Some(self.reveal_resume_selection())
     }
 
@@ -1270,7 +1325,9 @@ impl Cagents {
     /// reports builds the rows it scrolls to.
     fn reveal_resume_selection(&mut self) -> Task<Message> {
         let state = &mut self.resume_ui;
-        let selected = state.selected_index();
+        let Some(selected) = state.selected_index() else {
+            return Task::none();
+        };
         let results = &mut state.results;
         if results.view() > 0.0 {
             results.scroll_to(view::ROWS.reveal(
@@ -1512,6 +1569,8 @@ impl Cagents {
         state.indexing = Some((0, 0));
         state.results.reset();
         state.selected = None;
+        state.returning = None;
+        state.accounts_unread = self.account_ui.reading_registry();
         let generation = state.generation;
         state.cancel = Arc::default();
         let cancel = state.cancel.clone();
@@ -1767,6 +1826,7 @@ impl Cagents {
                 let state = &mut self.resume_ui;
                 if state.row_at(index).is_some_and(|row| row.card == card) {
                     state.selected = Some(index);
+                    state.returning = None;
                 }
                 Task::none()
             }
@@ -1943,11 +2003,7 @@ impl Cagents {
             return copied;
         }
         self.resume_ui.destination = destination;
-        // An agent not known to have stopped may still send what waited, and
-        // a stopped one's queue may have gone back in another window, so the
-        // paths below settle those first.
-        let unsettled = self.recoverable_queued_draft(&entry).is_some()
-            || self.has_background_close(&entry.session);
+        let unsettled = self.unsent_unsettled(&entry);
         if !unsettled && self.offers_unsent_work(&entry) {
             return self.reopen_kept_chat(entry);
         }
@@ -2114,7 +2170,9 @@ impl Cagents {
             self.resume_ui.keep_highlight();
             let selected = self.resume_ui.selection_to_keep();
             tasks.push(self.ask_agents());
-            self.resume_rows_changed(selected);
+            if self.resume_rows_changed(selected) {
+                tasks.push(self.reveal_resume_selection());
+            }
         }
         Task::batch(tasks)
     }
@@ -2316,8 +2374,12 @@ impl Cagents {
                     .filter(|(read, total)| read < total);
             }
         }
-        self.resume_rows_changed(selected);
-        asking
+        let revealed = self.resume_rows_changed(selected);
+        if revealed {
+            Task::batch([asking, self.reveal_resume_selection()])
+        } else {
+            asking
+        }
     }
 
     /// Asks each agent among the seeds for the conversations it keeps,
@@ -2500,8 +2562,11 @@ impl Cagents {
         state.keep_highlight();
         let selected = state.selection_to_keep();
         self.apply_listing(seed, &listing);
-        self.resume_rows_changed(selected);
-        Task::none()
+        if self.resume_rows_changed(selected) {
+            self.reveal_resume_selection()
+        } else {
+            Task::none()
+        }
     }
 
     /// Lists what the agent of seed `seed` listed in place of what it
@@ -2572,10 +2637,14 @@ impl Cagents {
         state.rows.extend(rows);
     }
 
-    /// Orders and filters the rows again, restoring a choice made before the change.
-    fn resume_rows_changed(&mut self, selected: Option<Selection>) {
+    /// Orders and filters the rows again, restoring a choice made before the
+    /// change. Returns whether a choice carried from the window's last process
+    /// was just listed.
+    fn resume_rows_changed(&mut self, selected: Option<Selection>) -> bool {
         let state = &mut self.resume_ui;
         let highlighted = state.selected_index();
+        let was_returning = state.returning.is_some();
+        let selected = selected.or_else(|| state.returned_choice());
         // Stable, so rows already listed keep their order among equals.
         state
             .rows
@@ -2595,8 +2664,12 @@ impl Cagents {
         state.selected = selected.and_then(|selection| {
             selection.position(state.visible.iter().map(|&index| &state.rows[index]))
         });
+        let returned = was_returning && state.selected.is_some();
+        if state.selected.is_some() || !state.still_listing() {
+            state.returning = None;
+        }
         if !state.query.trim().is_empty()
-            && let Some(now) = state.selected
+            && let (Some(highlighted), Some(now)) = (highlighted, state.selected)
         {
             // The row stays where it is as well, and the others rank around
             // it, so matches found later neither scroll it out of view nor
@@ -2607,6 +2680,7 @@ impl Cagents {
             state.selected = Some(at);
         }
         state.note_top();
+        returned
     }
 
     /// The agents being asked for their conversations, named for the header.
@@ -2673,6 +2747,7 @@ impl Cagents {
         let state = &mut self.resume_ui;
         state.results.reset();
         state.selected = None;
+        state.returning = None;
         let (visible, counts) = resume_matches(
             &state.rows,
             &state.query,
@@ -3160,6 +3235,13 @@ impl Cagents {
         .then_some(proof)
     }
 
+    /// Whether what the closed chat `entry` kept has to be settled before it
+    /// opens: an agent not known to have stopped may still send what waited,
+    /// and a stopped one's queue may have gone back in another window.
+    fn unsent_unsettled(&self, entry: &SavedConversation) -> bool {
+        self.recoverable_queued_draft(entry).is_some() || self.has_background_close(&entry.session)
+    }
+
     fn refuse_busy_resume(&mut self) -> bool {
         if !self.resume_ui.loading {
             return false;
@@ -3295,9 +3377,12 @@ impl Cagents {
             return task;
         }
         if !read_history && let Some(running) = self.agent_left_without_pane(&entry.session) {
-            return self
-                .place_resumed_conversation(entry, running, None, false)
-                .1;
+            let fallback = entry.clone();
+            let (card, task) = self.place_resumed_conversation(entry, running, None, false);
+            if let Some(card) = card {
+                self.arm_agent_attach_fallback(card, fallback);
+            }
+            return task;
         }
         let session = &entry.session;
         if read_history {
@@ -3351,6 +3436,212 @@ impl Cagents {
                 && same_conversation(running, session))
             .then(|| running.clone())
         })
+    }
+
+    /// Falls back to resuming `fallback` the ordinary way after an attach to
+    /// an open agent whose unconfirmed pane was closed finds that the same
+    /// background service no longer hosts that chat.
+    ///
+    /// Places the ordinary resume pane in `card`'s channel or worktree first
+    /// so its channel is never emptied, without navigating away or stealing
+    /// focus when the user has moved elsewhere. Returns unsent work to
+    /// `fallback.card` before any unsaved `Reopening` or read-only reader so
+    /// disk snapshots remain lossless, then retires the unattached `card`
+    /// without stopping any daemon session. Returns `None` if `card` cannot
+    /// be replaced cleanly, leaving ordinary refusal handling to report the
+    /// failure on `card`.
+    pub(super) fn fallback_missing_agent_attach(
+        &mut self,
+        card: CardId,
+        fallback: SavedConversation,
+    ) -> Option<Task<Message>> {
+        // The page of its saved conversation, shown while the attach was under
+        // way, isn't a connection to it.
+        let shows_page = match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) if runtime.never_attached() => true,
+            Some(CardRuntime::Chat(_)) => return None,
+            _ => false,
+        };
+        if !self.card_state(card).is_some_and(|state| {
+            state.existence.is_open() && matches!(state.kind, CardKind::Chat(_))
+        }) || self.workspace.pending_close().is_some()
+            || self.pane_transfer_pending(card)
+            || self.shared_views.quarantined.contains(&card)
+        {
+            return None;
+        }
+        let read_history = self.reads_history_only(&fallback.session.launch);
+        if !read_history && self.directory_gone(&fallback.session.launch.recipe.working_directory) {
+            return None;
+        }
+        if !self.try_prepare_shared_removal_quietly(card) {
+            return None;
+        }
+        if shows_page {
+            // What was written on it, and what waits there, goes along. The
+            // conversation stays the same, so a draft that may have been sent
+            // still says so.
+            self.stash_unsent_chat(card);
+            self.cards.remove(&card);
+        }
+        let on_strip = self.workspace.order().any(|id| id == card);
+        let user_title = self.chrome_ui.user_titles.get(&card).cloned();
+        let fallback_card = fallback.card;
+        let title = fallback.title.clone();
+        let prepare = !read_history
+            && (fallback.session.native_continuity.retains_provider()
+                || chat::is_unstarted_resume_successor(&fallback.session));
+        let direct_history = !read_history
+            && !prepare
+            && self.session.is_some()
+            && fallback.session.proof.is_some()
+            && fallback.session.terminal.is_none();
+        let (new_card, open_task) = if read_history {
+            self.return_unsent_to_origin(card, fallback_card);
+            let reader = history_reader(fallback.session);
+            self.insert_chat_card_replacing(card, reader, user_title, None, None, true)
+        } else if prepare || direct_history {
+            self.return_unsent_to_origin(card, fallback_card);
+            self.resume_ui.attempts = self.resume_ui.attempts.wrapping_add(1);
+            let attempt = self.resume_ui.attempts;
+            let session = fallback.session.clone();
+            let reopening = Reopening {
+                attempt,
+                entry: fallback,
+                stage: ReopenStage::Preparing,
+                pending_reader: None,
+                direct_history,
+            };
+            let (new_card, insert) = self.insert_chat_card_replacing(
+                card,
+                session,
+                user_title,
+                None,
+                Some(reopening),
+                false,
+            );
+            (
+                new_card,
+                Task::batch([insert, self.prepare_reopening(new_card)]),
+            )
+        } else {
+            let session = unprepared_resume(fallback.session);
+            let placed =
+                self.insert_chat_card_replacing(card, session, user_title, Some(card), None, false);
+            if self
+                .durable
+                .returned_chat_queues
+                .contains_key(&fallback_card)
+                && let Some(queues) = Arc::make_mut(&mut self.durable)
+                    .returned_chat_queues
+                    .get_mut(&fallback_card)
+            {
+                for recipient in queues.values_mut().filter(|target| **target == Some(card)) {
+                    *recipient = Some(placed.0);
+                }
+            }
+            placed
+        };
+        if self.apply_reported_title(new_card, title) {
+            self.persist();
+        }
+        self.resolve_notice(NoticeKey::ChatAttach(card));
+        let close_task = if on_strip {
+            self.remove_chat_card(card, None).unwrap_or_else(Task::none)
+        } else {
+            self.retire_offstrip_card(card)
+        };
+        Some(Task::batch([open_task, close_task]))
+    }
+
+    /// The pane `card` where this window closed it, as it remembers it. One
+    /// a shared view put back and keeps out of sight counts as closed.
+    pub(super) fn closed_pane(&self, card: CardId) -> Option<&CardState> {
+        match self.card_state(card) {
+            Some(state) => {
+                (!state.existence.is_open() || self.returned_close_is_hidden(card)).then_some(state)
+            }
+            None => self
+                .recently_closed
+                .iter()
+                .rev()
+                .map(|(state, _)| state)
+                .find(|state| state.id == card)
+                // An automation's run is taken out of the window and shown anew.
+                .filter(|_| self.automation_for_card(card).is_none()),
+        }
+    }
+
+    /// Whether this window closed `agent`'s chat and can reopen it. Cheap
+    /// enough to ask of each row drawn. It is asked of agents a conversation
+    /// started, so never of an automation's.
+    pub(super) fn closed_agent_reopens(&self, agent: crate::model::AgentId) -> bool {
+        self.closed_pane(CardId::from_uuid(agent.as_uuid()))
+            .is_some_and(|closed| match &closed.kind {
+                CardKind::Chat(session) if session.launch.session_id.is_some() => true,
+                // One its agent never named has only what it didn't send.
+                _ => closed_chat(closed).is_some_and(|entry| {
+                    self.unsent_unsettled(&entry) || self.offers_unsent_work(&entry)
+                }),
+            })
+    }
+
+    /// Reveals another open pane that already holds the conversation of
+    /// `closed`, when one exists.
+    pub(super) fn reveal_closed_chat_elsewhere(
+        &mut self,
+        closed: &CardState,
+    ) -> Option<Task<Message>> {
+        let (open, session) = self.conversation_open_elsewhere(closed)?;
+        Some(self.reveal_resume_card(open, &session))
+    }
+
+    /// Reopens the chat of `closed`, a pane this window closed, or goes to the
+    /// open pane that has it since. What it hadn't sent comes back with it.
+    /// `None` without warning when `closed` stays closed: one with neither a
+    /// conversation nor anything unsent, or an automation's unless
+    /// `allow_automation` confirms its run is already over.
+    pub(super) fn try_reopen_closed_chat(
+        &mut self,
+        closed: &CardState,
+        allow_automation: bool,
+    ) -> Option<Task<Message>> {
+        if let Some(entry) = closed_chat(closed)
+            && (allow_automation || self.automation_for_card(closed.id).is_none())
+        {
+            let unsettled = self.unsent_unsettled(&entry);
+            if !unsettled && self.offers_unsent_work(&entry) {
+                // Moved out of a folder that is gone, it is known again by
+                // when it closed.
+                let kept = self.kept_chat_entry(closed.id).unwrap_or(entry);
+                return Some(self.reopen_kept_chat(kept));
+            }
+            if unsettled || entry.session.launch.session_id.is_some() {
+                return Some(self.resume_saved_conversation(entry));
+            }
+        }
+        self.reveal_closed_chat_elsewhere(closed)
+    }
+
+    /// Reopens the chat of `closed`, a pane this window closed, or goes to the
+    /// open pane that has it since. What it hadn't sent comes back with it.
+    /// `None` for a pane that stays closed, with a notice saying so that ends
+    /// in `remains`: one with neither a conversation nor anything unsent, and
+    /// an automation's, whose run could still be writing its own, unless it is
+    /// open in another pane already.
+    pub(super) fn reopen_closed_chat(
+        &mut self,
+        closed: &CardState,
+        remains: &str,
+    ) -> Option<Task<Message>> {
+        if let Some(task) = self.try_reopen_closed_chat(closed, false) {
+            return Some(task);
+        }
+        self.status = Some(TransientNotice::warning(
+            Raised::Asked,
+            format!("This agent's pane was closed in this window.{remains}"),
+        ));
+        None
     }
 
     fn resume_while_workspace_held(&mut self, entry: &SavedConversation) -> Option<Task<Message>> {
@@ -4384,6 +4675,8 @@ impl Cagents {
         state.visible = Vec::new();
         state.listening.clear();
         state.selected = None;
+        state.returning = None;
+        state.accounts_unread = false;
         state.preview = None;
         state.seeds = Arc::from([]);
         state.seed_accounts = Vec::new();

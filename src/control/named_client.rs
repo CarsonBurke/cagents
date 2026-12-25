@@ -13,7 +13,9 @@ use crate::terminal_ipc::{
     write_frame,
 };
 
-use super::{ControlClient, ControlError, Signer, message_name, reply_error, sign_here};
+use super::{
+    ControlClient, ControlError, IO_TIMEOUT, Signer, message_name, reply_error, sign_here,
+};
 
 /// Longer than the daemon spends asking the accounts' CLIs, so its answer
 /// about the ones that did list their models arrives.
@@ -28,9 +30,11 @@ const RESUME_CHAT_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long a conversation may take to go on under another account.
 const CONTINUE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 
+#[derive(Clone, Copy)]
 struct RequestBudget {
     max_write_time: Option<Duration>,
-    reply: Instant,
+    /// None is for as long as a person takes to approve it.
+    reply: Option<Instant>,
 }
 
 impl ControlClient {
@@ -67,9 +71,8 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + crate::worktree_deletion::DEADLINE)
     }
 
-    /// One step of [`crate::worktree_creation`], as a window's own requests
+    /// One step of `crate::worktree_creation`, as a window's own requests
     /// carry it. `Ok(None)` from a daemon that predates it.
-    #[cfg(any(test, feature = "test-support"))]
     pub fn worktree_creation(
         &mut self,
         request: String,
@@ -130,6 +133,19 @@ impl ControlClient {
         timeout: Duration,
     ) -> Result<Option<crate::work::ClearingPlan>, ControlError> {
         self.request_named_until(request, Instant::now() + timeout)
+    }
+
+    /// Fetches the remotes of the project `scope` names so work that landed
+    /// upstream counts as landed. `Ok(None)` from a daemon that predates it.
+    pub fn work_fetch(
+        &mut self,
+        scope: crate::work::Scope,
+        timeout: Duration,
+    ) -> Result<Option<()>, ControlError> {
+        self.request_named_until(
+            crate::terminal_ipc::named::WorkFetch { scope },
+            Instant::now() + timeout,
+        )
     }
 
     /// Makes a removed worktree again. `Ok(None)` from a daemon that predates
@@ -303,6 +319,18 @@ impl ControlClient {
         request: crate::terminal_ipc::named::LimitWaits,
     ) -> Result<Option<crate::terminal_ipc::named::LimitWaitsReply>, ControlError> {
         self.request_named(request)
+    }
+
+    /// Asks what others gave the agent of a chat that still waits, and may
+    /// drop one of it; see [`crate::chat::waiting_work`]. `Ok(None)` from a
+    /// daemon that predates the question.
+    pub fn chat_waiting_work(
+        &mut self,
+        request: crate::chat::waiting_work::Request,
+    ) -> Result<Option<Vec<crate::chat::waiting_work::Entry>>, ControlError> {
+        Ok(self
+            .request_named(crate::terminal_ipc::named::ChatWaitingWork(request))?
+            .map(|reply| reply.0))
     }
 
     /// Asks the daemon to choose and reserve the account a native chat about
@@ -650,8 +678,8 @@ impl ControlClient {
     }
 
     /// What merging a pull request would do, or the merge itself, for the
-    /// person; see [`crate::github::merging`]. `Ok(None)` from a daemon that
-    /// can't merge, which is sent nothing.
+    /// person or an agent with Full approvals; see [`crate::github::merging`].
+    /// `Ok(None)` from a daemon that can't merge, which is sent nothing.
     pub fn merge_pull_request(
         &mut self,
         request: cagents_repository::github::merging::Request,
@@ -660,6 +688,32 @@ impl ControlClient {
             crate::terminal_ipc::named::MergePullRequest(request),
             Instant::now() + cagents_repository::github::merging::DEADLINE,
         )?;
+        Ok(reply.map(|reply| reply.0))
+    }
+
+    /// Has the daemon start an update, for the session this connection
+    /// authenticated as; see [`crate::update::direct`]. `Ok(None)` from a
+    /// daemon that predates it.
+    pub fn start_update(
+        &mut self,
+        request: crate::terminal_ipc::named::StartUpdateRequest,
+    ) -> Result<Option<crate::update::direct::Answer>, ControlError> {
+        let reply = self.request_named_until(
+            crate::terminal_ipc::named::StartUpdate(request),
+            Instant::now() + crate::update::direct::START_DEADLINE,
+        )?;
+        Ok(reply.map(|reply| reply.0))
+    }
+
+    /// Where updates stand, once that isn't what `question` already knows; see
+    /// [`crate::update::face`]. `Ok(None)` from a daemon that predates it.
+    pub fn update_status(
+        &mut self,
+        question: crate::update::face::Question,
+    ) -> Result<Option<crate::update::face::Status>, ControlError> {
+        let deadline = Instant::now() + question.hold() + IO_TIMEOUT;
+        let reply =
+            self.request_named_until(crate::terminal_ipc::named::UpdateStatus(question), deadline)?;
         Ok(reply.map(|reply| reply.0))
     }
 
@@ -789,7 +843,7 @@ impl ControlClient {
             sign_here,
             Some(RequestBudget {
                 max_write_time: Some(super::io_timeout()),
-                reply: now + super::TERMINAL_SPAWN_REPLY_TIMEOUT,
+                reply: Some(now + super::TERMINAL_SPAWN_REPLY_TIMEOUT),
             }),
         );
         self.restore_request_timeouts(reply)?
@@ -826,7 +880,24 @@ impl ControlClient {
             sign_here,
             Some(RequestBudget {
                 max_write_time: None,
-                reply: deadline,
+                reply: Some(deadline),
+            }),
+        );
+        self.restore_request_timeouts(result)
+    }
+
+    /// [`Self::request_named`], waiting without the short read timeout while a
+    /// sandboxed session asks the person to approve it.
+    pub(super) fn request_named_awaiting_approval<R: Operation>(
+        &mut self,
+        request: R,
+    ) -> Result<Option<R::Reply>, ControlError> {
+        let result = self.request_named_at(
+            request,
+            sign_here,
+            Some(RequestBudget {
+                max_write_time: Some(super::io_timeout()),
+                reply: None,
             }),
         );
         self.restore_request_timeouts(result)
@@ -852,27 +923,50 @@ impl ControlClient {
         sign: Signer,
         budget: Option<RequestBudget>,
     ) -> Result<Option<R::Reply>, ControlError> {
+        // The request carries what the device gave this connection for the
+        // calling session, which another connection has to prove again.
+        if self.device_peer.is_some() {
+            return self.request_named_on_connection(&request, sign, budget);
+        }
+        let end = budget.and_then(|budget| budget.reply);
+        self.ask_as(request.asked(), end, |client| {
+            client.request_named_on_connection(&request, sign, budget)
+        })
+    }
+
+    fn request_named_on_connection<R: Operation>(
+        &mut self,
+        request: &R,
+        sign: Signer,
+        budget: Option<RequestBudget>,
+    ) -> Result<Option<R::Reply>, ControlError> {
         let capability = R::CAPABILITY;
         if !self.supports(capability) {
             return Ok(None);
         }
-        let deadline = budget.as_ref().map(|budget| budget.reply);
+        let deadline = budget.and_then(|budget| budget.reply);
         self.renew_device_peer(sign, deadline)?;
         let request_id = self.take_request_id();
         let request = NamedEnvelope::new(
             self.protocol,
             request_id,
-            self.proof.clone(),
+            self.run.proof.clone(),
             capability,
             request,
         )?;
+        if budget.is_some_and(|budget| budget.reply.is_none()) {
+            self.stream
+                .set_read_timeout(None)
+                .map_err(ControlError::Configure)?;
+        }
         let timeout = deadline
             .map(|deadline| deadline.saturating_duration_since(Instant::now()))
             .or_else(|| self.stream.read_timeout().ok().flatten());
-        if let Some(budget) = budget {
-            let write_deadline = budget.max_write_time.map_or(budget.reply, |timeout| {
-                budget.reply.min(Instant::now() + timeout)
-            });
+        let write_deadline = budget.and_then(|budget| {
+            let written = budget.max_write_time.map(|time| Instant::now() + time);
+            written.into_iter().chain(budget.reply).min()
+        });
+        if let Some(write_deadline) = write_deadline {
             write_frame(
                 &mut DeadlineWriter::new(&mut self.stream, write_deadline),
                 &request.wire(),
@@ -1243,8 +1337,7 @@ mod tests {
                 },
             )
             .unwrap();
-            let mut byte = [0];
-            assert_eq!(daemon.read(&mut byte).unwrap(), 0);
+            assert_eq!(daemon.read_to_end(&mut Vec::new()).unwrap(), 0);
         });
         let mut client = ControlClient::from_stream(stream).unwrap();
         let revision = serde_json::from_value(serde_json::json!({

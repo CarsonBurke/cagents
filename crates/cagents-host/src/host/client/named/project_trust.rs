@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{
-    device_service::project_trust::{Answers, InForce, Reply, Request},
+    device_service::project_trust::{Answers, InForce, Reply, Request, v1},
     host::{
         agent_execution::{
             registry,
@@ -30,6 +30,27 @@ pub(super) fn answer(
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
     let request = payload::<Request>(frame)?;
+    let reply = carry_out(host, client_id, request)?;
+    super::reply::<Request>(frame, proof, reply, Vec::new())
+}
+
+/// As [`answer`], for a window that predates a project without an answer.
+pub(super) fn answer_v1(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let v1::Request(request) = payload(frame)?;
+    let reply = carry_out(host, client_id, request)?;
+    super::reply::<v1::Request>(frame, proof, reply.into(), Vec::new())
+}
+
+fn carry_out(
+    host: &SharedHost,
+    client_id: ClientId,
+    request: Request,
+) -> Result<Reply, ProtocolError> {
     // Before the baseline, whose refusal is about linking computers.
     admit_person_only(host, client_id, Guardrail::ProjectTrust)?;
     let gate = control_gate(host);
@@ -52,8 +73,7 @@ pub(super) fn answer(
     // Looking at the folders can take a while, and changes nothing.
     drop(shared);
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let answer = answers(settings, &projects, home.as_deref());
-    reply::<Request>(frame, proof, answer, Vec::new())
+    Ok(answers(settings, &projects, home.as_deref()))
 }
 
 /// The projects the person added. A daemon that keeps none has none.
@@ -142,7 +162,7 @@ mod tests {
 
     fn in_force(trusted: bool) -> InForce {
         InForce {
-            trusted,
+            trusted: Some(trusted),
             off_with: None,
         }
     }
@@ -240,7 +260,7 @@ mod tests {
             panic!("the settings can be used");
         };
         let off_with_outer = InForce {
-            trusted: false,
+            trusted: Some(false),
             off_with: Some(outer.to_string_lossy().into_owned()),
         };
         let expected = [
@@ -254,6 +274,49 @@ mod tests {
         ]
         .map(|(folder, answer)| (folder.to_string_lossy().into_owned(), answer));
         assert_eq!(said.projects, std::collections::BTreeMap::from(expected));
+    }
+
+    /// It is neither trusted nor off, and only a window that has no word for
+    /// that is told off.
+    #[test]
+    fn a_project_nobody_answered_for_is_said_to_be_unanswered() {
+        let directory = tempfile::tempdir().unwrap();
+        let folder = fs::canonicalize(directory.path()).unwrap();
+        let project = ModelProject {
+            repository: folder.clone(),
+            name: "example".into(),
+            kind: ProjectKind::Folder,
+            ordinal: 0,
+        };
+        let settings = AppSettings {
+            trust_projects_in_chats: false,
+            ..AppSettings::default()
+        };
+        let reply = answers(Some(settings), &[project], None);
+        let folder = folder.to_string_lossy().into_owned();
+        let unanswered = InForce {
+            trusted: None,
+            off_with: None,
+        };
+        assert_eq!(
+            reply,
+            Reply::Answers(Answers {
+                automatic: false,
+                projects: [(folder.clone(), unanswered)].into(),
+            })
+        );
+        let off = v1::InForce {
+            trusted: false,
+            off_with: None,
+        };
+        assert_eq!(
+            v1::Reply::from(reply),
+            v1::Reply::Answers(v1::Answers {
+                automatic: false,
+                projects: [(folder, off)].into(),
+            })
+        );
+        assert_eq!(v1::Reply::from(Reply::Unusable), v1::Reply::Unusable);
     }
 
     #[test]

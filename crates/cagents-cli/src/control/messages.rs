@@ -30,9 +30,10 @@ fn read(message: MessageArgs) -> Result<String, AppError> {
 /// Why a send failed. One whose answer was lost may have arrived, which the
 /// caller must know before it sends the same thing again.
 fn unsent(error: ControlError, answer_lost: bool) -> AppError {
+    let why = error.told();
     let mut refusal = protocol_error(error);
     if answer_lost {
-        refusal.message = perhaps_sent(&refusal.message);
+        refusal.message = perhaps_sent(&why);
     }
     refusal
 }
@@ -443,7 +444,7 @@ fn recipient_notice(delivery: &Delivery) -> Option<String> {
     let account = member.account.as_ref()?;
     (account.standing() == Some(cagents::account::UsageStatus::Limited)).then(|| {
         format!(
-            "{id}'s account is out of allowance as last read ({}); it may not be able to act on the message until it resets.",
+            "{id}'s account is at its usage limit as last read ({}); it may not be able to act on the message until it resets.",
             super::sessions::account_phrase(account, now)
         )
     })
@@ -655,7 +656,7 @@ impl Mailbox {
                 client.agent_before(
                     self.authority.clone(),
                     Operation::Inbox(query.clone()),
-                    Some(deadline),
+                    Some(super::patience::poll_deadline(deadline)),
                 )
             });
             let reply = match asked {
@@ -701,7 +702,12 @@ mod tests {
 
     #[test]
     fn messages_name_their_recipient_and_wait_within_bounds() {
-        let TopCommand::Send(send) = parse(&["send", "parent", "-q is not a flag"]).unwrap() else {
+        assert!(parse(&["send", "parent", "-q is not a flag"]).is_err());
+        assert!(parse(&["send", "parent", "--wait"]).is_err());
+        assert!(parse(&["ask", "1a2b", "--timeout", "1", "--bogus-flag"]).is_err());
+        assert!(parse(&["reply", "7f3e", "--bogus-flag"]).is_err());
+        let TopCommand::Send(send) = parse(&["send", "parent", "--", "-q is not a flag"]).unwrap()
+        else {
             panic!("send")
         };
         assert_eq!(recipient(send.to), To::Parent);
@@ -1092,7 +1098,7 @@ mod tests {
         let notice = recipient_notice(&handed.delivery).unwrap();
         assert!(
             notice.starts_with(&format!(
-                "session {}'s account is out of allowance as last read",
+                "session {}'s account is at its usage limit as last read",
                 short(id)
             )),
             "{notice}"

@@ -1,10 +1,11 @@
 use super::*;
 use crate::model::ChannelId;
-use crate::update::{UpdateJob, UpdatePhase, UpdateState};
-use cagents_ui_settings::UpdateSummary;
+use crate::update::{UpdateJob, UpdatePhase, UpdateState, face::Button};
+use cagents_ui_settings::{UpdateFace, UpdateSummary};
 use cosmic::iced::futures::SinkExt;
 use std::{borrow::Cow, collections::BTreeMap};
 
+mod face;
 mod notice;
 
 /// What started an update check.
@@ -36,6 +37,8 @@ pub(super) struct State {
     /// Whether this window runs from an installation tree, the only place an
     /// install can leave it behind.
     watch_installation: bool,
+    /// Whether the service on this computer gets new versions itself.
+    service_gets_versions: bool,
     discovery_watch: usize,
     discovery_watch_failed: bool,
     #[cfg(feature = "development")]
@@ -67,6 +70,8 @@ pub(super) struct State {
     /// background check's failure is only logged: a laptop that starts
     /// offline has not failed to update anything.
     check_error: Option<String>,
+    /// Whether a notice reported `check_error`.
+    check_noticed: bool,
     /// What started the check in flight, which decides where its failure
     /// goes.
     check_origin: CheckOrigin,
@@ -77,6 +82,8 @@ pub(super) struct State {
     put_aside: Option<String>,
     /// On-demand diagnostic records for update notices, keyed by update job ID.
     notice_records: BTreeMap<String, notice::UpdateNoticeRecord>,
+    /// An update that the background service carries out by itself.
+    face: face::Face,
 }
 
 /// How often a focused installed window looks for an install that left it
@@ -300,6 +307,16 @@ pub enum Action {
     InspectInstallation,
     InstallationInspected(Option<PathBuf>),
     Restart,
+    /// The background service says where updates stand.
+    Stands(Box<crate::update::face::Status>),
+    /// Has the background service update to this version.
+    UpdateTo(String),
+    /// Has it go back to this one.
+    GoBack(String),
+    Answered {
+        pressed: Button,
+        answer: Result<Option<crate::update::direct::Answer>, String>,
+    },
 }
 
 #[derive(Clone, Hash)]
@@ -883,6 +900,7 @@ impl State {
     pub(super) fn new() -> Self {
         Self {
             watch_installation: crate::update::runs_from_installation(),
+            service_gets_versions: face::service_gets_versions(),
             #[cfg(feature = "development")]
             watch_review_fixture: crate::update::progress::Changes::has_review_fixture(),
             ..Self::default()
@@ -1366,17 +1384,29 @@ impl Cagents {
         {
             return Some("Finish pending operations and dialogs before updating.".into());
         }
-        if let Some(reason) = self.draft_blocker() {
+        if let Some(reason) = self.sending_blocker() {
             return Some(reason.into());
         }
-        if let Some(reason) = self.parked_chat_restart_blocker() {
+        // Another form may have closed the dialog over it.
+        if self.device_ui.saving() {
+            return Some("Wait for the device file to be saved before updating.".into());
+        }
+        if let Some(reason) = self.parked_chat_update_blocker() {
             return Some(reason.into());
         }
-        for runtime in self.cards.values() {
-            if runtime.blocks_navigation() {
-                return Some("Save or discard open editor changes before updating.".into());
-            }
-            if let Some(reason) = runtime.restart_blocker() {
+        for (card, runtime) in &self.cards {
+            let reason = match runtime {
+                // Closing asks about an editor's work by itself, so that isn't
+                // among [`CardRuntime::restart_blocker`]'s.
+                CardRuntime::Repository(editor) => editor.restart_blocker().or_else(|| {
+                    // The next process would show what another window put in
+                    // this one's place, or no pane at all.
+                    (editor.is_dirty() && self.shared_views.holds_editor(*card))
+                        .then_some("Save or discard open editor changes before updating.")
+                }),
+                _ => self.pane_update_blocker(runtime),
+            };
+            if let Some(reason) = reason {
                 return Some(reason.into());
             }
         }
@@ -1392,9 +1422,11 @@ impl Cagents {
     }
 
     pub(super) fn has_update_control(&self) -> bool {
-        self.update_ui.updating()
+        self.update_ui.face.is_shown()
+            || self.update_ui.updating()
             || self.update_ui.superseded.is_some()
-            || matches!(self.update_ui.result, Some(UpdateState::Available { .. }))
+            || (!self.service_updates()
+                && matches!(self.update_ui.result, Some(UpdateState::Available { .. })))
     }
 
     pub(super) fn update_subscription(&self) -> Subscription<Message> {
@@ -1440,7 +1472,7 @@ impl Cagents {
             // Development instances can observe their read-only fixture but
             // have no installed release to check for.
             let installed = crate::instance::NAME != "development";
-            let release = if installed && self.settings.check_for_updates {
+            let release = if installed && self.checks_by_itself() {
                 iced::time::every(background_check_interval(self.update_ui.check_failures))
                     .map(|_| Message::UpdateUi(Action::Check))
             } else {
@@ -1459,7 +1491,7 @@ impl Cagents {
                 Subscription::none()
             };
             let about = if installed
-                && self.settings.check_for_updates
+                && self.checks_by_itself()
                 && self.refresh_ui.watching()
                 && self.about_visible()
             {
@@ -1477,13 +1509,13 @@ impl Cagents {
             };
             Subscription::batch([release, worker, about])
         };
-        Subscription::batch([progress, installation])
+        Subscription::batch([progress, installation, self.update_news()])
     }
 
     /// Whether About coming into view should look for a release: automatic
     /// checks are on and the last attempt is over [`ABOUT_STALE`] old.
     fn about_check_due(&self) -> bool {
-        self.settings.check_for_updates
+        self.checks_by_itself()
             && self
                 .update_ui
                 .last_attempt
@@ -1600,6 +1632,9 @@ impl Cagents {
     pub(super) fn update_control_width(&self) -> f32 {
         if !self.has_update_control() {
             return 0.0;
+        }
+        if let Some(width) = self.update_ui.face.width() {
+            return width;
         }
         match self.idle_wait() {
             Some(wait) => {
@@ -1785,6 +1820,9 @@ impl Cagents {
     }
 
     pub(super) fn update_control(&self) -> Option<Element<'_, Message>> {
+        if let Some(control) = self.face_control() {
+            return Some(control);
+        }
         if let Some(wait) = self.idle_wait() {
             return Some(self.waiting_control(&wait, self.update_popup_is_open()));
         }
@@ -1820,7 +1858,9 @@ impl Cagents {
                 "A newer build is installed; reopen windows to use it".to_owned(),
                 Some(Message::UpdateUi(Action::Restart)),
             )
-        } else if let Some(UpdateState::Available { release }) = &state.result {
+        } else if let Some(UpdateState::Available { release }) = &state.result
+            && !self.service_updates()
+        {
             (
                 Icon::Update,
                 format!(
@@ -1988,6 +2028,12 @@ impl Cagents {
             (None, true) => next_check_label(state.check_failures),
             (None, false) => "Automatic checks are off.".into(),
         };
+        // A failed update has a notice wherever the person is.
+        let noticed = failed
+            && match &state.check_error {
+                Some(_) => state.check_noticed,
+                None => failed_job.is_some(),
+            };
         // Automatic checks keep the page current; a button is offered only
         // to recover from a failure, or to check when they are off.
         // A failed update is recovered from its log, not by checking again.
@@ -2005,8 +2051,10 @@ impl Cagents {
             Some("Try again")
         };
         UpdateSummary {
+            face: self.face_summary(&status, check_label),
             status,
             failed,
+            noticed,
             check_label,
             open_log,
             can_check: !development && !state.checking && !state.updating(),
@@ -2130,7 +2178,7 @@ impl Cagents {
     fn apply_update_action(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Check => {
-                if !self.settings.check_for_updates {
+                if !self.checks_by_itself() {
                     return Task::none();
                 }
                 self.start_update_check(CheckOrigin::Background)
@@ -2154,6 +2202,13 @@ impl Cagents {
                 }
                 _ => Task::none(),
             },
+            Action::Stands(status) => self.update_stands(*status),
+            Action::UpdateTo(version) => self.press_update(Button::Updating { version }),
+            Action::GoBack(version) => self.press_update(Button::GoingBack { version }),
+            Action::Answered { pressed, answer } => {
+                self.update_answered(&pressed, answer);
+                Task::none()
+            }
             Action::OpenReleaseNotes(url) => match Url::parse(&url) {
                 Ok(url) => self.open_external_url(url),
                 Err(error) => {
@@ -2195,6 +2250,7 @@ impl Cagents {
                             &error,
                         ));
                         self.update_ui.check_error = Some(error);
+                        self.update_ui.check_noticed = true;
                     }
                     // About shows its own failure; the background check's
                     // schedule and backoff stay its own. Keep passive About
@@ -2203,6 +2259,7 @@ impl Cagents {
                     Err(error) if origin == CheckOrigin::About => {
                         tracing::warn!(%error, "update check from About failed");
                         self.update_ui.check_error = Some(error);
+                        self.update_ui.check_noticed = false;
                     }
                     Err(error) => {
                         self.update_ui.check_failures =
@@ -2217,6 +2274,12 @@ impl Cagents {
                 Task::none()
             }
             Action::Apply => {
+                if self.service_updates()
+                    && let Some(UpdateState::Available { release }) = &self.update_ui.result
+                {
+                    let version = release.version.clone();
+                    return self.press_update(Button::Updating { version });
+                }
                 if self.update_ui.updating() || self.window_update_blocker().is_some() {
                     return Task::none();
                 }

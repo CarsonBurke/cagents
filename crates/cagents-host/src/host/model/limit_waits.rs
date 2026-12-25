@@ -5,7 +5,10 @@
 //! names the revision it was made from, so that of the daemon, about to ask a
 //! conversation to go on, and the person, who ends its work, only one wins.
 
-use super::{Cause, Registry};
+use super::{
+    Cause, Registry,
+    records::{over_stored, readable},
+};
 use crate::{
     account::AccountId,
     agent_execution::Lineage,
@@ -13,7 +16,7 @@ use crate::{
     model::{RunId, TerminalId},
     update::in_flight::ResumePoint,
 };
-use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,8 +38,29 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<(), String> {
              PRIMARY KEY(lineage, account)
          ) STRICT;",
     )
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    // A chat never registered as a session is its own lineage.
+    tx.execute(
+        "INSERT INTO chat_owed_modes(conversation, mode)
+         SELECT ?1 || lineage, '' FROM (
+             SELECT lineage FROM session_lineages
+             UNION SELECT resource FROM panes
+                 WHERE kind = 'chat' AND resource IS NOT NULL
+                   AND resource NOT IN (SELECT session_id FROM session_lineages)
+             UNION SELECT session_id FROM agents
+                 WHERE session_id IS NOT NULL
+                   AND session_id NOT IN (SELECT session_id FROM session_lineages)
+         )",
+        [EARLIER],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
 }
+
+/// Rows of `chat_owed_modes` that name no mode are no conversation's. Each
+/// names, after this, the lineage of a chat from an earlier version, which
+/// kept no permission mode, until it is known which one it has.
+const EARLIER: &str = "earlier:";
 
 /// An older daemon carries nothing on by itself, so the waits end.
 pub(super) fn downgrade(tx: &Transaction<'_>) -> Result<(), String> {
@@ -193,26 +217,32 @@ fn decode((revision, record): (u64, String)) -> Result<LimitWait, String> {
     Ok(LimitWait { revision, ..wait })
 }
 
+fn read(db: &Connection, lineage: Lineage) -> Result<Option<LimitWait>, String> {
+    db.prepare_cached("SELECT revision, record FROM chat_limit_waits WHERE lineage = ?1")
+        .and_then(|mut statement| {
+            statement
+                .query_row([lineage.to_string()], columns)
+                .optional()
+        })
+        .map_err(sql)?
+        .map(decode)
+        .transpose()
+}
+
 impl Registry {
     /// Every stopped conversation, the one that can go on first first.
     pub(in crate::host) fn limit_waits(&self) -> Result<Vec<LimitWait>, String> {
         let rows = self
             .db
-            .prepare_cached("SELECT revision, record FROM chat_limit_waits")
+            .prepare_cached("SELECT revision, record, lineage FROM chat_limit_waits")
             .map_err(sql)?
-            .query_map([], columns)
+            .query_map([], |row| Ok((row.get::<_, String>(2)?, columns(row)?)))
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(sql)?;
         // One this daemon can't read must not keep the others from going on.
         let mut waits: Vec<_> = rows
             .into_iter()
-            .filter_map(|row| match decode(row) {
-                Ok(wait) => Some(wait),
-                Err(error) => {
-                    tracing::warn!(%error, "cannot read how a limited conversation goes on");
-                    None
-                }
-            })
+            .filter_map(|(lineage, row)| readable("chat_limit_waits", &lineage, decode(row)))
             .collect();
         waits.sort_by_key(|wait| (wait.until_ms().unwrap_or(0), wait.stopped_ms, wait.lineage));
         Ok(waits)
@@ -231,16 +261,7 @@ impl Registry {
         &self,
         lineage: Lineage,
     ) -> Result<Option<LimitWait>, String> {
-        self.db
-            .prepare_cached("SELECT revision, record FROM chat_limit_waits WHERE lineage = ?1")
-            .and_then(|mut statement| {
-                statement
-                    .query_row([lineage.to_string()], columns)
-                    .optional()
-            })
-            .map_err(sql)?
-            .map(decode)
-            .transpose()
+        read(&self.db, lineage)
     }
 
     /// The row of the conversation `chat` belongs to.
@@ -251,7 +272,8 @@ impl Registry {
         self.limit_wait(self.session_lineage(chat)?.unwrap_or(Lineage(chat)))
     }
 
-    /// Follows a new stop, in place of whatever the conversation had.
+    /// Follows a new stop, in place of whatever the conversation had. Fails
+    /// where that can't be read, rather than lose what a later release saved.
     pub(in crate::host) fn follow_limit_stop(
         &mut self,
         mut wait: LimitWait,
@@ -262,6 +284,7 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
+        read(&tx, wait.lineage)?;
         wait.revision = tx
             .query_row(
                 "INSERT INTO chat_limit_waits(lineage, revision, record) VALUES (?1, 1, ?2)
@@ -288,12 +311,18 @@ impl Registry {
         &mut self,
         wait: &mut LimitWait,
     ) -> Result<bool, String> {
+        let record = over_stored(
+            &self.db,
+            "SELECT record FROM chat_limit_waits WHERE lineage = ?1",
+            wait.lineage,
+            wait,
+        )?;
         let changed = self
             .db
             .execute(
                 "UPDATE chat_limit_waits SET revision = revision + 1, record = ?3
                  WHERE lineage = ?1 AND revision = ?2",
-                params![wait.lineage.to_string(), wait.revision, encode(wait)?],
+                params![wait.lineage.to_string(), wait.revision, record],
             )
             .map_err(sql)?
             > 0;
@@ -307,7 +336,7 @@ impl Registry {
     /// has with its provider.
     pub(in crate::host) fn owed_modes(&self) -> Result<BTreeMap<String, String>, String> {
         self.db
-            .prepare_cached("SELECT conversation, mode FROM chat_owed_modes")
+            .prepare_cached("SELECT conversation, mode FROM chat_owed_modes WHERE mode <> ''")
             .map_err(sql)?
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
             .and_then(Iterator::collect)
@@ -323,7 +352,8 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
-        tx.execute("DELETE FROM chat_owed_modes", []).map_err(sql)?;
+        tx.execute("DELETE FROM chat_owed_modes WHERE mode <> ''", [])
+            .map_err(sql)?;
         for (conversation, mode) in modes {
             tx.execute(
                 "INSERT INTO chat_owed_modes(conversation, mode) VALUES (?1, ?2)",
@@ -332,6 +362,43 @@ impl Registry {
             .map_err(sql)?;
         }
         tx.commit().map_err(sql)
+    }
+
+    /// Whether `chat` is from an earlier version, and nothing was known of its
+    /// permission mode since.
+    pub(in crate::host) fn has_earlier_mode(&self, chat: TerminalId) -> Result<bool, String> {
+        let row = self.earlier_mode_row(chat)?;
+        self.db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM chat_owed_modes WHERE conversation = ?1)")
+            .and_then(|mut statement| statement.query_row([row], |row| row.get(0)))
+            .map_err(sql)
+    }
+
+    /// It is known from here on which permission mode `chat` has.
+    pub(in crate::host) fn settle_earlier_mode(&mut self, chat: TerminalId) -> Result<(), String> {
+        // Nearly every chat was settled long ago, and a look writes nothing.
+        if self.has_earlier_mode(chat)? {
+            self.db
+                .execute(
+                    "DELETE FROM chat_owed_modes WHERE conversation = ?1",
+                    [self.earlier_mode_row(chat)?],
+                )
+                .map_err(sql)?;
+        }
+        Ok(())
+    }
+
+    /// As the update finds `chat`.
+    #[cfg(test)]
+    pub(in crate::host) fn begin_as_earlier_mode(&mut self, chat: TerminalId) {
+        let row = self.earlier_mode_row(chat).unwrap();
+        let insert = "INSERT INTO chat_owed_modes(conversation, mode) VALUES (?1, '')";
+        self.db.execute(insert, [row]).unwrap();
+    }
+
+    fn earlier_mode_row(&self, chat: TerminalId) -> Result<String, String> {
+        let lineage = self.session_lineage(chat)?.unwrap_or(Lineage(chat));
+        Ok(format!("{EARLIER}{lineage}"))
     }
 
     /// The accounts the conversation left that are not back at `now_ms`.

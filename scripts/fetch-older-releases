@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# Fetch what a release's patches are made from: the cagents archives of the
+# last two releases before VERSION that everybody was offered, so no prerelease
+# (see scripts/release-files).
+# Releases carry no patches yet, so no release step runs this.
+#
+#   scripts/fetch-older-releases VERSION DIR
+#
+# An archive reaches DIR, which must be an empty directory, only when it is
+# what its release's metadata names, and that metadata is signed by a key this
+# source trusts (src/update/release-keys.pub).
+#
+# Patches save a download and nothing depends on them, so a release that
+# cannot be listed, fetched or verified is left out with a warning, and
+# this still succeeds.
+set -euo pipefail
+
+PROGRAM=fetch-older-releases
+REPOSITORY=${CAGENTS_RELEASE_GITHUB_REPOSITORY:-CarsonBurke/cagents}
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+source "$ROOT_DIR/scripts/release-signatures.sh"
+export LC_ALL=C GH_HOST=github.com GH_PROMPT_DISABLED=1
+unset GH_DEBUG
+
+fail() {
+    printf '%s: %s\n' "$PROGRAM" "$*" >&2
+    exit 1
+}
+
+warn() {
+    if [[ ${GITHUB_ACTIONS:-} == true ]]; then printf '::warning::%s\n' "$*"; else printf '%s: %s\n' "$PROGRAM" "$*" >&2; fi
+}
+
+(($# == 2)) || fail 'needs VERSION DIR'
+VERSION=$1
+OUTPUT=$2
+[[ $VERSION =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || fail 'VERSION must be a stable version without a leading v'
+[[ -d $OUTPUT && -z $(ls -A -- "$OUTPUT") ]] || fail "$OUTPUT is not an empty directory"
+for command in gh jq ssh-keygen sha256sum; do
+    command -v "$command" >/dev/null 2>&1 || fail "required command not found: $command"
+done
+WORK_DIR=$(mktemp -d "${TMPDIR:-/var/tmp}/cagents-older-releases.XXXXXX")
+trap 'rm -rf -- "$WORK_DIR"' EXIT
+allowed_signers "$(<"$ROOT_DIR/src/update/release-keys.pub")" > "$WORK_DIR/allowed-signers"
+
+# VERSION and own metadata name of each release, the newest first. A release
+# carries its own metadata under its trust generation's name, the newest there.
+if ! timeout 120 gh api --hostname github.com --paginate "repos/$REPOSITORY/releases?per_page=100" > "$WORK_DIR/listing" \
+    || ! jq -rs --arg version "$VERSION" '
+        def key: split(".") | map(tonumber);
+        [.[][] | select(.draft == false and .prerelease == false and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))
+            | {version: .tag_name[1:], names: [.assets[].name]} | select((.version | key) < ($version | key))]
+        | sort_by(.version | key) | reverse | .[:2][]
+        | ([.names[] | capture("^release-metadata(-(?<generation>[1-9][0-9]*))?\\.json$").generation // "1" | tonumber] | max) as $newest
+        | [.version, if ($newest // 1) == 1 then "release-metadata.json" else "release-metadata-\($newest).json" end] | @tsv
+    ' "$WORK_DIR/listing" > "$WORK_DIR/older"; then
+    warn "cannot list the published releases, so $VERSION gets no patches"
+    exit 0
+fi
+[[ -s $WORK_DIR/older ]] || warn "no release before $VERSION was offered to everybody, so it gets no patches"
+
+fetch() {
+    local version=$1 metadata=$2 directory=$WORK_DIR/$1 archives archive sha256
+    mkdir "$directory"
+    download() {
+        timeout 1200 gh release download "v$version" --repo "$REPOSITORY" --dir "$directory" "$@" >/dev/null \
+            || { warn "cannot download ${*: -1} of v$version, so nothing is patched from it"; return 1; }
+    }
+    download --pattern "$metadata" --pattern "$metadata.sig" || return 0
+    if ! verify_signature "$directory/$metadata" "$directory/$metadata.sig" "$WORK_DIR/allowed-signers" \
+        || ! archives=$(jq -er --arg version "$version" '
+            select(.version == $version) | .assets | to_entries[]
+            | select(.key == ("x86_64-unknown-linux-gnu", "aarch64-apple-darwin" | "cagents-\($version)-\(.).tar.gz"))
+            | [.key, .value.sha256] | @tsv' "$directory/$metadata"); then
+        warn "v$version has no metadata of its own signed by a key this source trusts, so nothing is patched from it"
+        return 0
+    fi
+    while IFS=$'\t' read -r archive sha256; do
+        download --pattern "$archive" || continue
+        if (cd -- "$directory" && sha256sum --check --strict --status <<< "$sha256  $archive"); then
+            mv -- "$directory/$archive" "$OUTPUT/$archive"
+            printf 'Verified %s\n' "$archive"
+        else
+            warn "$archive is not what the signed metadata of v$version names, so nothing is patched from it"
+        fi
+    done <<< "$archives"
+}
+
+while IFS=$'\t' read -r version metadata; do
+    fetch "$version" "$metadata"
+done < "$WORK_DIR/older"

@@ -2,6 +2,8 @@
 use super::*;
 
 pub(in crate::host) mod provider_retirement;
+mod reservations;
+pub(in crate::host) use reservations::{Holder, Reservations};
 
 /// An explicit Close's claim on removing its pane: the source its teardown
 /// fences, and that source as its actor now holds it, which is what the pane
@@ -42,14 +44,19 @@ fn holders(state: &HostState) -> usize {
 
 /// Starts, closes and releases under way. A conversation changing accounts is
 /// one of them, first as its original and then as the session taking it over.
+/// A reader being opened is not: it takes no place from a start beside it.
 fn reserved(state: &HostState) -> impl Iterator<Item = &TerminalId> {
-    state.chat_spawning.keys().filter(|id| {
-        !state.account_moves.get(id).is_some_and(|successor| {
-            holding(state, successor)
-                || state.chat_spawning.contains_key(successor)
-                || state.native_actor_startups.contains_key(successor)
+    state
+        .chat_spawning
+        .owners()
+        .map(|session| &session.id)
+        .filter(|id| {
+            !state.account_moves.get(id).is_some_and(|successor| {
+                holding(state, successor)
+                    || state.chat_spawning.owner(successor).is_some()
+                    || state.native_actor_startups.contains_key(successor)
+            })
         })
-    })
 }
 
 /// Held agents whose helper still runs their provider with no resident here.
@@ -59,7 +66,7 @@ fn reserved(state: &HostState) -> impl Iterator<Item = &TerminalId> {
 fn held(state: &HostState) -> impl Iterator<Item = (TerminalId, &super::super::state::HeldAgent)> {
     state.held_agents().filter(move |(id, held)| {
         state.awaiting_console(*id).is_some()
-            && !state.chat_spawning.contains_key(id)
+            && state.chat_spawning.owner(id).is_none()
             && !state.native_actor_startups.contains_key(id)
             && held.helper.is_current()
     })
@@ -69,8 +76,7 @@ fn held(state: &HostState) -> impl Iterator<Item = (TerminalId, &super::super::s
 /// start, close, startup custody or held agent not already counted through
 /// its resident.
 /// A start that replaces a history reader counts, since it will run.
-/// Closing, releasing or installing a history reader briefly counts too:
-/// those fences share the same `chat_spawning` accounting as writer starts.
+/// Opening or releasing a history reader never does ([`Holder::Reader`]).
 pub(in crate::host) fn usage(state: &HostState) -> usize {
     occupied(state) + held(state).count()
 }
@@ -82,7 +88,7 @@ fn occupied(state: &HostState) -> usize {
         + state
             .native_actor_startups
             .keys()
-            .filter(|id| !holding(state, id) && !state.chat_spawning.contains_key(id))
+            .filter(|id| !holding(state, id) && state.chat_spawning.owner(id).is_none())
             .count()
 }
 
@@ -91,20 +97,21 @@ fn pending(state: &HostState) -> usize {
         + state
             .native_actor_startups
             .keys()
-            .filter(|id| !state.chat_spawning.contains_key(id))
+            .filter(|id| state.chat_spawning.owner(id).is_none())
             .count()
 }
 
 /// How many slots the refusal suggests adding when it names the setting.
 const SUGGESTED_INCREASE: usize = 32;
 
-/// Whether another start of `session`'s conversation is under way. The session
-/// taking a conversation over on another account starts while its original,
-/// already closed, stays reserved.
+/// Whether another start of `session`'s conversation is under way. A reader
+/// of it writes nothing, so neither waits for the other. The session taking a
+/// conversation over on another account starts while its original, already
+/// closed, stays reserved.
 pub(super) fn starting_elsewhere(state: &HostState, session: &Session) -> bool {
-    state.chat_spawning.iter().any(|(id, pending)| {
-        *id != session.id
-            && state.account_moves.get(id) != Some(&session.id)
+    state.chat_spawning.owners().any(|pending| {
+        pending.id != session.id
+            && state.account_moves.get(&pending.id) != Some(&session.id)
             && same_conversation(&pending.launch, &session.launch)
     })
 }
@@ -284,15 +291,13 @@ fn background_tasks_clear(outdated: bool, background_tasks: Option<usize>) -> bo
 
 /// A chat whose provider [`make_room`] may stop: a retained Claude actor,
 /// which resumes in place, that has finished a turn and has nothing under
-/// way, which no window shows (or an idle outdated-version actor with a
-/// confirmed resumable conversation), and which no transition holds.
+/// way, which no window shows, and which no transition holds. One from another
+/// version is no sooner chosen: after an update every helper is.
 struct Spare {
     id: TerminalId,
     handle: Handle,
-    /// Hosted by an outdated helper version that should rotate off first.
+    /// Hosted by a helper from another version, which exits with its provider.
     outdated: bool,
-    /// Shown in a window right now.
-    visible: bool,
     /// A window keeps it in a background tab.
     open: bool,
     finished_at: u64,
@@ -303,25 +308,19 @@ struct Spare {
 fn spare(state: &HostState, id: TerminalId, record: &Record) -> Option<Spare> {
     let handle = &record.handle();
     let outdated = is_outdated_actor(record);
-    let visible = record.any_visible();
     if !handle.native_continuity().is_retained_actor()
         || handle.actor_identity().is_none()
         || !can_stop(state, id, record)
-        || (!outdated && visible)
+        || record.any_visible()
         || (outdated && (handle.confirmed_session_id().is_none() || handle.failure().is_some()))
     {
         return None;
     }
-    let finished_at = if outdated {
-        handle.finished_at().unwrap_or(0)
-    } else {
-        handle.finished_at()?
-    };
+    let finished_at = handle.finished_at()?;
     Some(Spare {
         id,
         handle: handle.clone(),
         outdated,
-        visible,
         open: record.has_subscribers(),
         finished_at,
         agent: None,
@@ -372,17 +371,24 @@ fn input_waits(state: &HostState, id: TerminalId, record: &Record) -> bool {
             .services
             .mailbox()
             .is_some_and(|courier| courier.has_pending_compaction(id))
-        || state
-            .chat_work_instances
-            .get(&id)
-            .is_some_and(|(instance, work)| {
-                *instance == record.execution_instance() && work.has_pending()
-            })
+        || is_handed_work(state, id, record)
+}
+
+/// Whether a message is on its way to the provider of chat `id`, which says
+/// that it is at work only once it has it.
+pub(in crate::host) fn is_handed_work(state: &HostState, id: TerminalId, record: &Record) -> bool {
+    state
+        .chat_work_instances
+        .get(&id)
+        .is_some_and(|(instance, work)| {
+            *instance == record.execution_instance() && work.has_pending()
+        })
 }
 
 /// `id`'s agent, if any, when stopping it holds up nothing the daemon owes
 /// it; `Err` when it is an automation's, its agent has a run or launch
-/// unfinished, a message waits for it, or the registry can't say.
+/// unfinished or could not start again before a newer version is back, a
+/// message waits for it, or the registry can't say.
 pub(in crate::host) fn owes_nothing(
     registry: &super::super::model::Registry,
     id: TerminalId,
@@ -411,7 +417,8 @@ pub(in crate::host) fn owes_nothing(
         || registry
             .pending_agent_launch(agent.id)
             .map_err(owed)?
-            .is_some();
+            .is_some()
+        || registry.agent_waits_for_newer(agent.id).map_err(owed)?;
     if busy { Err(()) } else { Ok(Some(agent.id)) }
 }
 
@@ -452,14 +459,7 @@ fn make_room(host: &SharedHost) -> bool {
             Err(()) => false,
         });
     }
-    spares.sort_by_key(|spare| {
-        (
-            !spare.outdated,
-            spare.visible,
-            spare.open,
-            spare.finished_at,
-        )
-    });
+    spares.sort_by_key(|spare| (spare.open, spare.finished_at));
     spares.into_iter().any(|spare| stop_spare(host, spare))
 }
 
@@ -648,10 +648,29 @@ impl Reservation {
         state: &mut HostState,
         source: &Session,
     ) -> Result<Self, ProtocolError> {
+        Self::fence(host, state, source, Holder::Owner)
+    }
+
+    /// Fence only the ID of a read-only history reader being installed or
+    /// released, leaving its conversation free to start under another.
+    pub(super) fn reading(
+        host: &SharedHost,
+        state: &mut HostState,
+        source: &Session,
+    ) -> Result<Self, ProtocolError> {
+        Self::fence(host, state, source, Holder::Reader)
+    }
+
+    fn fence(
+        host: &SharedHost,
+        state: &mut HostState,
+        source: &Session,
+        holder: Holder,
+    ) -> Result<Self, ProtocolError> {
         if state.chat_spawning.contains_key(&source.id) {
             return Err(error("Chat is already starting or closing"));
         }
-        state.chat_spawning.insert(source.id, source.clone());
+        state.chat_spawning.hold(source.id, source.clone(), holder);
         state.inventory_changed();
         Ok(Self {
             host: host.clone(),
@@ -703,45 +722,40 @@ impl Reservation {
         replacing: Option<&CloseTarget>,
         reconnecting: bool,
     ) -> Result<Option<Self>, ProtocolError> {
-        match Self::admit(
-            host,
-            source,
-            terminal_proof,
-            true,
-            retrying,
-            replacing,
-            reconnecting,
-        ) {
+        let admit = || {
+            Self::admit(
+                host,
+                source,
+                terminal_proof,
+                Holder::Owner,
+                retrying,
+                replacing,
+                reconnecting,
+            )
+        };
+        match admit() {
             Err(refused) if refused.code == ProtocolErrorCode::ChatCapacity && make_room(host) => {
-                Self::admit(
-                    host,
-                    source,
-                    terminal_proof,
-                    true,
-                    retrying,
-                    replacing,
-                    reconnecting,
-                )
+                admit()
             }
             admitted => admitted,
         }
     }
 
-    /// Admits a read-only history reader, which holds no slot once
-    /// installed. A distinct reader can show saved history while that
-    /// conversation's writer still owns its work.
+    /// Admits a read-only history reader, which never holds a slot. A
+    /// distinct reader can show saved history while that conversation's
+    /// writer starts, or still owns its work.
     pub(super) fn for_history(
         host: &SharedHost,
         source: &Session,
     ) -> Result<Option<Self>, ProtocolError> {
-        Self::admit(host, source, None, false, None, None, false)
+        Self::admit(host, source, None, Holder::Reader, None, None, false)
     }
 
     fn admit(
         host: &SharedHost,
         source: &Session,
         terminal_proof: Option<&HostSessionProof>,
-        needs_slot: bool,
+        holder: Holder,
         retrying: Option<&retained_actor::Startup>,
         replacing: Option<&CloseTarget>,
         reconnecting: bool,
@@ -769,7 +783,18 @@ impl Reservation {
                 "The failed startup changed before retry could reserve it",
             ));
         }
-        if retained_actor::local_startup_conflicts(&state, source, retrying) {
+        let writes = holder == Holder::Owner;
+        // A failed startup may still be writing its conversation, which stops
+        // another writer; a reader only may not take its ID.
+        let unsettled = if writes {
+            retained_actor::local_startup_conflicts(&state, source, retrying)
+        } else {
+            state
+                .native_actor_startups
+                .get(&source.id)
+                .is_some_and(|pending| pending.local_source().is_some())
+        };
+        if unsettled {
             return Err(retryable_unavailable(
                 "The provider's startup cleanup is still unconfirmed",
             ));
@@ -846,7 +871,7 @@ impl Reservation {
         }
         // A saved History reader never writes to the conversation. Its
         // allocation still has to be distinct from any active writer.
-        if needs_slot
+        if writes
             && state.chats.values().any(|record| {
                 let mut launch = record.session().launch.clone();
                 launch.session_id = record.handle().session_id();
@@ -859,12 +884,12 @@ impl Reservation {
                 "This exact conversation already owns work; attach to its existing chat",
             ));
         }
-        if starting_elsewhere(&state, source) {
+        if writes && starting_elsewhere(&state, source) {
             return Err(retryable_unavailable(
                 "This exact conversation is already starting",
             ));
         }
-        if needs_slot {
+        if writes {
             super::super::recovery_admission::admit_chat(&state, source)?;
         }
         // A resident that already holds a slot keeps it for its own
@@ -872,10 +897,10 @@ impl Reservation {
         // account has its original's. Replacing a history reader with a
         // writer needs one.
         let takes_over = state.account_moves.values().any(|id| *id == source.id);
-        if needs_slot && retrying.is_none() && !takes_over && !holding(&state, &source.id) {
+        if writes && retrying.is_none() && !takes_over && !holding(&state, &source.id) {
             require_available(&state)?;
         }
-        state.chat_spawning.insert(source.id, source.clone());
+        state.chat_spawning.hold(source.id, source.clone(), holder);
         let transcript_handoff = terminal_proof.is_some()
             && matches!(
                 source.launch.provider,
@@ -970,7 +995,7 @@ pub(super) fn status_from_state(state: &HostState) -> crate::terminal_ipc::ChatC
             .map(|(&id, record)| crate::terminal_ipc::ChatCapacityResident {
                 chat_id: id,
                 provider: record.session().launch.provider,
-                status: if state.chat_spawning.contains_key(&id) {
+                status: if state.chat_spawning.owner(&id).is_some() {
                     "starting".into()
                 } else if record.handle().is_read_only_history() {
                     "saved history only (no slot)".into()
@@ -1194,6 +1219,24 @@ fn load_history_for_start(session: &Session) -> Result<LoadedHistory, chat::prot
     load_history_adapter(chat::protocol::create_history_for_start(&session.launch)?)
 }
 
+/// Opens a saved conversation to read. A long Claude one opens from its end,
+/// and is read whole once an earlier page is asked for.
+fn load_saved_page(session: &Session) -> Result<LoadedHistory, chat::protocol::SetupError> {
+    require_history_owner_stopped(session)?;
+    if session.launch.provider == Provider::Claude {
+        let length = chat::protocol::claude_transcript_length(&session.launch);
+        for bytes in chat::protocol::claude_history_endings(length) {
+            match chat::protocol::create_claude_history_page(&session.launch, bytes)
+                .and_then(load_history_adapter)
+            {
+                Ok(page) => return Ok(page),
+                Err(error) => tracing::debug!(bytes, %error, "Reading more of a transcript"),
+            }
+        }
+    }
+    load_history_adapter(chat::protocol::create_history_for_start(&session.launch)?)
+}
+
 fn load_automation_history(
     registry: &super::super::agent_execution::SharedRegistry,
     session: &Session,
@@ -1410,7 +1453,7 @@ fn install_saved_history(
         load_automation_history(registry, source)
     } else {
         require_unmanaged_for_start(host, session.id).map_err(setup_error)?;
-        load_history_for_start(&session)
+        load_saved_page(&session)
     }
     .map_err(setup_error)?;
     spec.messages = crate::host::agent_execution::mailbox::recognizer(host, session.id);
@@ -1680,7 +1723,13 @@ impl PendingRelease {
     ) -> Result<Self, ProtocolError> {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         let (handle, source) = checked_release(&state, inspection)?;
-        let reservation = Reservation::closing(host, &mut state, &inspection.proof.session)?;
+        // Rereading a long transcript to release its reader takes a while, and
+        // is no reason to refuse a start of the conversation meanwhile.
+        let reservation = if handle.is_read_only_history() {
+            Reservation::reading(host, &mut state, &inspection.proof.session)?
+        } else {
+            Reservation::closing(host, &mut state, &inspection.proof.session)?
+        };
         state.chat_releases.insert(inspection.proof.session.id);
         Ok(Self {
             proof: inspection.proof.clone(),

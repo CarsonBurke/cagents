@@ -6,7 +6,9 @@ use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
 use super::{
-    Registry, automation_audit, automation_merges, automation_notifications, steward_queue,
+    Registry, automation_audit, automation_merges, automation_notifications,
+    records::{agent_over_stored, over_stored, read_list, readable, run_over_stored},
+    steward_queue,
 };
 
 mod going_back;
@@ -687,27 +689,28 @@ impl Registry {
             firing.trigger,
             crate::automations::Trigger::StewardQueue { .. }
         );
-        let predecessors = tx
-            .prepare_cached(
-                "SELECT a.record FROM automation_auto_panes p INDEXED BY automation_workspace_panes
-                 CROSS JOIN live_agents a ON a.id=p.agent
-                 WHERE ?3 AND p.hidden=0 AND a.origin=?1
-                   AND a.rowid<(SELECT rowid FROM agents WHERE id=?2)
-                   AND json_extract(a.record,'$.process_end')=a.session_id
-                   AND NOT EXISTS(SELECT 1 FROM agent_policies WHERE agent=a.id AND interactive=1)
-                   AND NOT EXISTS(SELECT 1 FROM agent_launches WHERE agent=a.id)
-                   AND NOT EXISTS(SELECT 1 FROM agent_runs WHERE agent=a.id AND state IN ('accepted','running','waiting'))
-                 ORDER BY a.rowid DESC",
-            )
-            .and_then(|mut query| {
-                query
-                    .query_map(params![origin, agent.id.to_string(), replaces], |row| row.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-            })
-            .map_err(|error| error.to_string())?
-            .iter()
-            .map(|record| decode(record))
-            .collect::<Result<Vec<_>, _>>()?;
+        // The pane of one that can't be read stays where it is.
+        let predecessors: Vec<crate::agent_execution::Agent> = {
+            let mut query = tx
+                .prepare_cached(
+                    "SELECT a.id, a.record FROM automation_auto_panes p INDEXED BY automation_workspace_panes
+                     CROSS JOIN live_agents a ON a.id=p.agent
+                     WHERE ?3 AND p.hidden=0 AND a.origin=?1
+                       AND a.rowid<(SELECT rowid FROM agents WHERE id=?2)
+                       AND json_extract(a.record,'$.process_end')=a.session_id
+                       AND NOT EXISTS(SELECT 1 FROM agent_policies WHERE agent=a.id AND interactive=1)
+                       AND NOT EXISTS(SELECT 1 FROM agent_launches WHERE agent=a.id)
+                       AND NOT EXISTS(SELECT 1 FROM agent_runs WHERE agent=a.id AND state IN ('accepted','running','waiting'))
+                     ORDER BY a.rowid DESC",
+                )
+                .map_err(|error| error.to_string())?;
+            read_list(
+                "agents",
+                &mut query,
+                params![origin, agent.id.to_string(), replaces],
+            )?
+            .collect::<Result<_, _>>()?
+        };
         let published =
             super::views::publish_automation_pane(&tx, &agent, &firing.name, None, &predecessors)?;
         if published.is_some() {
@@ -1049,8 +1052,9 @@ impl Registry {
             automation.updated_ms = now_ms;
             write_firing(&tx, &firing)?;
             write_automation(&tx, &automation)?;
-            history::prune(
+            history::prune_with_cache(
                 &tx,
+                &self.validated_schema_cookie,
                 Some(automation.id),
                 now_ms,
                 crate::automations::HISTORY_RETAINED_ROWS,
@@ -1213,8 +1217,9 @@ impl Registry {
         }
         tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
             .map_err(|e| e.to_string())?;
-        history::prune(
+        history::prune_with_cache(
             &tx,
+            &self.validated_schema_cookie,
             Some(firing.automation),
             now_ms,
             crate::automations::HISTORY_RETAINED_ROWS,
@@ -1222,15 +1227,52 @@ impl Registry {
         tx.commit().map_err(|e| e.to_string())
     }
 
+    /// The firings automations have under way, for the scheduler to go on
+    /// with. It can't with one that it can't read, or whose automation, run or
+    /// agent it can't, which would keep it from the others.
     pub(crate) fn active_automation_firings(&self) -> Result<Vec<Firing>, String> {
-        let mut query = self.db.prepare(&format!("SELECT f.record FROM {HELD} JOIN automation_firings f ON f.id=held.firing ORDER BY f.created_ms,f.id"))
+        use crate::agent_execution::{Agent, Run};
+        let mut query = self
+            .db
+            .prepare(&format!(
+                "SELECT f.id, f.record, a.id, a.record, r.id, r.record, g.id, g.record
+                 FROM {HELD} JOIN automation_firings f ON f.id=held.firing
+                 JOIN automations a ON a.id=held.automation
+                 LEFT JOIN agent_runs r ON r.id=f.run_id LEFT JOIN agents g ON g.id=r.agent
+                 ORDER BY f.created_ms,f.id"
+            ))
             .map_err(|error| error.to_string())?;
+        let saved =
+            |row: &rusqlite::Row<'_>, at: usize| -> rusqlite::Result<Option<(String, String)>> {
+                let id: Option<String> = row.get(at)?;
+                Ok(id.zip(row.get(at + 1)?))
+            };
         let rows = query
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(|error| error.to_string())?
-            .collect::<rusqlite::Result<Vec<_>>>()
+            .query_map([], |row| {
+                Ok((
+                    saved(row, 0)?,
+                    saved(row, 2)?,
+                    saved(row, 4)?,
+                    saved(row, 6)?,
+                ))
+            })
             .map_err(|error| error.to_string())?;
-        rows.into_iter().map(|record| decode(&record)).collect()
+        let mut firings = Vec::new();
+        for row in rows {
+            let (firing, automation, run, agent) = row.map_err(|error| error.to_string())?;
+            let firing = firing.and_then(|(id, record)| {
+                readable("automation_firings", &id, decode::<Firing>(&record))
+            });
+            let known = automation.is_none_or(|(id, record)| {
+                readable("automations", &id, decode::<Automation>(&record)).is_some()
+            }) && run.is_none_or(|(id, record)| {
+                readable("agent_runs", &id, decode::<Run>(&record)).is_some()
+            }) && agent.is_none_or(|(id, record)| {
+                readable("agents", &id, decode::<Agent>(&record)).is_some()
+            });
+            firings.extend(firing.filter(|_| known));
+        }
+        Ok(firings)
     }
 
     /// Target directories of automations with a firing in progress, including
@@ -1290,30 +1332,33 @@ impl Registry {
     /// Precheck-only ownership has no hosted session in ordinary update
     /// inventory. Include uncertain cleanup until its exact receipt releases
     /// the active slot. Caller queries outside HostState under the update gate.
+    /// Nothing here ends one that can't be read, which an update may let end.
     pub(crate) fn automation_update_blockers(&self) -> Result<Vec<String>, String> {
         let limit = crate::automations::MAX_CONCURRENT_PRECHECKS;
         let mut query = self.db.prepare(
             &format!(
-                "SELECT f.record FROM automations a JOIN automation_firings f ON f.id = a.active_firing
+                "SELECT f.record, f.id FROM automations a JOIN automation_firings f ON f.id = a.active_firing
                  WHERE {HOLDS_PRECHECK} ORDER BY f.created_ms, f.id LIMIT ?1"
             ),
         ).map_err(|error| error.to_string())?;
         let records = query
-            .query_map([limit as u64 + 1], |row| row.get::<_, String>(0))
+            .query_map([limit as u64 + 1], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
             .map_err(|error| error.to_string())?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|error| error.to_string())?;
-        let mut blockers = records
+        let mut blockers: Vec<_> = records
             .iter()
             .take(limit)
-            .map(|record| {
-                let firing: Firing = decode(record)?;
-                Ok(format!(
+            .filter_map(|(record, id)| {
+                let firing: Firing = readable("automation_firings", id, decode(record))?;
+                Some(format!(
                     "Automation ‘{}’ ({}) has a precheck or cleanup still pending",
                     firing.name, firing.id
                 ))
             })
-            .collect::<Result<Vec<_>, String>>()?;
+            .collect();
         if records.len() > limit {
             blockers.push("Additional automation prechecks must settle before updating".into());
         }
@@ -1550,8 +1595,9 @@ impl Registry {
                 Some(firing.id),
             )?;
         }
-        history::prune(
+        history::prune_with_cache(
             &tx,
+            &self.validated_schema_cookie,
             Some(automation.id),
             now_ms,
             crate::automations::HISTORY_RETAINED_ROWS,
@@ -1628,7 +1674,7 @@ impl Registry {
         run.result.bound();
         tx.execute(
             "UPDATE agent_runs SET record=?2 WHERE id=?1",
-            params![run.id.to_string(), encode(&run)?],
+            params![run.id.to_string(), run_over_stored(&tx, &run)?],
         )
         .map_err(|error| error.to_string())?;
         // With the reply, or a release tried again would add it once more.
@@ -1748,6 +1794,7 @@ impl Registry {
     /// Acceptance alone is not permission to launch after a schedule changed.
     pub(super) fn automation_dispatch_allowed_in(
         tx: &Transaction<'_>,
+        cookie_cache: &super::schema::CookieCache,
         accepted: &crate::agent_execution::Accepted,
         current_agent: &crate::agent_execution::Agent,
         now_ms: u64,
@@ -1801,8 +1848,10 @@ impl Registry {
             }
             run.result.diagnostic = Some(diagnostic.into());
             tx.execute(
-                "UPDATE agent_runs SET state='cancelled',revision=?2,record=?3 WHERE id=?1",
-                params![run.id.to_string(), run.revision, encode(&run)?],
+                "UPDATE agent_runs SET state='cancelled',revision=?2,record=?3,
+                     request=CASE WHEN json_valid(request) THEN json_remove(request,'$.pre_launch_claim') ELSE request END
+                 WHERE id=?1",
+                params![run.id.to_string(), run.revision, run_over_stored(tx, &run)?],
             )
             .map_err(|error| error.to_string())?;
             super::automation_attention::stage(tx, &run)?;
@@ -1811,7 +1860,7 @@ impl Registry {
                 agent.closed = true;
                 tx.execute(
                     "UPDATE agents SET closed=1,record=?2 WHERE id=?1",
-                    params![agent.id.to_string(), encode(&agent)?],
+                    params![agent.id.to_string(), agent_over_stored(tx, &agent)?],
                 )
                 .map_err(|error| error.to_string())?;
                 if automation.reuse_agent == Some(agent.id) {
@@ -1838,8 +1887,9 @@ impl Registry {
             write_automation(tx, &automation)?;
             tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
                 .map_err(|error| error.to_string())?;
-            history::prune(
+            history::prune_with_cache(
                 tx,
+                cookie_cache,
                 Some(firing.automation),
                 now_ms,
                 crate::automations::HISTORY_RETAINED_ROWS,
@@ -1850,7 +1900,8 @@ impl Registry {
     }
 
     /// Read only definitions whose persisted deadline is due. The scheduler
-    /// sleeps until the earliest deadline and uses bounded batches on wake.
+    /// sleeps until the earliest deadline and uses bounded batches on wake,
+    /// in which one that can't be read takes no place.
     pub(crate) fn due_automations(
         &self,
         now_ms: u64,
@@ -1859,38 +1910,49 @@ impl Registry {
         let mut query = self
             .db
             .prepare(&format!(
-                "SELECT a.record FROM automations a
+                "SELECT a.id, a.record FROM automations a
                  WHERE a.deleted_ms IS NULL AND a.enabled=1 AND a.next_due_ms<=?1
                    AND NOT {}
-                 ORDER BY a.next_due_ms,a.id LIMIT ?2",
+                 ORDER BY a.next_due_ms,a.id",
                 awaits_precheck_slot()
             ))
             .map_err(|error| error.to_string())?;
-        let records = query
-            .query_map(params![now_ms, limit.clamp(1, MAX_HISTORY_PAGE)], |row| {
-                row.get::<_, String>(0)
-            })
-            .map_err(|error| error.to_string())?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|error| error.to_string())?;
-        records.into_iter().map(|record| decode(&record)).collect()
+        read_list("automations", &mut query, [now_ms])?
+            .take(limit.clamp(1, MAX_HISTORY_PAGE))
+            .collect()
     }
 
     /// When the next automation is due. One that is, but waits for a precheck
-    /// to end, is looked at again in a second.
+    /// to end, is looked at again in a second. One that can't be read never
+    /// starts here, so it would always be the next.
     pub(crate) fn next_automation_deadline(&self, now_ms: u64) -> Result<Option<u64>, String> {
-        self.db
-            .query_row(
-                &format!(
-                    "SELECT min(CASE WHEN a.next_due_ms<=?1 AND {}
-                                     THEN ?1+1000 ELSE a.next_due_ms END)
-                     FROM automations a WHERE a.deleted_ms IS NULL AND a.enabled=1",
-                    awaits_precheck_slot()
-                ),
-                [now_ms],
-                |row| row.get(0),
-            )
-            .map_err(|error| error.to_string())
+        let mut query = self
+            .db
+            .prepare(&format!(
+                "SELECT CASE WHEN a.next_due_ms<=?1 AND {}
+                             THEN ?1+1000 ELSE a.next_due_ms END AS due, a.id, a.record
+                 FROM automations a
+                 WHERE a.deleted_ms IS NULL AND a.enabled=1 AND a.next_due_ms IS NOT NULL
+                 ORDER BY due",
+                awaits_precheck_slot()
+            ))
+            .map_err(|error| error.to_string())?;
+        let rows = query
+            .query_map([now_ms], |row| {
+                Ok((
+                    row.get::<_, u64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        for row in rows {
+            let (due, id, record) = row.map_err(|error| error.to_string())?;
+            if readable("automations", &id, decode::<Automation>(&record)).is_some() {
+                return Ok(Some(due));
+            }
+        }
+        Ok(None)
     }
 
     /// The idle agents automations keep for their next run that have now
@@ -2091,8 +2153,9 @@ impl Registry {
         )?;
         tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
             .map_err(|error| error.to_string())?;
-        history::prune(
+        history::prune_with_cache(
             &tx,
+            &self.validated_schema_cookie,
             Some(id),
             now_ms,
             crate::automations::HISTORY_RETAINED_ROWS,
@@ -2187,8 +2250,9 @@ impl Registry {
         automation.next = Some(next);
         automation.updated_ms = now_ms;
         write_automation(&tx, &automation)?;
-        history::prune(
+        history::prune_with_cache(
             &tx,
+            &self.validated_schema_cookie,
             Some(id),
             now_ms,
             crate::automations::HISTORY_RETAINED_ROWS,
@@ -2341,22 +2405,31 @@ impl Registry {
         after: Option<Uuid>,
         limit: usize,
     ) -> Result<Vec<Summary>, String> {
-        let mut query = self.db.prepare("SELECT summary FROM automations WHERE deleted_ms IS NULL AND (?1 IS NULL OR id > ?1) ORDER BY id LIMIT ?2")
+        let mut query = self.db.prepare("SELECT id, summary FROM automations WHERE deleted_ms IS NULL AND (?1 IS NULL OR id > ?1) ORDER BY id")
             .map_err(|error| error.to_string())?;
-        let records = query
-            .query_map(
-                params![
-                    after.map(|id| id.to_string()),
-                    limit.clamp(1, MAX_HISTORY_PAGE)
-                ],
-                |row| row.get::<_, String>(0),
-            )
+        self.listed(&mut query, [after.map(|id| id.to_string())], limit)
+    }
+
+    /// The first `limit` of the summaries `query` selects, each after its ID,
+    /// without those that can't be read.
+    fn listed(
+        &self,
+        query: &mut rusqlite::Statement<'_>,
+        params: impl rusqlite::Params,
+        limit: usize,
+    ) -> Result<Vec<Summary>, String> {
+        query
+            .query_map(params, |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
             .map_err(|error| error.to_string())?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|error| error.to_string())?;
-        records
-            .into_iter()
-            .map(|record| self.listed(&record))
+            .filter_map(|row| match row {
+                Ok((id, summary)) => {
+                    readable("automations", &id, self.listed_summary(&summary)).map(Ok)
+                }
+                Err(error) => Some(Err(error.to_string())),
+            })
+            .take(limit.clamp(1, MAX_HISTORY_PAGE))
             .collect()
     }
 
@@ -2375,7 +2448,7 @@ impl Registry {
     }
 
     /// As [`summary_now`](Self::summary_now), with why the system paused it.
-    fn listed(&self, record: &str) -> Result<Summary, String> {
+    fn listed_summary(&self, record: &str) -> Result<Summary, String> {
         let mut summary = self.summary_now(record)?;
         if !summary.enabled {
             summary.paused_because = self.why_paused(
@@ -2396,43 +2469,33 @@ impl Registry {
         let mut query = self
             .db
             .prepare(
-                "SELECT summary FROM automations WHERE deleted_ms IS NULL
-            AND repository=?1 AND (?2 IS NULL OR id>?2) ORDER BY id LIMIT ?3",
+                "SELECT id, summary FROM automations WHERE deleted_ms IS NULL
+            AND repository=?1 AND (?2 IS NULL OR id>?2) ORDER BY id",
             )
             .map_err(|error| error.to_string())?;
-        let rows = query
-            .query_map(
-                params![
-                    super::repository_key(repository)?,
-                    after.map(|id| id.to_string()),
-                    limit.clamp(1, MAX_HISTORY_PAGE)
-                ],
-                |row| row.get::<_, String>(0),
-            )
-            .map_err(|error| error.to_string())?;
-        rows.map(|row| self.listed(&row.map_err(|error| error.to_string())?))
-            .collect()
+        self.listed(
+            &mut query,
+            params![
+                super::repository_key(repository)?,
+                after.map(|id| id.to_string())
+            ],
+            limit,
+        )
     }
 
     /// The automations answering prompts in every project whose own project
     /// is closed, to be moved to an open one.
     pub(crate) fn stranded_automations(&self) -> Result<Vec<Automation>, String> {
-        self.db
+        let mut query = self
+            .db
             .prepare_cached(
-                "SELECT record FROM automations
+                "SELECT id, record FROM automations
                  WHERE deleted_ms IS NULL
                    AND COALESCE(json_extract(record, '$.definition.permission_prompt.scope'), json_extract(record, '$.definition.pull_request_merged.scope'), json_extract(record, '$.definition.steward_queue.scope')) = 'everywhere'
                    AND repository NOT IN (SELECT repository FROM projects)",
             )
-            .and_then(|mut statement| {
-                statement
-                    .query_map([], |row| row.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-            })
-            .map_err(|error| error.to_string())?
-            .iter()
-            .map(|record| decode(record))
-            .collect()
+            .map_err(|error| error.to_string())?;
+        read_list("automations", &mut query, [])?.collect()
     }
 
     /// Moves an automation answering prompts in every project, whose own
@@ -2659,7 +2722,15 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let automation = set_enabled_in(&tx, id, expected_revision, enabled, next, now_ms)?;
+        let automation = set_enabled_in(
+            &tx,
+            &self.validated_schema_cookie,
+            id,
+            expected_revision,
+            enabled,
+            next,
+            now_ms,
+        )?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(automation)
     }
@@ -2700,8 +2771,9 @@ impl Registry {
             params![id.to_string(), now_ms],
         )
         .map_err(|error| error.to_string())?;
-        history::prune(
+        history::prune_with_cache(
             &tx,
+            &self.validated_schema_cookie,
             Some(automation.id),
             now_ms,
             crate::automations::HISTORY_RETAINED_ROWS,
@@ -2763,12 +2835,12 @@ impl Registry {
         let mut query = self
             .db
             .prepare(if id.is_some() {
-                "SELECT f.record,json_extract(r.definition,'$.name') FROM automation_firings f JOIN automation_revisions r ON r.automation=f.automation AND r.revision=f.revision WHERE f.automation=?1
+                "SELECT f.record,json_extract(r.definition,'$.name'),f.created_ms,f.id FROM automation_firings f JOIN automation_revisions r ON r.automation=f.automation AND r.revision=f.revision WHERE f.automation=?1
             AND (?2 IS NULL OR f.created_ms < ?2 OR (f.created_ms = ?2 AND f.id < ?3))
             AND (?5 IS NULL OR json_extract(r.definition,'$.agent.target.repository')=?5)
             ORDER BY f.created_ms DESC,f.id DESC LIMIT ?4"
             } else {
-                "SELECT f.record,json_extract(r.definition,'$.name') FROM automation_firings f JOIN automation_revisions r ON r.automation=f.automation AND r.revision=f.revision WHERE ?1 IS NULL
+                "SELECT f.record,json_extract(r.definition,'$.name'),f.created_ms,f.id FROM automation_firings f JOIN automation_revisions r ON r.automation=f.automation AND r.revision=f.revision WHERE ?1 IS NULL
             AND (?2 IS NULL OR f.created_ms < ?2 OR (f.created_ms = ?2 AND f.id < ?3))
             AND ?5 IS NULL
             ORDER BY f.created_ms DESC,f.id DESC LIMIT ?4"
@@ -2783,35 +2855,38 @@ impl Registry {
                     limit + 1,
                     repository
                 ],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, u64>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
             )
             .map_err(|error| error.to_string())?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|error| error.to_string())?;
-        let mut firings = records
-            .into_iter()
-            .map(|(record, name)| {
-                decode::<Firing>(&record).map(|mut firing| {
-                    if firing.name.is_empty() {
-                        firing.name = name;
-                    }
-                    firing
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let more = firings.len() > limit;
-        firings.truncate(limit);
-        for firing in &mut firings {
-            firing.said = run_said(&self.db, firing)?;
+        // The next page goes on after the last row here, read or not.
+        let next = match records.get(limit).and(records.get(limit - 1)) {
+            Some((_, _, created_ms, id)) => Some(HistoryCursor {
+                created_ms: *created_ms,
+                id: id.parse().map_err(|_| "Invalid stored firing ID")?,
+            }),
+            None => None,
+        };
+        let mut firings = Vec::new();
+        for (record, name, _, id) in records.into_iter().take(limit) {
+            let firing = readable("automation_firings", &id, decode::<Firing>(&record));
+            let Some(mut firing) = firing else {
+                continue;
+            };
+            if firing.name.is_empty() {
+                firing.name = name;
+            }
+            firing.said = run_said(&self.db, &firing)?;
+            firings.push(firing);
         }
-        let next = more
-            .then(|| {
-                firings.last().map(|last| HistoryCursor {
-                    created_ms: last.created_ms,
-                    id: last.id,
-                })
-            })
-            .flatten();
         Ok(HistoryPage { firings, next })
     }
 }
@@ -2890,6 +2965,7 @@ pub(super) fn create_requested_automation_in(
 /// and the scheduled variant do once the person has confirmed.
 pub(super) fn set_enabled_in(
     tx: &Transaction<'_>,
+    cookie_cache: &super::schema::CookieCache,
     id: Uuid,
     expected_revision: u64,
     enabled: bool,
@@ -2945,8 +3021,9 @@ pub(super) fn set_enabled_in(
         },
         None,
     )?;
-    history::prune(
+    history::prune_with_cache(
         tx,
+        cookie_cache,
         Some(automation.id),
         now_ms,
         crate::automations::HISTORY_RETAINED_ROWS,
@@ -3051,8 +3128,14 @@ fn write_automation(tx: &Connection, automation: &Automation) -> Result<(), Stri
 fn write_automation_alone(tx: &Connection, automation: &Automation) -> Result<(), String> {
     let last_state = last_state(tx, automation)?;
     require_one_builtin(tx, automation)?;
+    let record = over_stored(
+        tx,
+        "SELECT record FROM automations WHERE id=?1",
+        automation.id,
+        automation,
+    )?;
     tx.execute("UPDATE automations SET revision=?2,record=?3,summary=?4,enabled=?5,next_due_ms=?6,updated_ms=?7,active_firing=?8,repository=?9,builtin=?10 WHERE id=?1 AND deleted_ms IS NULL",
-        params![automation.id.to_string(), automation.revision, encode(automation)?, encode(&automation.summary(last_state))?, automation.enabled, automation.next.as_ref().map(|next| next.due_ms), automation.updated_ms, automation.active_firing.map(|id| id.to_string()), super::repository_key(&automation.definition.agent.target.repository)?, builtin_key(automation)])
+        params![automation.id.to_string(), automation.revision, record, encode(&automation.summary(last_state))?, automation.enabled, automation.next.as_ref().map(|next| next.due_ms), automation.updated_ms, automation.active_firing.map(|id| id.to_string()), super::repository_key(&automation.definition.agent.target.repository)?, builtin_key(automation)])
         .map_err(|error| error.to_string())?;
     Ok(())
 }
@@ -3062,21 +3145,18 @@ fn write_automation_alone(tx: &Connection, automation: &Automation) -> Result<()
 /// one that is over and only has its chat to close.
 fn told_of(db: &Connection, automation: &Automation) -> Result<Option<Firing>, String> {
     let held = encode(&automation.held().collect::<Vec<_>>())?;
-    let records: Vec<String> = db
+    let mut query = db
         .prepare_cached(
-            "SELECT record FROM automation_firings
+            "SELECT id, record FROM automation_firings
              WHERE id IN (SELECT value FROM json_each(?1)) AND automation=?2",
         )
-        .and_then(|mut query| {
-            query
-                .query_map([held, automation.id.to_string()], |row| row.get(0))?
-                .collect()
-        })
         .map_err(|error| error.to_string())?;
-    let held: Vec<Firing> = records
-        .iter()
-        .map(|record| decode(record))
-        .collect::<Result<_, _>>()?;
+    let held: Vec<Firing> = read_list(
+        "automation_firings",
+        &mut query,
+        [held, automation.id.to_string()],
+    )?
+    .collect::<Result<_, _>>()?;
     Ok(held.into_iter().max_by_key(|firing| {
         (
             firing.state == FiringState::Waiting,
@@ -3100,19 +3180,21 @@ fn last_state(tx: &Connection, automation: &Automation) -> Result<Option<FiringS
         // Only the times skipped for a run are left once that is pruned.
         "1",
     ] {
-        let record: Option<String> = tx
+        let mut query = tx
             .prepare_cached(&format!(
-                "SELECT record FROM automation_firings WHERE automation=?1 AND {which}
-                 ORDER BY created_ms DESC,id DESC LIMIT 1"
+                "SELECT id, record FROM automation_firings WHERE automation=?1 AND {which}
+                 ORDER BY created_ms DESC,id DESC"
             ))
-            .and_then(|mut query| {
-                query
-                    .query_row([automation.id.to_string()], |row| row.get(0))
-                    .optional()
-            })
             .map_err(|error| error.to_string())?;
-        if let Some(record) = record {
-            return decode::<Firing>(&record).map(|firing| Some(firing.state));
+        let newest: Option<Firing> = read_list(
+            "automation_firings",
+            &mut query,
+            [automation.id.to_string()],
+        )?
+        .next()
+        .transpose()?;
+        if let Some(newest) = newest {
+            return Ok(Some(newest.state));
         }
     }
     Ok(None)
@@ -3619,8 +3701,9 @@ impl Registry {
                 )?;
             }
         }
-        history::prune(
+        history::prune_with_cache(
             &tx,
+            &self.validated_schema_cookie,
             Some(id),
             now_ms,
             crate::automations::HISTORY_RETAINED_ROWS,
@@ -3690,8 +3773,9 @@ impl Registry {
             // The exact cleanup receipt settles only this precheck's stale
             // pending attention, never a newer pause or another firing.
             automation_notifications::suppress_precheck(&tx, automation.id, firing.id)?;
-            history::prune(
+            history::prune_with_cache(
                 &tx,
+                &self.validated_schema_cookie,
                 Some(automation.id),
                 now_ms,
                 crate::automations::HISTORY_RETAINED_ROWS,
@@ -3762,8 +3846,9 @@ impl Registry {
                 )?;
             }
         }
-        history::prune(
+        history::prune_with_cache(
             &tx,
+            &self.validated_schema_cookie,
             Some(automation.id),
             now_ms,
             crate::automations::HISTORY_RETAINED_ROWS,
@@ -3866,8 +3951,9 @@ impl Registry {
         automation.updated_ms = now_ms;
         write_firing(&tx, &firing)?;
         write_automation(&tx, &automation)?;
-        history::prune(
+        history::prune_with_cache(
             &tx,
+            &self.validated_schema_cookie,
             Some(automation.id),
             now_ms,
             crate::automations::HISTORY_RETAINED_ROWS,
@@ -3984,7 +4070,7 @@ fn still_current(automation: &Automation, firing: &Firing) -> bool {
 
 fn slot_wait_diagnostic(refusal: &crate::agent_execution::concurrency::LimitReached) -> String {
     format!(
-        "Waiting for an agent slot: {} of the {} agent runs allowed at once are active or unconfirmed. This run starts once one finishes or its agent is closed; an interrupted run keeps its slot until its agent is closed.",
+        "Waiting for an agent slot: {} of the {} agent runs allowed at once are active or unconfirmed. This run starts once one finishes or its agent is closed; an interrupted run whose process may still be running keeps its slot until its agent is closed.",
         refusal.running, refusal.limit
     )
 }
@@ -4325,8 +4411,10 @@ fn fail_unsent_run(
     }
     run.result.diagnostic = Some(diagnostic.to_owned());
     tx.execute(
-        "UPDATE agent_runs SET state='failed',revision=?2,record=?3 WHERE id=?1",
-        params![run_id.to_string(), run.revision, encode(&run)?],
+        "UPDATE agent_runs SET state='failed',revision=?2,record=?3,
+             request=CASE WHEN json_valid(request) THEN json_remove(request,'$.pre_launch_claim') ELSE request END
+         WHERE id=?1",
+        params![run_id.to_string(), run.revision, run_over_stored(tx, &run)?],
     )
     .map_err(|e| e.to_string())?;
     super::automation_attention::stage(tx, &run)?;
@@ -4342,7 +4430,7 @@ fn fail_unsent_run(
         agent.closed = true;
         tx.execute(
             "UPDATE agents SET closed=1,record=?2 WHERE id=?1",
-            params![agent.id.to_string(), encode(&agent)?],
+            params![agent.id.to_string(), agent_over_stored(tx, &agent)?],
         )
         .map_err(|e| e.to_string())?;
         if automation.reuse_agent == Some(agent.id) {
@@ -4524,6 +4612,12 @@ fn insert_firing(
     Ok(())
 }
 fn write_firing(tx: &Transaction<'_>, firing: &Firing) -> Result<(), String> {
+    let record = over_stored(
+        tx,
+        "SELECT json_remove(record, '$.workspace_transcript') FROM automation_firings WHERE id=?1",
+        firing.id,
+        firing,
+    )?;
     tx.execute(
         "UPDATE automation_firings SET record=
             CASE WHEN json_type(record, '$.workspace_transcript')='object'
@@ -4532,7 +4626,7 @@ fn write_firing(tx: &Transaction<'_>, firing: &Firing) -> Result<(), String> {
             state=?3,run_id=?4 WHERE id=?1",
         params![
             firing.id.to_string(),
-            encode(firing)?,
+            record,
             encode(&firing.state)?,
             firing.run.map(|id| id.to_string())
         ],

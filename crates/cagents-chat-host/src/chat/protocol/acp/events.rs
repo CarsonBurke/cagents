@@ -38,6 +38,18 @@ impl Acp {
                 match outcome {
                     Ok(result) => self.setting_applied(&setting, setter, result, step),
                     Err(error) => {
+                        if let Setting::Mode(mode) = &setting
+                            && self.stage == Stage::Ready
+                            && !self.activity.is_busy()
+                            && !self
+                                .settings
+                                .iter()
+                                .any(|later| matches!(later, Setting::Mode(_)))
+                            && crate::chat::protocol::refuses_for_good(error)
+                        {
+                            let mode = self.shown_mode(mode);
+                            step.events.push(Event::PermissionModeRefused(mode));
+                        }
                         let (what, value) = setting.choice();
                         let message =
                             if (self.profile.sign_in_required)(error) || no_allowance(error) {

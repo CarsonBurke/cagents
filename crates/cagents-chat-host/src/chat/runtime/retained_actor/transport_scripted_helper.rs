@@ -26,6 +26,9 @@ pub struct Script {
     /// How often the agent became free for a message.
     pub prompts: u64,
     pub failure: Option<String>,
+    pub finished_at: Option<u64>,
+    pub prompt_cache: chat::prompt_cache::Activity,
+    pub latest: chat::latest::Latest,
     /// What goes on for the agent while it does nothing itself.
     pub background: Option<crate::agent::background::Background>,
     pub background_commands: Vec<String>,
@@ -37,6 +40,12 @@ pub struct Script {
     /// What a helper that records it says of that end, from when it begins
     /// to take the provider down.
     pub worked_at_exit: Option<bool>,
+    /// What its provider process was started to keep to beyond its mode.
+    pub delegation_restrictions: Vec<Restriction>,
+    /// The helper is of a version that says nothing of them.
+    pub predates_restrictions: bool,
+    /// The conversation it gives a reader; none while there is nothing new.
+    pub snapshot: Option<Snapshot>,
     /// Unacknowledged outcomes, in sequence order.
     pub outbox: Vec<OutboxEntry>,
     pub outbox_ack: u64,
@@ -180,6 +189,7 @@ fn held_reply<T>(pending: PendingReply<T>) -> Result<T, String> {
 fn answer(template: &Resident, script: &mut Script, request: Invocation) -> Result<Value, String> {
     match request.method.as_str() {
         "presentation_codec" => Ok(json!(true)),
+        "own_window_codec" => Err(super::UNKNOWN_METHOD.into()),
         "state" => {
             let mut resident = template.clone();
             resident.changed = script.changed;
@@ -199,6 +209,15 @@ fn answer(template: &Resident, script: &mut Script, request: Invocation) -> Resu
             if script.failure.is_some() {
                 resident.failure.clone_from(&script.failure);
             }
+            if script.finished_at.is_some() {
+                resident.finished_at = script.finished_at;
+            }
+            if script.prompt_cache != chat::prompt_cache::Activity::default() {
+                resident.prompt_cache = script.prompt_cache.clone();
+            }
+            if !script.latest.is_empty() {
+                resident.latest = Arc::new(script.latest.clone());
+            }
             resident.background = script.background.clone();
             resident.background_commands = script.background_commands.clone();
             resident.worked_at_exit = script.worked_at_exit;
@@ -215,6 +234,8 @@ fn answer(template: &Resident, script: &mut Script, request: Invocation) -> Resu
                 resident.close.completed = true;
                 resident.close.owns_work = false;
             }
+            resident.delegation_restrictions =
+                (!script.predates_restrictions).then(|| script.delegation_restrictions.clone());
             resident.outbox_ack = script.outbox_ack;
             resident.attention_turn = script.attention_turn;
             resident.outbox_latest = script
@@ -223,6 +244,7 @@ fn answer(template: &Resident, script: &mut Script, request: Invocation) -> Resu
                 .map_or(script.outbox_ack, |entry| entry.sequence);
             Ok(serde_json::to_value(Some(resident)).unwrap())
         }
+        "snapshot" => Ok(serde_json::to_value(&script.snapshot).unwrap()),
         "recognize_sources" | "preserve" => Ok(Value::Null),
         "outbox_unacked" => Ok(serde_json::to_value(&script.outbox).unwrap()),
         "ack_outbox" => {

@@ -90,7 +90,7 @@ pub(super) fn settle_lost_execution_after_startup(
 /// retained Claude actor's claim is its issued descriptor, which may predate
 /// the conversation its resident confirmed; its evidence is its own roster.
 pub(super) fn claimed_for_close(state: &HostState, session: &Session) -> bool {
-    state.chat_spawning.get(&session.id).is_some_and(|claim| {
+    state.chat_spawning.owner(&session.id).is_some_and(|claim| {
         session.launch.provider != Provider::Codex
             || same_conversation(&claim.launch, &session.launch)
             || session.launch.session_id.is_none()

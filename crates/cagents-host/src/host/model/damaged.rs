@@ -37,11 +37,12 @@ pub(super) fn repair(path: &Path) -> Result<bool, String> {
     };
     // Brings a registry of an earlier version up to this one's, and refuses
     // one whose layout isn't what its version says.
-    let mut db = super::schema::open(&replacement)?;
+    let (mut db, _) = super::schema::open(&replacement)?;
     let now_ms = crate::chat::now_ms().unwrap_or(0);
     let loss = match &lost {
-        // Nobody has to know of an index made anew.
-        Some(lost) if lost.is_empty() => None,
+        // Nobody has to know of an index made anew, nor that it isn't known
+        // which build opened the registry last.
+        Some(lost) if lost.iter().all(|table| table == "last_opened") => None,
         Some(lost) => {
             tracing::error!(tables = ?lost, "rows of the workspace registry could not be read");
             Some(settle(&mut db, lost, now_ms)?)
@@ -83,7 +84,12 @@ fn settle(db: &mut Connection, lost: &[String], now_ms: u64) -> Result<Loss, Str
             || table.starts_with("mailbox")
             || matches!(
                 table,
-                "messages" | "chat_limit_waits" | "chat_owed_modes" | "chat_accounts_left"
+                "messages"
+                    | "chat_limit_waits"
+                    | "chat_owed_modes"
+                    | "chat_accounts_left"
+                    // A run that waited for a later version would start.
+                    | "holds"
             )
     });
     if work || automations {
@@ -132,7 +138,8 @@ fn end_runs(tx: &Transaction<'_>, now_ms: u64) -> rusqlite::Result<()> {
     tx.execute(
         "UPDATE agent_runs SET state = 'interrupted', revision = revision + 1,
              record = json_set(record, '$.state', 'Interrupted', '$.revision', revision + 1,
-                 '$.finished_ms', ?1, '$.result.diagnostic', ?2)
+                 '$.finished_ms', ?1, '$.result.diagnostic', ?2),
+             request = CASE WHEN json_valid(request) THEN json_remove(request, '$.pre_launch_claim') ELSE request END
          WHERE state IN ('accepted', 'running', 'waiting')",
         (now_ms, ENDED),
     )?;

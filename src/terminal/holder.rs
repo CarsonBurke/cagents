@@ -1,24 +1,30 @@
 //! Discovery evidence for terminal holders. Only process identities go to disk;
 //! recipes and transient execution settings stay in the holder's memory.
 
+#[cfg(any(feature = "host", test, feature = "test-support"))]
 use serde::{Deserialize, Serialize};
 
 pub mod cleanup;
 
 pub use crate::daemon::holder_registry::{Process, Record};
+#[cfg(any(feature = "host", test, feature = "test-support"))]
 use crate::model::{BootId, TerminalId, TerminalSession};
 
+#[cfg(feature = "host")]
 pub fn directory() -> Result<std::path::PathBuf, String> {
     crate::daemon::holder_registry::directory(crate::daemon::holder_registry::Kind::Terminal)
 }
 
 pub use crate::daemon::holder_registry::socket;
+#[cfg(feature = "host")]
+pub use crate::daemon::holder_registry::{execution_record, typed};
 
+#[cfg(feature = "host")]
 pub fn evidence(socket: &std::path::Path) -> Result<Option<Record>, String> {
     crate::daemon::holder_registry::evidence(socket, crate::daemon::holder_registry::Kind::Terminal)
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(feature = "host", any(test, feature = "test-support")))]
 pub fn discover(directory: &std::path::Path, boot: &BootId) -> Result<Vec<Record>, String> {
     crate::daemon::holder_registry::discover(
         directory,
@@ -27,6 +33,7 @@ pub fn discover(directory: &std::path::Path, boot: &BootId) -> Result<Vec<Record
     )
 }
 
+#[cfg(any(feature = "host", test, feature = "test-support"))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Recovery {
     pub source: TerminalSession,
@@ -42,12 +49,14 @@ pub struct Recovery {
     pub archived_history: Option<crate::upgrade::handoff::TerminalHistory>,
 }
 
+#[cfg(any(feature = "host", test, feature = "test-support"))]
 impl Recovery {
+    #[cfg(feature = "host")]
     pub fn compact_history(mut self) -> Result<Self, String> {
         if self.archived_history.is_none() && self.previous_sources.len() > 1 {
             let store = crate::upgrade::handoff::Store::discover()?;
             let archived =
-                store.archive_terminal_history(&self.previous_sources, &self.relaunches)?;
+                store.archive_holder_history(&self.previous_sources, &self.relaunches)?;
             let immediate = self.previous_sources.pop().expect("checked history length");
             self.previous_sources.clear();
             self.previous_sources.push(immediate);
@@ -57,6 +66,7 @@ impl Recovery {
         Ok(self)
     }
 
+    #[cfg(feature = "host")]
     pub fn transfer_history_from(mut self, current: &Self) -> Result<Self, String> {
         let Some(prior) = &current.archived_history else {
             return self.compact_history();
@@ -80,11 +90,20 @@ impl Recovery {
         Ok(self)
     }
 
+    #[cfg(feature = "host")]
     pub fn preserves_history(&self, current: &Self) -> Result<bool, String> {
         if let (Some(reference), Some(prior)) = (&self.archived_history, &current.archived_history)
         {
-            if self.source == current.source {
-                return Ok(reference == prior && self.previous_sources == current.previous_sources);
+            let unchanged = reference == prior
+                && self.source.same_ownership(&current.source)
+                && self.previous_sources.len() == current.previous_sources.len()
+                && self
+                    .previous_sources
+                    .iter()
+                    .zip(&current.previous_sources)
+                    .all(|(next, known)| next.same_ownership(known));
+            if unchanged || self.source == current.source {
+                return Ok(unchanged);
             }
             let store = crate::upgrade::handoff::Store::observe_existing()?
                 .ok_or("The terminal holder lineage store is missing")?;
@@ -92,19 +111,22 @@ impl Recovery {
                 .previous_sources
                 .last()
                 .ok_or("The terminal holder lineage is missing its immediate source")?;
-            return store.verifies_holder_edge(reference, prior, immediate);
+            return Ok(immediate.same_ownership(&current.source)
+                && store.verifies_holder_edge(reference, prior, immediate)?);
         }
 
         // One migration from a legacy inline holder or an old rollback
         // reader still has the fixed size limit of its original protocol.
         let next = self.clone().with_history()?;
         let current = current.clone().with_history()?;
-        Ok(current
-            .previous_sources
-            .iter()
-            .all(|source| next.previous_sources.contains(source)))
+        Ok(current.previous_sources.iter().all(|known| {
+            next.previous_sources
+                .iter()
+                .any(|source| source.same_ownership(known))
+        }))
     }
 
+    #[cfg(feature = "host")]
     pub fn with_history(mut self) -> Result<Self, String> {
         if let Some(reference) = self.archived_history.take() {
             let store = crate::upgrade::handoff::Store::observe_existing()?
@@ -137,6 +159,7 @@ impl Recovery {
         Ok(self)
     }
 
+    #[cfg(feature = "host")]
     pub fn legacy_history(
         &self,
         record: &Record,
@@ -147,6 +170,7 @@ impl Recovery {
         )
     }
 
+    #[cfg(feature = "host")]
     pub fn bind_legacy_history(&self, record: &Record) -> Result<(), String> {
         crate::upgrade::handoff::Store::discover()?.write_holder_lineage_binding(
             record,

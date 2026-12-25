@@ -7423,8 +7423,9 @@ fn cancellation_notice_retires_only_when_accepted_navigation_leaves_its_run() {
     }
 }
 
+/// A notice or link leaves an edit alone, and has what is being read make way.
 #[test]
-fn lifecycle_activation_preserves_edits_consent_and_foreground_request_ownership() {
+fn opening_an_automation_keeps_an_edit_and_overtakes_a_read() {
     let owner = automation();
     let mut draft = State {
         selected: Some(owner.clone()),
@@ -7432,48 +7433,12 @@ fn lifecycle_activation_preserves_edits_consent_and_foreground_request_ownership
     };
     draft.update(Action::Edit);
     draft.update(Action::Field(Field::Name, "Keep this draft".into()));
-    assert!(!draft.can_open_lifecycle());
+    assert!(!draft.can_open_run());
     assert_eq!(draft.draft.as_ref().unwrap().name, "Keep this draft");
     let mut selecting = State::default();
-    let Some(Effect::Request { sequence, .. }) = selecting.update(Action::Select(owner.id)) else {
-        panic!("foreground selection")
-    };
-    assert!(!selecting.can_open_lifecycle());
-    assert_eq!(selecting.pending.unwrap().0, sequence);
-    let owner_id = owner.id;
-    let Some(Effect::Request { sequence, request }) = selecting.update(Action::Received {
-        sequence,
-        result: std::sync::Arc::new(Ok(Response::Automation(Box::new(owner)))),
-    }) else {
-        panic!("selection must finish its foreground history request");
-    };
-    assert!(matches!(request, Request::History {
-        id: Some(actual), before: None, limit: PAGE,
-    } if actual == owner_id));
-    assert!(!selecting.can_open_lifecycle());
-    assert!(
-        matches!(selecting.pending, Some((actual, Pending::History { append: false })) if actual == sequence)
-    );
-    // The paused owner's cause is read in the background, which a
-    // notice may supersede.
-    assert!(matches!(
-        selecting.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::History(crate::automations::HistoryPage {
-                firings: Vec::new(),
-                next: None,
-            }))),
-        }),
-        Some(Effect::Request {
-            request: Request::Audit {
-                limit: PAUSE_CAUSE_EVENTS,
-                ..
-            },
-            ..
-        })
-    ));
-    assert!(selecting.pending.unwrap().1.background_read());
-    assert!(selecting.can_open_lifecycle());
+    assert!(selecting.update(Action::Select(owner.id)).is_some());
+    assert!(selecting.pending.is_some());
+    assert!(selecting.can_open_run());
     selecting.make_way();
     assert!(selecting.pending.is_none());
 }
@@ -8849,4 +8814,246 @@ fn a_reviewer_that_was_on_is_on_again_once_its_folder_is_confirmed() {
     later.diagnostic = None;
     state.history = vec![later, failed].into();
     assert!(state.folder_press().is_none());
+}
+
+/// Goes on with what `state` is yet to show, as the window does, while the
+/// daemon has `automation`.
+fn go_back(state: &mut State, automation: &Automation) {
+    while let Some((step, left)) = state.take_step() {
+        let request = sent(state.update(step));
+        state.return_to(left);
+        let answered = match request {
+            Some(Request::Show { id }) if id == automation.id => {
+                Response::Automation(Box::new(automation.clone()))
+            }
+            None => continue,
+            Some(request) => panic!("asked for {request:?}"),
+        };
+        assert!(state.take_step().is_none(), "one thing at a time");
+        if answer(state, Ok(answered)).is_some() {
+            answer(state, Err("no runs today".into()));
+        }
+    }
+}
+
+/// The window's next process, which reads what the last one kept.
+fn next_window(written: &State) -> State {
+    let shown = serde_json::to_string(&written.shown()).unwrap();
+    let mut state = State {
+        targets: written.targets.clone(),
+        accounts: written.accounts.clone(),
+        models: written.models.clone(),
+        ..State::default()
+    };
+    state.restore_unsent(written.unsent());
+    state.show_again(serde_json::from_str(&shown).unwrap());
+    state
+}
+
+#[test]
+fn the_form_that_was_open_opens_again_with_what_was_written() {
+    let (mut state, existing) = editing(None, None);
+    state.update(Action::Field(Field::Name, "Morning review".into()));
+    let written = state.draft.as_ref().unwrap().values();
+    // Ended once more before the daemon answered it.
+    let mut state = next_window(&next_window(&state));
+    assert!(
+        state.draft.is_none(),
+        "it copies what it offers as it opens"
+    );
+    go_back(&mut state, &existing);
+    assert!(state.draft.as_ref().unwrap().values() == written);
+    assert_eq!(state.selected.as_ref().unwrap().id, existing.id);
+    assert!(!state.is_returning());
+
+    let mut state = State::default();
+    state.update(Action::New);
+    state.update(Action::Field(Field::Name, "Weekly".into()));
+    let mut state = next_window(&state);
+    go_back(&mut state, &existing);
+    assert_eq!(state.draft.as_ref().unwrap().name, "Weekly");
+}
+
+/// Nobody need be at the window when its process is replaced.
+#[test]
+fn what_shows_again_was_not_opened_by_the_person() {
+    let (state, existing) = editing(None, None);
+    let mut state = next_window(&state);
+    go_back(&mut state, &existing);
+    assert_eq!(state.selected.as_ref().unwrap().id, existing.id);
+    assert_eq!(state.take_opened(), None);
+
+    let mut state = State::default();
+    state.update(Action::AllHistory);
+    let mut state = next_window(&state);
+    let (step, left) = state.take_step().unwrap();
+    assert!(matches!(
+        sent(state.update(step)),
+        Some(Request::History { id: None, .. })
+    ));
+    state.return_to(left);
+    let mut failed = history_firing(60_000, crate::automations::FiringState::Failed);
+    let run = crate::model::RunId::new();
+    failed.run = Some(run);
+    let page = Ok(Response::History(history_page(vec![failed], false)));
+    answer(&mut state, page.clone());
+    assert_eq!(state.history.len(), 1);
+    assert!(state.take_listed_runs().is_empty());
+    assert!(state.take_step().is_none() && !state.is_returning());
+
+    // Listed when the person asks for it.
+    state.update(Action::AllHistory);
+    answer(&mut state, page);
+    assert_eq!(state.take_listed_runs(), [run]);
+}
+
+/// Showing an automation leaves the runs of them all.
+#[test]
+fn the_runs_of_every_automation_show_again_once() {
+    let mut state = State::default();
+    state.show_again(
+        serde_json::from_value(serde_json::json!({
+            "history": true,
+            "automation": Uuid::from_u128(1),
+        }))
+        .unwrap(),
+    );
+    let (step, left) = state.take_step().unwrap();
+    assert!(matches!(step, Action::AllHistory));
+    state.update(step);
+    state.return_to(left);
+    answer(&mut state, Err("no runs today".into()));
+    assert!(state.take_step().is_none() && !state.is_returning());
+}
+
+#[test]
+fn what_the_person_chooses_first_is_shown_instead() {
+    let (state, existing) = editing(None, None);
+    let mut state = next_window(&state);
+    let (step, left) = state.take_step().unwrap();
+    state.update(step);
+    state.return_to(left);
+    state.update(Action::Browse);
+    assert!(!state.is_returning());
+    go_back(&mut state, &existing);
+    assert!(state.draft.is_none() && state.selected.is_none());
+}
+
+#[test]
+fn an_automation_that_is_gone_is_asked_for_once() {
+    let (state, _) = editing(None, None);
+    let mut state = next_window(&state);
+    let (step, left) = state.take_step().unwrap();
+    assert!(state.update(step).is_some());
+    state.return_to(left);
+    answer(&mut state, Err("It was removed.".into()));
+    assert!(state.take_step().is_none());
+    assert!(!state.is_returning() && state.draft.is_none());
+}
+
+#[test]
+fn escape_clears_automation_filter_when_non_empty_and_propagates_when_empty() {
+    use cosmic::iced::advanced::{
+        clipboard,
+        widget::{Operation, operation},
+    };
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Rectangle, Size, keyboard, mouse};
+
+    #[derive(Debug, Clone)]
+    enum Out {
+        Automation(Action),
+        Outer,
+    }
+
+    fn wrap(state: &State) -> Element<'_, Out> {
+        crate::interaction::focused_unclaimed_key(state.view().map(Out::Automation), |event| {
+            crate::ui_controls::is_escape(event).then_some(Out::Outer)
+        })
+    }
+
+    #[derive(Default)]
+    struct Focused(Option<widget::Id>);
+    impl Operation for Focused {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _: Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if state.is_focused() {
+                self.0 = id.cloned();
+            }
+        }
+    }
+
+    let escape = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Named(keyboard::key::Named::Escape),
+        modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+    let mut state = State {
+        rows: vec![automation().summary(None)].into(),
+        list_status: ListStatus::Loaded,
+        search: "daily".into(),
+        ..Default::default()
+    };
+    let search_id = widget::Id::new("automations.filter");
+    let size = Size::new(900.0, 700.0);
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+
+    let cache = {
+        let mut ui = UserInterface::build(wrap(&state), size, Cache::new(), &mut renderer);
+        ui.operate(
+            &renderer,
+            &mut operation::focusable::focus::<()>(search_id.clone()),
+        );
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            std::slice::from_ref(&escape),
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Out::Automation(Action::Search(value))] if value.is_empty()
+            ),
+            "{messages:?}"
+        );
+        let mut focused = Focused::default();
+        ui.operate(&renderer, &mut focused);
+        assert_eq!(focused.0, Some(search_id.clone()));
+        ui.into_cache()
+    };
+
+    state.update(Action::Search(String::new()));
+    assert!(state.search.is_empty());
+    let mut ui = UserInterface::build(wrap(&state), size, cache, &mut renderer);
+    let mut focused = Focused::default();
+    ui.operate(&renderer, &mut focused);
+    assert_eq!(focused.0, Some(search_id));
+    let mut messages = Vec::new();
+    let _ = ui.update(
+        std::slice::from_ref(&escape),
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut messages,
+    );
+    assert!(
+        matches!(messages.as_slice(), [Out::Outer]),
+        "empty Escape should propagate: {messages:?}"
+    );
 }

@@ -379,6 +379,7 @@ impl Claude {
             forget: [
                 session_id,
                 history,
+                history_rest,
                 history_error,
                 restart_notice,
                 pending,
@@ -851,6 +852,17 @@ impl Claude {
                             &mut step,
                         );
                     } else if request["_cagents_automatic"] != true {
+                        // During a turn it can be refused only for now.
+                        if string(&request, "subtype") == "set_permission_mode"
+                            && !self.activity.is_busy()
+                            && !self
+                                .controls
+                                .values()
+                                .any(|later| later["subtype"] == "set_permission_mode")
+                        {
+                            let mode = string(&request, "mode").into();
+                            step.events.push(Event::PermissionModeRefused(mode));
+                        }
                         let error = string(response, "error");
                         let message = match string(&request, "subtype") {
                             _ if request["send_now"] == true => format!("Claude send now: {error}"),

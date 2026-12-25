@@ -131,6 +131,12 @@ pub(super) struct ProjectMenus<'a> {
     /// The row's worktree has a pull request, which opens though GitHub refuses
     /// new ones.
     pub(super) known_pull_request: bool,
+    /// The row's branch has no commits yet (an unborn `HEAD`), so no new
+    /// worktree can start from it.
+    pub(super) unborn: bool,
+    /// The project's preferred configured remote, if any, used when suggesting
+    /// a fetch on an unborn branch.
+    pub(super) default_remote: Option<&'a str>,
     /// The daemon keeps a steward queue to put a worktree's work on.
     pub(super) steward: bool,
 }
@@ -287,6 +293,8 @@ pub(super) fn context_controls_with_display<'a>(
     let device = menus.device.map(str::to_owned);
     let (primary, steward) = (menus.primary, menus.steward);
     let known_pull_request = menus.known_pull_request;
+    let unborn = menus.unborn;
+    let default_remote = menus.default_remote.map(str::to_owned);
     if modal_open || selection_count.is_none() {
         return content.into();
     }
@@ -301,6 +309,8 @@ pub(super) fn context_controls_with_display<'a>(
                 device: device.as_deref(),
                 primary,
                 known_pull_request,
+                unborn,
+                default_remote: default_remote.as_deref(),
                 steward,
             },
             selection_count,
@@ -344,9 +354,14 @@ pub(super) fn context_controls_with_display<'a>(
                         | ProjectCommand::NewWorktreeFromBranch
                         | ProjectCommand::PullRequest
                 );
-            let refusal = github.refusal(device.as_deref()).filter(|_| {
-                has_branch && !known_pull_request && *command == ProjectCommand::PullRequest
-            });
+            let refusal =
+                if has_branch && unborn && *command == ProjectCommand::NewWorktreeFromBranch {
+                    Some(super::unborn_worktree_reason(default_remote.as_deref()))
+                } else {
+                    github.refusal(device.as_deref()).filter(|_| {
+                        has_branch && !known_pull_request && *command == ProjectCommand::PullRequest
+                    })
+                };
             let item = if detached || refusal.is_some() {
                 Item::ButtonDisabled
             } else {

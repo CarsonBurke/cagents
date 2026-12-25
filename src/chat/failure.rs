@@ -101,6 +101,8 @@ pub enum FailureKind {
     /// The process that keeps the conversation didn't answer a request in
     /// time, or its answer broke off. It is still running.
     Unresponsive,
+    /// The provider's CLI executable wasn't found.
+    NotInstalled,
 }
 
 /// Opens the runtime's report of a provider that memory exhaustion ended.
@@ -219,7 +221,7 @@ pub mod setting {
 /// holds in a window that didn't ask for the change, and for a daemon older
 /// than the window, so an opening once used stays recognized.
 ///
-/// Codex's refusal of a mode is not among them: it opens as Codex's refusal
+/// Codex's own refusal of a mode is not among them: it opens as its refusal
 /// of any request does, and only the window that asked knows it.
 pub mod permission {
     use super::{provider_marker, setting};
@@ -244,7 +246,11 @@ pub mod permission {
     /// As [`mode_not_preserved`], with no account directory to start it from.
     pub const NO_ACCOUNT_DIRECTORY: &str =
         "Antigravity needs an absolute account directory to keep the chosen permission mode.";
-    const OPENINGS: [&str; 14] = [
+    /// An Antigravity conversation that came without the rules it had.
+    pub const RULES_MISSING: &str =
+        "Antigravity's chosen permission rules are missing. The conversation was not started.";
+    const CODEX_MODE_NOT_CHANGED: &str = "The permission mode wasn't changed.";
+    const OPENINGS: [&str; 16] = [
         CHANGE_FAILED,
         READ_FAILED,
         CHANGE_UNCONFIRMED,
@@ -259,6 +265,8 @@ pub mod permission {
         MODE_NOT_PRESERVED,
         ACCOUNT_SETTINGS_UNREAD,
         NO_ACCOUNT_DIRECTORY,
+        RULES_MISSING,
+        CODEX_MODE_NOT_CHANGED,
     ];
 
     /// Claude refused a change to its settings, or one was no longer possible.
@@ -332,6 +340,11 @@ pub mod permission {
     /// As [`mode_not_preserved`], for the account's own rules.
     pub fn account_settings_unread(why: impl Display) -> String {
         format!("{ACCOUNT_SETTINGS_UNREAD}: {why}. The conversation was not started.")
+    }
+
+    /// Codex didn't take a mode, and `why`.
+    pub fn codex_mode_not_changed(why: &str) -> String {
+        format!("{CODEX_MODE_NOT_CHANGED} {why}")
     }
 
     /// `message` after `opening`, where that ends with a whole word of it:
@@ -426,7 +439,79 @@ pub mod actor_transport {
 /// conversation. It still gets its notice in the transcript, but the
 /// conversation's state does not become an error.
 pub fn is_notice(message: &str) -> bool {
-    reports_command_out_of_memory(message.trim_start()) || answers_one_send(message)
+    without_mode_notice(message).is_none_or(|message| {
+        reports_command_out_of_memory(message.trim_start())
+            || answers_one_send(message)
+            || says_mode_set(message)
+    })
+}
+
+/// How a report begins that the chat has the permission mode chosen, though
+/// not all that goes with it.
+pub const MODE_SET: &str = "The permission mode is set, but";
+
+/// Whether `message` is a [`MODE_SET`] report, which is why nothing failed.
+pub fn says_mode_set(message: &str) -> bool {
+    message.starts_with(MODE_SET)
+}
+
+/// How the daemon's word that a chat has yet to get its permission mode ends.
+/// It is the last line of the chat's error, under what the provider reported,
+/// and goes once the mode is there.
+pub const MODE_UNTAKEN: &str = "Nothing new starts until it is. Choose a permission mode to go on.";
+
+/// The two parts of [`mode_unconfirmed`] around the first mode it names.
+const MODE_UNCONFIRMED: &str = " didn't confirm ";
+const MODE_KEPT: &str = ", so this chat still has ";
+
+/// The daemon's word that a chat goes on in the mode `in_force`, since its
+/// provider refused `asked`, or didn't answer. It stands where the
+/// [`MODE_UNTAKEN`] line does, until the chat has another mode or process.
+pub fn mode_unconfirmed(provider: Provider, asked: &str, in_force: &str) -> String {
+    let asked = super::permission_mode::label(provider, asked);
+    let in_force = super::permission_mode::label(provider, in_force);
+    let provider = provider.label();
+    format!(
+        "{provider}{MODE_UNCONFIRMED}{asked}{MODE_KEPT}{in_force}. To clear this, choose any permission mode."
+    )
+}
+
+/// The two parts of [`mode_used_last`] that name no mode.
+const MODE_USED_LAST: &str = "This chat was last used with ";
+const MODE_GO_BACK: &str = ", so it has that now. To go back to ";
+
+/// The daemon's word that a chat has the mode `in_force`, which allows less than
+/// `before`, since it was given that outside cagents. `None` where no mode
+/// stands for what it may do. It stands where the [`MODE_UNTAKEN`] line does,
+/// until the person chooses a mode.
+pub fn mode_used_last(provider: Provider, in_force: Option<&str>, before: &str) -> String {
+    let in_force = in_force.map_or_else(
+        || super::permission_mode::own(provider),
+        |mode| super::permission_mode::label(provider, mode).to_owned(),
+    );
+    let before = super::permission_mode::label(provider, before);
+    format!("{MODE_USED_LAST}{in_force}{MODE_GO_BACK}{before}, choose it.")
+}
+
+/// The daemon's word that a fork couldn't get what the chat it was made from may
+/// do, for which no mode stands. It stands where the [`MODE_UNTAKEN`] line does,
+/// until the person chooses a mode.
+pub const FORK_WITH_LESS: &str = "This fork couldn't get the permissions of the chat it was made from, so it has Read only. To allow more, choose a permission mode.";
+
+/// The error in `message` that the provider reported, without the daemon's
+/// [`MODE_UNTAKEN`], [`mode_unconfirmed`], [`mode_used_last`] or
+/// [`FORK_WITH_LESS`] line, which says nothing of a turn or a message sent.
+pub fn without_mode_notice(message: &str) -> Option<&str> {
+    let last = message.rsplit('\n').next().unwrap_or(message);
+    let unconfirmed = last
+        .split_once(MODE_UNCONFIRMED)
+        .is_some_and(|(_, modes)| modes.contains(MODE_KEPT));
+    let used_last = last.starts_with(MODE_USED_LAST) && last.contains(MODE_GO_BACK);
+    let untaken = message.ends_with(MODE_UNTAKEN);
+    if !untaken && !unconfirmed && !used_last && last != FORK_WITH_LESS {
+        return Some(message);
+    }
+    message.rsplit_once('\n').map(|(reported, _)| reported)
 }
 
 /// Whether `message` answers one send and leaves the conversation as it
@@ -739,6 +824,8 @@ impl<'a> Failure<'a> {
             FailureKind::OutOfMemory
         } else if reports_command_out_of_memory(runtime_report) {
             FailureKind::CommandOutOfMemory
+        } else if not_installed_provider(runtime_report).is_some() {
+            FailureKind::NotInstalled
         } else if super::no_allowance_reason(provider, runtime_report).is_some() {
             // Before limits: the provider's reason may mention its quota.
             FailureKind::NoAllowance
@@ -857,7 +944,7 @@ impl<'a> Failure<'a> {
                 "Check the selected account and sign in again.",
             ),
             (FailureKind::NoAllowance, _) => (
-                format!("{name} has no usage allowance on this login"),
+                format!("{name} has no usage available on this login"),
                 "Add a subscription to this login, or sign in with one that has it, then send your message again.",
             ),
             (FailureKind::Capacity, _) => (
@@ -904,6 +991,10 @@ impl<'a> Failure<'a> {
                 // The actor is still running: nothing was lost, and a read
                 // it missed is asked for again until it answers.
                 "This can happen while the computer is very busy. The conversation is kept, and this clears once it answers.",
+            ),
+            (FailureKind::NotInstalled, _) => (
+                format!("{program} isn't installed"),
+                "Install it, then try again.",
             ),
         };
         if let Some(reset) = &reset {
@@ -1150,6 +1241,78 @@ pub fn connection_cause(provider: Provider, message: &str) -> Cow<'_, str> {
         return format!("{program} couldn't be reached.").into();
     }
     said
+}
+
+/// What happened and what to do next, where `message` is cagents' own report
+/// of its workings rather than anything a provider said. Such a report is
+/// written for whoever fixes cagents, and stays under Details.
+pub fn internal_failure(provider: Provider, message: &str) -> Option<(String, &'static str)> {
+    /// Words only cagents' own reports use. Each is a phrase, as a provider
+    /// can say "native", "daemon" or "protocol" of something of its own.
+    const OURS: &[&str] = &[
+        "chat client command capacity",
+        "closed its protocol stream",
+        "command acknowledgement",
+        "daemon identity",
+        "daemon proof",
+        "exact chat",
+        "exact closed chat",
+        "exact conversation",
+        "exact native",
+        "exact reattachment",
+        "exact replacement",
+        "exact reservation",
+        "exact session",
+        "exact source",
+        "file changes request capacity",
+        "native chat protocol",
+        "native chat teardown",
+        "native chat worker",
+        "native holder",
+        "native ownership",
+        "native restart",
+        "native startup",
+        "native writer",
+        "ownership acknowledgement",
+        "provider actor",
+        "provider stdin",
+        "provider stdout",
+        "search request capacity",
+        "starting another writer",
+        "terminal handoff",
+        "text copy request capacity",
+    ];
+    // An envelope marks the provider's own words.
+    if reported_text(message) != message
+        || message.trim_start().starts_with(['{', '['])
+        || message.trim_start().starts_with("API Error:")
+    {
+        return None;
+    }
+    let (_, name) = provider_marker(provider);
+    let said = headline(message);
+    if [COMMAND_UNACKNOWLEDGED, REQUEST_UNACKNOWLEDGED]
+        .iter()
+        .any(|lost| said.ends_with(lost))
+    {
+        return Some((
+            format!("{name} hasn't confirmed this."),
+            "It may still go through, so check the chat before trying again.",
+        ));
+    }
+    let said = said.to_ascii_lowercase();
+    if said == "chat command queue is full" {
+        return Some((
+            format!("{name} is still busy with earlier requests, so this wasn't done."),
+            "Try again in a moment.",
+        ));
+    }
+    if said.contains("already owns work") {
+        return Some(("This chat is already running.".into(), ""));
+    }
+    OURS.iter()
+        .any(|phrase| said.contains(phrase))
+        .then(|| ("Something went wrong with this chat.".into(), ""))
 }
 
 /// The first sentence of a provider's prose, without a parenthesis that
@@ -1451,6 +1614,26 @@ macro_rules! delivery_notice {
     };
 }
 
+/// Said when a reader goes to messages that nothing kept as their chat ended.
+/// Those that were kept can still be read, so nothing failed.
+pub const HISTORY_NOT_KEPT: &str =
+    "This part of the chat can't be shown now that the chat has ended.";
+
+/// [`HISTORY_NOT_KEPT`] of a chat that is only paused, whose agent has those
+/// messages once a message resumes it.
+pub const HISTORY_NOT_KEPT_PAUSED: &str =
+    "This part of the chat can't be shown while the chat is paused. Send a message to resume it.";
+
+/// Whether a reader was refused with `reason` only because those messages
+/// were not kept.
+pub fn history_not_kept(reason: &str) -> bool {
+    matches!(reason, HISTORY_NOT_KEPT | HISTORY_NOT_KEPT_PAUSED)
+}
+
+/// Answers a reader whose window has no page before it. A pane knows this
+/// refusal by its text, as older ones do, and says nothing of it.
+pub const NO_EARLIER_TRANSCRIPT: &str = "No earlier transcript is available";
+
 /// A command other than a message that the conversation took and did not
 /// answer in time: the provider may still carry it out.
 pub const COMMAND_UNACKNOWLEDGED: &str =
@@ -1580,21 +1763,21 @@ delivery_outcomes! {
     /// while it finished another operation. The conversation stayed on its
     /// account, and the message is still in the composer, so sending again
     /// is the retry.
-    refused send ACCOUNT_SWITCH_BUSY: "Your message wasn't sent. This conversation's account can't be used right now, and the cagents daemon was busy finishing something else, so it couldn't move the conversation to another account.",
-        "Send again in a moment.";
+    refused send ACCOUNT_SWITCH_BUSY: "cagents was busy and couldn't switch accounts, so your message wasn't sent.",
+        "Send it again in a moment.";
     /// A send that needed an automatic account switch, when the daemon took
     /// the connection but never answered it. Nothing was asked of it, so the
     /// conversation stayed on its account; the daemon may be hung, which the
     /// daemon health banner reports with its own restart.
-    refused send ACCOUNT_SWITCH_UNANSWERED: "Your message wasn't sent. This conversation's account can't be used right now, and the cagents daemon didn't respond in time to move the conversation to another account.",
-        "Send again, or restart the background service if this keeps happening.";
+    refused send ACCOUNT_SWITCH_UNANSWERED: "Couldn't switch accounts in time, so your message wasn't sent.",
+        "Send it again.";
     /// A send that needed an automatic account switch, when no daemon could
     /// be reached to ask: its socket was missing or refused the connection,
     /// the connection closed before its handshake, or it speaks another
     /// protocol. Nothing was asked, so the conversation stayed on its
     /// account; a daemon that is gone or mismatched has its own banner.
-    refused send ACCOUNT_SWITCH_UNREACHED: "Your message wasn't sent. This conversation's account can't be used right now, and the cagents daemon couldn't be reached to move the conversation to another account.",
-        "Send again, or restart the background service if this keeps happening.";
+    refused send ACCOUNT_SWITCH_UNREACHED: "Couldn't switch accounts, so your message wasn't sent.",
+        "Send it again.";
 }
 
 impl DeliveryOutcome {
@@ -1632,10 +1815,14 @@ mod tests {
             permission::mode_not_preserved(why),
             permission::account_settings_unread(why),
             permission::NO_ACCOUNT_DIRECTORY.to_owned(),
+            permission::RULES_MISSING.to_owned(),
+            permission::codex_mode_not_changed(why),
         ];
         let mut of_others = vec![
             "Claude set_model: not now".to_owned(),
             "API Error: 529 overloaded_error".to_owned(),
+            // Of the message that wasn't sent.
+            "The permission mode wasn't changed, so this wasn't sent.".to_owned(),
             format!("{}{why}", super::super::CODEX_REFUSED_PREFIX),
         ];
         for agent in ["Antigravity", "Muse"] {
@@ -1729,7 +1916,7 @@ mod tests {
         let message = format!("{}{reason}", crate::chat::ACP_NO_ALLOWANCE_PREFIX);
         let failure = Failure::parse(Provider::Muse, &message).unwrap();
         assert_eq!(failure.kind, FailureKind::NoAllowance);
-        assert_eq!(failure.summary, "Muse has no usage allowance on this login");
+        assert_eq!(failure.summary, "Muse has no usage available on this login");
         assert_eq!(failure.reason, Some(reason));
         assert_eq!(failure.reset, None);
         // Only an ACP adapter's own words are one; a quotation is not.
@@ -1768,6 +1955,52 @@ mod tests {
         // Text quoting the report is not one.
         assert_eq!(not_installed_provider(&format!("Earlier: {report}")), None);
         assert!(!is_notice(&report));
+        let parsed = Failure::parse(Provider::Claude, &claude)
+            .expect("missing provider report parses as NotInstalled");
+        assert_eq!(parsed.kind, FailureKind::NotInstalled);
+        assert_eq!(parsed.summary, "Claude Code isn't installed");
+        assert_eq!(
+            connection_cause(Provider::Claude, &claude),
+            "Claude Code isn't installed."
+        );
+    }
+
+    /// The provider's report above it still counts as it did alone.
+    #[test]
+    fn a_permission_mode_still_to_come_is_no_failure_of_the_conversation() {
+        let unconfirmed = mode_unconfirmed(Provider::Codex, "readOnly", "yolo");
+        assert_eq!(
+            unconfirmed,
+            "Codex didn't confirm Read only, so this chat still has YOLO. To clear this, choose any permission mode."
+        );
+        let untaken = format!("This chat's permission mode should be Plan. {MODE_UNTAKEN}");
+        let used_last = mode_used_last(Provider::Codex, Some("readOnly"), "workspaceWrite");
+        assert_eq!(
+            used_last,
+            "This chat was last used with Read only, so it has that now. To go back to Workspace write, choose it."
+        );
+        let own = mode_used_last(Provider::Codex, None, "yolo");
+        for says in [untaken, unconfirmed, used_last, own, FORK_WITH_LESS.into()] {
+            assert_eq!(without_mode_notice(&says), None);
+            assert!(is_notice(&says));
+            let both = format!("It broke\nbadly\n{says}");
+            assert_eq!(without_mode_notice(&both), Some("It broke\nbadly"));
+            assert!(!is_notice(&both));
+        }
+        assert_eq!(without_mode_notice("It broke"), Some("It broke"));
+    }
+
+    #[test]
+    fn a_permission_mode_that_is_set_is_no_failure_of_the_conversation() {
+        let set = format!("{MODE_SET} a part of it isn't applied (one\ntwo). Choose it again.");
+        assert!(says_mode_set(&set) && is_notice(&set));
+        assert!(!answers_one_send(&set));
+        // Another one is to come since.
+        let both = format!("{set}\nThis chat's permission mode should be Plan. {MODE_UNTAKEN}");
+        assert_eq!(without_mode_notice(&both), Some(set.as_str()));
+        assert!(is_notice(&both));
+        assert!(!is_notice("The permission mode wasn't changed."));
+        assert!(!is_notice(&format!("Codex said: {set}")));
     }
 
     /// The message stays in the composer, and the answer above it is as
@@ -2019,6 +2252,54 @@ mod tests {
             ),
         ] {
             assert_eq!(connection_cause(provider, message), cause);
+        }
+    }
+
+    #[test]
+    fn only_reports_of_our_own_workings_are_put_in_plain_words() {
+        let said = |message: &str| internal_failure(Provider::Claude, message);
+        for lost in [COMMAND_UNACKNOWLEDGED, REQUEST_UNACKNOWLEDGED] {
+            assert_eq!(
+                said(lost),
+                Some((
+                    "Claude hasn't confirmed this.".into(),
+                    "It may still go through, so check the chat before trying again."
+                ))
+            );
+        }
+        for (message, summary) in [
+            (
+                "Chat command queue is full",
+                "Claude is still busy with earlier requests, so this wasn't done.",
+            ),
+            (
+                "Chat already owns work; attach instead of starting another writer",
+                "This chat is already running.",
+            ),
+            (
+                "Native ownership update was not acknowledged",
+                "Something went wrong with this chat.",
+            ),
+            (
+                "Provider stdin stalled for 30 seconds",
+                "Something went wrong with this chat.",
+            ),
+        ] {
+            assert_eq!(said(message).unwrap().0, summary, "{message}");
+        }
+        // What a provider says, and a sentence that only quotes ours further
+        // down, stay as they are.
+        for message in [
+            "",
+            "Codex RPC error: the thread is closed",
+            "Claude Code native binary not installed",
+            "Provider returned error: model is overloaded",
+            "Unsupported protocol version 7",
+            "The model has reached its request capacity",
+            "API Error: 400 {\"error\":{\"message\":\"exact conversation id required\"}}",
+            "The first message arrived.\n\nChat command queue is full",
+        ] {
+            assert_eq!(said(message), None, "{message}");
         }
     }
 

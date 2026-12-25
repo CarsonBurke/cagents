@@ -1373,7 +1373,7 @@ fn window_retry_replies_from_the_current_workspace_after_an_incomplete_launch() 
     assert_eq!(app.startup_gave_up_caption(card), RETAINED_TERMINAL_CAPTION);
 
     job.phase = crate::update::UpdatePhase::Complete;
-    job.message = "Update installed; saved windows reopened after retry".into();
+    job.message = format!("Updated to cagents {}", job.version);
     drop(app.update(poll(Some(job.id.clone()), job)));
     assert!(!app.notices.has(NoticeKey::StartupRecovery));
     assert!(!app.notices.has(verification));
@@ -1811,6 +1811,38 @@ fn notices_tell_apart_panes_titled_alike_as_their_tabs_do() {
         app.startup_pane_names(&cards[1..])
             .ends_with(&format!("\u{2026}{}\u{201d}", numbers[1]))
     );
+}
+
+/// A saved terminal that fails to reconnect during startup produces one notice
+/// in Application notices: the startup report replaces its per-pane start error
+/// rather than leaving both with the same reason.
+#[test]
+fn one_failed_startup_pane_leaves_one_notice() {
+    let (mut app, cards) = waiting(1);
+    let card = cards[0];
+    let per_pane = app
+        .fail_runtime_notice(
+            Raised::Background,
+            card,
+            "terminal_daemon_restarted: daemon restarted".into(),
+            PaneFailure::Open,
+        )
+        .with_key(NoticeKey::TerminalStart(card));
+    app.report_notice(per_pane);
+    assert!(app.notice_stands(NoticeKey::TerminalStart(card)));
+
+    let Err(outcome) = app.inspect_startup_panes() else {
+        panic!("failed pane should produce a startup report");
+    };
+    drop(app.finish_startup_with_notice(outcome));
+    if let Some(status) = app.status.take() {
+        app.report_notice(status);
+    }
+
+    assert!(!app.notice_stands(NoticeKey::TerminalStart(card)));
+    assert!(app.notice_stands(NoticeKey::StartupPaneRecovery));
+    assert_eq!(app.notices.entries.len(), 1, "{:?}", app.notices.entries);
+    assert!(app.startup_pane_notice_covers(card));
 }
 
 #[test]

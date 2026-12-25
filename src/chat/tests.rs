@@ -230,6 +230,60 @@ fn going_on_after_a_cut_says_that_nobody_asked_for_it() {
     }
 }
 
+/// The reader sees what they asked, as they asked it, and not what cagents
+/// told the agent about it.
+#[test]
+#[cfg(feature = "host")]
+fn a_prompt_given_again_reads_as_it_was_asked() {
+    use super::{
+        CONTINUE_AFTER_CUT, CONTINUE_ON_ACCOUNT, Item, ItemContent, Phase, Role, ask_again,
+        continue_after_cut, continue_on_account, internal_prompt, recognize_internal_prompt,
+    };
+    let item = |text: String| Item {
+        id: "prompt".into(),
+        role: Role::User,
+        content: ItemContent::Text {
+            text,
+            thinking: false,
+            phase: Phase::default(),
+        },
+        started_at: None,
+        at: None,
+    };
+    let cut = |went_down| {
+        let cut = crate::agent_execution::CutOff {
+            times: 1,
+            went_on_ms: None,
+            went_down,
+        };
+        continue_after_cut("15:03 on 24 December", &cut)
+    };
+    let moved = continue_on_account("Continued on Work", CONTINUE_ON_ACCOUNT, 2);
+    for notice in [cut(true), cut(false), moved, CONTINUE_AFTER_CUT.to_owned()] {
+        for prompt in ["Fix [Image 1].\n\nThen push.", "/review the branch"] {
+            let text = ask_again(prompt, &notice);
+            assert!(text.starts_with(prompt) && text.contains(&notice), "{text}");
+            assert_eq!(
+                super::OpeningTitle::from_text(&text),
+                super::OpeningTitle::from_text(prompt)
+            );
+            let mut asked = item(text);
+            assert!(recognize_internal_prompt(&mut asked));
+            assert_eq!(asked, item(prompt.into()));
+            assert!(!recognize_internal_prompt(&mut asked));
+        }
+        // Only files were sent.
+        let alone = ask_again("", &notice);
+        assert_eq!(super::prompt_end(&alone), Some(alone.len()));
+        assert!(matches!(
+            internal_prompt(&item(alone)),
+            Some(ItemContent::Delivery { .. })
+        ));
+    }
+    let quoted = format!("Why did it say {:?}?", ask_again("Go", &cut(true)));
+    assert_eq!(internal_prompt(&item(quoted)), None);
+}
+
 /// The prompt the daemon sends to carry on a turn an update stopped
 /// reads as cagents' note, its words on demand, and nothing else does.
 #[test]
@@ -2061,4 +2115,71 @@ fn codex_pane_allocation_preserves_external_endpoints_and_resume_identity() {
         .allocator
         .host_incarnation = "".into();
     assert!(!unrelated.owns_codex_listener());
+}
+
+#[test]
+fn only_a_goal_command_that_starts_nothing_leaves_codex_at_rest() {
+    for text in ["/goal", "/goal pause", " /GOAL  Clear "] {
+        assert!(super::rests_codex_goal(text), "{text}");
+    }
+    for text in [
+        "/goal resume",
+        "/goal pause it",
+        "/goals",
+        "/ goal",
+        "goal pause",
+    ] {
+        assert!(!super::rests_codex_goal(text), "{text}");
+    }
+}
+
+#[test]
+fn displayed_field_keys_prefer_unique_short_labels_and_fall_back_to_ids() {
+    let field = |id: &str, label: &str| Field {
+        id: id.into(),
+        label: label.into(),
+        description: String::new(),
+        choices: Vec::new(),
+        multiple: false,
+        secret: false,
+        initial: String::new(),
+        choices_only: false,
+    };
+    let request = Request {
+        kind: RequestKind::Question,
+        id: "req-1".into(),
+        title: "Questions".into(),
+        description: String::new(),
+        fields: vec![
+            field("Which style should it use?", "Style"),
+            field("engine", "Engine"),
+            field("Which header?", "Area"),
+            field("Which footer?", "Area"),
+            field("a=b", "Equation"),
+            field("mode", "Mode"),
+            field("Which mode?", "Mode"),
+            field("Need a value?", "bad=label"),
+            field("Need another?", "bad\nlabel"),
+        ],
+        actions: Vec::new(),
+        subject: None,
+    };
+    let keys: Vec<(&str, bool)> = request
+        .displayed_field_keys()
+        .map(|(_, key, used_label)| (key, used_label))
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            ("Style", true),
+            ("engine", false),
+            ("Which header?", false),
+            ("Which footer?", false),
+            ("Equation", true),
+            ("mode", false),
+            ("Which mode?", false),
+            ("Need a value?", false),
+            ("Need another?", false),
+        ]
+    );
 }

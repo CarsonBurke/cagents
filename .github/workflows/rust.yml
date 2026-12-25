@@ -1,15 +1,20 @@
 name: Rust
 # GitHub lists a run that another one started at main's newest commit, so what
 # reads the runs takes the commit from here; see `tested` in scripts/github_runs.py.
-run-name: ${{ github.event_name == 'workflow_run' && format('Rust at {0}', github.event.workflow_run.head_sha) || 'Rust' }}
+# A dispatch says which places its lanes took, for `Requests.places` in scripts/rust-ci.
+run-name: >-
+  ${{ github.event_name == 'workflow_run' && format(github.event.workflow_run.conclusion == 'failure'
+  && 'Rust at {0}, where it compiles' || 'Rust at {0}', github.event.workflow_run.head_sha)
+  || inputs.places && format('Rust in {0}', inputs.places) || 'Rust' }}
 
 # Builds, lints and tests the Rust lanes scripts/rust-ci covers, on main and for
 # a branch when asked. The other lanes, and every measurement, run on the build
 # host.
 on:
-  # Main is tested at each commit rust-compile.yml found to compile, so that no
-  # run is spent on one that doesn't. Several landings share a run when they come
-  # faster than the lanes finish.
+  # Main is tested at each commit rust-compile.yml has checked, in the lanes that
+  # compile there: one that doesn't fails at once, saying so, and the others need
+  # not wait for its repair. Several landings share a run when they come faster
+  # than the lanes finish.
   workflow_run:
     workflows:
       - Rust compile
@@ -29,6 +34,9 @@ on:
         description: The commit to test, which must be the branch's own
         required: true
         type: string
+      places:
+        description: The place each lane waits its turn in, as scripts/rust-ci chose it
+        type: string
 
 permissions:
   contents: read
@@ -38,13 +46,15 @@ permissions:
 concurrency:
   # A started main run finishes, and GitHub replaces one that is only queued
   # with the newest. Runs of main go by number in two groups, so that while one
-  # tests, what landed since can already compile. Any other run, dispatched or
-  # with nothing to test, waits for no other and replaces none; the job's `if`
-  # below has the same condition.
+  # tests, what landed since can already compile. Those where a lane doesn't
+  # compile have a group to themselves, and so replace none that tests them all.
+  # Any other run, dispatched or with nothing to test, waits for no other and
+  # replaces none; the job's `if` below has the same condition.
   group: >-
-    rust-${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    rust-${{ contains(fromJSON('["success", "failure"]'), github.event.workflow_run.conclusion) && github.event.workflow_run.event == 'push'
     && (github.event.workflow_run.run_attempt == 1 || github.event.workflow_run.head_sha == github.sha)
-    && ((endsWith(github.run_number, '0') || endsWith(github.run_number, '2') || endsWith(github.run_number, '4')
+    && (github.event.workflow_run.conclusion == 'failure' && 'main-partly'
+    || (endsWith(github.run_number, '0') || endsWith(github.run_number, '2') || endsWith(github.run_number, '4')
     || endsWith(github.run_number, '6') || endsWith(github.run_number, '8')) && 'main-even' || 'main-odd')
     || github.run_id }}
 
@@ -53,7 +63,7 @@ env:
   RUSTUP_AUTO_INSTALL: "0"
   PYTHONDONTWRITEBYTECODE: "1"
 
-# Every job checks out the commit that compiled, or the dispatched branch's own.
+# Every job checks out the commit `Rust compile` checked, or the dispatched branch's own.
 # Nothing here has a secret. Each lane is one job, and starts from what main's
 # last run of it built, which only a run of main leaves: no branch can put
 # anything into another's build.
@@ -64,9 +74,17 @@ jobs:
     # `Rust compile` run again for a commit main has left behind would put that
     # commit after newer ones, so it is tested again only while it is the newest.
     if: >-
-      github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+      github.event_name == 'workflow_dispatch'
+      || contains(fromJSON('["success", "failure"]'), github.event.workflow_run.conclusion) && github.event.workflow_run.event == 'push'
       && (github.event.workflow_run.run_attempt == 1 || github.event.workflow_run.head_sha == github.sha)
     timeout-minutes: 60
+    concurrency:
+      # The account's 20 machines go to any job that waits, not to the one that
+      # has waited longest, so main would wait among everything branches ask for.
+      # Their jobs therefore take turns in fewer places than there are machines.
+      # A job of main has a group of its own.
+      group: rust-${{ fromJSON(inputs.places || '{}')[matrix.lane] || format('{0}-{1}', github.run_id, matrix.lane) }}
+      queue: max
     env:
       TESTED: ${{ github.event.workflow_run.head_sha || github.sha }}
     strategy:
@@ -88,10 +106,12 @@ jobs:
           persist-credentials: false
 
       # When the lane has nothing to test, every later step is skipped and the
-      # job passes. A plan that fails, or answers anything else, fails the job.
+      # job passes. A plan that fails, or answers anything else, fails the job, as
+      # it does for a lane of main that doesn't compile.
       - name: Decide whether the lane has to run
         id: plan
         env:
+          GH_TOKEN: ${{ github.token }}
           LANES: ${{ inputs.lanes }}
           SHA: ${{ inputs.sha }}
         run: |

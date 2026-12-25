@@ -14,6 +14,31 @@ pub(super) fn account_binding_failed(provider: Provider, error: String) -> Trans
     )
 }
 
+/// Formats a missing-CLI notice for `name`, omitting `"there"` on this
+/// computer and reserving it for a remote device named in `remote`.
+pub(super) fn format_missing_provider_note(
+    name: &str,
+    remote: Option<&str>,
+    instead: Option<&str>,
+    tried: bool,
+) -> String {
+    let (place, there) = match remote {
+        Some(device) => (device, " there"),
+        None => ("this computer", ""),
+    };
+    match instead {
+        Some(other) => format!(
+            "{name} isn't installed on {place}. Choose a model under {other} in the model menu, or install {name}{there}."
+        ),
+        None if tried => {
+            format!("{name} isn't installed on {place}. Install it{there}, then try again.")
+        }
+        None => {
+            format!("{name} isn't installed on {place}. Install it{there} to start this chat.")
+        }
+    }
+}
+
 impl Cagents {
     /// The conversation this window's own first send from draft `card` has
     /// already queued for storage, while that send is still saving.
@@ -168,6 +193,9 @@ impl Cagents {
             && runtime.selected_subagent.is_none()
             && runtime.snapshot.history.earlier() > 0
         {
+            // Asked for once more, the start is sought once more, whatever
+            // became of the last time.
+            runtime.sought = None;
             let start = runtime.history_start();
             return Task::batch([snap, self.follow_into_history(target, start)]);
         }
@@ -376,6 +404,7 @@ impl Cagents {
         runtime.close_account_picker();
         runtime.permission_picker = false;
         runtime.error = None;
+        runtime.missing_cli_failure = None;
         runtime.drop_attempt_note();
         runtime.release_start_block();
         runtime.completion.restart(true);
@@ -419,7 +448,7 @@ impl Cagents {
         tried: bool,
     ) -> String {
         let name = provider.label();
-        let place = conversation_place();
+        let remote = crate::device::selected().map(|device| device.name.as_str());
         let instead = draft
             .then(|| {
                 view::MODEL_FAMILIES.into_iter().find(|other| {
@@ -427,17 +456,25 @@ impl Cagents {
                 })
             })
             .flatten();
-        match instead {
-            Some(other) => format!(
-                "{name} isn't installed on {place}. Choose a model under {} in the model menu, or install {name} there.",
-                view::family_label(other)
-            ),
-            None if tried => {
-                format!("{name} isn't installed on {place}. Install it there, then try again.")
+        format_missing_provider_note(name, remote, instead.map(view::family_label), tried)
+    }
+
+    /// What action a chat pane offers beside a missing-CLI notice for
+    /// `provider`: one-click install on this computer when Accounts confirms
+    /// it is absent, opening Accounts on a remote device or before discovery
+    /// answers, or trying again once installed.
+    pub(in crate::app::chat_ui) fn missing_cli_action(
+        &self,
+        provider: Provider,
+    ) -> MissingCliAction {
+        if !crate::device::is_remote() && self.account_ui.cli_missing(provider) {
+            MissingCliAction::Install {
+                installing: self.account_ui.installing(provider),
             }
-            None => {
-                format!("{name} isn't installed on {place}. Install it there to start this chat.")
-            }
+        } else if self.account_ui.cli_installed(provider) == Some(true) {
+            MissingCliAction::Installed
+        } else {
+            MissingCliAction::OpenAccounts
         }
     }
 
@@ -665,144 +702,46 @@ impl Cagents {
             .filter(|card| card.existence.is_open() && !defaults.contains(&card.id))
             .map(|card| card.id)
             .collect::<std::collections::HashSet<_>>();
-        let mut chat_drafts: HashMap<CardId, String> = self
-            .chat_ui
-            .drafts
+        let unsent_text = self.unsent_text();
+        let panes: HashMap<_, _> = open_cards
             .iter()
-            .filter(|(card, draft)| open_cards.contains(card) && !draft.is_empty())
-            .map(|(card, draft)| (*card, draft.clone()))
+            .map(|card| (*card, self.unsent_in_pane(*card)))
             .collect();
-        // Pending admission has no draft snapshot yet. Its saved choice stays
-        // authoritative until open_chat_draft restores it, including if a save
-        // happens while the shared scope is still loading.
-        let mut chat_draft_models = self
-            .chat_ui
-            .draft_models
-            .iter()
-            .filter(|(card, model)| {
-                open_cards.contains(card)
-                    && self.card_state(**card).is_some_and(|state| {
-                        matches!(&state.kind, CardKind::Chat(session) if model.applies_to(session))
-                    })
-            })
-            .map(|(card, model)| (*card, model.clone()))
-            .collect::<HashMap<_, _>>();
-        let mut chat_draft_attachments = self
-            .chat_ui
-            .draft_attachments
-            .iter()
-            .filter(|(card, attachments)| open_cards.contains(card) && !attachments.is_empty())
-            .map(|(card, attachments)| (*card, attachments.clone()))
-            .collect::<HashMap<_, _>>();
-        let mut chat_draft_deliveries = self
-            .chat_ui
-            .draft_deliveries
-            .iter()
-            .filter(|(card, _)| open_cards.contains(card))
-            .map(|(card, delivery)| (*card, delivery.clone()))
-            .collect::<HashMap<_, _>>();
-        let mut chat_drafts_sending = self
-            .chat_ui
-            .sending_on_close
-            .iter()
-            .filter(|(card, _)| open_cards.contains(card))
-            .map(|(card, after)| (*card, after.clone()))
-            .collect::<HashMap<_, _>>();
-        // What an earlier window saved and no chat has taken yet stays saved.
-        let mut chat_update_held = self
-            .chat_ui
-            .held_for_update
-            .iter()
-            .filter(|(card, _)| open_cards.contains(card))
-            .map(|(card, held)| (*card, held.clone()))
-            .collect::<HashMap<_, _>>();
-        let mut chat_unconfirmed = self
-            .chat_ui
-            .unconfirmed
-            .iter()
-            .filter(|(card, _)| open_cards.contains(card))
-            .map(|(card, messages)| (*card, messages.clone()))
-            .collect::<HashMap<_, _>>();
-        let open_chat_runtimes = self
-            .cards
-            .iter()
-            .filter_map(|(card, runtime)| match runtime {
-                CardRuntime::Chat(runtime) => Some((card, runtime)),
-                _ => None,
-            });
-        for (card, runtime) in self.chat_ui.parked.iter().chain(open_chat_runtimes) {
-            if !open_cards.contains(card) {
-                continue;
+        self.carry_snapshot(&unsent_text, &panes);
+        let mut chat_drafts = HashMap::new();
+        let mut chat_draft_models = HashMap::new();
+        let mut chat_draft_attachments = HashMap::new();
+        let mut chat_draft_deliveries = HashMap::new();
+        let mut chat_drafts_sending = HashMap::new();
+        let mut chat_update_held = HashMap::new();
+        let mut chat_unconfirmed = HashMap::new();
+        let mut chat_waiting_messages = HashMap::new();
+        for (card, unsent) in panes {
+            if !unsent.text.is_empty() {
+                chat_drafts.insert(card, unsent.text);
             }
-            if let Some(model) = runtime.draft_model() {
-                chat_draft_models.insert(*card, model);
-            } else if !runtime.session.is_unstarted() {
-                chat_draft_models.remove(card);
+            if let Some(model) = unsent.model {
+                chat_draft_models.insert(card, model);
             }
-            // Prompts waiting for the conversation's next turn are saved to
-            // wait there again once it reopens, not folded into its draft.
-            let holds = self.update_holds_turns(runtime.session.id);
-            let held = runtime.update_held_prompts(holds);
-            if !held.is_empty() {
-                chat_update_held.entry(*card).or_default().extend(held);
+            if !unsent.attachments.is_empty() {
+                chat_draft_attachments.insert(card, unsent.attachments);
             }
-            let unconfirmed = runtime
-                .commands
-                .unconfirmed_to_save(commands::Leaving::Window);
-            if !unconfirmed.is_empty() {
-                chat_unconfirmed.insert(*card, unconfirmed);
+            if let Some(delivery) = unsent.delivery {
+                chat_draft_deliveries.insert(card, delivery);
             }
-            let (draft, attachments) = runtime.persistent_draft_without_update_held(holds);
-            if let Some(delivery) = runtime.pending_draft_delivery(&draft, &attachments) {
-                chat_draft_deliveries.insert(*card, delivery.clone());
-            } else {
-                chat_draft_deliveries.remove(card);
+            if let Some(after) = unsent.sending {
+                chat_drafts_sending.insert(card, after);
             }
-            match runtime.draft_in_doubt() {
-                Some(after) if !draft.is_empty() || !attachments.is_empty() => {
-                    chat_drafts_sending.insert(*card, after);
-                }
-                _ => {
-                    chat_drafts_sending.remove(card);
-                }
+            if !unsent.update_held.is_empty() {
+                chat_update_held.insert(card, unsent.update_held);
             }
-            if attachments.is_empty() {
-                chat_draft_attachments.remove(card);
-            } else {
-                chat_draft_attachments.insert(*card, attachments);
+            if !unsent.unconfirmed.is_empty() {
+                chat_unconfirmed.insert(card, unsent.unconfirmed);
             }
-            if draft.is_empty() {
-                chat_drafts.remove(card);
-            } else {
-                chat_drafts.insert(*card, draft);
+            if !unsent.waiting.is_empty() {
+                chat_waiting_messages.insert(card, unsent.waiting);
             }
         }
-        // A message to resume stopped work, held until the conversation
-        // attaches, is kept like a held follow-up: ahead of the draft, and
-        // never sent automatically once restored.
-        for (card, held) in &self.chat_ui.held_for_start {
-            if open_cards.contains(card) {
-                chat_draft_deliveries.remove(card);
-                let draft = chat_drafts.entry(*card).or_default();
-                *draft = if draft.is_empty() {
-                    held.text.clone()
-                } else {
-                    format!("{}\n{draft}", held.text)
-                };
-            }
-        }
-        let chat_waiting_messages = self
-            .durable
-            .cards
-            .iter()
-            .filter(|state| {
-                open_cards.contains(&state.id) && matches!(state.kind, CardKind::Chat(_))
-            })
-            .filter_map(|state| {
-                let waiting = self.chat_waiting_to_save(state.id);
-                (!waiting.is_empty()).then_some((state.id, waiting))
-            })
-            .collect::<HashMap<_, _>>();
         let editors = self
             .durable
             .cards
@@ -836,7 +775,6 @@ impl Cagents {
         // Durable holds what was last saved of these too, as it does unread
         // state: a draft written once would otherwise differ from durable at
         // every later save, each of which then copied the whole workspace.
-        let unsent_text = self.unsent_text();
         if unsent_text != self.durable.unsent_text {
             Arc::make_mut(&mut self.durable).unsent_text = unsent_text;
         }
@@ -874,6 +812,8 @@ impl Cagents {
                 }
             }
         }
+        self.carry_editor_places();
+        self.carried.mark(&mut self.durable);
         let mut admission_sources = self
             .chat_ui
             .phases
@@ -1381,6 +1321,143 @@ impl Cagents {
         (card_id, task)
     }
 
+    /// Places a resumed chat in `replacing`'s channel or worktree without
+    /// switching away from what the user is viewing or stealing focus when
+    /// `replacing` is not currently focused.
+    pub(in crate::app) fn insert_chat_card_replacing(
+        &mut self,
+        replacing: CardId,
+        session: chat::Session,
+        user_title: Option<String>,
+        draft_from: Option<CardId>,
+        reopening: Option<resume_ui::Reopening>,
+        read_history: bool,
+    ) -> (CardId, Task<Message>) {
+        let on_strip = self.workspace.order().position(|id| id == replacing);
+        let was_focused = on_strip.is_some() && self.workspace.focused() == Some(replacing);
+        let card_id = CardId::new();
+        tracing::debug!(target: "cagents::pane_open", stage = "requested", card = ?card_id, kind = "chat");
+        if let Some(source) = draft_from {
+            self.move_chat_draft(source, card_id);
+        }
+        let save_title = user_title.is_some();
+        let width_fraction = self.new_pane_fraction(
+            self.card_state(replacing)
+                .map_or(self.settings.default_column_fraction, |source| {
+                    source.width_fraction
+                }),
+        );
+        let card = CardState {
+            id: card_id,
+            generation: self.durable.generation,
+            title: user_title
+                .as_deref()
+                .unwrap_or_else(|| session.launch.provider.chat_title())
+                .into(),
+            width_fraction,
+            existence: Existence::Open,
+            kind: CardKind::Chat(session.clone()),
+        };
+        let durable_index = self
+            .durable
+            .cards
+            .iter()
+            .position(|state| state.id == replacing)
+            .map_or(self.durable.cards.len(), |index| index + 1);
+        let replaced_channel = {
+            let durable = Arc::make_mut(&mut self.durable);
+            if let Some(scope) = durable.card_scopes.get(&replacing).cloned() {
+                durable.card_scopes.insert(card_id, scope);
+            }
+            if was_focused {
+                durable.focused = Some(card_id);
+            }
+            durable.cards.insert(durable_index, card.clone());
+            if let Some(channel) = durable
+                .channels
+                .iter_mut()
+                .find(|channel| channel.cards.contains(&replacing))
+            {
+                let at = channel
+                    .cards
+                    .iter()
+                    .position(|id| *id == replacing)
+                    .map_or(channel.cards.len(), |index| index + 1);
+                channel.cards.insert(at, card_id);
+                if was_focused || (on_strip.is_none() && channel.focused == Some(replacing)) {
+                    channel.focused = Some(card_id);
+                }
+                Some(channel.id)
+            } else {
+                None
+            }
+        };
+        if replaced_channel.is_none()
+            && let Some(owner) = self.worktree_owners.get(&replacing).cloned()
+        {
+            self.worktree_owners.insert(card_id, owner);
+        }
+        if let Some(channel_id) = replaced_channel
+            && self.durable.active_channel == Some(channel_id)
+            && on_strip.is_some()
+            && let Some(moved) = &mut self.channel_ui.strip_move
+        {
+            moved.note_opened(channel_id, card_id);
+        }
+        let exposure = if on_strip.is_some() {
+            Exposure::Visible
+        } else {
+            Exposure::Offscreen
+        };
+        self.set_presence(card_id, exposure, Residency::Hot);
+        if let Some(title) = user_title {
+            self.chrome_ui.user_titles.insert(card_id, title);
+        }
+        if read_history {
+            Arc::make_mut(&mut self.durable)
+                .history_chat_readers
+                .insert(card_id, crate::model::SavedHistoryChat::Reading(session.id));
+        }
+        if read_history
+            || (self.history_workspace().is_some()
+                && !session.native_continuity.retains_provider()
+                && session.launch.needs_read_only_history())
+        {
+            self.retain_local_pane(card_id);
+        }
+        let update = on_strip.map(|strip_index| {
+            let initial_title = self.card_display_title(&card).to_owned();
+            self.workspace
+                .add_card(
+                    WorkspaceCard::from_saved(card_id, &initial_title, card.width_fraction),
+                    strip_index + 1,
+                    was_focused,
+                )
+                .unwrap_or_else(|error| {
+                    self.report_strip_error(StripAttempt::Open, Some(card_id), &error);
+                    ViewportUpdate::unchanged()
+                })
+        });
+        let skills = match reopening {
+            Some(reopening) => {
+                self.resume_ui.reopening.insert(card_id, reopening);
+                Task::none()
+            }
+            None if read_history => self.open_chat(card_id, session, chat::Intent::OpenHistory),
+            None => self.open_placed_chat(card_id, session),
+        };
+        self.persist();
+        let viewport = update.map_or_else(Task::none, |update| {
+            self.apply_viewport(update, was_focused, DurableChange::None)
+        });
+        let title = if save_title {
+            self.save_settings_task(false)
+        } else {
+            Task::none()
+        };
+        (card_id, Task::batch([skills, viewport, title]))
+    }
+
     /// Opens the conversation `session` in the card `card` just placed for
     /// it: its draft, when nothing has ever run it, or else a connection to it.
     pub(in crate::app) fn open_placed_chat(
@@ -1399,7 +1476,11 @@ impl Cagents {
             } else {
                 chat::Intent::Start
             };
-        self.open_chat(card, session, intent)
+        let opening = self.open_chat(card, session, intent);
+        if intent == chat::Intent::Start {
+            self.show_page_while_starting(card, saved_view::Connect::Asked);
+        }
+        opening
     }
 
     /// Whether this window knows, without a connection to it, that `session`
@@ -1409,6 +1490,24 @@ impl Cagents {
             || self
                 .agent_left_without_pane(session)
                 .is_some_and(|running| running.id == session.id)
+    }
+
+    /// Remembers `entry` so that if the live-agent attach just started on
+    /// `card` fails because the same background service no longer hosts that
+    /// chat, the pane falls back once to resuming `entry` the ordinary way.
+    pub(in crate::app) fn arm_agent_attach_fallback(
+        &mut self,
+        card: CardId,
+        entry: crate::persistence::SavedConversation,
+    ) {
+        if let Some(Phase::Starting(attempt)) = self.chat_ui.phases.get(&card)
+            && attempt.intent == chat::Intent::Restore
+            && attempt.shared_attachment.is_none()
+        {
+            self.chat_ui
+                .agent_attach_fallbacks
+                .insert(attempt.target, entry);
+        }
     }
 
     /// Preserve only the exact explicit launch the failed pane was trying.
@@ -2234,6 +2333,9 @@ impl Cagents {
         // Dropping a phase also fences a late attachment result. Unlike
         // abandoned creator starts, it grants no authority to close an actor.
         self.chat_ui.phases.remove(&card);
+        self.chat_ui
+            .agent_attach_fallbacks
+            .retain(|target, _| target.card != card);
         self.chat_ui.first_send_rollbacks.remove(&card);
         self.forget_settled_reopening_checkpoint(card);
         self.release_draft_start_capture(card);
@@ -2254,6 +2356,9 @@ impl Cagents {
         self.release_draft_start_capture(card);
         self.stash_unsent_chat(card);
         self.chat_ui.phases.remove(&card);
+        self.chat_ui
+            .agent_attach_fallbacks
+            .retain(|target, _| target.card != card);
         self.reattach_forget(card);
         self.observe_agent_activity_for_card(card, None);
     }
@@ -2721,7 +2826,8 @@ impl Cagents {
                 // A paste or attachment still arriving only disables Fresh in
                 // place (see `stopped`); withdrawing the offer would swap the
                 // primary button for Close under the pointer.
-                runtime.offers_fresh_conversation()
+                (runtime.offers_fresh_conversation()
+                    || (runtime.disconnected && self.chat_ui.fresh_offers.contains(&card)))
                     && self.card_state(card).is_some_and(|state| matches!(&state.kind, CardKind::Chat(current) if current == &runtime.session || current == &runtime.return_session()))
             }
             _ => {
@@ -2912,7 +3018,7 @@ impl Cagents {
         // An opening pane may not be in the writable workspace yet.
         if (self.chat_closed_elsewhere(target.card)
             || self.chat_awaiting_admission(target.card)
-            || self.chat_start_pending(target.card))
+            || self.chat_start_refuses_sending(target.card))
             && self.refuse_send(target)
         {
             return true;
@@ -3292,6 +3398,16 @@ impl Cagents {
     }
     /// Why the window can't go for a chat whose pane isn't live to say so.
     pub(in crate::app) fn parked_chat_restart_blocker(&self) -> Option<&'static str> {
+        self.parked_chat_blocker(|_| false)
+    }
+    /// Why an update must wait for one; see [`Self::pane_update_blocker`].
+    pub(in crate::app) fn parked_chat_update_blocker(&self) -> Option<&'static str> {
+        self.parked_chat_blocker(|owed| self.carried.keeps(owed))
+    }
+    fn parked_chat_blocker(
+        &self,
+        carries: impl Fn(&attachment_inserts::Owed<'_>) -> bool,
+    ) -> Option<&'static str> {
         self.chat_ui
             .parked
             .iter()
@@ -3311,15 +3427,16 @@ impl Cagents {
                         }
                     })
                 } else {
-                    runtime.restart_blocker()
+                    runtime.update_blocker(&carries)
                 }
             })
             .or_else(|| {
                 // An open chat between runtimes holds them for its next one.
                 self.chat_ui
                     .unsent_attachments
-                    .keys()
-                    .any(|card| {
+                    .iter()
+                    .filter(|(_, unsent)| !carries(&unsent.owed()))
+                    .any(|(card, _)| {
                         !self.returned_close_is_hidden(*card)
                             && self.card_state(*card).is_some_and(|state| {
                                 state.existence.is_open() && matches!(state.kind, CardKind::Chat(_))
@@ -3388,6 +3505,9 @@ impl Cagents {
                 false
             }
             _ if self.chat_out_of_reach(card) => false,
+            // Its page is only the saved conversation: the agent connecting
+            // behind it may be at work.
+            Some(CardRuntime::Chat(_)) if self.chat_opens_to_page(card) => false,
             // Closing gives up the start under way, and with it the agent it
             // goes back to. A start that only waits to be admitted leaves the
             // agent as it is; see `chat_abandon_start`.
@@ -3738,7 +3858,7 @@ impl Cagents {
         };
         let mode = snapshot
             .as_deref()
-            .and_then(|snapshot| snapshot.permission_mode.as_deref());
+            .and_then(|snapshot| snapshot.permission_mode_ahead());
         let launch = match local_return_launch(&session, mode) {
             Ok(launch) => launch,
             Err(error) => {
@@ -4104,6 +4224,7 @@ impl Cagents {
         self.chat_ui.capacity_offers.remove(&card);
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
             runtime.capacity_refusal = None;
+            runtime.missing_cli_failure = None;
             runtime.view_refused = None;
             if intent == chat::Intent::Resume && runtime.resumes_in_place() {
                 runtime.freeze_resume_source();

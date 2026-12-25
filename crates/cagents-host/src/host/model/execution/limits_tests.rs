@@ -116,7 +116,12 @@ fn a_held_run_is_sent_only_what_carries_it_on() {
     let waiting = registry.held_agent_runs().unwrap();
     assert_eq!(waiting.len(), 1);
     assert_eq!((waiting[0].run, waiting[0].stopped_ms), (run, 5));
-    assert!(waiting[0].may_go_on);
+    assert!(waiting[0].may_go_on && !waiting[0].waits_for_newer);
+    let mark = [run.to_string()];
+    let marks = |sql: &str| registry.db.execute(sql, mark.clone()).unwrap();
+    marks("INSERT INTO holds(subject, feature) VALUES (?1, 'a later one')");
+    assert!(registry.held_agent_runs().unwrap()[0].waits_for_newer);
+    marks("DELETE FROM holds WHERE subject = ?1");
     // The next daemon finds it as it is.
     registry.interrupt_unproven_agent_runs(6).unwrap();
     assert_eq!(registry.agent_run(run).unwrap(), held);
@@ -152,6 +157,36 @@ fn a_held_run_is_sent_only_what_carries_it_on() {
     assert_eq!(ended.started_ms, Some(2));
     assert!(stopped(&registry.db, run).unwrap().is_none());
     assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
+}
+
+/// What waits behind a run at its limit waits for what that run does, until it
+/// goes on. The run itself was given to its provider, so it isn't listed.
+#[test]
+fn a_run_behind_a_limited_one_waits_for_usage() {
+    use crate::chat::waiting_work::For;
+    let (mut registry, _directory, spawn) = fixture();
+    let (head, queued) = stopped_at_limit(&mut registry, &spawn, 5);
+    let waits = |registry: &Registry| -> Vec<_> {
+        registry
+            .waiting_agent_runs(head.agent.id)
+            .unwrap()
+            .into_iter()
+            .map(|run| (run.id, run.waits))
+            .collect()
+    };
+    assert_eq!(waits(&registry), [(queued, For::Usage)]);
+    // An automation's run is held for its sign-in or for capacity too.
+    registry
+        .db
+        .execute(
+            "UPDATE agent_run_limits
+             SET result = json_set(result, '$.diagnostic', 'authentication_error: invalid credentials')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(waits(&registry), [(queued, For::Access)]);
+    go_on(&mut registry, head.run.id, 6);
+    assert_eq!(waits(&registry), [(queued, For::Turn)]);
 }
 
 fn said(text: &str, input_tokens: u64, output_tokens: u64) -> ResultSummary {
@@ -701,6 +736,7 @@ fn lost_connections_are_one_trouble_however_long_each_try_took() {
         cut: false,
         counted: true,
         updated: false,
+        prompt_key: None,
     };
     let lost = last(Cause::Connection, 6);
     assert!(Cause::Connection.recurs(&lost, (30 + 59) * MINUTE));
@@ -775,7 +811,7 @@ fn a_run_cut_off_with_its_daemon_goes_on_as_the_same_run() {
         let (mut registry, _directory, spawn) = fixture();
         let (run, queued) = at_work(&mut registry, &spawn);
         if told {
-            assert_eq!(registry.cut_off_agent_runs(5).unwrap(), 1);
+            assert_eq!(registry.cut_off_agent_runs(5, |_| false).unwrap(), 1);
             // What its process still says as it ends is about the turn that
             // was cut off.
             report(
@@ -1195,6 +1231,57 @@ fn only_a_start_since_the_run_last_went_on_is_the_computer_going_down() {
     assert!(!down(&registry));
 }
 
+/// What to look for in the conversation is the run's own prompt, which later
+/// turns only asked it to go on from, and only once the power failed.
+#[test]
+fn only_a_power_cut_puts_the_prompt_of_a_run_at_risk() {
+    let began = |registry: &mut Registry, run: RunId, key: &str, at: u64| {
+        assert!(claim(registry, run, at));
+        let revision = registry.agent_run(run).unwrap().revision;
+        let provider_key = key.to_owned();
+        registry
+            .report_agent_run(run, revision, Update::Started { provider_key }, at)
+            .unwrap();
+        assert_eq!(registry.agent_run_prompt_at_risk(run).unwrap(), None);
+    };
+    for between in ["nothing", "limit", "update", "kill"] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (run, _queued) = at_work(&mut registry, &spawn);
+        let first = registry.agent_run(run).unwrap().provider_key;
+        assert!(first.is_some());
+        match between {
+            "limit" => {
+                report(&mut registry, run, State::Failed, limited(), 5);
+                let chat = chat(&registry, run);
+                assert!(registry.carry_on_held_run(run, chat, "Go on").unwrap());
+            }
+            "update" => update(&mut registry, run, 5, Some(said("Half.", 1, 1))),
+            "kill" => registry.interrupt_unproven_agent_runs(5).unwrap(),
+            _ => {}
+        }
+        if between != "nothing" {
+            assert_eq!(registry.agent_run_prompt_at_risk(run).unwrap(), None);
+            began(&mut registry, run, "asked to go on", 6);
+        }
+        registry.lose_power(10).unwrap();
+        let at_risk = registry.agent_run_prompt_at_risk(run).unwrap();
+        assert_eq!(at_risk, first, "{between}");
+
+        // It was gone, so the next turn has it.
+        registry.ask_agent_run_again(run).unwrap();
+        began(&mut registry, run, "asked again", 11);
+        registry.interrupt_unproven_agent_runs(12).unwrap();
+        assert_eq!(
+            registry.agent_run_prompt_at_risk(run).unwrap(),
+            None,
+            "a process that is killed has written out what it was asked"
+        );
+        began(&mut registry, run, "asked to go on again", 13);
+        let left = left(&registry.db, run).unwrap().unwrap();
+        assert_eq!(left.prompt_key.as_deref(), Some("asked again"));
+    }
+}
+
 /// Lost again before it went on, which its work can't have done.
 #[test]
 fn a_run_that_has_yet_to_go_on_did_not_take_the_computer_down() {
@@ -1227,9 +1314,26 @@ fn a_cut_off_session_goes_on_until_its_run_ends_or_a_person_takes_over() {
             (run.agent, chat(&registry, run.id))
         };
         let going_on = |registry: &Registry| registry.cut_off_sessions_going_on().unwrap();
+        let waits = |registry: &Registry| {
+            let runs = registry.cut_off_runs_going_on().unwrap();
+            runs.iter().map(|cut| cut.waits).collect::<Vec<_>>()
+        };
         assert!(going_on(&registry).is_empty(), "{case}");
         registry.interrupt_unproven_agent_runs(6).unwrap();
         assert_eq!(going_on(&registry), BTreeSet::from([cut]), "{case}");
+        assert_eq!(waits(&registry), [true], "{case}");
+        // One that a later version marked doesn't go on here, and can still be
+        // stopped.
+        registry
+            .db
+            .execute(
+                "INSERT INTO holds(subject, feature) VALUES (?1, 'a later one')",
+                [run.to_string()],
+            )
+            .unwrap();
+        assert!(going_on(&registry).is_empty(), "{case}");
+        assert_eq!(waits(&registry), [true], "{case}");
+        registry.db.execute("DELETE FROM holds", []).unwrap();
         if case == "taken over" {
             registry.claim_agent_interaction(agent, None).unwrap();
             assert!(going_on(&registry).is_empty());
@@ -1249,6 +1353,7 @@ fn a_cut_off_session_goes_on_until_its_run_ends_or_a_person_takes_over() {
         if case == "ends" {
             start(&mut registry, run, 8);
             assert_eq!(going_on(&registry), BTreeSet::from([cut]));
+            assert_eq!(waits(&registry), [false], "it is under way");
         }
         let revision = registry.agent_run(run).unwrap().revision;
         let state = if case == "ends" {
@@ -1325,6 +1430,22 @@ fn a_cut_off_run_that_cannot_go_on_is_left_to_look_at() {
     assert!(registry.agent_has_unverified_run(ended.agent).unwrap());
 }
 
+/// A daemon that ends before it took up a session leaves it at work in its
+/// helper, so its run isn't cut off either.
+#[test]
+fn a_run_whose_session_stays_with_its_helper_is_not_cut_off() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    let session = chat(&registry, run).to_string();
+    let before = registry.agent_run(run).unwrap();
+    assert_eq!(
+        registry.cut_off_agent_runs(5, |id| id == session).unwrap(),
+        0
+    );
+    assert_eq!(registry.agent_run(run).unwrap(), before);
+    assert_eq!(registry.cut_off_agent_runs(6, |_| false).unwrap(), 1);
+}
+
 /// A person who wrote to the agent decides what it does next, and one that may
 /// never have had its prompt has nothing to go on with.
 #[test]
@@ -1342,7 +1463,11 @@ fn a_run_someone_else_decides_about_is_only_interrupted() {
         if case == "taken over" {
             registry.claim_agent_interaction(agent, None).unwrap();
         }
-        assert_eq!(registry.cut_off_agent_runs(5).unwrap(), 0, "{case}");
+        assert_eq!(
+            registry.cut_off_agent_runs(5, |_| false).unwrap(),
+            0,
+            "{case}"
+        );
         registry.interrupt_unproven_agent_runs(6).unwrap();
         let ended = registry.agent_run(run).unwrap();
         assert_eq!(ended.state, State::Interrupted, "{case}");
@@ -1419,6 +1544,33 @@ fn a_run_from_before_stops_were_kept_can_be_asked_to_stop() {
         registry.ask_agent_to_stop(chat, asked).unwrap();
         assert_eq!(stop_kept(&registry, run), u8::from(asked));
     }
+}
+
+/// Before it killed a daemon that keeps neither, an update noted that the run
+/// was at work, which nobody had asked it to stop, and in which mode.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_run_a_killed_daemon_had_at_work_goes_on_in_its_permission_mode() {
+    let (mut registry, directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    let chat = chat(&registry, run);
+    drop(registry);
+    let path = directory.path().join("model.sqlite3");
+    crate::host::model::schema::downgrade(&path, 65).unwrap();
+    let mut registry = Registry::at(&path).unwrap();
+    for ended in [TerminalId::new(), chat] {
+        registry
+            .continue_ended_agent(ended, Some("plan"), 5)
+            .unwrap();
+    }
+    registry.interrupt_unproven_agent_runs(6).unwrap();
+    let went_on = registry.agent_run(run).unwrap();
+    assert_eq!(went_on.state, State::Accepted);
+    assert!(registry.agent_run_resumes_after_update(run).unwrap());
+    assert_eq!(
+        registry.agent_chosen_mode(went_on.agent).unwrap(),
+        Some("plan".into())
+    );
 }
 
 /// An older daemon would send a cut off run on as one a limit stopped.

@@ -1,4 +1,5 @@
 use std::{
+    cell::LazyCell,
     io::{self, Read},
     net::Shutdown,
     os::{
@@ -19,7 +20,8 @@ use crate::{
         ServerEnvelope, ServerEnvelopeRef, ServerMessage, ServerResponse, ShutdownOperation,
         ShutdownOutcome, TerminalDescriptor, TerminalScroll, TerminalSnapshot, TerminalVisibility,
         WireTerminalEvent,
-        capabilities::{Capabilities, Capability, Hello, read_hello},
+        any_version::{First, read_first},
+        capabilities::{Capabilities, Capability, Hello, Trailer},
         named::Frame as RequestFrame,
         validate_proof,
     },
@@ -28,16 +30,19 @@ use crate::{
 use super::{
     control_gate::{self, ControlGate, Exclusive, Shared, WaitFailure},
     delivery::DeliveryQueue,
+    parting,
     state::{
         ClientId, DescriptorProjection, HostState, SharedHost, resolve_current_transcript,
         send_error, spawn_terminal,
     },
+    taking_up::Needs,
 };
 
 pub(super) mod older_clients;
 use older_clients::{is_cli_peer, older_client};
 
 mod abandonment;
+pub(super) mod any_version;
 mod device_files;
 mod dispatch;
 use dispatch::process_admitted_request;
@@ -72,25 +77,32 @@ mod workspace_progress_tests;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 struct HandshakeReader<'a> {
-    stream: &'a mut UnixStream,
+    stream: &'a UnixStream,
     deadline: Instant,
 }
 
 impl Read for HandshakeReader<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let timeout = remaining_handshake_timeout(self.deadline, Instant::now())?;
-        self.stream.set_read_timeout(Some(timeout))?;
-        self.stream.read(buffer)
+        let mut stream = self.stream;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.read(buffer)
     }
 }
 
 fn read_handshake_frame(
-    stream: &mut UnixStream,
+    stream: &UnixStream,
     deadline: Instant,
-) -> Result<Option<Hello<ClientEnvelope>>, FrameError> {
-    read_hello(
+) -> Result<Option<First<Hello<ClientEnvelope>>>, FrameError> {
+    read_first(
         &mut HandshakeReader { stream, deadline },
         MAX_CLIENT_FRAME_BYTES,
+        // Read as every later one of the connection is: in the protocol the
+        // frame begins with.
+        |payload| {
+            let (protocol, _) = postcard::take_from_bytes::<u16>(payload)?;
+            crate::terminal_ipc::decoding_from(protocol, || Hello::decode(payload))
+        },
     )
 }
 
@@ -291,8 +303,18 @@ fn may_release_retention(request: &ClientRequest) -> bool {
     )
 }
 
+/// A frame in another protocol than its connection's, or one never served.
+fn unsupported(version: u16, protocol: Option<u16>) -> ProtocolError {
+    let expected = protocol.unwrap_or(PROTOCOL_VERSION);
+    ProtocolError::new(
+        ProtocolErrorCode::UnsupportedVersion,
+        format!("protocol version {version} is unsupported; expected {expected}"),
+        false,
+    )
+}
+
 /// Whether the peer process runs the `cagents` CLI, the only client this
-/// daemon serves at an older protocol.
+/// daemon serves from before `OLDEST_PROTOCOL`.
 fn peer_runs_cli(pid: u32) -> bool {
     crate::process::program_of(pid)
         .is_ok_and(|(executable, command_line)| is_cli_peer(&executable, &command_line))
@@ -304,6 +326,28 @@ fn serve_with<R: Into<Answer>>(
     client_id: ClientId,
     host: SharedHost,
     handle: fn(&SharedHost, ClientId, ClientRequest) -> Result<RequestOutcome<R>, ProtocolError>,
+) {
+    serve_connection_inner(
+        stream,
+        client_id,
+        host,
+        |host, client, request, _, _| handle(host, client, request).map_err(WireFailure::from),
+        |_| false,
+        // A named request wouldn't reach `handle`, which is to see what is typed.
+        Some(Capability::TerminalTyping),
+    );
+}
+
+#[cfg(test)]
+pub(in crate::host) fn serve_with_handler(
+    stream: UnixStream,
+    client_id: ClientId,
+    host: SharedHost,
+    handle: impl Fn(
+        &SharedHost,
+        ClientId,
+        ClientRequest,
+    ) -> Result<(ServerResponse, Vec<ServerMessage>, bool), ProtocolError>,
 ) {
     serve_connection(stream, client_id, host, |host, client, request, _, _| {
         handle(host, client, request).map_err(WireFailure::from)
@@ -329,6 +373,8 @@ fn serve_connection<R: Into<Answer>>(
         handle,
         #[cfg(test)]
         |_| false,
+        #[cfg(test)]
+        None,
     );
 }
 
@@ -356,7 +402,81 @@ pub(super) fn serve_with_fixture_user(
             answer_wire_request(host, client, request, Some(reader), transcript)
         },
         fixture_user,
+        None,
     );
+}
+
+/// Who is at the other end of a connection.
+struct Peer {
+    pid: Option<u32>,
+    /// The person, typing in a shell they opened in one of this daemon's
+    /// terminals.
+    person_shell: bool,
+    /// Whether it is a hosted session's process, which may do only what that
+    /// session's authority allows.
+    requires_session_authority: bool,
+}
+
+/// Finds out who a connection is and keeps that for all its requests.
+fn record_peer(
+    host: &SharedHost,
+    client_id: ClientId,
+    reader: &UnixStream,
+    #[cfg(test)] fixture_user: &impl Fn(crate::daemon::PeerCredentials) -> bool,
+) -> Peer {
+    // After the first frame, Darwin's peer PID names the process that
+    // actually used the socket. Keep the connection's restriction
+    // through every subsequent request, even if its peer reparents.
+    let peer = crate::daemon::peer_credentials(reader)
+        .ok()
+        .filter(|peer| peer.uid == crate::daemon::current_uid() && peer.pid > 0);
+    let mut requires_session_authority = peer.is_none_or(|peer| {
+        #[cfg(test)]
+        if fixture_user(peer) {
+            return false;
+        }
+        crate::daemon::peer_requires_session_authority(reader, peer)
+    });
+    let process = peer
+        .filter(|_| requires_session_authority)
+        .and_then(|peer| crate::daemon::peer_process(reader, peer).ok());
+    // A process in one of the daemon's terminals is the person's
+    // when they typed it in a shell they opened, with no agent CLI
+    // between: it acts for them, as in a terminal outside cagents.
+    let presenter = peer
+        .filter(|_| requires_session_authority)
+        .and_then(|peer| super::agent_execution::presenter::observe(host, reader, peer));
+    let person_shell = presenter.as_ref().is_some_and(|presenter| presenter.person);
+    if person_shell {
+        requires_session_authority = false;
+    }
+    let pid = peer.map(|peer| peer.pid);
+    let confinement = peer.map(|peer| crate::daemon::socket_peer_confinement(reader, peer));
+    let unconfined = match confinement {
+        Some(crate::daemon::Confinement::Unconfined) => true,
+        Some(crate::daemon::Confinement::Confined(reason)) => {
+            if requires_session_authority {
+                tracing::debug!(client_id, pid, ?reason, "peer classified as confined");
+            }
+            false
+        }
+        None => false,
+    };
+    if host.watchers().contains_client(client_id) {
+        host.client_standing().record_peer(
+            client_id,
+            pid,
+            process,
+            requires_session_authority,
+            unconfined,
+            presenter,
+        );
+    }
+    Peer {
+        pid,
+        person_shell,
+        requires_session_authority,
+    }
 }
 
 fn serve_connection_inner<R: Into<Answer>>(
@@ -371,6 +491,7 @@ fn serve_connection_inner<R: Into<Answer>>(
         Option<&std::path::Path>,
     ) -> Result<RequestOutcome<R>, WireFailure>,
     #[cfg(test)] fixture_user: impl Fn(crate::daemon::PeerCredentials) -> bool,
+    #[cfg(test)] withheld: Option<Capability>,
 ) {
     let registration = Registration::new(Arc::clone(&host), client_id);
     let delivery = Arc::clone(&registration.delivery);
@@ -400,17 +521,18 @@ fn serve_connection_inner<R: Into<Answer>>(
     let mut codec = FrameCodec::new(MAX_CLIENT_FRAME_BYTES);
     let mut connected = false;
     // The first frame's version is the connection's: this protocol's, or an
-    // older one this daemon still serves to the CLI of a chat carried across
-    // an update. Any other older client is refused as before.
+    // older one this daemon still serves (see `older_clients`).
     let mut protocol = None;
     let mut older = None;
     let mut negotiated = Capabilities::default();
     let mut person_shell = false;
+    // Whether the client's program may run in a session that isn't there yet.
+    let mut unplaced = false;
     let mut pending_transcript = None;
     #[cfg(feature = "development")]
     let mut fixture_peer = None;
     loop {
-        let (envelope, offer, expected_device) = if connected {
+        let (envelope, offer, expected_device, positions_from) = if connected {
             // An older CLI's requests are read as it encoded them; see
             // `REQUEST_FIELDS_DECODED_WITHOUT`.
             let frame =
@@ -418,8 +540,17 @@ fn serve_connection_inner<R: Into<Answer>>(
                     codec.read_decoding(&mut reader, RequestFrame::decode)
                 });
             match frame {
-                Ok(Some(RequestFrame::Baseline(envelope))) => (envelope, Ok(None), None),
+                Ok(Some(RequestFrame::Baseline(envelope))) => (envelope, Ok(None), None, None),
                 Ok(Some(RequestFrame::Named(frame))) => {
+                    if protocol != Some(frame.version) {
+                        let error = unsupported(frame.version, protocol);
+                        let _ = push_error(&delivery, &host, frame.request_id, error);
+                        break;
+                    }
+                    let Some(in_hand) = delivery.take() else {
+                        break;
+                    };
+                    let _request = parting::carry_out(in_hand);
                     if !named::serve(
                         &host,
                         client_id,
@@ -436,71 +567,53 @@ fn serve_connection_inner<R: Into<Answer>>(
                 _ => break,
             }
         } else {
-            let Ok(Some(Hello {
+            let Hello {
                 envelope,
                 capabilities,
                 device_id,
-            })) = read_handshake_frame(&mut reader, handshake_deadline)
-            else {
-                break;
+                turn,
+            } = match read_handshake_frame(&reader, handshake_deadline) {
+                Ok(Some(First::Ordinary(hello))) => hello,
+                Ok(Some(First::Ask(ask))) => {
+                    delivery.mute();
+                    let peer = LazyCell::new(|| {
+                        record_peer(
+                            &host,
+                            client_id,
+                            &reader,
+                            #[cfg(test)]
+                            &fixture_user,
+                        )
+                    });
+                    any_version::serve(&host, client_id, &reader, ask, &peer);
+                    break;
+                }
+                _ => break,
             };
-            (envelope, capabilities, device_id)
+            (envelope, capabilities, device_id, turn)
         };
+        // Until this round ends, the frame counts as in hand.
+        let Some(in_hand) = delivery.take() else {
+            break;
+        };
+        let carrying_out = parting::carry_out(in_hand);
         if protocol.is_none() {
-            // After the first frame, Darwin's peer PID names the process that
-            // actually used the socket. Keep the connection's restriction
-            // through every subsequent request, even if its peer reparents.
-            let peer = crate::daemon::peer_credentials(&reader)
-                .ok()
-                .filter(|peer| peer.uid == crate::daemon::current_uid() && peer.pid > 0);
-            let mut requires_session_authority = peer.is_none_or(|peer| {
+            let starting = !host.lifecycle().taking_up().is_open();
+            let peer = record_peer(
+                &host,
+                client_id,
+                &reader,
                 #[cfg(test)]
-                if fixture_user(peer) {
-                    return false;
-                }
-                crate::daemon::peer_requires_session_authority(&reader, peer)
-            });
-            let process = peer
-                .filter(|_| requires_session_authority)
-                .and_then(|peer| crate::daemon::peer_process(&reader, peer).ok());
-            // A process in one of the daemon's terminals is the person's
-            // when they typed it in a shell they opened, with no agent CLI
-            // between: it acts for them, as in a terminal outside cagents.
-            let presenter = peer
-                .filter(|_| requires_session_authority)
-                .and_then(|peer| super::agent_execution::presenter::observe(&host, &reader, peer));
-            person_shell = presenter.as_ref().is_some_and(|presenter| presenter.person);
-            if person_shell {
-                requires_session_authority = false;
-            }
-            let pid = peer.map(|peer| peer.pid);
-            let confinement =
-                peer.map(|peer| crate::daemon::socket_peer_confinement(&reader, peer));
-            let unconfined = match confinement {
-                Some(crate::daemon::Confinement::Unconfined) => true,
-                Some(crate::daemon::Confinement::Confined(reason)) => {
-                    if requires_session_authority {
-                        tracing::debug!(client_id, pid, ?reason, "peer classified as confined");
-                    }
-                    false
-                }
-                None => false,
-            };
+                &fixture_user,
+            );
+            person_shell = peer.person_shell;
+            unplaced = starting && (peer.requires_session_authority || peer.person_shell);
             #[cfg(feature = "development")]
             {
-                fixture_peer = pid;
+                fixture_peer = peer.pid;
             }
-            if host.watchers().contains_client(client_id) {
-                host.client_standing().record_peer(
-                    client_id,
-                    pid,
-                    process,
-                    requires_session_authority,
-                    unconfined,
-                    presenter,
-                );
-            }
-            older = older_client(envelope.version).filter(|_| pid.is_some_and(peer_runs_cli));
+            older = older_client(envelope.version)
+                .filter(|client| !client.only_cli() || peer.pid.is_some_and(peer_runs_cli));
             if let Some(client) = older {
                 delivery.speak_older(client);
             }
@@ -509,16 +622,13 @@ fn serve_connection_inner<R: Into<Answer>>(
             }
         }
         if protocol != Some(envelope.version) {
-            let expected = protocol.unwrap_or(PROTOCOL_VERSION);
-            let error = ProtocolError::new(
-                ProtocolErrorCode::UnsupportedVersion,
-                format!(
-                    "protocol version {} is unsupported; expected {expected}",
-                    envelope.version
-                ),
-                false,
-            );
-            let _ = push_error(&delivery, &host, envelope.request_id, error);
+            let error = unsupported(envelope.version, protocol);
+            let told = push_error(&delivery, &host, envelope.request_id, error);
+            // A newer client that still speaks this protocol greets once more
+            // in it: see `client_session::Greeting`.
+            if protocol.is_none() && envelope.version > PROTOCOL_VERSION && told.is_ok() {
+                continue;
+            }
             break;
         }
         if let Some(client) = older
@@ -531,7 +641,7 @@ fn serve_connection_inner<R: Into<Answer>>(
         if !connected {
             let ClientRequest::Connect {
                 expected_host,
-                resume,
+                mut resume,
             } = envelope.request
             else {
                 let error = ProtocolError::new(
@@ -553,9 +663,38 @@ fn serve_connection_inner<R: Into<Answer>>(
                 let _ = push_error(&delivery, &host, envelope.request_id, error);
                 break;
             }
-            // Resume continues to negotiate only identity, when explicitly offered.
-            let identity = Capabilities::only(Capability::DeviceIdentity);
-            let capabilities = if older.is_none() && resume.is_empty() {
+            let taking_up = host.lifecycle().taking_up();
+            let admitted = if unplaced {
+                taking_up.wait_for(&host, Needs::Everything)
+            } else {
+                taking_up.admit_resume(&host, &resume)
+            };
+            if let Err(error) = admitted {
+                let _ = push_error(&delivery, &host, envelope.request_id, error);
+                break;
+            }
+            if unplaced {
+                // What it may do goes by the session it runs in.
+                person_shell = record_peer(
+                    &host,
+                    client_id,
+                    &reader,
+                    #[cfg(test)]
+                    &fixture_user,
+                )
+                .person_shell;
+            }
+            // An earlier turn counted these events, and this one's start over.
+            if positions_from.is_some_and(|turn| Some(turn) != host.turn()) {
+                for cursor in &mut resume {
+                    cursor.event_sequence = 0;
+                }
+            }
+            // A client that resumes is answered only what it goes on with.
+            let resumable = Capabilities::only(Capability::DeviceIdentity)
+                .with(Capability::DaemonLeaving)
+                .with(Capability::TerminalTyping);
+            let capabilities = if resume.is_empty() {
                 let Ok(offer) = offer else {
                     let _ = push_error(
                         &delivery,
@@ -569,16 +708,17 @@ fn serve_connection_inner<R: Into<Answer>>(
                     );
                     break;
                 };
-                offer.map(|offer| Capabilities::supported().intersect(offer))
-            } else if older.is_none() {
-                offer
-                    .ok()
-                    .flatten()
-                    .filter(|offer| offer.contains(Capability::DeviceIdentity))
-                    .map(|_| identity)
+                offer.map(|offer| {
+                    let agreed = Capabilities::supported().intersect(offer);
+                    older.map_or(agreed, |client| client.may_name(agreed))
+                })
             } else {
-                None
+                // Any offer shows that the client reads what follows a reply.
+                offer.ok().flatten().map(|offer| resumable.intersect(offer))
             };
+            #[cfg(test)]
+            let capabilities = capabilities
+                .map(|agreed| withheld.map_or(agreed, |capability| agreed.without(capability)));
             let device_id = capabilities
                 .filter(|capabilities| capabilities.contains(Capability::DeviceIdentity))
                 .and_then(|_| host.device_id());
@@ -604,7 +744,11 @@ fn serve_connection_inner<R: Into<Answer>>(
                 } else {
                     capabilities.without(Capability::PersonStanding)
                 };
-                (capabilities, device_id)
+                Trailer {
+                    capabilities,
+                    device_id,
+                    turn: host.turn(),
+                }
             });
             let proof = current_proof(&host);
             if let Some(expected) = expected_host.as_ref()
@@ -650,9 +794,11 @@ fn serve_connection_inner<R: Into<Answer>>(
             {
                 break;
             }
-            negotiated = answer
-                .map(|(capabilities, _)| capabilities)
-                .unwrap_or_default();
+            host.client_standing().admit(client_id);
+            negotiated = answer.map(|answer| answer.capabilities).unwrap_or_default();
+            if negotiated.contains(Capability::DaemonLeaving) {
+                delivery.knows_last_word();
+            }
             for message in replay {
                 let message = ServerEnvelope {
                     version: PROTOCOL_VERSION,
@@ -674,6 +820,13 @@ fn serve_connection_inner<R: Into<Answer>>(
         if let Err(error) = validate_proof(envelope.proof.as_ref(), &current_proof(&host)) {
             let _ = push_error(&delivery, &host, envelope.request_id, error);
             break;
+        }
+
+        if let Err(error) = host.lifecycle().taking_up().admit(&host, &envelope.request) {
+            if push_error(&delivery, &host, envelope.request_id, error).is_err() {
+                break;
+            }
+            continue;
         }
 
         let request_id = envelope.request_id;
@@ -746,6 +899,12 @@ fn serve_connection_inner<R: Into<Answer>>(
         let transcript = pending_transcript
             .as_ref()
             .and_then(|recording| recording.for_request(&request));
+        let mut peer_request = (!matches!(
+            &request,
+            ClientRequest::PeerChallenge | ClientRequest::PeerAuthenticate { .. }
+        ))
+        .then(|| super::device_trust::begin_request(&host, client_id, &delivery))
+        .flatten();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             handle(&host, client_id, request, &reader, transcript)
         }))
@@ -771,7 +930,14 @@ fn serve_connection_inner<R: Into<Answer>>(
                 let response = match response.into() {
                     Answer::Now(response) => response,
                     Answer::Later(unanswered) => {
-                        answer_later(&host, client_id, &delivery, request_id, unanswered);
+                        answer_later(
+                            &host,
+                            client_id,
+                            &delivery,
+                            request_id,
+                            unanswered,
+                            peer_request.take(),
+                        );
                         continue;
                     }
                 };
@@ -789,7 +955,11 @@ fn serve_connection_inner<R: Into<Answer>>(
                     ) {
                         Ok(response) => response.into(),
                         Err(error) => {
-                            if push_error(&delivery, &host, request_id, error).is_err() {
+                            if push_error(&delivery, &host, request_id, error).is_err()
+                                || peer_request
+                                    .take()
+                                    .is_some_and(super::device_trust::InFlightRequest::finish)
+                            {
                                 break;
                             }
                             continue;
@@ -797,9 +967,18 @@ fn serve_connection_inner<R: Into<Answer>>(
                     },
                     response => response,
                 };
+                if shutdown {
+                    // Before the answer, since whoever has it may end the
+                    // daemon at once.
+                    host.lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .stay_away();
+                }
                 let response_failed =
                     push_response(&delivery, &proof, request_id, response).is_err();
                 if shutdown {
+                    // It is answered before the daemon says its last word.
+                    drop(carrying_out);
                     host.lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .request_shutdown();
@@ -833,6 +1012,13 @@ fn serve_connection_inner<R: Into<Answer>>(
                     break;
                 }
             }
+        }
+        drop(hold);
+        if peer_request
+            .take()
+            .is_some_and(super::device_trust::InFlightRequest::finish)
+        {
+            break;
         }
     }
 
@@ -1814,6 +2000,44 @@ fn admit_shared_request_after_sandbox_approval(
     super::worktree_removal::admit(host, request)
 }
 
+/// Admits `request`, which holds `shared`, after asking the person where a
+/// sandboxed session needs their go-ahead. What that session opens stays
+/// admitted by the token this returns.
+fn admit_shared_request_or_ask<'gate>(
+    host: &SharedHost,
+    client_id: ClientId,
+    gate: &'gate ControlGate,
+    shared: &mut Option<Shared<'gate>>,
+    request: &ClientRequest,
+    stream: Option<&UnixStream>,
+) -> Result<Option<uuid::Uuid>, WireFailure> {
+    use super::agent_execution::terminals::AdmissionOutcome;
+    match admit_shared_request_or_challenge(host, client_id, request)? {
+        AdmissionOutcome::Admitted => Ok(None),
+        // The calling process was proved unconfined outside its provider's
+        // sandbox (for example, after provider-side escalation). Mint a
+        // single-connection approval token so a browser CDP endpoint
+        // stays admitted across the 1-second recheck while the session lives.
+        AdmissionOutcome::AdmittedOutsideSandbox => Ok(Some(uuid::Uuid::new_v4())),
+        AdmissionOutcome::NeedsSandboxApproval(challenge) => {
+            // Release control admission while waiting on the person so shutdown,
+            // updates, and unrelated requests proceed unimpeded.
+            drop(shared.take());
+            await_sandbox_approval(host, client_id, stream, challenge)?;
+            *shared = Some(if terminal_io_request(request) {
+                gate.terminal_io()
+            } else {
+                gate.shared()
+            });
+            if stream.is_some_and(|stream| request_abandoned(stream, false)) {
+                return Err(WireFailure::Abandoned);
+            }
+            admit_shared_request_after_sandbox_approval(host, client_id, request)?;
+            Ok(Some(uuid::Uuid::new_v4()))
+        }
+    }
+}
+
 const SANDBOX_APPROVAL_POLL: Duration = Duration::from_millis(100);
 
 /// Presents `challenge` on the session's native chat pane and waits without
@@ -2040,6 +2264,15 @@ fn answer_wire_request(
         ensure_request_open(host, &request)?;
         ensure_startup_recovery_request(host, &request)
     })?;
+    if let ClientRequest::ChatCommand { chat_id, command }
+    | ClientRequest::ChatDeliver {
+        chat_id, command, ..
+    } = &request
+        && (command.gives_work() || matches!(command, crate::chat::Command::SendQueuedNow))
+    {
+        // Before the gate, so that no other chat waits for one that starts.
+        super::agent_execution::continuation::started(host, *chat_id);
+    }
     let gate = control_gate(host);
     if let ClientRequest::DeviceOperation {
         operation: crate::device_service::Operation::RemoveMergedWorktree { .. },
@@ -2137,33 +2370,8 @@ fn answer_wire_request(
         }
         None => (None, Some(gate.shared())),
     };
-    let mut sandbox_approval = None;
-    match admit_shared_request_or_challenge(host, client_id, &request)? {
-        super::agent_execution::terminals::AdmissionOutcome::Admitted => {}
-        super::agent_execution::terminals::AdmissionOutcome::AdmittedOutsideSandbox => {
-            // The calling process was proved unconfined outside its provider's
-            // sandbox (for example, after provider-side escalation). Mint a
-            // single-connection approval token so a browser CDP endpoint
-            // stays admitted across the 1-second recheck while the session lives.
-            sandbox_approval = Some(uuid::Uuid::new_v4());
-        }
-        super::agent_execution::terminals::AdmissionOutcome::NeedsSandboxApproval(challenge) => {
-            // Release control admission while waiting on the person so shutdown,
-            // updates, and unrelated requests proceed unimpeded.
-            drop(shared.take());
-            await_sandbox_approval(host, client_id, stream, challenge)?;
-            shared = Some(if terminal_io_request(&request) {
-                gate.terminal_io()
-            } else {
-                gate.shared()
-            });
-            if stream.is_some_and(|stream| request_abandoned(stream, false)) {
-                return Err(WireFailure::Abandoned);
-            }
-            admit_shared_request_after_sandbox_approval(host, client_id, &request)?;
-            sandbox_approval = Some(uuid::Uuid::new_v4());
-        }
-    }
+    let sandbox_approval =
+        admit_shared_request_or_ask(host, client_id, &gate, &mut shared, &request, stream)?;
     if let ClientRequest::Agent {
         authority,
         operation: crate::agent_execution::Operation::Submit(submit),
@@ -2501,7 +2709,7 @@ pub(super) fn prepare_resume(
     proof: &HostSessionProof,
     request_id: u64,
     version: u16,
-    hello: Option<(Capabilities, Option<crate::device::DeviceId>)>,
+    hello: Option<Trailer>,
 ) -> Result<
     (
         Vec<crate::terminal_ipc::TerminalDescriptor>,
@@ -2551,9 +2759,7 @@ pub(super) fn prepare_resume(
         },
     };
     let size = match hello {
-        Some((capabilities, id)) => {
-            postcard::experimental::serialized_size(&capabilities.with_device_id(envelope, id))
-        }
+        Some(hello) => postcard::experimental::serialized_size(&hello.with_frame(envelope)),
         None => postcard::experimental::serialized_size(&envelope),
     };
     let mut remaining = size
@@ -2737,12 +2943,18 @@ fn answer_later(
     delivery: &Arc<DeliveryQueue>,
     request_id: u64,
     unanswered: super::chat::Unanswered,
+    peer_request: Option<super::device_trust::InFlightRequest>,
 ) {
+    // Here too, until the client heard about a thread that didn't start.
+    let in_hand = Arc::new(parting::hand_over());
     let answering = {
         let (host, delivery) = (Arc::clone(host), Arc::clone(delivery));
+        let in_hand = Arc::clone(&in_hand);
         // A connection that closed meanwhile hears nothing. The outcome is
         // saved all the same, for whoever asks for the message next.
         move || {
+            let _in_hand = in_hand;
+            let _peer_request = peer_request;
             let _ = match unanswered.settle() {
                 Ok(response) => {
                     push_response(&delivery, &current_proof(&host), request_id, response)
@@ -2775,6 +2987,7 @@ fn writer_loop(mut stream: UnixStream, delivery: Arc<DeliveryQueue>) {
             break;
         }
     }
+    delivery.finish_writing();
     let _ = stream.shutdown(Shutdown::Both);
 }
 

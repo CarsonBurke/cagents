@@ -93,8 +93,8 @@ struct Pending {
 #[derive(Debug, Default)]
 pub(super) struct State {
     generation: u64,
-    pending: Option<Pending>,
-    cached: Option<(Identity, Arc<BranchChangesModel>)>,
+    pending: HashMap<ActiveWorktreeKey, Pending>,
+    cached: HashMap<ActiveWorktreeKey, (Identity, Arc<BranchChangesModel>)>,
     /// The branch last read in each worktree and its comparison, which the
     /// panes showing it go on from once the branch has moved. A rebase
     /// detaches `HEAD` meanwhile.
@@ -102,23 +102,49 @@ pub(super) struct State {
 }
 
 impl State {
-    /// Which comparison is under way, for the projection check: rebinding
-    /// the source control cancels it.
+    /// Which comparisons are under way, for the projection check: leaving a
+    /// worktree cancels its own comparison without disturbing open secondary
+    /// inspectors.
     #[cfg(any(test, feature = "development"))]
     pub(super) fn projection_view(&self) -> String {
         format!(
-            "branch {} pending {:?}",
+            "branch {} pending {}",
             self.generation,
-            self.pending
-                .as_ref()
-                .map(|pending| (pending.generation, &pending.identity))
+            super::projection_oracle::sorted_entries(
+                self.pending
+                    .iter()
+                    .map(|(key, pending)| (key, (pending.generation, &pending.identity)))
+            ),
         )
     }
 
+    pub(super) fn is_pending(&self, key: &ActiveWorktreeKey) -> bool {
+        self.pending.contains_key(key)
+    }
+
     fn cancel(&mut self) {
-        if let Some(pending) = self.pending.take() {
+        for (_, pending) in self.pending.drain() {
             pending.cancellation.cancel();
         }
+    }
+
+    fn cancel_for(&mut self, key: &ActiveWorktreeKey) {
+        if let Some(pending) = self.pending.remove(key) {
+            pending.cancellation.cancel();
+        }
+    }
+
+    pub(super) fn retain_only(&mut self, active: &HashSet<ActiveWorktreeKey>) {
+        let drop_pending: Vec<ActiveWorktreeKey> = self
+            .pending
+            .keys()
+            .filter(|key| !active.contains(*key))
+            .cloned()
+            .collect();
+        for key in drop_pending {
+            self.cancel_for(&key);
+        }
+        self.cached.retain(|key, _| active.contains(key));
     }
 }
 
@@ -260,24 +286,36 @@ fn comparison_refused(
 }
 
 impl Cagents {
-    /// Called as soon as the sidebar changes binding, before the new status
-    /// load. No old worktree's Git process survives merely to be discarded.
-    pub(super) fn cancel_branch_changes(&mut self) {
-        self.branch_ui.cancel();
+    /// Cancels any in-flight branch comparison for `key`, leaving other open
+    /// inspectors' comparisons running.
+    pub(super) fn cancel_branch_changes_for(&mut self, key: &ActiveWorktreeKey) {
+        self.branch_ui.cancel_for(key);
     }
 
     /// Local files/status are already published before this independent task
-    /// starts. The single-entry cache retains immutable presentation rows across
-    /// ordinary status refreshes without cloning the file list.
+    /// starts. The per-worktree cache retains immutable presentation rows
+    /// across ordinary status refreshes without cloning the file list.
     pub(super) fn refresh_branch_changes(
         &mut self,
         snapshot: &RepositorySnapshot,
     ) -> Task<Message> {
         let Some(key) = self.sidebar_state.active_worktree().cloned() else {
-            self.branch_ui.cancel();
             return Task::none();
         };
         if !self.source_control_is_bound(&key) {
+            return Task::none();
+        }
+        self.refresh_branch_changes_for(&key, snapshot)
+    }
+
+    /// Refreshes the branch comparison for any active worktree (the primary
+    /// bound panel or an open secondary inspector).
+    pub(super) fn refresh_branch_changes_for(
+        &mut self,
+        key: &ActiveWorktreeKey,
+        snapshot: &RepositorySnapshot,
+    ) -> Task<Message> {
+        if !self.source_control_is_active(key) {
             return Task::none();
         }
         let primary_branch = self
@@ -293,47 +331,50 @@ impl Cagents {
             })
             .filter(|worktree| !worktree.detached)
             .and_then(|worktree| worktree.branch.as_deref());
-        let identity = match comparison_identity(key, snapshot, primary_branch) {
+        let identity = match comparison_identity(key.clone(), snapshot, primary_branch) {
             Ok(identity) => identity,
             Err(changes) => {
-                self.branch_ui.cancel();
-                if let Some(source) = self.sidebar_model.source_control.as_mut() {
+                self.branch_ui.cancel_for(key);
+                if let Some(source) = self.source_control_model_mut(key) {
                     source.branch_changes = changes;
                 }
                 return Task::none();
             }
         };
         if identity.base_oid.is_some()
-            && let Some((cached, model)) = self.branch_ui.cached.as_ref()
+            && let Some((cached, model)) = self.branch_ui.cached.get(key)
             && cached == &identity
         {
             let model = Arc::clone(model);
-            self.branch_ui.cancel();
-            if let Some(source) = self.sidebar_model.source_control.as_mut() {
+            self.branch_ui.cancel_for(key);
+            if let Some(source) = self.source_control_model_mut(key) {
                 source.branch_changes = BranchChanges::Ready(model);
             }
             return Task::none();
         }
-        if let Some(source) = self.sidebar_model.source_control.as_mut() {
+        if let Some(source) = self.source_control_model_mut(key) {
             source.branch_changes = BranchChanges::Loading(identity.base_ref.clone());
         }
         if self
             .branch_ui
             .pending
-            .as_ref()
+            .get(key)
             .is_some_and(|pending| pending.identity == identity)
         {
             return Task::none();
         }
-        self.branch_ui.cancel();
+        self.branch_ui.cancel_for(key);
         self.branch_ui.generation = self.branch_ui.generation.wrapping_add(1);
         let generation = self.branch_ui.generation;
         let cancellation = CancellationToken::default();
-        self.branch_ui.pending = Some(Pending {
-            generation,
-            identity: identity.clone(),
-            cancellation: cancellation.clone(),
-        });
+        self.branch_ui.pending.insert(
+            key.clone(),
+            Pending {
+                generation,
+                identity: identity.clone(),
+                cancellation: cancellation.clone(),
+            },
+        );
         cosmic::task::future(async move {
             let worktree = identity.key.canonical_path.clone();
             let base_ref = identity.base_ref.clone();
@@ -373,21 +414,27 @@ impl Cagents {
                 return card.map_or_else(Task::none, |card| self.leave_finished_diff(card));
             }
         };
-        let current = self.branch_ui.pending.as_ref().is_some_and(|pending| {
-            pending.generation == generation && pending.identity == identity
-        });
+        let current = self
+            .branch_ui
+            .pending
+            .get(&identity.key)
+            .is_some_and(|pending| {
+                pending.generation == generation && pending.identity == identity
+            });
         if !current {
             return Task::none();
         }
-        self.branch_ui.pending = None;
-        let Some(source) = self.sidebar_model.source_control.as_mut().filter(|source| {
-            source.key == identity.key
-                && self.sidebar_state.active_worktree() == Some(&identity.key)
-                && matches!(source.data_state, sidebar::SidebarDataState::Ready)
-                && source.head_oid.as_deref() == Some(identity.head.as_str())
-        }) else {
+        self.branch_ui.pending.remove(&identity.key);
+        let ready = self
+            .source_control_model(&identity.key)
+            .is_some_and(|source| {
+                source.key == identity.key
+                    && matches!(source.data_state, sidebar::SidebarDataState::Ready)
+                    && source.head_oid.as_deref() == Some(identity.head.as_str())
+            });
+        if !ready {
             return Task::none();
-        };
+        }
         match result.map(|comparison| *comparison) {
             Ok(comparison)
                 if comparison.head == identity.head
@@ -398,23 +445,31 @@ impl Cagents {
                         .is_none_or(|base| *base == comparison.base_oid) =>
             {
                 let model = Arc::new(BranchChangesModel::new(comparison));
-                source.branch_changes = BranchChanges::Ready(Arc::clone(&model));
+                if let Some(source) = self.source_control_model_mut(&identity.key) {
+                    source.branch_changes = BranchChanges::Ready(Arc::clone(&model));
+                }
                 let follow = self.follow_branch(&identity, &model);
-                self.branch_ui.cached = Some((identity, model));
+                self.branch_ui
+                    .cached
+                    .insert(identity.key.clone(), (identity, model));
                 self.leave_empty_branch();
                 follow
             }
             Ok(_) => {
                 // A ref moved between status and the independent Git request.
                 // Never cache the new range under the old snapshot's identity.
-                source.branch_changes = BranchChanges::Unavailable("Branch moved; refreshing…");
+                if let Some(source) = self.source_control_model_mut(&identity.key) {
+                    source.branch_changes = BranchChanges::Unavailable("Branch moved; refreshing…");
+                }
                 self.reload_source_control(&identity.key)
             }
             Err(message) => {
-                source.branch_changes = BranchChanges::Error {
-                    base_ref: identity.base_ref,
-                    message,
-                };
+                if let Some(source) = self.source_control_model_mut(&identity.key) {
+                    source.branch_changes = BranchChanges::Error {
+                        base_ref: identity.base_ref,
+                        message,
+                    };
+                }
                 Task::none()
             }
         }
@@ -562,6 +617,34 @@ impl Cagents {
             return (Task::none(), None);
         };
         let origin = path.as_path().to_owned();
+        if area == ChangeArea::Conflict
+            && let Some(card) = self.repository_editing(&key.canonical_path, path.as_path(), opener)
+            && let Some(action) = match self.cards.get(&card) {
+                Some(CardRuntime::Repository(runtime)) if runtime.has_conflicted_document() => {
+                    Some(if runtime.can_edit_conflicts() {
+                        RepositoryAction::EditConflicts { card }
+                    } else {
+                        RepositoryAction::ApplyMarkdownMode {
+                            card,
+                            preview: false,
+                        }
+                    })
+                }
+                _ => None,
+            }
+        {
+            self.pending_panel_open = None;
+            self.input_focus.reviewed = None;
+            let focus = self.reveal_repository_pane(card, opener);
+            self.note_comparison_opener(card, path.as_path(), &basis, opener);
+            if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
+                runtime.review_origins.insert(origin, area);
+            }
+            return (
+                Task::batch([focus, cosmic::task::message(Message::Repository(action))]),
+                Some(card),
+            );
+        }
         let (task, card) =
             self.open_diff_card(key, path, basis.clone(), true, opener, move |card| {
                 RepositoryAction::OpenWorkingDiff { card, file, basis }
@@ -597,11 +680,7 @@ impl Cagents {
         runtime: &RepositoryRuntime,
         basis: &DiffBasis,
     ) -> Option<(ActiveWorktreeKey, ReviewScope, ReviewPosition<'_>)> {
-        let source = self
-            .sidebar_model
-            .source_control
-            .as_ref()
-            .filter(|source| source.key.canonical_path == runtime.descriptor.worktree)?;
+        let source = self.source_control_for_worktree(&runtime.descriptor.worktree)?;
         let selected = runtime.selected_path()?;
         let path = RepoPath::parse(selected).ok()?;
         let scope = match basis {
@@ -658,8 +737,7 @@ impl Cagents {
             BranchChanges::Loading(_) => self
                 .branch_ui
                 .cached
-                .as_ref()
-                .filter(|(identity, _)| identity.key == source.key)
+                .get(&source.key)
                 .map(|(_, branch)| branch.as_ref()),
             _ => None,
         }
@@ -815,7 +893,7 @@ impl Cagents {
         let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
             return None;
         };
-        let source = self.sidebar_model.source_control.as_ref()?;
+        let source = self.source_control_for_worktree(&runtime.descriptor.worktree)?;
         // The panel may have gone back from the commit since.
         let drawn = |scope: &ReviewScope| match scope {
             ReviewScope::Commit(oid) => {
@@ -858,7 +936,7 @@ impl Cagents {
             return None;
         }
         let (key, scope, position) = self.review_position(card)?;
-        let (scope, file) = self.review_neighbor(&scope, &position, forward)?;
+        let (scope, file) = self.review_neighbor(&key, &scope, &position, forward)?;
         Some((key, scope, file))
     }
 
@@ -914,12 +992,7 @@ impl Cagents {
         let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
             return Task::none();
         };
-        let Some(source) = self
-            .sidebar_model
-            .source_control
-            .as_ref()
-            .filter(|source| source.key.canonical_path == runtime.descriptor.worktree)
-        else {
+        let Some(source) = self.source_control_for_worktree(&runtime.descriptor.worktree) else {
             return Task::none();
         };
         let changed = [
@@ -951,7 +1024,7 @@ impl Cagents {
         let Some((key, scope, position)) = self.review_position(card) else {
             return Task::none();
         };
-        let Some((scope, file)) = self.review_neighbor(&scope, &position, forward) else {
+        let Some((scope, file)) = self.review_neighbor(&key, &scope, &position, forward) else {
             return Task::none();
         };
         self.review_advanced = None;
@@ -962,6 +1035,7 @@ impl Cagents {
     /// after the changed ones: they are the rest of what there is to stage.
     fn review_neighbor(
         &self,
+        key: &ActiveWorktreeKey,
         scope: &ReviewScope,
         position: &ReviewPosition<'_>,
         forward: bool,
@@ -974,9 +1048,7 @@ impl Cagents {
             (ReviewScope::Changes(ChangeArea::Untracked), false) => ChangeArea::Unstaged,
             _ => return None,
         };
-        let mut listed = (self.sidebar_model.source_control.as_ref()?)
-            .group(area)?
-            .listed();
+        let mut listed = self.source_control_model(key)?.group(area)?.listed();
         let row = if forward {
             listed.next()
         } else {
@@ -1021,10 +1093,8 @@ impl Cagents {
                     DiffBasis::IndexToWorktree | DiffBasis::HeadToIndex
                 )
                 && self
-                .sidebar_model
-                .source_control
-                .as_ref()
-                .is_some_and(|source| source.key.canonical_path == runtime.descriptor.worktree))
+                    .source_control_for_worktree(&runtime.descriptor.worktree)
+                    .is_some())
     }
 
     /// The header a pane's diff shows: where its file is among the changes
@@ -1042,10 +1112,10 @@ impl Cagents {
         };
         let review = self.review_position(card);
         let modal_open = self.modal_is_open();
-        let mut stepper = review.as_ref().and_then(|(_, scope, position)| {
+        let mut stepper = review.as_ref().and_then(|(key, scope, position)| {
             let count = position.files.len();
             let [previous, next] =
-                [false, true].map(|forward| self.review_neighbor(scope, position, forward));
+                [false, true].map(|forward| self.review_neighbor(key, scope, position, forward));
             if count == 0 && previous.is_none() && next.is_none() {
                 return None;
             }
@@ -1077,11 +1147,7 @@ impl Cagents {
                 next_chord: chords.next_file.clone(),
             })
         });
-        let source = self
-            .sidebar_model
-            .source_control
-            .as_ref()
-            .filter(|source| source.key.canonical_path == runtime.descriptor.worktree);
+        let source = self.source_control_for_worktree(&runtime.descriptor.worktree);
         if let Some((state, sentence)) = comparison_state(runtime, source) {
             let stepper = stepper.get_or_insert_with(|| repository_widget::FileStepper {
                 position: String::new(),
@@ -1203,13 +1269,8 @@ impl Cagents {
             _ => return Task::none(),
         };
         let Some(key) = self
-            .sidebar_model
-            .source_control
-            .as_ref()
-            .filter(|source| {
-                source.key.canonical_path == runtime.descriptor.worktree
-                    && source.accepts_index_changes()
-            })
+            .source_control_for_worktree(&runtime.descriptor.worktree)
+            .filter(|source| source.accepts_index_changes())
             .map(|source| source.key.clone())
         else {
             return Task::none();
@@ -1219,7 +1280,7 @@ impl Cagents {
             if scope == ReviewScope::Changes(ChangeArea::Conflict) {
                 return None;
             }
-            let (scope, file) = self.review_neighbor(&scope, &position, true)?;
+            let (scope, file) = self.review_neighbor(&key, &scope, &position, true)?;
             Some((key, scope, file))
         });
         if stage && runtime.is_dirty() {
@@ -1268,10 +1329,8 @@ impl Cagents {
         // A commit or pull that has started since refuses it, and the file
         // stays where it was, on screen.
         let accepted = self
-            .sidebar_model
-            .source_control
-            .as_ref()
-            .is_some_and(|source| source.key == key && source.accepts_index_changes());
+            .source_control_model(&key)
+            .is_some_and(SourceControlModel::accepts_index_changes);
         if !accepted {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
@@ -1352,9 +1411,7 @@ impl Cagents {
             }
             ReviewScope::Commit(oid) => {
                 let Some(parent) = self
-                    .sidebar_model
-                    .source_control
-                    .as_ref()
+                    .source_control_model(&key)
                     .and_then(|source| source.commit_files(&oid))
                     .map(|changes| changes.commit.parent.clone())
                 else {
@@ -1375,9 +1432,7 @@ impl Cagents {
             }
             ReviewScope::Branch => {
                 let Some(branch) = self
-                    .sidebar_model
-                    .source_control
-                    .as_ref()
+                    .source_control_model(&key)
                     .and_then(|source| self.listed_branch(source))
                 else {
                     return (Task::none(), None);
@@ -1433,8 +1488,8 @@ impl Cagents {
         self.pending_panel_open = None;
         self.input_focus.reviewed = None;
         crate::ui_trace::opening("comparison shown");
-        if let Some(card) = self.repository_editing(&key.canonical_path, path.as_path()) {
-            let focus = self.focus_pane(card);
+        if let Some(card) = self.repository_editing(&key.canonical_path, path.as_path(), opener) {
+            let focus = self.focus_pane_for(card, opener);
             let refusal = match self.cards.get(&card) {
                 Some(CardRuntime::Repository(runtime)) if in_place => {
                     runtime.diff_basis_refusal(&basis)
@@ -1464,7 +1519,7 @@ impl Cagents {
         }
         let (card, prepare) =
             match self.repository_panel_destination(&key.canonical_path, path.as_path(), opener) {
-                Some(card) => (card, self.reveal_repository_pane(card)),
+                Some(card) => (card, self.reveal_repository_pane(card, opener)),
                 None => self.add_repository_card(
                     key.project_id,
                     key.canonical_path.clone(),

@@ -4,7 +4,7 @@ use super::*;
 use crate::github::{
     PullRequestConversation, PullRequestReviewThread, ReviewEvent, SubmitReviewRequest,
 };
-use crate::repository_widget::CommentRoom;
+use crate::repository_widget::{CommentRoom, DiffMoves};
 use cosmic::iced::widget::{markdown, text_editor};
 
 #[derive(Debug, Clone)]
@@ -372,6 +372,9 @@ pub(super) struct DiscussionState {
     /// A write may have changed the pending comments since they were read.
     rewritten: bool,
     drafts_saved: bool,
+    /// This discussion was restored from a parked draft for this pull request,
+    /// so a late cache snapshot must not overwrite or resurrect it.
+    parked_draft: bool,
     /// Fences asynchronous anchor mapping to the draft and destination it read.
     composer_revision: u64,
     /// The version of the saved drafts what is written here comes from.
@@ -391,6 +394,36 @@ pub(super) struct DiscussionState {
     /// Gives back the keyboard once the discussion is read after a write, which
     /// may take away the control that asked for it.
     returns_to: Option<Effect>,
+    /// The comment's box was just scrolled to.
+    pub(super) settling: Option<Settling>,
+    /// A message has just come up above the diff, which gets lower.
+    lowered: bool,
+}
+
+/// How long after a comment's box was scrolled to its measured height still
+/// scrolls to it again. It is measured with the next frame.
+const SETTLES_WITHIN: Duration = Duration::from_millis(500);
+
+/// A comment's box that was scrolled to before the diff knew its height. The
+/// diff keeps the line at its top as it learns it, which in a low pane is one
+/// below the box.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Settling {
+    since: Instant,
+    /// What the diff had done when it was scrolled to.
+    diff: Option<DiffMoves>,
+    /// Whether the box is shown for its keyboard, or whole if not.
+    focused: bool,
+}
+
+impl Settling {
+    fn new(focused: bool) -> Self {
+        Self {
+            since: Instant::now(),
+            diff: None,
+            focused,
+        }
+    }
 }
 
 impl Default for DiscussionState {
@@ -430,6 +463,7 @@ impl Default for DiscussionState {
             loading: false,
             rewritten: false,
             drafts_saved: true,
+            parked_draft: false,
             composer_revision: 0,
             cache_version: None,
             cache_text: None,
@@ -438,6 +472,8 @@ impl Default for DiscussionState {
             focus_waits: false,
             focus_failed: false,
             returns_to: None,
+            settling: None,
+            lowered: false,
         }
     }
 }
@@ -445,6 +481,7 @@ impl Default for DiscussionState {
 impl DiscussionState {
     /// Park only local input; conversations and rendered threads reload on return.
     pub(super) fn into_draft_state(mut self) -> Self {
+        let parked_draft = self.has_local_work();
         Self {
             composer: self.composer.take(),
             summary: std::mem::take(&mut self.summary),
@@ -455,6 +492,7 @@ impl DiscussionState {
             event: self.event,
             review_open: self.review_open,
             drafts_saved: self.drafts_saved,
+            parked_draft,
             cache_version: self.cache_version,
             cache_text: self.cache_text,
             ..Self::default()
@@ -508,8 +546,19 @@ impl DiscussionState {
     }
 
     /// Whether there is anything a save of the draft would keep.
-    fn has_draft(&self) -> bool {
+    pub(super) fn has_draft(&self) -> bool {
         self.has_local_work() || self.unknown.is_some()
+    }
+
+    /// Whether local draft state still needs to be written to the cache.
+    pub(super) fn has_unwritten_drafts(&self) -> bool {
+        !self.drafts_saved || self.drafts_claimed
+    }
+
+    /// Whether cached drafts can be restored into this discussion without
+    /// clobbering local work or resurrecting a discarded parked draft.
+    pub(super) fn can_restore_drafts(&self) -> bool {
+        !self.has_draft() && !self.parked_draft
     }
 
     fn composer_text(&self) -> Option<String> {
@@ -664,6 +713,7 @@ impl State {
 
     pub(super) fn drafts_cache_saved(&mut self) {
         self.discussion.drafts_saved = true;
+        self.discussion.parked_draft = false;
         self.drop_unsaved_notice();
     }
 
@@ -695,9 +745,11 @@ impl State {
         drafts: Option<cache::Drafts>,
         version: Option<String>,
     ) {
-        if self.discussion.has_local_work() {
+        if !self.discussion.can_restore_drafts() {
             return;
         }
+        self.discussion.drafts_saved = true;
+        self.drafts_dirty = false;
         self.discussion.cache_version = version.filter(|_| drafts.is_some());
         let (Some(drafts), Some(target)) = (drafts, self.target.clone()) else {
             return;
@@ -778,21 +830,42 @@ impl State {
         }
     }
 
+    /// Whether a draft save can run now or is waiting on an in-flight load to
+    /// supply the snapshot it needs.
+    fn draft_save_active(&self) -> bool {
+        self.has_cache_snapshot() || self.cache_loading || self.load == LoadState::Loading
+    }
+
     /// Whether leaving has to wait for the draft to be saved. The write that
     /// takes a discarded one off this computer is waited for too, but holds
-    /// nothing once it failed: there is no text left to lose, and the next
-    /// save tries it again.
+    /// nothing once it failed or can't run: there is no text left to lose, and
+    /// the next save tries it again.
     pub(super) fn waits_for_draft(&self) -> bool {
         self.cache.is_some()
             && self.drafts_need_save()
-            && (self.discussion.has_draft() || self.cache_save_error.is_none())
+            && (self.discussion.has_draft()
+                || (self.cache_save_error.is_none() && self.draft_save_active()))
     }
 
     /// What kept the draft from being saved, while it still isn't.
     pub(super) fn unsaved_draft_reason(&self) -> Option<&str> {
-        self.cache_save_error
-            .as_deref()
-            .filter(|_| self.drafts_need_save() && self.discussion.has_draft())
+        if !self.drafts_need_save() || !self.discussion.has_draft() {
+            return None;
+        }
+        self.cache_save_error.as_deref().or_else(|| {
+            (self.cache.is_some() && !self.draft_save_active())
+                .then_some("This pull request hasn't loaded yet.")
+        })
+    }
+
+    /// Updates or drops an unsaved-draft refusal once the load that could have
+    /// supplied a cache snapshot fails.
+    pub(super) fn settle_unloaded_draft_notice(&mut self) {
+        if !self.waits_for_draft() {
+            self.drop_unsaved_notice();
+        } else if self.notice.as_deref() == Some(SAVING) && self.unsaved_draft_reason().is_some() {
+            self.notice = Some(UNSAVED.into());
+        }
     }
 
     /// Forgets that a draft couldn't be saved once it is discarded, as its
@@ -1095,8 +1168,19 @@ impl State {
         )
     }
 
+    fn mark_draft_cache_dirty(&mut self) {
+        self.cache_dirty = true;
+        self.discussion.drafts_saved = false;
+    }
+
+    fn mark_draft_text_dirty(&mut self) {
+        // It must not scroll under someone who types.
+        self.discussion.settling = None;
+        self.drafts_dirty = true;
+        self.discussion.drafts_saved = false;
+    }
+
     pub(super) fn update_discussion(&mut self, action: Action) -> ActionTask {
-        let text_edit = matches!(&action, Action::Composer(action) | Action::Summary(action) | Action::CommentBox(action) if action.is_edit());
         self.discussion.revision = self.discussion.revision.wrapping_add(1);
         if matches!(
             &action,
@@ -1110,28 +1194,6 @@ impl State {
                 | Action::Settle { .. }
         ) {
             self.discussion.composer_revision = self.discussion.composer_revision.wrapping_add(1);
-        }
-        if text_edit
-            || matches!(
-                &action,
-                Action::Cancel
-                    | Action::Undo
-                    | Action::HandedOver(_)
-                    | Action::Finished { .. }
-                    | Action::Settle { .. }
-                    | Action::Event(_)
-                    | Action::Begin(_)
-                    | Action::BeginFile(_)
-                    | Action::Reply(_)
-                    | Action::Edit(_)
-            )
-        {
-            if text_edit {
-                self.drafts_dirty = true;
-            } else {
-                self.cache_dirty = true;
-            }
-            self.discussion.drafts_saved = false;
         }
         match action {
             Action::Fenced {
@@ -1238,13 +1300,16 @@ impl State {
                 if generation != self.generation {
                     return ActionTask::none();
                 }
+                self.mark_draft_cache_dirty();
                 self.discussion.busy = false;
                 self.discussion.confirmation = None;
+                let applied = outcome == Outcome::Applied;
                 // A comment that wasn't posted is still there to be written.
-                let returns_to = self.discussion.returns_to.take().filter(|_| {
-                    outcome == Outcome::Applied
-                        || self.discussion.sent != Some(cache::Sent::Composer)
-                });
+                let returns_to = self
+                    .discussion
+                    .returns_to
+                    .take()
+                    .filter(|_| applied || self.discussion.sent != Some(cache::Sent::Composer));
                 if let Some(saved) = self.discussion.receipt.take()
                     && !matches!(outcome, Outcome::Unsent(_))
                 {
@@ -1257,6 +1322,9 @@ impl State {
                     self.discussion.composer.is_some(),
                 );
                 let opener = self.writing_opener();
+                // Why it wasn't sent shows above the diff, which gets lower.
+                self.discussion.lowered = self.discussion.sent == Some(cache::Sent::Composer)
+                    && !matches!(outcome, Outcome::Applied);
                 match outcome {
                     Outcome::Applied => {
                         if self.discussion.sent == Some(cache::Sent::Composer) {
@@ -1346,7 +1414,7 @@ impl State {
                 }
                 if self.target.as_ref().is_some_and(|target| {
                     self.api
-                        .polling_ready(&target.repository.authority(), false)
+                        .polling_ready(&target.repository.authority(), applied)
                 }) {
                     self.refreshing = true;
                     let load = self.start_load();
@@ -1354,12 +1422,16 @@ impl State {
                     self.discussion.returns_to = returns_to;
                     return load;
                 }
+                if applied && self.target.is_some() {
+                    self.arm_review_catch_up(Instant::now());
+                }
                 // No read follows to give it back.
                 self.effects.extend(returns_to);
                 self.refreshing = false;
                 self.load_started = None;
             }
             Action::Settle { arrived } if !self.discussion.busy => {
+                self.mark_draft_cache_dirty();
                 self.discussion.unknown = None;
                 let opener = self.writing_opener();
                 let sent = self.discussion.sent.take();
@@ -1457,8 +1529,15 @@ impl State {
             // must not swallow keystrokes. Only an in-flight write, whose
             // completion replaces the draft, holds them back.
             Action::Composer(action) if !self.holds(cache::Sent::Composer) => {
-                if let Some(composer) = &mut self.discussion.composer {
+                let changed = if let Some(composer) = &mut self.discussion.composer {
+                    let before = action.is_edit().then(|| composer.content.text());
                     composer.content.perform(action);
+                    before.is_some_and(|before| composer.content.text() != before)
+                } else {
+                    false
+                };
+                if changed {
+                    self.mark_draft_text_dirty();
                 }
             }
             Action::Preview if !self.discussion.busy => {
@@ -1470,9 +1549,12 @@ impl State {
                         composer.markdown = Arc::default();
                         composer.fences.close_comment_preview();
                     }
+                    self.discussion.settling = Some(Settling::new(false));
+                    return self.reveal_box();
                 }
             }
             Action::Summary(action) if !self.holds(cache::Sent::Summary) => {
+                let before = action.is_edit().then(|| self.discussion.summary.text());
                 let viewer = self.shown_viewer().map(str::to_owned);
                 let discussion = &mut self.discussion;
                 write_as(
@@ -1481,8 +1563,12 @@ impl State {
                     &mut discussion.summary_by,
                     action,
                 );
+                if before.is_some_and(|before| self.discussion.summary.text() != before) {
+                    self.mark_draft_text_dirty();
+                }
             }
             Action::CommentBox(action) if self.can_write_comment() => {
+                let before = action.is_edit().then(|| self.discussion.comment.text());
                 let viewer = self.shown_viewer().map(str::to_owned);
                 let discussion = &mut self.discussion;
                 write_as(
@@ -1491,6 +1577,9 @@ impl State {
                     &mut discussion.comment_by,
                     action,
                 );
+                if before.is_some_and(|before| self.discussion.comment.text() != before) {
+                    self.mark_draft_text_dirty();
+                }
             }
             Action::AskAgent => {
                 if !self.discussion.asking
@@ -1509,8 +1598,12 @@ impl State {
                 self.discussion.asking = false;
                 if !self.holds(cache::Sent::Comment) && text == Some(self.discussion.comment.text())
                 {
+                    let had_comment = !self.discussion.comment.text().is_empty();
                     self.discussion.comment = text_editor::Content::new();
                     self.discussion.comment_error = None;
+                    if had_comment {
+                        self.mark_draft_cache_dirty();
+                    }
                 }
             }
             // Discarding a draft sends nothing, so a refresh does not hold it.
@@ -1519,22 +1612,23 @@ impl State {
             Action::Cancel if self.can_discard_draft() => {
                 self.effects
                     .push(Effect::ReturnKeyboard(self.writing_opener()));
-                if let Some(composer) = self.discussion.composer.take()
-                    && self.is_written(&composer)
-                {
-                    let what = match &composer.destination {
-                        Destination::Reply(_) => "Reply discarded",
-                        Destination::Edit(_) => "Edit discarded",
-                        Destination::Line(_) | Destination::File(_) => "Comment discarded",
-                    };
-                    let place = self.place(&composer);
-                    let basis = self.discussion.saved_as(&composer.content.text());
-                    self.discussion.cancels += 1;
-                    self.discussion.cancelled.push(Cancelled {
-                        basis,
-                        number: self.discussion.cancels,
-                        ..Cancelled::new(what, composer, place)
-                    });
+                if let Some(composer) = self.discussion.composer.take() {
+                    self.mark_draft_cache_dirty();
+                    if self.is_written(&composer) {
+                        let what = match &composer.destination {
+                            Destination::Reply(_) => "Reply discarded",
+                            Destination::Edit(_) => "Edit discarded",
+                            Destination::Line(_) | Destination::File(_) => "Comment discarded",
+                        };
+                        let place = self.place(&composer);
+                        let basis = self.discussion.saved_as(&composer.content.text());
+                        self.discussion.cancels += 1;
+                        self.discussion.cancelled.push(Cancelled {
+                            basis,
+                            number: self.discussion.cancels,
+                            ..Cancelled::new(what, composer, place)
+                        });
+                    }
                 }
             }
             // An answer still to come is about the comment that is open.
@@ -1555,6 +1649,7 @@ impl State {
                 else {
                     return ActionTask::none();
                 };
+                self.mark_draft_cache_dirty();
                 if basis.is_some() {
                     self.discussion.cache_version = basis;
                 }
@@ -1686,7 +1781,7 @@ impl State {
                         composer.destination = Destination::Line(anchor);
                         composer.authority = authority;
                         composer.range = self.range.clone();
-                        self.cache_dirty = true;
+                        self.mark_draft_cache_dirty();
                         self.reveal_draft();
                         return self.focus_composer();
                     }
@@ -1694,6 +1789,7 @@ impl State {
                     return ActionTask::none();
                 }
                 self.discussion.composer = Some(self.compose(Destination::Line(anchor), ""));
+                self.mark_draft_cache_dirty();
                 self.reveal_draft();
                 return self.focus_composer();
             }
@@ -1710,6 +1806,7 @@ impl State {
                     return ActionTask::none();
                 }
                 self.discussion.composer = Some(self.compose(Destination::File(path), ""));
+                self.mark_draft_cache_dirty();
                 // File discussions sit above the first diff row.
                 self.effects.push(Effect::RevealFileDiscussion);
                 return self.focus_composer();
@@ -1721,6 +1818,7 @@ impl State {
                 }
                 self.discussion.expanded.insert(id.clone());
                 self.discussion.composer = Some(self.compose(Destination::Reply(id), ""));
+                self.mark_draft_cache_dirty();
                 return self.focus_composer();
             }
             Action::Edit(id) => {
@@ -1736,6 +1834,7 @@ impl State {
                     return ActionTask::none();
                 };
                 self.discussion.composer = Some(self.compose(Destination::Edit(id), &comment.body));
+                self.mark_draft_cache_dirty();
                 return self.focus_composer();
             }
             Action::Composer(_)
@@ -1744,8 +1843,11 @@ impl State {
             | Action::CommentBox(_)
             | Action::Cancel => {}
             Action::PostComment => {
+                if self.discussion.asking || self.comment_of_another().is_some() {
+                    return ActionTask::none();
+                }
                 let body = self.discussion.comment.text();
-                if body.trim().is_empty() || self.comment_of_another().is_some() {
+                if body.trim().is_empty() {
                     return ActionTask::none();
                 }
                 if let Some(authority) = self.authority() {
@@ -1754,7 +1856,10 @@ impl State {
                 }
             }
             Action::Event(event) => {
-                self.discussion.event = event;
+                if self.discussion.event != event {
+                    self.discussion.event = event;
+                    self.mark_draft_cache_dirty();
+                }
                 self.discussion.confirmation = None;
                 self.discussion.submit_error = None;
             }
@@ -1995,7 +2100,7 @@ impl State {
     pub fn is_asking(&self, target: &ReviewTarget) -> bool {
         self.discussion.asking
             && self.target.as_ref().is_some_and(|shown| {
-                shown.repository == target.repository
+                shown.repository.same_repository(&target.repository)
                     && shown.pull_request.number == target.pull_request.number
             })
     }
@@ -2086,11 +2191,17 @@ impl State {
                 self.discussion.busy && self.discussion.sent == Some(cache::Sent::Comment),
             )
             .on_press_maybe(
-                (written && another.is_none() && self.can_mutate_discussion())
-                    .then_some(Action::PostComment),
+                (written
+                    && another.is_none()
+                    && !self.discussion.asking
+                    && self.can_mutate_discussion())
+                .then_some(Action::PostComment),
             );
         let post: Element<'_, Action> = match &self.context {
             Some(_) if another.is_some() => post.into(),
+            Some(_) if self.discussion.asking && self.can_mutate_discussion() => {
+                crate::interaction::disabled_tooltip(post, "Wait for the agent chat to open")
+            }
             Some(context) if self.can_mutate_discussion() => crate::interaction::tooltip(
                 post,
                 format!(
@@ -2608,7 +2719,8 @@ impl State {
 
     /// Settles what waited for the changes `runtime` shows, to be called when
     /// it has been updated: they may have been read by then. A comment gone to
-    /// gets the keyboard, unless the reader has put it somewhere else since.
+    /// gets the keyboard, unless the reader has put it somewhere else since,
+    /// and one scrolled to is so again once its height is known.
     /// While they can't be read it goes to the title of the pane `card`, and
     /// from there to the comment if a retry reads them.
     pub fn changes_read(
@@ -2651,12 +2763,19 @@ impl State {
         }
         let composer = self.question_ids.composer.clone();
         let waited = std::mem::take(&mut self.discussion.focus_waits);
-        if std::mem::take(&mut self.discussion.focus_failed) {
+        let failed = std::mem::take(&mut self.discussion.focus_failed);
+        let diff = runtime.diff_moves();
+        if !waited && !failed {
+            return self.box_measured(diff);
+        }
+        self.discussion.settling = Some(Settling {
+            diff: Some(diff),
+            ..Settling::new(true)
+        });
+        if failed {
             crate::workspace_widget::focus_after_loading(title, composer)
-        } else if waited {
-            crate::interaction::focus_if_free(composer)
         } else {
-            ActionTask::none()
+            crate::interaction::focus_if_free(composer)
         }
     }
 
@@ -2687,6 +2806,60 @@ impl State {
             && self.is_current(runtime.selected_diff_basis())
     }
 
+    /// Scrolls to all of the comment's box, or to its buttons where that is
+    /// higher than the pane.
+    fn reveal_box(&self) -> ActionTask {
+        crate::interaction::reveal_group(
+            self.question_ids.composer_box.clone(),
+            self.question_ids.composer_buttons.clone(),
+        )
+    }
+
+    /// Keeps the comment's box in view where it was, if a message above the
+    /// diff `runtime` shows has just taken some of its height.
+    pub(super) fn stays_in_view(
+        &mut self,
+        runtime: &crate::repository_widget::RepositoryRuntime,
+    ) -> Option<ActionTask> {
+        std::mem::take(&mut self.discussion.lowered).then(|| {
+            crate::interaction::reveal_group_in_view(
+                self.question_ids.composer_box.clone(),
+                self.question_ids.composer_buttons.clone(),
+                runtime.diff_height(),
+            )
+        })
+    }
+
+    /// Takes the comment's box as scrolled to at `since`.
+    #[cfg(test)]
+    pub(super) fn scrolled_to_at(&mut self, since: Instant) {
+        if let Some(settling) = &mut self.discussion.settling {
+            settling.since = since;
+        }
+    }
+
+    /// Scrolls to the comment's box again if the `diff` has just learnt its
+    /// height, unless the person has scrolled since.
+    fn box_measured(&mut self, diff: DiffMoves) -> ActionTask {
+        let Some(settling) = &mut self.discussion.settling else {
+            return ActionTask::none();
+        };
+        let known = *settling.diff.get_or_insert(diff);
+        let focused = settling.focused;
+        let over = settling.since.elapsed() > SETTLES_WITHIN || known.by_hand != diff.by_hand;
+        if known == diff && !over {
+            return ActionTask::none();
+        }
+        self.discussion.settling = None;
+        if over {
+            ActionTask::none()
+        } else if focused {
+            crate::interaction::reveal_focused()
+        } else {
+            self.reveal_box()
+        }
+    }
+
     /// Moves the keyboard to the comment being written beside the code, which
     /// goes back from its preview to be written, and scrolls to it.
     fn focus_composer(&mut self) -> ActionTask {
@@ -2696,6 +2869,7 @@ impl State {
         self.keep_in_composer();
         self.discussion.focus_waits = false;
         self.discussion.focus_failed = false;
+        self.discussion.settling = Some(Settling::new(true));
         iced::widget::operation::focus(self.question_ids.composer.clone())
             .chain(crate::interaction::reveal_focused())
     }
@@ -3108,13 +3282,22 @@ fn not_listed(path: &str) -> String {
 
 /// Where a new comment beside `thread` goes.
 fn thread_place(thread: &PullRequestReviewThread) -> Destination {
-    match thread.line.filter(|_| !thread.outdated) {
-        Some(line) => Destination::Line(Anchor {
-            path: thread.path.clone(),
-            side: thread.side,
-            start_line: thread.start_line.unwrap_or(line),
-            line,
-        }),
+    match thread.line.filter(|&line| !thread.outdated && line > 0) {
+        Some(line) => {
+            let same_side = thread
+                .start_side
+                .is_none_or(|start_side| start_side == thread.side);
+            let start_line = thread
+                .start_line
+                .filter(|&start| same_side && start > 0 && start <= line)
+                .unwrap_or(line);
+            Destination::Line(Anchor {
+                path: thread.path.clone(),
+                side: thread.side,
+                start_line,
+                line,
+            })
+        }
         None => Destination::File(thread.path.clone()),
     }
 }
@@ -3333,6 +3516,19 @@ impl State {
                 .collect(),
             everywhere: (self.discussion.composer.as_ref())
                 .is_some_and(|composer| self.adrift(composer)),
+        }
+    }
+
+    /// The line anchor of the open draft comment when it sits on the current
+    /// pull request's changes rather than above every file.
+    pub(crate) fn line_composer_anchor(&self) -> Option<&Anchor> {
+        let composer = self.discussion.composer.as_ref()?;
+        if !self.has_discussion_authority() || self.composer_stale(composer) {
+            return None;
+        }
+        match &composer.destination {
+            Destination::Line(anchor) => Some(anchor),
+            Destination::File(_) | Destination::Reply(_) | Destination::Edit(_) => None,
         }
     }
 
@@ -3834,7 +4030,7 @@ impl State {
                 Destination::Reply(_) => "Reply".into(),
                 Destination::Edit(_) => "Edit pending comment".into(),
             };
-            rows.push(design::heading(label).into());
+            let mut card: Vec<Element<'_, Action>> = vec![design::heading(label).into()];
             let written = !composer.content.text().trim().is_empty();
             let stale = matches!(
                 composer.destination,
@@ -3854,8 +4050,8 @@ impl State {
             let other = self.written_as_another(composer);
             if stale {
                 let (explanation, update) = moved_draft(&composer.destination);
-                rows.push(design::caption(explanation).into());
-                rows.push(
+                card.push(design::caption(explanation).into());
+                card.push(
                     widget::row::with_children(vec![
                         crate::ui_controls::button::secondary(update)
                             .on_press_maybe((enabled && !other).then_some(Action::Reanchor))
@@ -3881,13 +4077,13 @@ impl State {
                 Some(Lost::Unlisted) | None => false,
             };
             if let Some(lost) = lost {
-                rows.push(
+                card.push(
                     design::caption(self.lost_draft(composer, lost))
                         .wrapping(iced::widget::text::Wrapping::Word)
                         .into(),
                 );
                 if !stale {
-                    rows.push(copy().into());
+                    card.push(copy().into());
                 }
             }
             let commit = if editing || has_pending_review {
@@ -3899,7 +4095,7 @@ impl State {
                 (enabled && !stale && !gone && (editing || !pending_on_old_head) && written)
                     .then_some(commit);
             if composer.preview {
-                rows.push(
+                card.push(
                     crate::code_fence::view(
                         &composer.markdown,
                         crate::design::markdown_settings(
@@ -3919,15 +4115,15 @@ impl State {
                 if !self.holds(cache::Sent::Composer) {
                     editor = editor.on_action(Action::Composer);
                 }
-                rows.push(editor.into());
+                card.push(editor.into());
             }
             if pending_on_old_head && !editing {
-                rows.push(
+                card.push(
                     design::caption("Your pending review is on an older commit, so this can't be added to it. Submit or discard that review to start one on this head, or comment now.")
                         .wrapping(iced::widget::text::Wrapping::Word)
                         .into(),
                 );
-                rows.push(
+                card.push(
                     crate::ui_controls::button::secondary("Discard pending review…")
                         .id(self.question_ids.discard_in_composer.clone())
                         .on_press_maybe(enabled.then_some(Action::PrepareDiscard))
@@ -3940,7 +4136,8 @@ impl State {
                 .instead("Save comment", editing)
                 .instead("Add to review", has_pending_review)
                 .on_press_maybe(commit);
-            rows.push(
+            card.push(crate::interaction::named_focus_group(
+                self.question_ids.composer_buttons.clone(),
                 widget::row::with_children(vec![
                     if enabled {
                         let posts = !editing && !has_pending_review;
@@ -3981,9 +4178,14 @@ impl State {
                 ])
                 .spacing(space::S)
                 // Every one stays in reach in a narrow pane.
-                .wrap()
-                .into(),
-            );
+                .wrap(),
+            ));
+            rows.push(crate::interaction::named_focus_group(
+                self.question_ids.composer_box.clone(),
+                widget::column::with_children(card)
+                    .spacing(space::S)
+                    .width(Length::Fill),
+            ));
         }
         let element: Element<'_, Action> =
             widget::container(widget::column::with_children(rows).spacing(space::S))

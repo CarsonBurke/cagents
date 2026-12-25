@@ -137,6 +137,22 @@ impl Handle {
     pub fn fixture_ended_remote() -> Self {
         Self(Owner::Remote(RemoteActor::completed_waiting_fixture()))
     }
+    /// A retained attachment whose helper ended with its readers' window at
+    /// `last`, having published `newest` beside it unless it predates that.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_ended_showing(last: Snapshot, newest: Option<Snapshot>) -> Self {
+        Self(Owner::Remote(RemoteActor::ended_showing_fixture(
+            last, newest,
+        )))
+    }
+    /// The chat a retained fixture holds.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_chat(&self) -> crate::model::TerminalId {
+        match &self.0 {
+            Owner::Remote(remote) => remote.chat_fixture(),
+            Owner::Local(_) => panic!("the chat fixture requires a retained actor"),
+        }
+    }
     #[cfg(any(test, feature = "test-support"))]
     pub fn fixture_waiting_remote() -> Self {
         Self(Owner::Remote(RemoteActor::open_waiting_fixture()))
@@ -248,15 +264,15 @@ impl Handle {
     pub fn start_remote_owned(
         spec: ProcessSpec,
         source: chat::Session,
-        prepared_identity: Option<chat::protocol::claude::PreparedIdentity>,
+        prepared: chat::protocol::Prepared,
         recovery_environment: BTreeMap<String, String>,
-        opening: Option<chat::Item>,
+        opening: Vec<chat::Item>,
         notify: impl Fn(Update) + Send + Sync + 'static,
     ) -> Result<Self, String> {
         RemoteActor::spawn(
             spec,
             source,
-            prepared_identity,
+            prepared,
             recovery_environment,
             opening,
             notify,
@@ -507,16 +523,31 @@ impl Handle {
     /// `evidence`, but returns once the conversation has the prompt, or at
     /// the latest after `wait`: a steer's answer can come later, from its
     /// provider, and any answer can come after `wait`.
+    ///
+    /// `names` are those of the messages in it. A conversation that outlives
+    /// the daemon takes nothing twice under one name, and refuses all of it
+    /// as [`ALREADY_TAKEN`](super::ALREADY_TAKEN).
     pub fn begin_courier_prompt(
         &self,
         text: String,
         entry: CourierEntry,
         evidence: Option<crate::agent_execution::mailbox::FrameEvidence>,
+        names: Vec<String>,
         wait: std::time::Duration,
     ) -> Result<super::CourierAnswer, Rejection> {
         match &self.0 {
             Owner::Local(local) => local.begin_courier_prompt(text, entry, wait),
-            Owner::Remote(remote) => remote.begin_courier_prompt(text, entry, evidence, wait),
+            Owner::Remote(remote) => {
+                remote.begin_courier_prompt(text, entry, evidence, names, wait)
+            }
+        }
+    }
+    /// Which of `names` the conversation took in an earlier input and has
+    /// not refused since. One it still decides about is not among them.
+    pub fn already_taken(&self, names: &[String]) -> Result<Vec<String>, String> {
+        match &self.0 {
+            Owner::Local(_) => Ok(Vec::new()),
+            Owner::Remote(remote) => remote.already_taken(names),
         }
     }
     pub fn accepts_mailbox_evidence(&self) -> bool {
@@ -942,10 +973,7 @@ impl Handle {
                             .native_continuity,
                         crate::chat::NativeContinuity::Durable { .. }
                     );
-                owned_codex
-                    || self
-                        .antigravity_startup_policy()
-                        .is_some_and(|policy| policy.preserves_tool_rules())
+                owned_codex || local.preserves_tool_rules()
             }
         }
     }
@@ -1025,13 +1053,11 @@ impl Handle {
         }
     }
     /// The items changed since the last call, whole, and whether the
-    /// conversation is working; see [`super::Unread`]. Only a conversation
-    /// this process owns is followed this way; a retained actor keeps its
-    /// record in another process.
+    /// conversation is working; see [`super::Unread`].
     pub fn unread(&self, again: &[String]) -> Result<(super::Unread, bool), String> {
         match &self.0 {
             Owner::Local(local) => local.unread(again),
-            Owner::Remote(_) => Err("it is kept by another process".into()),
+            Owner::Remote(remote) => remote.unread(again),
         }
     }
     pub fn snapshot(&self, after: Option<u64>) -> Option<Snapshot> {
@@ -1048,6 +1074,35 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) => Ok(local.newest()?),
             Owner::Remote(remote) => remote.newest(),
+        }
+    }
+    /// Moves the window [`Self::snapshot`] gives to the newest messages of a
+    /// closed retained conversation, for one who opens it. It stays the same
+    /// publication, so a reader who has it keeps the page they are on. A
+    /// conversation that is not closed is left as it is.
+    pub fn show_end(&self) {
+        if let Owner::Remote(remote) = &self.0 {
+            remote.show_end();
+        }
+    }
+    /// What one reader wants to be shown of the conversation, wherever the
+    /// window [`Self::presentation_wire`] gives was moved to.
+    pub fn own_window(
+        &self,
+        ask: &chat::own_window::Ask,
+    ) -> Result<
+        (
+            chat::own_window::Scope,
+            crate::terminal_ipc::PreparedResponse,
+        ),
+        ReadFailure,
+    > {
+        match &self.0 {
+            Owner::Local(local) => {
+                let (scope, response) = local.own_window(ask)?;
+                Ok((scope, response.into()))
+            }
+            Owner::Remote(remote) => remote.own_window(ask),
         }
     }
     pub fn presentation_wire(
@@ -1109,6 +1164,21 @@ impl Handle {
             Owner::Local(local) => local.confirmed_session_id(),
             Owner::Remote(remote) => remote.state().confirmed_session.clone(),
         }
+    }
+    /// `source` under the conversation its provider confirmed, as whoever
+    /// holds the provider knows it. A helper recognizes only the recipe it was
+    /// started with, so just a provider held here has its conversation named
+    /// in its recipe too.
+    pub fn confirmed_source(&self, source: &chat::Session) -> Result<chat::Session, String> {
+        let mut confirmed = source.clone();
+        if let Some(session) = self.confirmed_session_id() {
+            confirmed.launch.session_id = Some(session);
+        }
+        confirmed.native_continuity = self.native_continuity();
+        if !self.is_remote() {
+            crate::chat::protocol::align_resume_identity(&mut confirmed.launch)?;
+        }
+        Ok(confirmed)
     }
     pub fn launch_account_scope(&self) -> Result<&crate::account::scope::LaunchAccountScope, &str> {
         match &self.0 {
@@ -1177,6 +1247,17 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) => local.finished_at(),
             Owner::Remote(remote) => remote.state().finished_at,
+        }
+    }
+    /// Whether a local provider has ended a turn it started since it opened.
+    /// Unlike [`Self::finished_at`], a later turn doesn't take that back.
+    pub fn ended_a_turn(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => {
+                let state = local.0.state.lock().unwrap_or_else(|p| p.into_inner());
+                state.ended_turn.is_some() || state.finished_at.is_some()
+            }
+            Owner::Remote(_) => false,
         }
     }
     /// The conversation's prompt cache activity, and the context its next
@@ -1351,6 +1432,16 @@ impl Handle {
             }
         }
     }
+    /// Whether the conversation's agent takes the courier's messages into its
+    /// running turns at all, even if this one takes none at the moment: its
+    /// provider may still hold an earlier message, or the turn may wait on a
+    /// question. A helper that predates it reports no.
+    pub fn takes_courier_steers(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => local.takes_courier_steers(),
+            Owner::Remote(remote) => remote.state().takes_courier_steers,
+        }
+    }
     /// The provider-confirmed permission mode. A local actor reads it
     /// without publishing a snapshot.
     pub fn permission_mode(&self) -> Option<String> {
@@ -1359,6 +1450,79 @@ impl Handle {
             Owner::Remote(remote) => remote
                 .snapshot(None)
                 .and_then(|snapshot| snapshot.permission_mode),
+        }
+    }
+
+    /// The permission mode in force, and the one that counts from the next
+    /// turn where that is another, as they were at one moment.
+    pub fn permission_modes(&self) -> (Option<String>, Option<String>) {
+        match &self.0 {
+            Owner::Local(local) => local.permission_modes(),
+            Owner::Remote(remote) => remote.snapshot(None).map_or((None, None), |snapshot| {
+                (snapshot.permission_mode, snapshot.next_permission_mode)
+            }),
+        }
+    }
+
+    /// The permission mode asked for last, where the provider answered that it
+    /// doesn't take it. A helper from an earlier version never says so.
+    pub fn refused_permission_mode(&self) -> Option<String> {
+        match &self.0 {
+            Owner::Local(local) => local.refused_permission_mode(),
+            Owner::Remote(remote) => remote
+                .snapshot(None)
+                .and_then(|snapshot| snapshot.refused_permission_mode),
+        }
+    }
+
+    /// What this process left for the conversation's next one to finish; see
+    /// [`Snapshot::left_to_do`](crate::chat::Snapshot::left_to_do). It follows
+    /// the ID of the conversation it is for.
+    pub fn left_to_do(&self) -> Option<(String, String)> {
+        match &self.0 {
+            Owner::Local(local) => local.left_to_do(),
+            Owner::Remote(remote) => remote
+                .snapshot(None)
+                .and_then(|snapshot| snapshot.session_id.zip(snapshot.left_to_do)),
+        }
+    }
+
+    /// The fork made last of this chat, with what it lacks; see
+    /// [`Snapshot::fork_made`](crate::chat::Snapshot::fork_made).
+    pub fn fork_made(&self) -> Option<crate::chat::ForkMade> {
+        match &self.0 {
+            Owner::Local(local) => local.fork_made(),
+            Owner::Remote(remote) => remote
+                .snapshot(None)
+                .and_then(|snapshot| snapshot.fork_made),
+        }
+    }
+
+    /// The permission mode of the next turn, which is what was chosen last as
+    /// far as the provider has said.
+    pub fn permission_mode_ahead(&self) -> Option<String> {
+        let (now, next) = self.permission_modes();
+        next.or(now)
+    }
+
+    /// As [`Self::permission_mode_ahead`], for one looked at again and again: a
+    /// helper is asked for its snapshot only where that changed since `seen`,
+    /// the generation the mode was read at last. Where it doesn't answer, the
+    /// mode is the one seen.
+    pub fn permission_mode_ahead_since(
+        &self,
+        seen: &mut Option<(u64, Option<String>)>,
+    ) -> Option<String> {
+        match &self.0 {
+            Owner::Local(_) => self.permission_mode_ahead(),
+            Owner::Remote(remote) => {
+                let after = seen.as_ref().map(|(generation, _)| *generation);
+                if let Some(snapshot) = remote.snapshot(after) {
+                    let ahead = snapshot.next_permission_mode.or(snapshot.permission_mode);
+                    *seen = Some((snapshot.generation, ahead));
+                }
+                seen.as_ref().and_then(|(_, mode)| mode.clone())
+            }
         }
     }
 
@@ -1438,20 +1602,51 @@ impl Handle {
             _ => None,
         }
     }
-    /// Launch-time restrictions on a local conversation's delegation, which
-    /// do not change with later account settings edits or provider mode
-    /// events, only when the provider restarts in a new permission mode.
-    pub fn delegation_restrictions(&self) -> Vec<crate::agent_execution::permission::Restriction> {
+
+    /// Whether a stopped provider had answered every permission mode the
+    /// person chose, so the mode it last reported is the one to go on in.
+    pub fn stopped_mode_settled(&self) -> bool {
         match &self.0 {
-            Owner::Local(local) => local
+            Owner::Local(local) => local.stopped_mode_settled(),
+            Owner::Remote(_) => false,
+        }
+    }
+
+    /// What a stopped provider had queued, as it last said.
+    pub fn stopped_queue(&self) -> Vec<super::super::QueuedMessage> {
+        match &self.0 {
+            Owner::Local(local) if local.is_completed() => local
                 .0
-                .provider_policy
+                .state
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .delegation_restrictions
+                .queued_messages
                 .clone(),
-            // Retained remote actors currently run only Claude.
-            Owner::Remote(_) => Vec::new(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// What a stopped Codex thread last confirmed it may do. `None` when a
+    /// change was still unanswered, or can't be asked for again.
+    pub fn stopped_codex_policy(&self) -> Option<super::super::protocol::codex::ThreadPolicy> {
+        match &self.0 {
+            Owner::Local(local) if local.is_completed() => local
+                .0
+                .stopped_continuity
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .codex_policy(),
+            _ => None,
+        }
+    }
+
+    /// Launch-time restrictions on a conversation's delegation, which do not
+    /// change with later account settings edits or provider mode events, only
+    /// when the provider restarts in a new permission mode.
+    pub fn delegation_restrictions(&self) -> Vec<crate::agent_execution::permission::Restriction> {
+        match &self.0 {
+            Owner::Local(local) => local.delegation_restrictions(),
+            Owner::Remote(remote) => remote.delegation_restrictions(),
         }
     }
     /// What the leading pending request asks, in a line, read in place rather

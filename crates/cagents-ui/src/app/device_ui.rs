@@ -1,14 +1,16 @@
 //! Native tools for remote files and source control. They never resolve a
 //! selected device's path through the local filesystem.
-use super::worktree_dialog::{error_note, field};
+use super::worktree_dialog::{error_note, error_text, field};
 use super::*;
 use crate::device_service::{FileSaveFailure, GitOperation, Operation, ReadFailure, Reply, editor};
+use crate::editor::unsaved::{self, UnsavedCopy};
 use crate::fs_safety::FileRevision;
 use cosmic::widget::text_editor;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 
 mod diagnostics_and_launch;
+mod kept;
 mod types;
 use diagnostics_and_launch::*;
 pub(super) use diagnostics_and_launch::{cli_json, diagnose, open_counterpart};
@@ -18,6 +20,13 @@ pub(super) use types::{MENU_CONTROL_ID, POPOVER_WIDTH, SidebarRoute, sidebar_rou
 const FILE_LIST_SCROLL: &str = "device.files.scroll";
 /// Shown until the open file is edited again.
 const SAVED_ON_DEVICE: &str = "Saved on device";
+/// Over unsaved edits a window that is gone left, for as long as the file is
+/// another version than what they were made to. It can be the older one: a
+/// power cut takes back a save the device's disk didn't confirm.
+const OTHER_ON_DEVICE: &str = "The file on the device isn't the version these unsaved edits were made to. Saving replaces it; discarding the edits shows it.";
+/// How long the open file is typed in before its text is read out to keep a
+/// copy of it, so a long file isn't read out on every key.
+const COPY_DELAY: Duration = Duration::from_millis(100);
 /// Beside the open file's Save while its text is on its way.
 const SAVING: &str = "Saving…";
 const FILE_ROW_PADDING_Y: f32 = 6.0;
@@ -100,6 +109,31 @@ fn selected_device() -> Option<String> {
     crate::device::selected().map(|device| device.name.clone())
 }
 
+/// Which file `path` on this window's device is, for the copy of its unsaved
+/// text. An editor pane of the same file finds the same copy.
+fn device_place(path: PathBuf) -> unsaved::Place {
+    unsaved::Place::new(selected_device(), path)
+}
+
+/// What a read of `place` answers, with the edits of it that a window that is
+/// gone left unsaved.
+fn editor_loaded(
+    generation: u64,
+    place: &unsaved::Place,
+    read: Result<editor::Loaded, String>,
+) -> Action {
+    let unsaved = read
+        .as_ref()
+        .ok()
+        .and_then(|read| unsaved::find_other_than(&read.text, None, place))
+        .map(Box::new);
+    Action::EditorLoaded {
+        generation,
+        result: read.map(editor::Reply::Read),
+        unsaved,
+    }
+}
+
 pub(super) fn file_editor_id() -> widget::Id {
     widget::Id::new("device-file-editor")
 }
@@ -131,6 +165,17 @@ pub(super) struct State {
     /// Whether `content` currently differs from `original`, maintained on
     /// edits and baseline changes so `dirty()` stays O(1) on every frame.
     content_dirty: bool,
+    /// The version of the file `content` is an edit of, where the device holds
+    /// another one.
+    edited_other: Option<blake3::Hash>,
+    /// Counts what `content` and `original` have been.
+    content_revision: u64,
+    /// The copy of the open file's unsaved text on this computer.
+    unsaved_copy: UnsavedCopy,
+    /// The `content_revision` last handed to `unsaved_copy`.
+    copied_revision: u64,
+    /// Whether an [`Action::KeepUnsaved`] is on its way.
+    copy_due: bool,
     #[cfg(test)]
     dirty_recomputes: usize,
     /// The open Markdown file rendered, while it is read rather than edited.
@@ -171,6 +216,10 @@ pub(super) struct State {
     /// How loaded this window's device is, for the status bar.
     pub load: super::device_load_ui::SharedDeviceLoad,
     pub(super) load_watch: Option<super::device_load_ui::LoadWatch>,
+    /// Whether this window wants a device-load watch again once the daemon is
+    /// available (an active watch was paused for an outage, or the status bar
+    /// became visible during one).
+    pub(super) load_watch_suspended: bool,
     pub(super) disk_notice: super::device_load_ui::DiskNotice,
     generation: u64,
     pending: Option<Operation>,
@@ -184,6 +233,9 @@ pub(super) struct State {
     pub(super) comparison: Option<super::device_copy::Comparison>,
     linked_file: Option<PathBuf>,
     linked_fragment: Option<String>,
+    /// The linked file is one the window's last process had open, so the
+    /// keyboard isn't for it unless it was in it.
+    linked_again: bool,
     /// A folder being opened to show where a file in it is, and that file,
     /// whose row takes the keyboard once the folder is listed.
     shown_file: Option<(PathBuf, String)>,
@@ -735,6 +787,11 @@ impl Default for State {
             unconfirmed_save: None,
             content: text_editor::Content::new(),
             content_dirty: false,
+            edited_other: None,
+            content_revision: 0,
+            unsaved_copy: UnsavedCopy::default(),
+            copied_revision: 0,
+            copy_due: false,
             #[cfg(test)]
             dirty_recomputes: 0,
             preview: None,
@@ -761,6 +818,7 @@ impl Default for State {
             held_windows: BTreeMap::new(),
             load: Default::default(),
             load_watch: None,
+            load_watch_suspended: false,
             disk_notice: Default::default(),
             generation: 0,
             pending: None,
@@ -769,6 +827,7 @@ impl Default for State {
             viewed_entry: None,
             comparison: None,
             linked_file: None,
+            linked_again: false,
             shown_file: None,
             linked_fragment: None,
             notice: None,
@@ -2521,7 +2580,11 @@ impl Cagents {
             return Task::none();
         };
         if let Some(index) = self.device_ui.devices.iter().position(|name| name == asked) {
-            return self.update_device(Action::Device(index));
+            let switched = self.update_device(Action::Device(index));
+            if self.device_ui.asked_switch.is_some() {
+                return switched;
+            }
+            return Task::batch([switched, self.leave_device_banner()]);
         }
         self.status = Some(TransientNotice::warning(
             Raised::Asked,
@@ -2529,10 +2592,21 @@ impl Cagents {
         ));
         self.device_ui.asked_switch = None;
         self.keep_unsent_changes(LeavingBy::SwitchDevice);
-        Task::none()
+        self.leave_device_banner()
     }
 
     pub(super) fn update_device(&mut self, action: Action) -> Task<Message> {
+        if matches!(action, Action::KeepUnsaved) {
+            return self.device_ui.keep_unsaved();
+        }
+        let task = self.handle_device_action(action);
+        match self.device_ui.schedule_unsaved_copy() {
+            Some(copy) => Task::batch([task, copy]),
+            None => task,
+        }
+    }
+
+    fn handle_device_action(&mut self, action: Action) -> Task<Message> {
         if let Action::FilesScrolled { offset, height } = action {
             self.device_ui.file_list.scroll.reported(offset, height);
             return Task::none();
@@ -2593,7 +2667,11 @@ impl Cagents {
         };
         if let Action::Menu(open) = action {
             if !(open && self.settings.show_status_bar && !self.modal_is_open()) {
+                let left = !open && self.device_menu_open();
                 self.chrome_ui.close_popup(chrome_ui::Popup::Device);
+                if left {
+                    return self.leave_popup(None, chrome_ui::Popup::Device.opener());
+                }
                 return Task::none();
             }
             self.dismiss_chat_picker();
@@ -2716,6 +2794,7 @@ impl Cagents {
             }
             Action::FilesScrolled { .. } => unreachable!("file viewport handled above"),
             Action::RecreationDue { .. } => unreachable!("recreation handled above"),
+            Action::KeepUnsaved => unreachable!("handled by update_device"),
             Action::HeldWindowReported { .. }
             | Action::WindowHeld(_)
             | Action::WindowReleased(_)
@@ -2732,13 +2811,13 @@ impl Cagents {
             }
             Action::StayOnDevice => {
                 self.device_ui.asked_switch = None;
-                return Task::none();
+                return self.leave_device_banner();
             }
             Action::KeepBothWindows => {
                 self.device_ui.ready_switch = None;
                 self.withdraw_switch_refusal();
                 self.keep_unsent_changes(LeavingBy::SwitchDevice);
-                return Task::none();
+                return self.leave_device_banner();
             }
             Action::SwitchDestinationChecked {
                 slot,
@@ -3009,6 +3088,7 @@ impl Cagents {
                 self.device_ui.panel = Panel::Files;
                 self.device_ui.choosing = false;
                 self.device_ui.linked_file = Some(file.into());
+                self.device_ui.linked_again = false;
                 self.device_ui.linked_fragment = fragment;
                 self.device_ui.path = directory.display().to_string();
                 self.device_ui.open = true;
@@ -3407,10 +3487,12 @@ impl Cagents {
                         UnconfirmedFileSave {
                             root,
                             path,
-                            submissions: HashSet::new(),
+                            submissions: Vec::new(),
                         }
                     });
-                    save.submissions.insert(blake3::hash(content.as_bytes()));
+                    let submitted = blake3::hash(content.as_bytes());
+                    save.submissions.retain(|earlier| *earlier != submitted);
+                    save.submissions.push(submitted);
                 }
                 self.device_ui.notice = Some(failure.message);
                 return Task::none();
@@ -3419,10 +3501,18 @@ impl Cagents {
                 return self.finish_device_save_verification(generation, result);
             }
             loaded @ (Action::Loaded { .. } | Action::EditorLoaded { .. }) => {
+                let mut left_unsaved = None;
                 let (generation, result, file_revision) = match loaded {
                     Action::Loaded { generation, result } => (generation, result, None),
-                    Action::EditorLoaded { generation, result } => match result {
+                    Action::EditorLoaded {
+                        generation,
+                        result,
+                        unsaved,
+                    } => match result {
                         Ok(editor::Reply::Read(loaded)) => {
+                            // A device that takes no saves leaves them for one
+                            // that does.
+                            left_unsaved = unsaved.filter(|_| loaded.revision.is_some());
                             (generation, Ok(Reply::Text(loaded.text)), loaded.revision)
                         }
                         Ok(editor::Reply::Saved(saved)) => {
@@ -3609,14 +3699,21 @@ impl Cagents {
                         self.device_ui.refused = None;
                         self.device_ui.unconfirmed_save = None;
                         self.device_ui.file_revision = file_revision;
-                        let linked = self.device_ui.linked_file.take().is_some();
+                        let linked = self.device_ui.linked_file.take().is_some()
+                            && !self.device_ui.linked_again;
                         let fragment = self.device_ui.linked_fragment.take();
                         // Markdown opens rendered, as in a repository pane,
                         // unless a link asked for a place in it, which only
                         // the text can show.
                         self.device_ui.preview = (self.device_ui.markdown() && fragment.is_none())
-                            .then(|| Preview::of(&text, self.settings.syntax_theme()));
+                            .then(|| {
+                                let shown = left_unsaved.as_ref().map_or(&text, |left| &left.text);
+                                Preview::of(shown, self.settings.syntax_theme())
+                            });
                         self.device_ui.load_file_content(text);
+                        if let Some(left) = left_unsaved {
+                            self.device_ui.recover_unsaved(*left);
+                        }
                         if let Some(fragment) = fragment {
                             self.device_ui.jump_to_fragment(&fragment);
                         }
@@ -4033,6 +4130,7 @@ impl Cagents {
                         Ok(saved) => Action::EditorLoaded {
                             generation,
                             result: Ok(editor::Reply::Saved(saved)),
+                            unsaved: None,
                         },
                         Err(failure) => Action::SaveFailed {
                             generation,
@@ -4051,22 +4149,34 @@ impl Cagents {
             let read = Task::perform(
                 async move {
                     tokio::task::spawn_blocking(move || {
-                        crate::device_service::request_editor_read(root, path)
+                        let place = device_place(root.join(&path));
+                        let read = crate::device_service::request_editor_read(root, path);
+                        if checking_save {
+                            return Action::SaveVerified {
+                                generation,
+                                result: read,
+                            };
+                        }
+                        editor_loaded(generation, &place, read)
                     })
                     .await
-                    .unwrap_or_else(|error| Err(error.to_string()))
-                },
-                move |result| {
-                    let action = if checking_save {
-                        Action::SaveVerified { generation, result }
-                    } else {
-                        Action::EditorLoaded {
-                            generation,
-                            result: result.map(editor::Reply::Read),
+                    .unwrap_or_else(|error| {
+                        let error = error.to_string();
+                        if checking_save {
+                            Action::SaveVerified {
+                                generation,
+                                result: Err(error),
+                            }
+                        } else {
+                            Action::EditorLoaded {
+                                generation,
+                                result: Err(error),
+                                unsaved: None,
+                            }
                         }
-                    };
-                    cosmic::Action::App(Message::Device(action))
+                    })
                 },
+                move |action| cosmic::Action::App(Message::Device(action)),
             );
             return if writing_file {
                 Task::batch([
@@ -4334,42 +4444,80 @@ impl Cagents {
         self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Device)
     }
 
-    pub(super) fn device_switch_banner(&self) -> Element<'_, Message> {
-        let opened = self.device_ui.ready_switch.is_some();
-        let device = match (&self.device_ui.ready_switch, &self.device_ui.asked_switch) {
-            (Some(opened), _) => device_label(&opened.device),
-            (None, Some(asked)) => device_label(asked),
-            (None, None) => return iced::widget::Space::new().height(Length::Shrink).into(),
-        };
-        let enabled = !self.device_ui.busy && !self.modal_is_open();
-        // What holds the switch, for as long as it does. A switch finishing
-        // is itself a device operation, which isn't the person's to resolve.
-        let blocker = if self.device_ui.busy {
+    /// The heading of the banner for a switch that waits on this window, or
+    /// that asks before anything connects.
+    fn device_switch_heading(&self) -> Option<String> {
+        match (&self.device_ui.ready_switch, &self.device_ui.asked_switch) {
+            (Some(opened), _) => Some(format!(
+                "{} is open in another window",
+                device_label(&opened.device)
+            )),
+            (None, Some(asked)) => Some(format!("Switch to {}?", device_label(asked))),
+            (None, None) => None,
+        }
+    }
+
+    /// What holds the switch the banner is for, for as long as it does. A
+    /// switch finishing is itself a device operation, which isn't the
+    /// person's to resolve.
+    fn device_switch_held(&self) -> Option<&'static str> {
+        if self.device_ui.busy {
             Some("Wait for the device operation to finish.")
         } else {
             self.device_switch_blocker()
+        }
+    }
+
+    /// What the banner says under its heading.
+    fn device_switch_advice(&self) -> Cow<'static, str> {
+        if let Some(held) = self.device_switch_held() {
+            return Cow::Borrowed(held);
+        }
+        match self.changes_lost_by_switch() {
+            Some(lost) => Cow::Owned(lost),
+            None if self.device_ui.ready_switch.is_some() => {
+                Cow::Borrowed("Finish switching to close this window.")
+            }
+            None => {
+                Cow::Borrowed("Nothing is waiting to be saved now. You can go on with the switch.")
+            }
+        }
+    }
+
+    /// What [`Self::device_switch_banner`] tells a screen reader as it comes
+    /// over the status bar with the keyboard still where it was: its heading,
+    /// and what it asks for, which changes under the same heading.
+    pub(super) fn device_switch_said(&self) -> (Option<String>, Option<String>) {
+        self.device_switch_heading()
+            .map(|heading| (heading, self.device_switch_advice().into_owned()))
+            .unzip()
+    }
+
+    /// The keyboard once a banner over the status bar goes along with the
+    /// control it was on: the focused pane's, unless it is elsewhere by now.
+    pub(super) fn leave_device_banner(&mut self) -> Task<Message> {
+        if crate::interaction::pointer_pressed_last() {
+            return Task::none();
+        }
+        if let Some(card) = self.workspace.focused() {
+            self.rest_after_answer_key(card);
+        }
+        self.focus_pane_keyboard_on_activation()
+    }
+
+    pub(super) fn device_switch_banner(&self) -> Element<'_, Message> {
+        let Some(heading) = self.device_switch_heading() else {
+            return iced::widget::Space::new().height(Length::Shrink).into();
         };
-        let lost = blocker
-            .is_none()
-            .then(|| self.changes_lost_by_switch())
-            .flatten();
+        let opened = self.device_ui.ready_switch.is_some();
+        let enabled = !self.device_ui.busy && !self.modal_is_open();
+        let held = self.device_switch_held().is_some();
+        let loses = !held && self.changes_lost_by_switch().is_some();
         let description = widget::column::with_children(vec![
-            design::heading(if opened {
-                format!("{device} is open in another window")
-            } else {
-                format!("Switch to {device}?")
-            })
-            .into(),
-            design::body(match (blocker, &lost) {
-                (Some(blocker), _) => Cow::Borrowed(blocker),
-                (None, Some(lost)) => Cow::Owned(lost.clone()),
-                (None, None) if opened => Cow::Borrowed("Finish switching to close this window."),
-                (None, None) => Cow::Borrowed(
-                    "Nothing is waiting to be saved now. You can go on with the switch.",
-                ),
-            })
-            .wrapping(iced::widget::text::Wrapping::Word)
-            .into(),
+            design::heading(heading).into(),
+            design::body(self.device_switch_advice())
+                .wrapping(iced::widget::text::Wrapping::Word)
+                .into(),
         ])
         .spacing(space::XXS)
         .width(Length::Fill);
@@ -4383,7 +4531,7 @@ impl Cagents {
                     .on_press_maybe(enabled.then_some(Message::Device(Action::StayOnDevice)))
                     .into()
             },
-            if lost.is_some() {
+            if loses {
                 crate::ui_controls::button::destructive("Switch anyway")
                     .on_press_maybe(enabled.then_some(Message::Device(Action::SwitchAnyway)))
                     .into()
@@ -4393,9 +4541,7 @@ impl Cagents {
                 } else {
                     "Switch"
                 })
-                .on_press_maybe(
-                    (enabled && blocker.is_none()).then_some(Message::Device(Action::FinishSwitch)),
-                )
+                .on_press_maybe((enabled && !held).then_some(Message::Device(Action::FinishSwitch)))
                 .into()
             },
         ])
@@ -4526,7 +4672,7 @@ impl Cagents {
                 ))
                 .height(Length::Shrink),
                 // The chooser is a popover, on the elevated surface.
-                design::component_base,
+                design::floating_fill,
             ))
             .max_height(280)
             .into(),
@@ -4638,6 +4784,7 @@ impl Cagents {
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .into()
             };
+            let name_problem = state.connection_name_problem();
             let mut rows = vec![
                 design::title("Connect to a device").into(),
                 design::body(
@@ -4666,12 +4813,23 @@ impl Cagents {
                         .name("Name")
                         .on_input(|value| Message::Device(Action::ConfigName(value)))
                         .on_submit_maybe(submit().map(|submit| move |_| submit.clone())),
-                    Some(match state.connection_name_problem() {
-                        Some(problem) => error_note(problem),
-                        None => note(
-                            "How cagents lists it. Up to 16 letters, digits, - or _.",
-                        ),
-                    }),
+                    Some(
+                        widget::column::with_children(vec![
+                            match name_problem {
+                                Some(problem) => Element::from(error_text(problem)),
+                                None => note(
+                                    "How cagents lists it. Up to 16 letters, digits, - or _.",
+                                ),
+                            },
+                            // Once typing pauses, rather than at each key
+                            // that brings or takes the problem.
+                            crate::interaction::said_on_change(
+                                widget::Id::new("dialog.device.name.problem"),
+                                name_problem.map(str::to_owned),
+                            ),
+                        ])
+                        .into(),
+                    ),
                 ),
                 field(
                     "Location of cagents on that device",
@@ -5190,7 +5348,15 @@ impl Cagents {
                 "Discard unsaved changes",
                 Action::DiscardChanges,
             ),
-            file_action(Icon::Save, "Save on device", Action::Save),
+            file_action(
+                Icon::Save,
+                if state.edited_other.is_some() {
+                    "Replace the version on the device"
+                } else {
+                    "Save on device"
+                },
+                Action::Save,
+            ),
             {
                 let control =
                     crate::ui_controls::icon_button(Icon::PopOut, "Open in this computer's app")
@@ -5242,10 +5408,20 @@ impl Cagents {
                 .height(Length::Fill)
                 .into(),
         };
-        widget::column::with_children(vec![
+        // The warning goes with the header, so the text keeps its place, and
+        // the keyboard, when it goes away.
+        let mut above: Vec<Element<'_, Message>> = vec![
             widget::row::with_children(header)
                 .spacing(space::S)
                 .align_y(Alignment::Center)
+                .into(),
+        ];
+        if state.edited_other.is_some() {
+            above.push(error_note(OTHER_ON_DEVICE));
+        }
+        widget::column::with_children(vec![
+            widget::column::with_children(above)
+                .spacing(space::S)
                 .into(),
             content,
         ])

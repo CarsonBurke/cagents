@@ -1,4 +1,5 @@
 use super::*;
+use crate::chat::waiting_work::For;
 
 impl Runtime {
     /// One exchange's rows in a virtual transcript: each prompt, the step
@@ -1473,14 +1474,18 @@ impl Runtime {
     /// it is tried. That follows Accounts, so it has nothing to dismiss.
     pub(in crate::app::chat_ui) fn composer_note_view(
         &self,
-        provider_note: Option<String>,
+        provider_note: Option<ProviderNote>,
         can_copy_draft: bool,
     ) -> Option<Element<'_, Message>> {
         let mut lines = self.composer_note_lines();
-        let (mut note, dismiss): (Cow<'_, str>, _) = match lines.next() {
-            Some(note) => (note.into(), true),
-            None => (provider_note?.into(), false),
-        };
+        let (mut note, dismiss, provider_action): (Cow<'_, str>, bool, Option<MissingCliAction>) =
+            match lines.next() {
+                Some(note) => (note.into(), true, None),
+                None => {
+                    let provider_note = provider_note?;
+                    (provider_note.text.into(), false, Some(provider_note.action))
+                }
+            };
         let copy_draft = if note != ANTIGRAVITY_NEW_CHAT_NOTE {
             None
         } else if can_copy_draft {
@@ -1513,6 +1518,7 @@ impl Runtime {
             ]
             .into_iter()
             .chain(self.replacement_control())
+            .chain(provider_action.and_then(|kind| self.missing_provider_note_control(kind)))
             .chain(dismiss.then(|| {
                 small_icon(
                     Icon::Close,
@@ -1540,6 +1546,44 @@ impl Runtime {
                 ))
                 .into(),
         )
+    }
+
+    /// Action shown on a draft's missing-CLI composer note so the reader can
+    /// install the selected agent or open Accounts directly from the note.
+    fn missing_provider_note_control(
+        &self,
+        kind: MissingCliAction,
+    ) -> Option<Element<'_, Message>> {
+        let provider = self.session.launch.provider;
+        let id = card_control_id(self.target.card, "chat-missing-cli-action");
+        match kind {
+            MissingCliAction::Install { installing } => {
+                let button =
+                    crate::ui_controls::button::secondary(install_provider_label(provider))
+                        .compact()
+                        .instead("Installing…", installing)
+                        .id(id)
+                        .on_press(Message::AccountUi(crate::app::account_ui::Action::Install(
+                            provider,
+                        )));
+                Some(if installing {
+                    crate::interaction::tooltip(button, "Show its tab")
+                } else {
+                    crate::interaction::tooltip(
+                        button,
+                        format!("Runs {}", crate::account::install::command(provider)),
+                    )
+                })
+            }
+            MissingCliAction::OpenAccounts => Some(
+                crate::ui_controls::button::secondary("Open Accounts")
+                    .compact()
+                    .id(id)
+                    .on_press(Message::AccountUi(crate::app::account_ui::Action::OpenPane))
+                    .into(),
+            ),
+            MissingCliAction::Installed => None,
+        }
     }
 
     /// What lets the person settle what the note shown says stands in for
@@ -1790,6 +1834,8 @@ impl Runtime {
                     QueueTiming::Leaving
                 } else if followup.restored == Some(update_held::Restored::Doubtful) {
                     QueueTiming::Check
+                } else if self.disconnected && followup.until_connected {
+                    QueueTiming::OnceConnected
                 } else if self.followups_stopped && !self.snapshot.busy {
                     QueueTiming::Held
                 } else if self.update_holds {
@@ -1827,12 +1873,46 @@ impl Runtime {
                 ],
             });
         }
+        // What others gave the agent is the reader's to drop but not to
+        // change, and has no place in the order of what is.
+        let own = rows.len();
+        let own_wait = rows.iter().any(|row| row.timing.turn() == Some(1));
+        for waiting in self.waiting_work.rows() {
+            rows.push(QueueRow {
+                key: queue_row_key("waiting", waiting.id.as_bytes()),
+                timing: match waiting.waits {
+                    For::Usage => QueueTiming::WithUsage,
+                    For::Access => QueueTiming::ForAccess,
+                    For::Newer => QueueTiming::ForNewer,
+                    For::Slot => QueueTiming::ForSlot,
+                    For::Turn if self.update_holds => QueueTiming::AfterUpdate,
+                    For::Turn if waiting.after_person && own_wait => QueueTiming::AfterReader,
+                    For::Turn if self.snapshot.stopping() && !waiting.by_cagents => {
+                        QueueTiming::AfterStop
+                    }
+                    For::Turn if self.snapshot.busy => QueueTiming::NextTurn,
+                    For::Turn => QueueTiming::Leaving,
+                },
+                text: waiting.line.as_str().into(),
+                full: &waiting.text,
+                attachments: &[],
+                copy: None,
+                controls: vec![control(
+                    Icon::Close,
+                    "Remove from the queue",
+                    "Remove from the queue",
+                    Action::RemoveWaitingWork(target, waiting.id),
+                    !transitioning && !self.waiting_work.is_leaving(waiting.id),
+                )],
+            });
+        }
         debug_assert_eq!(rows.is_empty(), self.queue_is_empty());
         if rows.is_empty() {
             return None;
         }
         let count = rows.len();
         let (label, status) = self.queue_heading(count);
+        let status = status.filter(|_| own > 0);
         let send_now = self.send_now_control(transitioning, enter_sends, count, width);
         let padding = [step::GAP_XS, COMPOSER_TOOLBAR_PADDING];
         // On the composer's own surface, inside its one outline, set off
@@ -1963,21 +2043,24 @@ impl Runtime {
             // they go, and the first says when. Where some join this turn
             // and others the next, their places would not be that order, so
             // each says when it goes instead. The first need not where the
-            // heading already does.
+            // heading already does. Others' messages each say when they go.
             let mut timings = rows
                 .iter()
+                .take(own)
                 .map(|row| row.timing)
                 .filter(|timing| timing.waits());
             let first = timings.next();
             let mixed = timings.any(|timing| Some(timing) != first);
             let send_now = self.send_now_standing();
             let heading_says = match first {
+                _ if own < count => false,
                 // The heading tells of the turn's own while one runs.
                 Some(QueueTiming::Check) if self.snapshot.busy => false,
                 Some(
                     QueueTiming::AfterUpdate
                     | QueueTiming::WithUsage
                     | QueueTiming::OnceRunning
+                    | QueueTiming::OnceConnected
                     | QueueTiming::Held
                     | QueueTiming::Check,
                 ) => send_now != Some(chat::SendNow::Declined),
@@ -1988,17 +2071,19 @@ impl Runtime {
             let mut place = 0;
             let mut list: Vec<([u8; 32], Element<'a, Message>)> =
                 Vec::with_capacity(rows.len() + 1);
-            for row in rows {
+            for (index, row) in rows.into_iter().enumerate() {
+                let theirs = index >= own;
                 let waits = row.timing.waits();
                 place += usize::from(waits);
                 let says = match row.timing {
+                    _ if theirs => true,
                     QueueTiming::Unconfirmed(_) => true,
                     // Beside others that still wait, it says it does not.
                     QueueTiming::WithAgent => first.is_some(),
                     _ => waits && (mixed || (place == 1 && !heading_says)),
                 };
                 let ends = QueueRowEnds {
-                    place: (waits && !mixed).then_some(place),
+                    place: (waits && !mixed && !theirs && own > 1).then_some(place),
                     status: says.then(|| row.timing.words().into()),
                     reason: None,
                     action: None,

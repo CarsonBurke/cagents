@@ -210,6 +210,13 @@ impl Cagents {
         self.unsent_changes_at(Instant::now(), leaving)
     }
 
+    /// Whether a change the person made here is on its way.
+    pub(in crate::app) fn changes_under_way(&self) -> bool {
+        (self.workspace_model_tx.unsent.lost_by(LeavingBy::Update))
+            .next()
+            .is_some()
+    }
+
     fn unsent_changes_at(&self, now: Instant, leaving: LeavingBy) -> Option<String> {
         name_lost(&self.changes_lost_at(now, leaving), NAMED, leaving)
     }
@@ -437,6 +444,15 @@ mod tests {
         assert!(app.window_exit.exit.is_none());
         drop(app.update(Message::Device(Action::FinishSwitch)));
         assert!(!app.device_ui.busy(), "the banner asks first");
+        let (_, said) = app.device_switch_said();
+        assert_eq!(
+            said.as_deref(),
+            Some(
+                "This change hasn't reached the background service and will be lost if you \
+                 switch now: naming a channel “Lexer”."
+            ),
+            "a screen reader hears what the banner shows"
+        );
 
         drop(app.update(Message::Device(Action::SwitchAnyway)));
         assert!(app.device_ui.busy());

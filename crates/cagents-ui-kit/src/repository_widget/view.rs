@@ -993,6 +993,14 @@ pub(super) fn conflict_strip<'a>(
             ),
         ]);
     }
+    let mark_resolved_action = (!runtime.deleted_on_disk()
+        && runtime.selected_staging_selection(true).is_some())
+    .then_some(RepositoryAction::StageSelected { card, stage: true });
+    let mark_resolved_description = if runtime.is_dirty() {
+        "Save your edits before marking resolved"
+    } else {
+        "Stage the file as it is now"
+    };
     if conflicts.is_empty() {
         row.push(if runtime.is_dirty() {
             button::primary("Save")
@@ -1005,13 +1013,8 @@ pub(super) fn conflict_strip<'a>(
         } else {
             button::primary("Mark resolved")
                 .compact()
-                .description("Stage the file as it is now")
-                .on_press_maybe(
-                    // Staging a file that is gone would delete it.
-                    (!runtime.deleted_on_disk()
-                        && runtime.selected_staging_selection(true).is_some())
-                    .then_some(RepositoryAction::StageSelected { card, stage: true }),
-                )
+                .description(mark_resolved_description)
+                .on_press_maybe(mark_resolved_action)
                 .into()
         });
     } else {
@@ -1023,6 +1026,24 @@ pub(super) fn conflict_strip<'a>(
                 .on_press(RepositoryAction::NextChange { card })
                 .into(),
         ]));
+        if runtime.is_dirty() {
+            row.push(
+                button::secondary("Save")
+                    .compact()
+                    .on_press_maybe(runtime.can_save().then_some(RepositoryAction::Save {
+                        card,
+                        overwrite: false,
+                    }))
+                    .into(),
+            );
+        }
+        row.push(
+            button::secondary("Mark resolved")
+                .compact()
+                .description(mark_resolved_description)
+                .on_press_maybe(mark_resolved_action)
+                .into(),
+        );
     }
     Some(
         widget::container(
@@ -2224,21 +2245,13 @@ fn disk_notice<'a>(
             .filter(|error| !document.error_from_document_watch && *error != SAVE_CONFLICT);
         // Autosave is only worth mentioning to someone who has it on.
         let (heading, detail) = match (version.origin, runtime.auto_save) {
-            (DiskVersionOrigin::Recovered, _) if document.older_than_file().is_some() => (
+            (DiskVersionOrigin::Recovered, _) => (
                 if document.error.as_deref() == Some(SAVE_CONFLICT) {
                     "Not saved: choose which version to keep"
                 } else {
                     "Recovered unsaved edits"
                 },
-                "The editor closed before these edits were saved, and the file has changed since. Compare shows how they differ. Keep mine replaces the newer file; Reload takes it, and you can undo that.",
-            ),
-            (DiskVersionOrigin::Recovered, true) => (
-                "Recovered unsaved edits",
-                "The editor closed before these edits were saved. Keep mine saves them; Reload takes the file on disk, and you can undo it.",
-            ),
-            (DiskVersionOrigin::Recovered, false) => (
-                "Recovered unsaved edits",
-                "The editor closed before these edits were saved. Keep mine leaves them for your next save; Reload takes the file on disk, and you can undo it.",
+                "The editor closed before these edits were safely saved, and the file on disk is another version. Compare shows how they differ. Keep mine replaces the file on disk; Reload takes it, and you can undo that.",
             ),
             (DiskVersionOrigin::Undone, true) => (
                 "Older than the file on disk",
@@ -4039,9 +4052,11 @@ pub(super) fn diff_model_view<'a>(
                 let code: Element<'a, RepositoryAction> =
                     if let Some(ctx) = context.filter(|ctx| ctx.has_annotation(old, new)) {
                         slots.push((children.len(), Some((index, rows.code_height(index)))));
-                        widget::column::with_children([code, ctx.annotation(old, new, false)])
-                            .width(Length::Fill)
-                            .into()
+                        // A comment being written comes with the line it is about.
+                        crate::interaction::focus_group(
+                            widget::column::with_children([code, ctx.annotation(old, new, false)])
+                                .width(Length::Fill),
+                        )
                     } else {
                         code
                     };
@@ -4121,11 +4136,13 @@ pub(super) fn diff_model_view<'a>(
                         Some(DiffViewportReport {
                             card,
                             pending_anchor: runtime.pending_diff_anchor.is_some()
-                                || runtime.pending_diff_source.is_some(),
+                                || runtime.pending_diff_source.is_some()
+                                || runtime.pending_reviewed_line.is_some(),
                             current_change: runtime.diff_change,
                             change_offsets,
                         }),
                     )
+                    .counting(&runtime.diff_scrolls)
                     .measuring_wrap(
                         runtime
                             .needs_diff_wrap(available)
@@ -5122,6 +5139,8 @@ pub(super) struct DiffScrollPolicy<'a> {
     pub(super) mounted_horizontal: f32,
     pub(super) max_horizontal: f32,
     pub(super) diff_report: Option<DiffViewportReport>,
+    /// Counts how often the person scrolls up or down.
+    by_hand: Option<&'a Cell<u64>>,
     /// The width the comparison's lines have yet to be wrapped for.
     measure_wrap: Option<(CardId, f32)>,
 }
@@ -5172,8 +5191,15 @@ impl<'a> DiffScrollPolicy<'a> {
             mounted_horizontal,
             max_horizontal,
             diff_report,
+            by_hand: None,
             measure_wrap: None,
         }
+    }
+
+    /// Counts in `scrolls` how often the person scrolls up or down.
+    pub(super) fn counting(mut self, scrolls: &'a Cell<u64>) -> Self {
+        self.by_hand = Some(scrolls);
+        self
     }
 
     /// Asks for the lines to be broken at a width once it has been drawn.
@@ -5424,6 +5450,12 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffScrollObs
             return;
         }
         policy.seen.set(Some(now));
+        if user_initiated
+            && moved_y_by_event
+            && let Some(scrolls) = policy.by_hand
+        {
+            scrolls.set(scrolls.get() + 1);
+        }
 
         let horizontal_moved = (now.horizontal - policy.mounted_horizontal).abs() > 0.05;
         let left_overscan = now.offset < policy.safe_min_y || now.offset > policy.safe_max_y;

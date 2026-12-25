@@ -1,6 +1,6 @@
 use super::*;
 use cagents::{
-    model::{CardId, CardKind},
+    model::{CardId, CardKind, id_prefix},
     terminal_ipc::named::RemoveAgentName,
     workspace_model::{
         PaneDestination, PaneMove,
@@ -94,10 +94,12 @@ fn requested_agent<'a>(
         named
     } else if !exact.is_empty() {
         exact
-    } else {
+    } else if let Some(prefix) = id_prefix(&target) {
         open.into_iter()
-            .filter(|agent| agent.id.to_string().starts_with(&target))
+            .filter(|agent| agent.id.to_string().starts_with(&prefix))
             .collect()
+    } else {
+        Vec::new()
     };
     if agents.len() > 1 {
         return Err(AppError::new(
@@ -456,8 +458,9 @@ pub(super) fn remove_agent_name(
     })
 }
 
-/// Opens `target`, read from `here`, in an editor pane beside the calling
-/// session's own, or in `channel`.
+/// Opens `target`, read from `here`, in an editor pane in `channel`, or else
+/// in the calling session's own, which the answer names: it needn't show a
+/// pane of the session.
 fn open_file(
     client: &mut ControlClient,
     here: &std::path::Path,
@@ -474,18 +477,15 @@ fn open_file(
         .map_err(versioned_refusal)?;
     let file = opened.path.display();
     let at = line.map_or_else(String::new, |line| format!(" at line {line}"));
+    let channel = channel_name(&opened.channel);
     let human = if opened.opened {
-        let place = match channel {
-            None => "right of your pane".to_owned(),
-            Some(_) => format!("in channel {}", channel_name(&opened.channel)),
-        };
-        format!("Opened {file}{at} in a pane {place}.")
+        format!("Opened {file}{at} in a pane in channel {channel}.")
     } else if let Some(line) = line {
         format!(
-            "{file} was already open there; it goes to line {line} unless the user is typing in it."
+            "{file} was already open in channel {channel}; it goes to line {line} unless the user is typing in it."
         )
     } else {
-        format!("{file} was already open there.")
+        format!("{file} was already open in channel {channel}.")
     };
     Ok(CommandOutput {
         command: "pane.open",
@@ -760,6 +760,19 @@ pub(super) fn channel_id(
     channel_in(model.as_ref(), handle)
 }
 
+/// The channel `handle` names, with its record from the shared model when it is
+/// open there. A whole ID absent from the model still returns its ID so a keyed
+/// retry or the daemon itself can judge it.
+pub(super) fn channel_with_record(
+    client: &mut ControlClient,
+    handle: Handle<ChannelId>,
+) -> Result<(ChannelId, Option<ModelChannel>), AppError> {
+    let model = client.read_workspace_model().map_err(protocol_error)?;
+    let id = channel_in(Some(&model), handle)?;
+    let channel = model.channel(id).cloned();
+    Ok((id, channel))
+}
+
 /// The channel `handle` names among those of `model`: the only one with that
 /// title, or else the only one whose ID starts so.
 pub(super) fn channel_in(
@@ -799,12 +812,14 @@ pub(super) fn channel_in(
                 "{named:?} fits more than one channel; name one by its ID: {}",
                 several
                     .iter()
-                    .map(|channel| format!(
-                        "{} {:?} in {}",
-                        channel.id,
-                        channel.title,
-                        super::format::location(&channel.repository, None)
-                    ))
+                    .map(|channel| {
+                        format!(
+                            "{} {:?} in {}",
+                            channel.id,
+                            channel.title,
+                            super::format::project_location(&channel.repository)
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
@@ -1163,13 +1178,15 @@ mod tests {
                 .1,
             &pane
         );
-        for missing in ["1a2bffff", "0000-4000-8000", "work", " "] {
+        for missing in ["1a2bffff", "0000-4000-8000", "work", " ", "1a2", "1"] {
             assert_eq!(find_pane(&model, missing).unwrap_err().kind, "not_found");
         }
         model.agents[1].name = Some("1a2b".into());
         assert_eq!(find_pane(&model, "1a2b").unwrap().1, &other_pane);
         model.agents[1].closed = true;
         assert_eq!(find_pane(&model, "1a2b").unwrap().1, &pane);
+        // One open agent's ID starts with it, but nothing is named that.
+        assert_eq!(find_pane(&model, "1a2").unwrap_err().kind, "not_found");
     }
 
     #[test]
@@ -1730,26 +1747,28 @@ mod tests {
         assert_eq!(error.kind, "protocol");
         assert_eq!(error.details.unwrap()["retryable"], true);
 
-        // Neither a pane nor the start of a session's ID: only the model is
-        // read, and nothing moves.
-        let (model, _, to) = fixture();
-        let (mut client, server) = serve(
-            move |request| match request {
-                ClientRequest::ReadWorkspaceModel => ServerMessage::Response {
-                    response: ServerResponse::WorkspaceModel {
-                        model: model.clone(),
+        // Neither a pane's name nor enough of an ID: no session is looked for
+        // by it, and nothing moves.
+        for handle in ["absent", "1a2"] {
+            let (model, _, to) = fixture();
+            let (mut client, server) = serve(
+                move |request| match request {
+                    ClientRequest::ReadWorkspaceModel => ServerMessage::Response {
+                        response: ServerResponse::WorkspaceModel {
+                            model: model.clone(),
+                        },
                     },
+                    other => panic!("{handle} is taken for an ID: {other:?}"),
                 },
-                other => panic!("an unknown handle looks up and moves nothing: {other:?}"),
-            },
-            1,
-        );
-        let error = move_pane(&mut client, Some("absent"), PaneDestination::Channel(to))
-            .err()
-            .unwrap();
-        drop(client);
-        server.join().unwrap();
-        assert_eq!(error.kind, "not_found");
+                1,
+            );
+            let error = move_pane(&mut client, Some(handle), PaneDestination::Channel(to))
+                .err()
+                .unwrap();
+            drop(client);
+            server.join().unwrap();
+            assert_eq!(error.kind, "not_found");
+        }
 
         // Nor does a terminal that has gone.
         let (model, _, to) = fixture();
@@ -2065,7 +2084,7 @@ mod tests {
         assert_eq!(output.command, "pane.open");
         assert_eq!(
             output.human,
-            "Opened src/lib.rs at line 120 in a pane right of your pane."
+            format!("Opened src/lib.rs at line 120 in a pane in channel \"channel\" ({to}).")
         );
         assert_eq!(output.data["opened"], json!(true));
         assert_eq!(output.data["line"], json!(120));
@@ -2088,7 +2107,9 @@ mod tests {
         server.join().unwrap();
         assert_eq!(
             output.human,
-            "src/lib.rs was already open there; it goes to line 120 unless the user is typing in it."
+            format!(
+                "src/lib.rs was already open in channel \"channel\" ({to}); it goes to line 120 unless the user is typing in it."
+            )
         );
 
         let served = model.clone();

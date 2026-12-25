@@ -535,6 +535,8 @@ impl Claude {
             session_id: session.clone(),
             resumed: saved,
             settings: confirmed,
+            // Read from the adapter, which goes on being held to them.
+            limits: serde_json::Map::new(),
         });
         fresh.session_id = Some(session);
         fresh.resumed = saved;
@@ -734,6 +736,8 @@ impl Claude {
                 context_result_window,
                 context_usage_stale,
                 history,
+                // The rest of the file is read on whichever process runs.
+                history_rest,
                 history_error,
                 history_only,
                 forced_history,

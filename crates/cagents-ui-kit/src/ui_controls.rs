@@ -18,7 +18,9 @@ mod editable;
 mod fade_text;
 #[cfg(test)]
 pub(crate) use fade_text::SHAPED as TWO_LINE_TITLES_SHAPED;
-pub use fade_text::{FadeEdge, FadeText, MeasuredWidth, Stretch, fade_text, file_label};
+pub use fade_text::{
+    FadeEdge, FadeText, MeasuredWidth, Stretch, fade_text, file_label, file_name_room,
+};
 pub mod field;
 mod find_options;
 mod first_fit;
@@ -36,6 +38,7 @@ mod labelled;
 mod leading;
 mod list_row;
 mod menu_focus;
+mod named_group;
 pub use menu_focus::pointer_moves_focus;
 pub mod listbox;
 mod option_mark;
@@ -66,7 +69,7 @@ mod usage_chart;
 pub use usage_chart::{UsageChartData, usage_chart};
 mod yielding;
 pub use crate::moment::{Calendar, Recent, recorded_ms, timestamp_ms};
-pub use yielding::yielding;
+pub use yielding::{yielding, yielding_to};
 
 pub use display::{
     COUNT_BADGE_HEIGHT, CountShape, CountTone, badge, bounded_badge, change_counts, comment_card,
@@ -93,6 +96,7 @@ pub use labeled_controls::labeled_controls;
 pub use labelled::{labelled, spoken};
 pub use leading::{empty_icon_slot, icon_slot, leading, leading_first_line, on_label_column};
 pub use list_row::{ListRow, list_row, row_label};
+pub use named_group::{Answers, named_group};
 pub use option_row::{OptionRow, inline_tag, option_check, option_row, option_row_style};
 pub use owned::owned;
 pub use pane_toolbar::{PaneToolbar, field_toolbar, pane_toolbar};

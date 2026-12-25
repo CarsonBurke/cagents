@@ -257,8 +257,7 @@ impl Reservation<'_> {
             version_root: self.plan.target.clone(),
         };
         if job.id != self.job
-            || Path::new(&job.version).file_name() != Some(std::ffi::OsStr::new(&job.version))
-            || self.prefix.join("versions").join(&job.version) != self.plan.target
+            || version_named(&self.prefix, &self.plan.target) != Some(job.version.as_str())
             || !self.plan.ready.names_job(&state, &job.id)
         {
             return Err(invalid(
@@ -770,7 +769,8 @@ fn resume_reserved(
         let watcher = matches!(launch, ReadyLaunch::Terminal(_))
             .then(|| progress::TerminalChanges::watch_directory(&state).ok())
             .flatten();
-        let mut worker = spawn_update_worker(&bin.join("cagents"), &job.id, log, &lock)?;
+        let worker = crate::descriptor_limit::companion(bin.join("cagents"));
+        let mut worker = spawn_update_worker(worker, &job.id, log, &lock)?;
         drop(lock.into_file());
         let exited = match launch {
             ReadyLaunch::Terminal(report) => {
@@ -1068,7 +1068,11 @@ impl Abandonment {
         let path = store
             .archive_claimed_update(&self.reservation.job, self.reservation.plan.ready.source())?;
         store.retire_installed_activation().map_err(|error| {
-            format!("The interrupted update was set aside, but cagents can't start until its reservation is removed, too, which failed. Run `{} daemon abandon-upgrade --yes` to try that again. ({error})", crate::upgrade::this_command())
+            // An installer's own program is gone once it ends. The selected one
+            // can do this much, as 0.2.19 already does: it finds the update
+            // archived under its job and only removes the reservation.
+            let selected = self.reservation.prefix.join("current/bin/cagents");
+            format!("The interrupted update was set aside, but cagents can't start until its reservation is removed, too, which failed. Run `{} daemon abandon-upgrade --yes` in a terminal to try that again. ({error})", crate::process::shell_quote(&selected.to_string_lossy()))
         })?;
         Ok(path)
     }
@@ -1091,6 +1095,7 @@ pub(super) fn record(
     state: &Path,
     job: &UpdateJob,
     receipt: &Receipt,
+    target: &Path,
     selection: &installed::Selection,
     stamp: &installed::Stamp,
     binaries: &str,
@@ -1109,7 +1114,7 @@ pub(super) fn record(
         stored_digest: [0; 32],
         plan: Plan {
             version: 1,
-            target: prefix.join("versions").join(&job.version),
+            target: target.to_owned(),
             selection: selection.clone(),
             stamp: stamp.core(),
             binaries: binaries.into(),

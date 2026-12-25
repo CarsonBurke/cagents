@@ -361,9 +361,15 @@ come.
 
 The wait is saved, so it outlasts the chat's process, the daemon and a reboot.
 The chat keeps its model, effort and permission mode, and is asked to go on
-once. If the daemon ended just as it asked, or the chat's history doesn't show
-whether someone went on with it, the line says to look at its last messages,
-and the chat waits for you to start it. It also waits for you when the usage
+once. A narrower permission mode you choose counts at once; a wider one counts
+once the provider confirms it. The same holds for any chat you open again. While
+the provider doesn't take the narrower one, a message you send is refused with
+"Not sent" and mail and runs wait. cagents gives the mode again now and then, and
+the chat says which one it should have. Choosing a mode the provider takes lets
+them go on, and you can send again. If
+the daemon ended just as it asked, or the chat's history doesn't show whether
+someone went on with it, the line says to look at its last messages, and the
+chat waits for you to start it. It also waits for you when the usage
 has been back for more than a day, as after a computer was off over a weekend.
 The window lists both above the workspace: **Resume all** starts those whose
 usage came back long ago, together with any an update stopped, while those to

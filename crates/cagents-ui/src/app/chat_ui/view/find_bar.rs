@@ -4,21 +4,24 @@
 //! The matches are listed under it, newest first, so that down is always to
 //! an older one.
 use super::*;
-use find_navigation::whole::{Held, Missing};
+use find_navigation::{
+    Place, Spoken,
+    whole::{Held, Missing},
+};
 
 /// Below this width of the pane the bar gives the count in figures only.
 const ROOMY: f32 = 560.0;
 
 impl Runtime {
     pub(super) fn find_bar(&self, width: f32) -> Option<Element<'_, Message>> {
-        let query = self.find.as_ref()?;
+        let query = self.find_input_text()?;
         let target = self.target;
         // Enter and Escape are answered by the field that holds the keyboard,
         // however it got there: a click, Ctrl+F or the Previous and Next
         // buttons handing it back.
         let mut field = crate::ui_controls::field::search("Find in chat", query)
             .id(card_control_id(target.card, "chat-find"))
-            .on_input(move |query| action(Action::Find(target, query)))
+            .on_input(move |query| action(Action::FindInput(target, query)))
             .width(Length::Fill);
         if self.find_list().is_some() {
             field = field.combobox(find_list::list_id(target.card), self.find_active_row());
@@ -109,6 +112,9 @@ impl Runtime {
     }
     /// The same, in figures only where the pane isn't `roomy`.
     pub(in crate::app::chat_ui) fn find_counted(&self, roomy: bool) -> String {
+        if self.find_navigation.draft.is_some() {
+            return "Searching…".to_owned();
+        }
         let whole = &self.find_navigation.whole;
         if self.find.as_ref().is_none_or(|query| query.is_empty()) || self.find_error().is_some() {
             return String::new();
@@ -136,6 +142,9 @@ impl Runtime {
     }
     /// The count in full, as its tooltip says it.
     pub(in crate::app::chat_ui) fn find_count_tip(&self) -> String {
+        if self.find_navigation.draft.is_some() {
+            return "Messages that contain this text".to_owned();
+        }
         let whole = &self.find_navigation.whole;
         let (said, steps) = whole.apart();
         if whole.count().is_none() || said + steps == 0 {
@@ -169,6 +178,47 @@ impl Runtime {
             "step"
         };
         format!("Match {at} of {of} in this {row}. {held}")
+    }
+
+    /// What is said of the search once it has come to something: the count,
+    /// and what it leaves out or why it failed. Nothing of a search that goes
+    /// on, which each letter typed starts anew.
+    pub(in crate::app::chat_ui) fn find_said(&self) -> Option<String> {
+        let mut spoken = self.find_navigation.spoken.borrow_mut();
+        if self.find_navigation.draft.is_some() {
+            return None;
+        }
+        let Some(query) = self.find.as_deref().filter(|query| !query.is_empty()) else {
+            *spoken = None;
+            return None;
+        };
+        spoken.take_if(|spoken| spoken.query != query);
+        let whole = &self.find_navigation.whole;
+        if self.find_error().is_some() || (whole.settled() && !whole.awaits_first()) {
+            let at = Place {
+                item: whole.current().map(|hit| hit.item.clone()),
+                here: self.find_here().map(|(at, _)| at),
+                found: whole.len() > 0,
+                note: self.find_note().map(|(says, _)| says),
+            };
+            if let Some(spoken) = spoken.as_mut().filter(|spoken| !spoken.at.left_for(&at)) {
+                spoken.at.here = at.here.or(spoken.at.here);
+            } else {
+                let count = Some(self.find_counted(true)).filter(|count| !count.is_empty());
+                let words = match (count, &at.note) {
+                    (Some(count), Some(note)) => format!("{count}. {note}"),
+                    (Some(count), None) => count,
+                    (None, Some(note)) => note.clone(),
+                    (None, None) => return None,
+                };
+                *spoken = Some(Spoken {
+                    query: query.to_owned(),
+                    at,
+                    words,
+                });
+            }
+        }
+        spoken.as_ref().map(|spoken| spoken.words.clone())
     }
 
     /// What the search leaves out, or where a match that is not drawn is, and

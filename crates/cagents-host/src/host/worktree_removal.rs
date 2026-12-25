@@ -6,10 +6,15 @@
 //! it see the reservation in `ensure_outside`. Sessions elsewhere keep running.
 //! The removal itself runs outside control admission, so a daemon upgrade or
 //! shutdown is refused until it finishes, as for an account operation.
-use super::state::SharedHost;
-use crate::terminal_ipc::{ProtocolError, ProtocolErrorCode};
+use super::state::{ClientId, SharedHost};
+use crate::{
+    agent_execution::{Agent, HostedSession, Lineage, Origin},
+    model::{AgentId, TerminalId},
+    terminal_ipc::{ProtocolError, ProtocolErrorCode},
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt::Display,
     fs::File,
     io,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
@@ -255,6 +260,17 @@ impl Scope {
     /// automation work targets it, or an account operation is changing a
     /// credential directory inside it. Call outside HostState.
     pub(super) fn ensure_unoccupied(&self, host: &SharedHost) -> Result<(), String> {
+        self.ensure_unoccupied_for(host, RemovalCaller::Unknown)
+    }
+
+    /// [`Self::ensure_unoccupied`] attributed to `caller`, so the refusal only
+    /// suggests closing agents `caller` owns and identifies other owners so
+    /// they can be asked.
+    pub(super) fn ensure_unoccupied_for(
+        &self,
+        host: &SharedHost,
+        caller: RemovalCaller,
+    ) -> Result<(), String> {
         // An agent observation running in the worktree was admitted before
         // this reservation, since later ones are refused. Wait for it to end.
         let probes = Arc::clone(host.agent_probes());
@@ -275,77 +291,157 @@ impl Scope {
         })?;
         let hosted = {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            let mut hosted: Vec<(&'static str, PathBuf)> = Vec::new();
+            let mut hosted: Vec<HostedEntry> = Vec::new();
             for record in state.terminals.values() {
                 if !record.handle.is_completed() {
-                    hosted.push(("A terminal", record.current_directory().to_owned()));
-                    hosted.push((
-                        "A terminal",
-                        record.execution_launch().working_directory.clone(),
-                    ));
+                    let current = record.current_directory().to_owned();
+                    let launched = record.execution_launch().working_directory.clone();
+                    let directories = if current == launched {
+                        vec![current]
+                    } else {
+                        vec![current, launched]
+                    };
+                    hosted.push(HostedEntry {
+                        owner: "A terminal",
+                        directories,
+                        session: Some(record.session.id),
+                        title: record.conversation_title().map(str::to_owned),
+                        chat_handle: None,
+                        close: CloseAction::Terminal,
+                    });
                 }
             }
             for record in state.chats.values() {
                 if record.handle().owns_work() {
-                    hosted.push((
-                        "A chat",
-                        record.session().launch.recipe.working_directory.clone(),
-                    ));
+                    let session = record.session();
+                    hosted.push(HostedEntry {
+                        owner: "A chat",
+                        directories: vec![session.launch.recipe.working_directory],
+                        session: Some(session.id),
+                        title: None,
+                        chat_handle: Some(record.handle()),
+                        close: CloseAction::Chat,
+                    });
                 }
             }
-            for session in state.chat_spawning.values() {
-                hosted.push((
-                    "A starting chat",
-                    session.launch.recipe.working_directory.clone(),
-                ));
+            for session in state.chat_spawning.all() {
+                hosted.push(HostedEntry {
+                    owner: "A starting chat",
+                    directories: vec![session.launch.recipe.working_directory.clone()],
+                    session: Some(session.id),
+                    title: None,
+                    chat_handle: None,
+                    close: CloseAction::Wait,
+                });
             }
             for directory in state.chat_bindings.working_directories() {
-                hosted.push(("An agent being adopted", directory));
+                hosted.push(HostedEntry {
+                    owner: "An agent being adopted",
+                    directories: vec![directory],
+                    session: None,
+                    title: None,
+                    chat_handle: None,
+                    close: CloseAction::Wait,
+                });
             }
             for handoff in state.chat_handoffs.values() {
-                for directory in handoff.working_directories() {
-                    hosted.push(("A chat handing off to a terminal", directory.to_owned()));
-                }
+                let directories: Vec<PathBuf> = handoff
+                    .working_directories()
+                    .into_iter()
+                    .map(Path::to_path_buf)
+                    .collect();
+                hosted.push(HostedEntry {
+                    owner: "A chat handing off to a terminal",
+                    directories,
+                    session: None,
+                    title: None,
+                    chat_handle: None,
+                    close: CloseAction::Wait,
+                });
             }
-            for closing in state.native_closing.values() {
-                hosted.push(("A closing chat", closing.working_directory().to_owned()));
+            for (&id, closing) in &state.native_closing {
+                hosted.push(HostedEntry {
+                    owner: "A closing chat",
+                    directories: vec![closing.working_directory().to_owned()],
+                    session: Some(id),
+                    title: None,
+                    chat_handle: None,
+                    close: CloseAction::Wait,
+                });
             }
-            for startup in state.native_actor_startups.values() {
-                hosted.push(("A starting chat", startup.working_directory().to_owned()));
+            for (&id, startup) in &state.native_actor_startups {
+                hosted.push(HostedEntry {
+                    owner: "A starting chat",
+                    directories: vec![startup.working_directory().to_owned()],
+                    session: Some(id),
+                    title: None,
+                    chat_handle: None,
+                    close: CloseAction::Wait,
+                });
             }
             for session in state.execution_startups.sessions() {
-                let directory = match &session {
-                    crate::agent_execution::HostedSession::Chat(session) => {
-                        &session.launch.recipe.working_directory
+                let (id, directory) = match &session {
+                    HostedSession::Chat(session) => {
+                        (session.id, session.launch.recipe.working_directory.clone())
                     }
-                    crate::agent_execution::HostedSession::Terminal(session) => {
-                        &session.launch.working_directory
+                    HostedSession::Terminal(session) => {
+                        (session.id, session.launch.working_directory.clone())
                     }
                 };
-                hosted.push(("A starting agent", directory.clone()));
+                hosted.push(HostedEntry {
+                    owner: "A starting agent",
+                    directories: vec![directory],
+                    session: Some(id),
+                    title: None,
+                    chat_handle: None,
+                    close: CloseAction::Wait,
+                });
             }
             hosted
         };
+        let mut matching_hosted: Vec<HostedEntry> = hosted
+            .into_iter()
+            .filter(|entry| {
+                entry
+                    .directories
+                    .iter()
+                    .any(|directory| self.contains(directory))
+            })
+            .collect();
+        for entry in &mut matching_hosted {
+            if let Some(handle) = entry.chat_handle.take() {
+                entry.title = handle.title();
+            }
+        }
         let registry = super::agent_execution::registry(host)?;
         let (agents, automations) = {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             (
-                registry.active_agent_directories()?,
+                registry.active_agents()?,
                 registry.active_automation_directories()?,
             )
         };
-        let durable = agents
-            .into_iter()
-            .map(|directory| ("Agent work", directory))
-            .chain(
-                automations
-                    .into_iter()
-                    .filter(|(_, waiting)| !waiting)
-                    .map(|(directory, _)| ("An automation", directory)),
-            );
-        for (owner, directory) in hosted.into_iter().chain(durable) {
-            if self.contains(&directory) {
-                return Err(format!("{owner} is running in this worktree"));
+        let matching_agents: Vec<&Agent> = agents
+            .iter()
+            .filter(|agent| self.contains(&agent.spec.target.directory))
+            .collect();
+        let has_running_automation = automations
+            .iter()
+            .any(|(directory, waiting)| !waiting && self.contains(directory));
+        if !matching_hosted.is_empty() || !matching_agents.is_empty() || has_running_automation {
+            let occupants = {
+                let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+                collect_occupants(
+                    matching_hosted,
+                    &agents,
+                    &matching_agents,
+                    has_running_automation,
+                    &registry,
+                    caller,
+                )
+            };
+            if let Some(message) = format_occupants(&occupants) {
+                return Err(message);
             }
         }
         self.ensure_unclaimed(host)
@@ -567,6 +663,343 @@ impl Scope {
         let ancestors = existing_ancestors(directory).unwrap_or_default();
         self.holds(directory, &ancestors)
     }
+}
+
+/// Who asked to remove a worktree, which decides which running agents the
+/// refusal may suggest closing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::host) enum RemovalCaller {
+    /// The person, outside any cagents session or in a shell they opened.
+    User,
+    /// An agent session acting for this lineage.
+    Session(Lineage),
+    /// No specific caller (for example, an unattended check).
+    Unknown,
+}
+
+impl RemovalCaller {
+    pub(in crate::host) fn of_client(host: &SharedHost, client_id: ClientId) -> Self {
+        match host.client_standing().standing(client_id) {
+            (Some(lineage), _) => Self::Session(lineage),
+            (None, false) => Self::User,
+            (None, true) => Self::Unknown,
+        }
+    }
+}
+
+/// How a person ends or waits for hosted work blocking worktree removal.
+#[derive(Clone, Copy)]
+enum CloseAction {
+    Chat,
+    Terminal,
+    Wait,
+}
+
+/// Hosted work sampled under `HostState`, before filesystem containment checks
+/// or registry name lookups.
+struct HostedEntry {
+    owner: &'static str,
+    directories: Vec<PathBuf>,
+    session: Option<TerminalId>,
+    title: Option<String>,
+    chat_handle: Option<crate::chat::runtime::Handle>,
+    close: CloseAction,
+}
+
+#[derive(Clone)]
+enum OccupantNextStep {
+    /// An agent owned by the caller; only these get a close command.
+    CloseAgent(String),
+    /// The caller's own session.
+    OwnSession,
+    /// Belongs to the person (their chat, terminal, or user-started agent).
+    AskPerson,
+    /// Belongs to another session.
+    AskSession(String),
+    /// Started by an automation.
+    CancelAutomation,
+    /// Started from the browser, or in transition (starting/closing/adopting/handoff).
+    Wait,
+}
+
+#[derive(Clone)]
+struct Occupant {
+    owner: &'static str,
+    short_id: Option<String>,
+    label: Option<String>,
+    next_step: OccupantNextStep,
+}
+
+/// Maximum number of blocking occupants named directly in one refusal line.
+const MAX_NAMED_OCCUPANTS: usize = 3;
+
+fn short_prefix(id: impl Display) -> String {
+    id.to_string().chars().take(8).collect()
+}
+
+fn clean_label(raw: &str) -> Option<String> {
+    const MAX_CHARS: usize = 48;
+    raw.lines()
+        .map(|line| crate::device_trust::plain_line(line, MAX_CHARS))
+        .find(|line| !line.is_empty())
+}
+
+fn classify_agent_occupant(
+    agent: &Agent,
+    default_owner: &'static str,
+    caller: RemovalCaller,
+) -> (&'static str, OccupantNextStep, bool) {
+    match &agent.origin {
+        Origin::Automation { .. } => ("An automation", OccupantNextStep::CancelAutomation, true),
+        Origin::Browser => (default_owner, OccupantNextStep::Wait, false),
+        Origin::User => match caller {
+            RemovalCaller::User => (
+                default_owner,
+                OccupantNextStep::CloseAgent(short_prefix(agent.id)),
+                false,
+            ),
+            RemovalCaller::Session(_) => ("The person's agent", OccupantNextStep::AskPerson, false),
+            RemovalCaller::Unknown => (default_owner, OccupantNextStep::AskPerson, false),
+        },
+        Origin::Child { parent } => {
+            if caller == RemovalCaller::Session(*parent) {
+                (
+                    default_owner,
+                    OccupantNextStep::CloseAgent(short_prefix(agent.id)),
+                    false,
+                )
+            } else {
+                (
+                    "Another session's agent",
+                    OccupantNextStep::AskSession(short_prefix(parent)),
+                    false,
+                )
+            }
+        }
+    }
+}
+
+fn collect_occupants(
+    hosted: Vec<HostedEntry>,
+    all_agents: &[Agent],
+    matching_agents: &[&Agent],
+    has_running_automation: bool,
+    registry: &super::model::Registry,
+    caller: RemovalCaller,
+) -> Vec<Occupant> {
+    let mut occupants = Vec::new();
+    let mut seen_sessions = BTreeSet::<TerminalId>::new();
+    let mut seen_agents = BTreeSet::<AgentId>::new();
+    let mut has_automation = false;
+
+    for entry in hosted {
+        if let Some(id) = entry.session {
+            if !seen_sessions.insert(id) {
+                continue;
+            }
+            let agent = all_agents.iter().find(|agent| {
+                agent
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.id() == id)
+            });
+            if let Some(agent) = agent {
+                seen_agents.insert(agent.id);
+            }
+            let short_id = short_prefix(id);
+            let label = agent
+                .and_then(|agent| agent.name.as_deref())
+                .and_then(clean_label)
+                .or_else(|| {
+                    registry
+                        .saved_names(id)
+                        .ok()
+                        .and_then(|saved| saved.name(entry.title.as_deref()))
+                        .as_deref()
+                        .and_then(clean_label)
+                })
+                .or_else(|| entry.title.as_deref().and_then(clean_label))
+                .filter(|label| !label.eq_ignore_ascii_case(&short_id));
+            let session_lineage = registry
+                .session_lineage(id)
+                .ok()
+                .flatten()
+                .unwrap_or(Lineage(id));
+            let is_self = caller == RemovalCaller::Session(session_lineage);
+            let (owner, next_step) = if is_self {
+                ("Your own session", OccupantNextStep::OwnSession)
+            } else if matches!(entry.close, CloseAction::Wait) {
+                (entry.owner, OccupantNextStep::Wait)
+            } else if let Some(agent) = agent {
+                let (owner, step, is_auto) = classify_agent_occupant(agent, entry.owner, caller);
+                if is_auto {
+                    has_automation = true;
+                }
+                (owner, step)
+            } else {
+                match entry.close {
+                    CloseAction::Chat => ("The person's chat", OccupantNextStep::AskPerson),
+                    CloseAction::Terminal => {
+                        match registry.terminal_owner(session_lineage).ok().flatten() {
+                            Some(owner_lineage)
+                                if caller == RemovalCaller::Session(owner_lineage) =>
+                            {
+                                ("A terminal you started", OccupantNextStep::Wait)
+                            }
+                            Some(owner_lineage) => (
+                                "Another session's terminal",
+                                OccupantNextStep::AskSession(short_prefix(owner_lineage)),
+                            ),
+                            None if caller == RemovalCaller::User => {
+                                ("A terminal", OccupantNextStep::Wait)
+                            }
+                            None => ("The person's terminal", OccupantNextStep::AskPerson),
+                        }
+                    }
+                    CloseAction::Wait => (entry.owner, OccupantNextStep::Wait),
+                }
+            };
+            occupants.push(Occupant {
+                owner,
+                short_id: Some(short_id),
+                label,
+                next_step,
+            });
+        } else {
+            occupants.push(Occupant {
+                owner: entry.owner,
+                short_id: None,
+                label: None,
+                next_step: OccupantNextStep::Wait,
+            });
+        }
+    }
+
+    for &agent in matching_agents {
+        if !seen_agents.insert(agent.id) {
+            continue;
+        }
+        if agent
+            .session
+            .as_ref()
+            .is_some_and(|session| seen_sessions.contains(&session.id()))
+        {
+            continue;
+        }
+        let short_id = short_prefix(agent.id);
+        let label = agent
+            .name
+            .as_deref()
+            .and_then(clean_label)
+            .or_else(|| {
+                let session_id = agent.session.as_ref()?.id();
+                registry
+                    .saved_names(session_id)
+                    .ok()
+                    .and_then(|saved| saved.name(None))
+                    .as_deref()
+                    .and_then(clean_label)
+            })
+            .filter(|label| !label.eq_ignore_ascii_case(&short_id));
+        let is_self = match (caller, agent.session.as_ref()) {
+            (RemovalCaller::Session(caller_lineage), Some(session)) => {
+                registry
+                    .session_lineage(session.id())
+                    .ok()
+                    .flatten()
+                    .unwrap_or(Lineage(session.id()))
+                    == caller_lineage
+            }
+            _ => false,
+        };
+        let (owner, next_step) = if is_self {
+            ("Your own session", OccupantNextStep::OwnSession)
+        } else {
+            let (owner, step, is_auto) = classify_agent_occupant(agent, "Agent work", caller);
+            if is_auto {
+                has_automation = true;
+            }
+            (owner, step)
+        };
+        occupants.push(Occupant {
+            owner,
+            short_id: Some(short_id),
+            label,
+            next_step,
+        });
+    }
+
+    if has_running_automation && !has_automation {
+        occupants.push(Occupant {
+            owner: "An automation",
+            short_id: None,
+            label: None,
+            next_step: OccupantNextStep::CancelAutomation,
+        });
+    }
+
+    occupants
+}
+
+fn format_occupant_tag(occupant: &Occupant) -> Option<String> {
+    match (&occupant.short_id, &occupant.label) {
+        (Some(id), Some(label)) => Some(format!("{id}, {label}")),
+        (Some(id), None) => Some(id.clone()),
+        (None, Some(label)) => Some(label.clone()),
+        (None, None) => None,
+    }
+}
+
+fn format_occupants(occupants: &[Occupant]) -> Option<String> {
+    let first = occupants.first()?;
+    let mut tags = Vec::new();
+    if let Some(tag) = format_occupant_tag(first) {
+        tags.push(tag);
+    }
+    let others = &occupants[1..];
+    let extra_tags: Vec<String> = others
+        .iter()
+        .filter_map(format_occupant_tag)
+        .take(MAX_NAMED_OCCUPANTS - 1)
+        .collect();
+    let unlisted = others.len().saturating_sub(extra_tags.len());
+    tags.extend(extra_tags);
+    if unlisted > 0 {
+        tags.push(format!("and {unlisted} more"));
+    }
+    let detail = if tags.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", tags.join("; "))
+    };
+    let has_unowned_others = others
+        .iter()
+        .any(|occupant| !matches!(occupant.next_step, OccupantNextStep::CloseAgent(_)));
+    let action = match &first.next_step {
+        OccupantNextStep::CloseAgent(id) if !has_unowned_others => {
+            format!("Close it with `cagents agent close {id}`, then try again.")
+        }
+        OccupantNextStep::CloseAgent(id) => format!(
+            "Close your agent with `cagents agent close {id}`, and ask the owners of the other running work before trying again."
+        ),
+        OccupantNextStep::OwnSession => {
+            "Finish here and remove this worktree from outside, then try again.".to_owned()
+        }
+        OccupantNextStep::AskPerson => {
+            "Ask the person before removing this worktree, then try again.".to_owned()
+        }
+        OccupantNextStep::AskSession(owner) => format!(
+            "It belongs to session {owner}; ask them before removing this worktree, then try again."
+        ),
+        OccupantNextStep::CancelAutomation => {
+            "Cancel its automation's run, then try again.".to_owned()
+        }
+        OccupantNextStep::Wait => "Wait for it to finish, then try again.".to_owned(),
+    };
+    Some(format!(
+        "{} is running in this worktree{detail}. {action}",
+        first.owner
+    ))
 }
 
 /// Physical ancestors of the nearest existing directory at or above `path`,
