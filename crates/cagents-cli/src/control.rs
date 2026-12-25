@@ -1207,6 +1207,9 @@ fn routes_to_staged_owner(command: &TopCommand) -> bool {
                     // Its own start routes to the owner; an older owner's
                     // CLI has no verb for the rest.
                     | DaemonCommand::Restart { .. }
+                    // An older owner's CLI looks for no running agents. This
+                    // one can archive a checkpoint that it can't decode.
+                    | DaemonCommand::AbandonUpgrade { .. }
                     | DaemonCommand::Upgrade { .. }
                     | DaemonCommand::StoreSchema
                     | DaemonCommand::DowngradeStore { .. }

@@ -260,7 +260,15 @@ fn upgrade_is_never_handed_to_an_older_owner_cli() {
         "--interrupt"
     ]));
     assert!(routed(&["cagents", "daemon", "prepare-upgrade", "--yes"]));
-    assert!(routed(&["cagents", "daemon", "abandon-upgrade", "--yes"]));
+    // An older one would neither look for running agents nor know the option.
+    for options in [&[][..], &[cagents::upgrade::IGNORE_RUNNING_AGENTS]] {
+        let abandon = [
+            &["cagents", "daemon", "abandon-upgrade", "--yes"][..],
+            options,
+        ]
+        .concat();
+        assert!(!routed(&abandon));
+    }
     assert!(routed(&["cagents", "daemon", "start"]));
     // The installer asks the replacement it names, never a staged owner.
     assert!(!routed(&["cagents", "daemon", "store-schema"]));
