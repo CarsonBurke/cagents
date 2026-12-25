@@ -25,11 +25,11 @@ use cagents::terminal::{
         validate_handshake,
     },
     ipc::{
-        ClientEnvelope, ClientRequest, DAEMON_TAKING_OVER, FrameCodec, FrameError, MAX_FRAME_BYTES,
-        MAX_INPUT_BYTES, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode, ResumeCursor,
-        RetryAdvice, SUPPRESS_GRID_REPLAY, ServerEnvelope, ServerMessage, ServerResponse,
-        TerminalDescriptor, TerminalScroll, TerminalSnapshot, TerminalSpawnOptions,
-        TerminalVisibility, WireTerminalSize,
+        ClientEnvelope, ClientRequest, FrameCodec, FrameError, MAX_FRAME_BYTES, MAX_INPUT_BYTES,
+        PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode, ResumeCursor, RetryAdvice,
+        SUPPRESS_GRID_REPLAY, ServerEnvelope, ServerMessage, ServerResponse, TerminalDescriptor,
+        TerminalScroll, TerminalSnapshot, TerminalSpawnOptions, TerminalVisibility,
+        WireTerminalSize,
         capabilities::{Capabilities, Capability, Hello, Trailer},
         named::{
             AttachCheckedTerminal, AttachCheckedTerminalReply, Frame, Leaving, NamedEnvelope,
@@ -1972,17 +1972,6 @@ fn overtake(pending: &mut BTreeMap<u64, PendingRequest>, taken: u64) {
     }
 }
 
-/// Whether a daemon refused before it did anything because it is ending, or has
-/// yet to finish taking over: the same goes to the next daemon, or to this one
-/// a moment later.
-fn is_turned_away(error: &ProtocolError) -> bool {
-    error.failure_class().reason == ProtocolErrorCode::DaemonShutdownCommitted
-        || error.retryable
-            && error.code == ProtocolErrorCode::TerminalUnavailable
-            && (cagents::control::is_daemon_stopping(error.code, &error.message)
-                || error.message == DAEMON_TAKING_OVER)
-}
-
 /// What a connection that ended still owed an answer to.
 struct Unanswered {
     /// What the daemon hadn't taken, in the order it was sent.
@@ -3598,7 +3587,7 @@ fn serve_connection(
                         "refused"
                     });
                 }
-                if is_turned_away(&error) {
+                if error.is_turned_away() {
                     // It takes nothing more of what is in flight either, and
                     // may say so with its last word. The runtime stays, and
                     // nobody hears of this: the next daemon either has the

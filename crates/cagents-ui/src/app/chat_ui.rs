@@ -3689,6 +3689,7 @@ fn run_chat_command(
             }
             None => Err("The chat disconnected before this was sent.".into()),
         };
+        let result = result.map_err(|error: chat::client::CommandFailure| error.failure);
         let action = if prompt
             && result.as_ref().err().is_some_and(|failure| {
                 failure.recovery == chat::Recovery::NotAdmitted

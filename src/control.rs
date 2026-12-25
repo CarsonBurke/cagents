@@ -27,7 +27,7 @@ use crate::{
             ShutdownOutcome, ShutdownPreflight, TerminalDescriptor, TerminalSnapshot,
             TerminalVisibility,
             client_session::{DeadlineReader, DeadlineWriter, connect_until},
-            read_frame, write_frame,
+            write_frame,
         },
     },
     workspace_model::{ModelEdit, ModelProject, WorkspaceModel, canonical_repository},
@@ -49,6 +49,8 @@ mod takeover;
 pub use takeover::{Pauses, Redial, TAKEOVER, Unserved, daemon_returns};
 pub mod transcript_output;
 
+#[cfg(test)]
+use crate::terminal_ipc::read_frame;
 #[cfg(test)]
 use handshake::HandshakePolicy;
 #[cfg(target_os = "linux")]
@@ -4656,18 +4658,14 @@ fn write_frame_for<T: serde::Serialize>(
 
 /// Reads a daemon's message as a daemon of `protocol` encoded it, which is
 /// older than this one when it is an update source.
-fn read_frame_from<T: serde::de::DeserializeOwned>(
-    protocol: u16,
-    reader: &mut impl std::io::Read,
-) -> Result<Option<T>, crate::terminal_ipc::FrameError> {
-    crate::terminal_ipc::decoding_from(protocol, || read_frame(reader))
-}
-
 fn read_server_frame_from(
     protocol: u16,
     reader: &mut impl std::io::Read,
 ) -> Result<Option<ServerEnvelope>, FrameError> {
-    let mut envelope: Option<ServerEnvelope> = read_frame_from(protocol, reader)?;
+    use crate::terminal_ipc::{decoding_from, named};
+
+    let frame = decoding_from(protocol, || named::read_response(reader))?;
+    let mut envelope = frame.map(named::Frame::baseline).transpose()?;
     if let Some(envelope) = &mut envelope
         && envelope.version == protocol
         && let ServerMessage::Error(error) = &mut envelope.message
