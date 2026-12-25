@@ -697,6 +697,7 @@ fn commit_transcript(
         &parent,
         &staged.destination,
         staged.accept_extension,
+        staged.base_length.is_some(),
         sync_directory,
     )?;
     staged.temporary = None;
@@ -708,6 +709,7 @@ fn publish(
     parent: &fs_safety::Root,
     destination: &Path,
     accept_extension: bool,
+    base: bool,
     sync_directory: impl FnOnce(&fs_safety::Root) -> io::Result<()>,
 ) -> io::Result<Publication> {
     let name = destination
@@ -729,6 +731,7 @@ fn publish(
         Destination::Complete(file) => {
             return sync_existing(file, parent, destination, sync_directory);
         }
+        Destination::Prefix if base => return Err(shorter_base()),
         Destination::Missing => fs_safety::rename_new_within,
         Destination::Prefix => fs_safety::rename_within,
     };
@@ -1091,12 +1094,28 @@ mod tests {
             &parent,
             &target,
             true,
+            false,
             fs_safety::sync_directory,
         ) else {
             panic!("Divergent destination was published");
         };
         assert!(error.to_string().contains("divergent conversation history"));
         assert_eq!(fs::read(&target).unwrap(), b"another writer\n");
+
+        // What a branch goes on from never replaces a shorter copy.
+        fs::write(&target, b"original").unwrap();
+        let Err(error) = publish(
+            &temporary,
+            &parent,
+            &target,
+            true,
+            true,
+            fs_safety::sync_directory,
+        ) else {
+            panic!("A shorter base was replaced");
+        };
+        assert!(error.to_string().contains("only an earlier part"));
+        assert_eq!(fs::read(&target).unwrap(), b"original");
 
         let extension = b"original history\na later event\n";
         fs::write(&target, extension).unwrap();
@@ -1107,6 +1126,7 @@ mod tests {
                 &parent,
                 &target,
                 true,
+                false,
                 fs_safety::sync_directory,
             )
             .unwrap(),
@@ -1242,7 +1262,7 @@ mod tests {
         fs::write(&target, bytes).unwrap();
         let published = identity(&fs::metadata(&target).unwrap());
 
-        let outcome = publish(&temporary, &parent, &target, false, |_| {
+        let outcome = publish(&temporary, &parent, &target, false, false, |_| {
             Err(io::Error::other("injected directory sync failure"))
         })
         .unwrap();

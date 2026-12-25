@@ -127,24 +127,36 @@ pub fn archived_rollout(home: &std::path::Path, id: &str) -> Result<PathBuf, Str
 
 /// Every rollout file under a Codex home, live and archived, relative to it.
 /// Unlike [`rollout`] this includes compressed ones and those a thread that
-/// went back to an earlier message has besides. As Codex does, it follows no
-/// link inside the home.
+/// went back to an earlier message has besides. The archive itself may be a
+/// link, as to another disk, and one that can't be read counts as empty: few
+/// threads need it. Other links inside the home aren't followed.
 #[cfg(feature = "host")]
 pub fn rollout_files(home: &std::path::Path) -> Result<Vec<PathBuf>, String> {
     let home = match home.canonicalize() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         result => result.map_err(|error| format!("The Codex history is unavailable: {error}"))?,
     };
-    let mut found = Vec::new();
     let mut budget = ROLLOUT_SCAN;
-    for (tree, depth) in [("sessions", 4), ("archived_sessions", 1)] {
-        find_rollouts(&home.join(tree), depth, "", &mut budget, &mut found)?;
+    let mut live = Vec::new();
+    find_rollouts(&home.join("sessions"), 4, "", &mut budget, &mut live)?;
+    let mut archived = Vec::new();
+    if let Ok(archive) = home.join("archived_sessions").canonicalize()
+        && let Err(error) = find_rollouts(&archive, 1, "", &mut budget, &mut archived)
+    {
+        if budget == 0 {
+            return Err(error);
+        }
+        tracing::warn!(%error, "cannot read the Codex archive");
     }
-    Ok(found
+    let live = live
         .iter()
         .filter_map(|file| file.strip_prefix(&home).ok())
-        .map(PathBuf::from)
-        .collect())
+        .map(PathBuf::from);
+    let archived = archived
+        .iter()
+        .filter_map(|file| file.file_name())
+        .map(|name| std::path::Path::new("archived_sessions").join(name));
+    Ok(live.chain(archived).collect())
 }
 
 /// The Codex home with its links resolved, or a missing history when there

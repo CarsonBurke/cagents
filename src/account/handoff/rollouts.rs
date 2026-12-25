@@ -106,8 +106,23 @@ pub(super) fn lineage(source: &Path, target: &Path, id: &str) -> Result<Option<L
     Ok(Some(Lineage { rollout, bases }))
 }
 
-fn keeps(file: &Path, id: Uuid) -> bool {
-    codex::identity(file).is_some_and(|(thread, _)| thread == id)
+/// The `files` with thread `id`, or with the rollout `id` that a thread went on
+/// in after it went back. Codex reads a plain file rather than the compressed
+/// one beside it, so that one doesn't count.
+fn kept(files: &[PathBuf], id: Uuid) -> impl Iterator<Item = &Path> {
+    let rollout = format!("_{id}.");
+    files.iter().map(PathBuf::as_path).filter(move |file| {
+        let named = codex::identity(file).is_some_and(|(thread, revision)| {
+            thread == id
+                || revision
+                    && file
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.contains(&rollout))
+        });
+        let plain = codex::plain_sibling(file);
+        named && (plain == **file || !files.contains(&plain))
+    })
 }
 
 /// The one plain file that `files` keeps thread `id` in, where `others`, the
@@ -120,7 +135,7 @@ fn only_rollout<'a>(
     whose: &str,
 ) -> Result<Option<&'a Path>, String> {
     let mut found = None;
-    for file in files.iter().filter(|file| keeps(file, id)) {
+    for file in kept(files, id) {
         if codex::identity(file).is_some_and(|(_, revision)| revision) {
             return Err(format!(
                 "{whose} went back to an earlier message in Codex, which keeps that in more than one file"
@@ -129,12 +144,12 @@ fn only_rollout<'a>(
         if codex::plain_sibling(file) != *file {
             return Err(format!("{whose} was compressed by Codex"));
         }
-        if found.replace(file.as_path()).is_some() {
+        if found.replace(file).is_some() {
             return Err(format!("{whose} has more than one history in Codex"));
         }
     }
     if let Some(found) = found
-        && others.iter().any(|file| keeps(file, id) && file != found)
+        && kept(others, id).any(|file| file != found)
     {
         return Err(format!(
             "{whose} is in a different file on the other account"
@@ -480,16 +495,16 @@ mod tests {
         let homes = Homes::new();
         let file = named(homes.id);
         let compressed = format!("{file}.zst");
-        // Compressed beside the plain file, on either account, and alone.
-        for home in ["original", "alternate"] {
-            homes.keep(home, &compressed, homes.id, None);
-            homes.assert_stays(if home == "original" {
-                "compressed"
-            } else {
-                "in a different file"
-            });
-            fs::remove_file(homes.home(home).join(&compressed)).unwrap();
-        }
+        homes.keep("alternate", &compressed, homes.id, None);
+        homes.assert_stays("in a different file");
+        fs::remove_file(homes.home("alternate").join(&compressed)).unwrap();
+        // One left beside the plain file doesn't count, on either account.
+        homes.keep("original", &compressed, homes.id, None);
+        homes.assert_moves();
+        homes.keep("alternate", &compressed, homes.id, None);
+        homes.assert_moves();
+        fs::remove_dir_all(homes.home("alternate").join("sessions")).unwrap();
+
         let original = homes.home("original");
         fs::rename(original.join(&file), original.join(&compressed)).unwrap();
         homes.assert_stays("compressed");
@@ -507,6 +522,74 @@ mod tests {
         homes.assert_stays("different thread");
         fs::write(homes.home("original").join(named(homes.id)), "{}\n").unwrap();
         homes.assert_stays("unsupported session metadata");
+    }
+
+    /// An archive kept on another disk, or one that can't be read, holds up no
+    /// chat that needs nothing from it.
+    #[test]
+    fn an_archive_elsewhere_or_unreadable_keeps_only_what_is_in_it() {
+        for home in ["original", "alternate"] {
+            let homes = Homes::new();
+            let archive = homes.home(home).join("archived_sessions");
+            let elsewhere = homes.home("elsewhere");
+            std::os::unix::fs::symlink(&elsewhere, &archive).unwrap();
+            homes.assert_moves();
+
+            fs::create_dir(&elsewhere).unwrap();
+            let other = Uuid::new_v4();
+            let archived = named(other).replace(DAY, "archived_sessions");
+            homes.keep(home, &archived, other, None);
+            homes.assert_moves();
+            // It is looked through all the same.
+            let archived = named(homes.id).replace(DAY, "archived_sessions");
+            homes.keep(home, &archived, homes.id, None);
+            homes.assert_stays(if home == "original" {
+                "more than one history"
+            } else {
+                "in a different file"
+            });
+
+            fs::remove_file(&archive).unwrap();
+            fs::write(&archive, "not a directory").unwrap();
+            homes.assert_moves();
+        }
+    }
+
+    #[test]
+    fn a_branch_takes_along_an_archived_base() {
+        let branch = Branch::new();
+        let homes = &branch.homes;
+        let original = homes.home("original");
+        let archived = named(branch.first).replace(DAY, "archived_sessions");
+        fs::create_dir(original.join("archived_sessions")).unwrap();
+        fs::rename(
+            branch.kept("original", branch.first),
+            original.join(&archived),
+        )
+        .unwrap();
+        homes.assert_moves();
+        assert_eq!(
+            fs::read(homes.home("alternate").join(&archived)).unwrap(),
+            branch.parts[0]
+        );
+
+        // Listed through a link, but not opened through it.
+        let elsewhere = homes.home("elsewhere");
+        fs::rename(original.join("archived_sessions"), &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, original.join("archived_sessions")).unwrap();
+        homes.assert_stays("symbolic links are not allowed");
+    }
+
+    /// The branch then names the file the thread went on in, not the thread.
+    #[test]
+    fn a_branch_of_a_thread_that_went_back_says_so() {
+        let homes = Homes::new();
+        let [thread, revision] = [Uuid::new_v4(), Uuid::new_v4()];
+        let file = format!("{DAY}/rollout-2026-12-20T09-00-00-{thread}_{revision}.jsonl");
+        let length = homes.keep("original", &file, thread, None).len();
+        let base = Some(position(revision, length));
+        homes.keep("original", &named(homes.id), homes.id, base);
+        homes.assert_stays("went back to an earlier message");
     }
 
     /// Its rollout may only not be written yet, so this can be tried again.
