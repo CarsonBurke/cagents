@@ -446,22 +446,16 @@ impl Cagents {
         terminal: TerminalId,
         result: Result<Box<StartedTerminal>, String>,
     ) -> Task<Message> {
-        let runs = result.is_ok();
         let started = self.terminal_started_for_operation(
             card,
             terminal,
             result.map(|started| *started),
             Some(intent),
         );
-        let kept = if runs {
-            self.work_runs(card)
-        } else {
-            Task::none()
-        };
         // A refill writes the same WAL. Wait until attachment has settled so
         // the open that crosses the low watermark cannot queue behind it.
         let device = self.card_device(card);
-        Task::batch([started, self.refill_terminal_ids(device), kept])
+        Task::batch([started, self.refill_terminal_ids(device)])
     }
 
     pub(super) fn terminal_started_for_operation(
@@ -636,6 +630,7 @@ impl Cagents {
                 // to its input surface; otherwise that button consumes the
                 // first Enter even though typed characters reach the PTY.
                 tasks.push(self.handoff_pane_keyboard(card, self.card_header_widget_id(card)));
+                tasks.push(self.work_runs(card));
             }
             Err(error) if self.terminal_never_started(card) => {
                 // Nothing ran, so there is nothing to restore or reconnect:

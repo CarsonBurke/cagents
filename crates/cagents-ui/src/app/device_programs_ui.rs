@@ -4,7 +4,7 @@
 //! a device; a device window does once something runs there that would end.
 
 use super::*;
-use crate::device::lingering;
+use crate::device::lingering::{self, AfterDisconnect};
 
 pub(super) const KEEP_ID: &str = "device-programs.keep";
 
@@ -24,7 +24,8 @@ pub(super) enum Programs {
 /// This device window's own device.
 #[derive(Debug, Default)]
 pub(super) struct State {
-    /// The connection open now asked what it does with programs.
+    /// The connection open now asked what it does with programs, and an
+    /// answer came or is on its way.
     asked: bool,
     programs: Programs,
     dismissed: bool,
@@ -32,8 +33,10 @@ pub(super) struct State {
 
 #[derive(Clone, Debug)]
 pub enum Action {
-    /// The device stops programs, and the person hasn't said to leave it so.
-    Stops,
+    /// What the device does with programs, or `None` when no answer came.
+    Answered(Option<AfterDisconnect>),
+    /// The offer was dismissed before, in this window or another.
+    LeftAsIs,
     Keep,
     Kept(Result<(), String>),
     CopyCommand(String),
@@ -42,8 +45,9 @@ pub enum Action {
 
 impl Cagents {
     /// Asks this window's device what it does with programs, once something
-    /// runs there for it to stop: at most once for each connection, and beside
-    /// the start rather than before it.
+    /// runs there for it to stop, beside the start rather than before it. An
+    /// answer lasts for the connection, and for the window once the device
+    /// keeps them; without one, the next start asks again.
     pub(super) fn work_runs(&mut self, card: CardId) -> Task<Message> {
         let state = &self.device_programs_ui;
         if state.asked
@@ -63,13 +67,16 @@ impl Cagents {
                     .primary()
                     .device_id()
                     .is_some_and(lingering::left_as_is);
-                (!left && lingering::would_stop_programs(&device.name)).then_some(())
+                if left {
+                    Action::LeftAsIs
+                } else {
+                    Action::Answered(lingering::after_disconnect(&device.name))
+                }
             })
             .await
-            .ok()
-            .flatten()
+            .unwrap_or(Action::Answered(None))
         })
-        .and_then(|()| Task::done(cosmic::Action::App(Message::DevicePrograms(Action::Stops))))
+        .map(|action| cosmic::Action::App(Message::DevicePrograms(action)))
     }
 
     /// The next connection may ask anew.
@@ -80,10 +87,22 @@ impl Cagents {
     pub(super) fn update_device_programs(&mut self, action: Action) -> Task<Message> {
         let state = &mut self.device_programs_ui;
         match action {
-            Action::Stops => {
+            Action::Answered(None) => {
+                state.asked = false;
+                Task::none()
+            }
+            Action::Answered(Some(after)) => {
                 if state.programs == Programs::Unknown && !state.dismissed {
-                    state.programs = Programs::Stopped;
+                    state.programs = match after {
+                        AfterDisconnect::Kept => Programs::Kept,
+                        AfterDisconnect::Stopped => Programs::Stopped,
+                        AfterDisconnect::Unclear => Programs::Unknown,
+                    };
                 }
+                Task::none()
+            }
+            Action::LeftAsIs => {
+                state.dismissed = true;
                 Task::none()
             }
             Action::Keep => {
@@ -306,7 +325,7 @@ mod tests {
         assert!(app.device_programs_ui.asked);
         assert!(app.device_programs_banner().is_none());
 
-        drop(app.update_device_programs(Action::Stops));
+        drop(app.update_device_programs(Action::Answered(Some(AfterDisconnect::Stopped))));
         assert!(app.device_programs_banner().is_some());
         drop(app.update_device_programs(Action::Keep));
         assert_eq!(app.device_programs_ui.programs, Programs::Asking);
@@ -323,11 +342,31 @@ mod tests {
         assert!(app.device_programs_banner().is_none());
         // Neither an answer still on its way nor a new connection brings it
         // back.
-        drop(app.update_device_programs(Action::Stops));
+        drop(app.update_device_programs(Action::Answered(Some(AfterDisconnect::Stopped))));
         assert!(app.device_programs_banner().is_none());
         app.device_programs_connection_lost();
         drop(app.work_runs(card));
         assert!(!app.device_programs_ui.asked);
+    }
+
+    #[test]
+    fn only_a_question_without_an_answer_is_asked_again() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let mut answer = |answer| {
+            app.device_programs_ui = State {
+                asked: true,
+                ..State::default()
+            };
+            drop(app.update_device_programs(Action::Answered(answer)));
+            assert!(app.device_programs_banner().is_none());
+            let answered = app.device_programs_ui.asked;
+            app.device_programs_connection_lost();
+            (answered, app.device_programs_ui.programs == Programs::Kept)
+        };
+        assert_eq!(answer(None), (false, false));
+        // Whoever is signed in there now may leave, so a new connection asks.
+        assert_eq!(answer(Some(AfterDisconnect::Unclear)), (true, false));
+        assert_eq!(answer(Some(AfterDisconnect::Kept)), (true, true));
     }
 
     #[test]

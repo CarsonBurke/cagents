@@ -7,10 +7,15 @@
 //! user manager, and the work in it, stay.
 use super::*;
 
-/// The command that turns lingering on for the account it runs as. systemd
-/// allows that without an administrator, unless the device's own policy says
-/// otherwise or it has no polkit to ask.
-const TURN_ON: &str = "loginctl --no-ask-password enable-linger";
+/// Turns lingering on for the account it runs as. systemd allows that without
+/// an administrator, unless the device's own policy says otherwise or it has
+/// no polkit to ask. It checks that before it looks whether lingering is on
+/// already, as it is once an administrator has turned it on, so a refusal
+/// counts only while lingering is off.
+const TURN_ON: &str = r#"loginctl --no-ask-password enable-linger && exit
+refused=$?
+[ "$(loginctl show-user "$(id -u)" -p Linger 2>/dev/null)" = Linger=yes ] || exit "$refused"
+"#;
 
 /// The same, as a person would type it.
 pub const COMMAND: &str = "loginctl enable-linger";
@@ -46,25 +51,49 @@ for session in $(printf '%s\n' "$user" | sed -n 's/^Sessions=//p'); do
 done
 "#;
 
-/// Whether what runs on saved device `name` would end with this computer's
-/// connection to it: lingering is off, and no one is signed in as the account
-/// at the device itself. `false` also where that isn't known.
-pub fn would_stop_programs(name: &str) -> bool {
-    saved(name)
-        .ok()
-        .flatten()
-        .and_then(|device| run_command(&device, "sh -s".into(), SIGN_INS.into()).ok())
-        .is_some_and(|output| {
-            output.success && ends_with_connection(&String::from_utf8_lossy(&output.stdout))
-        })
+/// What becomes of the work on a device once this computer's connection to it
+/// ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterDisconnect {
+    /// Lingering is on, so it goes on.
+    Kept,
+    /// Lingering is off, and no one is signed in as the account at the device
+    /// itself, so it ends.
+    Stopped,
+    /// Nothing says that it would end. Someone may be signed in at the device
+    /// for now, or it can't tell.
+    Unclear,
 }
 
-fn ends_with_connection(printed: &str) -> bool {
+/// Asks saved device `name` what becomes of the work there once this computer
+/// disconnects, or `None` when no answer came.
+pub fn after_disconnect(name: &str) -> Option<AfterDisconnect> {
+    let device = saved(name).ok().flatten()?;
+    let output = run_command(&device, "sh -s".into(), SIGN_INS.into()).ok()?;
+    answered(output.success, output.exit_code, &output.stdout)
+}
+
+/// The answer in how [`SIGN_INS`] ended and what it printed. SSH's own
+/// failure, 255, isn't one; that the device can't run it is.
+fn answered(success: bool, exit: Option<i32>, printed: &[u8]) -> Option<AfterDisconnect> {
+    if success {
+        Some(read_sign_ins(&String::from_utf8_lossy(printed)))
+    } else {
+        exit.filter(|exit| *exit != 255)
+            .map(|_| AfterDisconnect::Unclear)
+    }
+}
+
+fn read_sign_ins(printed: &str) -> AfterDisconnect {
     let Some((_, answer)) = printed.rsplit_once("cagents-sign-ins\n") else {
-        return false;
+        return AfterDisconnect::Unclear;
     };
     let mut parts = answer.split("\n\n");
     let user = parts.next().unwrap_or_default();
+    let lingers = |answer: &str| user.lines().any(|line| line == answer);
+    if lingers("Linger=yes") {
+        return AfterDisconnect::Kept;
+    }
     // systemd lists its own user manager as a session too. Without a sign-in
     // of ours, SSH there doesn't tell logind of one, nor of its end.
     let sign_ins: Vec<&str> = parts
@@ -73,11 +102,16 @@ fn ends_with_connection(printed: &str) -> bool {
                 && !session.lines().any(|line| line == "State=closing")
         })
         .collect();
-    user.lines().any(|line| line == "Linger=no")
+    if lingers("Linger=no")
         && !sign_ins.is_empty()
         && sign_ins
             .iter()
             .all(|session| session.lines().any(|line| line == "Remote=yes"))
+    {
+        AfterDisconnect::Stopped
+    } else {
+        AfterDisconnect::Unclear
+    }
 }
 
 /// Holds an empty file, named by its ID, for each device whose offer to keep
@@ -120,7 +154,7 @@ pub fn keep_programs(name: &str) -> Result<(), String> {
     let device = saved(name)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("{name} is no longer one of your devices."))?;
-    let output = run_command(&device, TURN_ON.into(), Vec::new())
+    let output = run_command(&device, "sh -s".into(), TURN_ON.into())
         .map_err(|error| format!("Couldn't ask {name}: {error}."))?;
     if output.success {
         Ok(())
@@ -204,24 +238,64 @@ mod tests {
             for session in sessions {
                 printed += &format!("\n{session}\n");
             }
-            ends_with_connection(&printed)
+            read_sign_ins(&printed)
         };
         let ours = "Remote=yes\nClass=user\nState=active";
         let manager = "Remote=no\nClass=manager\nState=active";
-        assert!(answer("no", &[ours]));
-        assert!(answer("no", &[manager, ours]));
-        assert!(!answer("yes", &[ours]));
+        assert_eq!(answer("no", &[ours]), AfterDisconnect::Stopped);
+        assert_eq!(answer("no", &[manager, ours]), AfterDisconnect::Stopped);
+        assert_eq!(answer("yes", &[ours]), AfterDisconnect::Kept);
         // Someone sits at the device, signed in as the account.
         let screen = "Remote=no\nClass=user\nState=online";
-        assert!(!answer("no", &[ours, screen]));
-        assert!(answer(
-            "no",
-            &[ours, "Remote=no\nClass=user\nState=closing"]
-        ));
+        assert_eq!(answer("no", &[ours, screen]), AfterDisconnect::Unclear);
+        let leaving = "Remote=no\nClass=user\nState=closing";
+        assert_eq!(answer("no", &[ours, leaving]), AfterDisconnect::Stopped);
         // SSH there doesn't tell logind who signs in.
-        assert!(!answer("no", &[manager]));
-        assert!(!ends_with_connection("Linger=no\n"));
-        assert!(!ends_with_connection(""));
+        assert_eq!(answer("no", &[manager]), AfterDisconnect::Unclear);
+        assert_eq!(read_sign_ins("Linger=no\n"), AfterDisconnect::Unclear);
+        assert_eq!(read_sign_ins(""), AfterDisconnect::Unclear);
+    }
+
+    #[test]
+    fn a_lost_connection_is_no_answer_and_a_device_that_cannot_tell_is_one() {
+        let lingers = b"cagents-sign-ins\nLinger=yes\nSessions=1\n";
+        assert_eq!(
+            answered(true, Some(0), lingers),
+            Some(AfterDisconnect::Kept)
+        );
+        // A device without `loginctl`.
+        assert_eq!(
+            answered(false, Some(127), b""),
+            Some(AfterDisconnect::Unclear)
+        );
+        assert_eq!(answered(false, Some(255), b""), None);
+        // It was stopped for taking too long.
+        assert_eq!(answered(false, None, b""), None);
+    }
+
+    /// Runs what the button does with a stand-in for `loginctl`.
+    #[cfg(unix)]
+    #[test]
+    fn a_refusal_counts_only_while_lingering_is_off() {
+        let run = |answer: &str, linger: &str| {
+            let output = Command::new("sh")
+                .arg("-c")
+                .arg(format!(
+                    "loginctl() {{\ncase \"$*\" in\n*enable-linger) {answer} ;;\n*) echo Linger={linger} ;;\nesac\n}}\n{TURN_ON}"
+                ))
+                .output()
+                .unwrap();
+            (
+                output.status.code(),
+                String::from_utf8(output.stderr).unwrap(),
+            )
+        };
+        let refuses = "echo Access denied >&2; return 4";
+        let denied = "Access denied\n".to_owned();
+        assert_eq!(run("return 0", "yes"), (Some(0), String::new()));
+        // An administrator has turned it on meanwhile.
+        assert_eq!(run(refuses, "yes"), (Some(0), denied.clone()));
+        assert_eq!(run(refuses, "no"), (Some(4), denied));
     }
 
     #[test]

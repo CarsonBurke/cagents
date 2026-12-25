@@ -430,8 +430,9 @@ When versions differ, that screen also says whether the device stops its
 terminals and chats soon after you disconnect. Where it does, **Let them keep
 running** runs the `loginctl enable-linger` above there for your account. A
 device that wants an administrator for that refuses, and the screen gives the
-command for one to run. This doesn't start the background service with the
-computer; for that, see [starting at boot](daemon.md#starting-at-boot).
+command for one to run; press the button again once they have. This doesn't
+start the background service with the computer; for that, see
+[starting at boot](daemon.md#starting-at-boot).
 
 A device's window makes the same offer above the status bar once a terminal or
 agent runs there and would end with your connection: the device doesn't linger,
