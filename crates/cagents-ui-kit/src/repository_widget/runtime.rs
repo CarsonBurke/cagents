@@ -209,6 +209,7 @@ impl RepositoryRuntime {
             next_save_ticket: 0,
             lsp_document: None,
             language: EditorLanguageState::default(),
+            refactors: Refactors::default(),
             lsp_intents: Vec::new(),
             pending_lsp_change: None,
             lsp_edits: Vec::new(),
@@ -1870,6 +1871,7 @@ impl RepositoryRuntime {
     #[must_use]
     pub fn has_editor_results(&self) -> bool {
         !self.language.completions.is_empty()
+            || self.language.refactor.is_some()
             || !self.language.hover_items().is_empty()
             || self.language.hover_diagnostic.is_some()
     }
@@ -1974,6 +1976,7 @@ impl RepositoryRuntime {
         self.language.selected = items.iter().position(|item| item.preselect).unwrap_or(0);
         self.language.completion_epoch = CompletionEpoch::new();
         self.language.completions = items.into_iter().map(Arc::new).collect();
+        self.language.close_refactor();
         self.language.hide_hover();
     }
 
@@ -5447,7 +5450,8 @@ impl RepositoryRuntime {
     }
 
     pub fn is_saving(&self) -> bool {
-        matches!(&self.document, DocumentState::Editable(document) if document.active_save.is_some())
+        self.refactor_running()
+            || matches!(&self.document, DocumentState::Editable(document) if document.active_save.is_some())
     }
 
     pub fn blocks_navigation(&self) -> bool {
@@ -5484,14 +5488,15 @@ impl RepositoryRuntime {
     ///
     /// A post-persist durability warning describes unresolved disk state, not
     /// merely unsaved editor contents. Discarding the buffer cannot resolve it.
+    /// While files are written for a change made here, discarding this one
+    /// would leave the others changed without it.
     pub fn can_abandon_unsaved_changes(&self) -> bool {
         !self.has_editor_recovery()
+            && !self.is_saving()
             && matches!(
                 &self.document,
                 DocumentState::Editable(document)
-                    if document.dirty
-                        && document.active_save.is_none()
-                        && document.durability_warning().is_none()
+                    if document.dirty && document.durability_warning().is_none()
             )
     }
 

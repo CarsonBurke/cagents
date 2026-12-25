@@ -655,6 +655,21 @@ impl Client {
             .map_err(|error| invalid(error.to_string()))
     }
 
+    /// The conversations that a pane or an open agent shows and that ran in this
+    /// source, also those it no longer [lists](Self::list_chats).
+    #[cfg(target_os = "linux")]
+    pub(super) fn saved_chats(&mut self) -> Result<Vec<crate::chat::Session>, UpdateError> {
+        if self.protocol() < SAVED_CHATS_PROTOCOL {
+            return Ok(Vec::new());
+        }
+        let proof = self.proof().clone();
+        let (model, _) = self
+            .verified()?
+            .read_workspace_state()
+            .map_err(|error| invalid(error.to_string()))?;
+        Ok(chats_run_by(&proof, model))
+    }
+
     /// A daemon-bound monotonic fence for the split terminal/chat inventory
     /// RPCs. Preflight only issues an ephemeral capability; it never stops,
     /// adopts or replays a session. No capability is confirmed by this reader.
@@ -689,6 +704,21 @@ impl Client {
         self.verified()?
             .capture_chat_snapshot(session)
             .map_err(|error| invalid(error.to_string()))
+    }
+
+    /// As [`Self::capture_chat_snapshot`], or nothing where the source refuses.
+    /// After an error its answer can still come, and would pass for the next
+    /// one's.
+    #[cfg(target_os = "linux")]
+    pub(super) fn shown_chat(
+        &mut self,
+        session: crate::chat::Session,
+    ) -> Result<Option<crate::chat::Snapshot>, UpdateError> {
+        match self.verified()?.capture_chat_snapshot(session) {
+            Ok(snapshot) => Ok(Some(snapshot)),
+            Err(ControlError::Remote { .. }) => Ok(None),
+            Err(error) => Err(invalid(error.to_string())),
+        }
     }
 
     /// Ends one listed conversation through the source's own authenticated
@@ -817,6 +847,33 @@ impl InstalledIdentity {
     }
 }
 
+/// The conversations in `model` that ran in the service of `proof`, each once.
+/// A pane and an agent can disagree on one, and the service knows which is right.
+#[cfg(target_os = "linux")]
+fn chats_run_by(
+    proof: &HostSessionProof,
+    model: crate::workspace_model::WorkspaceModel,
+) -> Vec<crate::chat::Session> {
+    use crate::{agent_execution::HostedSession, model::CardKind};
+    let panes = model.views.into_iter().flat_map(|view| view.panes);
+    let shown = panes.filter_map(|pane| match pane.kind {
+        CardKind::Chat(chat) => Some(chat),
+        _ => None,
+    });
+    let agents = model.agents.into_iter().filter(|agent| !agent.closed);
+    let run = agents.filter_map(|agent| match agent.session {
+        Some(HostedSession::Chat(chat)) => Some(chat),
+        _ => None,
+    });
+    let mut chats = Vec::new();
+    for chat in shown.chain(run) {
+        if chat.proof.as_ref() == Some(proof) && !chats.contains(&chat) {
+            chats.push(chat);
+        }
+    }
+    chats
+}
+
 /// Frozen lifecycle and inspector contract, using the wire variant names.
 /// Named variants define each qualified operation; unselected commands grant
 /// no source authority. Remaining reachable payloads, including errors and
@@ -915,6 +972,10 @@ pub const UNSOLICITED_SINCE: &[(&str, &str, u16)] = &[
     ),
 ];
 
+/// The release from which a source is asked for its saved workspace.
+#[cfg(any(target_os = "linux", test, feature = "test-support"))]
+const SAVED_CHATS_PROTOCOL: u16 = 318;
+
 /// Lifecycle requests and their replies that the source clients use only with
 /// a source whose protocol has them, from the protocol that introduced each.
 /// From there they are frozen like the rest of [`LIFECYCLE_VARIANTS`].
@@ -942,6 +1003,12 @@ pub const LIFECYCLE_SINCE: &[(&str, &str, u16)] = &[
         "ChatReadRetiredQueueAttestation",
         crate::terminal_ipc::RETIRED_QUEUE_ATTESTATION_PROTOCOL,
     ),
+    (
+        "ClientRequest",
+        "ReadWorkspaceSnapshot",
+        SAVED_CHATS_PROTOCOL,
+    ),
+    ("ServerResponse", "workspace_snapshot", SAVED_CHATS_PROTOCOL),
     ("ClientRequest", "ChatListPage", 236),
     ("ServerResponse", "chat_listed_page", 236),
     (
@@ -1964,6 +2031,74 @@ mod prepare_receipt_tests {
         asked: std::sync::mpsc::Receiver<ClientRequest>,
         server: std::thread::JoinHandle<()>,
         _directory: tempfile::TempDir,
+    }
+
+    /// 0.2.19 lists none whose idle provider it stopped, though it has its mode.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn saved_chats_are_the_ones_this_service_ran() {
+        use crate::{
+            agent_execution::{Agent, HostedSession},
+            chat::Session,
+            model::{CardId, CardKind, ChannelId},
+            workspace_model::{
+                WorkspaceModel,
+                views::{Pane, Scope, View},
+            },
+        };
+        let chat = |proof: &HostSessionProof| -> Session {
+            serde_json::from_value(serde_json::json!({
+                "id": TerminalId::new(),
+                "launch": {
+                    "provider": "Claude",
+                    "recipe": {
+                        "program": "claude",
+                        "arguments": [],
+                        "working_directory": "/repo",
+                        "environment": {},
+                    },
+                    "session_id": "conversation",
+                },
+                "proof": proof,
+            }))
+            .unwrap()
+        };
+        let pane = |chat: &Session| Pane {
+            id: CardId::new(),
+            title: "Chat".into(),
+            user_title: None,
+            agent_title: None,
+            pending_terminal_start: false,
+            width_fraction: 0.5,
+            kind: CardKind::Chat(chat.clone()),
+            scope: None,
+        };
+        let proof = lease_proof();
+        let mut before = proof.clone();
+        before.host_incarnation = crate::model::HostIncarnation::new("before");
+        let channel = ChannelId::new();
+        let agent = |chat: &Session, closed| Agent {
+            session: Some(HostedSession::Chat(chat.clone())),
+            closed,
+            ..Agent::fixture_placed_in(channel)
+        };
+        let [shown, both, headless, closed] = std::array::from_fn(|_| chat(&proof));
+        let mut later = shown.clone();
+        later.launch.session_id = Some("continued".into());
+        let model = WorkspaceModel {
+            views: vec![View {
+                panes: vec![pane(&shown), pane(&chat(&before)), pane(&both)],
+                ..View::empty(Scope::Channel(channel))
+            }],
+            agents: vec![
+                agent(&both, false),
+                agent(&later, false),
+                agent(&headless, false),
+                agent(&closed, true),
+            ],
+            ..WorkspaceModel::default()
+        };
+        assert_eq!(chats_run_by(&proof, model), [shown, both, later, headless]);
     }
 
     fn lease_proof() -> HostSessionProof {

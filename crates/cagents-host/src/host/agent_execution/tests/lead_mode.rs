@@ -331,6 +331,72 @@ fn a_terminal_without_a_mode_has_the_one_of_the_agent_that_started_it() {
     );
 }
 
+/// An Oh My Pi chat that runs without a mode couldn't read its settings. They
+/// may have been tightened since a looser mode was kept for it, so it asks.
+#[test]
+fn a_running_oh_my_pi_lead_without_a_mode_asks_whatever_was_kept() {
+    if !alone("a_running_oh_my_pi_lead_without_a_mode_asks_whatever_was_kept") {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let program = path.parent().unwrap().join("bin/omp");
+    std::fs::write(
+        &program,
+        r#"#!/bin/sh
+set -eu
+[ "$1" != config ] || exit 1
+printf '{"type":"ready"}\n'
+while IFS= read -r frame; do
+  id=${frame#*'"id":"'}; id=${id%%'"'*}
+  kind=${frame#*'"type":"'}; kind=${kind%%'"'*}
+  data='{}'
+  case "$kind" in
+    get_state) data='{"sessionId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","isStreaming":false}' ;;
+    get_available_models) data='{"models":[]}' ;;
+    get_available_commands) data='{"commands":[]}' ;;
+    get_subagents) data='{"subagents":[]}' ;;
+    set_subagent_subscription) data='{"level":"events"}' ;;
+    get_messages_page) data='{"messages":[],"nextCursor":null}' ;;
+    get_session_stats) data='{"tokens":{"input":1,"output":1},"cost":0}' ;;
+    prompt) printf '{"type":"agent_start"}\n' ;;
+  esac
+  printf '{"type":"response","id":"%s","command":"%s","success":true,"data":%s}\n' "$id" "$kind" "$data"
+done
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Omp;
+    let lead = submit(&host, &Authority::default(), request).unwrap();
+    let session = || {
+        let (lead, _) = status(&host, &Authority::default(), lead.agent.id).unwrap();
+        lead.session.map(|session| session.id())
+    };
+    eventually(|| session().is_some(), "the lead never started");
+    let session = session().unwrap();
+    let handle = || host.chat_presentation().handle(session);
+    eventually(
+        || handle().is_some_and(|handle| handle.is_ready()),
+        "the lead never opened",
+    );
+    assert_eq!(handle().unwrap().permission_mode(), None);
+    let registry = registry(&host).unwrap();
+    let lineage = {
+        let mut registry = registry.lock().unwrap();
+        registry
+            .choose_agent_mode(lead.agent.id, Some("yolo"))
+            .unwrap();
+        registry.session_lineage(session).unwrap().unwrap()
+    };
+    let ceiling = lead_ceiling(&host, &registry, lineage).unwrap().unwrap();
+    assert!(ceiling.child(Provider::Claude, Some(LOOSE)).is_err());
+    assert!(ceiling.child(Provider::Claude, Some("default")).is_ok());
+    close(&host, &Authority::default(), lead.agent.id).unwrap();
+}
+
 /// One accepted from a session nothing is known of any more, such as a chat
 /// closed since, starts in the mode it was accepted in.
 #[test]

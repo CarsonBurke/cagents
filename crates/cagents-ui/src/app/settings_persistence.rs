@@ -894,6 +894,7 @@ impl Cagents {
         }
         let blurred = was_focused && !focused;
         if blurred {
+            self.settings_ui.font_picker.close();
             self.flush_settings_drafts()
         } else {
             Task::none()
@@ -1553,6 +1554,7 @@ impl Cagents {
         self.settings_ui.draft = SettingsDraft::from_settings(&self.settings);
         self.settings_ui.pending.clear();
         self.settings_ui.invalid.clear();
+        self.settings_ui.font_picker.close();
         self.settings_write_blocked = false;
         let save = self.save_settings_task(true);
         self.refresh_settings_feedback();

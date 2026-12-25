@@ -16,8 +16,8 @@ pub struct RemoteRecord {
     pub gh_resolved: Option<String>,
 }
 
-/// The remote to suggest when a repository has no commits yet: `origin` when
-/// configured, otherwise the first configured remote.
+/// The preferred remote in Git configuration order: `origin` when configured,
+/// otherwise the first configured remote.
 pub fn preferred_remote(remotes: &[RemoteRecord]) -> Option<&str> {
     preferred_remote_name(remotes.iter().map(|remote| remote.name.as_str()))
 }

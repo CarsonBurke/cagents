@@ -75,23 +75,45 @@ pub(super) fn limit_waits(
     client_id: ClientId,
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
+    entered: Instant,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
     let request = payload::<LimitWaits>(frame)?;
-    let gate = control_gate(host);
-    let _shared = gate.shared();
-    // Read as the window's notifications are, and decided as the person
-    // acknowledging one.
-    admit_shared_request(
-        host,
-        client_id,
-        &match request.change {
-            None => ClientRequest::ReadNotifications,
-            Some(_) => ClientRequest::AcknowledgeNotification {
-                id: uuid::Uuid::nil(),
-            },
-        },
-    )?;
-    let waits = crate::host::agent_execution::continuation::plan(host, &request)?;
+    let mut waited = false;
+    let waits = loop {
+        {
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            // Read as the window's notifications are, and decided as the person
+            // acknowledging one.
+            admit_shared_request(
+                host,
+                client_id,
+                &match request.change {
+                    None => ClientRequest::ReadNotifications,
+                    Some(_) => ClientRequest::AcknowledgeNotification {
+                        id: uuid::Uuid::nil(),
+                    },
+                },
+            )?;
+            match crate::host::agent_execution::continuation::plan(host, &request) {
+                Ok(waits) => break waits,
+                // Stopping a single chat is admitted before services start so a
+                // cut-off run can stop at once; a usage-limit wait still needs
+                // the courier, so release control and wait for startup to open.
+                Err(error)
+                    if !waited
+                        && error.code == ProtocolErrorCode::TerminalUnavailable
+                        && error.message == crate::terminal_ipc::DAEMON_TAKING_OVER => {}
+                Err(error) => return Err(error),
+            }
+        }
+        waited = true;
+        host.lifecycle().taking_up().wait_for_until(
+            host,
+            Needs::Everything,
+            entered + crate::host::taking_up::FOR_ALL,
+        )?;
+    };
     reply::<LimitWaits>(frame, proof, waits, Vec::new())
 }
 

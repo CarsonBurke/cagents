@@ -29,6 +29,9 @@ pub(super) enum TerminalStartMode {
         started_here: bool,
     },
     Spawn(LaunchRecipe),
+    /// A verified same-boot cleanup receipt proved this terminal already
+    /// closed, so automatic recovery offers relaunch without spawning.
+    AlreadyClosed,
 }
 
 /// Where a terminal start finds the terminal it attaches, or makes it.
@@ -356,6 +359,7 @@ pub(super) fn attach_initial_terminal_batched(
             session,
             expected_host: Some(proof.clone()),
             attach_completed: false,
+            already_closed: false,
             recovery_lease: None,
             socket: Some(socket.clone()),
         },
@@ -417,6 +421,7 @@ pub(super) fn attach_initial_terminal_over(
             session,
             expected_host: Some(proof.clone()),
             attach_completed: false,
+            already_closed: false,
             recovery_lease: None,
             socket: Some(socket.clone()),
         },
@@ -518,6 +523,7 @@ pub(super) fn shared_terminal_attachment(
             session: hosted,
             expected_host: Some(proof.clone()),
             attach_completed: false,
+            already_closed: false,
             recovery_lease: None,
             socket: Some(socket),
         },
@@ -648,6 +654,23 @@ pub(super) fn hosted_shared_terminal(
     Ok(shared_terminal_attachment(hosted.session, proof, socket))
 }
 
+pub(super) fn recovered_start_mode(
+    recovered: &daemon_recovery::RecoveredTerminal,
+) -> Result<TerminalStartMode, String> {
+    if recovered.already_closed {
+        Ok(TerminalStartMode::AlreadyClosed)
+    } else if recovered.attach_completed {
+        Ok(TerminalStartMode::Attach(
+            recovered
+                .expected_host
+                .clone()
+                .ok_or("completed holder has no owning background service")?,
+        ))
+    } else {
+        terminal_start_mode(&recovered.session)
+    }
+}
+
 fn recover_terminal_batched(
     endpoint: crate::device::DeviceEndpoint,
     session: TerminalSession,
@@ -656,16 +679,7 @@ fn recover_terminal_batched(
 ) -> Result<(daemon_recovery::RecoveredTerminal, TerminalStartMode), String> {
     let recovered =
         daemon_recovery::reconcile_batched(endpoint, session, inventory, window_sources)?;
-    let mode = if recovered.attach_completed {
-        TerminalStartMode::Attach(
-            recovered
-                .expected_host
-                .clone()
-                .ok_or("completed holder has no owning background service")?,
-        )
-    } else {
-        terminal_start_mode(&recovered.session)?
-    };
+    let mode = recovered_start_mode(&recovered)?;
     Ok((recovered, mode))
 }
 
@@ -676,16 +690,7 @@ pub(super) fn recover_terminal(
     explicit_retry: bool,
 ) -> Result<(daemon_recovery::RecoveredTerminal, TerminalStartMode), String> {
     let recovered = daemon_recovery::reconcile(endpoint, session, explicit_retry)?;
-    let mode = if recovered.attach_completed {
-        TerminalStartMode::Attach(
-            recovered
-                .expected_host
-                .clone()
-                .ok_or("completed holder has no owning background service")?,
-        )
-    } else {
-        terminal_start_mode(&recovered.session)?
-    };
+    let mode = recovered_start_mode(&recovered)?;
     Ok((recovered, mode))
 }
 
@@ -748,6 +753,7 @@ pub(super) fn recover_device_terminal_on(
         (
             daemon_recovery::RecoveredTerminal {
                 attach_completed: recovered.completed,
+                already_closed: false,
                 session: recovered.session,
                 expected_host: Some(proof.clone()),
                 recovery_lease: None,
@@ -804,6 +810,9 @@ pub(super) fn open_terminal(
             generation: wake.generation,
         });
     };
+    if mode == TerminalStartMode::AlreadyClosed {
+        return Err("This terminal already closed and cannot be started automatically.".into());
+    }
     let socket = match socket {
         Some(socket) => socket,
         None => crate::terminal::ensure_daemon_ready_on(
@@ -819,6 +828,9 @@ pub(super) fn open_terminal(
         }
         TerminalStartMode::AttachRecovered { proof, worker, .. } => {
             HostedTerminalHandle::connect_recovered_at(socket, session.id, proof, worker, wake)
+        }
+        TerminalStartMode::AlreadyClosed => {
+            return Err("This terminal already closed and cannot be started automatically.".into());
         }
         TerminalStartMode::Spawn(recipe) => {
             if endpoint.is_remote()

@@ -501,6 +501,9 @@ pub enum Action {
     ImageWritten(text_copy::Intent, WriteResult),
     /// The clipboard took text copied from the named control, or didn't.
     TextWritten(text_copy::Intent, Target, text_copy::CopyKey, WriteResult),
+    /// The clipboard took text copied with [`text_copy::copy_saying`], which
+    /// the notice then says in these words, or didn't.
+    CopySaid(text_copy::Intent, String, WriteResult),
     CopyLiteral(String),
     CopySharedCode(Target, Arc<str>),
     CopyQueued(Target, QueueCopy),
@@ -1240,6 +1243,7 @@ impl Action {
             Self::ImageCopied(..) => "ImageCopied",
             Self::ImageWritten(..) => "ImageWritten",
             Self::TextWritten(..) => "TextWritten",
+            Self::CopySaid(..) => "CopySaid",
             Self::CopyLiteral(..) => "CopyLiteral",
             Self::CopySharedCode(..) => "CopySharedCode",
             Self::CopyQueued(..) => "CopyQueued",
@@ -1750,6 +1754,7 @@ impl Action {
             | Self::ImageCopied(..)
             | Self::ImageWritten(..)
             | Self::TextWritten(..)
+            | Self::CopySaid(..)
             | Self::LimitWaitRead(..)
             | Self::LimitAnswerLate(..)
             | Self::WaitingWorkRead(..)

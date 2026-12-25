@@ -10,7 +10,7 @@ use crate::host::file_revision::{FileRevision, modified_unix_ms};
 use crate::{
     agent::Provider,
     agent_execution::{
-        Agent, Authority, HostedSession, Lineage, Origin, Placement, ResultSummary, Surface,
+        Agent, Authority, HostedSession, Lineage, Origin, Placement, ResultSummary, State, Surface,
         directory::{
             Delegation, Entry as DirectoryEntry, Member, Owner, Relation, Scope,
             Surface as DirectorySurface,
@@ -19,8 +19,9 @@ use crate::{
     },
     chat::{
         self, Item, ItemContent, Launch, Phase, Role,
-        protocol::codex::rollout::{Batch, CursorHints, Ending, IdHint, IdHints, Rollout},
+        protocol::codex::rollout::{After, Batch, CursorHints, Ending, IdHint, IdHints, Rollout},
     },
+    host::model::UNNAMED_CODEX_TURN,
     model::{MIN_ID_PREFIX, TerminalId},
     update::in_flight::ResumePoint,
 };
@@ -36,6 +37,32 @@ mod last_mode;
 mod muse;
 
 pub(super) use last_mode::last_mode;
+
+/// The Codex turn a run key names.
+enum CodexTurn<'a> {
+    /// The one that a message with this ID began.
+    AskedAs(&'a str),
+    /// The one asked for then, by a service that ended later, both in Unix
+    /// milliseconds.
+    AskedAt {
+        asked_ms: u64,
+        service_ended_ms: u64,
+    },
+}
+
+impl<'a> CodexTurn<'a> {
+    fn of(key: &'a str) -> Option<Self> {
+        if let Some(times) = key.strip_prefix(UNNAMED_CODEX_TURN) {
+            let (asked, service_ended) = times.split_once(':')?;
+            Some(Self::AskedAt {
+                asked_ms: asked.parse().ok()?,
+                service_ended_ms: service_ended.parse().ok()?,
+            })
+        } else {
+            key.strip_prefix("codex:").map(Self::AskedAs)
+        }
+    }
+}
 
 /// Provider history pages read for one reply before it stops with a cursor.
 const MAX_PAGES: usize = 4_096;
@@ -185,9 +212,10 @@ pub(super) fn has_prompt(
 
 pub(super) struct SavedTurn {
     pub(super) did: ResultSummary,
-    /// Whether the provider saved that it completed the turn with an answer.
-    /// Only Codex does, so a Claude turn never says so.
-    pub(super) answered: bool,
+    /// How its run ends with it, where the provider saved that. Only Codex
+    /// does, for a turn it completed with an answer, and for one it stopped if
+    /// nothing else tells whether it was asked to.
+    pub(super) ended: Option<State>,
 }
 
 /// `items`, oldest first, as the reply they make: what the agent said without
@@ -412,18 +440,10 @@ fn page(
 }
 
 fn named_agents(host: &SharedHost, handle: &str) -> Result<Vec<Agent>, String> {
-    let trimmed = handle.trim();
-    if trimmed.is_empty() || trimmed == "parent" {
+    if handle.trim() == "parent" {
         return Ok(Vec::new());
     }
-    let handle = trimmed.to_ascii_lowercase();
-    if handle.len() == 36 && uuid::Uuid::parse_str(&handle).is_ok() {
-        return Ok(Vec::new());
-    }
-    super::registry(host)?
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .agents_named(&handle)
+    super::named_agent::lookup_in_host(host, handle)
 }
 
 /// The one session `handle` names, as `cagents send` resolves a recipient:
@@ -462,7 +482,7 @@ fn resolve(
         };
     }
     let handle = handle.trim().to_ascii_lowercase();
-    let named_agent = super::resume::named_agent(named_agents, origin, &handle)?;
+    let named_agent = super::named_agent::resolve(named_agents, origin, &handle)?;
     if named_agent.is_none() && handle.len() < MIN_ID_PREFIX {
         return Err(format!(
             "Name the session by at least {MIN_ID_PREFIX} characters of its ID"
@@ -621,13 +641,11 @@ fn add_saved_consoles(
             bindings.extend(store.open_agent_bindings_with_id_prefix(&prefix)?);
         }
     }
-    if !(prefix.len() == 36 && uuid::Uuid::parse_str(&prefix).is_ok()) {
-        for agent in store.agents_named(&prefix)? {
-            if let Some(session) = &agent.session {
-                let id = session.id();
-                let lineage = store.session_lineage(id)?.unwrap_or(Lineage(id));
-                bindings.push((id, lineage));
-            }
+    for agent in super::named_agent::lookup(&store, &prefix)? {
+        if let Some(session) = &agent.session {
+            let id = session.id();
+            let lineage = store.session_lineage(id)?.unwrap_or(Lineage(id));
+            bindings.push((id, lineage));
         }
     }
     bindings.sort_unstable();
@@ -1115,7 +1133,7 @@ impl Source {
 
     /// See [`turn`].
     fn turn(&self, key: &str) -> Result<Option<SavedTurn>, String> {
-        let (text, usage, answered) = if let Some(prompt) = key.strip_prefix("claude:") {
+        let (text, usage, ended) = if let Some(prompt) = key.strip_prefix("claude:") {
             let Some(items) = self.read_claude(|history| after_prompt(history, prompt))? else {
                 return Ok(None);
             };
@@ -1124,17 +1142,19 @@ impl Source {
                 prompt,
                 &AtomicBool::new(false),
             );
-            (reply(items.iter()), usage.unwrap_or_default(), false)
-        } else if let Some(message) = key.strip_prefix("codex:") {
-            let rollout = Rollout::open(&self.path()?)?;
-            let Some(after) = rollout
-                .after_message(message)
-                .map_err(|error| error.to_string())?
-            else {
+            (reply(items.iter()), usage.unwrap_or_default(), None)
+        } else if let Some(turn) = CodexTurn::of(key) {
+            let unnamed = matches!(turn, CodexTurn::AskedAt { .. });
+            let Some(after) = self.read_codex(turn)? else {
                 return Ok(None);
             };
             let text = reply(after.items.iter());
-            (text, after.usage, after.answered)
+            let ended = if after.answered {
+                Some(State::Succeeded)
+            } else {
+                (unnamed && after.stopped).then_some(State::Cancelled)
+            };
+            (text, after.usage, ended)
         } else {
             return Ok(None);
         };
@@ -1144,7 +1164,7 @@ impl Source {
             ..Default::default()
         };
         did.bound();
-        Ok(Some(SavedTurn { did, answered }))
+        Ok(Some(SavedTurn { did, ended }))
     }
 
     /// See [`has_prompt`].
@@ -1153,14 +1173,24 @@ impl Source {
             let saved = ResumePoint::of_turn(&self.launch, prompt)
                 .and_then(|point| point.is_saved(&self.launch));
             Ok(Some(saved.unwrap_or(false)))
-        } else if let Some(message) = key.strip_prefix("codex:") {
-            Rollout::open(&self.path()?)?
-                .after_message(message)
-                .map(|after| Some(after.is_some()))
-                .map_err(|error| error.to_string())
+        } else if let Some(turn) = CodexTurn::of(key) {
+            Ok(Some(self.read_codex(turn)?.is_some()))
         } else {
             Ok(None)
         }
+    }
+
+    /// What the conversation has of `turn` after what began it.
+    fn read_codex(&self, turn: CodexTurn<'_>) -> Result<Option<After>, String> {
+        let rollout = Rollout::open(&self.path()?)?;
+        match turn {
+            CodexTurn::AskedAs(message) => rollout.after_message(message),
+            CodexTurn::AskedAt {
+                asked_ms,
+                service_ended_ms,
+            } => rollout.turn_asked_at(asked_ms, service_ended_ms),
+        }
+        .map_err(|error| error.to_string())
     }
 
     /// Reads a Claude conversation from its end, indexing more of it only
@@ -1884,6 +1914,71 @@ mod tests {
         assert_eq!(turn("codex-request:cagents-3"), None);
     }
 
+    /// An older version told Codex nothing to know a turn by later, so the run
+    /// is known by when it was asked for and when the service that asked ended.
+    #[test]
+    fn a_codex_turn_without_a_name_is_known_by_when_it_was_asked_for() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, path) = codex_source(root.path());
+        let event = |second: u32, payload: serde_json::Value| {
+            let at = format!("2026-11-06T12:00:{second:02}.000Z");
+            let row = serde_json::json!({"timestamp": at, "type": "event_msg", "payload": payload});
+            format!("{row}\n")
+        };
+        let turn = |began: u32, said: &str| {
+            let started = event(began, serde_json::json!({"type": "task_started"}));
+            started + &saved_message(said, said)
+        };
+        let completed = |at: u32, answer: &str| {
+            let payload =
+                serde_json::json!({"type": "task_complete", "last_agent_message": answer});
+            event(at, payload)
+        };
+        let aborted = |at| {
+            event(
+                at,
+                serde_json::json!({"type": "turn_aborted", "reason": "interrupted"}),
+            )
+        };
+        // Asked for at 10, by a service that ended at 20.
+        let start = "2026-11-06T12:00:00Z".parse::<jiff::Timestamp>().unwrap();
+        let start_ms = start.as_millisecond();
+        let key = format!(
+            "{UNNAMED_CODEX_TURN}{}:{}",
+            start_ms + 10_000,
+            start_ms + 20_000
+        );
+        let read = |rows: &[String]| {
+            std::fs::write(&path, rows.concat()).unwrap();
+            let turn = source.turn(&key).unwrap();
+            assert_eq!(source.has_prompt(&key), Ok(Some(turn.is_some())));
+            turn.map(|turn| (turn.did.text, turn.ended))
+        };
+        let before = turn(1, "Before.") + &completed(9, "Before.");
+        let own = turn(11, "Done.");
+        let done = |ended| Some(("Done.".to_owned(), ended));
+        assert_eq!(read(&[before.clone(), own.clone()]), done(None));
+        // It is over after the service, and Codex begins the next one alone.
+        let later = turn(23, "Later.") + &completed(24, "Later.");
+        let whole = [
+            before.clone(),
+            own.clone(),
+            completed(22, "Done."),
+            later.clone(),
+        ];
+        assert_eq!(read(&whole), done(Some(State::Succeeded)));
+        // Somebody stopped it, which nothing else says.
+        let stopped = [before.clone(), own, aborted(22), later.clone()];
+        assert_eq!(read(&stopped), done(Some(State::Cancelled)));
+        // Codex has yet to begin it, and begins it after the service ended.
+        assert_eq!(read(std::slice::from_ref(&before)), None);
+        let late = turn(21, "Done.") + &completed(22, "Done.");
+        let late = [before.clone(), late, later];
+        assert_eq!(read(&late), done(Some(State::Succeeded)));
+        // A turn that doesn't say when it began could be either.
+        assert_eq!(read(&[before, TURN.into()]), None);
+    }
+
     /// Only the provider's own record that it completed the turn with an
     /// answer says that it did, and what came later isn't part of it.
     #[test]
@@ -1925,9 +2020,9 @@ mod tests {
                 (900, 40)
             );
             assert_eq!(turn.did.usage.context_tokens, 500);
-            turn.answered
+            turn.ended
         };
-        assert!(read(&complete(Some("Done."))));
+        assert_eq!(read(&complete(Some("Done."))), Some(State::Succeeded));
         for ending in [
             String::new(),
             complete(None),
@@ -1939,7 +2034,7 @@ mod tests {
                 "error":{"message":"stream lost"}}),
             ),
         ] {
-            assert!(!read(&ending), "{ending}");
+            assert_eq!(read(&ending), None, "{ending}");
         }
     }
 
@@ -2896,6 +2991,39 @@ mod tests {
             first_session
         );
 
+        // Two open agents with the same name owned by the caller are also
+        // ambiguous rather than resolved to whichever came first.
+        let owned_dup_a = named_agent_record(
+            first_agent_id,
+            Some("reviewer"),
+            parent_a.clone(),
+            Some(first_session),
+        );
+        let owned_dup_b = named_agent_record(
+            second_agent_id,
+            Some("reviewer"),
+            parent_a.clone(),
+            Some(second_session),
+        );
+        let owned_ambiguous = resolve(
+            &listed,
+            &HashMap::new(),
+            &HashSet::new(),
+            &[owned_dup_a, owned_dup_b],
+            Some(&parent_a),
+            "reviewer",
+        )
+        .unwrap_err();
+        assert!(owned_ambiguous.contains("ambiguous"), "{owned_ambiguous}");
+        assert!(
+            owned_ambiguous.contains(first_agent_id),
+            "{owned_ambiguous}"
+        );
+        assert!(
+            owned_ambiguous.contains(second_agent_id),
+            "{owned_ambiguous}"
+        );
+
         // An agent name matching another session's ID prefix is refused.
         let colliding = named_agent_record(
             first_agent_id,
@@ -3001,6 +3129,12 @@ mod tests {
         assert!(consoles.is_empty());
         assert_eq!(listed.sessions.len(), 1);
         assert_eq!(listed.saved.get(&id), Some(&launch));
+        assert!(named_agents(&host, "parent").unwrap().is_empty());
+        assert!(
+            named_agents(&host, &agent_id.to_string())
+                .unwrap()
+                .is_empty()
+        );
         let named = named_agents(&host, "writer2").unwrap();
         let found = resolve(
             &listed,

@@ -25,6 +25,7 @@ use crate::{
             background_close::{Journal, WriteRetry},
         },
         client::process_request,
+        delivery::DeliveryQueue,
         model::AutomationWait,
     },
     model::{AgentId, LaunchRecipe},
@@ -108,6 +109,37 @@ struct Limited {
     courier: Option<Courier>,
     /// Keeps the modes somebody picked, where the daemon does.
     picks: Option<unfinished::Writer>,
+    daemon: Option<Daemon>,
+}
+
+/// What a daemon has while it runs, which must outlast the conversations it
+/// runs in helpers: its lease, and through what their runs learn how a turn
+/// ended.
+struct Daemon {
+    _notifications: crate::host::notifications::Broker,
+    _lease: crate::daemon::HostLease,
+}
+
+impl Daemon {
+    /// That of `host`, where a test runs conversations [as
+    /// installed](isolated_retained).
+    fn of(host: &SharedHost) -> Option<Self> {
+        std::env::var_os("CAGENTS_RETAINED_ACTOR_FIXTURE")?;
+        let proof = host.lock().unwrap().proof().clone();
+        let paths = crate::daemon::RuntimePaths::discover().unwrap();
+        let lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+        let notifications = crate::host::notifications::Broker::start(
+            host,
+            crate::notifications::Application::Cagents,
+        )
+        .unwrap();
+        host.services()
+            .set_notifications(Some(notifications.handle()));
+        Some(Self {
+            _notifications: notifications,
+            _lease: lease,
+        })
+    }
 }
 
 /// Whether a limit stopped the turn. The failure is on record before the turn
@@ -271,6 +303,7 @@ impl Limited {
             conversation: OnceLock::new(),
             courier,
             picks: None,
+            daemon: None,
         }
     }
 
@@ -542,6 +575,7 @@ impl Limited {
             conversation: OnceLock::new(),
             courier: None,
             picks: None,
+            daemon: None,
         };
         chat.save_pane(chat.chat.clone());
         let wait = LimitWait::new(
@@ -818,9 +852,12 @@ impl Limited {
     fn reboot_after(&mut self, boot: &str, between: impl FnOnce()) {
         self.courier = None;
         crate::host::finish_chat_shutdown(&self.host).unwrap();
+        self.daemon = None;
         between();
         let (next, _, path) = match self.chat.launch.provider {
             Provider::Codex => fixture(),
+            // So does Claude's, where a test runs it with one.
+            _ if std::env::var_os("CAGENTS_RETAINED_ACTOR_FIXTURE").is_some() => fixture(),
             _ => fixture_served("execution-fixture", boot.into()),
         };
         crate::host::model::Registry::at(&path)
@@ -828,6 +865,7 @@ impl Limited {
             .interrupt_unproven_agent_runs(now())
             .unwrap();
         next.lock().unwrap().register_client(WINDOW);
+        self.daemon = Daemon::of(&next);
         self.host = next;
         if self.picks.take().is_some() {
             self.keep_picks();
@@ -1838,6 +1876,108 @@ fn a_conversation_that_may_have_been_asked_is_left_to_the_person() {
     chat.assert_goes_on_where_it_is();
 }
 
+/// A later daemon seeing the same or an earlier stop must not overwrite
+/// `WaitPhase::Asking` back to `WaitPhase::Waiting` even when `point` does not
+/// match or is absent.
+#[test]
+fn follow_stop_preserves_asking_phase() {
+    if isolated("host::agent_execution::continuation::tests::follow_stop_preserves_asking_phase")
+        .is_some()
+    {
+        return;
+    }
+    let mut chat = Limited::waiting();
+    chat.courier = None;
+    chat.change_wait(|wait| {
+        wait.phase = WaitPhase::Asking;
+        wait.point = None;
+    });
+    let before = chat.wait().unwrap();
+    assert_eq!(before.phase, WaitPhase::Asking);
+    let turn = Turn::of(&chat.host, chat.chat.id).unwrap();
+    let fresh = Continuations::default();
+    let earlier = before.stopped_ms.saturating_sub(1);
+    fresh
+        .follow_stop(
+            &chat.host,
+            chat.chat.id,
+            Stop::new(turn, earlier),
+            None,
+            now(),
+        )
+        .unwrap();
+    let after = chat.wait().unwrap();
+    assert_eq!(after.phase, WaitPhase::Asking);
+    assert_eq!(after.stopped_ms, before.stopped_ms);
+
+    // A genuinely newer stop still replaces the wait as Waiting.
+    let later = before.stopped_ms + 1;
+    fresh
+        .follow_stop(
+            &chat.host,
+            chat.chat.id,
+            Stop::new(turn, later),
+            None,
+            now(),
+        )
+        .unwrap();
+    let replaced = chat.wait().unwrap();
+    assert_eq!(replaced.phase, WaitPhase::Waiting);
+    assert_eq!(replaced.stopped_ms, later);
+}
+
+#[test]
+fn ask_outcome_treats_already_taken_as_asked_without_reverting() {
+    let chat = TerminalId::new();
+    let lineage = Lineage(chat);
+    assert_eq!(
+        limit_wait_prompt_name(lineage, 12_345),
+        format!("limit-wait:{lineage}:12345")
+    );
+
+    let mut reverted = false;
+    let taken = ask_outcome(
+        chat,
+        Err(runtime::Rejection::Refused(runtime::ALREADY_TAKEN.into())),
+        || {
+            reverted = true;
+            Ok(())
+        },
+    );
+    assert_eq!(taken, Ok(Some(After::Asked)));
+    assert!(!reverted);
+
+    let refused = ask_outcome(
+        chat,
+        Err(runtime::Rejection::Refused("busy".into())),
+        || {
+            reverted = true;
+            Ok(())
+        },
+    );
+    assert_eq!(refused, Err("busy".into()));
+    assert!(reverted);
+
+    reverted = false;
+    let unsure = ask_outcome(
+        chat,
+        Err(runtime::Rejection::Unacknowledged("timed out".into())),
+        || {
+            reverted = true;
+            Ok(())
+        },
+    );
+    assert_eq!(unsure, Ok(Some(After::Unsure)));
+    assert!(!reverted);
+
+    let sent = ask_outcome(chat, Ok(()), || {
+        reverted = true;
+        Ok(())
+    });
+    assert_eq!(sent, Ok(None));
+    assert!(!reverted);
+}
+
 /// An account that refuses the work again just after it was back is waited for
 /// until its new reset, not asked over and over.
 #[test]
@@ -2312,24 +2452,11 @@ fn a_paused_wait_on_a_removed_account_moves_to_one_with_room() {
     assert_eq!(chat.starts(&chat.accounts.default), starts);
 }
 
-/// What a daemon has while it runs, which must outlast its conversations.
-type Daemon = (crate::host::notifications::Broker, crate::daemon::HostLease);
-
-/// A paused agent whose account was removed, and its daemon.
-fn paused_on_a_removed_account() -> (Daemon, Limited, Begin, AgentId) {
+/// A paused agent whose account was removed.
+fn paused_on_a_removed_account() -> (Limited, Begin, AgentId) {
     let (host, request, root, accounts) = Limited::installation();
     accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
-    let proof = host.lock().unwrap().proof().clone();
-    let paths = crate::daemon::RuntimePaths::discover().unwrap();
-    let lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
-    // How a helper's turn ended reaches its run through this.
-    let notifications = crate::host::notifications::Broker::start(
-        &host,
-        crate::notifications::Application::Cagents,
-    )
-    .unwrap();
-    host.services()
-        .set_notifications(Some(notifications.handle()));
+    let daemon = Daemon::of(&host);
     let run = submitted(&host, request);
     assert_eq!(run_ended(&host, run.id).state, RunState::Succeeded);
     let id = session(&host, run.agent);
@@ -2343,6 +2470,7 @@ fn paused_on_a_removed_account() -> (Daemon, Limited, Begin, AgentId) {
         conversation: OnceLock::new(),
         courier,
         picks: None,
+        daemon,
     };
     let history = chat.history(&chat.accounts.default);
     std::fs::create_dir_all(history.parent().unwrap()).unwrap();
@@ -2369,7 +2497,7 @@ fn paused_on_a_removed_account() -> (Daemon, Limited, Begin, AgentId) {
         pick: None,
         saved: true,
     };
-    ((notifications, lease), chat, begin, run.agent)
+    (chat, begin, run.agent)
 }
 
 /// A process with a helper of its own leaves that when it is paused, which
@@ -2379,7 +2507,7 @@ fn a_paused_agent_whose_account_was_removed_opens_under_another() {
     if isolated_retained() {
         return;
     }
-    let (_daemon, chat, begin, agent) = paused_on_a_removed_account();
+    let (chat, begin, agent) = paused_on_a_removed_account();
     let courier = chat.continuations();
     let source = &begin.wait.session;
     let replacement = replacement(&chat, source);
@@ -2400,7 +2528,7 @@ fn a_conversation_is_not_opened_under_an_account_that_has_begun_to_bill() {
     if isolated_retained() {
         return;
     }
-    let (_daemon, chat, mut begin, agent) = paused_on_a_removed_account();
+    let (chat, mut begin, agent) = paused_on_a_removed_account();
     // Whether what stopped it was carried on isn't what this is about.
     begin.pressed = true;
     begin.saved = false;
@@ -5286,9 +5414,11 @@ impl LimitedAgent {
         // Out only once the agent is under way there.
         accounts.keep(&accounts.default, UsageStatus::Ok, 0.9);
         prepare(&accounts, &mut request);
+        let daemon = Daemon::of(&host);
         let courier = Some(Courier::start(&host).unwrap());
         let run = submitted(&host, request);
-        assert_eq!(run_ended(&host, run.id).state, RunState::Succeeded);
+        let ended = run_ended(&host, run.id);
+        assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
         let agent = run.agent;
         let id = session(&host, agent);
         let chat = {
@@ -5307,6 +5437,7 @@ impl LimitedAgent {
             conversation: OnceLock::new(),
             courier,
             picks: None,
+            daemon,
         };
         let history = chat.history(&chat.accounts.default);
         std::fs::create_dir_all(history.parent().unwrap()).unwrap();
@@ -5622,6 +5753,8 @@ struct Loses {
     to: Goes,
     /// What Claude's file has of the prompt afterwards, given its row.
     saved: fn(String) -> String,
+    /// Whether Claude has a file of the conversation at all afterwards.
+    keeps_conversation: bool,
     /// Whether the file that came with the prompt is still there.
     keeps_file: bool,
 }
@@ -5670,7 +5803,10 @@ impl LimitedAgent {
             "message": {"role": "user", "content": "HOLD_UNTIL_INTERRUPT"},
         });
         let kept = std::fs::read_to_string(&path).unwrap() + &(loses.saved)(format!("{row}\n"));
-        std::fs::write(path, kept).unwrap();
+        std::fs::write(&path, kept).unwrap();
+        if !loses.keeps_conversation {
+            std::fs::remove_file(path).unwrap();
+        }
         // What names the conversation once its process is gone.
         self.chat.save_pane(self.chat.session(self.chat.chat.id));
         self.chat.courier = None;
@@ -5739,6 +5875,7 @@ fn goes_again(name: &str, to: Goes, saved: fn(String) -> String, keeps_file: boo
         key: "follow-up".into(),
         to,
         saved,
+        keeps_conversation: true,
         keeps_file,
     });
     let frame: serde_json::Value = serde_json::from_str(&prompt).unwrap();
@@ -5796,6 +5933,66 @@ fn a_prompt_half_written_when_the_power_went_goes_to_its_agent_again() {
     );
 }
 
+/// A young conversation can be gone altogether, as Claude Code doesn't flush
+/// its file either. It begins anew under the ID it had, says what was lost, and
+/// the agent gets its prompt there.
+fn begins_anew(to: Goes) {
+    let mut agent = LimitedAgent::new(|_, _| {});
+    let (run, prompt) = agent.asked_after(Loses {
+        key: "follow-up".into(),
+        to,
+        saved: |_| String::new(),
+        keeps_conversation: false,
+        keeps_file: true,
+    });
+    assert!(prompt.contains("HOLD_UNTIL_INTERRUPT"), "{prompt}");
+    assert!(prompt.contains(chat::CONTINUE_AFTER_CUT), "{prompt}");
+    let conversation = agent.chat.history(&agent.chat.accounts.default);
+    let conversation = conversation.file_stem().unwrap().to_str().unwrap();
+    let arguments = std::fs::read_to_string(agent.chat.root.join("claude-arguments")).unwrap();
+    assert!(
+        arguments.contains(&format!("--session-id={conversation}")),
+        "{arguments}"
+    );
+    assert!(!arguments.contains("--resume"), "{arguments}");
+    let handle = agent.chat.handle(session(&agent.chat.host, agent.agent));
+    assert_eq!(handle.confirmed_session_id().as_deref(), Some(conversation));
+    let shown = handle.snapshot(None).unwrap().items;
+    assert!(
+        shown.iter().any(|item| matches!(
+            &item.content,
+            chat::ItemContent::Delivery { summary, .. } if summary.contains("were lost")
+        )),
+        "{shown:?}"
+    );
+    agent.stops(run);
+}
+
+#[test]
+fn a_conversation_lost_with_the_power_begins_anew_with_its_prompt() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_lost_with_the_power_begins_anew_with_its_prompt").is_some() {
+        return;
+    }
+    begins_anew(Goes::Power);
+}
+
+#[test]
+fn a_conversation_lost_with_the_power_during_an_update_begins_anew_with_its_prompt() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_lost_with_the_power_during_an_update_begins_anew_with_its_prompt").is_some() {
+        return;
+    }
+    begins_anew(Goes::ProcessThenPower);
+}
+
+/// As installed, where whoever opens it waits for its name before the prompt.
+#[test]
+fn a_conversation_lost_with_the_power_begins_anew_in_a_helper_of_its_own() {
+    if isolated_retained() {
+        return;
+    }
+    begins_anew(Goes::Power);
+}
+
 /// It stays the message of whoever sent it.
 #[test]
 fn an_agents_prompt_lost_with_the_power_goes_again_under_its_name() {
@@ -5808,6 +6005,7 @@ fn an_agents_prompt_lost_with_the_power_goes_again_under_its_name() {
         key: crate::agent_execution::owner_run_key(sender, "next"),
         to: Goes::Power,
         saved: |_| String::new(),
+        keeps_conversation: true,
         keeps_file: true,
     });
     assert!(
@@ -5836,6 +6034,7 @@ fn goes_on_alone(name: &str, to: Goes, saved: fn(String) -> String) {
         key: "follow-up".into(),
         to,
         saved,
+        keeps_conversation: true,
         keeps_file: true,
     });
     assert!(prompt.contains(chat::CONTINUE_AFTER_CUT), "{prompt}");
@@ -5903,6 +6102,7 @@ impl LimitedAgent {
             conversation: OnceLock::new(),
             courier,
             picks: None,
+            daemon: None,
         };
         chat.choose_mode_unadmitted("workspaceWrite");
         let mut opens: serde_json::Value = serde_json::from_str(CODEX_FULL_ACCESS_CONFIG).unwrap();
@@ -6002,7 +6202,9 @@ fn a_codex_agent_goes_on_after_a_reboot() {
     std::fs::write(home.join("fixture-turn.json"), works.to_string()).unwrap();
     let cut = agent.submit("Build it");
     let state = |run| agent.registry(|registry| registry.agent_run(run).unwrap().state);
-    eventually("the turn beginning", || state(cut) == RunState::Running);
+    eventually("the turn beginning", || {
+        state(cut) == RunState::Running && agent.codex_turns() == 3
+    });
     let waits = agent.submit("Then test it");
     assert_eq!(state(waits), RunState::Accepted);
     std::fs::write(home.join("fixture-turn.json"), answers).unwrap();
@@ -6158,7 +6360,7 @@ fn a_mode_picked_during_a_long_turn_stays_picked() {
     assert!(shown.is_some_and(|mode| mode != "bypassPermissions"));
     assert!(handle.turn_state().running);
     let chats = host.services().unfinished().unwrap();
-    chats.pick_mode(&conversation_of(&session), "bypassPermissions");
+    chats.pick_mode(session.id, &conversation_of(&session), "bypassPermissions");
     for _ in 0..3 {
         see_picked_modes(host);
     }
@@ -6309,9 +6511,8 @@ fn codex_finished() -> String {
     codex_event(serde_json::json!({"type": "task_complete", "last_agent_message": "Done."}))
 }
 
-/// A Codex agent's run that was cut off after it said "Done.", and the file
-/// its conversation is saved in, which doesn't have the turn's end yet.
-fn cut_off_codex_run() -> (SharedHost, chat::Session, RunId, PathBuf) {
+/// A Codex agent and its run under way, whose turn its provider knows by `key`.
+fn codex_run(key: &str) -> (SharedHost, chat::Session, RunId) {
     let (host, mut request, path) = fixture();
     host.lock().unwrap().register_client(WINDOW);
     let Destination::New(spec) = &mut request.destination else {
@@ -6335,32 +6536,45 @@ fn cut_off_codex_run() -> (SharedHost, chat::Session, RunId, PathBuf) {
         let bound = HostedSession::Chat(session.clone());
         registry.bind_agent(accepted.agent.id, None, bound)?;
         let started = Update::Started {
-            provider_key: "codex:run".into(),
+            provider_key: key.into(),
         };
         let run = accepted.run;
         registry.update_agent_run(run.id, run.revision, started, now())?;
         Ok(run.id)
     })
     .unwrap();
-    cut_off_at_exit(&host);
+    (host, session, run)
+}
 
+/// Has Codex save the conversation of `session` as `rows`. Returns the file.
+fn save_rollout(session: &chat::Session, rows: &[String]) -> PathBuf {
     let home = Provider::Codex.session_root(&session.launch.recipe);
     let day = home.unwrap().join("sessions/2026/11/06");
     std::fs::create_dir_all(&day).unwrap();
-    let said = serde_json::json!({"type": "response_item", "payload": {
-        "type": "message", "id": "a", "role": "assistant",
-        "content": [{"type": "output_text", "text": "Done."}],
-    }});
-    let saved = [
-        codex_event(serde_json::json!({"type": "task_started"})),
-        codex_event(serde_json::json!({"type": "item_completed", "item": {
-            "type": "UserMessage", "id": "item", "client_id": "run", "content": [],
-        }})),
-        format!("{said}\n"),
-    ]
-    .concat();
+    let conversation = session.launch.session_id.as_ref().unwrap();
     let rollout = day.join(format!("rollout-2026-11-06T12-00-00-{conversation}.jsonl"));
-    std::fs::write(&rollout, saved).unwrap();
+    std::fs::write(&rollout, rows.concat()).unwrap();
+    rollout
+}
+
+fn codex_says(text: &str) -> String {
+    let said = serde_json::json!({"type": "response_item", "payload": {
+        "type": "message", "id": text, "role": "assistant",
+        "content": [{"type": "output_text", "text": text}],
+    }});
+    format!("{said}\n")
+}
+
+/// A Codex agent's run that was cut off after it said "Done.", and the file
+/// its conversation is saved in, which doesn't have the turn's end yet.
+fn cut_off_codex_run() -> (SharedHost, chat::Session, RunId, PathBuf) {
+    let (host, session, run) = codex_run("codex:run");
+    cut_off_at_exit(&host);
+    let asked = codex_event(serde_json::json!({"type": "item_completed", "item": {
+        "type": "UserMessage", "id": "item", "client_id": "run", "content": [],
+    }}));
+    let started = codex_event(serde_json::json!({"type": "task_started"}));
+    let rollout = save_rollout(&session, &[started, asked, codex_says("Done.")]);
     (host, session, run, rollout)
 }
 
@@ -6414,6 +6628,146 @@ fn a_codex_run_that_finishes_after_a_person_took_over_keeps_its_answer() {
     let ended = with_registry(&host, |registry| registry.agent_run(run)).unwrap();
     assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
     assert_eq!(ended.result.text, "Done.");
+}
+
+/// Version 0.2.19 told Codex nothing to know a turn by, and is killed while its
+/// agent works. How Codex ends that turn without it, `ending`, ends the run,
+/// not the turn before it or one that Codex began by itself since.
+#[cfg(target_os = "linux")]
+fn codex_run_through_an_update(ending: serde_json::Value) -> Run {
+    let (host, session, run) = codex_run("codex-request:cagents-10");
+    let event = |at_ms: u64, payload: serde_json::Value| {
+        let at = crate::moment::timestamp_ms(at_ms).unwrap().to_string();
+        let row = serde_json::json!({"timestamp": at, "type": "event_msg", "payload": payload});
+        format!("{row}\n")
+    };
+    let started = |at_ms| event(at_ms, serde_json::json!({"type": "task_started"}));
+    let finished = |at_ms, answer: &str| {
+        let payload = serde_json::json!({"type": "task_complete", "last_agent_message": answer});
+        event(at_ms, payload)
+    };
+    let asked_ms = with_registry(&host, |registry| registry.agent_run(run))
+        .unwrap()
+        .started_ms
+        .unwrap();
+    let ended_ms = asked_ms + 2;
+    let saved = [
+        started(asked_ms - 9_000),
+        codex_says("Before."),
+        finished(asked_ms - 1_000, "Before."),
+        started(asked_ms + 1),
+        codex_says("Done."),
+    ];
+    let rollout = save_rollout(&session, &saved);
+
+    let mut noted = crate::update::Hosted::default();
+    noted.ended_ms = ended_ms;
+    noted.stayed.push(crate::update::StayedChat {
+        chat: session.id,
+        permission_mode: None,
+    });
+    let root = PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
+    let next = replaced(&host, &root, None, &noted);
+    let read = || with_registry(&next, |registry| registry.agent_run(run)).unwrap();
+    assert_eq!(read().state, RunState::Accepted);
+
+    let since = [
+        event(ended_ms + 1, ending),
+        started(ended_ms + 2),
+        codex_says("Later."),
+        finished(ended_ms + 3, "Later."),
+    ];
+    append(&rollout, &since.concat());
+    super::super::start_queued(&next, |_| false).unwrap();
+    read()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_codex_run_that_works_on_through_an_update_has_its_answer() {
+    if isolated("host::agent_execution::continuation::tests::a_codex_run_that_works_on_through_an_update_has_its_answer").is_some() {
+        return;
+    }
+    let ending = serde_json::json!({"type": "task_complete", "last_agent_message": "Done."});
+    let ended = codex_run_through_an_update(ending);
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    assert_eq!(ended.result.text, "Done.");
+}
+
+/// Somebody had asked it to stop just before the update, which only Codex knows.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_codex_run_stopped_as_an_update_began_does_not_go_on() {
+    if isolated("host::agent_execution::continuation::tests::a_codex_run_stopped_as_an_update_began_does_not_go_on").is_some() {
+        return;
+    }
+    let ending = serde_json::json!({"type": "turn_aborted", "reason": "interrupted"});
+    let ended = codex_run_through_an_update(ending);
+    assert_eq!(ended.state, RunState::Cancelled, "{ended:?}");
+    assert_eq!(ended.result.text, "Done.");
+}
+
+/// When a cut-off Codex run's rollout cannot be read, settling returns an error
+/// without marking the turn counted so the run retries and finishes with its
+/// saved answer once the rollout is readable instead of repeating the turn.
+#[test]
+fn codex_rollout_read_error_retries_cut_turn() {
+    if isolated(
+        "host::agent_execution::continuation::tests::codex_rollout_read_error_retries_cut_turn",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, session, run, rollout) = cut_off_codex_run();
+    append(&rollout, &codex_finished());
+    let away = rollout.with_extension("away");
+    std::fs::rename(&rollout, &away).unwrap();
+
+    let registry = registry(&host).unwrap();
+    let settled =
+        super::super::settle_cut_turn(&host, &registry, run, &session, super::super::CutTurn::Over);
+    assert!(settled.is_err(), "{settled:?}");
+    let uncounted = registry.lock().unwrap().uncounted_cut_turn(run).unwrap();
+    assert_eq!(uncounted.as_deref(), Some("codex:run"));
+
+    let accepted = {
+        let store = registry.lock().unwrap();
+        let run = store.agent_run(run).unwrap();
+        Accepted {
+            agent: store.agent(run.agent).unwrap(),
+            run,
+            created: true,
+        }
+    };
+    let before = now();
+    let started = super::super::start(&host, &accepted).unwrap();
+    assert_eq!(started, Start::Queued { behind: None });
+    let execution = host.execution();
+    assert!(execution.reopening_waits(accepted.agent.id, run, before));
+    {
+        let store = registry.lock().unwrap();
+        assert!(store.agent_run_is_queued(run).unwrap());
+        assert_eq!(
+            store.uncounted_cut_turn(run).unwrap().as_deref(),
+            Some("codex:run")
+        );
+        assert_eq!(store.agent_run(run).unwrap().state, RunState::Accepted);
+    }
+
+    // Once the rollout is readable again, the next retry finishes with its
+    // saved answer without reopening Codex or sending a duplicate prompt.
+    std::fs::rename(&away, &rollout).unwrap();
+    host.execution().reopening_ended(accepted.agent.id);
+    let retried = super::super::start(&host, &accepted).unwrap();
+    assert_eq!(retried, Start::Sent { resumed: false });
+    let ended = registry.lock().unwrap().agent_run(run).unwrap();
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    assert_eq!(ended.result.text, "Done.");
+    assert_eq!(
+        registry.lock().unwrap().uncounted_cut_turn(run).unwrap(),
+        None
+    );
 }
 
 /// Whatever a person chose about the update that was interrupted, nothing goes
@@ -9663,6 +10017,35 @@ fn a_mode_still_on_its_way_at_an_update_is_kept_once_it_arrives() {
     assert_eq!(chat.mode_kept(&conversation).as_deref(), Some("plan"));
 }
 
+/// Its process ends with this daemon, and the next one opens it again.
+#[test]
+fn a_mode_changed_just_before_an_update_is_kept() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_mode_changed_just_before_an_update_is_kept",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let mut chat = Limited::worked_as(&FULL_ACCESS);
+    chat.courier = None;
+    let id = chat.chat.id;
+    let conversation = chat.named(id);
+    chat.choose_mode(id, "plan");
+    eventually("the chosen mode being kept", || {
+        last_look(&chat.host, id);
+        chat.mode_kept(&conversation).as_deref() == Some("plan")
+    });
+    chat.takes_mode_unseen("acceptEdits");
+    assert_eq!(chat.mode_kept(&conversation).as_deref(), Some("plan"));
+    let gone = parting::let_go(&chat.host);
+    assert!(matches!(gone, crate::supervisor::LetGo::Done(..)));
+    assert_eq!(
+        chat.mode_kept(&conversation).as_deref(),
+        Some("acceptEdits")
+    );
+}
+
 /// Its provider can start in another mode than its launch names, which nobody
 /// chose.
 #[test]
@@ -9686,10 +10069,15 @@ impl Limited {
     fn opened_after(&mut self, session: &chat::Session, boot: &str, mode: &str) -> String {
         self.left_in(session, boot, mode);
         let opened = resume::reopen(&self.host, session, resume::Basis::Boot).unwrap();
-        let handle = self.handle(opened.session.id);
+        self.goes_on_in(opened.session.id)
+    }
+
+    /// The mode `opened` has once it takes a message.
+    fn goes_on_in(&self, opened: TerminalId) -> String {
+        let handle = self.handle(opened);
         eventually("it having the mode it is to have", || {
             self.scan();
-            handle.takes_courier() && !awaits_mode(&self.host, opened.session.id)
+            handle.takes_courier() && !awaits_mode(&self.host, opened)
         });
         handle.permission_mode().unwrap()
     }
@@ -9699,6 +10087,12 @@ impl Limited {
         let conversation = session.launch.session_id.clone().unwrap();
         self.reboot_into(boot);
         owed_modes::owe(&self.host, &conversation, None).unwrap();
+        self.records(session, mode);
+    }
+
+    /// Claude has recorded that the last message was sent in `mode`.
+    fn records(&self, session: &chat::Session, mode: &str) {
+        let conversation = session.launch.session_id.as_ref().unwrap();
         let sent = serde_json::json!({
             "type": "user", "sessionId": conversation, "permissionMode": mode,
             "timestamp": "2026-11-01T00:00:00.000Z", "uuid": uuid::Uuid::new_v4().to_string(),
@@ -9722,6 +10116,219 @@ impl Limited {
     fn is_from_before(&self, session: &chat::Session) -> bool {
         with_registry(&self.host, |registry| registry.has_earlier_mode(session.id)).unwrap()
     }
+}
+
+#[cfg(target_os = "linux")]
+impl Limited {
+    /// What an update notes of the chat before it kills the daemon.
+    fn noted(&self, at_work: bool) -> crate::update::Hosted {
+        let id = self.chat.id;
+        let snapshot = self.handle(id).snapshot(None).unwrap();
+        let mut hosted = crate::update::Hosted::default();
+        hosted.note(
+            at_work.then(|| "Limited".into()),
+            &self.session(id),
+            &snapshot,
+        );
+        hosted
+    }
+
+    /// An update kills the daemon, and the chat's provider ends with it; see
+    /// [`replaced`].
+    fn replaced_at_once(&mut self, noted: &crate::update::Hosted) {
+        self.save_pane(self.session(self.chat.id));
+        self.host = replaced(&self.host, &self.root, self.courier.take(), noted);
+    }
+
+    /// Opens the conversation of `session` again. Its last message was sent in
+    /// the mode `sent`, as Claude recorded it. Returns the mode it goes on in.
+    fn opened_again(&mut self, session: &chat::Session, sent: &str) -> String {
+        self.records(session, sent);
+        self.courier = Some(Courier::start(&self.host).unwrap());
+        self.scan();
+        assert!(self.running().is_empty(), "nothing opens a chat at rest");
+        assert_eq!(self.prompts().len(), 1, "nothing is sent to a chat at rest");
+        let opened = resume::reopen(&self.host, session, resume::Basis::Boot).unwrap();
+        self.goes_on_in(opened.session.id)
+    }
+}
+
+/// An update kills the daemon `host`, as version 0.2.19 was. The next one is
+/// given what was `noted`. Nothing looks for work there until a courier starts.
+#[cfg(target_os = "linux")]
+fn replaced(
+    host: &SharedHost,
+    root: &Path,
+    courier: Option<Courier>,
+    noted: &crate::update::Hosted,
+) -> SharedHost {
+    use crate::host::model::Registry;
+    let note = root.join("hosted.json");
+    std::fs::write(&note, serde_json::to_vec(noted).unwrap()).unwrap();
+
+    // A killed daemon writes nothing more to its store, unlike this one.
+    let store = root.join("registry.sqlite3");
+    let left = root.join("left.sqlite3");
+    rusqlite::Connection::open(&store)
+        .unwrap()
+        .execute("VACUUM INTO ?1", [left.to_str().unwrap()])
+        .unwrap();
+    drop(courier);
+    crate::host::finish_chat_shutdown(host).unwrap();
+    for file in ["registry.sqlite3-wal", "registry.sqlite3-shm"] {
+        let _ = std::fs::remove_file(root.join(file));
+    }
+    std::fs::rename(&left, &store).unwrap();
+    Registry::downgrade_at(&store, 65).unwrap();
+
+    let (next, ..) = fixture_served("execution-fixture", "a-later-boot".into());
+    crate::host::update_recovery::continue_ended(&next, &note).unwrap();
+    Registry::at(&store)
+        .unwrap()
+        .interrupt_unproven_agent_runs(now())
+        .unwrap();
+    next.lock().unwrap().register_client(WINDOW);
+    next
+}
+
+/// The update notes the mode each chat had, also at rest.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_chat_at_rest_that_an_update_ended_keeps_the_mode_it_had() {
+    if isolated("host::agent_execution::continuation::tests::a_chat_at_rest_that_an_update_ended_keeps_the_mode_it_had").is_some() {
+        return;
+    }
+    let mut chat = Limited::worked_as(&FULL_ACCESS);
+    chat.choose_mode(chat.chat.id, "plan");
+    let session = chat.session(chat.chat.id);
+    let conversation = chat.named(chat.chat.id);
+    chat.replaced_at_once(&chat.noted(false));
+
+    let modes = chat.host.services().owed_modes();
+    assert_eq!(modes.get(&conversation).as_deref(), Some("plan"));
+    assert_eq!(chat.mode_kept(&conversation).as_deref(), Some("plan"));
+    assert!(!chat.is_from_before(&session));
+    assert_eq!(chat.opened_again(&session, "bypassPermissions"), "plan");
+    let mail = chat.mail();
+    chat.assert_given(&mail);
+}
+
+/// Also one that allows more than the launch.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_chat_at_rest_that_an_update_ended_keeps_a_wider_mode_it_was_given() {
+    if isolated("host::agent_execution::continuation::tests::a_chat_at_rest_that_an_update_ended_keeps_a_wider_mode_it_was_given").is_some() {
+        return;
+    }
+    let mut chat = Limited::worked_as(&["--permission-mode", "plan"]);
+    chat.choose_mode(chat.chat.id, "acceptEdits");
+    let session = chat.session(chat.chat.id);
+    let conversation = chat.named(chat.chat.id);
+    chat.replaced_at_once(&chat.noted(false));
+
+    assert_eq!(
+        chat.mode_kept(&conversation).as_deref(),
+        Some("acceptEdits")
+    );
+    assert_eq!(chat.opened_again(&session, "plan"), "acceptEdits");
+    let mail = chat.mail();
+    chat.assert_given(&mail);
+}
+
+/// It opens in that one by itself. An older one that its provider's record
+/// names doesn't count.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_chat_that_an_update_ended_in_the_mode_it_was_launched_in_opens_in_that() {
+    if isolated("host::agent_execution::continuation::tests::a_chat_that_an_update_ended_in_the_mode_it_was_launched_in_opens_in_that").is_some() {
+        return;
+    }
+    let mut chat = Limited::worked_as(&["--permission-mode", "acceptEdits"]);
+    let session = chat.session(chat.chat.id);
+    let conversation = chat.named(chat.chat.id);
+    chat.replaced_at_once(&chat.noted(false));
+
+    assert_eq!(chat.mode_kept(&conversation), None);
+    assert!(!chat.is_from_before(&session));
+    assert_eq!(chat.opened_again(&session, "plan"), "acceptEdits");
+}
+
+/// Its run goes on by itself once a courier looks, and has the mode before it
+/// is sent anything. Without the note of its chat, as after an update that
+/// stopped the run itself, that is the one saved for the agent.
+#[cfg(target_os = "linux")]
+fn an_agent_at_work_that_an_update_ended_goes_on_in_the_mode_it_had(
+    launched: &str,
+    chosen: &str,
+    change: impl FnOnce(&mut crate::update::Hosted),
+    owed: Option<&str>,
+) {
+    let mut agent = LimitedAgent::new(|_, request| {
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.permission_mode = Some(launched.into());
+    });
+    let accounts = &agent.chat.accounts;
+    accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
+    agent.chat.choose_mode_unadmitted(chosen);
+    let run = agent.at_work();
+    agent.name_conversation();
+    let conversation = agent.chat.named(agent.chat.chat.id);
+    let mut noted = agent.chat.noted(true);
+    change(&mut noted);
+    agent.chat.replaced_at_once(&noted);
+
+    let modes = agent.chat.host.services().owed_modes();
+    assert_eq!(modes.get(&conversation).as_deref(), owed);
+    agent.chat.courier = Some(Courier::start(&agent.chat.host).unwrap());
+    let ended = run_ended(&agent.chat.host, run);
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    assert_eq!(agent.chat.prompts().len(), 3);
+    let opened = session(&agent.chat.host, agent.agent);
+    assert_eq!(agent.chat.goes_on_in(opened), chosen);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_agent_at_work_that_an_update_ended_keeps_the_mode_noted_of_its_chat() {
+    if isolated("host::agent_execution::continuation::tests::an_agent_at_work_that_an_update_ended_keeps_the_mode_noted_of_its_chat").is_some() {
+        return;
+    }
+    an_agent_at_work_that_an_update_ended_goes_on_in_the_mode_it_had(
+        "acceptEdits",
+        "plan",
+        |_| (),
+        Some("plan"),
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_agent_whose_run_goes_on_after_an_update_keeps_the_mode_saved_for_it() {
+    if isolated("host::agent_execution::continuation::tests::an_agent_whose_run_goes_on_after_an_update_keeps_the_mode_saved_for_it").is_some() {
+        return;
+    }
+    an_agent_at_work_that_an_update_ended_goes_on_in_the_mode_it_had(
+        "acceptEdits",
+        "plan",
+        |noted| noted.modes.clear(),
+        None,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_agent_whose_run_goes_on_after_an_update_keeps_a_wider_mode_saved_for_it() {
+    if isolated("host::agent_execution::continuation::tests::an_agent_whose_run_goes_on_after_an_update_keeps_a_wider_mode_saved_for_it").is_some() {
+        return;
+    }
+    an_agent_at_work_that_an_update_ended_goes_on_in_the_mode_it_had(
+        "plan",
+        "acceptEdits",
+        |noted| noted.modes.clear(),
+        None,
+    );
 }
 
 /// Its provider's own record tells which mode a chat had under a version that
@@ -10008,6 +10615,49 @@ fn a_mode_only_the_record_names_outlasts_a_process_that_starts_slowly() {
     assert_eq!(handle.permission_mode().as_deref(), Some("plan"));
 }
 
+/// Its client hears that it wasn't sent, before this daemon goes. A run waits on
+/// as it did, since the next daemon takes that up by itself.
+#[test]
+fn a_message_to_a_chat_that_starts_is_answered_before_the_next_daemon() {
+    if isolated("host::agent_execution::continuation::tests::a_message_to_a_chat_that_starts_is_answered_before_the_next_daemon").is_some() {
+        return;
+    }
+    let mut chat = Limited::worked_as(&FULL_ACCESS);
+    let session = chat.session(chat.chat.id);
+    let conversation = session.launch.session_id.clone().unwrap();
+    chat.left_in(&session, "another-boot", "plan");
+    owed_modes::owe(&chat.host, &conversation, Some("plan")).unwrap();
+    std::fs::write(chat.root.join("hold-initialize"), "").unwrap();
+    // What it returns keeps the chat reserved for as long as it is held.
+    let id = resume::reopen(&chat.host, &session, resume::Basis::Boot)
+        .unwrap()
+        .session
+        .id;
+    let handle = chat.handle(id);
+    assert!(owed_mode(&chat.host, id, &handle).is_some());
+    chat.courier = None;
+    let queue = Arc::new(DeliveryQueue::new(1, 8));
+    let request = parting::carry_out(queue.take().unwrap());
+    let sent = |patience| {
+        let begun = Instant::now();
+        let until = begun + patience;
+        let refused = restored(&chat.host, id, &handle, until, until, false);
+        assert_eq!(refused.map_err(String::from), Err(STILL_STARTING.into()));
+        begun.elapsed()
+    };
+    assert!(sent(2 * POLL) >= 2 * POLL, "it waits while there is time");
+
+    let closed = Instant::now();
+    assert!(chat.host.control_gate().close(closed, closed, || false));
+    started(&chat.host, id);
+    assert!(sent(STARTING) < STARTING);
+    assert!(closed.elapsed() < STARTING, "both answer at once");
+    drop(request);
+    assert!(sent(2 * POLL) >= 2 * POLL, "a run isn't given back");
+    assert!(!handle.is_ready());
+    chat.arrive();
+}
+
 /// The person's choice counts from when they make it, also where it allows more
 /// than what only the record names.
 #[test]
@@ -10186,7 +10836,7 @@ fn a_request_is_turned_down_while_a_mode_is_owed() {
     let chat = Limited::worked();
     let id = chat.chat.id;
     let handle = chat.handle(id);
-    chat.prompt(id, "ASK_PERMISSION");
+    chat.prompt(id, "ASK_PLAN");
     eventually("the request", || !handle.requests().is_empty());
     let request_id = handle.requests()[0].id.clone();
     let _refusal = refuse_modes(&chat.accounts.default);
@@ -10207,9 +10857,56 @@ fn a_request_is_turned_down_while_a_mode_is_owed() {
         let error = answer(wider).unwrap_err();
         assert!(error.message.contains(&not_in_plan()), "{wider}: {error:?}");
     }
+    // As from `cagents agent answer`, by a person or an agent that may.
+    let command = Control::Answer {
+        request_id: request_id.clone(),
+        action: "approve:acceptEdits".into(),
+        answers: Vec::new(),
+    };
+    let named = AgentId::from_uuid(id.as_uuid());
+    let error =
+        super::super::control(&chat.host, &Authority::default(), named, command).unwrap_err();
+    assert!(error.contains(&not_in_plan()), "{error}");
     answer("deny").unwrap();
     eventually("the answer arriving", || {
         std::fs::read_to_string(chat.root.join("decisions")).is_ok_and(|said| said == "deny\n")
+    });
+}
+
+/// An answer from `cagents agent answer` that lasts past its request waits for
+/// the mode chosen last, as the person's does. One for the request alone doesn't.
+#[test]
+fn an_answer_that_lasts_waits_for_the_owed_mode_whoever_gives_it() {
+    if isolated(
+        "host::agent_execution::continuation::tests::an_answer_that_lasts_waits_for_the_owed_mode_whoever_gives_it",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::worked();
+    let id = chat.chat.id;
+    let handle = chat.handle(id);
+    chat.prompt(id, "ASK_LASTING");
+    eventually("the request", || !handle.requests().is_empty());
+    let request_id = handle.requests()[0].id.clone();
+    let _refusal = refuse_modes(&chat.accounts.default);
+    let conversation = place(&chat.host, id).unwrap().name;
+    owed_modes::owe(&chat.host, &conversation, Some("plan")).unwrap();
+    let answer = |action: &str| {
+        let command = Control::Answer {
+            request_id: request_id.clone(),
+            action: action.into(),
+            answers: Vec::new(),
+        };
+        let named = AgentId::from_uuid(id.as_uuid());
+        super::super::control(&chat.host, &Authority::default(), named, command).map(drop)
+    };
+    let error = answer("allow_session").unwrap_err();
+    assert!(error.contains(&not_in_plan()), "{error}");
+    answer("allow").unwrap();
+    eventually("the answer arriving", || {
+        std::fs::read_to_string(chat.root.join("decisions")).is_ok_and(|said| said == "allow\n")
     });
 }
 
@@ -10325,7 +11022,13 @@ fn an_owed_mode_never_undoes_a_newer_narrower_one() {
     assert_eq!(handle.permission_mode().as_deref(), Some("manual"));
     let conversation = place(&chat.host, successor).unwrap().name;
     let modes = chat.host.services().owed_modes();
-    // It allows more, so the chat may go on there without it.
+    // It allows more, so the chat may go on there without it. The look after that
+    // notes which mode it has, so that another one counts as chosen there.
+    eventually("the chat going on without it", || {
+        chat.scan();
+        owed_mode(&chat.host, successor, &handle).is_none()
+    });
+    assert_eq!(owed_mode(&chat.host, successor, &handle), None);
     assert_eq!(modes.kept(&conversation).as_deref(), Some("acceptEdits"));
     {
         // Nothing gives it the older one meanwhile.
@@ -11334,6 +12037,14 @@ fn a_fork_gets_its_mode_before_its_goal_goes_on() {
         goes_on_with_less(&chat.host, &place, &handle).as_deref(),
         Some(chat::failure::FORK_WITH_LESS)
     );
+    // Codex takes no other mode while a turn of the goal runs.
+    eventually("the goal being done", || {
+        handle.snapshot(None).is_some_and(|shown| {
+            shown.items.iter().any(|item| {
+                matches!(&item.content, chat::ItemContent::Text { text, .. } if text == "Goal done.")
+            })
+        })
+    });
     chat.choose_mode(id, "workspaceWrite");
     assert_eq!(goes_on_with_less(&chat.host, &place, &handle), None);
 }
@@ -11513,6 +12224,31 @@ fn a_chat_started_in_full_access_has_it_again_after_an_account_that_refuses_it()
     assert_eq!(chat.mode(last).as_deref(), Some("yolo"));
 }
 
+/// Codex confirms the thread before it answers to the mode, so its refusal can
+/// come once the chat is open there.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_account_that_refuses_full_access_late_does_not_take_the_chat_over() {
+    if isolated("host::agent_execution::continuation::tests::an_account_that_refuses_full_access_late_does_not_take_the_chat_over").is_some() {
+        return;
+    }
+    let chat = Limited::codex_launched(&[], CODEX_FULL_ACCESS_CONFIG);
+    let refuses = chat.accounts.other.resolved_home().unwrap();
+    std::fs::write(refuses.join("fixture-mode-updates"), "refused late").unwrap();
+    ignore_resumes(&refuses);
+    let id = chat.chat.id;
+    let handle = chat.handle(id);
+    eventually("Codex becoming ready", || handle.is_ready());
+    chat.prompt(id, "Hello");
+    eventually("the turn ending", || {
+        handle.finished_at().is_some() && handle.is_idle()
+    });
+    let refused = chat.switch_to(id, &chat.accounts.other).unwrap_err();
+    let why = &refused.message;
+    assert!(why.contains("refuses this permission mode"), "{refused:?}");
+}
+
+#[cfg(target_os = "linux")]
 impl Limited {
     /// How often the chat says that it lost its permission mode.
     fn says_mode_lost(&self, chat: TerminalId) -> usize {
