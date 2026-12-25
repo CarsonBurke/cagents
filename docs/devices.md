@@ -385,8 +385,9 @@ Choose a device from the bottom-right device menu to switch the current window.
 The replacement connects successfully before the current client closes; daemon
 jobs continue. Save or discard editor changes and automation drafts before
 switching. If you have unsaved work when the connection finishes, the device
-opens in a separate window. Save your work and select **Finish switching** in
-the original window, or choose **Keep both windows**. Each device row also has
+opens in a separate window, which says that the original one is still open and
+why, with **Show it** to go there. Save your work and select **Finish switching**
+in the original window, or choose **Keep both windows**. Each device row also has
 an open-in-a-new-window button for opening a device alongside your current window.
 
 Choosing a device for a new chat keeps both windows open. Choosing again from
