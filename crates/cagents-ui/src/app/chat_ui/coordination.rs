@@ -4035,7 +4035,13 @@ impl Runtime {
             let body = if reported.document.is_none() && !reported.placeholder {
                 design::caption("Loading report…").into()
             } else {
-                prose::view(reported, settings, self.target, self.find.as_deref())
+                prose::view_on(
+                    reported,
+                    settings,
+                    self.target,
+                    self.find.as_deref(),
+                    design::sunken,
+                )
             };
             let report_part = step.part(REPORT_PART);
             return Some(self.captioned_block(
@@ -4086,8 +4092,14 @@ impl Runtime {
         settings: markdown::Settings,
         surface: fn(&cosmic::Theme) -> iced::Color,
     ) -> Element<'static, Message> {
-        let body =
-            prose::content_view(cached, content, settings, self.target, self.find.as_deref());
+        let body = prose::content_view(
+            cached,
+            content,
+            settings,
+            self.target,
+            self.find.as_deref(),
+            surface,
+        );
         self.folded(item, part, body, unfold, surface)
     }
 

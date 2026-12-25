@@ -31,6 +31,8 @@ pub(super) struct OverflowFade<'a, Message> {
     pub(super) fill: Box<dyn Fn(&Theme) -> Color + 'a>,
     /// Whether the content is a list whose headers pin to its leading edge.
     pub(super) headers: bool,
+    /// Trailing-edge scrollbar gutter left unfaded along the cross axis.
+    pub(super) rail: f32,
 }
 
 /// How far the fade reaches at the start and the end of the strip.
@@ -339,9 +341,13 @@ impl<Message> Widget<Message, Theme, Renderer> for OverflowFade<'_, Message> {
         let color = (self.fill)(theme);
         renderer.with_layer(clip, |renderer| match self.axis {
             Axis::Horizontal => {
+                // Leave any visible horizontal scrollbar rail unfaded along the
+                // bottom edge, matching vertical scrollables on the right.
+                let height = (bounds.height - self.rail).max(0.0);
                 if state.start > 0.0 {
                     let fade = Rectangle {
                         width: state.start.min(bounds.width),
+                        height,
                         ..bounds
                     };
                     fill_overflow_fade(renderer, fade, Edge::Left, color);
@@ -351,6 +357,7 @@ impl<Message> Widget<Message, Theme, Renderer> for OverflowFade<'_, Message> {
                     let fade = Rectangle {
                         x: bounds.x + bounds.width - width,
                         width,
+                        height,
                         ..bounds
                     };
                     fill_overflow_fade(renderer, fade, Edge::Right, color);
@@ -360,7 +367,7 @@ impl<Message> Widget<Message, Theme, Renderer> for OverflowFade<'_, Message> {
                 // The scrollbar's rail keeps full strength: the thumb is the
                 // position indicator, and every vertical scrollable keeps its
                 // content out of the rail.
-                let width = (bounds.width - crate::design::SCROLLBAR_GUTTER).max(0.0);
+                let width = (bounds.width - self.rail).max(0.0);
                 if state.start > 0.0 {
                     let fade = Rectangle {
                         width,

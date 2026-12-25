@@ -53,10 +53,22 @@ pub(super) fn view(
     target: Target,
     find: Option<&str>,
 ) -> Element<'static, Message> {
+    view_on(cached, settings, target, find, design::base)
+}
+
+/// As [`view`], over a card or container surface whose background is `surface`
+/// so overflowing table fades blend cleanly into it.
+pub(super) fn view_on(
+    cached: &CachedItem,
+    settings: markdown::Settings,
+    target: Target,
+    find: Option<&str>,
+    surface: fn(&cosmic::Theme) -> iced::Color,
+) -> Element<'static, Message> {
     if cached.placeholder {
         return widget::text::caption("Loading message…").into();
     }
-    renderer(cached, target, find).items(cached.markdown.iter(), settings)
+    renderer(cached, target, find, surface).items(cached.markdown.iter(), settings)
 }
 
 /// The path an item's own Markdown is drawn from, which its logical
@@ -64,7 +76,12 @@ pub(super) fn view(
 pub(super) const ROOT: [u32; 1] = [0];
 
 /// What draws `cached`'s own Markdown, from its root.
-fn renderer(cached: &CachedItem, target: Target, find: Option<&str>) -> Renderer {
+fn renderer(
+    cached: &CachedItem,
+    target: Target,
+    find: Option<&str>,
+    surface: fn(&cosmic::Theme) -> iced::Color,
+) -> Renderer {
     Renderer {
         document: cached.document.clone().expect("prepared prose document"),
         root_path: ROOT.len(),
@@ -87,6 +104,7 @@ fn renderer(cached: &CachedItem, target: Target, find: Option<&str>) -> Renderer
         path: ROOT.to_vec(),
         dark: cosmic::theme::is_dark(),
         find: find.map(|_| find_navigation::render_revision(target)),
+        surface,
     }
 }
 
@@ -99,6 +117,7 @@ pub(super) fn content_view(
     settings: markdown::Settings,
     target: Target,
     find: Option<&str>,
+    surface: fn(&cosmic::Theme) -> iced::Color,
 ) -> Element<'static, Message> {
     Renderer {
         document: cached
@@ -138,6 +157,7 @@ pub(super) fn content_view(
         ],
         dark: cosmic::theme::is_dark(),
         find: find.map(|_| find_navigation::render_revision(target)),
+        surface,
     }
     .items(content.iter(), settings)
 }
@@ -178,6 +198,7 @@ fn renderer_for_test(cached: &CachedItem, items: &[markdown::Item], target: Targ
         path: vec![0],
         dark: true,
         find: None,
+        surface: design::base,
     }
 }
 
@@ -199,6 +220,7 @@ struct Renderer {
     /// The item's [flow revision](CachedItem::flow_revision).
     flow_revision: u64,
     dark: bool,
+    surface: fn(&cosmic::Theme) -> iced::Color,
 }
 
 /// The most pictures a table shows as pictures rather than as cells, each of
@@ -264,6 +286,7 @@ impl Renderer {
             presentation: self.presentation,
             flow_revision: self.flow_revision,
             dark: self.dark,
+            surface: self.surface,
         }
     }
     fn node(&self) -> prose_document::Node<'_> {
@@ -919,28 +942,33 @@ impl Renderer {
             })
             .collect();
         let table = widths.body(virtualized::column(descriptors, Default::default()));
-        let table = crate::interaction::overflow_fade_x(scroll::block(
-            iced::widget::scrollable(selection::wrap(
-                table,
-                selection::Kind::Table {
-                    columns: columns.len(),
-                    rows: rows.len() + 1,
-                },
-            ))
-            .direction(iced::widget::scrollable::Direction::Horizontal(
-                design::scrollbar(),
-            ))
-            .id(scroll::block_id(
-                self.target,
-                self.reader_context.as_deref(),
-                selection::logical_identity(&self.item, &self.path),
-            ))
-            .spacing(settings.spacing.0 / 2.0),
+        let rail = design::SCROLLBAR_GUTTER + settings.spacing.0 / 2.0;
+        let table = scroll::block(
+            crate::interaction::overflow_fade_x_with_rail(
+                iced::widget::scrollable(selection::wrap(
+                    table,
+                    selection::Kind::Table {
+                        columns: columns.len(),
+                        rows: rows.len() + 1,
+                    },
+                ))
+                .direction(iced::widget::scrollable::Direction::Horizontal(
+                    design::scrollbar(),
+                ))
+                .id(scroll::block_id(
+                    self.target,
+                    self.reader_context.as_deref(),
+                    selection::logical_identity(&self.item, &self.path),
+                ))
+                .spacing(settings.spacing.0 / 2.0),
+                self.surface,
+                rail,
+            ),
             self.reader_memory.clone(),
             self.reader_context.clone(),
             selection::logical_identity(&self.item, &self.path),
             false,
-        ));
+        );
         widths.fitted(table)
     }
 
@@ -1036,8 +1064,8 @@ impl Renderer {
             Some(reader_source.clone()),
         );
         step::code_frame(
-            crate::interaction::overflow_fade_x_over(
-                scroll::block_source(
+            scroll::block_source(
+                crate::interaction::overflow_fade_x_with_rail(
                     widget::scrollable(scroll::minimum_width(
                         widget::container(text).padding(design::with_horizontal_rail(
                             iced::Padding::from([step::GAP_S, step::GAP_M]),
@@ -1056,13 +1084,14 @@ impl Renderer {
                         self.reader_context.as_deref(),
                         selection::logical_identity(&self.item, &self.path),
                     )),
-                    self.reader_memory.clone(),
-                    self.reader_context.clone(),
-                    selection::logical_identity(&self.item, &self.path),
-                    false,
-                    Some(reader_source.clone()),
+                    design::sunken,
+                    design::SCROLLBAR_GUTTER,
                 ),
-                design::sunken,
+                self.reader_memory.clone(),
+                self.reader_context.clone(),
+                selection::logical_identity(&self.item, &self.path),
+                false,
+                Some(reader_source.clone()),
             ),
             Some(
                 language

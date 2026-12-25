@@ -1894,11 +1894,12 @@ impl Runtime {
                 Some(Self::OUTPUT_HEIGHT),
             )),
             ItemContent::Text { .. } | ItemContent::Delivery { .. } => {
-                rows.push(prose::view(
+                rows.push(prose::view_on(
                     cached,
                     settings,
                     self.target,
                     self.find.as_deref(),
+                    design::raised,
                 ));
             }
             ItemContent::Command {

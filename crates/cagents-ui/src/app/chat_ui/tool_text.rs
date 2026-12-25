@@ -525,7 +525,12 @@ impl ToolText {
                 scroll::reader_key(identity, scroll::ReaderAxis::Horizontal),
             ));
         }
-        let sideways: Element<'static, Message> = match reader {
+        let horizontal = crate::interaction::overflow_fade_x_with_rail(
+            horizontal,
+            design::sunken,
+            design::SCROLLBAR_GUTTER,
+        );
+        match reader {
             Some((memory, context, identity)) => scroll::block_source(
                 horizontal,
                 memory.clone(),
@@ -534,9 +539,8 @@ impl ToolText {
                 false,
                 Some(self.reader_source.clone()),
             ),
-            None => horizontal.into(),
-        };
-        crate::interaction::overflow_fade_x_over(sideways, design::sunken)
+            None => horizontal,
+        }
     }
 
     /// `body` within `height`, scrolling down and following its end when
@@ -566,9 +570,15 @@ impl ToolText {
             ));
         }
         let scrolled: Element<'static, Message> = if follows {
-            scroll::tool_output(scrolled.anchor_bottom())
+            scroll::tool_output(crate::interaction::overflow_fade_y(
+                scrolled.anchor_bottom(),
+                design::sunken,
+            ))
         } else {
-            scroll::viewport(scrolled)
+            scroll::viewport(crate::interaction::overflow_fade_y(
+                scrolled,
+                design::sunken,
+            ))
         };
         let scrolled = match reader {
             Some((memory, context, identity)) => scroll::block_source(
@@ -581,12 +591,7 @@ impl ToolText {
             ),
             None => scrolled,
         };
-        widget::container(crate::interaction::overflow_fade_y(
-            scrolled,
-            design::sunken,
-        ))
-        .max_height(height)
-        .into()
+        widget::container(scrolled).max_height(height).into()
     }
 }
 

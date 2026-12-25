@@ -1039,31 +1039,34 @@ impl Runtime {
             } else {
                 Action::Copy(self.target, self.row_target(item), CopyPart::Text)
             };
-            // The answer's own copy footer directly above already pins
-            // "Copied" / refusal text; keeping just the icon here avoids
-            // shifting the button under the pointer or showing a duplicate pill.
+            // The answer's own copy footer directly above already shows
+            // "Copied", so omit the duplicate "Copied" word here while keeping
+            // the check icon pinned and always surfacing refusal explanations
+            // in case the answer itself is scrolled out of view.
+            if matches!(state, super::super::text_copy::CopyState::Refused(_))
+                && let Some(said) = state.said()
+            {
+                controls.push(said);
+            }
             controls.push(small_icon(
                 state.icon(),
                 state.label("Copy this message"),
                 copy_action,
             ));
+            let telling = state.is_telling();
+            let trailing = widget::container(
+                widget::row::with_children(controls)
+                    .spacing(step::GAP_XS)
+                    .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(iced::Padding::ZERO.right(step::TIMELINE_EDGE))
+            .align_x(Alignment::End)
+            .align_y(Alignment::Center);
+            return super::super::hover::over_pinned(base, trailing, telling);
         }
-        if controls.is_empty() {
-            return base;
-        }
-        let trailing = widget::container(
-            widget::row::with_children(controls)
-                .spacing(step::GAP_XS)
-                .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding(iced::Padding::ZERO.right(step::TIMELINE_EDGE))
-        .align_x(Alignment::End)
-        .align_y(Alignment::Center);
-        // Hovering the settled status row still lets you copy the answer, but
-        // doesn't pin a second "Copied" pill beneath the answer's own confirmation.
-        super::super::hover::over(base, trailing)
+        base
     }
 
     /// Whether the queue docked on the composer says a message is on its way:
