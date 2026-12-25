@@ -202,7 +202,7 @@ fn a_read_over_a_silent_link_is_let_go_as_the_device_answers_on_another() {
     let given_up = CancellationToken::new();
     let _reading = bridge.connect().unwrap();
     let first = kept.link();
-    let _wait = kept.wait(first, &given_up);
+    let wait = kept.wait(first, &given_up);
 
     carrier.silent.store(true, Ordering::SeqCst);
     let deadline = Instant::now() + PING_INTERVAL + PING_DEADLINE + Duration::from_secs(10);
@@ -214,5 +214,6 @@ fn a_read_over_a_silent_link_is_let_go_as_the_device_answers_on_another() {
     }
     assert_eq!(carrier.links.load(Ordering::SeqCst), 2);
     assert_ne!(kept.link(), first);
+    drop(wait);
     bridge.end();
 }

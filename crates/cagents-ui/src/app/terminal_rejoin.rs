@@ -249,6 +249,10 @@ impl Cagents {
         if !frame.detached && !frame.lines.is_empty() {
             let handle = handle.clone();
             self.terminal_recovery.lost_screens.insert(card, handle);
+            // Nothing its menu offers can be done until it is back.
+            self.terminal_ui
+                .context
+                .take_if(|context| context.card == card);
         }
     }
 
@@ -483,9 +487,14 @@ pub(super) fn terminal_rejoin_footer_view<'a>(
             widget::container(terminal_rejoin_words(state, device))
                 .width(Length::Fill)
                 .into(),
-            crate::ui_controls::button::secondary("Reconnect now")
-                .on_press_maybe(now.then_some(Message::TerminalRejoinNow(card)))
-                .into(),
+            // The screen above keeps keyboard focus, and Enter there presses
+            // this, as it does an ended terminal's button.
+            crate::interaction::tooltip(
+                crate::ui_controls::button::secondary("Reconnect now")
+                    .on_press_maybe(now.then_some(Message::TerminalRejoinNow(card))),
+                crate::interaction::RichTip::new("Look for the terminal without waiting")
+                    .shortcut_maybe(now.then_some("Enter")),
+            ),
         ])
         .spacing(space::L)
         .align_y(Alignment::Center)
@@ -1042,6 +1051,57 @@ mod tests {
         );
         assert!(app.lost_screen(card).is_none(), "the pane offers Retry");
         assert_eq!(app.terminal_rejoin_state(card), None);
+    }
+
+    /// The lost screen keeps the keyboard, so Enter in it is the way to
+    /// Reconnect now without the mouse. A right click there opens nothing.
+    #[test]
+    fn enter_in_a_lost_screen_reconnects_between_looks() {
+        let (mut app, card, mut peer) = fixture();
+        app.terminal_recovery.rejoins.device_window = true;
+        peer.show(screen());
+        let menu = || {
+            Message::TerminalFind(terminal_ui::Action::Context(
+                card,
+                cosmic::iced::Point::ORIGIN,
+                None,
+                None,
+            ))
+        };
+        drop(app.update(menu()));
+        assert!(app.terminal_context_menu_props(card).is_some());
+        app.keep_lost_screen(card);
+        assert!(app.terminal_context_menu_props(card).is_none());
+        let (session, _) = lose(&mut app, card, &peer);
+        drop(app.update(menu()));
+        assert!(app.terminal_context_menu_props(card).is_none());
+
+        let rejoins_on_enter = |app: &Cagents| {
+            let (shown, _) = app.lost_screen(card).expect("it is still shown");
+            let props = app.terminal_content_props(card, shown, app.card_state(card), None, true);
+            assert!(props.paused && !props.relaunch_on_submit);
+            props.rejoin_on_submit
+        };
+        drop(app.rejoin_lost_terminals());
+        assert!(!rejoins_on_enter(&app), "a look is out");
+        refuse(
+            &mut app,
+            card,
+            &session,
+            Refused::Unreached("fixture: nothing answered".into()),
+        );
+        assert!(rejoins_on_enter(&app));
+        drop(app.update(Message::TerminalRejoinNow(card)));
+        assert!(app.terminal_recovery.rejoins.in_flight.contains(&card));
+        assert!(!rejoins_on_enter(&app));
+        refuse(
+            &mut app,
+            card,
+            &session,
+            Refused::Unreached("fixture: nothing answered".into()),
+        );
+        unreachable(&mut app);
+        assert!(!rejoins_on_enter(&app), "it waits for the device");
     }
 
     /// The card keeps its width as its device goes away and comes back, so

@@ -761,6 +761,41 @@ fn a_selection_outlasts_the_time_its_terminal_is_out_of_reach() {
     assert!(terminal.state().selection.is_none());
 }
 
+/// Tab stays in a terminal that is out of reach, so Enter is what presses the
+/// button beneath it. A held Enter, from a command typed as the link went,
+/// doesn't.
+#[test]
+fn enter_in_a_terminal_out_of_reach_is_what_its_pane_makes_of_it() {
+    let mut terminal = Mounted::new();
+    terminal.widget = widget(&terminal.peer)
+        .paused(true)
+        .on_read_only_submit(Some(()));
+    let layout = layout::Node::new(Size::new(640.0, 320.0));
+    let mut pressed = |repeat| {
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        terminal.widget.update(
+            &mut terminal.tree,
+            &down(
+                keyboard::Key::Named(keyboard::key::Named::Enter),
+                keyboard::key::Code::Enter,
+                keyboard::Modifiers::empty(),
+                repeat,
+            ),
+            Layout::new(&layout),
+            mouse::Cursor::Available(Point::new(80.0, 80.0)),
+            &terminal.renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &Rectangle::with_size(Size::new(640.0, 320.0)),
+        );
+        messages.len()
+    };
+    assert_eq!(pressed(true), 0);
+    assert_eq!(pressed(false), 1);
+    assert!(keys(&terminal.peer).is_empty());
+}
+
 #[test]
 fn a_terminal_out_of_reach_shows_its_lowest_written_rows() {
     let shown = |rows: &[&str], room, cursor| {

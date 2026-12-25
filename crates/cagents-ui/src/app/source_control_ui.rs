@@ -847,6 +847,10 @@ impl Cagents {
         self.inspector_sources.retain_only(&needed);
         self.sidebar_state.set_secondary_worktrees(needed.clone());
         let mut tasks = Vec::new();
+        let remote = crate::device::is_remote();
+        if remote {
+            tasks.push(self.reload_dirty_secondary_sources());
+        }
         for key in needed {
             let folder = self.folder_scope(&key);
             let browse_files = self.worktree_shows_files(&key);
@@ -868,12 +872,12 @@ impl Cagents {
                 }
                 Some(entry) => {
                     entry.cancel.is_none()
-                        && (entry.dirty || (browse_files && !entry.model.files_built()))
+                        && (entry.dirty && !remote || (browse_files && !entry.model.files_built()))
                 }
             };
             if needs_start {
                 tasks.push(self.secondary_source_snapshot_task(key));
-            } else if crate::device::is_remote() {
+            } else if remote {
                 // Every pane shares the filter, so another can have changed
                 // it, and a filter's results are not otherwise read again.
                 let at = Instant::now() + DEVICE_FOLDER_SEARCH_SETTLE;
@@ -913,7 +917,25 @@ impl Cagents {
         self.secondary_source_snapshot_task(key.clone())
     }
 
+    /// Reads the other panes' worktrees that changed. A device is asked for
+    /// a few at a time: one that comes back can report every one at once.
     pub(super) fn reload_dirty_secondary_sources(&mut self) -> Task<Message> {
+        if crate::device::is_remote() {
+            let now = Instant::now();
+            let mut owed = false;
+            for entry in self.inspector_sources.entries.values_mut() {
+                // A mutation reads the worktree again when it finishes.
+                if entry.dirty && entry.cancel.is_none() && !entry.model.busy() {
+                    entry.read_at = Some(entry.read_at.map_or(now, |at| at.min(now)));
+                    owed = true;
+                }
+            }
+            return self
+                .inspector_sources
+                .read_due()
+                .filter(|_| owed)
+                .map_or_else(Task::none, |due| self.secondary_sources_due(due));
+        }
         let dirty: Vec<ActiveWorktreeKey> = self
             .inspector_sources
             .entries

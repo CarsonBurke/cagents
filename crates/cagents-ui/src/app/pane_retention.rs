@@ -110,6 +110,8 @@ pub(super) struct TerminalContentProps {
     /// The terminal is out of reach, and this is the last it showed.
     pub(super) paused: bool,
     pub(super) relaunch_on_submit: bool,
+    /// Enter reconnects the lost terminal now, as the button beneath does.
+    pub(super) rejoin_on_submit: bool,
     pub(super) accepts_file_drop: bool,
     pub(super) selection_reset: u64,
     pub(super) select_all_request: u64,
@@ -242,11 +244,13 @@ pub(super) fn build_terminal_content(
             .working_directory(props.working_directory.clone())
             .read_only(props.read_only)
             .paused(props.paused)
-            .on_read_only_submit(
+            .on_read_only_submit(if props.rejoin_on_submit {
+                Some(Message::TerminalRejoinNow(id))
+            } else {
                 props
                     .relaunch_on_submit
-                    .then_some(Message::RelaunchFromEndedScreen(id)),
-            )
+                    .then_some(Message::RelaunchFromEndedScreen(id))
+            })
             .id(props.focus_id.clone())
             .font_size(env.terminal_font_size.0)
             .font_family(&env.terminal_font_family)
@@ -593,6 +597,7 @@ impl Cagents {
         let ended = self.ended_terminal(id).is_some();
         let takes_input = self.terminal_takes_input(id);
         let close_pending = self.terminal_close_pending(id);
+        let lost = self.lost_screen(id).map(|(_, state)| state);
         let focus_id = chrome.map_or_else(
             || workspace_widget::card_focus_id(id),
             |chrome| chrome.focus_id.clone(),
@@ -636,8 +641,11 @@ impl Cagents {
             working_directory,
             read_only: !takes_input
                 || ((card_focused || self.landed_on(id)) && self.automation_pane_needs_open(id)),
-            paused: self.lost_screen(id).is_some(),
+            paused: lost.is_some(),
             relaunch_on_submit: ended && !close_pending,
+            rejoin_on_submit: !close_pending
+                && lost
+                    == Some(terminal_rejoin::TerminalRejoin::Reconnecting { attempting: false }),
             accepts_file_drop: takes_input && !self.pane_content_inputs_blocked(id),
             selection_reset: find_entry.map_or(0, |find| find.selection_reset),
             select_all_request: find_entry.map_or(0, |find| find.select_all_request),

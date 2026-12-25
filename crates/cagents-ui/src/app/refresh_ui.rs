@@ -2275,17 +2275,8 @@ mod tests {
         assert!(!due_now(&app));
     }
 
-    /// Every other pane's folder falls due as the device comes back. They are
-    /// read two at a time, one in view before the rest.
-    #[test]
-    fn other_panes_folders_are_read_a_few_at_a_time() {
-        if !in_a_device_window(
-            "app::refresh_ui::tests::other_panes_folders_are_read_a_few_at_a_time",
-        ) {
-            return;
-        }
-        let (mut app, _, bound, other) = showing_two_device_folders();
-        land_folders(&mut app, &bound, &other, "");
+    /// Three more panes' folders beside `other`.
+    fn add_other_folders(app: &mut Cagents, other: &ActiveWorktreeKey) {
         for name in ["one", "two", "three"] {
             let key = ActiveWorktreeKey {
                 worktree_id: crate::model::WorktreeId::new(),
@@ -2298,24 +2289,68 @@ mod tests {
                 false,
             );
         }
+    }
+
+    /// The other panes' folders being read.
+    fn reading_others(app: &Cagents) -> Vec<ActiveWorktreeKey> {
+        app.inspector_sources
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.cancel.is_some())
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// What changed on a device while it was away is reported for every pane
+    /// at once, which doesn't have them all read at once.
+    #[test]
+    fn a_reported_change_reads_other_panes_folders_a_few_at_a_time() {
+        if !in_a_device_window(
+            "app::refresh_ui::tests::a_reported_change_reads_other_panes_folders_a_few_at_a_time",
+        ) {
+            return;
+        }
+        let (mut app, _, bound, other) = showing_two_device_folders();
+        land_folders(&mut app, &bound, &other, "");
+        add_other_folders(&mut app, &other);
+        app.inspector_sources.mark_changed("");
+        drop(app.reload_dirty_secondary_sources());
+        let first = reading_others(&app);
+        assert_eq!(first.len(), 2);
+        assert!(first.contains(&other), "the one in view goes first");
+        drop(app.reload_dirty_secondary_sources());
+        assert_eq!(reading_others(&app).len(), 2, "no more for now");
+
+        let answered = first.into_iter().find(|key| *key != other).unwrap();
+        let request = app.inspector_sources.entries[&answered].generation;
+        drop(app.secondary_source_control_loaded(answered.clone(), request, Err("Lost it".into())));
+        drop(app.reload_dirty_secondary_sources());
+        let next = reading_others(&app);
+        assert_eq!(next.len(), 2);
+        assert!(!next.contains(&answered));
+    }
+
+    /// Every other pane's folder falls due as the device comes back. They are
+    /// read two at a time, one in view before the rest.
+    #[test]
+    fn other_panes_folders_are_read_a_few_at_a_time() {
+        if !in_a_device_window(
+            "app::refresh_ui::tests::other_panes_folders_are_read_a_few_at_a_time",
+        ) {
+            return;
+        }
+        let (mut app, _, bound, other) = showing_two_device_folders();
+        land_folders(&mut app, &bound, &other, "");
+        add_other_folders(&mut app, &other);
         let now = Instant::now();
         for (key, entry) in &mut app.inspector_sources.entries {
             // The one in view fell due last.
             let ago = Duration::from_millis(if *key == other { 0 } else { 5 });
             entry.read_at = Some(now.checked_sub(ago).unwrap());
         }
-        let reading = |app: &Cagents| {
-            let entries = &app.inspector_sources.entries;
-            entries
-                .iter()
-                .filter(|(_, entry)| entry.cancel.is_some())
-                .map(|(key, _)| key.clone())
-                .collect::<Vec<_>>()
-        };
-
         let due = app.inspector_sources.read_due().unwrap();
         drop(app.update_refresh(Action::SecondarySourcesDue(due)));
-        let first = reading(&app);
+        let first = reading_others(&app);
         assert_eq!(first.len(), 2);
         assert!(first.contains(&other), "the one in view goes first");
         assert_eq!(app.inspector_sources.read_due(), None, "no more for now");
@@ -2327,7 +2362,7 @@ mod tests {
         let due = app.inspector_sources.read_due().expect("the rest are due");
         assert!(due <= now);
         drop(app.update_refresh(Action::SecondarySourcesDue(due)));
-        let next = reading(&app);
+        let next = reading_others(&app);
         assert_eq!(next.len(), 2);
         assert!(!next.contains(&answered));
     }

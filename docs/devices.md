@@ -341,7 +341,7 @@ and terminals rejoin only what still runs there; otherwise a chat keeps
 **Reconnect** and a terminal **Retry**. A terminal keeps its last screen
 meanwhile, with what it waits for beneath. You can select and copy the rows in
 view, but not scroll, search or type until it is back, and then it is where you
-had scrolled to. Changes and Files keep their rows, and are read again as the
+had scrolled to. Enter presses **Reconnect now** when it can be pressed. Changes and Files keep their rows, and are read again as the
 device answers or this computer wakes.
 
 When this computer wakes, a window asks
