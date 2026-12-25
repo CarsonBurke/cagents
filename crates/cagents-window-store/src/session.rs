@@ -71,6 +71,13 @@ const PERSIST_RETRY_INITIAL: Duration = Duration::from_millis(100);
 const PERSIST_RETRY_MAX: Duration = Duration::from_secs(2);
 const PERSIST_MAX_AUTOMATIC_ATTEMPTS: u32 = 4;
 
+/// How long the lane waits between attempts once it has reported that it
+/// cannot save, while the cause is one that can clear without the reader.
+///
+/// A disk that was full for a moment, or a mount that came back, otherwise
+/// left the window unsaved until someone pressed Retry.
+const PERSIST_RETRY_EXHAUSTED: Duration = Duration::from_secs(10);
+
 /// How many times one batch may be rebased onto freshly read generations.
 ///
 /// One. A base that fell behind needs a single fresh read, because the window
@@ -169,7 +176,7 @@ impl SaveFailureCategory {
         match self {
             Self::Busy => "database busy or locked",
             Self::ReadOnly => "database is read-only",
-            Self::DiskFull => "storage is full",
+            Self::DiskFull => "the disk is full",
             Self::PermissionDenied => "permission denied",
             Self::StorageUnavailable => "storage path is unavailable",
             Self::Corrupt => "database is corrupt",
@@ -192,7 +199,7 @@ impl SaveFailureCategory {
                 "Restore the database directory or mounted storage, then retry."
             }
             Self::Corrupt => {
-                "Back up the database, then repair it or restore a healthy backup before retrying. Editing the item cannot repair stored data."
+                "Restart cagents. If the file is damaged, cagents keeps it and restores what can still be read. Editing the item cannot repair stored data."
             }
             // Restarting is no longer the remedy: the writer re-reads the
             // stored generations and retries the same snapshot itself, so a
@@ -211,6 +218,24 @@ impl SaveFailureCategory {
             Self::Io | Self::Database => {
                 "Check the database directory and system storage, then retry."
             }
+        }
+    }
+
+    /// Whether the cause can clear while the window stays as it is, so the
+    /// lane goes on trying after it has reported the failure.
+    ///
+    /// Damaged data, a conflict a fresh read did not resolve and content
+    /// storage cannot take stay as they are until someone acts.
+    pub fn clears_by_itself(self) -> bool {
+        match self {
+            Self::Busy
+            | Self::ReadOnly
+            | Self::DiskFull
+            | Self::PermissionDenied
+            | Self::StorageUnavailable
+            | Self::Io
+            | Self::Database => true,
+            Self::Corrupt | Self::Conflict | Self::Serialization | Self::InvalidData => false,
         }
     }
 
@@ -383,6 +408,7 @@ struct PersistenceConfig {
     retry_initial: Duration,
     retry_max: Duration,
     max_automatic_attempts: u32,
+    exhausted_retry: Duration,
     shutdown_flush_budget: Duration,
 }
 
@@ -394,6 +420,7 @@ impl Default for PersistenceConfig {
             retry_initial: PERSIST_RETRY_INITIAL,
             retry_max: PERSIST_RETRY_MAX,
             max_automatic_attempts: PERSIST_MAX_AUTOMATIC_ATTEMPTS,
+            exhausted_retry: PERSIST_RETRY_EXHAUSTED,
             shutdown_flush_budget: SHUTDOWN_FLUSH_BUDGET,
         }
     }
@@ -754,6 +781,8 @@ pub struct SessionRuntime {
     restore_warnings: Vec<RestoreWarning>,
     /// How many other devices' layouts storage held but could not restore.
     unread_device_layouts: usize,
+    /// Where the database is kept that this one replaced as it was damaged.
+    damaged_copy: Option<PathBuf>,
     operation_store: Arc<StateStore>,
 }
 
@@ -772,7 +801,8 @@ pub struct SessionRuntime {
 /// the window databases name the rest. Owners claim files by name, because a
 /// terminal returned from a conversation appends to its predecessor's. If the
 /// daemon cannot answer, nothing is removed; if any window's claims are
-/// incomplete, no transcript is removed as orphaned.
+/// incomplete, or its database replaced a damaged one that is still kept, no
+/// transcript is removed as orphaned.
 pub struct TranscriptPruner {
     store: Arc<StateStore>,
     database_path: PathBuf,
@@ -823,6 +853,10 @@ impl TranscriptPruner {
         match window_databases() {
             Ok(paths) => {
                 for path in paths {
+                    // Its damaged copy can name terminals nothing else does.
+                    if crate::damaged_database::is_kept(&path) {
+                        owners.every_window_read = false;
+                    }
                     if path == self.database_path {
                         continue;
                     }
@@ -930,6 +964,44 @@ impl SessionRuntime {
         Self::open(Self::default_database_path()?, current_boot_id()?)
     }
 
+    /// As [`Self::open_default`], and replaces a damaged database: see
+    /// [`Self::open_or_repair`].
+    pub fn open_or_repair_default() -> Result<(Self, Option<WorkspaceState>), SessionError> {
+        Self::open_or_repair(Self::default_database_path()?, current_boot_id()?)
+    }
+
+    /// Opens the database, or one with what can still be read of it where the
+    /// file is damaged, which is [kept](Self::damaged_copy). Nothing else may
+    /// have it open for writing.
+    pub fn open_or_repair(
+        database_path: impl AsRef<Path>,
+        boot_id: BootId,
+    ) -> Result<(Self, Option<WorkspaceState>), SessionError> {
+        let path = database_path.as_ref();
+        let kept = if let Some(kept) =
+            crate::damaged_database::finish(path).map_err(StoreError::Io)?
+        {
+            kept
+        } else {
+            let damage = match crate::damaged_database::noted(path) {
+                Some(damage) => damage,
+                None => match Self::open(path, boot_id.clone()) {
+                    Err(SessionError::Store(error)) if crate::persistence::is_damaged(&error) => {
+                        error.to_string()
+                    }
+                    opened => return opened,
+                },
+            };
+            tracing::error!(database = %path.display(), %damage, "a window's database is damaged");
+            crate::persistence::replace_damaged(path, &boot_id, |store| {
+                restore_session(store).map(drop)
+            })?
+        };
+        let (mut session, restored) = Self::open(path, boot_id)?;
+        session.damaged_copy = Some(kept);
+        Ok((session, restored))
+    }
+
     pub fn open(
         database_path: impl AsRef<Path>,
         boot_id: BootId,
@@ -977,6 +1049,7 @@ impl SessionRuntime {
                 restored_worktrees: worktrees,
                 restore_warnings,
                 unread_device_layouts,
+                damaged_copy: None,
                 operation_store,
             },
             restored,
@@ -1413,6 +1486,12 @@ impl SessionRuntime {
     /// How many other devices' layouts storage held but could not restore.
     pub fn unread_device_layouts(&self) -> usize {
         self.unread_device_layouts
+    }
+
+    /// Where the damaged database is kept that this session's replaced, if it
+    /// did as it was opened.
+    pub fn damaged_copy(&self) -> Option<&Path> {
+        self.damaged_copy.as_deref()
     }
 
     /// What reclaims the terminal transcripts nothing owns any more, to run
@@ -2140,9 +2219,14 @@ trait SessionStore {
     fn stored_project_generation(&self, project: ProjectId) -> Result<Option<u64>, StoreError>;
     fn stored_worktree_generation(&self, worktree: WorktreeId) -> Result<Option<u64>, StoreError>;
     fn shutdown(&self) -> Result<(), StoreError>;
+    /// Makes what a flush committed survive a power loss as well as a crash,
+    /// before anyone is told that it was saved.
+    fn sync_log(&self) {}
     /// Housekeeping the writer lane runs after a flush lands. Storage with no
     /// write-ahead log of its own has nothing to do here.
     fn checkpoint_wal_if_large(&self) {}
+    /// Has the window's next start repair storage a write found damaged.
+    fn note_damage(&self) {}
 }
 
 impl SessionStore for StateStore {
@@ -2275,8 +2359,16 @@ impl SessionStore for StateStore {
         Self::shutdown(self)
     }
 
+    fn sync_log(&self) {
+        report_sync(Self::sync_log(self));
+    }
+
     fn checkpoint_wal_if_large(&self) {
         report_checkpoint(Self::checkpoint_wal_if_large(self));
+    }
+
+    fn note_damage(&self) {
+        Self::note_damage(self);
     }
 }
 
@@ -2399,8 +2491,21 @@ impl SessionStore for Arc<StateStore> {
     fn shutdown(&self) -> Result<(), StoreError> {
         StateStore::shutdown(self)
     }
+    fn sync_log(&self) {
+        report_sync(StateStore::sync_log(self));
+    }
     fn checkpoint_wal_if_large(&self) {
         report_checkpoint(StateStore::checkpoint_wal_if_large(self));
+    }
+    fn note_damage(&self) {
+        StateStore::note_damage(self);
+    }
+}
+
+/// What was saved still survives everything but a power loss.
+fn report_sync(outcome: Result<(), StoreError>) {
+    if let Err(error) = outcome {
+        tracing::warn!(%error, "what a window saved may not survive a power loss");
     }
 }
 
@@ -2430,7 +2535,7 @@ struct RestoredSession {
 /// A card storage cannot decode is dropped with a warning rather than failing
 /// the open: the writer thread must exist even then, or one unreadable card
 /// would disable saving for the whole run.
-fn restore_session(store: &StateStore) -> Result<RestoredSession, SessionError> {
+fn restore_session(store: &StateStore) -> Result<RestoredSession, StoreError> {
     let restored = store
         .list_workspaces()?
         .into_iter()
@@ -3282,6 +3387,7 @@ fn persistence_loop(
     let mut retry_delay = config.retry_initial;
     let mut attempts_this_cycle = 0_u32;
     let mut retry_exhausted = false;
+    let mut reported: Option<SaveFailureCategory> = None;
     let mut rebases_remaining = PERSIST_REBASES_PER_BATCH;
 
     loop {
@@ -3394,6 +3500,7 @@ fn persistence_loop(
             record_flush_errors(&last_error, &errors);
             health.quarantine(writes.quarantined());
             if writes.is_settled() {
+                store.sync_log();
                 health.flushed();
                 // Commits accumulate in the WAL, which SQLite never shrinks on
                 // its own; this costs one `stat` per flush and only does real
@@ -3406,29 +3513,48 @@ fn persistence_loop(
                 rebases_remaining = PERSIST_REBASES_PER_BATCH;
                 retry_exhausted = false;
             } else {
+                let category = select_failure_category(&errors);
+                // The reader already knows of this failure, and an attempt
+                // nobody asked for that ends the same way tells them nothing.
+                let repeated = retry_exhausted
+                    && reported == Some(category)
+                    && checkpoints.is_empty()
+                    && !shutdown;
                 attempts_this_cycle = attempts_this_cycle.saturating_add(1);
                 retry_exhausted = attempts_this_cycle >= config.max_automatic_attempts;
-                failure = Some(select_failure_category(&errors));
+                failure = Some(category);
+                reported = failure;
                 // A failing write lane used to be entirely silent: the error
                 // reached `last_error` for the UI alone, so a window that had
                 // stopped saving left nothing in the log to explain it after
                 // the fact. One line per attempt would be a flood, so only the
-                // first failure of a cycle and the attempt that gives up are
+                // first failure of a cycle and the attempt that reports it are
                 // recorded.
-                if attempts_this_cycle == 1 || retry_exhausted {
+                if attempts_this_cycle == 1 || (retry_exhausted && !repeated) {
+                    if errors.iter().any(crate::persistence::is_damaged) {
+                        store.note_damage();
+                    }
                     crate::diagnostics::record(crate::diagnostics::Event::PersistenceFailed {
-                        category: failure.unwrap_or(SaveFailureCategory::Database).into(),
+                        category: category.into(),
                         exhausted: retry_exhausted,
                     });
                     tracing::warn!(
                         attempts = attempts_this_cycle,
                         exhausted = retry_exhausted,
-                        category = failure.map(SaveFailureCategory::label),
+                        category = category.label(),
                         "a cagents workspace write could not be stored"
                     );
                 }
-                health.failed(&errors, retry_exhausted);
-                due = (!retry_exhausted).then(|| Instant::now() + retry_delay);
+                if !repeated {
+                    health.failed(&errors, retry_exhausted);
+                }
+                due = if !retry_exhausted {
+                    Some(Instant::now() + retry_delay)
+                } else if category.clears_by_itself() {
+                    Some(Instant::now() + config.exhausted_retry)
+                } else {
+                    None
+                };
                 retry_delay = retry_delay.saturating_mul(2).min(config.retry_max);
             }
         }

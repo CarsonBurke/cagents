@@ -5,7 +5,7 @@ use crate::{
     account::Account,
     agent::Provider,
     agent_execution::{
-        AcceptanceError, Destination, MAX_CHILDREN, Spec, Surface, Target,
+        AcceptanceError, Destination, Spec, Surface, Target,
         concurrency::{self, Holder, LimitReached},
     },
     model::ProjectKind,
@@ -853,7 +853,7 @@ fn unstarted_automation_close_requires_exact_failed_dispatch_and_no_custody() {
     }
 }
 
-fn source() -> HostedSession {
+pub(super) fn source() -> HostedSession {
     HostedSession::Chat(crate::chat::Session {
         native_continuity: Default::default(),
         id: crate::model::TerminalId::new(),
@@ -3400,7 +3400,7 @@ fn an_agent_is_found_by_its_conversation_before_and_after_it_started() {
 /// Reopened from the provider's own history, a conversation has a session
 /// that nothing links to the agent it was started for.
 #[test]
-fn an_agent_another_started_is_found_by_its_providers_conversation() {
+fn an_open_agent_another_started_is_found_by_its_providers_conversation() {
     use crate::model::{CardId, CardKind, TerminalContinuity, TerminalSession};
 
     enum Kept {
@@ -3459,7 +3459,10 @@ fn an_agent_another_started_is_found_by_its_providers_conversation() {
             .bind_agent(accepted.agent.id, None, session)
             .unwrap();
         if matches!(kept, Kept::Pane) {
-            assert_eq!(registry.agent_started_with(&conversation).unwrap(), None);
+            assert_eq!(
+                registry.open_agent_started_with(&conversation).unwrap(),
+                None
+            );
             terminal.resume_hint = Some(format!("claude --resume {conversation}"));
             registry
                 .apply(&ModelEdit::SeedView {
@@ -3481,13 +3484,31 @@ fn an_agent_another_started_is_found_by_its_providers_conversation() {
         assert_eq!(registry.agent_of_session(TerminalId::new()).unwrap(), None);
         assert_eq!(
             registry
-                .agent_started_with(&conversation.to_uppercase())
+                .open_agent_started_with(&conversation.to_uppercase())
                 .unwrap()
                 .map(|agent| agent.id),
             found.then_some(accepted.agent.id)
         );
-        assert_eq!(registry.agent_started_with("another").unwrap(), None);
-        assert_eq!(registry.agent_started_with("").unwrap(), None);
+        assert_eq!(registry.open_agent_started_with("another").unwrap(), None);
+        assert_eq!(registry.open_agent_started_with("").unwrap(), None);
+        let had_it = |registry: &Registry| {
+            registry
+                .open_or_closed_agent_started_with(&conversation)
+                .unwrap()
+                .map(|agent| agent.id)
+        };
+        assert_eq!(had_it(&registry), found.then_some(accepted.agent.id));
+        // Once it is closed the conversation is no open agent's.
+        if matches!(kept, Kept::Chat | Kept::Command) {
+            let run = registry.agent_run(accepted.run.id).unwrap();
+            registry.cancel_agent_run_at_close(&run, 3).unwrap();
+            registry.close_agent(&origin, accepted.agent.id).unwrap();
+            assert_eq!(
+                registry.open_agent_started_with(&conversation).unwrap(),
+                None
+            );
+            assert_eq!(had_it(&registry), found.then_some(accepted.agent.id));
+        }
     }
 }
 
@@ -3661,6 +3682,24 @@ fn an_unsent_queue_proves_update_readiness_only_after_a_confirmed_outcome() {
             assert!(registry.agent_queues_ready_for_update().unwrap().is_empty());
         } else {
             assert!(ready.is_empty());
+            // Its owner has looked at what it did and sent more work.
+            let continued = registry
+                .submit_agent_with_spec(
+                    &Origin::User,
+                    &Submit {
+                        idempotency_key: "after-looking".into(),
+                        ..followup
+                    },
+                    Selection::default(),
+                    Some(first.run.id),
+                    5,
+                )
+                .unwrap();
+            assert_eq!(continued.run.state, State::Accepted);
+            assert_eq!(
+                registry.agent_queues_ready_for_update().unwrap(),
+                BTreeSet::from([session.id()])
+            );
         }
     }
 }
@@ -4010,6 +4049,11 @@ fn owned_codex() -> crate::chat::Session {
     codex
 }
 
+/// Where this daemon allocates [`owned_codex`]'s listener.
+fn fixture_listeners() -> CodexListenerRoots {
+    CodexListenerRoots::at("/run/fixture".into())
+}
+
 fn with_thread(source: &crate::chat::Session, thread: &str) -> crate::chat::Session {
     let mut named = source.clone();
     named.launch.session_id = Some(thread.into());
@@ -4107,7 +4151,7 @@ fn abandoned_checkpoint_identities_reach_only_chats_still_showing_their_process(
         })
         .collect();
 
-    let saved = registry.save_checkpoint_identities(&checkpoint);
+    let saved = registry.save_checkpoint_identities(&checkpoint, &fixture_listeners());
     assert_eq!(
         saved,
         IdentityWriteback {
@@ -4134,13 +4178,115 @@ fn abandoned_checkpoint_identities_reach_only_chats_still_showing_their_process(
     assert_eq!(shown(reset_chat.id), Some(reset_draft));
     // Every later start reads the same archive and changes nothing.
     assert_eq!(
-        registry.save_checkpoint_identities(&checkpoint),
+        registry.save_checkpoint_identities(&checkpoint, &fixture_listeners()),
         IdentityWriteback {
             written: Vec::new(),
             unrecoverable: vec![drafted.id, reset_chat.id],
             failed: Vec::new(),
         }
     );
+}
+
+/// A hint only an abandoned update recorded reaches the pane still showing that
+/// terminal's process, and never replaces what the pane learned since.
+#[test]
+fn checkpoint_hints_reach_only_panes_still_showing_their_process() {
+    use crate::{
+        model::{CardId, CardKind, TerminalContinuity, TerminalSession},
+        workspace_model::views::{Pane, Scope},
+    };
+    let (mut registry, _directory, request) = fixture();
+    let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+    let issued_by = |name: &str| TerminalContinuity::DetachedSameBoot {
+        host_session_id: crate::model::HostSessionId::new(name),
+        boot_id: crate::model::BootId::new("earlier-boot"),
+        host_incarnation: crate::model::HostIncarnation::new(name),
+    };
+    let terminal = |hint: Option<&str>| TerminalSession {
+        owned_codex_listener: None,
+        recovery_origin: None,
+        predecessor: None,
+        id: TerminalId::new(),
+        launch: crate::model::LaunchRecipe::shell("/work".into()).unwrap(),
+        transcript_path: None,
+        resume_hint: hint.map(str::to_owned),
+        continuity: issued_by("source"),
+    };
+    let recorded = |shown: &TerminalSession| TerminalSession {
+        resume_hint: Some("recorded".into()),
+        ..shown.clone()
+    };
+    let unlearned = terminal(None);
+    let older = terminal(None);
+    let learned = terminal(Some("learned"));
+    let mut replaced = terminal(None);
+    let replaced_source = recorded(&replaced);
+    replaced.continuity = issued_by("later");
+    let closed = terminal(None);
+    // The update before this one issued what the pane still shows.
+    let mut carried_again = recorded(&older);
+    carried_again.continuity = issued_by("later");
+    registry
+        .apply(&ModelEdit::SeedView {
+            scope: Scope::Channel(accepted.agent.channel().unwrap()),
+            panes: [&unlearned, &older, &learned, &replaced]
+                .into_iter()
+                .map(|session| Pane {
+                    id: CardId::new(),
+                    title: "Terminal".into(),
+                    user_title: None,
+                    agent_title: None,
+                    width_fraction: 0.25,
+                    pending_terminal_start: false,
+                    kind: CardKind::Terminal(session.clone()),
+                    scope: None,
+                })
+                .collect(),
+            closed: vec![],
+        })
+        .unwrap();
+    let hint = |registry: &Registry, id: TerminalId| {
+        registry
+            .model()
+            .unwrap()
+            .views
+            .into_iter()
+            .flat_map(|view| view.panes)
+            .find_map(|pane| match pane.kind {
+                CardKind::Terminal(session) if session.id == id => Some(session.resume_hint),
+                _ => None,
+            })
+            .unwrap()
+    };
+
+    let unlearned_source = recorded(&unlearned);
+    let learned_source = recorded(&learned);
+    let none: &[TerminalSession] = &[];
+    for (source, previous, ended, changed) in [
+        (&unlearned_source, none, false, true),
+        (&unlearned_source, none, false, false),
+        (&carried_again, std::slice::from_ref(&older), false, true),
+        (&learned_source, none, false, false),
+        (&replaced_source, none, true, false),
+        (&recorded(&closed), none, true, false),
+    ] {
+        assert_eq!(
+            registry.save_checkpoint_hint(source, previous, ended),
+            Ok(changed)
+        );
+    }
+    assert_eq!(hint(&registry, unlearned.id).as_deref(), Some("recorded"));
+    assert_eq!(hint(&registry, older.id).as_deref(), Some("recorded"));
+    assert_eq!(hint(&registry, learned.id).as_deref(), Some("learned"));
+    assert_eq!(hint(&registry, replaced.id), None);
+
+    // The hint read as the daemon stopped for an update is the later one, if
+    // nothing has run since.
+    assert_eq!(
+        registry.save_checkpoint_hint(&learned_source, none, true),
+        Ok(true)
+    );
+    assert_eq!(hint(&registry, learned.id).as_deref(), Some("recorded"));
 }
 
 /// A Codex agent bound to an owned listener before its provider names the
@@ -4159,12 +4305,20 @@ fn unnamed_codex_agent(
     request: &mut Submit,
     key: &str,
 ) -> UnnamedCodexAgent {
+    bound_codex_agent(registry, request, key, owned_codex())
+}
+
+fn bound_codex_agent(
+    registry: &mut Registry,
+    request: &mut Submit,
+    key: &str,
+    unnamed: crate::chat::Session,
+) -> UnnamedCodexAgent {
     if let Destination::New(spec) = &mut request.destination {
         spec.provider = Provider::Codex;
     }
     request.idempotency_key = key.into();
     let accepted = registry.submit_agent(&Origin::User, request, 1).unwrap();
-    let unnamed = owned_codex();
     registry
         .bind_agent(
             accepted.agent.id,
@@ -4183,6 +4337,290 @@ fn unnamed_codex_agent(
         scope: crate::workspace_model::views::Scope::Channel(accepted.agent.channel().unwrap()),
         unnamed,
         named,
+    }
+}
+
+/// Replaying an update issues its chats new capabilities before their agents
+/// move on. Starts that then failed must not cost the chats the IDs that only
+/// the checkpoint has, and a conversation started since must not get them.
+#[test]
+fn refused_starts_do_not_keep_a_chat_from_its_checkpoints_conversation() {
+    use crate::upgrade::handoff;
+    let (mut registry, _directory, mut request) = fixture();
+    let issue = |registry: &mut Registry, chat: &crate::chat::Session| {
+        let mut started = chat.clone();
+        started.proof.as_mut().unwrap().host_incarnation =
+            crate::model::HostIncarnation::new(uuid::Uuid::new_v4().to_string());
+        let started = HostedSession::Chat(started);
+        registry.fresh_agent_authority(&started).unwrap();
+        started
+    };
+    let agents: Vec<_> = ["replayed", "elsewhere", "unnamed", "moved-on"]
+        .into_iter()
+        .map(|key| unnamed_codex_agent(&mut registry, &mut request, key))
+        .collect();
+    let thread = || uuid::Uuid::new_v4().to_string();
+    let threads: Vec<_> = agents.iter().map(|_| thread()).collect();
+    let mut shown: Vec<_> = agents.iter().map(|agent| agent.unnamed.clone()).collect();
+    // This card has a conversation that its agent doesn't know of.
+    shown[3] = with_thread(&shown[3], &thread());
+    for (agent, chat) in agents.iter().zip(&shown) {
+        registry
+            .apply(&ModelEdit::SeedView {
+                scope: agent.scope.clone(),
+                panes: vec![chat_pane(agent.pane, chat)],
+                closed: vec![],
+            })
+            .unwrap();
+    }
+    let mut issued = Vec::new();
+    for _start in 0..3 {
+        issued = agents
+            .iter()
+            .zip(&threads)
+            .map(|(agent, thread)| issue(&mut registry, &with_thread(&agent.unnamed, thread)))
+            .collect();
+    }
+    // Since then, one chat went on in another conversation, and one in a
+    // conversation whose ID nothing recorded.
+    issued[1] = issue(&mut registry, &with_thread(&agents[1].unnamed, &thread()));
+    issued[2] = issue(&mut registry, &agents[2].unnamed);
+
+    let checkpoint: Vec<_> = agents
+        .iter()
+        .zip(&threads)
+        .map(|(agent, thread)| handoff::Chat {
+            source: agent.unnamed.clone(),
+            previous_sources: Vec::new(),
+            launch: with_thread(&agent.unnamed, thread).launch,
+        })
+        .collect();
+    let refused: Vec<_> = agents[1..].iter().map(|agent| agent.unnamed.id).collect();
+    for written in [vec![agents[0].unnamed.id], Vec::new()] {
+        assert_eq!(
+            registry.save_checkpoint_identities(&checkpoint, &fixture_listeners()),
+            IdentityWriteback {
+                written,
+                unrecoverable: refused.clone(),
+                failed: Vec::new(),
+            }
+        );
+        let learned = with_thread(&agents[0].unnamed, &threads[0]);
+        assert_eq!(
+            registry.agent(agents[0].agent).unwrap().session,
+            Some(HostedSession::Chat(learned.clone()))
+        );
+        assert_eq!(
+            saved_chat_pane(&registry, agents[0].pane),
+            (learned, Some(threads[0].clone()))
+        );
+        for ((agent, shown), issued) in agents.iter().zip(&shown).zip(&issued).skip(1) {
+            let bound = HostedSession::Chat(agent.unnamed.clone());
+            assert_eq!(registry.agent(agent.agent).unwrap().session, Some(bound));
+            assert_eq!(saved_chat_pane(&registry, agent.pane).0, *shown);
+            let source = registry.retained_agent_authority_source(agent.unnamed.id);
+            assert_eq!(source.unwrap().as_ref(), Some(issued));
+        }
+    }
+}
+
+/// A replay also rewrites a paired terminal's continuity and a legacy Codex
+/// chat's listener. Only what it would have written for this very chat is its
+/// own; every other capability stays, and the chat is reported.
+#[test]
+fn only_the_replays_own_terminal_and_listener_changes_return_a_chat() {
+    use crate::{
+        chat::Session,
+        model::{HostIncarnation, HostSessionProof, TerminalContinuity, TerminalSession},
+        upgrade::handoff,
+    };
+    let (mut registry, _directory, mut request) = fixture();
+    let paired = || {
+        let mut chat = owned_codex();
+        let proof = chat.proof.clone().unwrap();
+        chat.terminal = Some(Box::new(TerminalSession {
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            id: chat.id,
+            launch: chat.launch.recipe.clone(),
+            transcript_path: None,
+            resume_hint: None,
+            continuity: hosted_by(&proof),
+        }));
+        chat
+    };
+    // As issued before a listener was recorded beside its recipe.
+    let legacy_at = |root: &str| {
+        let mut chat = owned_codex();
+        chat.owned_codex_listener = None;
+        chat.launch.recipe.arguments = vec![
+            "--remote".into(),
+            format!("unix://{root}/cagents-codex-{}/control.sock", chat.id),
+        ];
+        chat
+    };
+    let new_proof = |chat: &Session| HostSessionProof {
+        host_incarnation: HostIncarnation::new(uuid::Uuid::new_v4().to_string()),
+        ..chat.proof.clone().unwrap()
+    };
+    let relaunch = |chat: &Session| TerminalContinuity::RelaunchAvailable {
+        recipe: chat.launch.terminal_recipe().unwrap(),
+        last_exit: None,
+    };
+    let claim = |chat: &mut Session, root: &str, allocator: &HostSessionProof| {
+        assert!(chat.claim_owned_codex_listener(std::path::Path::new(root), allocator));
+    };
+    // `started` arrives as the checkpoint's chat in the new daemon.
+    type Start<'a> = &'a dyn Fn(&mut Session, &HostSessionProof);
+    let thread = || uuid::Uuid::new_v4().to_string();
+    let cases: [(&str, Session, bool, Start<'_>); 11] = [
+        ("terminal to relaunch", paired(), true, &|started, _| {
+            started.terminal.as_mut().unwrap().continuity = relaunch(started);
+        }),
+        (
+            "terminal the new daemon runs",
+            paired(),
+            true,
+            &|started, proof| {
+                started.terminal.as_mut().unwrap().continuity = hosted_by(proof);
+            },
+        ),
+        (
+            "claimed listener",
+            legacy_at("/run/fixture"),
+            true,
+            &|started, proof| {
+                claim(started, "/run/fixture", proof);
+            },
+        ),
+        ("another terminal", paired(), false, &|started, _| {
+            let continuity = relaunch(started);
+            let terminal = started.terminal.as_mut().unwrap();
+            terminal.id = TerminalId::new();
+            terminal.continuity = continuity;
+        }),
+        (
+            "terminal of another daemon",
+            paired(),
+            false,
+            &|started, _| {
+                let another = new_proof(started);
+                started.terminal.as_mut().unwrap().continuity = hosted_by(&another);
+            },
+        ),
+        (
+            "terminal of another conversation",
+            paired(),
+            false,
+            &|started, _| {
+                let continuity = relaunch(&with_thread(started, &thread()));
+                started.terminal.as_mut().unwrap().continuity = continuity;
+            },
+        ),
+        ("terminal left as it was", paired(), false, &|_, _| {}),
+        (
+            "listener never claimed",
+            legacy_at("/run/fixture"),
+            false,
+            &|_, _| {},
+        ),
+        (
+            "listener elsewhere",
+            legacy_at("/run/elsewhere"),
+            false,
+            &|started, proof| {
+                claim(started, "/run/elsewhere", proof);
+            },
+        ),
+        (
+            "listener of another daemon",
+            legacy_at("/run/fixture"),
+            false,
+            &|started, _| {
+                let another = new_proof(started);
+                claim(started, "/run/fixture", &another);
+            },
+        ),
+        (
+            "conversation started since",
+            paired(),
+            false,
+            &|started, _| {
+                started.launch.session_id = Some(thread());
+                started.terminal.as_mut().unwrap().continuity = relaunch(started);
+            },
+        ),
+    ];
+
+    let mut chats = Vec::new();
+    for (name, source, returns, start) in cases {
+        let agent = bound_codex_agent(&mut registry, &mut request, name, source);
+        registry
+            .apply(&ModelEdit::SeedView {
+                scope: agent.scope.clone(),
+                panes: vec![chat_pane(agent.pane, &agent.unnamed)],
+                closed: vec![],
+            })
+            .unwrap();
+        let learned = with_thread(&agent.unnamed, &thread());
+        let mut started = learned.clone();
+        let proof = new_proof(&agent.unnamed);
+        started.proof = Some(proof.clone());
+        start(&mut started, &proof);
+        let started = HostedSession::Chat(started);
+        registry.fresh_agent_authority(&started).unwrap();
+        chats.push((name, returns, agent, learned, started));
+    }
+    let checkpoint: Vec<_> = chats
+        .iter()
+        .map(|(_, _, agent, learned, _)| handoff::Chat {
+            source: agent.unnamed.clone(),
+            previous_sources: Vec::new(),
+            launch: learned.launch.clone(),
+        })
+        .collect();
+    let ids = |returned: bool| -> Vec<_> {
+        chats
+            .iter()
+            .filter(|(_, returns, ..)| *returns == returned)
+            .map(|(_, _, agent, ..)| agent.unnamed.id)
+            .collect()
+    };
+    for written in [ids(true), Vec::new()] {
+        assert_eq!(
+            registry.save_checkpoint_identities(&checkpoint, &fixture_listeners()),
+            IdentityWriteback {
+                written,
+                unrecoverable: ids(false),
+                failed: Vec::new(),
+            }
+        );
+        for (name, returns, agent, learned, started) in &chats {
+            let expected = if *returns { learned } else { &agent.unnamed };
+            assert_eq!(
+                registry.agent(agent.agent).unwrap().session,
+                Some(HostedSession::Chat(expected.clone())),
+                "{name}"
+            );
+            assert_eq!(
+                saved_chat_pane(&registry, agent.pane).0,
+                *expected,
+                "{name}"
+            );
+            if !returns {
+                let issued = registry.retained_agent_authority_source(agent.unnamed.id);
+                assert_eq!(issued.unwrap().as_ref(), Some(started), "{name}");
+            }
+        }
+    }
+}
+
+fn hosted_by(proof: &crate::model::HostSessionProof) -> crate::model::TerminalContinuity {
+    crate::model::TerminalContinuity::DetachedSameBoot {
+        host_session_id: proof.host_session_id.clone(),
+        boot_id: proof.boot_id.clone(),
+        host_incarnation: proof.host_incarnation.clone(),
     }
 }
 
@@ -5621,45 +6059,21 @@ fn user_retains_100_completed_conversations_with_names_ownership_and_retries() {
     assert_eq!(registry.agents(Some(&origin)).unwrap().len(), 100);
 }
 
+/// Slots bound what runs at once. Agents whose work is done stay open for
+/// their owner to go back to, however many there are.
 #[test]
-fn child_keeps_64_open_conversation_limit_after_completion() {
+fn finished_agents_left_open_never_stop_their_starter_from_starting_another() {
     let (mut registry, _directory, mut request) = fixture();
     let origin = capacity_child_origin(&mut registry);
-    let mut last = None;
-    for index in 0..MAX_CHILDREN {
+    for index in 0..70 {
         request.idempotency_key = format!("delegated-{index}");
         let accepted = registry.submit_agent(&origin, &request, 10).unwrap();
+        assert!(accepted.created);
         finish_capacity_run(&mut registry, &accepted);
-        last = Some(accepted.agent.id);
     }
-    let retry = registry.submit_agent(&origin, &request, 40).unwrap();
-    assert!(!retry.created);
-    assert_eq!(Some(retry.agent.id), last);
-    let before = registry.model().unwrap();
-    request.idempotency_key = "delegated-over-limit".into();
-    assert!(
-        registry
-            .submit_agent(&origin, &request, 41)
-            .unwrap_err()
-            .to_string()
-            .contains("child limit")
-    );
-    assert_eq!(registry.agents(Some(&origin)).unwrap().len(), MAX_CHILDREN);
-    assert_eq!(registry.model().unwrap(), before);
-    assert!(
-        registry
-            .agents(Some(&origin))
-            .unwrap()
-            .iter()
-            .all(|agent| !agent.closed)
-    );
-    // A full delegated scope does not consume the user's open quota.
-    assert!(
-        registry
-            .submit_agent(&Origin::User, &request, 42)
-            .unwrap()
-            .created
-    );
+    let agents = registry.agents(Some(&origin)).unwrap();
+    assert_eq!(agents.len(), 70);
+    assert!(agents.iter().all(|agent| !agent.closed));
 }
 
 #[test]
@@ -5684,7 +6098,7 @@ fn any_one_caller_may_have_every_slot_with_uncertain_or_active_runs() {
                 state: [
                     State::Accepted,
                     State::Running,
-                    State::Waiting,
+                    State::Running, // Asked something and was answered.
                     State::Interrupted,
                 ][index % 4],
             });
@@ -5702,12 +6116,18 @@ fn any_one_caller_may_have_every_slot_with_uncertain_or_active_runs() {
                         )
                         .unwrap();
                     if index % 4 == 2 {
-                        registry
+                        let asked = registry
                             .update_agent_run(run.id, run.revision, Update::Waiting, 12)
+                            .unwrap();
+                        registry
+                            .update_agent_run(run.id, asked.revision, Update::Resumed, 13)
                             .unwrap();
                     }
                 }
                 _ => {
+                    registry
+                        .bind_agent(accepted.agent.id, None, source_since_boot())
+                        .unwrap();
                     registry
                         .update_agent_run(
                             accepted.run.id,
@@ -5746,6 +6166,260 @@ fn any_one_caller_may_have_every_slot_with_uncertain_or_active_runs() {
         );
         assert_eq!(registry.model().unwrap(), before);
         assert_eq!(registry.agents(Some(&origin)).unwrap().len(), limit);
+    }
+}
+
+/// A process this start of the computer issued, which may still run.
+fn source_since_boot() -> HostedSession {
+    let mut session = source();
+    let HostedSession::Chat(chat) = &mut session else {
+        unreachable!()
+    };
+    chat.proof.as_mut().unwrap().boot_id = crate::model::current_boot_id().unwrap();
+    session
+}
+
+/// Agents whose provider waits for an answer hold no slot, so a message still
+/// starts their idle owner. The answered runs go on at once, and nothing else
+/// starts until the count is below the limit again.
+#[test]
+fn agents_stopped_on_a_question_leave_their_slots_to_a_message_for_their_owner() {
+    let (mut registry, _directory, mut request) = fixture();
+    registry.use_concurrency(concurrency::Setting::fixed(2));
+    let (owner, source) = agent_in_a_turn(&mut registry, &request);
+    let run = registry.agent_run(owner.run.id).unwrap();
+    registry
+        .update_agent_run(
+            run.id,
+            run.revision,
+            Update::Finished {
+                state: State::Succeeded,
+                result: Default::default(),
+            },
+            2,
+        )
+        .unwrap();
+
+    let asking: Vec<_> = (0..2)
+        .map(|index| {
+            request.idempotency_key = format!("asking-{index}");
+            let accepted = registry.submit_agent(&Origin::User, &request, 3).unwrap();
+            let started = Update::Started {
+                provider_key: format!("asking-{index}"),
+            };
+            registry
+                .update_agent_run(accepted.run.id, accepted.run.revision, started, 4)
+                .unwrap()
+        })
+        .collect();
+    let message = pending_message(&mut registry, &source, "They ask you", 5);
+    assert!(matches!(
+        hand_message(&mut registry, &owner.agent, &source, &message, 6),
+        MessageHandoff::NoSlot
+    ));
+
+    let asked: Vec<_> = asking
+        .iter()
+        .map(|run| {
+            registry
+                .update_agent_run(run.id, run.revision, Update::Waiting, 7)
+                .unwrap()
+        })
+        .collect();
+    assert!(matches!(
+        hand_message(&mut registry, &owner.agent, &source, &message, 8),
+        MessageHandoff::Accepted(_)
+    ));
+    for run in &asked {
+        let run = registry
+            .update_agent_run(run.id, run.revision, Update::Resumed, 9)
+            .unwrap();
+        assert_eq!(run.state, State::Running);
+    }
+
+    request.idempotency_key = "one-more".into();
+    let AcceptanceError::LimitReached(refusal) = registry
+        .submit_agent(&Origin::User, &request, 10)
+        .unwrap_err()
+    else {
+        panic!("answered runs hold their slots again");
+    };
+    assert_eq!((refusal.running, refusal.limit), (3, 2));
+}
+
+/// With every slot taken, a message whose sender waits for the answer still
+/// starts its idle recipient, after what was sent to it earlier. Once nobody
+/// waits any more, messages wait for a slot again.
+#[test]
+fn a_question_reaches_its_recipient_while_every_slot_is_taken() {
+    let (mut registry, _directory, mut request) = fixture();
+    registry.use_concurrency(concurrency::Setting::fixed(1));
+    let (asked, source) = agent_in_a_turn(&mut registry, &request);
+    let run = registry.agent_run(asked.run.id).unwrap();
+    registry
+        .update_agent_run(
+            run.id,
+            run.revision,
+            Update::Finished {
+                state: State::Succeeded,
+                result: Default::default(),
+            },
+            2,
+        )
+        .unwrap();
+    request.idempotency_key = "asker".into();
+    registry.submit_agent(&Origin::User, &request, 3).unwrap();
+
+    let report = pending_message(&mut registry, &source, "When you can", 4);
+    let question = crate::agent_execution::mailbox::Message {
+        id: crate::model::MessageId::new(),
+        body: "Which one?".into(),
+        wait_until_ms: Some(100),
+        created_ms: 5,
+        ..report.clone()
+    };
+    registry.post_message(&question).unwrap();
+
+    assert!(matches!(
+        hand_message(&mut registry, &asked.agent, &source, &report, 100),
+        MessageHandoff::NoSlot
+    ));
+    assert!(matches!(
+        hand_message(&mut registry, &asked.agent, &source, &question, 6),
+        MessageHandoff::Behind
+    ));
+    assert!(matches!(
+        hand_message(&mut registry, &asked.agent, &source, &report, 7),
+        MessageHandoff::Accepted(_)
+    ));
+    assert!(matches!(
+        hand_message(&mut registry, &asked.agent, &source, &question, 8),
+        MessageHandoff::Accepted(_)
+    ));
+}
+
+/// `count` agents of one caller, each cut off in the process `session` makes.
+fn cut_off_agents(
+    registry: &mut Registry,
+    request: &Submit,
+    count: usize,
+    session: impl Fn() -> HostedSession,
+) -> Vec<Accepted> {
+    let agents: Vec<_> = (0..count)
+        .map(|index| {
+            let request = Submit {
+                idempotency_key: format!("cut-off-{index}"),
+                ..request.clone()
+            };
+            let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+            assert!(registry.claim_agent_dispatch(&accepted, 2).unwrap());
+            registry
+                .bind_agent(accepted.agent.id, None, session())
+                .unwrap();
+            accepted
+        })
+        .collect();
+    registry.interrupt_unproven_agent_runs(3).unwrap();
+    for agent in &agents {
+        assert_eq!(
+            registry.agent_run(agent.run.id).unwrap().state,
+            State::Interrupted
+        );
+    }
+    agents
+}
+
+/// Agents cut off before the computer last started left no process, so they
+/// keep no slot from a new one. Nothing is sent to them again until their
+/// owner says so, and that takes a slot like any other run.
+#[test]
+fn agents_cut_off_before_a_restart_of_the_computer_hold_no_slot() {
+    let (mut registry, _directory, mut request) = fixture();
+    registry.use_concurrency(concurrency::Setting::fixed(20));
+    let cut_off = cut_off_agents(&mut registry, &request, 20, source);
+
+    request.idempotency_key = "after-restart".into();
+    let first = registry.submit_agent(&Origin::User, &request, 10).unwrap();
+    assert!(first.created);
+    for agent in &cut_off {
+        let id = agent.agent.id;
+        assert!(registry.agent_has_unverified_run(id).unwrap());
+        let refused = registry
+            .submit_agent(&Origin::User, &follow_up(id, &format!("plain-{id}")), 11)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains(&agent.run.id.to_string()), "{refused}");
+    }
+
+    let go_on = |registry: &mut Registry, cut: &Accepted| {
+        registry.submit_agent_with_spec(
+            &Origin::User,
+            &follow_up(cut.agent.id, &format!("go-on-{}", cut.agent.id)),
+            Selection::default(),
+            Some(cut.run.id),
+            12,
+        )
+    };
+    for cut in &cut_off[..19] {
+        go_on(&mut registry, cut).unwrap();
+    }
+    let AcceptanceError::LimitReached(refusal) = go_on(&mut registry, &cut_off[19]).unwrap_err()
+    else {
+        panic!("continuing one that holds no slot goes past the limit");
+    };
+    assert_eq!((refusal.running, refusal.limit), (20, 20));
+    finish_capacity_run(&mut registry, &first);
+    go_on(&mut registry, &cut_off[19]).unwrap();
+}
+
+/// A run cut off since the computer started may still have its process. It
+/// keeps its slot until that process is proved to have stopped, and doesn't
+/// take one again when the conversation runs again.
+#[test]
+fn a_cut_off_run_keeps_its_slot_until_its_process_is_gone() {
+    for in_another in [true, false] {
+        let (mut registry, _directory, mut request) = fixture();
+        registry.use_concurrency(concurrency::Setting::fixed(1));
+        let cut_off = cut_off_agents(&mut registry, &request, 1, source_since_boot);
+        let id = cut_off[0].agent.id;
+        request.idempotency_key = "another".into();
+        let AcceptanceError::LimitReached(refusal) = registry
+            .submit_agent(&Origin::User, &request, 10)
+            .unwrap_err()
+        else {
+            panic!("its process may still run");
+        };
+        assert_eq!(refusal.holders[0].run, cut_off[0].run.id);
+
+        let previous = registry.agent(id).unwrap().session.unwrap();
+        assert!(registry.stop_agent_process(&previous, 11).unwrap());
+        let another = registry.submit_agent(&Origin::User, &request, 12).unwrap();
+        finish_capacity_run(&mut registry, &another);
+
+        let HostedSession::Chat(previous) = previous else {
+            unreachable!()
+        };
+        if in_another {
+            let mut successor = previous.clone();
+            successor.proof.as_mut().unwrap().host_incarnation =
+                crate::model::HostIncarnation::new("reopened");
+            assert!(
+                registry
+                    .adopt_successor(&previous, &successor, None)
+                    .unwrap()
+            );
+        } else {
+            assert!(registry.agent_process_runs_again(id, &previous).unwrap());
+        }
+        assert!(!registry.agent_process_ended(id).unwrap());
+        assert!(registry.agent_has_unverified_run(id).unwrap());
+        request.idempotency_key = "after-reopening".into();
+        assert!(
+            registry
+                .submit_agent(&Origin::User, &request, 40)
+                .unwrap()
+                .created
+        );
     }
 }
 
@@ -5800,8 +6474,7 @@ fn the_run_limit_spans_user_child_and_automation_origins() {
 }
 
 /// An agent whose run was interrupted stands at that run, though a
-/// prompt queued behind it is later: the interrupted run keeps its slot
-/// and the agent waits for an acknowledgment. This is what
+/// prompt queued behind it is later: the agent waits for an acknowledgment. This is what
 /// `agent close --interrupted` looks for.
 #[test]
 fn an_interrupted_run_is_where_its_agent_stands_despite_a_later_queued_run() {
@@ -6690,6 +7363,8 @@ fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
         .submit_agent(&Origin::User, &follow_up(agent, "before-restart"), 11)
         .unwrap();
     assert!(registry.claim_agent_dispatch(&head, 12).unwrap());
+    let pending = source_since_boot();
+    registry.reserve_agent_launch(agent, &pending).unwrap();
     registry.interrupt_unproven_agent_runs(13).unwrap();
     let interrupted = registry.agent_run(head.run.id).unwrap();
     for index in 1..concurrency::DEFAULT_TOTAL {
@@ -6720,7 +7395,7 @@ fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
         refuse.contains("interrupted without proof of its outcome"),
         "{refuse}"
     );
-    assert!(refuse.contains(&format!("--acknowledge-interrupted {}", interrupted.id)));
+    assert!(refuse.contains(&interrupted.id.to_string()), "{refuse}");
 
     let submit = |registry: &mut Registry, origin: &Origin, acknowledges| {
         registry.submit_agent_with_spec(
@@ -6740,8 +7415,6 @@ fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
     );
     assert!(submit(&mut registry, &Origin::User, queued.run.id).is_err());
 
-    let pending = source();
-    registry.reserve_agent_launch(agent, &pending).unwrap();
     assert!(
         submit(&mut registry, &Origin::User, interrupted.id)
             .unwrap_err()
@@ -6749,9 +7422,12 @@ fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
             .contains("unresolved provider launch")
     );
     assert_eq!(registry.standing_agent_run(agent).unwrap(), interrupted);
-    registry
-        .clear_quiescent_agent_launch(agent, &pending)
-        .unwrap();
+    registry.bind_agent(agent, None, pending).unwrap();
+    let refuse = registry
+        .submit_agent(&Origin::User, &request, 15)
+        .unwrap_err()
+        .to_string();
+    assert!(refuse.contains(&interrupted.id.to_string()), "{refuse}");
 
     // Both a discarded queued run and the slot transfer wait for the
     // continuation to commit successfully.
@@ -6811,7 +7487,9 @@ fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
     let retry = submit(&mut registry, &Origin::User, interrupted.id).unwrap();
     assert!(!retry.created);
     assert_eq!(retry.run, accepted.run);
-    assert!(registry.submit_agent(&Origin::User, &request, 18).is_err());
+    let unnamed = registry.submit_agent(&Origin::User, &request, 18).unwrap();
+    assert!(!unnamed.created);
+    assert_eq!(unnamed.run, accepted.run);
 
     finish_capacity_run(&mut registry, &accepted);
     assert!(
@@ -6824,6 +7502,42 @@ fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
         .submit_agent(&Origin::User, &follow_up(agent, "ordinary"), 32)
         .unwrap_err();
     assert!(matches!(next, AcceptanceError::LimitReached(_)));
+}
+
+/// Continuing past a run that ended without proof of its outcome ends what
+/// waited behind it. A message among that goes back to wait, so its run
+/// doesn't ask for it to be sent again.
+#[test]
+fn a_message_behind_a_cut_off_run_says_it_still_arrives() {
+    use crate::agent_execution::mailbox::State as Mail;
+    let (mut registry, _directory, spawn) = fixture();
+    let head = registry.submit_agent(&Origin::User, &spawn, 1).unwrap();
+    let agent = head.agent.id;
+    // Claimed and never confirmed started, it can't go on by itself.
+    assert!(registry.claim_agent_dispatch(&head, 2).unwrap());
+    let source = source();
+    registry.bind_agent(agent, None, source.clone()).unwrap();
+    registry.register_agent_authority(&source).unwrap();
+    let (message, queued) = message_run(&mut registry, &head.agent, &source, 3);
+    assert_eq!(message_state(&registry, &message), Mail::Delivered);
+    registry.interrupt_unproven_agent_runs(4).unwrap();
+
+    registry
+        .submit_agent_with_spec(
+            &Origin::User,
+            &follow_up(agent, "continue"),
+            Selection::default(),
+            Some(head.run.id),
+            5,
+        )
+        .unwrap();
+    let run = registry.agent_run(queued.run.id).unwrap();
+    assert_eq!(run.state, State::Failed);
+    assert_eq!(
+        run.result.diagnostic.as_deref(),
+        Some(UNVERIFIED_BEHIND_MESSAGE)
+    );
+    assert_eq!(message_state(&registry, &message), Mail::Pending);
 }
 
 #[test]
@@ -6856,11 +7570,15 @@ fn an_old_acknowledgment_cannot_clear_a_new_interruption() {
         ..follow_up.clone()
     };
     let stale = continue_run(&mut registry, &different, first.run.id).unwrap_err();
-    assert!(
-        stale
-            .to_string()
-            .contains(&format!("--acknowledge-interrupted {}", second.run.id))
-    );
+    assert!(stale.to_string().contains(&second.run.id.to_string()));
+    // A retry that names no run finds what was accepted; one that names
+    // another run asks for something else.
+    let unnamed = registry
+        .previous_agent_acceptance(&Origin::User, &follow_up)
+        .unwrap()
+        .unwrap();
+    assert_eq!(unnamed.run.id, second.run.id);
+    assert!(continue_run(&mut registry, &follow_up, second.run.id).is_err());
     let third = continue_run(&mut registry, &different, second.run.id).unwrap();
     drop(registry);
     let db = directory.path().join("model.sqlite3");
@@ -6929,61 +7647,43 @@ fn a_configured_limit_replaces_the_default_in_every_connection() {
 }
 
 #[test]
-fn competing_transactions_preserve_child_and_user_run_boundaries() {
-    for child_limit in [true, false] {
-        let (mut registry, _directory, mut request) = fixture();
-        let origin = if child_limit {
-            capacity_child_origin(&mut registry)
-        } else {
-            Origin::User
-        };
-        let count = if child_limit {
-            MAX_CHILDREN - 1
-        } else {
-            concurrency::DEFAULT_TOTAL - 1
-        };
-        for index in 0..count {
-            request.idempotency_key = format!("before-race-{index}");
-            let accepted = registry.submit_agent(&origin, &request, 10).unwrap();
-            if child_limit {
-                finish_capacity_run(&mut registry, &accepted);
-            }
-        }
-        let before = registry.model().unwrap();
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let mut workers = Vec::new();
-        for index in 0..2 {
-            let mut connection = registry.execution_connection().unwrap();
-            let mut request = request.clone();
-            request.idempotency_key = format!("race-{index}");
-            let origin = origin.clone();
-            let barrier = barrier.clone();
-            workers.push(std::thread::spawn(move || {
-                barrier.wait();
-                connection.submit_agent(&origin, &request, 40)
-            }));
-        }
-        let results = workers
-            .into_iter()
-            .map(|worker| worker.join())
-            .collect::<Vec<_>>();
-        let results = results.into_iter().map(Result::unwrap).collect::<Vec<_>>();
-        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
-        let rejected = results
-            .iter()
-            .find_map(|result| result.as_ref().err())
-            .unwrap();
-        assert!(rejected.to_string().contains(if child_limit {
-            "child limit"
-        } else {
-            "concurrency limit"
-        }));
-        assert_eq!(registry.agents(Some(&origin)).unwrap().len(), count + 1);
-        assert_eq!(
-            registry.model().unwrap().channels.len(),
-            before.channels.len() + 1
-        );
+fn competing_transactions_take_the_last_slot_once() {
+    let (mut registry, _directory, mut request) = fixture();
+    let origin = Origin::User;
+    let count = concurrency::DEFAULT_TOTAL - 1;
+    for index in 0..count {
+        request.idempotency_key = format!("before-race-{index}");
+        registry.submit_agent(&origin, &request, 10).unwrap();
     }
+    let before = registry.model().unwrap();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let mut workers = Vec::new();
+    for index in 0..2 {
+        let mut connection = registry.execution_connection().unwrap();
+        let mut request = request.clone();
+        request.idempotency_key = format!("race-{index}");
+        let origin = origin.clone();
+        let barrier = barrier.clone();
+        workers.push(std::thread::spawn(move || {
+            barrier.wait();
+            connection.submit_agent(&origin, &request, 40)
+        }));
+    }
+    let results = workers
+        .into_iter()
+        .map(|worker| worker.join().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    let rejected = results
+        .iter()
+        .find_map(|result| result.as_ref().err())
+        .unwrap();
+    assert!(rejected.to_string().contains("concurrency limit"));
+    assert_eq!(registry.agents(Some(&origin)).unwrap().len(), count + 1);
+    assert_eq!(
+        registry.model().unwrap().channels.len(),
+        before.channels.len() + 1
+    );
 }
 
 #[test]

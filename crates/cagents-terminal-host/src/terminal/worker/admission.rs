@@ -64,7 +64,6 @@ impl Budget {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn used(&self) -> usize {
         self.capacity - *self.available.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -109,6 +108,10 @@ impl StoragePool {
             bytes: Budget::new(bytes),
             frames: Budget::new(frames),
         }
+    }
+    /// Whether nothing holds a reservation.
+    pub(super) fn is_free(&self) -> bool {
+        self.frames.used() == 0
     }
     pub(super) fn reserve(&self, bytes: usize, frames: usize) -> Option<Arc<StoragePermit>> {
         Some(Arc::new(StoragePermit {

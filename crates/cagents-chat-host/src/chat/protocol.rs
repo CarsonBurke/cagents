@@ -94,8 +94,7 @@ fn turns_stopped_by_updates() -> HashSet<String> {
 /// The step that shows context a hook added for the model, whichever
 /// provider ran the hook.
 pub(crate) const HOOK_CONTEXT: &str = "Hook context";
-/// The name of the step that replaces a conversation's context with a summary.
-pub(crate) const COMPACT_CONTEXT: &str = "Compact context";
+pub(crate) use crate::chat::COMPACT_CONTEXT;
 
 /// Why a follow-up doesn't stop a turn: the stop could reach the message
 /// instead, which starts by itself.
@@ -718,6 +717,9 @@ pub struct Step {
     /// A provider reply for one exact interactive submission, separate from
     /// the output and lifecycle of whichever turn is currently running.
     pub prompt_acknowledgement: Option<PromptAcknowledgement>,
+    /// The prompt only went to the provider's queue, so no turn begins until
+    /// the provider says one did.
+    pub prompt_queued: bool,
     /// The reader's messages in these events that the reader queued for
     /// after the turn under way, by item ID, where the provider takes them
     /// into the same run. Each begins an exchange of its own rather than
@@ -764,6 +766,16 @@ impl Step {
             })
             && text
     }
+
+    /// Adds the answer to one submission to those the step already gives.
+    pub(in crate::chat) fn settle_prompt(&mut self, request: String, result: Result<(), String>) {
+        let mut settled = self
+            .prompt_acknowledgement
+            .take()
+            .map_or_else(Vec::new, PromptAcknowledgement::settled);
+        settled.push((request, result));
+        self.prompt_acknowledgement = Some(PromptAcknowledgement::SettledTogether(settled));
+    }
 }
 
 #[derive(Debug)]
@@ -773,6 +785,19 @@ pub enum PromptAcknowledgement {
         request: String,
         result: Result<(), String>,
     },
+    /// Several submissions that one frame answers for.
+    SettledTogether(Vec<(String, Result<(), String>)>),
+}
+
+impl PromptAcknowledgement {
+    /// Each submission this answers, with its result.
+    pub(in crate::chat) fn settled(self) -> Vec<(String, Result<(), String>)> {
+        match self {
+            Self::Pending(_) => Vec::new(),
+            Self::Settled { request, result } => vec![(request, result)],
+            Self::SettledTogether(settled) => settled,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -965,6 +990,18 @@ pub trait Adapter: Send {
         StoppedContinuity::None
     }
 
+    /// The permission mode the person last chose, where the provider hasn't
+    /// shown it. It may have taken it all the same.
+    fn unanswered_permission_mode(&self) -> Option<String> {
+        None
+    }
+
+    /// Whether the provider may begin work by itself as soon as the
+    /// conversation is opened again, or could for all that is known.
+    fn may_begin_by_itself(&self) -> bool {
+        false
+    }
+
     /// Maintain the saved receipt for a turn whose outcome the provider
     /// could not confirm. An idle unknown outcome supplies its finish time.
     fn maintain_turn_outcome(&mut self, _unknown: Option<super::UnknownTurnOutcome>) {}
@@ -972,6 +1009,17 @@ pub trait Adapter: Send {
     /// that take it with the conversation rather than as a launch option.
     /// Called before [`Self::initialize`].
     fn trust_project(&mut self, _trust: crate::project_trust::CodexTrust) {}
+    /// Keeps the conversation to `limits`, those of its launch's settings that
+    /// come from a project that is off, for a provider whose settings are
+    /// replaced once it runs. Called before [`Self::initialize`].
+    fn restrict(&mut self, _limits: &serde_json::Map<String, Value>) {}
+    /// Starts the conversation with Codex's strictest approval policy where its
+    /// launch and project name none, for a configuration Codex takes it from
+    /// no longer. Called after [`Self::trust_project`].
+    fn always_ask(&mut self) {}
+    /// How the conversation starts should its provider refuse the project's
+    /// own configuration. Called before [`Self::initialize`].
+    fn fall_back_without_project(&mut self, _fallback: crate::project_trust::CodexFallback) {}
     fn initialize(&mut self) -> Result<Step, String>;
     /// Preserve resource failures during history preparation without treating
     /// malformed initialization data as an invitation to repeat it.
@@ -987,6 +1035,12 @@ pub trait Adapter: Send {
     /// the turn it is for.
     fn held_stop(&self) -> HeldStop {
         HeldStop::None
+    }
+    /// Whether a turn is under way that no interrupt was sent for. A provider
+    /// that starts turns by itself can start one as the turn that closing
+    /// interrupted ends, and closing then interrupts that one too.
+    fn unstopped_turn_runs(&self) -> bool {
+        false
     }
     /// Whether a settled turn's outcome still waits on a provider reply, such
     /// as the acknowledgement of an interrupt sent before its result arrived.
@@ -1005,6 +1059,16 @@ pub trait Adapter: Send {
     /// A user operation outside the parent turn still awaits the provider.
     fn control_pending(&self) -> bool {
         false
+    }
+    /// A permission mode was asked for that the provider hasn't answered, so
+    /// the one shown isn't the last one chosen.
+    fn mode_pending(&self) -> bool {
+        false
+    }
+    /// What such a mode waits for, and what the person can do about it, where
+    /// that can take long: a sentence that goes on with what it then allows.
+    fn mode_wait(&self) -> Option<String> {
+        None
     }
     /// The first pending outcome that can settle without another frame.
     fn outcome_deadline(&self) -> Option<Instant> {
@@ -1030,14 +1094,24 @@ pub trait Adapter: Send {
         None
     }
     fn command(&mut self, command: Command) -> Result<Step, String>;
+    /// An earlier page nobody asked for, to fill a window that has room for
+    /// it. `None` if it would take reading far more than a page, which waits
+    /// until someone pages back.
+    fn fill_earlier(&mut self) -> Result<Option<Step>, String> {
+        self.command(Command::LoadEarlier).map(Some)
+    }
     /// A Stop requested through the chat surface. Adapters report reader
     /// attribution only for an exact Stop they can confirm.
     fn interrupt_by_reader(&mut self) -> Result<Step, String> {
         self.command(Command::Interrupt)
     }
 
-    /// The daemon's own interrupt, for an update. Closing a chat sends
-    /// [`Command::Interrupt`] itself.
+    /// The interrupt that closing the chat sends.
+    fn interrupt_for_close(&mut self) -> Result<Step, String> {
+        self.command(Command::Interrupt)
+    }
+
+    /// The daemon's own interrupt, for an update.
     fn interrupt_for_daemon(&mut self) -> Result<Step, String> {
         self.command(Command::Interrupt)
     }
@@ -1090,6 +1164,12 @@ pub trait Adapter: Send {
     fn compaction_pending(&self) -> bool {
         false
     }
+    /// The provider has yet to answer a stop that can still reach a turn it
+    /// began by itself. What is sent meanwhile could join that turn and end
+    /// with it, so it waits.
+    fn stop_unconfirmed(&self) -> bool {
+        false
+    }
     /// Whether the provider says it is compacting the conversation now, by
     /// itself or when asked to: the snapshot's `compacting`, which tells the
     /// reader why what the turn is to take in waits. Read after each step,
@@ -1098,6 +1178,12 @@ pub trait Adapter: Send {
     fn compacting(&self) -> bool {
         false
     }
+    /// The messages the person sent into the running turn that the provider
+    /// has yet to record. Another agent's are left out, as is what the queue
+    /// it reports holds. Read after each step.
+    fn unread_prompts(&self) -> super::UnreadPrompts {
+        super::UnreadPrompts::Unsaid
+    }
     /// Whether the courier may steer a message into the running turn now: the
     /// provider either takes it into the turn as it is sent, or says whether
     /// it took it (see [`Self::courier_steer_pending`]) before the courier
@@ -1105,6 +1191,11 @@ pub trait Adapter: Send {
     /// until they admit it keep the courier waiting for the turn to end.
     fn courier_steers(&self) -> bool {
         false
+    }
+    /// Starts a turn with the courier's `command`, a [`Command::Prompt`]
+    /// that another agent wrote and not the person.
+    fn courier_prompt(&mut self, command: Command) -> Result<Step, String> {
+        self.command(command)
     }
     /// Steers the courier's `command`, a steering [`Command::Prompt`], into
     /// the running turn. Unlike the person's steer, a provider's refusal is
@@ -1128,6 +1219,12 @@ pub trait Adapter: Send {
     fn courier_steer_unrun_at_close(&self) -> bool {
         false
     }
+    /// What to tell the reader about a settings change they made that the
+    /// provider, now closed, had yet to confirm, so that the conversation
+    /// won't have it when it runs again.
+    fn unkept_change_at_exit(&self) -> Option<super::Item> {
+        None
+    }
     /// Whether the conversation is busy only because the provider holds a
     /// courier message to start a turn of its own, the one it was meant for
     /// having ended. Closing need not wait for that turn, nor stop it: the
@@ -1148,12 +1245,22 @@ pub trait Adapter: Send {
     }
     /// Whether this exact pending answer grants or refuses more than this
     /// one request, as a choice remembered for the session or later does.
-    /// Providers with opaque action IDs must inspect their retained decision.
-    fn answer_lasts(&self, _request_id: &str, action: &str) -> bool {
-        matches!(
-            action,
-            "allow_session" | "acceptForSession" | "grant-session"
-        )
+    /// Read from the retained request: `None` for a request that isn't
+    /// pending or an action it doesn't offer, which nobody but the person may
+    /// then give. A provider that says nothing here has no agent answer it.
+    fn answer_lasts(&self, _request_id: &str, _action: &str) -> Option<bool> {
+        None
+    }
+    /// Whether this pending request is the person's alone to answer, whichever
+    /// way, as a provider that marks requests for a person says. `None` for a
+    /// request this provider doesn't know
+    /// as it is shown, which is never taken for one anybody may answer. See
+    /// [`crate::chat::Request::only_a_person_answers`].
+    fn only_a_person_answers(&self, request: &crate::chat::Request) -> Option<bool> {
+        for choice in &request.actions {
+            self.answer_lasts(&request.id, &choice.id)?;
+        }
+        Some(false)
     }
     /// How this provider reads one action of a pending request when it is
     /// offered as a one-tap answer: a plain allow, a plain refusal, or
@@ -1165,7 +1272,7 @@ pub trait Adapter: Send {
         request: &crate::chat::Request,
         action: &str,
     ) -> Option<crate::chat::PlainAnswer> {
-        if self.answer_lasts(&request.id, action) {
+        if self.answer_lasts(&request.id, action) == Some(true) {
             return None;
         }
         request.plain_answer_by_id(action)
@@ -1486,6 +1593,30 @@ pub fn create_claude_history_ending(
     bytes: u64,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     claude::create_history_ending(launch, bytes).map_err(|error| error.to_string())
+}
+
+/// How much of the end of a Claude transcript of `length` bytes to try before
+/// reading all of it, the least first. One that is most of the file saves too
+/// little to be tried.
+pub fn claude_history_endings(length: u64) -> impl Iterator<Item = u64> {
+    const ENDINGS: [u64; 2] = [8 * 1024 * 1024, 64 * 1024 * 1024];
+    ENDINGS.into_iter().filter(move |bytes| *bytes < length / 2)
+}
+
+/// How long a saved Claude conversation's transcript is, or 0 where it can't be
+/// opened: reading it says why.
+pub fn claude_transcript_length(launch: &Launch) -> u64 {
+    claude::transcript_length(launch)
+}
+
+/// A reader that opens on the newest page of a saved Claude conversation from
+/// about its last `bytes`, and reads the rest once an earlier page is asked
+/// for. It fails to open if the newest page needs more.
+pub fn create_claude_history_page(
+    launch: &Launch,
+    bytes: u64,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
+    claude::create_history_page(launch, bytes)
 }
 
 pub fn create_history_for_start(

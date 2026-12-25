@@ -1,3 +1,4 @@
+use super::super::test_support::{announced, bring_in_sight};
 use super::super::tests::{
     chat_runtime, chat_runtime_mut, history_app_for, item, presentation_text, publish, text,
     visible_text,
@@ -173,6 +174,22 @@ fn a_cut_off_chat_never_sets_a_draft_aside() {
     assert!(!shown.contains("Add a check first"), "{shown}");
 }
 
+/// Nor does it take along a file that still waits for its device.
+#[test]
+fn a_cut_off_chat_leaves_a_file_waiting_for_its_device() {
+    let (mut app, card, target, _handle) = answered();
+    told(&mut app, card, Some(CUT_OFF), Some(COMMANDS));
+    app.leave_attachment_unsent(card);
+    assert!(!offers(&app, card));
+    drop(app.handle_chat_ui(Action::CheckAndContinue(target)));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.is_idle());
+    assert!(runtime.attachment_inserts.unsent.is_some());
+    // The check waits beside the file, for the reader to send both.
+    let draft = runtime.composer.text();
+    assert!(draft.starts_with("You were cut off."), "{draft}");
+}
+
 /// It goes once the daemon no longer says so, as when the person marked the
 /// chat as done, and a turn that failed is said by its own notice.
 #[test]
@@ -232,4 +249,31 @@ fn a_crashed_chat_with_a_schedule_keeps_it_in_view() {
     assert!(has("Claude Code stopped unexpectedly"), "{shown:?}");
     assert!(has("This chat runs again at "), "{shown:?}");
     assert!(shown.iter().any(|text| text == "Scheduled"), "{shown:?}");
+}
+
+/// A chat opened on one that was cut off says nothing of it aloud; one cut
+/// off while its reader is there does.
+#[test]
+fn a_cut_off_is_said_to_a_reader_who_was_there() {
+    for watched in [false, true] {
+        let (mut app, card, target, handle) = answered();
+        bring_in_sight(&mut app, target);
+        let said = |app: &Cagents| {
+            announced(app, card)
+                .iter()
+                .any(|said| said == "Claude Code was cut off")
+        };
+        if watched {
+            publish(&mut app, target, &handle, |snapshot| snapshot.busy = true);
+            assert!(!said(&app));
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.busy = false;
+                snapshot.finished_at = chat::now_ms();
+            });
+        }
+        assert!(!said(&app));
+        told(&mut app, card, Some(CUT_OFF), Some(COMMANDS));
+        assert!(offers(&app, card));
+        assert_eq!(said(&app), watched);
+    }
 }

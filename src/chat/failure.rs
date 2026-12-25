@@ -101,6 +101,8 @@ pub enum FailureKind {
     /// The process that keeps the conversation didn't answer a request in
     /// time, or its answer broke off. It is still running.
     Unresponsive,
+    /// The provider's CLI executable wasn't found.
+    NotInstalled,
 }
 
 /// Opens the runtime's report of a provider that memory exhaustion ended.
@@ -186,6 +188,15 @@ pub const CONNECTION_LOST: &str = "The connection to this chat's agent was lost,
 /// The exact Oh My Pi request was refused before it accepted the prompt.
 pub const OMP_PROMPT_REFUSED: &str = "Oh My Pi refused the prompt.";
 
+/// A Stop made Oh My Pi drop the exact message before reading it.
+pub const OMP_PROMPT_STOPPED: &str = "The turn was stopped before Oh My Pi got this message.";
+
+/// Whether `reason` says Oh My Pi certainly doesn't have the message, so it
+/// goes back to whoever wrote it.
+pub fn omp_prompt_returned(reason: &str) -> bool {
+    reason.starts_with(OMP_PROMPT_REFUSED) || reason == OMP_PROMPT_STOPPED
+}
+
 /// Daemon refusals for cache reads when the requester's chat view changes.
 pub mod cache_read {
     pub const HIDDEN: &str = "Make the chat visible before reading its cached content";
@@ -249,17 +260,13 @@ pub fn answers_one_send(message: &str) -> bool {
 /// What a send's notice says when its automatic account switch was refused
 /// before anything changed for a reason of the daemon's own, such as another
 /// owner of the conversation or a history the other account can't take. The
-/// reason varies, so it follows in [`account_switch_refused`] and the notice
-/// keeps it under Details.
+/// reason varies, so it follows in [`account_switch_refused`].
 pub const ACCOUNT_SWITCH_REFUSED: &str = "Your message wasn't sent. This conversation's account can't be used right now, and cagents couldn't move the conversation to another account.";
 /// The daemon's refusal of an account switch asked for from a state the
 /// conversation has since moved on from. Nothing closed. What followed may be
 /// only the end of a turn's own reporting, such as its final usage, so whoever
 /// asked may look again and ask from what it finds.
 pub const ACCOUNT_SWITCH_OUTDATED: &str = "The conversation changed just before it could move to another account, so it was left as it was.";
-/// The next step under [`ACCOUNT_SWITCH_REFUSED`]: the message is still in the
-/// composer, and whether sending again can help depends on the reason.
-pub const ACCOUNT_SWITCH_REFUSED_ACTION: &str = "Check the details before sending again.";
 
 /// The report of a send whose automatic account switch was refused before
 /// anything changed, for the refusal's own `reason`.
@@ -549,6 +556,8 @@ impl<'a> Failure<'a> {
             FailureKind::OutOfMemory
         } else if reports_command_out_of_memory(runtime_report) {
             FailureKind::CommandOutOfMemory
+        } else if not_installed_provider(runtime_report).is_some() {
+            FailureKind::NotInstalled
         } else if super::no_allowance_reason(provider, runtime_report).is_some() {
             // Before limits: the provider's reason may mention its quota.
             FailureKind::NoAllowance
@@ -595,7 +604,22 @@ impl<'a> Failure<'a> {
             "network is unreachable",
             "connection timed out",
             "websocket connection closed",
-        ]) {
+            // Claude Code's own words once it has stopped trying. Those that
+            // go on with a colon are about certificates, which no later
+            // attempt gets past, except for a network that wants a sign-in.
+            "unable to connect to api. ",
+            "unable to connect to api (",
+            "unable to connect to api: sign in to network",
+            "api error: connection error",
+            "api error: request timed out",
+            // Codex's.
+            "error sending request for url",
+            "stream closed before response.completed",
+        ]) || lower
+            .trim_end()
+            .trim_end_matches('.')
+            .ends_with("unable to connect to api")
+        {
             FailureKind::Connection
         } else if contains(&[
             "request was interrupted",
@@ -652,7 +676,7 @@ impl<'a> Failure<'a> {
                 "Check the selected account and sign in again.",
             ),
             (FailureKind::NoAllowance, _) => (
-                format!("{name} has no usage allowance on this login"),
+                format!("{name} has no usage available on this login"),
                 "Add a subscription to this login, or sign in with one that has it, then send your message again.",
             ),
             (FailureKind::Capacity, _) => (
@@ -699,6 +723,10 @@ impl<'a> Failure<'a> {
                 // The actor is still running: nothing was lost, and a read
                 // it missed is asked for again until it answers.
                 "This can happen while the computer is very busy. The conversation is kept, and this clears once it answers.",
+            ),
+            (FailureKind::NotInstalled, _) => (
+                format!("{program} isn't installed"),
+                "Install it, then try again.",
             ),
         };
         if let Some(reset) = &reset {
@@ -1246,6 +1274,26 @@ macro_rules! delivery_notice {
     };
 }
 
+/// Said when a reader goes to messages that nothing kept as their chat ended.
+/// Those that were kept can still be read, so nothing failed.
+pub const HISTORY_NOT_KEPT: &str =
+    "This part of the chat can't be shown now that the chat has ended.";
+
+/// [`HISTORY_NOT_KEPT`] of a chat that is only paused, whose agent has those
+/// messages once a message resumes it.
+pub const HISTORY_NOT_KEPT_PAUSED: &str =
+    "This part of the chat can't be shown while the chat is paused. Send a message to resume it.";
+
+/// Whether a reader was refused with `reason` only because those messages
+/// were not kept.
+pub fn history_not_kept(reason: &str) -> bool {
+    matches!(reason, HISTORY_NOT_KEPT | HISTORY_NOT_KEPT_PAUSED)
+}
+
+/// Answers a reader whose window has no page before it. A pane knows this
+/// refusal by its text, as older ones do, and says nothing of it.
+pub const NO_EARLIER_TRANSCRIPT: &str = "No earlier transcript is available";
+
 /// A command other than a message that the conversation took and did not
 /// answer in time: the provider may still carry it out.
 pub const COMMAND_UNACKNOWLEDGED: &str =
@@ -1382,14 +1430,14 @@ delivery_outcomes! {
     /// conversation stayed on its account; the daemon may be hung, which the
     /// daemon health banner reports with its own restart.
     refused send ACCOUNT_SWITCH_UNANSWERED: "Your message wasn't sent. This conversation's account can't be used right now, and the cagents daemon didn't respond in time to move the conversation to another account.",
-        "Send again, or restart the daemon if this keeps happening.";
+        "Send again, or restart the background service if this keeps happening.";
     /// A send that needed an automatic account switch, when no daemon could
     /// be reached to ask: its socket was missing or refused the connection,
     /// the connection closed before its handshake, or it speaks another
     /// protocol. Nothing was asked, so the conversation stayed on its
     /// account; a daemon that is gone or mismatched has its own banner.
     refused send ACCOUNT_SWITCH_UNREACHED: "Your message wasn't sent. This conversation's account can't be used right now, and the cagents daemon couldn't be reached to move the conversation to another account.",
-        "Send again, or restart the daemon if this keeps happening.";
+        "Send again, or restart the background service if this keeps happening.";
 }
 
 impl DeliveryOutcome {
@@ -1476,7 +1524,7 @@ mod tests {
         let message = format!("{}{reason}", crate::chat::ACP_NO_ALLOWANCE_PREFIX);
         let failure = Failure::parse(Provider::Muse, &message).unwrap();
         assert_eq!(failure.kind, FailureKind::NoAllowance);
-        assert_eq!(failure.summary, "Muse has no usage allowance on this login");
+        assert_eq!(failure.summary, "Muse has no usage available on this login");
         assert_eq!(failure.reason, Some(reason));
         assert_eq!(failure.reset, None);
         // Only an ACP adapter's own words are one; a quotation is not.
@@ -1515,6 +1563,14 @@ mod tests {
         // Text quoting the report is not one.
         assert_eq!(not_installed_provider(&format!("Earlier: {report}")), None);
         assert!(!is_notice(&report));
+        let parsed = Failure::parse(Provider::Claude, &claude)
+            .expect("missing provider report parses as NotInstalled");
+        assert_eq!(parsed.kind, FailureKind::NotInstalled);
+        assert_eq!(parsed.summary, "Claude Code isn't installed");
+        assert_eq!(
+            connection_cause(Provider::Claude, &claude),
+            "Claude Code isn't installed."
+        );
     }
 
     /// The message stays in the composer, and the answer above it is as
@@ -1982,6 +2038,46 @@ mod tests {
         assert!(failure.reset.is_none());
         assert_eq!(failure.details.len(), raw.len());
         assert!(failure.summary.len() < 256);
+    }
+
+    #[test]
+    fn a_provider_that_reaches_no_network_reads_as_a_lost_connection() {
+        for (provider, raw) in [
+            (Provider::Claude, "API Error: Unable to connect to API"),
+            (
+                Provider::Claude,
+                "API Error: Unable to connect to API (ConnectionRefused)",
+            ),
+            (
+                Provider::Claude,
+                "Unable to connect to API. Check your internet connection",
+            ),
+            (Provider::Claude, "API Error: Connection error."),
+            (Provider::Claude, "API Error: Request timed out."),
+            (
+                Provider::Codex,
+                "stream disconnected before completion: error sending request for url (https://example.com/responses)",
+            ),
+            (
+                Provider::Codex,
+                "stream disconnected before completion: stream closed before response.completed",
+            ),
+        ] {
+            let failure = Failure::parse(provider, raw).expect(raw);
+            assert_eq!(failure.kind, FailureKind::Connection, "{raw}");
+        }
+        // Trying again gets past no certificate.
+        assert!(
+            Failure::parse(
+                Provider::Claude,
+                "API Error: Unable to connect to API: SSL certificate has been revoked",
+            )
+            .is_none()
+        );
+        // Another program's words about another host.
+        assert!(
+            Failure::parse(Provider::Claude, "gh: unable to connect to api.example.com",).is_none()
+        );
     }
 
     #[test]

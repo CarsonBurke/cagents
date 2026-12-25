@@ -1003,7 +1003,6 @@ fn composer_account_rings_match_both_usage_modes_and_tones() {
         (0.0, 100, 0, UsageStatus::Ok, ChipTone::Current),
         (1.3, 0, 130, UsageStatus::Ok, ChipTone::Exhausted),
         (0.5, 50, 50, UsageStatus::Warning, ChipTone::Low),
-        (0.5, 50, 50, UsageStatus::Limited, ChipTone::Exhausted),
     ] {
         let mut weekly = window(used, None);
         weekly.kind = WindowKind::Weekly;
@@ -1032,6 +1031,150 @@ fn composer_account_rings_match_both_usage_modes_and_tones() {
             assert_eq!(choice.tone, tone);
         }
     }
+}
+
+/// Claude can refuse an account without saying which limit it is at, while
+/// the figures read before still show some left.
+#[test]
+fn a_refused_account_is_out_of_usage_wherever_it_is_named() {
+    let mut app = context_inspector_test_app(false);
+    app.account_ui.now_ms = NOW;
+    let id = app.account_ui.add_managed_fixture(Provider::Claude, 4);
+    let mut reading = snapshot(vec![window(0.9, None)], NOW);
+    reading.status = UsageStatus::Limited;
+    app.account_ui
+        .account_mut(&id)
+        .unwrap()
+        .usage_for_test()
+        .snapshot = Some(reading);
+    let account = app.account_ui.account(&id).unwrap();
+    let mode = AccountUsageDisplay::Left;
+    let bar = chip(account, "Claude", NOW, mode);
+    assert_eq!(
+        (bar.text.as_str(), bar.usage_fraction, bar.tone),
+        ("Out of usage", None, ChipTone::Exhausted)
+    );
+    assert_eq!(choice_chip(account, NOW, mode).text, "Out of usage");
+    let gauge = account_gauge(account, NOW, mode).unwrap();
+    assert!(gauge.label.starts_with("Out of usage"), "{}", gauge.label);
+    let choice = app.account_ui.choices(mode).0[&Provider::Claude]
+        .accounts
+        .iter()
+        .find(|choice| choice.id == id)
+        .unwrap();
+    assert!(choice.detail.ends_with("Out of usage"), "{}", choice.detail);
+    assert_eq!(choice.usage_fraction, None);
+}
+
+/// The bar, the ring and the pickers all give the time an account is back, not
+/// that of the first of its limits to reset. A model's limit chosen for the
+/// bar gives the time that model is back.
+#[test]
+fn an_account_that_is_out_says_everywhere_when_it_is_back() {
+    let now = unix_seconds(NOW);
+    let limit = |key: &str, kind, label: &str, resets_in: i64| UsageWindow {
+        key: key.into(),
+        kind,
+        label: label.into(),
+        ..window(1.0, Some(now + resets_in))
+    };
+    let (session, weekly) = (WindowKind::Session, WindowKind::Weekly);
+    let pool = |label: &str, resets_in| {
+        limit(
+            &format!("agy:{label}"),
+            WindowKind::Scoped,
+            label,
+            resets_in,
+        )
+    };
+    for (provider, windows, lead, back, chosen, model_back) in [
+        (
+            Provider::Claude,
+            vec![
+                limit("session", session, "Session", 7_200),
+                limit("weekly", weekly, "Weekly", 259_200),
+                limit("weekly_scoped:fable", WindowKind::Scoped, "Fable", 3_600),
+            ],
+            "Weekly",
+            259_200,
+            2,
+            259_200,
+        ),
+        (
+            Provider::Antigravity,
+            vec![
+                pool("Gemini · 5-hour", 7_200),
+                pool("Gemini · Weekly", 259_200),
+                pool("Others · Weekly", 172_800),
+            ],
+            "Others · Weekly",
+            172_800,
+            0,
+            259_200,
+        ),
+    ] {
+        let selected = vec![preview_window_key(provider, &windows[chosen])];
+        let chosen = windows[chosen].label.clone();
+        let mut app = context_inspector_test_app(false);
+        app.account_ui.now_ms = NOW;
+        let id = app.account_ui.add_managed_fixture(provider, 6);
+        let mut reading = snapshot(windows, NOW);
+        reading.status = UsageStatus::Limited;
+        app.account_ui
+            .account_mut(&id)
+            .unwrap()
+            .usage_for_test()
+            .snapshot = Some(reading);
+        let account = app.account_ui.account(&id).unwrap();
+        let mode = AccountUsageDisplay::Left;
+        let until = format!(
+            "Out of usage until {}",
+            account::format_local_moment(now + back, now)
+        );
+        assert_eq!(account.headline(NOW).unwrap().label, lead);
+        let bar = chip(account, "Fixture", NOW, mode);
+        assert!(bar.text.ends_with(&until), "{}", bar.text);
+        assert_eq!(
+            preview_chips(account, "Fixture", NOW, Some(&selected), mode)[0].text,
+            format!(
+                "{chosen}: Out of usage until {}",
+                account::format_local_moment(now + model_back, now)
+            )
+        );
+        let gauge = account_gauge(account, NOW, mode).unwrap();
+        assert!(gauge.label.starts_with(&until), "{}", gauge.label);
+        let choice = app.account_ui.choices(mode).0[&provider]
+            .accounts
+            .iter()
+            .find(|choice| choice.id == id)
+            .unwrap();
+        assert!(choice.detail.ends_with(&until), "{}", choice.detail);
+    }
+}
+
+#[test]
+fn an_account_to_choose_says_how_old_its_figure_is_once_it_is_old() {
+    let mut app = context_inspector_test_app(false);
+    app.account_ui.now_ms = NOW;
+    let id = app.account_ui.add_managed_fixture(Provider::Codex, 5);
+    let detail = |app: &mut Cagents, observed_at| {
+        app.account_ui
+            .account_mut(&id)
+            .unwrap()
+            .usage_for_test()
+            .snapshot = Some(snapshot(vec![window(0.43, None)], observed_at));
+        app.account_ui.choices(AccountUsageDisplay::Left).0[&Provider::Codex]
+            .accounts
+            .iter()
+            .find(|choice| choice.id == id)
+            .unwrap()
+            .detail
+            .clone()
+    };
+    let fresh = detail(&mut app, NOW);
+    assert!(fresh.ends_with("Session: 57% left"), "{fresh}");
+    let old = detail(&mut app, NOW - schedule::DISPLAY_STALE_AFTER - 1);
+    assert!(old.contains("Session: 57% left · updated "), "{old}");
 }
 
 #[test]
@@ -1272,10 +1415,22 @@ fn the_account_gauge_lists_available_limit_resets_and_needs_figures() {
         unused_limit_hold: None,
         restriction: None,
         claude_usage: None,
+        read_at: None,
     }];
+    let mut kept = usage.clone();
     let gauge = account_gauge(&state_with(Some(usage)), NOW, AccountUsageDisplay::Left).unwrap();
     assert!(
         gauge.text().lines().any(|line| line == "Weekly resets: 2"),
+        "{}",
+        gauge.text()
+    );
+    // Kept from an earlier check, it says when that was.
+    kept.resets[0].read_at = Some(NOW - 120_000);
+    let gauge = account_gauge(&state_with(Some(kept)), NOW, AccountUsageDisplay::Left).unwrap();
+    let read = account::format_local_moment(unix_seconds(NOW - 120_000), now);
+    let expected = format!("Weekly resets: 2, last checked {read}");
+    assert!(
+        gauge.text().lines().any(|line| line == expected),
         "{}",
         gauge.text()
     );
@@ -1308,6 +1463,7 @@ fn the_account_gauge_says_why_a_reset_cannot_be_spent_and_when_it_expires() {
         unused_limit_hold: None,
         restriction: Some(account::resets::ResetRestriction::Paused),
         claude_usage: None,
+        read_at: None,
     };
     let held = account::resets::UsageReset {
         id: "held".into(),
@@ -1672,10 +1828,10 @@ fn a_chip_takes_the_warning_or_error_tone_as_its_account_runs_out() {
 
 #[test]
 fn a_limit_without_a_window_reads_as_limited_not_unlimited() {
-    // Muse reports a login with no subscription allowance this way.
+    // Muse reports a login with no subscription usage this way.
     let mut limited = snapshot(Vec::new(), NOW);
     limited.status = UsageStatus::Limited;
-    limited.detail = Some("This Muse login has no subscription allowance".into());
+    limited.detail = Some("This Muse login has no subscription usage".into());
     let summary = chip(
         &state_with(Some(limited)),
         "Muse",
@@ -1686,7 +1842,7 @@ fn a_limit_without_a_window_reads_as_limited_not_unlimited() {
     assert_eq!(summary.tone, ChipTone::Attention);
     assert_eq!(
         summary.tooltip.plain(),
-        "This Muse login has no subscription allowance"
+        "This Muse login has no subscription usage"
     );
 
     let unlimited = chip(
@@ -1697,7 +1853,7 @@ fn a_limit_without_a_window_reads_as_limited_not_unlimited() {
     );
     assert_eq!(unlimited.text, "No limits");
 
-    // As Muse's own account shows it: a login with no allowance at all,
+    // As Muse's own account shows it: a login with no subscription usage at all,
     // not a limit that will reset, and a check that failed before any
     // answer, which its popover offers Sign in for.
     let mut muse = AccountState::new(Account::system(Provider::Muse));
@@ -1707,7 +1863,20 @@ fn a_limit_without_a_window_reads_as_limited_not_unlimited() {
     muse.usage_for_test().snapshot = Some(limited);
     assert_eq!(
         chip(&muse, "Muse", NOW, AccountUsageDisplay::Left).text,
-        "No allowance"
+        "No usage available"
+    );
+    assert_eq!(
+        account_gauge(&muse, NOW, AccountUsageDisplay::Left)
+            .unwrap()
+            .label,
+        "No usage available"
+    );
+    assert_eq!(
+        LoginConflict::SameLogin {
+            with: "Work".into()
+        }
+        .detail(),
+        "Signed in to the same login as Work. Both share one usage limit. Use Archive duplicate in the extra home's menu to keep its files, or sign it in to another login."
     );
     muse.usage_for_test().snapshot = None;
     muse.usage_for_test().failure = Some("Muse did not answer within 30 seconds".into());

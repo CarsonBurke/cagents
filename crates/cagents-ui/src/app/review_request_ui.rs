@@ -9,7 +9,9 @@ pub(super) type State = crate::pull_request_review::request_ui::monitor::Monitor
 #[derive(Default)]
 pub(super) struct RepositoryLoadState {
     pub(super) github_availability: window_state::GitHubAvailabilityMap,
-    /// Locally derived read identity; never grants GitHub mutation authority.
+    /// Locally derived read identity. It never opens a GitHub mutation, but
+    /// lets a pull request form opened for the same repository still create
+    /// after a read of GitHub failed.
     pub(super) review_repositories: HashMap<ProjectId, GitHubRepoKey>,
     pub(super) review_watches: HashMap<ProjectId, Watch>,
     /// The generation of the latest load of each project. Every generation is

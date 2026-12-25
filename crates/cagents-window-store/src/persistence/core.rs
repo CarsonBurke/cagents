@@ -8,7 +8,10 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{Mutex, MutexGuard},
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -35,6 +38,8 @@ use crate::{
 
 pub use crate::project_sessions::SavedSessionOwner;
 pub use crate::repository::{PendingOperation, PendingOperationStatus};
+#[cfg(feature = "ui")]
+pub(crate) use damaged::{is_damaged, replace_damaged};
 pub use project_owners::{add_saved_owners, read_project_session_owners};
 #[cfg(feature = "ui")]
 pub use pull_request_memory::{PullRequestMemoryStore, RememberedList};
@@ -1048,6 +1053,9 @@ pub struct StateStore {
     path: PathBuf,
     boot_id: BootId,
     recovery: RecoveryReport,
+    /// Whether the saved window view is one this build can't read and has
+    /// not kept a copy of; see [`Self::keep_unread_window_view`].
+    unread_window_view: AtomicBool,
 }
 
 impl StateStore {
@@ -1112,6 +1120,13 @@ impl StateStore {
         metadata(&inner.connection, "window_view_v1")
     }
 
+    /// Says that this build can't read the saved window view. The next save
+    /// keeps it beside the one that replaces it, or saves nothing. Only the
+    /// latest such view is kept.
+    pub fn keep_unread_window_view(&self) {
+        self.unread_window_view.store(true, Ordering::Release);
+    }
+
     pub fn load_dismissed_update(&self) -> Result<Option<String>> {
         let inner = self.lock_inner()?;
         ensure_open(&inner)?;
@@ -1138,8 +1153,19 @@ impl StateStore {
         let transaction = inner
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if self.unread_window_view.load(Ordering::Acquire) {
+            // Copied by SQLite, since it may not even be text to read.
+            transaction.execute(
+                "INSERT INTO metadata (key, value)
+                 SELECT 'unread_window_view_v1', value FROM metadata
+                 WHERE key = 'window_view_v1'
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )?;
+        }
         set_metadata(&transaction, "window_view_v1", value)?;
         transaction.commit()?;
+        self.unread_window_view.store(false, Ordering::Release);
         Ok(())
     }
     pub fn open(path: impl AsRef<Path>, boot_id: BootId) -> Result<Self> {
@@ -1184,6 +1210,7 @@ impl StateStore {
             path: path.to_path_buf(),
             boot_id,
             recovery,
+            unread_window_view: AtomicBool::new(false),
         })
     }
 
@@ -3139,6 +3166,35 @@ impl StateStore {
         Ok(())
     }
 
+    /// Waits until everything committed so far would survive a power loss.
+    ///
+    /// Holds neither this store's lock nor any of SQLite's, which are on the
+    /// database and its shared memory rather than on the log. So a slow disk
+    /// keeps only the caller waiting. A checkpoint that restarts the log
+    /// meanwhile has synced it, then the database, before it does.
+    pub fn sync_log(&self) -> Result<()> {
+        let log = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(sqlite_sidecar_path(&self.path, "-wal"))
+        {
+            // Folded into the database, which is synced as that is done.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            log => log?,
+        };
+        log.sync_data().map_err(|error| {
+            // The kernel reports a failed write once and may take the lost
+            // pages for written, so syncing again would prove nothing. Folding
+            // the log into the database writes them anew.
+            if let Ok(inner) = self.lock_inner()
+                && !inner.closed
+            {
+                checkpoint_wal(&inner.connection);
+            }
+            StoreError::Io(error)
+        })
+    }
+
     /// Truncates the WAL once it has grown past
     /// [`WAL_CHECKPOINT_THRESHOLD_BYTES`], so a session that runs for days does
     /// not keep a multi-megabyte sidecar around between shutdowns.
@@ -3296,10 +3352,11 @@ const WAL_CHECKPOINT_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
 /// Folds the WAL back into the database and resets it to zero length,
 /// reporting rather than propagating failure.
 ///
-/// Checkpointing is pure housekeeping: every commit is already durable in the
-/// WAL, so a checkpoint that loses a race with another connection's reader must
-/// not turn into a save or shutdown error. `PRAGMA wal_checkpoint` reports that
-/// race in its `busy` column instead of failing, which is why the row is read.
+/// Checkpointing is pure housekeeping: every commit is already in the WAL,
+/// where the next open finds it, so a checkpoint that loses a race with
+/// another connection's reader must not turn into a save or shutdown error.
+/// `PRAGMA wal_checkpoint` reports that race in its `busy` column instead of
+/// failing, which is why the row is read.
 fn checkpoint_wal(connection: &Connection) {
     let outcome = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
         Ok((
@@ -3409,11 +3466,11 @@ fn configure_connection(connection: &Connection, busy_timeout: Duration) -> Resu
     // `NORMAL` is the documented companion to WAL, and deliberately not `FULL`.
     // Under WAL a commit is durable across an application crash either way: the
     // committed frames are already in the WAL file and the next open replays
-    // them. `FULL` only additionally survives a kernel panic or power loss, and
-    // it buys that by forcing an fsync on every single commit — which this
-    // application performs as often as every 250 ms while the user is simply
-    // interacting with the UI. Losing the last quarter second of window layout
-    // to a power cut is the right trade; do not "fix" this back to FULL.
+    // them. `FULL` additionally survives a kernel panic or power loss, by
+    // forcing an fsync on every commit while this store and SQLite's write lock
+    // are held, so that a slow disk would keep everyone who reads waiting. The
+    // window's writer syncs the log itself after each save, holding neither:
+    // see `StateStore::sync_log`. Do not "fix" this back to FULL.
     //
     // The two pragmas are coupled: `NORMAL` is only this safe *because* the
     // journal is WAL, so both are verified below rather than assumed.
