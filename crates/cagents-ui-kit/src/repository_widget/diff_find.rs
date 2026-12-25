@@ -619,36 +619,75 @@ impl RepositoryRuntime {
         self.show_diff_row(row)
     }
 
+    fn reviewed_line_row(&self, side: crate::github::ReviewDiffSide, line: u64) -> Option<usize> {
+        use crate::github::ReviewDiffSide::{Left, Right};
+        let mode = self.diff_mode;
+        self.diff_model().and_then(|model| {
+            (0..model.row_count(mode)).find(|row| {
+                let (old, new) = diff_row_lines(model, mode, *row);
+                let number = match side {
+                    Left => old,
+                    Right => new,
+                };
+                number.map(u64::from) == Some(line)
+            })
+        })
+    }
+
     /// Shows the line numbered `line` on `side` of the comparison, unfolding
-    /// and scrolling to it where it isn't on screen.
+    /// and scrolling to it where it isn't on screen. While the comparison is
+    /// still loading (or showing an earlier revision's rows), holds the line
+    /// until the new rows arrive.
     pub(crate) fn reveal_reviewed_line(
         &mut self,
         side: crate::github::ReviewDiffSide,
         line: u64,
     ) -> Task<RepositoryAction> {
-        use crate::github::ReviewDiffSide::{Left, Right};
-        let mode = self.diff_mode;
-        let row = self
-            .diff_model()
-            .filter(|_| self.shows_diff())
-            .and_then(|model| {
-                (0..model.row_count(mode)).find(|row| {
-                    let (old, new) = diff_row_lines(model, mode, *row);
-                    let number = match side {
-                        Left => old,
-                        Right => new,
-                    };
-                    number.map(u64::from) == Some(line)
-                })
-            });
-        row.map_or_else(Task::none, |row| self.show_diff_row(row))
+        if !self.shows_diff() || self.selected.is_none() {
+            return Task::none();
+        }
+        if self.shows_earlier_rows()
+            || (self.diff_model().is_none()
+                && !matches!(
+                    self.diff_state(&self.diff_basis),
+                    Some(DiffState::Ready(..))
+                ))
+        {
+            self.pending_diff_source = None;
+            self.pending_reviewed_line = Some((side, line));
+            return Task::none();
+        }
+        self.pending_reviewed_line = None;
+        self.reviewed_line_row(side, line)
+            .map_or_else(Task::none, |row| self.show_diff_row(row))
     }
 
-    /// Scrolls model `row` to the middle of the screen, unless it is on it.
-    fn show_diff_row(&mut self, row: usize) -> Task<RepositoryAction> {
+    /// Reveals the pending reviewed line once the current comparison's rows
+    /// have loaded.
+    pub(super) fn settle_pending_reviewed_line(&mut self) {
+        if self.shows_earlier_rows()
+            || !matches!(
+                self.diff_state(&self.diff_basis),
+                Some(DiffState::Ready(..))
+            )
+        {
+            return;
+        }
+        let Some((side, line)) = self.pending_reviewed_line.take() else {
+            return;
+        };
+        if let Some(row) = self.reviewed_line_row(side, line) {
+            self.place_diff_row(row);
+        }
+    }
+
+    /// Unfolds model `row` and scrolls it to the middle of the screen, unless
+    /// it is already on screen.
+    fn place_diff_row(&mut self, row: usize) {
         // Finding a line supersedes a position still waiting to be placed.
         self.pending_diff_anchor = None;
         self.pending_diff_source = None;
+        self.pending_reviewed_line = None;
         let anchor = self.current_diff_viewport();
         self.reveal_diff_row(row);
         self.apply_diff_viewport(anchor);
@@ -664,10 +703,15 @@ impl RepositoryRuntime {
         {
             self.diff_viewport.offset = self.reachable_diff_offset(
                 layout.rows(self.diff_mode),
-                (top - (shown.height - height) / 2.0).max(0.0),
+                (top - ((shown.height - height) / 2.0).max(0.0)).max(0.0),
             );
         }
         self.capture_diff_viewport();
+    }
+
+    /// Scrolls model `row` to the middle of the screen, unless it is on it.
+    fn show_diff_row(&mut self, row: usize) -> Task<RepositoryAction> {
+        self.place_diff_row(row);
         self.restore_visible_scroll()
     }
 
