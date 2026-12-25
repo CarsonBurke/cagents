@@ -918,8 +918,8 @@ such as the security key, then sign later releases with the remaining keys.
 Builds that have not yet installed it still trust the dropped key, and its
 holder can sign updates for them until they do.
 
-Whenever `release-keys.pub` changes, the [statement about the status
-key](#the-status-key) may need another signature too.
+Before a key leaves `release-keys.pub`, the [statement about the status
+key](#the-status-key) may need a signature by another one.
 
 ### Signing in GitHub Actions
 
@@ -1193,7 +1193,9 @@ result and what is different: read it before you sign, for the reason is shown
 to people. `check` reads the signed file as an installed build does, and without
 a file the published one. It also tries the release keys that each release since
 0.2.20 trusts. `publish` checks everything again against GitHub and asks for the
-status's name. If it was cut off, run it again.
+status's name. If it was cut off, run it again. If this status ends a withdrawal
+in a new [turn](#turns), `publish` wants the same `--restore V` as `make`, since
+the published status may be newer than the one you started from.
 
 | `make` option | What it says |
 |---|---|
@@ -1224,10 +1226,18 @@ later turn is newer than all of an earlier one. `make` stays in the current turn
 
 - when the published status is lost, damaged, or has something in it that the
   script doesn't know. Nothing is carried on from one that no build can read, so
-  name every version that is still taken back.
+  name every version that is still taken back. Publish the new one within an
+  hour of making it.
 - when a status key was stolen. Then the thief may have written the published
   status, so `make` shows it and asks about each version in it: `--keep V` if it
   is still taken back, `--restore V` if not. `--keep all` keeps everything it says.
+  The thief may also have left something out, which nothing can ask about: compare
+  the new status with the summaries of earlier runs of the workflow. `--keep`
+  takes over the reason and the platforms too, so check them, or state them anew
+  with `--withdraw`.
+
+A new turn ends that of the status key too, and the workflow then needs a [new
+key](#the-status-key).
 
 Never delete the release `update-status` and never make it the latest. Keep
 immutable releases off for the repository, because its one asset has to be
@@ -1240,6 +1250,14 @@ status without a release key at hand. Run it twice: the first run shows the exac
 document and its SHA-256, and signs nothing. The second takes the same inputs and
 that SHA-256, and signs and publishes only that document. The published status
 must not have changed in between.
+
+```sh
+gh workflow run release-status.yml -R CarsonBurke/cagents --ref main -f withdraw=0.2.21 -f reason='Chats lose their drafts'
+gh workflow run release-status.yml -R CarsonBurke/cagents --ref main -f withdraw=0.2.21 -f reason='Chats lose their drafts' -f sha256=SHA256
+```
+
+If the second run fails in its last step, the status is published, but some
+releases don't accept it: see below about replacing a release key.
 
 It signs with a key of its own, kept in the environment `update-status`, which
 only `main` can use. No build knows that key. A release key says that it signs
@@ -1279,9 +1297,20 @@ That begins a turn and writes the statement. Commit it and merge it to `main`,
 and the workflow signs from then on. With a required reviewer on the environment,
 every signature also waits for that person.
 
-The workflow doesn't take over what an earlier status key signed, and can't say
-`--go-back`, not even about a version that a published status already says it of.
-Make and sign such a status by hand.
+The workflow can't say `--go-back`, not even about a version that a published
+status already says it of. Make and sign such a status by hand.
+
+**To change the key when it hasn't leaked**, delete the secret
+`UPDATE_STATUS_SIGNING_KEY`, make a new key as above, and merge its statement. The
+workflow doesn't take over what the earlier key signed, so begin the new key's
+turn by hand, signed with a release key:
+
+```sh
+scripts/release-status make --status-key --keep all --output status.json
+```
+
+Sign, check and publish that as above, and the workflow goes on from there. Don't
+use `--new-turn` for this: it would end the new key's turn before its first use.
 
 **If the key leaks**, whoever has it can sign statuses, and publish them if they
 can also write to the repository's releases. They can take versions back,
@@ -1308,16 +1337,19 @@ release then has to carry the lowest turn that counts, which isn't built yet.
 
 **When a release key is replaced**, builds that don't trust the one that signed
 the statement ignore every status the status key signs, and say so only in their
-log. So the new key has to sign the same statement too:
+log. So the new key has to sign the same statement too, before the old one goes:
 
-```sh
-scripts/release-status delegate --again --key NEW_KEY
-```
+1. Add the new key to `release-keys.pub`, and leave the old one in.
+2. Run `scripts/release-status delegate --again --key NEW_KEY`, and merge both.
+3. Run the workflow without any input but the SHA-256 of its first run. That
+   publishes the same status with both signatures on the statement.
+4. Only then remove the old key from `release-keys.pub`. If it goes first, the
+   scripts on `main` can't read the published status any more and ask for a new
+   turn.
 
-Merge that, then run the workflow without any input, which publishes the same
-status with the new statement. A status signed by hand needs a signature for
-every build as well, up to four in one file: `sign --key OLD --key NEW`. `check`
-names the releases that wouldn't accept what is published.
+A status signed by hand needs a signature for every build as well, up to four in
+one file: `sign --key OLD --key NEW`. `check` names the releases that wouldn't
+accept what is published.
 
 ## Local package builds
 
