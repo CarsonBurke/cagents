@@ -870,7 +870,6 @@ fn editing_an_automation_focuses_the_draft_instructions_editor() {
     let mut app = open_automations();
     let mut frames = AppFrames::new();
     let saved = automation();
-    listed(&mut app, 1, Ok(Response::Listed(vec![saved.summary(None)])));
     let Some(Effect::Request { sequence, .. }) = app.automation_ui.update(Action::Select(saved.id))
     else {
         panic!("selecting an automation reads its definition");
@@ -879,6 +878,14 @@ fn editing_an_automation_focuses_the_draft_instructions_editor() {
         &mut app,
         sequence,
         Ok(Response::Automation(Box::new(saved))),
+    );
+    listed(
+        &mut app,
+        sequence + 1,
+        Ok(Response::History(crate::automations::HistoryPage {
+            firings: Vec::new(),
+            next: None,
+        })),
     );
     assert!(!app.automation_ui.has_draft());
 
