@@ -118,6 +118,9 @@ impl FileHost {
                 if directory_only {
                     load_directory_files(worktree).map(|files| FileListRead::Listed(None, files))
                 } else {
+                    if let Ok(root) = crate::fs_safety::Root::open(worktree) {
+                        crate::editor::retained_save::interrupted::finish(&root, Path::new(""));
+                    }
                     read_repository_files(worktree, previous, cancellation)
                 }
             }

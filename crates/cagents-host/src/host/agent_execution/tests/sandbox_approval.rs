@@ -133,6 +133,93 @@ fn read_chat_requests(
     }
 }
 
+/// A reader with a window of its own sees what waits for the person as the
+/// readers of the shared window do, and is held to the same attachment.
+#[test]
+fn a_window_of_ones_own_shows_what_waits_for_the_person() {
+    if isolated(
+        "host::agent_execution::tests::sandbox_approval::a_window_of_ones_own_shows_what_waits_for_the_person",
+    )
+    .is_some()
+    {
+        return;
+    }
+    use crate::chat::own_window::{Ask, Scope};
+    let (host, chat_id, project, _submit, _authority, window, agent) = sandboxed_chat_fixture();
+    let ask = |rows, after| Ask {
+        chat: chat_id,
+        rows,
+        from: None,
+        before: None,
+        after,
+        more: false,
+        held: None,
+    };
+    let read = |ask: &Ask| {
+        let reply = crate::host::chat::own_window(&host, window, ask).unwrap();
+        let response: ServerResponse = postcard::from_bytes(&reply.response).unwrap();
+        match response {
+            ServerResponse::ChatSnapshot {
+                snapshot: Some(snapshot),
+                ..
+            } => (reply.scope, snapshot),
+            other => panic!("unexpected window: {other:?}"),
+        }
+    };
+    let (scope, before) = read(&ask(256, None));
+    assert!(matches!(scope, Scope::Own { .. }));
+    assert!(before.requests.is_empty());
+
+    let spawn_host = Arc::clone(&host);
+    let session = shell_session(&project);
+    let spawn = std::thread::spawn(move || {
+        process_request(
+            &spawn_host,
+            agent,
+            ClientRequest::Spawn {
+                session,
+                options: TerminalSpawnOptions::default(),
+            },
+        )
+    });
+    wait_for_pending(&host, chat_id);
+    let (scope, own) = read(&ask(256, None));
+    assert!(matches!(scope, Scope::Own { .. }));
+    assert!(own.generation > before.generation);
+    assert_eq!(own.requests.len(), 1);
+    // The shared window is read whole after it: nothing it holds is a base.
+    let (scope, shared) = read(&ask(128, None));
+    assert_eq!(scope, Scope::Shared);
+    assert_eq!(shared.requests, own.requests);
+    process_request(
+        &host,
+        window,
+        ClientRequest::ChatCommand {
+            chat_id,
+            command: ChatCommand::Answer {
+                request_id: own.requests[0].id.clone(),
+                action: "allow".into(),
+                answers: Vec::new(),
+            },
+        },
+    )
+    .unwrap();
+    spawn.join().unwrap().unwrap();
+    assert!(read(&ask(256, None)).1.requests.is_empty());
+
+    // Hidden, or not attached, it is shown nothing.
+    host.lock()
+        .unwrap()
+        .chats
+        .get(&chat_id)
+        .unwrap()
+        .stream()
+        .subscribers
+        .insert(window, false);
+    assert!(crate::host::chat::own_window(&host, window, &ask(256, None)).is_err());
+    assert!(crate::host::chat::own_window(&host, agent, &ask(256, None)).is_err());
+}
+
 #[test]
 fn sandboxed_chat_terminal_spawn_prompts_approves_denies_and_releases_control_gate() {
     if isolated(

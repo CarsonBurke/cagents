@@ -3871,3 +3871,154 @@ fn listing_again_keeps_a_separate_main_checkout() {
     assert!(listed(&snapshot).is_empty());
     assert!(snapshot.unavailable_checkouts.contains(&main));
 }
+
+#[test]
+fn local_read_counts_untracked_only_worktree_as_dirty() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let main = root.join("main");
+    let feature = root.join("feat-auth-middleware");
+    let snapshot = fixture(&main);
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/auth-middleware",
+            feature.to_str().unwrap(),
+        ],
+    );
+    fs::write(feature.join("auth.py"), "def check():\n    return True\n").unwrap();
+
+    let project_id = ProjectId::new();
+    let (updated, _) = read_local(
+        project_id,
+        snapshot,
+        git_watch::Change {
+            topology: true,
+            ..Default::default()
+        },
+        CancellationToken::default(),
+    )
+    .unwrap();
+    let (mut app, _) = catalog_app(&updated);
+    apply_local(&mut app.sidebar_model.projects[0], &updated, None);
+
+    let main_row = app.sidebar_model.projects[0]
+        .worktrees
+        .iter()
+        .find(|row| row.branch.as_deref() == Some("main"))
+        .unwrap();
+    assert_eq!(sidebar::worktree_indicators(main_row).dirty_count, None);
+    assert_eq!(sidebar::worktree_indicators(main_row).dirty, None);
+
+    let feature_row = app.sidebar_model.projects[0]
+        .worktrees
+        .iter()
+        .find(|row| row.branch.as_deref() == Some("feat/auth-middleware"))
+        .unwrap();
+    assert!(!feature_row.untracked_omitted);
+    assert_eq!(
+        feature_row.dirty.as_ref().map(|dirty| dirty.untracked),
+        Some(1)
+    );
+    let indicators = sidebar::worktree_indicators(feature_row);
+    assert_eq!(indicators.dirty_count, Some(1));
+    assert_eq!(indicators.dirty, Some("1 change"));
+}
+
+#[test]
+fn source_control_untracked_status_survives_membership_read_after_leaving_panel() {
+    let directory = tempfile::tempdir().unwrap();
+    let snapshot = fixture(&directory.path().join("repo"));
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let project = install_git_project(&mut app, &snapshot).id;
+    let card = app.workspace.focused().unwrap();
+    app.active_workspace = Some(snapshot.worktrees[0].0.path.clone());
+    app.open_pane_inspector_now(card);
+    app.context_sections
+        .set_open(context_sections::Section::Workspace, true);
+    drop(app.project_workspace(false));
+    assert!(app.workspace_view_shown().is_some());
+    let key = app.sidebar_state.active_worktree().unwrap().clone();
+
+    let mut panel = sidebar::test_support::snapshot();
+    panel.status = StatusSnapshot {
+        dirty: crate::repository::DirtyState {
+            untracked: 1,
+            ..Default::default()
+        },
+        ..StatusSnapshot::default()
+    };
+    let deliver_panel = |app: &mut Cagents, panel: &crate::repository::RepositorySnapshot| {
+        drop(app.update(Message::SourceControlLoaded {
+            key: key.clone(),
+            request: app.refresh_ui.source_generation,
+            result: Ok(source_control_ui::source_control_read(
+                key.clone(),
+                None,
+                panel.clone(),
+                None,
+                FileTree::Deferred,
+            )),
+        }));
+    };
+    deliver_panel(&mut app, &panel);
+    let row = |app: &Cagents| &app.sidebar_model.project(project).unwrap().worktrees[0];
+    assert_eq!(sidebar::worktree_indicators(row(&app)).dirty_count, Some(1));
+    assert_eq!(
+        sidebar::worktree_indicators(row(&app)).dirty,
+        Some("1 change")
+    );
+
+    // Leaving Source Control (e.g. switching to the Worktrees pane) triggers a
+    // membership-only local read while `workspace_shown()` is false.
+    app.context_sections
+        .set_open(context_sections::Section::Workspace, false);
+    drop(app.project_workspace(false));
+    assert!(app.workspace_view_shown().is_none());
+
+    let cached_before_read = app.refresh_ui.git.entries[&project].snapshot.clone();
+    let (membership_snapshot, _) = read_local(
+        project,
+        cached_before_read,
+        git_watch::Change {
+            membership: true,
+            ..Default::default()
+        },
+        CancellationToken::default(),
+    )
+    .unwrap();
+    drop(app.update(Message::GitUi(Action::Read {
+        project,
+        generation: 1,
+        result: Ok(Box::new((membership_snapshot, None).into())),
+    })));
+    assert_eq!(sidebar::worktree_indicators(row(&app)).dirty_count, Some(1));
+    assert_eq!(
+        sidebar::worktree_indicators(row(&app)).dirty,
+        Some("1 change")
+    );
+
+    // A Source Control update landing while a membership-only read is already
+    // in flight must not be reverted when that read completes.
+    let inflight_snapshot = app.refresh_ui.git.entries[&project].snapshot.clone();
+    app.refresh_ui
+        .git
+        .entries
+        .get_mut(&project)
+        .unwrap()
+        .cancellation = Some(CancellationToken::default());
+    panel.status = StatusSnapshot::default();
+    deliver_panel(&mut app, &panel);
+    assert_eq!(sidebar::worktree_indicators(row(&app)).dirty_count, None);
+
+    drop(app.update(Message::GitUi(Action::Read {
+        project,
+        generation: 1,
+        result: Ok(Box::new((inflight_snapshot, None).into())),
+    })));
+    assert_eq!(sidebar::worktree_indicators(row(&app)).dirty_count, None);
+    assert_eq!(sidebar::worktree_indicators(row(&app)).dirty, None);
+}

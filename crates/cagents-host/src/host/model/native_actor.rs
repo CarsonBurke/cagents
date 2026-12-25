@@ -815,10 +815,14 @@ mod tests {
                 .unwrap()
         );
         assert!(
-            registry
+            !registry
                 .commit_native_actor_event(actor, &owner, &source, 2, &started, 5)
-                .is_err(),
-            "same sequence cannot name another event"
+                .unwrap()
+        );
+        assert_eq!(
+            registry.agent_run(accepted.run.id).unwrap(),
+            done,
+            "what was committed stands, whatever its sequence is said to be now"
         );
         let mut different_owner = owner.clone();
         different_owner.holder.start += 1;
