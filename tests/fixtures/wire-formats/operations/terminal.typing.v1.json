@@ -1,0 +1,441 @@
+{
+  "client": {
+    "Container": "cagents::terminal::typing::Typing"
+  },
+  "server": {
+    "Container": "cagents::terminal::typing::TypingReply"
+  },
+  "containers": {
+    "cagents::terminal::types::KeyAction": {
+      "Enum": [
+        [
+          "Press",
+          "Unit"
+        ],
+        [
+          "Release",
+          "Unit"
+        ],
+        [
+          "Repeat",
+          "Unit"
+        ],
+        [
+          "Tap",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::terminal::types::KeyInput": {
+      "Struct": [
+        [
+          "action",
+          {
+            "Container": "cagents::terminal::types::KeyAction"
+          }
+        ],
+        [
+          "key",
+          {
+            "Container": "cagents::terminal::types::TerminalKey"
+          }
+        ],
+        [
+          "modifiers",
+          {
+            "Container": "cagents::terminal::types::KeyModifiers"
+          }
+        ],
+        [
+          "text",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "unshifted_codepoint",
+          {
+            "Option": "Char"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::types::KeyModifiers": {
+      "Struct": [
+        [
+          "shift",
+          "Bool"
+        ],
+        [
+          "alt",
+          "Bool"
+        ],
+        [
+          "control",
+          "Bool"
+        ],
+        [
+          "super_key",
+          "Bool"
+        ],
+        [
+          "caps_lock",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::terminal::types::MouseAction": {
+      "Enum": [
+        [
+          "Press",
+          "Unit"
+        ],
+        [
+          "Release",
+          "Unit"
+        ],
+        [
+          "Motion",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::terminal::types::MouseButton": {
+      "Enum": [
+        [
+          "Left",
+          "Unit"
+        ],
+        [
+          "Right",
+          "Unit"
+        ],
+        [
+          "Middle",
+          "Unit"
+        ],
+        [
+          "Back",
+          "Unit"
+        ],
+        [
+          "Forward",
+          "Unit"
+        ],
+        [
+          "WheelUp",
+          "Unit"
+        ],
+        [
+          "WheelDown",
+          "Unit"
+        ],
+        [
+          "Other",
+          {
+            "Newtype": "U16"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::types::MouseInput": {
+      "Struct": [
+        [
+          "action",
+          {
+            "Container": "cagents::terminal::types::MouseAction"
+          }
+        ],
+        [
+          "button",
+          {
+            "Option": {
+              "Container": "cagents::terminal::types::MouseButton"
+            }
+          }
+        ],
+        [
+          "modifiers",
+          {
+            "Container": "cagents::terminal::types::KeyModifiers"
+          }
+        ],
+        [
+          "x",
+          "F32"
+        ],
+        [
+          "y",
+          "F32"
+        ],
+        [
+          "screen_width",
+          "U32"
+        ],
+        [
+          "screen_height",
+          "U32"
+        ],
+        [
+          "cell_width",
+          "U32"
+        ],
+        [
+          "cell_height",
+          "U32"
+        ],
+        [
+          "any_button_pressed",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::terminal::types::PasteOrigin": {
+      "Enum": [
+        [
+          "Clipboard",
+          "Unit"
+        ],
+        [
+          "Drop",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::terminal::types::TerminalKey": {
+      "Enum": [
+        [
+          "Unidentified",
+          "Unit"
+        ],
+        [
+          "Character",
+          {
+            "Newtype": "Char"
+          }
+        ],
+        [
+          "Backspace",
+          "Unit"
+        ],
+        [
+          "Enter",
+          "Unit"
+        ],
+        [
+          "Tab",
+          "Unit"
+        ],
+        [
+          "Escape",
+          "Unit"
+        ],
+        [
+          "Delete",
+          "Unit"
+        ],
+        [
+          "Insert",
+          "Unit"
+        ],
+        [
+          "Home",
+          "Unit"
+        ],
+        [
+          "End",
+          "Unit"
+        ],
+        [
+          "PageUp",
+          "Unit"
+        ],
+        [
+          "PageDown",
+          "Unit"
+        ],
+        [
+          "ArrowUp",
+          "Unit"
+        ],
+        [
+          "ArrowDown",
+          "Unit"
+        ],
+        [
+          "ArrowLeft",
+          "Unit"
+        ],
+        [
+          "ArrowRight",
+          "Unit"
+        ],
+        [
+          "Function",
+          {
+            "Newtype": "U8"
+          }
+        ],
+        [
+          "Keypad",
+          {
+            "Newtype": {
+              "Container": "cagents::terminal::types::KeypadKey"
+            }
+          }
+        ],
+        [
+          "Modifier",
+          {
+            "Newtype": {
+              "Container": "cagents::terminal::types::ModifierKey"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::typing::Known": {
+      "Struct": [
+        [
+          "before",
+          "Bool"
+        ],
+        [
+          "through",
+          "U64"
+        ],
+        [
+          "uncertain",
+          "U64"
+        ]
+      ]
+    },
+    "cagents::terminal::typing::NumberedInput": {
+      "Struct": [
+        [
+          "number",
+          "U64"
+        ],
+        [
+          "after",
+          "U64"
+        ],
+        [
+          "execution",
+          {
+            "Option": "Bytes"
+          }
+        ],
+        [
+          "input",
+          {
+            "Container": "cagents::terminal::typing::TypedInput"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::typing::TypedInput": {
+      "Enum": [
+        [
+          "Bytes",
+          {
+            "Newtype": {
+              "Seq": "U8"
+            }
+          }
+        ],
+        [
+          "Paste",
+          {
+            "Struct": [
+              [
+                "text",
+                "Str"
+              ],
+              [
+                "origin",
+                {
+                  "Container": "cagents::terminal::types::PasteOrigin"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "Key",
+          {
+            "Newtype": {
+              "Container": "cagents::terminal::types::KeyInput"
+            }
+          }
+        ],
+        [
+          "Mouse",
+          {
+            "Newtype": {
+              "Container": "cagents::terminal::types::MouseInput"
+            }
+          }
+        ],
+        [
+          "HeldKey",
+          {
+            "Newtype": {
+              "Container": "cagents::terminal::types::KeyInput"
+            }
+          }
+        ],
+        [
+          "HeldButton",
+          {
+            "Newtype": {
+              "Container": "cagents::terminal::types::MouseInput"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::typing::Typing": {
+      "Struct": [
+        [
+          "terminal",
+          "Bytes"
+        ],
+        [
+          "writer",
+          "Bytes"
+        ],
+        [
+          "first",
+          "U64"
+        ],
+        [
+          "input",
+          {
+            "Option": {
+              "Container": "cagents::terminal::typing::NumberedInput"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::typing::TypingReply": {
+      "Struct": [
+        [
+          "execution",
+          "Bytes"
+        ],
+        [
+          "taken",
+          "Bool"
+        ],
+        [
+          "known",
+          {
+            "Container": "cagents::terminal::typing::Known"
+          }
+        ]
+      ]
+    }
+  }
+}

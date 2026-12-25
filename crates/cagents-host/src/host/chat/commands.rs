@@ -674,7 +674,7 @@ pub(super) fn prepare_resume(
             None => unconfirmed = true,
         }
     }
-    // Classify retained Claude execution before generic discovery:
+    // Classify execution in a helper before generic discovery:
     // an exited helper may still await its original parent's wait.
     // Errors/unproved exit never fall back to treating it as live.
     let retirement = if unconfirmed {
@@ -702,7 +702,7 @@ pub(super) fn prepare_resume(
                 .is_some_and(|saved| saved.boot_id == proof.boot_id)
         {
             // Failure to read optional input must not block the independently
-            // proved start of a conversation that Claude never confirmed.
+            // proved start of a conversation that was never confirmed.
             retained_actor::unconfirmed_exited_queue(host, &ended, &proof)
                 .unwrap_or_else(|error| {
                     tracing::debug!(session = %ended.id, %error, "could not replay the final queued messages");
@@ -792,6 +792,11 @@ pub(super) fn prepare_resume(
                                 )
                             },
                         )?;
+                        // A card can miss that its conversation had a helper.
+                        if chat::runtime::supports_retained_json_lines(source.launch.provider) {
+                            retained_resume::require_owners_ended(host, &source)
+                                .map_err(setup_error)?;
+                        }
                         true
                     }
                     Err(()) => false,

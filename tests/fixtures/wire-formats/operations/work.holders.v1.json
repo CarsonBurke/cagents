@@ -1,0 +1,21 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::WorkHolders"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::WorkHoldersReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::WorkHolders": {
+      "Struct": [
+        [
+          "scope",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::WorkHoldersReply": {
+      "Newtype": "Str"
+    }
+  }
+}

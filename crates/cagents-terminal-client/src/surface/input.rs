@@ -372,6 +372,12 @@ impl TerminalSurface {
         interrupted
     }
 
+    /// Whether input waits here for a paste that isn't ready yet.
+    pub(super) fn input_held(&self) -> bool {
+        let queue = self.inputs.lock().unwrap_or_else(|p| p.into_inner());
+        !queue.entries.is_empty()
+    }
+
     /// Drops what waits behind a paste for a program that the terminal doesn't
     /// run any more, and returns whether that ever dropped anything since this
     /// was last asked.

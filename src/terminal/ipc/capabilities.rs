@@ -4,7 +4,7 @@ use std::io::Read;
 
 use serde::{Serialize, de::DeserializeOwned};
 
-use super::{FrameError, read_frame_decoding};
+use super::{FrameError, ServerEnvelope, decoding_from, read_frame_decoding};
 use crate::{device::DeviceId, model::DaemonTurn};
 
 const MAGIC: [u8; 4] = *b"CAC1";
@@ -15,9 +15,10 @@ const TURN: &str = "daemon.turn.v1";
 /// How much of a list of names is read. Names past it are ignored, as unknown
 /// ones are.
 const MAX_READ_NAMES_BYTES: usize = 16 * 1024;
-/// The longest list a hello may carry. Lists are read only between equal
-/// protocol versions, and a daemon of protocol 330 built before
-/// [`MAX_READ_NAMES_BYTES`] refuses a client that sends more than 2048 bytes.
+/// The longest list a hello may carry. Every daemon from `OLDEST_PROTOCOL` on
+/// reads [`MAX_READ_NAMES_BYTES`]; one of protocol 330 built before it refuses
+/// a client that sends more than 2048 bytes. An answer names only what was
+/// offered, so an older client reads it whatever this daemon knows.
 #[cfg(test)]
 const MAX_SENT_NAMES_BYTES: usize = if crate::terminal_ipc::PROTOCOL_VERSION > 330 {
     MAX_READ_NAMES_BYTES
@@ -127,7 +128,7 @@ pub enum Capability {
 }
 
 impl Capability {
-    const ALL: &[Self] = &[
+    pub(super) const ALL: &[Self] = &[
         Self::WorkspaceSequence,
         Self::WorkspaceSequenceNamed,
         Self::ChatOpenHistory,
@@ -460,6 +461,23 @@ impl<T: DeserializeOwned> Hello<T> {
             turn,
         })
     }
+}
+
+impl Hello<ServerEnvelope> {
+    /// A daemon's answer to a greeting, in the protocol it names: a refusal
+    /// comes in the daemon's own, whatever the greeting's was.
+    pub fn decode_answer(payload: &[u8]) -> Result<Self, FrameError> {
+        let (protocol, _) = postcard::take_from_bytes::<u16>(payload)?;
+        decoding_from(protocol, || Self::decode(payload))
+    }
+}
+
+/// Reads one [`Hello::decode_answer`].
+pub fn read_answer(
+    reader: &mut impl Read,
+    maximum: usize,
+) -> Result<Option<Hello<ServerEnvelope>>, FrameError> {
+    read_frame_decoding(reader, maximum, Hello::decode_answer)
 }
 
 /// Read one handshake frame. Callers decide whether the envelope admits
