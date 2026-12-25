@@ -2113,6 +2113,7 @@ impl Application for Editor {
                     self.settings_reset_confirm = false;
                     self.set_ui_scale(AppSettings::default().ui_scale);
                     self.settings = AppSettings::default();
+                    self.line_height_draft = self.settings.terminal_line_height.to_string();
                     self.shortcuts = crate::preferences::EditorShortcuts::default();
                     self.shortcut_draft = self.shortcuts.clone();
                     self.set_notice(NoticeSource::Shortcut, None);

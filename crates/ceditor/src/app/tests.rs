@@ -9345,6 +9345,14 @@ fn line_height_setting_applies_to_open_buffers_within_range() {
     drop(app.update(Message::LineHeightChanged("5.0".into())));
     assert_eq!(app.settings.terminal_line_height, 1.8);
     assert_eq!(app.line_height_draft, "5.0");
+
+    // Resetting shows the height it put back, not what was typed.
+    app.settings_writable = true;
+    drop(app.update(Message::ResetSettings));
+    drop(app.update(Message::ResetSettings));
+    let default = AppSettings::default().terminal_line_height;
+    assert_eq!(app.settings.terminal_line_height, default);
+    assert_eq!(app.line_height_draft, default.to_string());
 }
 
 #[test]
