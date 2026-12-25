@@ -376,12 +376,20 @@ pub(super) fn view_inner<'a>(
     ));
     content = content.width(Length::Fill).height(Length::Fill);
 
+    // The search field answers its own Escape. From any other control here,
+    // one that nothing else wants closes the field as well.
+    let search_open = !compact && !modal_open && state.nav.controls_expanded;
     design::docked_primary_layer(
         crate::interaction::layer(
-            widget::container(content)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into(),
+            crate::interaction::focused_unclaimed_key(
+                widget::container(content)
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+                move |event| {
+                    (search_open && crate::interaction::is_plain_escape(event))
+                        .then_some(SidebarAction::ToggleControls)
+                },
+            ),
             // The pane's fill sets it apart from the content, as the
             // inspector's does, so its edge draws no rule at rest.
             widget::container(resize_handle(
