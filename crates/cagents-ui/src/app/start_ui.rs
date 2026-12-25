@@ -25,6 +25,12 @@ const PROJECTS: usize = 5;
 const NAME_WIDTH: f32 = 128.0;
 const OPEN_FOLDER_ID: &str = "start.open-folder";
 const NEW_CHAT_ID: &str = "empty.new-chat";
+/// How long an agent's button rests once a check the person asked for gives
+/// it something else to do, so a second press of "Check again" starts nothing.
+#[cfg(not(test))]
+const ANSWER_REST: Duration = Duration::from_millis(500);
+#[cfg(test)]
+const ANSWER_REST: Duration = Duration::from_secs(60);
 
 /// What the empty workspace is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,8 +58,28 @@ pub(super) struct State {
     /// The folder a conversation is to open in once an agent is ready.
     waiting_in: Option<PathBuf>,
     /// The agent the person last asked to have checked again. How that stands
-    /// is said, and its button stays while the check runs.
-    checked_again: Option<Provider>,
+    /// is said while the page is there, and its button stays while the check
+    /// runs.
+    checked_again: Option<CheckedAgain>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CheckedAgain {
+    provider: Provider,
+    /// How it stood when the last update ended.
+    readiness: Readiness,
+    /// Until when its button starts nothing (see [`ANSWER_REST`]).
+    rests_until: Instant,
+}
+
+impl CheckedAgain {
+    fn new(provider: Provider, readiness: Readiness) -> Self {
+        Self {
+            provider,
+            readiness,
+            rests_until: Instant::now() + ANSWER_REST,
+        }
+    }
 }
 
 /// A sign-in started from the page. Its terminal takes the page's place, and
@@ -76,6 +102,20 @@ impl State {
         }
     }
 
+    /// Whether the person last asked to have `provider` checked again.
+    fn asked_about(&self, provider: Provider) -> bool {
+        self.checked_again
+            .is_some_and(|checked| checked.provider == provider)
+    }
+
+    /// Whether the button of `provider` changed too short a time ago for a
+    /// press to be meant for what it does now.
+    fn button_rests(&self, provider: Provider) -> bool {
+        self.checked_again.is_some_and(|checked| {
+            checked.provider == provider && Instant::now() < checked.rests_until
+        })
+    }
+
     /// Whether the sign-in that runs in `terminal` was started here.
     pub(super) fn signs_in_through(&self, terminal: TerminalId) -> bool {
         self.signing_in
@@ -86,7 +126,11 @@ impl State {
 
 #[derive(Debug, Clone)]
 pub enum Action {
-    SignIn(AccountId),
+    SignIn {
+        provider: Provider,
+        account: AccountId,
+    },
+    Install(Provider),
     /// Asks an agent again, or looks for the agents again where no account
     /// is known. `provider` is the one whose button was pressed here.
     CheckAgain {
@@ -104,7 +148,10 @@ pub enum Action {
 
 impl Action {
     pub(super) fn is_from_reader(&self) -> bool {
-        matches!(self, Self::SignIn(_) | Self::CheckAgain { .. })
+        matches!(
+            self,
+            Self::SignIn { .. } | Self::Install(_) | Self::CheckAgain { .. }
+        )
     }
 }
 
@@ -198,7 +245,15 @@ impl Cagents {
 
     pub(super) fn update_start(&mut self, action: Action) -> Task<Message> {
         match action {
-            Action::SignIn(account) => {
+            Action::SignIn { provider, .. } | Action::Install(provider)
+                if self.start_ui.button_rests(provider) =>
+            {
+                Task::none()
+            }
+            Action::Install(provider) => {
+                self.update_account_ui(account_ui::Action::Install(provider))
+            }
+            Action::SignIn { account, .. } => {
                 self.start_ui.signing_in = Some(SigningIn {
                     account: account.clone(),
                     terminal: None,
@@ -206,7 +261,9 @@ impl Cagents {
                 self.update_account_ui(account_ui::Action::SignIn(account))
             }
             Action::CheckAgain { provider, account } => {
-                self.start_ui.checked_again = provider;
+                self.start_ui.checked_again = provider.map(|provider| {
+                    CheckedAgain::new(provider, self.account_ui.readiness(provider))
+                });
                 self.account_ui.look_again();
                 match account {
                     Some(account) => self.update_account_ui(account_ui::Action::Refresh(account)),
@@ -257,6 +314,7 @@ impl Cagents {
         }
         let page = self.start_page();
         let mut tasks = Vec::new();
+        self.follow_check_again(page);
         self.follow_sign_in();
         tasks.extend(self.follow_agent_wait(page));
         if self.default_chat_without_agent().is_some() {
@@ -274,6 +332,23 @@ impl Cagents {
             && matches!(page, Some(Page::First | Page::Device | Page::Choose));
         tasks.push(self.sync_start_page_conversations(conversations));
         Task::batch(tasks)
+    }
+
+    /// Follows how the agent checked again stands, for as long as the page is
+    /// there to say it.
+    fn follow_check_again(&mut self, page: Option<Page>) {
+        self.start_ui.checked_again =
+            self.start_ui
+                .checked_again
+                .filter(|_| page.is_some())
+                .map(|checked| {
+                    let readiness = self.account_ui.readiness(checked.provider);
+                    if readiness == checked.readiness {
+                        checked
+                    } else {
+                        CheckedAgain::new(checked.provider, readiness)
+                    }
+                });
     }
 
     /// Follows the sign-in started here until its terminal closes. One that
@@ -370,6 +445,21 @@ impl Cagents {
             design::scrollbar(),
         ))
         .class(cosmic::style::iced::Scrollable::Minimal)
+        .width(Length::Fill)
+        .height(Length::Fill);
+        // It stands apart from the list, which goes with the first agent that
+        // is ready and would take that word with it unheard.
+        let said = self.start_ui.checked_again.map(|checked| {
+            format!(
+                "{}: {}",
+                install::name(checked.provider),
+                self.account_ui.readiness(checked.provider).label()
+            )
+        });
+        let view = widget::column::with_children(vec![
+            crate::interaction::said(widget::Id::new("start.agent.said"), said),
+            view.into(),
+        ])
         .width(Length::Fill)
         .height(Length::Fill);
         // An agent's button goes once the agent is ready, and the whole list
@@ -679,8 +769,6 @@ impl Cagents {
         lead: bool,
     ) -> Element<'_, Message> {
         let name = install::name(provider);
-        let said = (self.start_ui.checked_again == Some(provider))
-            .then(|| format!("{name}: {}", readiness.label()));
         let state = crate::ui_controls::fade_text(readiness.label())
             .width(Length::Fill)
             .class(cosmic::theme::Text::Custom(match readiness {
@@ -700,15 +788,10 @@ impl Cagents {
                 crate::ui_controls::provider_icon(provider),
                 design::ROW_ICON_SIZE,
             )),
-            widget::column::with_children(vec![
-                design::body(name).font(design::heading_font()).into(),
-                crate::interaction::said(
-                    widget::Id::from(format!("start.agent.{}.said", provider.executable())),
-                    said,
-                ),
-            ])
-            .width(Length::Fixed(NAME_WIDTH))
-            .into(),
+            design::body(name)
+                .font(design::heading_font())
+                .width(Length::Fixed(NAME_WIDTH))
+                .into(),
             state,
         ];
         row.extend(self.agent_remedy(provider, readiness, lead));
@@ -744,7 +827,7 @@ impl Cagents {
                 provider.executable()
             )))
         };
-        let asked = self.start_ui.checked_again == Some(provider);
+        let asked = self.start_ui.asked_about(provider);
         let check_again = |checking| {
             button("Check again")
                 .instead("Checking…", checking)
@@ -758,7 +841,9 @@ impl Cagents {
                     .instead("Signing in…", running)
                     .name(format!("Sign in to {name}"))
                     .disabled_reason("Finish the sign-in that's open first")
-                    .on_press_maybe((!running).then(|| Message::Start(Action::SignIn(account))))
+                    .on_press_maybe(
+                        (!running).then(|| Message::Start(Action::SignIn { provider, account })),
+                    )
                     .into(),
             )
         };
@@ -811,7 +896,7 @@ impl Cagents {
                     } else {
                         format!("Install {name}")
                     })
-                    .on_press(Message::AccountUi(account_ui::Action::Install(provider)));
+                    .on_press(Message::Start(Action::Install(provider)));
                 if installing {
                     crate::interaction::tooltip(button, "Show its tab")
                 } else {
