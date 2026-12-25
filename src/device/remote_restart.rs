@@ -3,7 +3,7 @@
 //! so this runs the device's own `cagents daemon restart` over SSH. What the
 //! device replies is shown to a person or handed back to it, never run here.
 
-use super::{Device, plain_ssh, remote_cli_command, ssh_diagnostics::ssh_reason};
+use super::{Device, lone_ssh, remote_cli_command, ssh_diagnostics::ssh_reason};
 use crate::daemon::restart::{CHECK_ARGUMENTS, CONFIRM_ARGUMENTS, Review};
 use serde_json::Value;
 use std::{
@@ -46,7 +46,7 @@ struct Reply {
 async fn run(device: &Device, arguments: &str, limit: Duration) -> Result<Reply, String> {
     let name = &device.name;
     let failed = |error: std::io::Error| format!("Couldn't run SSH to reach {name}: {error}");
-    let mut command = plain_ssh();
+    let mut command = lone_ssh();
     command
         .args([
             "--",

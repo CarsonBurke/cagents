@@ -58,6 +58,8 @@ pub(super) fn ssh_reason(stderr: &str) -> Option<String> {
     ];
     /// Lines that come between that reason and the end without explaining it.
     const PASSED_OVER: &[&str] = &[
+        // The user's own master left its socket behind, so SSH went on alone.
+        "Control socket connect(",
         "stdio forwarding failed",
         "kex_exchange_identification",
         "ssh_exchange_identification",
@@ -219,6 +221,10 @@ mod tests {
             ),
             (
                 "kex_exchange_identification: Connection closed by remote host\r\n",
+                "Connection closed by UNKNOWN port 65535",
+            ),
+            (
+                "Control socket connect(/run/cm-studio): Connection refused\r\n",
                 "Connection closed by UNKNOWN port 65535",
             ),
             ("", "Connection closed by UNKNOWN port 65535"),

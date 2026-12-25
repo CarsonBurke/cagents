@@ -21,8 +21,8 @@
 //!
 //! The user's own multiplexing comes first. Where their SSH configuration
 //! sets a `ControlMaster` or `ControlPath` for the destination, sessions add
-//! no control options and ride whatever the user configured, as they did
-//! before masters were shared.
+//! only `ControlMaster=no`: they ride a master of the user's that listens and
+//! never become one, which would end with them.
 //!
 //! Generations. A master whose connection died without its knowing, as over
 //! a sleep or a network change, still accepts sessions on its socket until

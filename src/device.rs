@@ -1762,7 +1762,16 @@ fn share_master(command: &mut Command, control: Option<&str>) {
             "-o",
             &format!("ControlPersist={MASTER_PERSIST_SECONDS}"),
         ]);
+    } else {
+        never_master(command);
     }
+}
+/// Keeps SSH from becoming the user's own master, where their configuration
+/// has the first connection be one: cagents ends its connections with what
+/// they are for, which would end every session of the user's riding on it. A
+/// master of theirs that listens still carries it.
+fn never_master(command: &mut Command) {
+    command.args(["-o", "ControlMaster=no"]);
 }
 /// A multiplexed session's SSH, by its `route`: through the master every
 /// cagents process of this user and instance shares for its destination
@@ -1770,8 +1779,8 @@ fn share_master(command: &mut Command, control: Option<&str>) {
 /// when none listens, and keeps only a client of it: OpenSSH detaches the
 /// master, which ends `SHARED_MASTER_PERSIST_SECONDS` after its last session
 /// and is never told to exit by cagents. A session that joins only rides a
-/// master that listens. One on its own adds no control options, so the
-/// user's own multiplexing applies, as it did before masters were shared.
+/// master that listens. One on its own rides a master of the user's that
+/// listens, by their configuration, and never becomes one ([`never_master`]).
 fn session_ssh(route: &shared_ssh::Route) -> Command {
     use shared_ssh::Route;
     let mut command = match route {
@@ -1798,7 +1807,10 @@ fn session_ssh(route: &shared_ssh::Route) -> Command {
             "-o",
             &format!("ControlPath={}", master.control),
         ]),
-        Route::Alone => &mut command,
+        Route::Alone => {
+            never_master(&mut command);
+            &mut command
+        }
     };
     command
 }
@@ -1813,7 +1825,7 @@ pub async fn answers(name: &str) -> bool {
         // No longer saved, which connecting says.
         return true;
     };
-    let mut command = tokio::process::Command::from(plain_ssh());
+    let mut command = tokio::process::Command::from(lone_ssh());
     command
         .args(["--", &device.host, "true"])
         .stdin(Stdio::null())
@@ -1833,6 +1845,12 @@ fn plain_ssh() -> Command {
     ssh_options(&mut command);
     command
 }
+/// [`plain_ssh`] for one command.
+fn lone_ssh() -> Command {
+    let mut command = plain_ssh();
+    never_master(&mut command);
+    command
+}
 /// How long [`run_cli`] waits for a device, connecting included.
 const CLI_TIMEOUT: Duration = Duration::from_secs(40);
 const CLI_OUTPUT_LIMIT: usize = 64 * 1024;
@@ -1846,11 +1864,11 @@ pub fn run_cli(
     input: Vec<u8>,
 ) -> io::Result<crate::process::ProcessOutput> {
     validate(device)?;
-    let ssh = plain_ssh();
+    // A master this left behind would hold the output open, too.
+    let ssh = lone_ssh();
     let mut spec = crate::process::CommandSpec::new(ssh.get_program())
         .args(ssh.get_args())
-        // A master this left behind would hold the output open.
-        .args(["-o", "ControlMaster=no", "--", device.host.as_str()])
+        .args(["--", device.host.as_str()])
         .arg(remote_cli_command(&device.executable, arguments))
         .stdin(input)
         .timeout(CLI_TIMEOUT)

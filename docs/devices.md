@@ -199,7 +199,9 @@ keepalives find the device gone. When a session through it stops answering,
 or does not reach the device within 8 seconds, new sessions start a fresh
 shared connection, and the old one ends by itself. If your SSH configuration
 sets `ControlMaster` or `ControlPath` for the device, as `ssh -G` resolves it,
-these sessions add no control options and use your own multiplexing instead.
+these sessions use your own multiplexing instead: they go through your shared
+connection when one is open, and otherwise connect on their own. They never
+start it, since closing a window would then end your own SSH sessions over it.
 The shared connection carries as many sessions as the device's sshd allows
 (`MaxSessions`, 10 by default); each window holds one or two and each command
 one while it runs. A session beyond that limit is refused by the connection
@@ -232,7 +234,8 @@ command exits, and one left behind by a crash ends a minute after its last
 stream. Each transport carries eight streams, below sshd's default
 `MaxSessions` of 10; a lower server limit still works, with the refused streams
 connecting separately. Where SSH cannot share a connection, each stream
-connects separately under your own configuration, as before.
+connects separately under your own configuration, and again never starts your
+shared connection.
 
 Closing the window leaves the device's jobs running. When the connection is
 lost, as when this computer sleeps or changes network, a banner says so, and

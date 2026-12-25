@@ -2416,10 +2416,22 @@ fn streams_multiplex_over_a_private_master_and_spill_to_the_next() {
             .collect::<Vec<_>>()
     };
     let plain = arguments(None);
-    assert!(!plain.iter().any(|argument| argument.contains("Control")));
+    // On its own it adds only that it never becomes the user's master.
+    let shared = plain.len() - 5;
+    assert!(
+        !plain[..shared]
+            .iter()
+            .any(|argument| argument.contains("Control"))
+    );
     assert_eq!(
-        plain[plain.len() - 3..],
-        ["--", "user@build-host", "'/home/a b/cagents' daemon bridge"]
+        plain[shared..],
+        [
+            "-o",
+            "ControlMaster=no",
+            "--",
+            "user@build-host",
+            "'/home/a b/cagents' daemon bridge"
+        ]
     );
     let directory = Path::new("/run/user/1000/cagents/device-0123456789ab");
     let control = control_path(directory, 0).unwrap();
@@ -2431,7 +2443,7 @@ fn streams_multiplex_over_a_private_master_and_spill_to_the_next() {
         plain[plain.len() - 3..]
     );
     assert_eq!(
-        multiplexed[plain.len() - 3..multiplexed.len() - 3],
+        multiplexed[shared..multiplexed.len() - 3],
         [
             "-o",
             "ControlMaster=auto",
@@ -2459,8 +2471,8 @@ fn streams_multiplex_over_a_private_master_and_spill_to_the_next() {
 /// A multiplexed session's SSH joins the master shared for its
 /// destination; only a session that leads may become that master, in a
 /// scope of its own, and the master it starts always ends a bounded time
-/// after its last session. A session on its own adds no control options,
-/// so the user's own apply. No command built here ever lets a master
+/// after its last session. A session on its own may ride the user's own
+/// master and never becomes it. No command built here ever lets a master
 /// persist without a bound.
 #[test]
 fn a_session_shares_a_master_that_persists_for_a_bounded_time() {
@@ -2547,7 +2559,11 @@ fn a_session_shares_a_master_that_persists_for_a_bounded_time() {
             "ControlPath=/run/user/1000/cagents/ssh/0123456789ab-2"
         ]
     );
-    assert!(options(session_ssh(&Route::Alone)).is_empty());
+    let alone = ["-o", "ControlMaster=no"];
+    assert_eq!(options(session_ssh(&Route::Alone)), alone);
+    for command in [ssh(None), lone_ssh()] {
+        assert_eq!(arguments(command)[plain.len()..], alone);
+    }
     assert!(!plain.iter().any(|argument| argument.contains("Control")));
 
     let persist = |command: Command| {
