@@ -1,7 +1,7 @@
 //! Authenticated retained Claude helper and bounded attachment transport.
 use super::super::{
     ALREADY_TAKEN, IDLE_CLOSE_CHANGED, IDLE_CLOSE_UNREADY, IdleClose, IdleCloseOutcome,
-    LocalHandle, QueueRefusal, Rejection, RetainedObserver, Update,
+    LocalHandle, QueueRefusal, Rejection, RetainedObserver, Unread, Update,
 };
 pub use super::final_snapshot::{RetirementInspection, VerifiedRetirement};
 use super::journal::Journal;
@@ -12,7 +12,10 @@ use super::{
 };
 use crate::{
     agent::{ActivityState, background::Background},
-    agent_execution::mailbox::{Recognizer, RetainedRecognition, Seal},
+    agent_execution::{
+        mailbox::{Recognizer, RetainedRecognition, Seal},
+        permission::Restriction,
+    },
     chat::{
         self, Command, Snapshot,
         protocol::{ExecutionContext, ProcessSpec, TransportSpec},
@@ -414,6 +417,25 @@ pub struct Resident {
     /// it reports none, so no Stop is held back from its conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_turn: Option<chat::EndedTurn>,
+    /// What the running provider process was started to keep to beyond its
+    /// mode, which the agents this conversation starts keep to as well. A
+    /// helper that predates it reports none of it; see
+    /// [`RemoteActor::delegation_restrictions`].
+    #[serde(
+        default,
+        deserialize_with = "reading::restrictions",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub delegation_restrictions: Option<Vec<Restriction>>,
+    /// How often the conversation's record changed for a follower that had
+    /// read it. A helper that predates it reports none, and serves none.
+    #[serde(default)]
+    pub record_changes: u64,
+    /// Whether the provider can be started again with the permission rules it
+    /// runs under, which an Antigravity conversation is only parked with. A
+    /// helper that predates it reports false.
+    #[serde(default)]
+    pub preserves_tool_rules: bool,
     /// What holds the conversation, by name. A helper that predates it
     /// reports none; see [`Resident::work_hold`].
     #[serde(default)]
@@ -591,6 +613,10 @@ enum ConditionalClosePublication {
 struct Startup {
     protocol: u32,
     source: chat::Session,
+    /// The launch the adapter was prepared from, where a restored mode,
+    /// model or environment differs from the source's.
+    #[serde(default)]
+    launch: Option<chat::Launch>,
     program: String,
     arguments: Vec<String>,
     /// Claude-only prepared launch identity. `Option<T>` serializes `Some(v)`
@@ -598,6 +624,9 @@ struct Startup {
     /// helpers while letting non-Claude `JsonLines` providers omit it.
     #[serde(default)]
     prepared_identity: Option<chat::protocol::claude::PreparedIdentity>,
+    /// What preparing an Antigravity or Muse conversation decided.
+    #[serde(default)]
+    acp: Option<chat::protocol::acp::Prepared>,
     environment: BTreeMap<String, String>,
     working_directory: PathBuf,
     directory_fd: Option<RawFd>,
@@ -734,6 +763,7 @@ struct Remote {
     /// The newest generation a snapshot read from the helper carried, which
     /// can be ahead of the last published state.
     presented_generation: std::sync::atomic::AtomicU64,
+    record_reads: Mutex<RecordReads>,
     desired_observe: AtomicBool,
     notified_prompt_revision: std::sync::atomic::AtomicU64,
     input_sequence: Mutex<u64>,
@@ -758,6 +788,13 @@ struct Remote {
     /// When the reader is next asked to read the conversation again, after a
     /// read failed while the helper was alive.
     reread_at: Mutex<Option<Instant>>,
+}
+/// What this attachment's follower has read of the conversation's record.
+#[derive(Default)]
+struct RecordReads {
+    received: u64,
+    /// It was served what the helper left when it ended.
+    ended: bool,
 }
 struct StartupOwner {
     terminal: crate::model::TerminalId,
@@ -1066,6 +1103,9 @@ impl RemoteActor {
             stops_one_turn: true,
             takes_once: true,
             ended_turn: None,
+            delegation_restrictions: Some(Vec::new()),
+            record_changes: 0,
+            preserves_tool_rules: false,
             work_hold: None,
             account_reports: Vec::new(),
             side_answers: Vec::new(),
@@ -1143,6 +1183,7 @@ impl RemoteActor {
             reread_at: Mutex::new(None),
             receipt_presentation: Mutex::default(),
             presented_generation: Default::default(),
+            record_reads: Mutex::default(),
         }))
     }
     /// Complete the actual proxy's pending envelope without any external
@@ -1715,7 +1756,7 @@ impl RemoteActor {
     pub fn spawn(
         mut spec: ProcessSpec,
         source: chat::Session,
-        prepared_identity: Option<chat::protocol::claude::PreparedIdentity>,
+        prepared: chat::protocol::Prepared,
         recovery_environment: BTreeMap<String, String>,
         opening: Option<chat::Item>,
         notify: impl Fn(Update) + Send + Sync + 'static,
@@ -1724,9 +1765,6 @@ impl RemoteActor {
             || !matches!(spec.transport, TransportSpec::JsonLines)
         {
             return Err("Retained actors require a JsonLines provider transport".into());
-        }
-        if source.launch.provider == crate::agent::Provider::Claude && prepared_identity.is_none() {
-            return Err("Retained Claude actor launch lacks prepared identity".into());
         }
         spec.withhold_environment();
         let proof = source
@@ -1746,8 +1784,10 @@ impl RemoteActor {
             .unwrap_or(false);
         let request = Startup {
             protocol: PROTOCOL,
-            prepared_identity,
+            prepared_identity: prepared.claude,
+            acp: prepared.acp,
             source: source.clone(),
+            launch: Some(prepared.launch),
             program: spec.program,
             arguments: spec.arguments,
             environment: spec.environment,
@@ -2102,6 +2142,7 @@ impl RemoteActor {
             reread_at: Mutex::new(None),
             receipt_presentation: Mutex::default(),
             presented_generation: Default::default(),
+            record_reads: Mutex::default(),
         }));
         let watch = remote.watch()?;
         let wake = remote.0.wake.clone();
@@ -2408,6 +2449,9 @@ impl RemoteActor {
                     schedule: resident.schedule.clone(),
                 });
             }
+            if resident.record_changes > state.record_changes {
+                updates.push(Update::RecordChanged);
+            }
             if resident.background_commands != state.background_commands {
                 updates.push(Update::BackgroundCommands(
                     resident.background_commands.clone(),
@@ -2672,6 +2716,11 @@ mod tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "recognition_tests.rs"]
 mod recognition_tests;
+
+// Runs the real helper beneath a private subreaper, which only Linux has.
+#[cfg(all(test, target_os = "linux"))]
+#[path = "acp_tests.rs"]
+mod acp_tests;
 
 #[cfg(test)]
 #[path = "identity_tests.rs"]

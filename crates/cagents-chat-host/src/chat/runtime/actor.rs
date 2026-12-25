@@ -3346,7 +3346,7 @@ impl Actor {
         if let Some(previous) = &mut self.followed_generation
             && std::mem::replace(previous, generation) != generation
             && let Some(observer) = &self.record_observer
-            && observer.swap(false, Ordering::AcqRel)
+            && observer.tell()
         {
             (self.notify)(Update::RecordChanged);
         }

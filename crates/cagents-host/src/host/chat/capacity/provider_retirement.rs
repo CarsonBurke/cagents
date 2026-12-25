@@ -547,6 +547,26 @@ mod tests {
         }
     }
 
+    /// Parks the provider of `handle` once the settings it confirmed settle.
+    fn park_after_settings(host: &SharedHost, handle: &Handle) {
+        let park_by = Instant::now() + Duration::from_secs(5);
+        while !handle.is_completed() {
+            // A snapshot can see setting replies before the daemon's
+            // resident state and the helper's input journal settle. Each
+            // test tick represents another collection after retry backoff.
+            handle.refresh_retained_state().unwrap();
+            Sweep::default().collect(host, u64::MAX);
+            if !handle.is_completed() {
+                assert!(
+                    Instant::now() < park_by,
+                    "the provider did not park after settings settled"
+                );
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+        assert!(handle.provider_parked());
+    }
+
     /// A time by which any idle provider is due.
     fn long_idle() -> u64 {
         agent_execution::now() + Duration::from_secs(24 * 60 * 60).as_millis() as u64
@@ -1861,22 +1881,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             );
             thread::sleep(Duration::from_millis(10));
         }
-        let park_by = Instant::now() + Duration::from_secs(5);
-        while !handle.is_completed() {
-            // A snapshot can see setting replies before the daemon's
-            // resident state and the helper's input journal settle. Each
-            // test tick represents another collection after retry backoff.
-            handle.refresh_retained_state().unwrap();
-            Sweep::default().collect(&host, u64::MAX);
-            if !handle.is_completed() {
-                assert!(
-                    Instant::now() < park_by,
-                    "the provider did not park after settings settled"
-                );
-                thread::sleep(Duration::from_millis(25));
-            }
-        }
-        assert!(handle.provider_parked());
+        park_after_settings(&host, &handle);
         let frames = root.join("settings-frames");
         std::fs::write(&frames, "").unwrap();
 
@@ -1908,6 +1913,75 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         ] {
             assert!(before_prompt.contains(setting), "{received}");
         }
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    /// An Antigravity chat runs under its own copy of the account's tool
+    /// rules, so it goes on under that copy whatever the account allows by then.
+    #[test]
+    fn a_parked_antigravity_chat_keeps_its_settings_when_its_account_allows_more() {
+        use agent_execution::tests::acp_mode;
+
+        if isolated_retained() {
+            return;
+        }
+        let (host, mut request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let root = path.parent().unwrap();
+        acp_mode::install_fixture_scripts(root);
+        acp_mode::install_fixture_provider(root, "agy", "agy");
+        let account = crate::agent::antigravity::settings_path(None, &root.join("home"));
+        std::fs::create_dir_all(account.parent().unwrap()).unwrap();
+        std::fs::write(&account, r#"{"toolPermission":"strict"}"#).unwrap();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!();
+        };
+        spec.provider = Provider::Antigravity;
+        spec.permission_mode = Some("plan".into());
+        let authority = Authority::default();
+        let accepted = agent_execution::submit(&host, &authority, request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let (source, conversation) = confirmed_conversation(&host, &path, &accepted);
+        let handle = host.lock().unwrap().chats[&source.id].handle();
+        handle
+            .command(chat::Command::SetModel {
+                model: "gemini-3.8-flash".into(),
+                reasoning: Some("medium".into()),
+            })
+            .unwrap();
+        let has_its_settings = |handle: &Handle| {
+            let snapshot = handle.snapshot(None).unwrap();
+            snapshot.permission_mode.as_deref() == Some("plan")
+                && snapshot.selected_model.as_deref() == Some("gemini-3.8-flash")
+                && snapshot.reasoning.as_deref() == Some("medium")
+                && handle.delegation_restrictions()
+                    == [crate::agent_execution::permission::Restriction::StrictReview]
+        };
+        agent_execution::tests::eventually(
+            || has_its_settings(&handle),
+            "Antigravity did not confirm its settings",
+        );
+        park_after_settings(&host, &handle);
+
+        std::fs::write(&account, r#"{"toolPermission":"always-proceed"}"#).unwrap();
+        let (next, _) = agent_execution::prompt(
+            &host,
+            &authority,
+            Submit {
+                name: None,
+                destination: Destination::Existing(accepted.agent.id),
+                prompt: "Continue as before".into(),
+                idempotency_key: "keep-antigravity-settings".into(),
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
+        let (reopened, resumed) = confirmed_conversation(&host, &path, &next);
+        assert_eq!(resumed, conversation);
+        let reopened = host.lock().unwrap().chats[&reopened.id].handle();
+        assert!(has_its_settings(&reopened));
         crate::host::finish_chat_shutdown(&host).unwrap();
     }
 

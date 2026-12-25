@@ -9,10 +9,12 @@
 //! what it owns, is never left out; a reply that words that differently is
 //! refused whole. So is a request to a helper, which must do what it was
 //! asked or say that it can't.
+use super::super::Unread;
 use super::journal::OutboxEntry;
 use super::transport::Resident;
 use crate::{
     agent::ActivityState,
+    agent_execution::permission::Restriction,
     chat::{Item, Request, SkillReach, Snapshot, Usage},
 };
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
@@ -52,12 +54,15 @@ impl Told for Resident {
 impl Told for Snapshot {
     fn read_known(mut told: Value) -> Result<Self, String> {
         read_requests(&mut told);
-        // Each by itself, so that a long conversation is read once and not
-        // again for every message in it that has a part left out.
-        if let Some(Value::Array(items)) = told.get_mut("items") {
-            items.retain_mut(|item| leave_out::<Item>(item, &["id"]).is_ok());
-        }
+        read_items(&mut told);
         leave_out(&mut told, &["session_id", "native_continuity"])
+    }
+}
+
+impl Told for Unread {
+    fn read_known(mut told: Value) -> Result<Self, String> {
+        read_items(&mut told);
+        leave_out(&mut told, &[])
     }
 }
 
@@ -80,6 +85,14 @@ impl Told for Vec<OutboxEntry> {
 /// [`Update::Presentation`](super::super::Update::Presentation) as written,
 /// which no helper has as an outcome.
 const UNREAD_OUTCOME: &str = "Presentation";
+
+/// Reads each message by itself, so that a long conversation is read once and
+/// not again for every message in it that has a part left out.
+fn read_items(told: &mut Value) {
+    if let Some(Value::Array(items)) = told.get_mut("items") {
+        items.retain_mut(|item| leave_out::<Item>(item, &["id"]).is_ok());
+    }
+}
 
 /// A request is shown and answered as its provider asked it, or not at all:
 /// nobody approves what they were shown only in part. Its subject alone may
@@ -129,6 +142,18 @@ pub(super) fn told<'de, D: Deserializer<'de>, T: Told>(deserializer: D) -> Resul
         .map_err(|error| error.to_string())
         .and_then(T::read_known)
         .map_err(|_| serde::de::Error::custom(unread))
+}
+
+/// For `#[serde(deserialize_with)]`: what restricts a conversation. One this
+/// version cannot read still restricts it, so it is never left out.
+pub(super) fn restrictions<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<Restriction>>, D::Error> {
+    let known = |told| serde_json::from_value(told).unwrap_or(Restriction::UnreadableSettings);
+    Ok(Some(match Value::deserialize(deserializer)? {
+        Value::Array(told) => told.into_iter().map(known).collect(),
+        _ => vec![Restriction::UnreadableSettings],
+    }))
 }
 
 /// What `part` says when it says nothing, for one that every reply has and

@@ -2,7 +2,7 @@
 //! This proves one predecessor closed; ordinary launch/account and concurrent
 //! conversation admission still run for the new pane and its new writer.
 use super::{Handle, Provider, Session, SharedHost};
-use crate::chat::protocol::{SetupError, claude::ResumeSettings};
+use crate::chat::protocol::{SetupError, acp::antigravity, claude};
 use crate::{
     account::scope::LaunchAccountScope,
     daemon::holder_registry::{OriginalRole, Record},
@@ -29,16 +29,24 @@ fn same_scope(left: &LaunchAccountScope, right: &LaunchAccountScope) -> bool {
         && left.inode == right.inode
 }
 
+/// What a stopped conversation starts with again that its issued recipe
+/// doesn't say.
+pub(super) enum SuccessorSettings {
+    Claude(claude::ResumeSettings),
+    Antigravity(antigravity::ResumeSettings),
+}
+
 /// A prepared successor carries the same issued recipe. Get its private
 /// overlay from the authenticated final receipt of the closest predecessor
 /// that confirmed this exact conversation. That predecessor used this physical
-/// home, unless this successor moves the conversation to another account.
+/// home, unless this successor moves the conversation to another account, whose
+/// own tool rules an Antigravity conversation then follows.
 pub(super) fn settings_for_successor(
     host: &SharedHost,
     session: &Session,
     launch: &crate::chat::Launch,
     proof: &HostSessionProof,
-) -> Result<Option<ResumeSettings>, SetupError> {
+) -> Result<Option<SuccessorSettings>, SetupError> {
     if !crate::chat::is_unstarted_resume_successor(session) {
         return Ok(None);
     }
@@ -79,12 +87,25 @@ pub(super) fn settings_for_successor(
             {
                 continue;
             }
-            if resumes && verified.claude_settings().is_some() {
-                let scope = receipt.launch_account_scope.as_ref().map_err(
-                    |_| "Claude conversation settings have no captured account identity",
-                )?;
+            let settings = match launch.provider {
+                Provider::Claude => verified
+                    .claude_settings()
+                    .cloned()
+                    .map(SuccessorSettings::Claude),
+                // Another account has tool rules of its own.
+                Provider::Antigravity if resumes => verified
+                    .antigravity_settings()
+                    .cloned()
+                    .map(SuccessorSettings::Antigravity),
+                _ => None,
+            };
+            if resumes && settings.is_some() {
+                let scope = receipt
+                    .launch_account_scope
+                    .as_ref()
+                    .map_err(|_| "The conversation's settings have no captured account identity")?;
                 let selected = LaunchAccountScope::resolve_for_start(
-                    Provider::Claude,
+                    launch.provider,
                     &launch.recipe.working_directory,
                     &launch.recipe.arguments,
                     |name| {
@@ -96,10 +117,13 @@ pub(super) fn settings_for_successor(
                     },
                 )?;
                 if !same_scope(scope, &selected) {
-                    return Err("The Claude conversation settings belong to a different physical account home".into());
+                    return Err(
+                        "The conversation's settings belong to a different physical account home"
+                            .into(),
+                    );
                 }
             }
-            return Ok(verified.claude_settings().cloned());
+            return Ok(settings);
         }
     }
     Ok(None)
