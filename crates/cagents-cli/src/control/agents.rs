@@ -4047,6 +4047,15 @@ fn runs_steps(
 
 /// Everything the agent waits for: its provider's `requests`, and the one it
 /// `saved`, which only the window can decide.
+fn asks_lines(
+    agent: AgentId,
+    requests: &[cagents::chat::Request],
+    saved: Option<&str>,
+    handles: Handles,
+) -> String {
+    asks_lines_for_run(agent, requests, saved, None, handles)
+}
+
 fn asks_lines_for_run(
     agent: AgentId,
     requests: &[cagents::chat::Request],

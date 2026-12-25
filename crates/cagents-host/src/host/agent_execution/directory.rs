@@ -1015,7 +1015,7 @@ fn evidence_of(host: &SharedHost, live: &[Live], others: bool) -> Vec<(TerminalI
 /// The hosted agents the tray counts, each as its row in the window counts it.
 pub(in crate::host) fn tally(host: &SharedHost) -> crate::tray::AgentTally {
     let mut tally = crate::tray::AgentTally::default();
-    for (_, standing) in standings(host) {
+    for (_, standing) in standings_of(host, &hosted_sessions(host, true)) {
         match standing {
             Standing::Working | Standing::Stopping => tally.working += 1,
             Standing::Limited => tally.limited += 1,
