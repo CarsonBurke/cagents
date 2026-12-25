@@ -1684,6 +1684,17 @@ impl Cagents {
         // reconciled so far: a pane an earlier edge moved out would still
         // read as the channel's own, and be torn down with it.
         let mut tasks = Vec::new();
+        // A run's progress names its agent, whose own row may read the same.
+        let effects = &changes.effects;
+        tasks.extend(
+            self.command_agents_changed(
+                effects
+                    .agents
+                    .iter()
+                    .map(|agent| agent.id)
+                    .chain(effects.removed_agents.iter().copied()),
+            ),
+        );
         if !changes.effects.removed_channels.is_empty()
             || !changes.effects.removed_projects.is_empty()
         {

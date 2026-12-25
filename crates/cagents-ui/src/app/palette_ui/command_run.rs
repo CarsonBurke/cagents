@@ -1283,20 +1283,7 @@ impl Cagents {
         key: Uuid,
         result: &Result<Response, Failure>,
     ) -> Task<Message> {
-        let accounts = self.automation_account_choices();
-        let history = match result {
-            Ok(Response::Run(outcome)) => self.command_ran(run_of(outcome).provenance.command),
-            _ => Task::none(),
-        };
-        Task::batch([history, self.settle_command_run(key, result, &accounts)])
-    }
-
-    fn settle_command_run(
-        &mut self,
-        key: Uuid,
-        result: &Result<Response, Failure>,
-        accounts: &[crate::automation_ui::AccountChoice],
-    ) -> Task<Message> {
+        let accounts = &self.automation_account_choices();
         let current = self
             .palette
             .command_run

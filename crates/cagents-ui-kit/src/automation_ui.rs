@@ -44,7 +44,7 @@ pub use formatting::{
     when_description,
 };
 use rows::{Derived, Tracked};
-pub use run_work::{RunWork, WorkItem};
+pub use run_work::{NamedIssue, RunWork, WorkItem};
 
 /// Why an automation can't be added while no project is open.
 const NEEDS_PROJECT: &str = "Open a project folder first";

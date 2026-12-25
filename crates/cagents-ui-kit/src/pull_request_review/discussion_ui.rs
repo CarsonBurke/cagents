@@ -313,7 +313,7 @@ pub(super) struct DiscussionState {
     /// The write in flight, or the last one.
     write: Write,
     unknown: Option<String>,
-    loading: bool,
+    pub(super) loading: bool,
     /// A write may have changed the pending comments since they were read.
     rewritten: bool,
     drafts_saved: bool,
@@ -2525,6 +2525,25 @@ impl State {
                     Destination::Line(_) | Destination::File(_)
                 ) && self.composer_stale(composer)
             }),
+        }
+    }
+
+    /// The file at `path` when words written on it wait to be sent. A comment
+    /// with nothing new in it has nothing to lose, and one that was sent waits
+    /// for GitHub, not for the reader.
+    pub(super) fn written_on(&self, path: Option<&Path>) -> Option<&str> {
+        let composer = self.discussion.composer.as_ref()?;
+        let sent = self.discussion.sent == Some(cache::Sent::Composer) && !self.can_discard_draft();
+        self.draft_path()
+            .filter(|draft| path == Some(Path::new(draft)))
+            .filter(|_| !sent && self.is_written(composer))
+    }
+
+    /// Closes the open comment if nothing is written in it, so that it doesn't
+    /// keep the reader from writing one somewhere else.
+    pub(super) fn close_unwritten_comment(&mut self) {
+        if (self.discussion.composer.as_ref()).is_some_and(|composer| !self.is_written(composer)) {
+            drop(self.update_discussion(Action::Cancel));
         }
     }
 

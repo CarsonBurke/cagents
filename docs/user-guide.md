@@ -243,7 +243,7 @@ last column.
 | Next / previous review file | `Alt+Down` / `Alt+Up` | `Cmd+Option+Down` / `Cmd+Option+Up` |
 | Next / previous pull request, in the list the open one was opened from | `Alt+PageDown` / `Alt+PageUp` | `Cmd+Option+Shift+PageDown` / `Cmd+Option+Shift+PageUp` |
 | Next unviewed review file | `Alt+Shift+Down` | `Cmd+Option+Shift+Down` |
-| Next / previous change in a diff, going on to the next file's in a repository pane | `Alt+J` / `Alt+K` | `Cmd+Option+J` / `Cmd+Option+K` |
+| Next / previous change in a diff, going on to the next file's | `Alt+J` / `Alt+K` | `Cmd+Option+J` / `Cmd+Option+K` |
 | Stage / unstage the open file | `Ctrl+Shift+S` | `Cmd+Shift+S` |
 | Save file | `Ctrl+S` | `Cmd+S` |
 | Make Tab move focus out of file editors, or indent again | `Ctrl+Shift+M` | `Cmd+Ctrl+M` |
@@ -468,9 +468,13 @@ the first one there is to review.
 
 What you are reading stays where it is while agents work. If one stages or
 commits the change, its diff goes on as **Staged** or **Committed**, on the line
-you were on, and the next file is still the one that followed it. A file opened
-from **Branch** goes on to the branch's new commits. If the change is discarded,
-the pane says **No changes left**.
+you were on, and the next file is still the one that followed it, also when you
+come back to it with **Back**. If the commit is amended or rebased, the diff goes
+on to the new one, and if it is undone, back to the staged or unstaged change. It
+says **Not on this branch** while the branch that's checked out doesn't have the
+commit, as after a switch to another one or while a rebase waits for a conflict
+to be resolved. A file opened from **Branch** goes on to the branch's new commits.
+If the change is discarded, the pane says **No changes left**.
 
 The Source control, Files and Search views:
 
@@ -645,7 +649,10 @@ reconciled on refresh. The cache retains up to 32 recent reviews within a
   it says so and shows all of its changes, as it does for a file renamed since.
   Comments go on the new lines there.
 - **Alt+V** marks the open file viewed and goes to the next one that isn't; **Alt+Down** and
-  **Alt+Up** step through files.
+  **Alt+Up** step through files. **Alt+J** and **Alt+K** go to the next and
+  previous change, and past a file's last or first change to the file after or
+  before it. If you are writing a comment on the file, they stay there until you
+  send or cancel it.
 - The file toolbar switches between tree and flat lists, hides viewed files,
   and jumps to the next unviewed file. Navigation reveals collapsed ancestors
   and skips hidden viewed files. Each file shows its comment and unresolved
@@ -1717,9 +1724,10 @@ A run's page also lists what its chat worked on: the pull requests it opened,
 pushed to or reviewed, with their state and checks, and the worktrees it edited,
 with what is uncommitted there now. What it did after the run is listed too, and
 work whose branch or worktree can no longer be told is left out. **Show prompt**
-shows exactly what its agent was sent. The list is read from the chat of a Claude
-or Codex run. An automation that keeps one chat lists the work of all that chat's
-runs.
+shows exactly what its agent was sent. The list is read from the chat of a
+Claude or Codex run. An automation that keeps one chat lists the work of all
+that chat's runs. Below them are the issues the chat named, the latest first,
+whether it filed them or only read them.
 
 Each automation keeps up to 500 finished entries. Runs still in progress or
 needing your attention stay however old they are. A removed automation's
@@ -2676,7 +2684,8 @@ Choosing a managed or linked Claude/Codex account uses that home's stored login.
 Cagents removes inherited credential overrides from its account probes, sign-in
 commands, new chats and terminals, and preserves those removals on resume and
 daemon upgrade. The provider's own login (shown as, for example, **Codex's own
-login**) keeps the environment behavior of the provider CLI. Only variable names are saved; cagents does not inspect credential values.
+login**) keeps the environment behavior of the provider CLI. Only variable names
+are saved. cagents never keeps or shows a credential's value.
 Older saved recipes that name a managed home inside this installation's account
 directory receive the same protection when a child is restarted. Older recipes
 for linked directories need an explicit account selection to record the policy;
@@ -2692,6 +2701,13 @@ credentials ahead of a stored `/login` according to Claude's
 [authentication precedence](https://code.claude.com/docs/en/iam#authentication-precedence)
 and [environment reference](https://code.claude.com/docs/en/env-vars).
 The refresh-token pair also bypasses browser account selection during sign-in.
+
+Claude reads the same variables, and `apiKeyHelper`, from an account's
+`settings.json`. A Claude account you add starts with a copy of your settings
+without them, and without a gateway address, its headers or a required sign-in method
+other than a plan's, so its work goes to the sign-in you choose. A Codex account you
+add leaves out another model provider, address or required key sign-in in your
+`config.toml` the same way.
 
 For Codex, the removed variables are `OPENAI_API_KEY`, `CODEX_API_KEY`,
 `CODEX_ACCESS_TOKEN`, `OPENAI_FEDERATION_RULE_ID`, `OPENAI_IDENTITY_TOKEN_FILE`,

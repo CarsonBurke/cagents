@@ -15,7 +15,11 @@ pub type Shared = Arc<Mutex<State>>;
 
 #[derive(Default)]
 pub struct State {
-    operations: BTreeMap<uuid::Uuid, PendingOperation>,
+    /// In the order they were asked for, which is the order they run in.
+    operations: BTreeMap<u64, PendingOperation>,
+    next_operation: u64,
+    /// Told whenever an operation ends, for those waiting on it.
+    ended: Arc<tokio::sync::Notify>,
     authority: Option<RecoveryAuthority>,
     scopes: BTreeSet<PathBuf>,
     unknown_scope: bool,
@@ -25,6 +29,9 @@ pub struct State {
     detail: String,
     close_blocked: bool,
 }
+
+/// How many operations may run at once, each holding its own directories open.
+const MAX_RUNNING: usize = 32;
 
 const UNFINISHED: &str = "A file change didn't finish.";
 
@@ -58,7 +65,7 @@ struct PendingOperation {
 /// only records interruption; it cannot discard an unknown filesystem result.
 pub struct OperationTicket {
     state: Shared,
-    id: Option<uuid::Uuid>,
+    id: Option<u64>,
 }
 /// Upper bound on distinct checkout roots recorded for save recovery.
 pub const MAX_CHECKOUT_ROOTS: usize = 256;
@@ -154,6 +161,9 @@ pub fn prepare_repository_save(
     Ok(runtime.configure_save_recovery(shared.clone(), paths))
 }
 
+/// Takes a place among the file changes in `scope`, which run one at a time:
+/// [`OperationTicket::turn`] waits for the earlier ones. Refused while an
+/// earlier change there needs the person.
 pub fn begin_operation(
     state: &Shared,
     scope: PathBuf,
@@ -162,13 +172,9 @@ pub fn begin_operation(
     let mut store = state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if store.operations.len() >= 32 || store.blocks(&scope) {
-        return Err(
-            "Resolve or finish earlier file operations before changing files in this worktree."
-                .into(),
-        );
-    }
-    let id = uuid::Uuid::new_v4();
+    store.admit(&scope)?;
+    let id = store.next_operation;
+    store.next_operation += 1;
     store.operations.insert(
         id,
         PendingOperation {
@@ -184,6 +190,40 @@ pub fn begin_operation(
     })
 }
 impl OperationTicket {
+    /// Waits until no earlier operation runs in this scope. Fails when one of
+    /// them left something for the person to resolve first.
+    pub(crate) async fn turn(&self) -> Result<(), String> {
+        let ended = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ended
+            .clone();
+        loop {
+            // Listening before looking, so an end in between isn't missed.
+            let next = ended.notified();
+            if self.is_next()? {
+                return Ok(());
+            }
+            next.await;
+        }
+    }
+    fn is_next(&self) -> Result<bool, String> {
+        let Some(id) = self.id else {
+            return Ok(true);
+        };
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(operation) = state.operations.get(&id) else {
+            return Ok(true);
+        };
+        state.admit(&operation.scope)?;
+        let earlier = || state.operations.range(..id).map(|(_, earlier)| earlier);
+        Ok(earlier().count() < MAX_RUNNING
+            && earlier().all(|earlier| earlier.scope != operation.scope))
+    }
     pub(crate) fn start(&self) {
         if let Some(id) = self.id {
             let mut state = self
@@ -208,6 +248,7 @@ impl OperationTicket {
         {
             state.retain(Some(operation.scope), authority);
         }
+        state.ended.notify_waiters();
         if !state.is_pending() {
             state.close_blocked = false;
         }
@@ -229,6 +270,7 @@ impl Drop for OperationTicket {
                 state.operations.remove(&id);
             }
         }
+        state.ended.notify_waiters();
         if !state.is_pending() {
             state.close_blocked = false;
         }
@@ -304,12 +346,30 @@ impl State {
             false
         }
     }
+    /// Whether an earlier change in `scope` needs the person before another
+    /// can be made. One still running doesn't: the next waits for it.
     pub fn blocks(&self, scope: &Path) -> bool {
         (self.authority_pending() && (self.unknown_scope || self.scopes.contains(scope)))
             || self
                 .operations
                 .values()
-                .any(|operation| operation.scope == scope)
+                .any(|operation| operation.interrupted && operation.scope == scope)
+    }
+    fn admit(&self, scope: &Path) -> Result<(), String> {
+        // Interrupted operations never end, so behind a full set of them
+        // nothing would get its turn.
+        let interrupted = self
+            .operations
+            .values()
+            .filter(|operation| operation.interrupted)
+            .count();
+        if interrupted >= MAX_RUNNING || self.blocks(scope) {
+            return Err(
+                "Resolve or finish earlier file operations before changing files in this worktree."
+                    .into(),
+            );
+        }
+        Ok(())
     }
     pub fn update(&mut self, action: Action) -> Task<Action> {
         match action {

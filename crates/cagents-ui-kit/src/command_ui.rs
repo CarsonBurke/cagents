@@ -25,7 +25,10 @@ use cosmic::{
     iced::{Alignment, Length, widget::text_editor},
     widget,
 };
-use std::{borrow::Cow, collections::BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeSet, HashSet},
+};
 use uuid::Uuid;
 
 /// From this width the list sits beside the open command.
@@ -35,6 +38,9 @@ const LIST_WIDTH: f32 = 260.0;
 const COMPACT_HEADER_WIDTH: f32 = 440.0;
 /// The runs a command's page lists.
 const HISTORY: u32 = 10;
+/// The most of the pane that what is told above its body takes; the rest of
+/// it scrolls.
+const TOLD_SHARE: f32 = 0.4;
 const ACCEPTS: [&str; 3] = [
     accepts_label(Accepts::Nothing),
     accepts_label(Accepts::PullRequest),
@@ -163,6 +169,19 @@ enum History {
     Unread,
     Read(Vec<RunSummary>),
     Failed(String),
+}
+
+impl History {
+    /// Whether it lists a run of one of `agents` as under way.
+    fn follows(&self, mut agents: impl Iterator<Item = AgentId>) -> bool {
+        let Self::Read(runs) = self else {
+            return false;
+        };
+        agents.any(|agent: AgentId| {
+            runs.iter()
+                .any(|run| run.agent == agent && !run.state.is_terminal())
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -443,6 +462,11 @@ pub struct State {
     automation_requests: usize,
     open: Open,
     history: History,
+    /// Something happened to the runs since they were last asked for.
+    history_stale: bool,
+    /// The agents something happened to while the runs were being read, which
+    /// may have been before it.
+    changed_meanwhile: HashSet<AgentId>,
     draft: Option<Draft>,
     /// Where the reader asked to go from a changed draft, held while the
     /// pane asks whether to discard it, and taken there on Discard.
@@ -482,14 +506,23 @@ impl State {
         let Open::Command(command) = &self.open else {
             return None;
         };
+        let row = rows.iter().find(|row| row.id == command.id);
+        if let History::Read(runs) = &self.history
+            && let Some(row) = row
+        {
+            // A new run is listed there first. One listed as under way may
+            // have ended while the window wasn't being told.
+            self.history_stale |= row.last_run_at > runs.first().map(|run| run.accepted_ms)
+                || runs.iter().any(|run| !run.state.is_terminal());
+        }
         // A change of the reader's own in flight settles what is open; an
         // edit in progress saves against what it read, and is told if that
         // changed.
         if self.busy() || self.draft.is_some() {
             return None;
         }
-        match rows.iter().find(|row| row.id == command.id) {
-            Some(row) if row.revision == command.revision => None,
+        match row {
+            Some(row) if row.revision == command.revision => self.reread_history(),
             Some(row) => {
                 let id = row.id;
                 self.request(Pending::Show { edit: false }, Request::Show { id })
@@ -534,6 +567,8 @@ impl State {
     }
 
     fn request(&mut self, pending: Pending, request: Request) -> Option<Effect> {
+        // The reply to what this takes the place of will be ignored.
+        self.history_stale |= matches!(self.pending, Some((_, Pending::History)));
         self.sequence += 1;
         self.pending = Some((self.sequence, pending));
         Some(Effect::Request {
@@ -542,15 +577,18 @@ impl State {
         })
     }
 
-    /// A run of `command` started: its page, if open, lists it.
-    pub fn ran(&mut self, command: Uuid) -> Option<Effect> {
-        let Open::Command(open) = &self.open else {
-            return None;
-        };
-        if open.id != command || self.pending.is_some() {
+    /// Something happened to `agents`: a run of one that the open command's
+    /// page lists as under way is read again.
+    pub fn agents_changed(&mut self, agents: impl Iterator<Item = AgentId>) -> Option<Effect> {
+        if matches!(self.pending, Some((_, Pending::History))) {
+            self.changed_meanwhile.extend(agents);
             return None;
         }
-        self.read_history(command)
+        if !self.history.follows(agents) {
+            return None;
+        }
+        self.history_stale = true;
+        self.reread_history()
     }
 
     /// Asks before `action` leaves a changed draft: the question, focused on
@@ -601,11 +639,27 @@ impl State {
         self.removing = false;
         self.show_instructions = false;
         self.history = History::Unread;
+        self.pending = None;
+        self.history_stale = false;
         self.open = Open::Reading(id);
         self.request(Pending::Show { edit }, Request::Show { id })
     }
 
-    fn read_history(&mut self, command: Uuid) -> Option<Effect> {
+    /// Reads the open command's runs where its page doesn't have them as they
+    /// are, once nothing else is being asked. What it has stays until then.
+    fn reread_history(&mut self) -> Option<Effect> {
+        let Open::Command(command) = &self.open else {
+            return None;
+        };
+        if self.pending.is_some()
+            || self.draft.is_some()
+            || !(self.history_stale || matches!(self.history, History::Unread))
+        {
+            return None;
+        }
+        let command = command.id;
+        self.history_stale = false;
+        self.changed_meanwhile.clear();
         self.request(
             Pending::History,
             Request::History {
@@ -698,9 +752,7 @@ impl State {
                     return self.read(id, false);
                 }
                 // Its editor can open before its page is ever shown.
-                (matches!(self.history, History::Unread) && self.pending.is_none())
-                    .then(|| self.read_history(id))
-                    .flatten()
+                self.reread_history()
             }
             Action::KeepDraft => {
                 self.discarding = None;
@@ -865,6 +917,15 @@ impl State {
             return None;
         }
         self.pending = None;
+        let effect = self.settle(pending, result);
+        if pending == Pending::History {
+            let meanwhile = std::mem::take(&mut self.changed_meanwhile);
+            self.history_stale |= self.history.follows(meanwhile.into_iter());
+        }
+        effect.or_else(|| self.reread_history())
+    }
+
+    fn settle(&mut self, pending: Pending, result: &Result<Response, String>) -> Option<Effect> {
         let response = match result {
             Ok(Response::Refused(error)) => {
                 let message = error.to_string();
@@ -873,7 +934,7 @@ impl State {
                         self.open = Open::Nothing;
                         self.error = Some(message);
                     }
-                    Pending::History => self.history = History::Failed(message),
+                    Pending::History => self.history_failed(message),
                     _ => self.error = Some(message),
                 }
                 return None;
@@ -881,7 +942,7 @@ impl State {
             Ok(response) => response,
             Err(error) => {
                 match pending {
-                    Pending::History => self.history = History::Failed(error.clone()),
+                    Pending::History => self.history_failed(error.clone()),
                     Pending::Show { .. } => {
                         if matches!(self.open, Open::Reading(_)) {
                             self.open = Open::Nothing;
@@ -902,10 +963,10 @@ impl State {
                     self.draft = Some(Draft::new(Some(command), &self.turned_off));
                     return Some(Effect::Focus(name_id()));
                 }
-                if reread && matches!(self.history, History::Read(_)) {
-                    return None;
+                if !reread {
+                    self.history = History::Unread;
                 }
-                self.read_history(id)
+                None
             }
             (Pending::History, Response::History(runs)) => {
                 self.history = History::Read(runs.clone());
@@ -926,9 +987,8 @@ impl State {
                 );
                 self.draft = None;
                 self.history = History::Unread;
-                let id = command.id;
                 self.open = Open::Command(command.clone());
-                self.read_history(id)
+                None
             }
             // A window an agent runs in proposes rather than saves.
             (Pending::Save, Response::Proposal(_)) => {
@@ -942,11 +1002,21 @@ impl State {
                 self.notice = Some("Command removed. Its past runs keep their history.".into());
                 None
             }
-            _ => {
-                self.error =
-                    Some("The background service answered with something unexpected.".into());
+            (pending, _) => {
+                let error = "The background service answered with something unexpected.".to_owned();
+                match pending {
+                    Pending::History => self.history_failed(error),
+                    _ => self.error = Some(error),
+                }
                 None
             }
+        }
+    }
+
+    /// The runs couldn't be read. Those already listed stay.
+    fn history_failed(&mut self, error: String) {
+        if !matches!(self.history, History::Read(_)) {
+            self.history = History::Failed(error);
         }
     }
 }
@@ -1195,21 +1265,39 @@ impl State {
         } else if self.is_open() {
             self.detail(size.width, false, users)
         } else {
-            // What came of the last request has no page to be told on.
-            widget::column::with_capacity(2)
-                .push_maybe(self.told().map(|told| {
-                    widget::container(told).padding([space::L, space::L, 0.0, space::L])
-                }))
-                .push(self.list())
-                .into()
+            self.list()
         };
-        let mut column = widget::column::with_capacity(5)
+        // An editor is saved from its foot, so why it wasn't is told where its
+        // scrolling can't hide it; a list alone has no page to tell it on.
+        let told = (self.draft.is_some() || !(side_by_side || self.is_open()))
+            .then(|| self.told())
+            .flatten()
+            .map(|told| {
+                widget::container(
+                    widget::scrollable(
+                        widget::container(told)
+                            .padding([space::S, space::L])
+                            .width(Length::Fill),
+                    )
+                    .width(Length::Fill),
+                )
+                .max_height(size.height * TOLD_SHARE)
+                .width(Length::Fill)
+            });
+        // One place, kept while it is empty: a field typed into beneath it
+        // stays the same field as these come and go.
+        let above = widget::column::with_capacity(3)
+            .push_maybe(self.discard_bar())
+            .push_maybe(
+                self.discarding
+                    .is_some()
+                    .then(crate::design::horizontal_rule),
+            )
+            .push_maybe(told);
+        widget::column::with_capacity(4)
             .push(self.header(size.width))
-            .push(crate::design::horizontal_rule());
-        if let Some(bar) = self.discard_bar() {
-            column = column.push(bar).push(crate::design::horizontal_rule());
-        }
-        column
+            .push(crate::design::horizontal_rule())
+            .push(above)
             .push(body)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -1328,9 +1416,15 @@ impl State {
 
     /// The page of what is open, `beside` the list or in its place.
     fn detail(&self, width: f32, beside: bool, users: &Followers) -> Element<'_, Action> {
+        // An editor's is told above it instead.
+        let told = if self.draft.is_none() {
+            self.told()
+        } else {
+            None
+        };
         let column = widget::column::with_capacity(2)
             .spacing(space::L)
-            .push_maybe(self.told());
+            .push_maybe(told);
         let content: Element<'_, Action> = if let Some(draft) = &self.draft {
             self.draft_view(draft, width, users)
         } else {

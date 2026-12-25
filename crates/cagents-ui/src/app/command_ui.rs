@@ -246,10 +246,14 @@ impl Cagents {
         );
     }
 
-    /// A run of `command` started, from the palette or the pane.
-    pub(super) fn command_ran(&mut self, command: uuid::Uuid) -> Task<Message> {
-        let effect = self.commands.pane.ran(command);
-        self.command_pane_effect(effect)
+    /// Something happened to `agents`, perhaps to a run the Commands view
+    /// lists.
+    pub(super) fn command_agents_changed(
+        &mut self,
+        agents: impl Iterator<Item = AgentId>,
+    ) -> Option<Task<Message>> {
+        let effect = self.commands.pane.agents_changed(agents)?;
+        Some(self.command_pane_effect(Some(effect)))
     }
 
     pub(super) fn command_pane_effect(&mut self, effect: Option<Effect>) -> Task<Message> {
@@ -330,10 +334,11 @@ impl Cagents {
     pub(super) fn show_commands(&mut self) -> Task<Message> {
         self.automation_ui.show_commands();
         self.refresh_command_choices();
-        let _ = self
+        let effect = self
             .commands
             .pane
             .set_catalog(&self.commands.rows, self.commands.catalog.clone());
+        let reread = self.command_pane_effect(effect);
         self.sync_pending_proposal_views();
         let open = self.open_utility_card(CardKind::Automations);
         // A window that has not read the list yet, or failed to, reads it now.
@@ -348,7 +353,7 @@ impl Cagents {
             self.command_requests_changed()
         };
         // Which automations run a command is said on its page.
-        Task::batch([open, read, proposals, self.read_command_users()])
+        Task::batch([open, reread, read, proposals, self.read_command_users()])
     }
 
     /// Opens the Commands view on a new command's editor.

@@ -1037,7 +1037,7 @@ mod tests {
         state.install_model(registry);
         let host = Arc::new(crate::host::state::HostLock::new(state));
         let look = |automation: &Automation| {
-            enabled(&host, automation.id, automation.revision, true, false).unwrap_err()
+            enabled(&host, automation.id, automation.revision, true, false, None).unwrap_err()
         };
         assert_eq!(look(&same), crate::automations::CONFIRM_ENABLING);
         assert_eq!(look(&old), StartProblem::FolderUnconfirmed.why_paused());
@@ -1103,7 +1103,7 @@ mod tests {
         state.install_model(registry);
         let host = Arc::new(crate::host::state::HostLock::new(state));
         assert_eq!(
-            enabled(&host, automation.id, automation.revision, true, true).unwrap_err(),
+            enabled(&host, automation.id, automation.revision, true, true, None).unwrap_err(),
             "Antigravity has no permission mode \"never\"; choose default, acceptEdits, auto, \
              plan or bypassPermissions. Edit the automation's permission mode to run it again."
         );

@@ -625,23 +625,169 @@ fn a_past_run_says_what_it_ran_on_and_opens_its_agent() {
     ));
 }
 
+fn under_way(run: RunSummary) -> RunSummary {
+    RunSummary {
+        state: crate::agent_execution::State::Accepted,
+        ..run
+    }
+}
+
+fn reads_history(effect: &Option<Effect>) -> bool {
+    matches!(requested(effect), Some(Request::History { .. }))
+}
+
+fn shown_states(state: &State) -> Vec<&'static str> {
+    let History::Read(runs) = &state.history else {
+        panic!("the runs are listed");
+    };
+    runs.iter().map(|run| run_state(run.state)).collect()
+}
+
+/// An open page's runs go on without it being opened again, and are read only
+/// when one it lists as under way may have.
+#[test]
+fn an_open_page_follows_its_runs_to_their_end() {
+    let mut state = State::default();
+    let started = under_way(run(None, None));
+    let agent = started.agent;
+    let effect = state.update(Action::Select(Uuid::from_u128(7)));
+    let history = reply(
+        &mut state,
+        effect,
+        Response::Command(Box::new(command("Review", 3))),
+    );
+    reply(
+        &mut state,
+        history,
+        Response::History(vec![started.clone()]),
+    );
+    assert_eq!(shown_states(&state), ["Starting"]);
+    assert!(state.agents_changed([AgentId::new()].into_iter()).is_none());
+
+    let read = state.agents_changed([AgentId::new(), agent].into_iter());
+    assert!(reads_history(&read));
+    // It goes on once more while that is read, which may miss it.
+    assert!(state.agents_changed([agent].into_iter()).is_none());
+    let again = reply(&mut state, read, Response::History(vec![started.clone()]));
+    assert!(reads_history(&again));
+    assert_eq!(shown_states(&state), ["Starting"], "it stays until then");
+    let ended = RunSummary {
+        state: crate::agent_execution::State::Succeeded,
+        ..started
+    };
+    assert!(reply(&mut state, again, Response::History(vec![ended])).is_none());
+    assert_ne!(shown_states(&state), ["Starting"]);
+    assert!(state.agents_changed([agent].into_iter()).is_none());
+}
+
+/// The list says when a command last ran, and is read again after the window
+/// lost touch, when a run may have ended unheard.
+#[test]
+fn the_command_list_brings_an_open_page_its_new_runs() {
+    let mut state = State::default();
+    open(&mut state, command("Review", 3));
+    let mut row = summary(&command("Review", 3));
+    assert!(state.set_catalog(&[row.clone()], Catalog::Read).is_none());
+    row.last_run_at = Some(1);
+    let read = state.set_catalog(&[row.clone()], Catalog::Read);
+    assert!(reads_history(&read));
+    reply(
+        &mut state,
+        read,
+        Response::History(vec![under_way(run(None, None))]),
+    );
+    let read = state.set_catalog(&[row.clone()], Catalog::Read);
+    assert!(reads_history(&read), "it may have ended");
+    // One that can't be read leaves what was.
+    let Some(Effect::Request { sequence, .. }) = read else {
+        unreachable!()
+    };
+    let failed = state.update(Action::Received {
+        sequence,
+        result: Arc::new(Err("Connection lost".into())),
+    });
+    assert!(failed.is_none(), "nor is it asked for over and over");
+    assert_eq!(shown_states(&state), ["Starting"]);
+    let read = state.set_catalog(&[row.clone()], Catalog::Read);
+    reply(&mut state, read, Response::History(vec![run(None, None)]));
+    assert!(state.set_catalog(&[row], Catalog::Read).is_none());
+}
+
+/// A removal takes the place of a read of the runs, and may be refused.
+#[test]
+fn a_refused_removal_still_reads_the_runs() {
+    let mut state = State::default();
+    let effect = state.update(Action::Select(Uuid::from_u128(7)));
+    let history = reply(
+        &mut state,
+        effect,
+        Response::Command(Box::new(command("Review", 3))),
+    );
+    assert!(reads_history(&history));
+    state.update(Action::Remove);
+    let removal = state.update(Action::ConfirmRemove);
+    let read = reply(
+        &mut state,
+        removal,
+        Response::Refused(crate::commands::RunError::CommandUnavailable {
+            command: Uuid::from_u128(7),
+        }),
+    );
+    assert!(reads_history(&read));
+}
+
+/// What a pane draws, and where.
+#[derive(Default)]
+struct Drawn {
+    texts: Vec<(String, cosmic::iced::Rectangle)>,
+    /// The viewport of each region that scrolls.
+    scrolling: Vec<cosmic::iced::Rectangle>,
+}
+
+impl cosmic::iced::advanced::widget::Operation for Drawn {
+    fn traverse(
+        &mut self,
+        visit: &mut dyn FnMut(&mut dyn cosmic::iced::advanced::widget::Operation),
+    ) {
+        visit(self);
+    }
+    fn text(&mut self, _: Option<&widget::Id>, bounds: cosmic::iced::Rectangle, text: &str) {
+        self.texts.push((text.to_owned(), bounds));
+    }
+    fn scrollable(
+        &mut self,
+        _: Option<&widget::Id>,
+        bounds: cosmic::iced::Rectangle,
+        _: cosmic::iced::Rectangle,
+        _: cosmic::iced::Vector,
+        _: &mut dyn cosmic::iced::advanced::widget::operation::Scrollable,
+    ) {
+        self.scrolling.push(bounds);
+    }
+}
+
+impl Drawn {
+    fn text(&self, label: &str) -> cosmic::iced::Rectangle {
+        self.texts
+            .iter()
+            .find(|(text, _)| text == label)
+            .unwrap_or_else(|| panic!("{label:?} is drawn in {:?}", self.texts))
+            .1
+    }
+}
+
 /// The texts `state` draws in a pane `width` wide.
 fn texts(state: &State, width: f32) -> Vec<String> {
-    use cosmic::iced::advanced::{
-        Layout, layout,
-        widget::{Operation, Tree},
-    };
-    use cosmic::iced::{Rectangle, Size};
+    drawn(state, width, 700.0)
+        .texts
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect()
+}
 
-    struct Texts(Vec<String>);
-    impl Operation for Texts {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn text(&mut self, _: Option<&widget::Id>, _: Rectangle, text: &str) {
-            self.0.push(text.to_owned());
-        }
-    }
+fn drawn(state: &State, width: f32, height: f32) -> Drawn {
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{Layout, layout, widget::Tree};
 
     let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
     let mut element = state.view(Some(&[]));
@@ -649,13 +795,44 @@ fn texts(state: &State, width: f32) -> Vec<String> {
     let node = element.as_widget_mut().layout(
         &mut tree,
         &renderer,
-        &layout::Limits::new(Size::ZERO, Size::new(width, 700.0)),
+        &layout::Limits::new(Size::ZERO, Size::new(width, height)),
     );
-    let mut texts = Texts(Vec::new());
+    let mut drawn = Drawn::default();
     element
         .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
-    texts.0
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut drawn);
+    drawn
+}
+
+/// Save is at the foot of a form that scrolls, so why it was refused stands
+/// above the form, whole, however long the form is.
+#[test]
+fn a_refused_save_says_why_above_the_form_that_scrolls() {
+    let mut state = State::default();
+    state.update(Action::New);
+    assert!(state.update(Action::Save).is_none());
+    let why = state.error.clone().expect("a command needs a name");
+    for width in [400.0, 1200.0] {
+        let drawn = drawn(&state, width, 400.0);
+        let told: Vec<_> = drawn
+            .texts
+            .iter()
+            .filter(|(text, _)| *text == why)
+            .map(|(_, bounds)| *bounds)
+            .collect();
+        let [told] = told[..] else {
+            panic!("{width}: told once in {:?}", drawn.texts);
+        };
+        let field = drawn.text("Runs on");
+        let form = drawn
+            .scrolling
+            .iter()
+            .filter(|region| region.y <= field.y)
+            .max_by(|one, other| one.y.total_cmp(&other.y))
+            .expect("the form scrolls");
+        assert!(told.y + told.height <= form.y, "{width}: {told:?} {form:?}");
+        assert!(form.y + form.height <= 400.0, "{width}: {form:?}");
+    }
 }
 
 /// With no command open, a narrow pane shows its list alone, which has to say
