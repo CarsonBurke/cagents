@@ -37,10 +37,6 @@ impl CutOff {
         })
     }
 
-    pub(super) fn waits(&self) -> bool {
-        self.waits
-    }
-
     /// That the computer restarted since, without a full stop.
     fn restarted(&self) -> Option<String> {
         let when = chat::schedule::when(self.restarted_at?, chat::now_ms().unwrap_or_default());
