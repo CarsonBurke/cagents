@@ -2349,9 +2349,9 @@ impl Command {
 
     /// Whether the message this carries is answered by the provider's own
     /// reply to it, rather than once it is written: one Oh My Pi is sent, or
-    /// one Codex is given for its running turn or its queue. Without that
-    /// reply the provider may have the message all the same, so its outcome
-    /// is unknown and not a refusal.
+    /// one Codex is given for its running turn, its queue or its goal. Without
+    /// that reply the provider may have the message all the same, so its
+    /// outcome is unknown and not a refusal.
     pub fn awaits_prompt_receipt(&self, provider: crate::agent::Provider) -> bool {
         use crate::agent::Provider;
         matches!(
@@ -2367,7 +2367,7 @@ impl Command {
                 Self::Prompt {
                     mode: PromptMode::Steer | PromptMode::Queue,
                     ..
-                }
+                } | Self::Slash { .. }
             )
         )
     }
