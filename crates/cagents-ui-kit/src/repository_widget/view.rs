@@ -106,6 +106,16 @@ fn branch_comparison_icon() -> widget::icon::Handle {
     ICON.clone()
 }
 
+/// The note that whitespace is ignored, which goes once it no longer is.
+pub(super) fn whitespace_note_id(card: CardId) -> widget::Id {
+    widget::Id::new(format!("repository.{card}.whitespace-note"))
+}
+
+/// The diff header's choice to ignore whitespace.
+pub(super) fn whitespace_toggle_id(card: CardId) -> widget::Id {
+    widget::Id::new(format!("repository.{card}.ignore-whitespace"))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ExternalEditorCommand<'a>(CardId, &'a str);
 
@@ -295,7 +305,15 @@ pub fn selected_file_toolbar_with<'a>(
     chords: &crate::shortcut_hints::EditorChords,
     tab: TabFocus<'_>,
 ) -> Option<Element<'a, RepositoryAction>> {
-    selected_file_toolbar_mapped_with(card, runtime, trailing, chords, tab, std::convert::identity)
+    selected_file_toolbar_mapped_with(
+        card,
+        runtime,
+        trailing,
+        chords,
+        tab,
+        [false; 2],
+        std::convert::identity,
+    )
 }
 
 /// What a shell adds to the header of a pane's diff: the way through the
@@ -334,16 +352,18 @@ pub struct ReviewAction<M> {
 
 /// Compose shell actions into the file header while retaining the find strip
 /// as a separate row. The shell owns its message type and its extra controls,
-/// and says which chords it binds to the header's commands.
+/// and says which chords it binds to the header's commands, and whether a step
+/// past the file's first change and past its last goes on to another file.
 pub fn selected_file_toolbar_mapped_with<'a, M: Clone + 'a>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
     trailing: Option<Element<'a, M>>,
     chords: &crate::shortcut_hints::EditorChords,
     tab: TabFocus<'_>,
+    files: [bool; 2],
     map: impl Fn(RepositoryAction) -> M + Clone + 'a,
 ) -> Option<Element<'a, M>> {
-    selected_file_chrome_mapped_with(card, runtime, trailing, chords, tab, None, map)
+    file_chrome(card, runtime, trailing, chords, tab, None, files, map)
 }
 
 /// [`selected_file_toolbar_mapped_with`] for a shell that reviews changes:
@@ -357,6 +377,24 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'a>(
     chords: &crate::shortcut_hints::EditorChords,
     tab: TabFocus<'_>,
     review: Option<DiffReview<M>>,
+    map: impl Fn(RepositoryAction) -> M + Clone + 'a,
+) -> Option<Element<'a, M>> {
+    file_chrome(
+        card, runtime, trailing, chords, tab, review, [false; 2], map,
+    )
+}
+
+/// [`selected_file_chrome_mapped_with`], or without a `review` the toolbar
+/// alone, whose own steps past the first change and past the last go on to
+/// another file where `files` says so.
+fn file_chrome<'a, M: Clone + 'a>(
+    card: CardId,
+    runtime: &'a RepositoryRuntime,
+    trailing: Option<Element<'a, M>>,
+    chords: &crate::shortcut_hints::EditorChords,
+    tab: TabFocus<'_>,
+    review: Option<DiffReview<M>>,
+    files: [bool; 2],
     map: impl Fn(RepositoryAction) -> M + Clone + 'a,
 ) -> Option<Element<'a, M>> {
     let selected = runtime.selected.as_ref()?;
@@ -610,7 +648,7 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'a>(
         }
         if runtime.source_surface == SourceSurface::Diff {
             controls.push(
-                widget::row::with_children(diff_review_controls(card, runtime, chords, [false; 2]))
+                widget::row::with_children(diff_review_controls(card, runtime, chords, files))
                     .spacing(crate::design::TOOLBAR_GROUP_SPACING)
                     .align_y(Alignment::Center)
                     .into(),
@@ -767,11 +805,19 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'a>(
         rows.push(notes.map(map.clone()));
     }
     rows.extend(find_strip(card, runtime).map(|find| find.map(map)));
-    Some(
-        widget::column::with_children(rows)
-            .width(Length::Fill)
-            .into(),
-    )
+    // Pressing the note takes it away, and the keyboard with it.
+    let noted = runtime.source_surface == SourceSurface::Diff
+        && whitespace_note_label(runtime, in_header).is_some();
+    let note = noted.then(|| whitespace_note_id(card));
+    let choice = if in_header {
+        whitespace_toggle_id(card)
+    } else {
+        toolbar_overflow_id(card)
+    };
+    Some(crate::interaction::focus_fallbacks(
+        widget::column::with_children(rows).width(Length::Fill),
+        vec![(note, choice)],
+    ))
 }
 
 /// Below this width the diff header puts its comparison controls on a line
@@ -779,12 +825,11 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'a>(
 const DIFF_HEADER_ONE_LINE: f32 = 910.0;
 
 /// The comparison whose notes belong beside its controls. Without lines to
-/// show, the pane says it in their place, except in a pull request, where
-/// a file that has any keeps them on screen for its discussions.
+/// show, the pane says it in their place.
 fn noted_diff(runtime: &RepositoryRuntime) -> Option<&DiffModel> {
-    runtime.diff_model().filter(|model| {
-        !model.is_empty() || (runtime.reviews_pull_request() && model.line_counts != [0; 2])
-    })
+    runtime
+        .diff_model()
+        .filter(|model| !model.is_empty() || runtime.shows_unchanged_lines(model))
 }
 
 /// How many changes in whitespace a comparison leaves out of its counts.
@@ -801,6 +846,14 @@ pub(super) fn mode_note(runtime: &RepositoryRuntime) -> Option<&'static str> {
     noted_diff(runtime).and_then(mode_change)
 }
 
+/// What the [`whitespace_note`] of a diff says, if it has one. One without a
+/// header says that whitespace is ignored even where that hides nothing.
+fn whitespace_note_label(runtime: &RepositoryRuntime, in_header: bool) -> Option<String> {
+    hidden_whitespace_note(runtime).or_else(|| {
+        (runtime.diff_ignore_whitespace && !in_header).then(|| "Ignoring whitespace".to_owned())
+    })
+}
+
 /// The room beside a [`whitespace_note`]'s words.
 const NOTE_PADDING: f32 = space::S;
 
@@ -812,6 +865,7 @@ fn whitespace_note<'a>(
 ) -> Element<'a, RepositoryAction> {
     crate::interaction::tooltip(
         widget::button::custom(crate::design::caption(label.clone()))
+            .id(whitespace_note_id(card))
             .name(label)
             .description("Press to show whitespace changes")
             .class(crate::ui_controls::control_style(true, None))
@@ -837,13 +891,10 @@ fn diff_notes_strip<'a>(
     if runtime.source_surface != SourceSurface::Diff {
         return None;
     }
-    let whitespace = hidden_whitespace_note(runtime).or_else(|| {
-        runtime
-            .diff_ignore_whitespace
-            .then(|| "Ignoring whitespace".to_owned())
-    });
     let mut notes: Vec<Element<'a, RepositoryAction>> = Vec::new();
-    notes.extend(whitespace.map(|label| whitespace_note(card, runtime, label)));
+    notes.extend(
+        whitespace_note_label(runtime, false).map(|label| whitespace_note(card, runtime, label)),
+    );
     notes.extend(mode_note(runtime).map(|note| crate::design::caption(note).into()));
     if notes.is_empty() {
         return None;
@@ -947,7 +998,7 @@ pub(super) fn diff_header<'a, M: Clone + 'a>(
         });
         comparison.extend(diff_review_controls(card, runtime, &chords, files));
         comparison.extend(
-            hidden_whitespace_note(runtime).map(|note| whitespace_note(card, runtime, note)),
+            whitespace_note_label(runtime, true).map(|note| whitespace_note(card, runtime, note)),
         );
         comparison.extend(mode_note(runtime).map(|note| crate::design::caption(note).into()));
         let comparison = widget::row::with_children(comparison)
@@ -1467,6 +1518,27 @@ pub(super) fn editor_surface<'a>(
                 message,
             )
         }
+        // Most often a folder, which a link names just as it does a file.
+        DocumentState::ReadOnly {
+            path,
+            reason: ReadOnlyReason::NotRegularFile,
+        } if runtime.files_on_device() => crate::ui_controls::placeholder(format!(
+            "{} isn't a file",
+            path.file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+        ))
+        .icon(Icon::Info)
+        .detail("If it is a folder, Device files shows what is in it.")
+        .action(
+            crate::ui_controls::button::secondary("Open in Device files").on_press(
+                RepositoryAction::OpenInDeviceFiles {
+                    card,
+                    path: runtime.descriptor.worktree.join(path),
+                },
+            ),
+        )
+        .into(),
         DocumentState::ReadOnly { path, reason } => read_only_state(path, reason),
         DocumentState::Editable(document) => editable_document_view(card, runtime, document, tab),
         DocumentState::Image {
@@ -2526,10 +2598,7 @@ pub(super) fn editable_document_view<'a>(
         .height(Length::Fill)
         .width(Length::Fill);
         crate::interaction::track_scroll_y_changes_with_user_scroll(
-            crate::ui_controls::keyboard_scroll::keyboard_scroll_unreported(
-                preview,
-                preview_focus_id(card),
-            ),
+            crate::ui_controls::keyboard_scroll::keyboard_scroll(preview, preview_focus_id(card)),
             &runtime.preview_scroll_seen,
             &runtime.preview_user_scrolled,
         )
@@ -2739,7 +2808,7 @@ pub(super) fn editable_document_view<'a>(
                     press.status,
                     iced::widget::text_editor::Status::Focused { .. }
                 ) {
-                    return text_editor::default_bindings(press);
+                    return None;
                 }
                 if let Some(edit) = LineEdit::from_press(&press) {
                     return Some(text_editor::Binding::Custom(RepositoryAction::EditLines {
@@ -2822,7 +2891,10 @@ pub(super) fn editable_document_view<'a>(
                                 })
                             })
                     })
-                    .or_else(|| text_editor::default_bindings(press))
+                    .or_else(|| {
+                        let selected = document.content.selected_cursor().selection.is_some();
+                        text_editor::default_bindings(press, selected)
+                    })
                     // The edit half of a Cut is refused during a Reload's
                     // read, so the chord only copies rather than taking text
                     // to the clipboard while leaving it in place.
@@ -3000,6 +3072,7 @@ fn diff_review_controls<'a>(
                 )
                 .into(),
             icon_button(Icon::Whitespace, "Ignore whitespace")
+                .id(whitespace_toggle_id(card))
                 .pressed(runtime.diff_ignore_whitespace)
                 .on_press_maybe(runtime.can_change_diff_layout().then_some(
                     RepositoryAction::SetDiffIgnoreWhitespace {
@@ -3151,7 +3224,6 @@ pub(super) fn diff_surface<'a>(
             )) => {
                 if model.line_counts == [0; 2] {
                     // An empty file has no line a review could keep on screen.
-                    runtime.diff_page_shown.set(true);
                     let (title, detail) = same_text_summary(runtime, model, old_label, new_label);
                     under_discussion(card, runtime, review, |height| {
                         information_state_height(title, detail, height)
@@ -3391,30 +3463,16 @@ fn no_changes_view<'a>(
         .icon(Icon::Info)
         .detail(detail)
         .action(
-            crate::ui_controls::button::secondary("Show whitespace").on_press(
-                RepositoryAction::SetDiffIgnoreWhitespace {
-                    card,
-                    ignore: false,
-                },
+            crate::ui_controls::button::secondary("Show whitespace").on_press_maybe(
+                runtime.can_change_diff_layout().then_some(
+                    RepositoryAction::SetDiffIgnoreWhitespace {
+                        card,
+                        ignore: false,
+                    },
+                ),
             ),
         )
         .into()
-}
-
-/// Whether the selected file has a discussion or an open draft, anywhere in it.
-fn is_discussed(
-    runtime: &RepositoryRuntime,
-    review: &crate::pull_request_review::State,
-    model: &DiffModel,
-) -> bool {
-    runtime
-        .selected
-        .as_ref()
-        .and_then(|file| file.path.to_str())
-        .is_some_and(|path| {
-            review.has_leading_annotation(path, model.line_counts)
-                || review.discussions_within(path, 0..=u32::MAX, 0..=u32::MAX) > 0
-        })
 }
 
 pub(super) fn diff_model_view<'a>(
@@ -3427,10 +3485,8 @@ pub(super) fn diff_model_view<'a>(
 ) -> Element<'a, RepositoryAction> {
     // A review's discussions are on the lines, which then stay on screen.
     let unchanged = model.is_empty()
-        && review.is_none_or(|review| {
-            model.hidden_whitespace() > 0 && !is_discussed(runtime, review, model)
-        });
-    runtime.diff_page_shown.set(unchanged);
+        && review
+            .is_none_or(|_| model.hidden_whitespace() > 0 && !runtime.shows_unchanged_lines(model));
     let rows: Element<'a, RepositoryAction> = if unchanged {
         no_changes_view(card, runtime, model, old_label, new_label)
     } else {
@@ -3673,7 +3729,7 @@ pub(super) fn diff_model_view<'a>(
                     ),
                 ),
             });
-            let body = crate::text_selection::document::document(
+            let body = crate::text_selection::document::document_with_keys(
                 observed,
                 std::rc::Rc::new(runtime),
                 diff_focus_id(card),
@@ -3684,6 +3740,7 @@ pub(super) fn diff_model_view<'a>(
                     gutter,
                     geometry.code_viewport,
                 ),
+                move |key| runtime.diff_text_key(card, key),
             );
             crate::interaction::context_menu_lazy(body, move || runtime.diff_text_menu(card))
         })
@@ -3713,19 +3770,25 @@ fn hunk_controls<'a>(
     typography: DiffTypography,
 ) -> Element<'a, RepositoryAction> {
     let offers = runtime.hunk_offers();
-    let explained = |button: crate::ui_controls::IconButton<'a, RepositoryAction>| match runtime
-        .hunks_withheld()
-    {
-        Some(reason) => button.disabled_reason(reason),
-        None => button,
+    let withheld = runtime.hunks_withheld();
+    let explained = |button: crate::ui_controls::IconButton<'a, RepositoryAction>,
+                     reason: &'static str| {
+        if withheld {
+            button.disabled_reason(reason)
+        } else {
+            button
+        }
     };
     let mut actions: Vec<Element<'a, RepositoryAction>> = Vec::new();
     if offers.revert {
         actions.push(
-            explained(icon_button(
-                Icon::Undo,
-                "Revert this change in the file · Undo restores it",
-            ))
+            explained(
+                icon_button(
+                    Icon::Undo,
+                    "Revert this change in the file · Undo restores it",
+                ),
+                "Show whitespace to revert one change",
+            )
             .compact()
             .on_press_maybe(
                 runtime
@@ -3739,13 +3802,21 @@ fn hunk_controls<'a>(
         );
     }
     if let Some(stage) = offers.stage {
-        let (icon, label) = if stage {
-            (Icon::Plus, "Stage this change")
+        let (icon, label, reason) = if stage {
+            (
+                Icon::Plus,
+                "Stage this change",
+                "Show whitespace to stage one change",
+            )
         } else {
-            (Icon::Minus, "Unstage this change")
+            (
+                Icon::Minus,
+                "Unstage this change",
+                "Show whitespace to unstage one change",
+            )
         };
         actions.push(
-            explained(icon_button(icon, label))
+            explained(icon_button(icon, label), reason)
                 .compact()
                 .on_press_maybe(
                     runtime
@@ -3982,6 +4053,16 @@ pub(super) struct DiffFold {
     pub(super) matches: usize,
 }
 
+/// What a fold says of the `count` lines it stands in for, `hidden` of which
+/// have changes in whitespace that aren't shown.
+pub(super) fn folded_lines(count: usize, hidden: usize) -> String {
+    match hidden {
+        0 => format!("{count} unchanged lines"),
+        1 => format!("{count} lines, 1 with a whitespace change hidden"),
+        _ => format!("{count} lines, {hidden} with whitespace changes hidden"),
+    }
+}
+
 /// The row that stands in for folded unchanged lines.
 ///
 /// Its gutter holds the directional reveals, beside the line numbers they
@@ -3998,6 +4079,8 @@ pub(super) fn diff_fold_row<'a>(
     let mode = runtime.diff_mode;
     let run = &model.unchanged_runs(mode)[fold.fold];
     let count = fold.hidden.len();
+    let hidden = model.hidden_whitespace_in(mode, fold.fold, &fold.hidden);
+    let lines = folded_lines(count, hidden);
     let identity = runtime
         .selected
         .as_ref()
@@ -4042,7 +4125,7 @@ pub(super) fn diff_fold_row<'a>(
     } else {
         controls.push(reveal(
             Icon::ExpandAll,
-            format!("Show {count} unchanged lines"),
+            format!("Show {lines}"),
             FoldExpansion::All,
         ));
     }
@@ -4059,10 +4142,17 @@ pub(super) fn diff_fold_row<'a>(
             .line_height(typography.line_box())
             .wrapping(iced::widget::text::Wrapping::None)
     };
+    // A narrow pane cuts the row's end off, which must not be what brings a
+    // reader into the fold.
+    let split = hidden > 0 && (fold.discussions > 0 || fold.matches > 0);
+    let muted = |text| line(text).class(cosmic::theme::Text::Custom(crate::design::muted_text));
     let mut label = vec![
-        line(format!("{count} unchanged lines"))
-            .class(cosmic::theme::Text::Custom(crate::design::muted_text))
-            .into(),
+        muted(if split {
+            format!("{count} lines")
+        } else {
+            lines.clone()
+        })
+        .into(),
     ];
     let accent = |theme: &cosmic::Theme| iced::widget::text::Style {
         color: Some(crate::design::accent_color(theme)),
@@ -4090,13 +4180,16 @@ pub(super) fn diff_fold_row<'a>(
             .into(),
         );
     }
+    if split {
+        label.push(muted(format!("· {hidden} with whitespace changes hidden")).into());
+    }
     let expand_all = crate::interaction::tooltip(
         widget::button::custom(
             widget::row::with_children(label)
                 .spacing(6)
                 .align_y(Alignment::Center),
         )
-        .name(format!("Show all {count} unchanged lines"))
+        .name(format!("Show all {lines}"))
         .class(crate::ui_controls::control_style(false, None))
         .padding([0.0, space::S])
         .on_press_maybe(action(FoldExpansion::All)),
@@ -5524,6 +5617,6 @@ pub(super) fn empty_file_hint(runtime: &RepositoryRuntime) -> &'static str {
     if runtime.standalone {
         "Choose a file from the sidebar."
     } else {
-        "Choose a file from Files in the inspector."
+        "Choose a file in the inspector."
     }
 }

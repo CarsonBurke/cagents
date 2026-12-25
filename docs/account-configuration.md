@@ -46,6 +46,16 @@ allowance windows, credits, source, observation time, age, and stale/reset
 indicators. Reset inventory includes each grant's scope, count, expiry where
 reported, and whether it can be used now.
 
+`--refresh` needs one account, named by email, label or ID, and reuses that
+provider CLI's isolated usage probe. It requests usage, without submitting a paid model turn.
+A busy or failed probe retains the previous observation and reports the reason.
+OMP uses its recorded usage and does not support this probe flag. Account IDs
+are distinct from email addresses: two homes can report the same email without
+becoming the same configured account. A changed observed login is reported
+separately from the registered identity.
+
+### How the figures are worked out
+
 Claude plan badges prefer the profile's reported display name. A matching-family
 reported tier adds its multiplier, such as Max 5x or Max 20x. A legacy Max tier
 never renames Ultra or another reported plan. Without a display name, badges
@@ -53,14 +63,6 @@ use the CLI subscription label and any matching reported tier. Unknown plans
 retain their names; there is no plan table. The raw rate-limit tier is also
 available in details and tooltips. Allowances use reported usage windows,
 without converting a plan name or multiplier into hours of model work.
-
-`--refresh` requires one explicit `--account` ID and reuses that provider CLI's
-isolated usage probe. It requests usage, without submitting a paid model turn.
-A busy or failed probe retains the previous observation and reports the reason.
-OMP uses its recorded usage and does not support this probe flag. Account IDs
-are distinct from email addresses: two homes can report the same email without
-becoming the same configured account. A changed observed login is reported
-separately from the registered identity.
 
 Inside a live cagents session, the report includes the caller's latest reported
 context occupancy and the account selected by the session's captured execution
@@ -87,25 +89,6 @@ derived monetary remaining amounts require identical currency and exponent
 for the reported limit and usage. Unlimited, missing, or incompatible values
 remain unknown. Chat token counts and API-equivalent cost estimates
 are never converted into subscription plan allowance.
-
-## Investigating sign-in changes
-
-```sh
-cagents account login-history
-cagents account login-history --account claude/system --json
-```
-
-The timeline keeps up to 32 changes per account on this installation. Use
-`account list --ids` to find a particular account. A login loss follows a
-confirmed sign-in. If the first useful reading is signed out, the timeline
-shows when sign-in was first required. Times refer to cagents' observations.
-
-For Claude and Codex, sign-out entries include the direct provider processes
-cagents recorded for that home around the observation. The process list can
-include chats, provider terminals and usage probes. Providers started from
-inside a shell, processes launched outside cagents and attached servers are
-outside this record. The command reads local diagnostics without starting a
-daemon or a provider.
 
 ## Using a usage reset
 
@@ -258,7 +241,9 @@ and the rates learned for each account. Use `--json` for the full report.
 
 A model chosen for a draft stays chosen when the draft moves to an account that
 doesn't list it, and the composer says so; a model only remembered from an
-earlier chat gives way to that account's default. When the chat's
+earlier chat gives way to that account's default. If the started chat turns out
+not to offer the model you chose, or doesn't switch to it, your message isn't
+sent on another one: it goes back to the composer with the reason. When the chat's
 account is out and every account with usage left lacks the model, the message
 isn't sent, and the composer says to choose another model.
 
@@ -401,13 +386,24 @@ device before joining its account list.
 New Claude homes receive a one-time copy of `settings.json` and user-scoped
 `mcpServers`. This preserves hooks, permissions, status-line settings and MCP
 definitions while allowing Claude to replace its settings file normally.
+The copy goes without any API key, `apiKeyHelper`, token or cloud provider the
+settings set, because Claude would charge the new account's work to it instead of
+to the plan you sign in to. It also goes without `ANTHROPIC_BASE_URL` and
+`ANTHROPIC_CUSTOM_HEADERS`, which would send the new sign-in to that address, and
+without `customHeadersHelper`, `forceLoginGatewayUrl`, `forceLoginOrgUUID` and a
+`forceLoginMethod` other than `claudeai`. Your
+own file isn't changed, and cagents says what was left out when the sign-in opens.
+To use a key or a gateway in an account, add it to that account's `settings.json`.
+Every other variable in `env` is copied, proxy addresses such as `HTTPS_PROXY`
+included. Settings that aren't valid JSON can't be copied, so cagents asks you to
+correct them first, before it makes the account.
 Subsequent edits are independent, except that new native chats in managed Claude
 homes use the current system `permissions.defaultMode`, rather than the copied
 account default. Explicit chat or agent permission choices and project settings
 take precedence. Existing chats keep their selected mode; linked Claude
 homes keep their own defaults. Instructions and extension directories remain
 linked. Provider login data and project trust state are not copied. User-authored
-settings and MCP definitions can themselves include environment values or headers;
+settings and MCP definitions can themselves include other environment values or headers;
 those configuration values remain in the private local account home.
 
 Claude sessions that cagents starts keep their subagents' prompt cache for an
@@ -430,12 +426,24 @@ malformed MCP configuration stops account creation with an error rather than
 silently creating an account with different tool configuration.
 
 New Codex homes share `config.toml` by default. This includes model and MCP
-configuration, but also `forced_login_method` and `cli_auth_credentials_store`.
-Editing a shared file affects every account linked to it. In **Add account**, select
-**Give new Codex accounts their own config copy** before starting either Codex
+configuration, but also `cli_auth_credentials_store`.
+Editing a shared file affects every account linked to it. That includes a model
+provider or address you add later, which then takes the work of those accounts
+too. In **Add account**, select
+**Keep a separate Codex configuration** before starting either Codex
 sign-in flow to create an independent copy instead. This does not alter existing
-accounts. A copied file initially retains the same login settings; it can then be
-edited independently.
+accounts. The copy can then be edited independently.
+
+If your `config.toml`, or a profile in it, sets `model_provider`, `openai_base_url` or
+`chatgpt_base_url`, or if `forced_login_method` is `api`, a new account always gets
+its own copy. The copy goes without those settings and `model_providers`, so work
+goes to the account you sign in to, and without the file's comments. cagents says so
+when the sign-in opens. Later edits to your file don't reach that copy. Your file and
+the accounts you already have don't change. If your file can't be read or isn't valid
+TOML, cagents asks you to correct it before it makes the account.
+
+An account added on another device follows the cagents version there. An older one
+still copies keys and gateways, or links them, without saying so.
 
 The shared configuration does not merge Codex's login stores. Codex 0.157.1 derives
 its keyring entry from the SHA-256 digest of the canonical `CODEX_HOME` path.
@@ -449,6 +457,68 @@ Provider references checked against the installed CLI versions:
 - [Claude user-scoped MCP configuration](https://code.claude.com/docs/en/mcp)
 - [Claude prompt cache lifetimes](https://code.claude.com/docs/en/prompt-caching#choose-the-ttl-yourself)
 - [Codex 0.157.1 keyring storage implementation](https://github.com/openai/codex/blob/rust-v0.157.1/codex-rs/login/src/auth/storage.rs)
+
+## Variables cagents removes
+
+An added Claude or Codex account uses its home's stored login. Cagents removes
+inherited credential overrides from its account probes, sign-in commands, new chats
+and terminals, and keeps them removed on resume and daemon upgrade. Only variable
+names are saved.
+
+For Claude, the removed variables are `ANTHROPIC_API_KEY`,
+`ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`,
+`CLAUDE_CODE_OAUTH_REFRESH_TOKEN`, `CLAUDE_CODE_OAUTH_SCOPES`,
+`CLAUDE_CODE_USE_ANTHROPIC_AWS`, `CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD`,
+`CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_MANTLE`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `ANTHROPIC_PROFILE`,
+`ANTHROPIC_FEDERATION_RULE_ID`, and `ANTHROPIC_ORGANIZATION_ID`. These select
+credentials ahead of a stored `/login` according to Claude's
+[authentication precedence](https://code.claude.com/docs/en/iam#authentication-precedence)
+and [environment reference](https://code.claude.com/docs/en/env-vars).
+The refresh-token pair also bypasses browser account selection during sign-in.
+
+For Codex, the removed variables are `OPENAI_API_KEY`, `CODEX_API_KEY`,
+`CODEX_ACCESS_TOKEN`, `OPENAI_FEDERATION_RULE_ID`, `OPENAI_IDENTITY_TOKEN_FILE`,
+and `OPENAI_WORKLOAD_IDENTITY_CONTEXT`. Codex's
+[authentication implementation](https://github.com/openai/codex/blob/7b7d934408e6df20950a7a2501a669650279ab06/codex-rs/login/src/auth/manager.rs)
+checks supported process tokens before persistent credentials; its
+[workload identity implementation](https://github.com/openai/codex/blob/7b7d934408e6df20950a7a2501a669650279ab06/codex-rs/login/src/auth/workload_identity.rs)
+selects process authentication using the federation markers. `OPENAI_API_KEY`
+is also removed for provider/version compatibility.
+
+A saved launch that names a managed home inside this installation's account
+directory is protected in the same way when it starts again. One for a linked
+directory that was saved before this protection needs an explicit account selection
+to record it. Provider settings files, credential helpers and administrator policies
+stay as you set them.
+
+## The provider's own login
+
+The provider's own login, such as **Codex's own login**, uses the home the
+provider CLI uses outside cagents:
+`CLAUDE_CONFIG_DIR` or `CODEX_HOME` as cagents was started with, otherwise
+`~/.claude` or `~/.codex`. A home cagents itself selected is never taken for it.
+Every cagents terminal and chat exports its account's home, and one on
+a managed or linked account also lists that home in `CAGENTS_ACCOUNT_HOMES`.
+The one exception is Claude's default home: unless cagents was started with
+`CLAUDE_CONFIG_DIR`, a terminal, chat or sign-in on Claude Code's own
+login leaves `CLAUDE_CONFIG_DIR` unset, as your own shell does, whichever
+cagents process starts it. Claude Code keeps who a login is in `~/.claude.json`,
+and an explicit `CLAUDE_CONFIG_DIR=~/.claude` moves that record to
+`~/.claude/.claude.json` instead, although history and credentials stay in
+`~/.claude` either way. If you set it yourself, cagents keeps it and uses that
+record too. Its chats and terminals then list it in
+`CAGENTS_SYSTEM_HOMES`, so a cagents window, daemon or command started from
+them keeps it as well, provided the cagents daemon was started with the same
+setting; restart the daemon after changing it. Earlier versions of cagents
+exported it for every launch, so their chats kept a second record;
+chats saved then still resume with the setting they started with, and
+can rewrite that record.
+A cagents window, daemon, or `cagents` command started from a cagents terminal
+or chat - by you or by an agent - ignores a variable that still holds
+the listed home, any path inside a cagents `accounts/<provider>/<id>`
+directory, or a `CLAUDE_CONFIG_DIR` naming `~/.claude` that an earlier version
+exported, when deciding the system default. A daemon started before this
+protection keeps its environment until it restarts.
 
 ## Antigravity's sign-in
 
@@ -714,3 +784,22 @@ device with `CODEX_HOME` set to the target account's home, then resume it.
 
 To put an archived home back on the account list, choose **Restore** under
 **Archived** in the Accounts pane, then sign in to it again.
+
+## Investigating sign-in changes
+
+```sh
+cagents account login-history
+cagents account login-history --account claude/system --json
+```
+
+The timeline keeps up to 32 changes per account on this installation. Use
+`account list --ids` to find a particular account. A login loss follows a
+confirmed sign-in. If the first useful reading is signed out, the timeline
+shows when sign-in was first required. Times refer to cagents' observations.
+
+For Claude and Codex, sign-out entries include the direct provider processes
+cagents recorded for that home around the observation. The process list can
+include chats, provider terminals and usage probes. Providers started from
+inside a shell, processes launched outside cagents and attached servers are
+outside this record. The command reads local diagnostics without starting a
+daemon or a provider.

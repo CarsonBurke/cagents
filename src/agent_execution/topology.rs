@@ -212,9 +212,6 @@ impl ScopeRollup {
             self.pending_requests += 1;
         }
         let shown = member.shown();
-        if shown == Some(Shown::Limited) {
-            self.rate_limited_sessions += 1;
-        }
         // As the listing names each, except that one waiting on the user is
         // counted so even while a limit stops it.
         if is_waiting(member) && !member.exited {
@@ -222,8 +219,7 @@ impl ScopeRollup {
         } else {
             match shown {
                 Some(Shown::Exited) => self.exited_sessions += 1,
-                // Counted above.
-                Some(Shown::Limited) => {}
+                Some(Shown::Limited) => self.rate_limited_sessions += 1,
                 Some(Shown::Failed(_)) => self.failed_sessions += 1,
                 Some(Shown::Starting) => self.starting_sessions += 1,
                 Some(Shown::Stopping) => self.stopping_sessions += 1,
@@ -918,7 +914,7 @@ mod tests {
             caller: None,
             scope: Scope::All,
             sessions: vec![
-                limited,
+                limited.clone(),
                 shell,
                 settled,
                 crashed,
@@ -927,6 +923,20 @@ mod tests {
                 agent(ActivityState::Unknown, None),
             ],
         };
+        // Each is counted once: one that asks something waits on the user first.
+        let mut asks = limited.clone();
+        asks.session.state = ActivityState::Approval;
+        let asking = Sessions {
+            caller: None,
+            scope: Scope::All,
+            sessions: vec![asks],
+        };
+        let totals = build_rollup(&asking).totals;
+        assert_eq!(
+            (totals.waiting_sessions, totals.rate_limited_sessions),
+            (1, 0)
+        );
+
         let totals = build_rollup(&listed).totals;
         assert_eq!(
             (

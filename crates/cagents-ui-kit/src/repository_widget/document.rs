@@ -359,6 +359,26 @@ impl EditorDocument {
         Some((change, protocol))
     }
 
+    /// Puts `text` in place of `start..end` with its own line breaks, whatever
+    /// the lines around it end in, as one undo step.
+    pub(super) fn restore(
+        &mut self,
+        start: text_editor::Position,
+        end: text_editor::Position,
+        text: &str,
+    ) -> Applied {
+        self.settle_closers();
+        let before = self.content.selected_cursor();
+        let Some((change, protocol)) = self.replace_measured(start, end, text) else {
+            return Applied::Unchanged;
+        };
+        let now = self.now();
+        self.history
+            .record(change, EditKind::Other, before, self.content.cursor(), now);
+        self.text_changed();
+        Applied::Changed(protocol)
+    }
+
     /// Records one typed change that left the caret at `caret`.
     pub(super) fn finish_typed(
         &mut self,
@@ -720,6 +740,25 @@ impl EditorDocument {
         } else {
             DiskVersionOrigin::Undone
         })
+    }
+
+    /// Whether the reader is only asked about text a window that is gone left
+    /// behind: the file is still the one that text was made from.
+    pub(super) fn recovered_over_its_own_file(&self) -> bool {
+        self.disk_version
+            .as_ref()
+            .is_some_and(|version| version.origin == DiskVersionOrigin::Recovered)
+            && self.older_than_file().is_none()
+            && !self.save_was_refused_for_newer()
+    }
+
+    /// Whether the last save found the file changed. What it holds now may
+    /// not have been read yet.
+    pub(super) fn save_was_refused_for_newer(&self) -> bool {
+        matches!(
+            self.error.as_deref(),
+            Some(SAVE_CONFLICT | DEVICE_SAVE_CONFLICT)
+        )
     }
 
     /// The version of the file the buffer's edits were made to, as far as

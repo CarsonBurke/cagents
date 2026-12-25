@@ -28,14 +28,15 @@ use url::Url;
 use crate::{
     design::{self, NavigationLayout, STATUS_ICON_SIZE, space},
     github::PullRequest,
-    model::{CardId, ChannelId, ProjectId, ProjectKind, ProjectState, UnsentCommit, WorktreeId},
+    model::{CardId, ChannelId, ProjectId, ProjectKind, UnsentCommit, WorktreeId},
     repository::{
         BranchComparison, ChangeArea, ChangeKind, ChangedPath, CommitIdentity, CommitSummary,
         ConflictKind, DiffBasis, DirtyState, DiscardRequest, Discarded, HISTORY_PAGE_SIZE,
         HeadState, InProgressOperation, Oid, OperationKind, PathSelection, PullHow, PushTarget,
-        RemoteRecord, RepoPath, RepositoryId, RepositoryInfo, RepositorySnapshot, SavedDiscard,
-        SnapshotDigest, Stash, StatusSnapshot, TrackingState, ValidatedBranchName,
-        ValidatedRefName, WorktreeRecord, build_change_tree, build_file_tree_with_directories,
+        RemoteRecord, RepoPath, RepositoryId, RepositorySnapshot, SavedDiscard, SnapshotDigest,
+        Stash, StatusSnapshot, TrackingState, UpstreamOthers, ValidatedBranchName,
+        ValidatedRefName, WorktreeRecord, bring_over_command, build_change_tree,
+        build_file_tree_with_directories, force_push_command, upstream_log_command,
     },
     splitter::{Edge as SplitterEdge, Splitter},
     ui_controls::Icon,
@@ -99,10 +100,10 @@ pub use project_list::{
     attention_mark, checkouts_toggle_focus_id, clamp_expanded_width, commit_message_focus_id_for,
     effective_width, files_block_id, files_block_id_for, files_filter_focus_id,
     files_filter_focus_id_for, files_scroll_id, files_scroll_id_for, focused_row,
-    in_progress_focus_id, in_progress_holds_focus, is_primary_worktree, opaque_row_fill,
-    publish_branch_focus_id, publish_branch_focus_id_for, pull_choice_focus_id, pull_focus_id,
-    resize_handle_id, search_focus_id, search_is_reachable, search_toggle_focus_id,
-    selected_project, status_glyph, view, view_in_window, workspace_mark, worktree_indicators,
+    in_progress_focus_id, in_progress_holds_focus, opaque_row_fill, publish_branch_focus_id,
+    publish_branch_focus_id_for, pull_choice_focus_id, pull_focus_id, resize_handle_id,
+    search_focus_id, search_is_reachable, search_toggle_focus_id, selected_project, status_glyph,
+    view, view_in_window, workspace_mark, worktree_indicators,
 };
 use project_list::{
     FileMenus, Listing, ProjectMenus, WorktreeRowState, file_context_controls, folder_root, footer,
@@ -117,8 +118,8 @@ pub use worktree_panel::{
     focus_review_row, folded_git_inspector_panel, folded_git_inspector_panel_for,
     git_confirmation_cancel_id, git_confirmation_confirm_id, git_confirmation_dialog,
     git_inspector_panel, git_inspector_panel_for, git_panel, new_entry_control_id, offers_commit,
-    resolve_group_command, worktree_sidebar, worktree_sidebar_with_body,
-    worktree_sidebar_with_footer,
+    resolve_group_command, summarized_git_inspector_panel_for, worktree_sidebar,
+    worktree_sidebar_with_body, worktree_sidebar_with_footer,
 };
 #[cfg(test)]
 use worktree_panel::{
@@ -561,7 +562,9 @@ impl SidebarModel {
             .find(|project| project.id == project_id)
     }
 
-    /// The worktree whose path is exactly `path`.
+    /// The worktree whose path is exactly `path`, or the main checkout when
+    /// `path` is the Git directory that stood for it before it was found; see
+    /// [`SidebarProject::is_relocated`].
     ///
     /// Equality is exact rather than a prefix or a canonicalizing comparison:
     /// a terminal running in a subdirectory of a worktree is not the worktree,
@@ -570,10 +573,15 @@ impl SidebarModel {
         // Asked for each pane and row, among every worktree of every project.
         let is_path = same_path_as(path);
         self.projects.iter().find_map(|project| {
-            if is_path(&project.repository)
-                && let Some(key) = project.folder_key()
-            {
-                return Some(key);
+            if is_path(&project.repository) {
+                let main = if project.is_relocated() {
+                    project.main_key()
+                } else {
+                    project.folder_key()
+                };
+                if main.is_some() {
+                    return main;
+                }
             }
             project
                 .worktrees
@@ -856,9 +864,11 @@ pub struct SidebarProject {
     pub kind: ProjectKind,
     pub navigation_order: Vec<crate::workspace_model::NavigationItem>,
     pub worktrees: Vec<SidebarWorktree>,
-    /// The device's resolved main row, or the project key when it could
-    /// only list linked worktrees. Saved checkout rows have no Git order.
-    pub device_primary: Option<PathBuf>,
+    /// The main checkout, where the key can't be relied on to name it: a
+    /// device's always, and here a submodule's or a `--separate-git-dir`
+    /// checkout's. The project key when only linked worktrees could be found.
+    /// Saved checkout rows have no Git order.
+    pub primary: Option<PathBuf>,
     pub channels: Vec<SidebarChannel>,
     /// The open panes outside every channel, one per conversation, in
     /// workspace order: the rows the Attention list names, and the rows that
@@ -913,7 +923,7 @@ impl SidebarProject {
             kind,
             navigation_order,
             worktrees,
-            device_primary,
+            primary,
             channels,
             panes,
             github_ready,
@@ -937,7 +947,7 @@ impl SidebarProject {
             && *repository == other.repository
             && *kind == other.kind
             && *navigation_order == other.navigation_order
-            && *device_primary == other.device_primary
+            && *primary == other.primary
             && *github_ready == other.github_ready
             && *github_refusal == other.github_refusal
             && *reloading == other.reloading
@@ -1507,7 +1517,7 @@ impl SidebarProject {
             kind: ProjectKind::Git,
             navigation_order: Vec::new(),
             worktrees,
-            device_primary: None,
+            primary: None,
             channels: Vec::new(),
             panes: Vec::new(),
             pull_requests,
@@ -1526,22 +1536,6 @@ impl SidebarProject {
         }
     }
 
-    pub fn from_repository(
-        project: &ProjectState,
-        repository: &RepositoryInfo,
-        worktrees: Vec<SidebarWorktree>,
-        pull_requests: Vec<SidebarPullRequest>,
-    ) -> Self {
-        Self::new(
-            project.id,
-            repository.id,
-            project.name.clone(),
-            project.repository.clone(),
-            worktrees,
-            pull_requests,
-        )
-    }
-
     pub fn with_kind(mut self, kind: ProjectKind) -> Self {
         self.kind = kind;
         self
@@ -1557,17 +1551,34 @@ impl SidebarProject {
     /// Whether a device has yet to say where this project's checkouts are. One
     /// that couldn't says so in `unreachable`.
     pub fn awaits_device_checkouts(&self) -> bool {
-        self.kind == ProjectKind::Git && self.device_primary.is_none()
+        self.kind == ProjectKind::Git && self.primary.is_none()
     }
 
     pub fn primary_worktree(&self) -> &Path {
-        self.device_primary
+        self.primary
             .as_deref()
             .unwrap_or_else(|| crate::workspace_model::primary_checkout(&self.repository))
     }
 
     pub fn is_primary_worktree(&self, path: &Path) -> bool {
         self.primary_worktree() == path
+    }
+
+    /// Whether the main checkout was found away from the Git directory that
+    /// keys this project. Panes and rows saved before then name the key, which
+    /// goes on standing for the main checkout.
+    pub fn is_relocated(&self) -> bool {
+        let repository = self.repository.as_path();
+        self.primary
+            .as_deref()
+            .is_some_and(|primary| primary != repository)
+            && crate::workspace_model::primary_checkout(repository) == repository
+    }
+
+    /// Whether this project's main checkout was looked for and not found, so
+    /// all there is to name it is the directory holding Git's own data.
+    pub fn lacks_main_checkout(&self) -> bool {
+        self.kind == ProjectKind::Git && self.primary.as_ref() == Some(&self.repository)
     }
 
     /// The folder a person knows this project by, to show and copy in place
@@ -1582,9 +1593,7 @@ impl SidebarProject {
     /// own key.
     pub fn folder(&self) -> &Path {
         let checkout = self.primary_worktree();
-        if self.device_primary.is_some()
-            || self.kind == ProjectKind::Folder
-            || checkout != self.repository
+        if self.primary.is_some() || self.kind == ProjectKind::Folder || checkout != self.repository
         {
             return checkout;
         }
@@ -3799,6 +3808,20 @@ impl NavigationListState {
         self.worktree_display(project).shows_checkouts()
     }
 
+    /// What the list draws under `project`'s heading besides its channels,
+    /// and so whether pressing the heading has anything to fold. A
+    /// repository's open pane always has a row there, its own or its
+    /// checkout's. A folder's has one only where the Attention list names it.
+    fn listed_under(&self, project: &SidebarProject) -> navigation::Listed {
+        navigation::Listed {
+            search: self.has_search_query(),
+            checkouts: self.shows_checkouts(project.id),
+            panes: project.kind == ProjectKind::Git
+                || (self.filter == SidebarFilter::Attention
+                    && project.panes.iter().any(|card| self.lists_card(card))),
+        }
+    }
+
     /// Whether any project's pane rows may be drawn, and so which of them
     /// is current matters to the list.
     fn draws_pane_rows(&self) -> bool {
@@ -4815,6 +4838,11 @@ pub enum SidebarAction {
     },
     CopyGitOutput {
         key: ActiveWorktreeKey,
+    },
+    /// Copies a command the panel gives to run in a terminal.
+    CopyCommand {
+        key: ActiveWorktreeKey,
+        command: String,
     },
     /// Opens the remote picker for a branch with no upstream.
     ///

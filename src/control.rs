@@ -308,6 +308,20 @@ impl ControlError {
         }
     }
 
+    /// Whether the daemon this connection reached is stopping or gone, so what
+    /// was asked can only be asked again of the one that takes over.
+    pub fn is_daemon_gone(&self) -> bool {
+        match self {
+            Self::Connect(_) => true,
+            Self::NotSent(error) => error.is_daemon_gone(),
+            Self::Remote { code, message, .. } | Self::ConnectionRejected { code, message, .. } => {
+                *code == ProtocolErrorCode::DaemonShutdownCommitted
+                    || is_daemon_stopping(*code, message)
+            }
+            _ => self.is_connection_closed(),
+        }
+    }
+
     /// Whether the daemon refused an exclusive request only because another
     /// operation held it past the request's deadline. Nothing was admitted,
     /// so the same request may be sent again.
