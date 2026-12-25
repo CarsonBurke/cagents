@@ -492,9 +492,11 @@ The Source control, Files and Search views:
   rebase until your changes are committed, and won't merge over a file you have
   changed. Pull also stops before replacing a file Git ignores here with one the
   remote has started tracking. If you amended or rebased commits that were already
-  pushed, pulling would bring the old ones back, so it isn't offered. While one Git
-  command runs in a worktree, another can't start there, but files you stage or
-  unstage during a push or fetch wait their turn. **Cancel** stops a commit, push,
+  pushed, pulling would bring the old ones back, so it isn't offered. The panel
+  gives a command to copy into a terminal instead, which keeps commits from
+  elsewhere or lists them. While one Git command runs in a worktree, another can't
+  start there, but files you stage or unstage during a push or fetch wait their
+  turn. **Cancel** stops a commit, push,
   pull or fetch, though not yet in a worktree on another device. A pull whose
   commits have arrived gets ten seconds to finish joining them. After that, a rebase
   or merge left half done is undone, unless tracked files changed during a rebase,
