@@ -19,7 +19,7 @@
 //!   viewport moved, after a new window, a width change or rows added above,
 //!   and [`keep_in_place`] around the scrollable scrolls by as much before
 //!   the next frame is drawn. Wrap every scrollable that holds a culled column
-//!   with it.
+//!   with it, or one anchored to its end with [`keep_in_place_from_end`].
 //! - Row widget state is kept per key, as in a keyed list, so hover, focus
 //!   and open tooltips stay with their row when the mounted window moves.
 //! - When the viewport moves past what is mounted, the column asks for a new
@@ -689,17 +689,150 @@ pub fn keep_in_place<'a, Message: 'a>(
 ) -> Element<'a, Message, Theme, Renderer> {
     Element::new(KeepInPlace {
         content: scrollable.into(),
+        from_end: false,
+    })
+}
+
+/// [`keep_in_place`] for a scrollable anchored to its end, as a conversation
+/// is. That holds the distance to the end, whatever is measured or added
+/// above, so here it is what is added below, or grows there, that must not
+/// move the text of someone reading further up. While the last row is wholly
+/// on screen the end is followed, so what is newest shows.
+pub fn keep_in_place_from_end<'a, Message: 'a>(
+    scrollable: impl Into<Element<'a, Message, Theme, Renderer>>,
+) -> Element<'a, Message, Theme, Renderer> {
+    Element::new(KeepInPlace {
+        content: scrollable.into(),
+        from_end: true,
     })
 }
 
 struct KeepInPlace<'a, Message> {
     content: Element<'a, Message, Theme, Renderer>,
+    /// Whether the scrollable is anchored to its end.
+    from_end: bool,
 }
 
-/// Whether the left button went down on the scrollbar's rail, along the
-/// scrollable's right edge, and is still held.
 #[derive(Default)]
-struct Held(bool);
+struct KeepState {
+    /// Whether the left button went down on the scrollbar's rail, along the
+    /// scrollable's right edge, and is still held.
+    held: bool,
+    /// The row at the bottom of an end-anchored view, by key, and how far the
+    /// view's bottom is below its top. None while the end is followed.
+    lowest: Option<(u64, f32)>,
+}
+
+/// Finds the row at the bottom of the first culled column's view, without
+/// visiting rows, and how far a layout moved the one that `was` there.
+#[derive(Default)]
+struct FindLowest {
+    was: Option<(u64, f32)>,
+    /// Where the view of the outermost scrollable ends, in its content.
+    bottom: Option<f32>,
+    found: bool,
+    lowest: Option<(u64, f32)>,
+    moved: f32,
+}
+impl Operation for FindLowest {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        if !self.found {
+            operate(self);
+        }
+    }
+    fn scrollable(
+        &mut self,
+        _id: Option<&Id>,
+        bounds: Rectangle,
+        _content_bounds: Rectangle,
+        translation: Vector,
+        _state: &mut dyn operation::Scrollable,
+    ) {
+        self.bottom
+            .get_or_insert(bounds.y + bounds.height + translation.y);
+    }
+    fn custom(&mut self, _id: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
+        if self.found {
+            return;
+        }
+        let (Some(state), Some(bottom)) = (state.downcast_ref::<State>(), self.bottom) else {
+            return;
+        };
+        self.found = true;
+        let bottom = bottom - bounds.y;
+        let rows = || state.mounted.iter().zip(&state.placed);
+        self.moved = self
+            .was
+            .and_then(|(was, below)| {
+                let (_, (top, _)) = rows().find(|(key, _)| **key == was)?;
+                Some(top + below - bottom)
+            })
+            .unwrap_or(0.0);
+        if bottom < bounds.height {
+            self.lowest = rows()
+                .rfind(|(_, (top, _))| *top < bottom)
+                .filter(|(_, (_, end))| bottom <= end + state.spacing)
+                .map(|(key, (top, _))| (*key, bottom - top));
+        }
+    }
+}
+
+/// Scrolls the outermost scrollable, which is anchored to its end, and
+/// nothing inside it, down by the distance in it.
+struct ScrollDown(Option<f32>);
+impl Operation for ScrollDown {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        if self.0.is_some() {
+            operate(self);
+        }
+    }
+    fn scrollable(
+        &mut self,
+        _id: Option<&Id>,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+        _translation: Vector,
+        state: &mut dyn operation::Scrollable,
+    ) {
+        if let Some(down) = self.0.take() {
+            // Its offset is counted from the end.
+            state.scroll_by(AbsoluteOffset { x: 0.0, y: -down }, bounds, content_bounds);
+        }
+    }
+}
+
+impl<Message> KeepInPlace<'_, Message> {
+    /// Puts the row that was at the bottom of an end-anchored view back where
+    /// it was, if a layout has moved it. Returns whether it had to.
+    fn restore(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer) -> bool {
+        let state = tree.state.downcast_ref::<KeepState>();
+        let Some(was) = state.lowest.filter(|_| !state.held) else {
+            return false;
+        };
+        let mut find = FindLowest {
+            was: Some(was),
+            ..FindLowest::default()
+        };
+        let content = self.content.as_widget_mut();
+        content.operate(&mut tree.children[0], layout, renderer, &mut find);
+        // The scrollable draws at a whole-pixel offset.
+        let moved = find.moved.abs() > 0.5;
+        if moved {
+            let mut scroll = ScrollDown(Some(find.moved));
+            content.operate(&mut tree.children[0], layout, renderer, &mut scroll);
+        }
+        moved
+    }
+
+    /// Notes the row at the bottom of an end-anchored view.
+    fn note(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer) {
+        let mut find = FindLowest::default();
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, &mut find);
+        tree.state.downcast_mut::<KeepState>().lowest = find.lowest;
+    }
+}
 
 /// Takes where the first culled column wants its viewport, without visiting
 /// rows: the target from the column's top, and the column's own top. Tells
@@ -771,11 +904,11 @@ impl Operation for ScrollTo {
 
 impl<Message> Widget<Message, Theme, Renderer> for KeepInPlace<'_, Message> {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<Held>()
+        tree::Tag::of::<KeepState>()
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(Held::default())
+        tree::State::new(KeepState::default())
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -824,7 +957,7 @@ impl<Message> Widget<Message, Theme, Renderer> for KeepInPlace<'_, Message> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        let held = &mut tree.state.downcast_mut::<Held>().0;
+        let held = &mut tree.state.downcast_mut::<KeepState>().held;
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let bounds = layout.bounds();
@@ -848,7 +981,11 @@ impl<Message> Widget<Message, Theme, Renderer> for KeepInPlace<'_, Message> {
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, &mut take);
-        if let Some(follow) = take.follow.filter(|_| !held) {
+        if self.from_end {
+            if self.restore(tree, layout, renderer) {
+                shell.request_redraw();
+            }
+        } else if let Some(follow) = take.follow.filter(|_| !held) {
             self.content.as_widget_mut().operate(
                 &mut tree.children[0],
                 layout,
@@ -867,6 +1004,9 @@ impl<Message> Widget<Message, Theme, Renderer> for KeepInPlace<'_, Message> {
             shell,
             viewport,
         );
+        if self.from_end {
+            self.note(tree, layout, renderer);
+        }
     }
 
     fn draw(
@@ -914,9 +1054,16 @@ impl<Message> Widget<Message, Theme, Renderer> for KeepInPlace<'_, Message> {
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
+        // An operation may scroll to elsewhere, which is then what is read.
+        if self.from_end {
+            self.restore(tree, layout, renderer);
+        }
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, operation);
+        if self.from_end {
+            self.note(tree, layout, renderer);
+        }
     }
 
     fn overlay<'b>(
@@ -1537,6 +1684,76 @@ mod tests {
             followed += usize::from(moved);
         }
         assert!(followed > 0, "no layout moved the rows on screen");
+    }
+
+    /// A conversation as a candidate's page builds one: a lane anchored to
+    /// its end, with room beneath its last row.
+    fn conversation<'a>(keys: Vec<u64>) -> cosmic::Element<'a, ()> {
+        keep_in_place_from_end(
+            cosmic_widget::scrollable(
+                cosmic_widget::container(keyed(keys, Rc::default(), uneven, std::iter::empty()))
+                    .padding(12),
+            )
+            .id(Id::new("lane"))
+            .anchor_bottom()
+            .height(Length::Fill),
+        )
+    }
+
+    #[test]
+    fn a_conversation_stays_in_place_but_at_its_end_while_entries_come() {
+        let mut renderer = super::super::accessibility_probe::headless_renderer();
+        let mut ui = UserInterface::build(
+            conversation((100..150).collect()),
+            SCREEN,
+            Cache::new(),
+            &mut renderer,
+        );
+        settle(&mut ui, &mut renderer, mouse::Cursor::Unavailable);
+        let mut list = |ui: UserInterface<'_, (), Theme, Renderer>, keys: Range<u64>| {
+            let cache = ui.into_cache();
+            let view = conversation(keys.collect());
+            let mut ui = UserInterface::build(view, SCREEN, cache, &mut renderer);
+            settle(&mut ui, &mut renderer, mouse::Cursor::Unavailable);
+            let shown = Positions::of(&mut ui, &renderer);
+            (ui, shown)
+        };
+
+        // At the end, the newest entry shows as it comes.
+        let (mut ui, end) = list(ui, 100..151);
+        let last = end.on_screen("row-150").unwrap();
+        assert_eq!(last + uneven(150) + 12.0, SCREEN.height);
+
+        // Read back from there, what is on screen stays.
+        let _ = ui.update(
+            &[Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Pixels { x: 0.0, y: 700.0 },
+            })],
+            mouse::Cursor::Available(Point::new(150.0, 200.0)),
+            &mut super::super::accessibility_probe::headless_renderer(),
+            &mut clipboard::Null,
+            &mut Vec::new(),
+        );
+        let (ui, before) = list(ui, 100..151);
+        assert!(before.on_screen("row-150").is_none_or(|top| top > 1_000.0));
+        let on_screen = |now: &Positions| {
+            for (name, top) in &before.1 {
+                let was = top - before.0;
+                if (0.0..SCREEN.height).contains(&was) {
+                    let row = format!("row-{}", Positions::key(name));
+                    let is = now.on_screen(&row);
+                    assert!(
+                        is.is_some_and(|is| (is - was).abs() <= 0.5),
+                        "{row} was at {was}, is at {is:?}"
+                    );
+                }
+            }
+        };
+        let (ui, newer) = list(ui, 100..153);
+        on_screen(&newer);
+        // Earlier ones listed above leave it there too.
+        let (_ui, earlier) = list(ui, 60..153);
+        on_screen(&earlier);
     }
 
     /// Scrolls a lane of 3,000 uneven rows far down, then lists each of

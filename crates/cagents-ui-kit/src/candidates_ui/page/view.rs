@@ -582,8 +582,8 @@ impl Page {
         })
         .spacing(space::S)
         .estimate(TIMELINE_ESTIMATE);
-        let scroll =
-            crate::interaction::overflow_fade_y(
+        let scroll = crate::interaction::overflow_fade_y(
+            crate::ui_controls::keep_in_place_from_end(
                 widget::scrollable(widget::container(timeline).padding(
                     design::with_vertical_rail(Padding::from([space::M, space::L])),
                 ))
@@ -593,8 +593,9 @@ impl Page {
                 ))
                 .width(Length::Fill)
                 .height(Length::Fill),
-                design::base,
-            );
+            ),
+            design::base,
+        );
         widget::column::with_children(vec![
             scroll,
             design::horizontal_rule(),
