@@ -1139,8 +1139,9 @@ mod tests {
     fn a_reader_reads_the_open_menu_of_selectable_text_and_copies_from_it() {
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let window = Size::new(900.0, 600.0);
-        let mut text = widget::selectable_text("cargo test");
-        let mut tree = Tree::new(&text as &dyn Widget<String, Theme, Renderer>);
+        // Text can only be selected once it is an element.
+        let mut text: Element<'_, String> = widget::selectable_text("cargo test").into();
+        let mut tree = Tree::new(text.as_widget());
         let mut clipboard = Copied::default();
         let opened = [
             (vec!["Select All"], "Select All"),
@@ -1148,9 +1149,9 @@ mod tests {
         ];
         for (offered, chosen) in opened {
             let right = pressed(mouse::Button::Right);
-            point::<String>(&mut text, &mut tree, &mut clipboard, 2.0, right);
+            point(text.as_widget_mut(), &mut tree, &mut clipboard, 2.0, right);
 
-            let text: &mut dyn Widget<String, Theme, Renderer> = &mut text;
+            let text = text.as_widget_mut();
             let node = text.layout(
                 &mut tree,
                 &renderer,
