@@ -1170,14 +1170,17 @@ mod tests {
 
         let data = tempfile::tempdir().unwrap();
         let kept = Kept::beside(data.path().to_owned(), JOB);
-        assert!(EndedChat::read(&kept.hosted()).unwrap().is_empty());
+        assert!(Hosted::read(&kept.hosted()).unwrap().ended.is_empty());
         kept.begin(Path::new("/prefix/versions/0.2.19")).unwrap();
         let hosted = Hosted {
             sessions: Some(3),
             ended: observe(&at_work).into_iter().collect(),
+            offered: true,
         };
         kept.note_hosted(&hosted).unwrap();
-        let [ended] = &EndedChat::read(&kept.hosted()).unwrap()[..] else {
+        let hosted = Hosted::read(&kept.hosted()).unwrap();
+        assert!(hosted.offered);
+        let [ended] = &hosted.ended[..] else {
             panic!("one chat was at work");
         };
         assert_eq!(ended.id(), chat.id);
