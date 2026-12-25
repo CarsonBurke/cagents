@@ -441,7 +441,7 @@ impl Chats {
             draft.over(stored)
         } else if only_here {
             let untouched = draft.saved.as_ref() == Some(&last);
-            if !untouched {
+            if !untouched && content(draft.text.as_ref(), draft.attachments.as_ref()) != last {
                 gave_way = draft.composer();
             }
             draft.beside(stored, untouched)
