@@ -757,9 +757,10 @@ pub(in crate::host) enum ClaimCas {
 }
 
 /// Removes the launch that `claim` reserved for `agent` in an earlier daemon,
-/// given as its row's ID and source, where nothing of it exists: no helper on
-/// disk or on its way back, and no ownership of one. Returns whether it did;
-/// otherwise nothing has changed.
+/// given as its row's ID and source, where nothing of it still lives: no live
+/// or unproved helper on disk or on its way back, and no ownership of one
+/// except pending rows whose uninstalled helpers were proved gone. Returns
+/// whether it did; otherwise nothing has changed.
 fn forget_unstarted_launch(
     tx: &Transaction<'_>,
     agent: AgentId,
@@ -781,16 +782,43 @@ fn forget_unstarted_launch(
     if launch_source.id() != launch_sid || launch_source.proof().as_ref() != Some(&claim.proof()) {
         return Ok(false);
     }
-    let has_ownership: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM native_actor_ownerships
-             WHERE allocation = ?1 OR allocation IS NULL)",
-            [launch_sid.to_string()],
-            |row| row.get(0),
+    let ownership_rows: Vec<(String, Option<String>, String, bool)> = tx
+        .prepare(
+            "SELECT o.actor, o.allocation, o.ownership,
+                    EXISTS(SELECT 1 FROM native_actor_cursors c WHERE c.actor = o.actor)
+                    OR EXISTS(SELECT 1 FROM native_actor_retirements r WHERE r.actor = o.actor)
+                    OR EXISTS(SELECT 1 FROM console_relaunches l WHERE l.actor = o.actor)
+             FROM native_actor_ownerships o
+             WHERE o.allocation = ?1 OR o.allocation IS NULL",
         )
+        .map_err(|error| error.to_string())?
+        .query_map([launch_sid.to_string()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, bool>(3)?,
+            ))
+        })
+        .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
         .map_err(|error| error.to_string())?;
-    if has_ownership {
-        return Ok(false);
+    let mut forgotten_actors = Vec::with_capacity(ownership_rows.len());
+    for (actor_raw, allocation, ownership_raw, has_durable_history) in ownership_rows {
+        if allocation.is_none() || has_durable_history {
+            return Ok(false);
+        }
+        let Ok(owned) = decode::<super::NativeActorOwnership>(&ownership_raw) else {
+            return Ok(false);
+        };
+        if !owned.is_pending()
+            || owned.actor().to_string() != actor_raw
+            || owned.source().id != launch_sid
+            || owned.source().proof.as_ref() != Some(&claim.proof())
+            || !retained.abandoned_pending_actors.contains(&owned.actor())
+        {
+            return Ok(false);
+        }
+        forgotten_actors.push(actor_raw);
     }
     // Check authority BEFORE mutating: retire only an authority row carrying
     // the dead daemon's exact prior proof (preserving `session_lineages`), and
@@ -807,6 +835,20 @@ fn forget_unstarted_launch(
         let authority_source: HostedSession = decode(authority_raw)?;
         if authority_source.proof().as_ref() != Some(&claim.proof()) {
             return Ok(false);
+        }
+    }
+    for actor_raw in &forgotten_actors {
+        let removed = tx
+            .execute(
+                "DELETE FROM native_actor_ownerships WHERE actor = ?1
+                 AND NOT EXISTS(SELECT 1 FROM native_actor_cursors WHERE actor = ?1)
+                 AND NOT EXISTS(SELECT 1 FROM native_actor_retirements WHERE actor = ?1)
+                 AND NOT EXISTS(SELECT 1 FROM console_relaunches WHERE actor = ?1)",
+                [actor_raw],
+            )
+            .map_err(|error| error.to_string())?;
+        if removed != 1 {
+            return Err("A durable outcome still needs its exact actor census entry".into());
         }
     }
     tx.execute(
@@ -2938,6 +2980,12 @@ impl Registry {
         expected_claim: Option<Uuid>,
     ) -> Result<bool, String> {
         run_matches_expected_in(&self.db, run, expected_revision, expected_claim)
+    }
+
+    /// Whether `run` ended `Interrupted` before its prompt was ever handed to a
+    /// provider.
+    pub(in crate::host) fn run_interrupted_before_send(&self, run: RunId) -> Result<bool, String> {
+        interrupted_before_send(&self.db, run)
     }
 
     pub(in crate::host) fn execution_origin(
@@ -6209,6 +6257,9 @@ pub(in crate::host) struct Retained {
     pub(in crate::host) occupied_sessions: BTreeSet<TerminalId>,
     /// Whether the holder directories were scanned without I/O error.
     pub(in crate::host) holder_scan_ok: bool,
+    /// Pending `native_actor_ownerships` actor UUIDs whose uninstalled helper
+    /// and provider were proved gone, so an unstarted launch can clear them.
+    pub(in crate::host) abandoned_pending_actors: BTreeSet<Uuid>,
 }
 
 fn claim_matches_in(
@@ -6391,6 +6442,7 @@ fn apply_run_update(
     settler: Settler,
 ) -> Result<Run, ExecutionError> {
     let id = run.id;
+    let was_accepted = run.state == State::Accepted;
     match update {
         Update::Started { provider_key } => {
             run.provider_key = Some(provider_key);
@@ -6579,15 +6631,25 @@ fn apply_run_update(
         .revision
         .checked_add(1)
         .ok_or("Agent run revision exhausted")?;
+    let interrupted_before_send = was_accepted
+        && run.state == State::Interrupted
+        && run.started_ms.is_none()
+        && run.provider_key.is_none();
     tx.execute(
         "UPDATE agent_runs SET state = ?2, revision = ?3, record = ?4,
-             request = CASE WHEN json_valid(request) THEN json_remove(request, '$.pre_launch_claim') ELSE request END
+             request = CASE WHEN json_valid(request) THEN
+                 CASE WHEN ?5 AND json_type(request, '$.pre_launch_claim') = 'object'
+                      THEN json_set(json_remove(request, '$.pre_launch_claim'), '$.prompt_unsent', json('true'))
+                      ELSE json_remove(request, '$.pre_launch_claim')
+                 END
+             ELSE request END
          WHERE id = ?1",
         params![
             id.to_string(),
             state_key(run.state),
             run.revision,
-            run_over_stored(tx, &run)?
+            run_over_stored(tx, &run)?,
+            interrupted_before_send,
         ],
     )?;
     super::automation_attention::stage(tx, &run)?;
@@ -6596,6 +6658,20 @@ fn apply_run_update(
         [],
     )?;
     Ok(run)
+}
+
+/// Whether `run` ended `Interrupted` while it still held a pre-send
+/// [`PreLaunchClaim`], proving its prompt was never handed to a provider.
+/// Kept beside the request, where older builds ignore it.
+pub(super) fn interrupted_before_send(db: &Connection, run: RunId) -> Result<bool, String> {
+    db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM agent_runs
+         WHERE id = ?1 AND state = 'interrupted'
+           AND json_valid(request)
+           AND json_type(request, '$.prompt_unsent') = 'true')",
+    )
+    .and_then(|mut query| query.query_row([run.to_string()], |row| row.get(0)))
+    .map_err(|error| error.to_string())
 }
 
 /// Whether `current` is `accepted` with only its provider-confirmed first

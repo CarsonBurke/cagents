@@ -490,11 +490,17 @@ impl Registry {
 /// Whether `firing`, once cut off, stops its automation until the person has
 /// seen to its agent. A run answering prompts only reads, and nothing it says
 /// is used once it ended this way; one of the steward queue leaves it to its
-/// item, which then needs the person and holds nobody else up. The agent of
-/// either is closed instead, and the automation goes on.
+/// item, which then needs the person and holds nobody else up. A run whose
+/// prompt was never handed to a provider did no work either. The automation
+/// goes on in each of those cases.
 pub(super) fn interruption_pauses(db: &Connection, firing: &Firing) -> Result<bool, String> {
     if let Some(agent) = firing.agent
         && automation_chat_detached(db, agent)?
+    {
+        return Ok(false);
+    }
+    if let Some(run) = firing.run
+        && super::execution::interrupted_before_send(db, run)?
     {
         return Ok(false);
     }
@@ -2325,7 +2331,20 @@ impl Registry {
             return Err("Execution no longer owns the automation's active slot".into());
         }
         firing.state = state;
-        firing.release_pending = !state.is_active();
+        let interrupted_unsent = state == FiringState::Interrupted
+            && super::execution::interrupted_before_send(&tx, run.id)?;
+        let agent_has_session = if interrupted_unsent {
+            tx.query_row(
+                "SELECT session_id IS NOT NULL FROM agents WHERE id=?1",
+                [run.agent.to_string()],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|error| error.to_string())?
+        } else {
+            true
+        };
+        let release_now = interrupted_unsent && !agent_has_session;
+        firing.release_pending = !state.is_active() && !release_now;
         firing.started_ms = run.started_ms;
         firing.finished_ms = run.finished_ms;
         // A run that ends with nothing to say keeps the note that it waited.
@@ -2342,6 +2361,15 @@ impl Registry {
             automation.next = None;
             // Keep the exact firing as the unresolved owner even though its
             // execution result is terminal. No later occurrence may overlap.
+        } else if release_now {
+            // The run ended before its chat bound and before its prompt was
+            // sent: leave the schedule enabled and release its slot so later
+            // occurrences still run, while keeping the unconfirmed launch row
+            // intact until teardown or reboot settles it.
+            automation.release(firing.id);
+            if automation.reuse_agent == Some(run.agent) {
+                automation.reuse_agent = None;
+            }
         }
         automation.updated_ms = now_ms;
         write_firing(&tx, &firing)?;
@@ -2352,6 +2380,15 @@ impl Registry {
                 &automation,
                 LifecycleCause::RunInterrupted,
                 Some(firing.id),
+            )?;
+        }
+        if release_now {
+            history::prune_with_cache(
+                &tx,
+                &self.validated_schema_cookie,
+                Some(automation.id),
+                now_ms,
+                crate::automations::HISTORY_RETAINED_ROWS,
             )?;
         }
         tx.commit().map_err(|error| error.to_string())?;

@@ -1638,7 +1638,15 @@ impl Handle {
         // closed too: its item says that it needs the person.
         let when = &detail.definition.when;
         let replaces = match run.state {
-            crate::agent_execution::State::Interrupted => when.outlives_interruption(),
+            crate::agent_execution::State::Interrupted => {
+                when.outlives_interruption()
+                    || self
+                        .0
+                        .registry
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .run_interrupted_before_send(run.id)?
+            }
             crate::agent_execution::State::Failed => {
                 when.answers_prompts() && detail.definition.session_mode == SessionMode::Reuse
             }
