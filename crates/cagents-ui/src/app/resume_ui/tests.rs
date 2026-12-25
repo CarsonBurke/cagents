@@ -5201,6 +5201,7 @@ fn unsent_messages_of_every_project_are_one_press_away() {
     assert_eq!(app.resume_ui.row_at(0).unwrap().card, unsent.card);
     // A search that finds none of them keeps it, to say so.
     let _ = app.update_resume(Action::Query("zzzz".into()));
+    hears(&mut app, Vec::new(), false);
     assert_eq!(app.resume_empty_reason(), "No chats match “zzzz”.");
     assert!(app.resume_ui.holds_unsent());
 }
