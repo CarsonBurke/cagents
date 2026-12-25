@@ -373,6 +373,55 @@ impl Drop for Fixture {
     }
 }
 
+/// A helper that answers nothing costs its own chat the wait, and no other
+/// chat its place. It is reattached once it answers.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_silent_helper_leaves_the_other_chats_reattached() {
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let Some(root) = isolated(false) else { return };
+    let mut fixture = Fixture::new(root);
+    let sources: Vec<_> = (0..3).map(|_| fixture.start()).collect();
+    let launches = fs::read(fixture.root.join("launches")).unwrap();
+    let prompts = fs::read(fixture.root.join("prompts")).unwrap();
+    fixture.rotate("successor");
+    let reattached = |fixture: &Fixture| -> BTreeSet<_> {
+        let state = fixture.host().lock().unwrap();
+        state.chats.keys().copied().collect()
+    };
+
+    let silent =
+        crate::pinned_process::PinnedProcess::open(fixture.owners[0].record.holder.pid as u32)
+            .unwrap();
+    assert!(silent.signal(libc::SIGSTOP).unwrap());
+    restore_orphaned_native(fixture.host(), &[]).unwrap();
+    assert!(silent.signal(libc::SIGCONT).unwrap());
+    assert_eq!(
+        reattached(&fixture),
+        sources[1..].iter().map(|source| source.id).collect()
+    );
+
+    restore_orphaned_native(fixture.host(), &[]).unwrap();
+    assert_eq!(
+        reattached(&fixture),
+        sources.iter().map(|source| source.id).collect()
+    );
+    let state = fixture.host().lock().unwrap();
+    for (source, owner) in sources.iter().zip(&fixture.owners) {
+        let record = &state.chats[&source.id];
+        assert_eq!(record.handle().actor_identity().as_ref(), Some(owner));
+        assert_eq!(record.session().proof.as_ref(), Some(&fixture.proof));
+    }
+    drop(state);
+    assert_eq!(fs::read(fixture.root.join("launches")).unwrap(), launches);
+    assert_eq!(fs::read(fixture.root.join("prompts")).unwrap(), prompts);
+}
+
 #[test]
 #[cfg_attr(
     target_os = "macos",
@@ -549,6 +598,11 @@ fn preserved_retry_authenticates_original_native_owner_without_reopening_paused_
     assert_eq!(
         published["serving"],
         serde_json::to_value(&fixture.proof).unwrap()
+    );
+    assert_eq!(
+        published["partitions"].as_array().unwrap().is_empty(),
+        published["target_hash"].is_null(),
+        "only stopped panes are bound to the serving program"
     );
     let authenticated =
         Handle::inspect_remote(&fixture.owners[0].record, fixture.proof.clone()).unwrap();
@@ -1075,6 +1129,11 @@ fn cold_host_hop(root: PathBuf, incarnation: &str) {
         assert_eq!(
             publication["serving"],
             serde_json::to_value(&fixture.proof).unwrap()
+        );
+        assert_eq!(
+            publication["partitions"].as_array().unwrap().is_empty(),
+            publication["target_hash"].is_null(),
+            "only stopped panes are bound to the serving program"
         );
     }
     {

@@ -980,6 +980,56 @@ fn repeated_orphan_adoption_preserves_provider_terminal_authority() {
     prove_foreign_reaped(&mut pins[0].1);
 }
 
+/// A holder that answers nothing costs its own terminal the wait, and no other
+/// terminal its place. It is adopted once it answers.
+#[test]
+fn a_silent_holder_leaves_the_other_terminal_adopted() {
+    const NAME: &str = "host::exit_drain_tests::startup_recovery_tests::a_silent_holder_leaves_the_other_terminal_adopted";
+    let Some(root) = private_runtime(NAME) else {
+        return;
+    };
+    if let Ok(count) = std::env::var(ORIGIN) {
+        origin_body(&root, count.parse().unwrap(), OriginLaunch::Python);
+        return;
+    }
+    let (originals, mut pins) = foreign_originals(&root, NAME, 2);
+    let paths = RuntimePaths::discover().unwrap();
+    let proof = HostSessionProof {
+        host_session_id: HostSessionId::new("startup-exit-successor"),
+        host_incarnation: HostIncarnation::new("successor"),
+        boot_id: daemon::read_boot_id().unwrap(),
+    };
+    let _lease = HostLease::acquire(&paths, &proof).unwrap();
+    let mut state = HostState::new(proof);
+    state.enable_holder_recovery();
+    state.register_client(0);
+    state.install_model(model::Registry::open().unwrap());
+    let host = Arc::new(state::HostLock::new(state));
+
+    let silent =
+        crate::pinned_process::PinnedProcess::open(originals[0].owner.holder.pid as u32).unwrap();
+    assert!(silent.signal(libc::SIGSTOP).unwrap());
+    state::restore_orphaned_holders(&host).unwrap();
+    assert!(silent.signal(libc::SIGCONT).unwrap());
+    {
+        let state = host.lock().unwrap();
+        assert!(!state.terminals.contains_key(&originals[0].session.id));
+        assert!(state.original_hold(originals[0].session.id).is_none());
+        assert_eq!(state.startup_recovery(), None);
+    }
+    same_original(&host, &originals[1]);
+
+    state::restore_orphaned_holders(&host).unwrap();
+    for (original, pins) in originals.iter().zip(&mut pins) {
+        assert_eq!(
+            same_original(&host, original).close_checked(true),
+            crate::terminal_ipc::TerminalCloseResult::Closed
+        );
+        prove_foreign_reaped(&mut pins.0);
+        prove_foreign_reaped(&mut pins.1);
+    }
+}
+
 /// The failure of #8777: one terminal's agent could not be moved to the new
 /// daemon, and every conversation the update carried over was refused for as
 /// long as that daemon ran. The terminal is adopted either way.

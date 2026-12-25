@@ -36,7 +36,10 @@ struct Publication {
     version: u16,
     serving: HostSessionProof,
     target: PathBuf,
-    target_hash: String,
+    /// Binds stopped panes to the program that serves them. Without any there
+    /// is nothing to bind, and a start does not read its whole program for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_hash: Option<String>,
     partitions: Vec<Partition>,
 }
 
@@ -317,7 +320,8 @@ impl ReadyView {
             || !serving.is_complete()
             || publication.serving != *serving
             || publication.target != target
-            || publication.target_hash != executable_hash(target)?
+            || (!publication.partitions.is_empty()
+                && publication.target_hash != Some(executable_hash(target)?))
         {
             return Err(
                 "Stopped-pane publication does not belong to the exact serving background service"
@@ -482,19 +486,24 @@ pub fn publish(
             });
         }
     }
-    #[cfg(all(
-        any(test, feature = "test-support"),
-        feature = "host",
-        target_os = "linux"
-    ))]
-    crate::fixture_startup::observe("Ready proof: hash executable", None);
-    let target_hash = executable_hash(target)?;
-    #[cfg(all(
-        any(test, feature = "test-support"),
-        feature = "host",
-        target_os = "linux"
-    ))]
-    crate::fixture_startup::observe("Ready proof: executable hashed", None);
+    let target_hash = if partitions.is_empty() {
+        None
+    } else {
+        #[cfg(all(
+            any(test, feature = "test-support"),
+            feature = "host",
+            target_os = "linux"
+        ))]
+        crate::fixture_startup::observe("Ready proof: hash executable", None);
+        let hash = executable_hash(target)?;
+        #[cfg(all(
+            any(test, feature = "test-support"),
+            feature = "host",
+            target_os = "linux"
+        ))]
+        crate::fixture_startup::observe("Ready proof: executable hashed", None);
+        Some(hash)
+    };
     let publication = Publication {
         version: 1,
         serving: serving.clone(),
@@ -656,7 +665,7 @@ mod tests {
             version: 1,
             serving: proof("successor"),
             target: target.clone(),
-            target_hash: executable_hash(&target).unwrap(),
+            target_hash: Some(executable_hash(&target).unwrap()),
             partitions: vec![Partition {
                 source: proof("source"),
                 checkpoint_hash,
@@ -703,6 +712,25 @@ mod tests {
         );
         // Rewriting an otherwise identical source capture into a proposed or
         // explicit record cannot qualify a normal Ready paused publication.
+        // Stopped panes are bound to the program that serves them. Without any
+        // the file names no program hash, and an earlier version's still reads.
+        let mut unbound: Publication = serde_json::from_slice(&published).unwrap();
+        unbound.target_hash = None;
+        write_private(&path, &serde_json::to_vec(&unbound).unwrap());
+        assert!(
+            ReadyView::load_at(&checkpoint, &proof("successor"), &target, &[], &[], &ledger)
+                .is_err()
+        );
+        unbound.partitions.clear();
+        for hash in [None, Some("f".repeat(64))] {
+            unbound.target_hash = hash;
+            write_private(&path, &serde_json::to_vec(&unbound).unwrap());
+            assert!(
+                ReadyView::load_at(&checkpoint, &proof("successor"), &target, &[], &[], &ledger)
+                    .unwrap()
+                    .is_some_and(|view| !view.paused_chat(&original))
+            );
+        }
         for producer in [
             None,
             Some(CaptureProducer::Proposed {
@@ -813,7 +841,7 @@ mod tests {
             version: 1,
             serving: proof("successor"),
             target: target.clone(),
-            target_hash: executable_hash(&target).unwrap(),
+            target_hash: Some(executable_hash(&target).unwrap()),
             partitions: vec![partition],
         })
         .unwrap();
