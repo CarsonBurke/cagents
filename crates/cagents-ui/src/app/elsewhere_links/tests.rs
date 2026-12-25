@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
-    model::{ChannelId, RepositoryId},
+    model::ChannelId,
+    repository::RepositoryId,
     sidebar::{ElsewhereChannel, ElsewhereComputer},
 };
 
