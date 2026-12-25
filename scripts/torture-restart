@@ -1231,6 +1231,15 @@ def signal_owned_process(proc, sig, root):
 # ---------------------------------------------------------------------------
 
 
+# More chats than this may ask again when their start isn't answered in time.
+MANY_CHATS = 20
+
+
+def slow_starts(report):
+    """What a run says of starts that had to be asked for again, if any had to."""
+    return f" chats that had to ask again to start={report['slow_starts']}" if report["slow_starts"] else ""
+
+
 class TortureRun:
     # Whether something before this run made the root, as an installed release's private user.
     root_is_prepared = False
@@ -1612,9 +1621,9 @@ class TortureRun:
                 ikey,
                 prompt,
             )
-            # Many chats that begin at once can keep the service from answering in time. Asking
+            # So many chats that begin at once can keep the service from answering in time. Asking
             # again with the same key is what the command itself advises.
-            for _ in range(5):
+            for _ in range(5 if n_chats > MANY_CHATS else 1):
                 rc, out, _, err = self.cli(*command, check=False)
                 if rc == 0:
                     return out
@@ -3781,6 +3790,7 @@ def main(argv=None):
             f"failures={report['failure_count']} "
             f"first_answer(med/p95/max)={fa['median_ms']}/{fa['p95_ms']}/{fa['worst_ms']}ms "
             f"usable(med/p95/max)={us['median_ms']}/{us['p95_ms']}/{us['worst_ms']}ms"
+            + slow_starts(report)
         )
     return 0 if report["failure_count"] == 0 else 1
 
