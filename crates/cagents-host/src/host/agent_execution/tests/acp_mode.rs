@@ -1864,6 +1864,7 @@ fn a_helper_takes_over_the_agents_of_a_daemon_that_ran_them_itself() {
     let root = path.parent().unwrap();
     install_fixture_scripts(root);
     std::fs::create_dir_all(root.join("home/.gemini")).unwrap();
+    install_muse_account();
     let person = Authority::default();
     let agents =
         [(Provider::Antigravity, "agy"), (Provider::Muse, "muse")].map(|(provider, program)| {
