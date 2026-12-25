@@ -519,7 +519,7 @@ pub(super) fn list(
     let accounts = std::cell::OnceCell::new();
     let account_of = |chat: Option<&crate::chat::runtime::Handle>, provider| {
         accounts
-            .get_or_init(|| super::account_info::Accounts::load(now))
+            .get_or_init(|| super::account_info::Accounts::load(host, now))
             .as_ref()?
             .of(provider?, chat?)
     };
@@ -642,6 +642,7 @@ pub(super) fn list(
         // plan: the refusal is newer evidence.
         if limit.is_some()
             && let Some(account) = account.as_mut()
+            && account.status != Some(UsageStatus::Limited)
             && account
                 .observed_at
                 .zip(stopped_at)
@@ -945,7 +946,7 @@ pub(in crate::host) fn standings_of(
                             handle,
                             || {
                                 accounts
-                                    .get_or_init(|| super::account_info::Accounts::load(now))
+                                    .get_or_init(|| super::account_info::Accounts::load(host, now))
                                     .as_ref()
                                     .and_then(|accounts| accounts.of(provider, handle))
                             },
@@ -1101,7 +1102,7 @@ pub(in crate::host) fn usage_limit(
     let spent_past_failure = |remaining: &&RemainingWindow| {
         let window = &remaining.window;
         remaining.remaining_fraction <= 0.0
-            && bears_on(&summary, scope(provider, window))
+            && bears_on(&summary, window.kind, scope(provider, window))
             && window
                 .resets_at
                 .is_some_and(|at| at >= 0 && after_failure((at as u64).saturating_mul(1000)))
@@ -1150,11 +1151,20 @@ fn scope(provider: Provider, window: &UsageWindow) -> Option<&str> {
     }
 }
 
-/// Whether a window bears on a limit: an account-wide one always does, and
-/// one scoped to a model only when the limit's summary names it, as "Claude
-/// Opus limit reached" names the Opus weekly window.
-fn bears_on(summary: &str, scope: Option<&str>) -> bool {
-    scope.is_none_or(|scope| summary.to_lowercase().contains(&scope.to_lowercase()))
+/// Whether a window bears on a limit: one scoped to a model bears on it only
+/// when the limit's summary names that model, as "Claude Opus limit reached"
+/// names the Opus weekly window. An account-wide window bears on an unnamed
+/// limit or one naming its own window kind, so a spent session window does not
+/// date a weekly limit refusal.
+fn bears_on(summary: &str, kind: crate::account::WindowKind, scope: Option<&str>) -> bool {
+    if let Some(scope) = scope {
+        return summary.to_lowercase().contains(&scope.to_lowercase());
+    }
+    match crate::chat::failure::named_limit(summary) {
+        Some("session") => kind == crate::account::WindowKind::Session,
+        Some("weekly") => kind == crate::account::WindowKind::Weekly,
+        _ => true,
+    }
 }
 
 /// The channel the latest session of a lineage belonged to, `succession`
@@ -1528,6 +1538,53 @@ mod tests {
             session_limit(0.2, failed_at + 120_000),
             None,
             "allowance read after the failure lifts it despite Opus"
+        );
+
+        // A spent session window does not date a weekly limit refusal, and a
+        // spent weekly window does not date a session limit refusal.
+        let session_spent_only = account_reading(
+            UsageStatus::Limited,
+            failed_at - 10_000,
+            &[
+                ("Session", WindowKind::Session, 1.0, session_reset),
+                ("Weekly", WindowKind::Weekly, 0.41, weekly_reset),
+            ],
+            failed_at + 60_000,
+        );
+        assert_eq!(
+            usage_limit(
+                Provider::Claude,
+                "You've hit your weekly limit · resets Nov 8, 8am (America/Vancouver)",
+                Some(failed_at),
+                Some(&session_spent_only),
+                failed_at + 60_000,
+            )
+            .expect("the weekly refusal still holds")
+            .resets_at,
+            None,
+            "a spent session window must not date a weekly refusal"
+        );
+        let weekly_spent_only = account_reading(
+            UsageStatus::Limited,
+            failed_at - 10_000,
+            &[
+                ("Session", WindowKind::Session, 0.18, session_reset),
+                ("Weekly", WindowKind::Weekly, 1.0, weekly_reset),
+            ],
+            failed_at + 60_000,
+        );
+        assert_eq!(
+            usage_limit(
+                Provider::Claude,
+                "You've hit your session limit · resets 2pm",
+                Some(failed_at),
+                Some(&weekly_spent_only),
+                failed_at + 60_000,
+            )
+            .expect("the session refusal still holds")
+            .resets_at,
+            None,
+            "a spent weekly window must not date a session refusal"
         );
 
         // Allowance read before the failure says nothing about after it, and

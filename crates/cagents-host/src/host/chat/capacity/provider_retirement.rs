@@ -1660,6 +1660,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
                 agent_execution::candidates::deliver_author(
                     &host,
                     &author,
+                    None,
                     key,
                     &agent_execution::candidates::FeedbackText::plain(text),
                 )

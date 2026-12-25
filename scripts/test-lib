@@ -37,7 +37,8 @@ ROOT = Path(__file__).resolve().parents[1]
 # that select the lane's graph. `cli` is the command-line crate; `shared-cli`
 # tests the shared library without UI or host features, and `os`, `os-host` and
 # `os-ui` the operating-system layer beneath it under each, and `repository` and
-# `repository-host` the GitHub and repository state beside it. `host` is the daemon's crate;
+# `repository-host` the GitHub and repository state beside it. `install` is the
+# installation on disk. `host` is the daemon's crate;
 # `chat-host` its native conversations; `terminal-host` its terminal worker;
 # `source-control` and `source-control-ui` cover the two sides of device Git;
 # `conversation-history`
@@ -64,6 +65,7 @@ LANES = {
     "os-ui": _lane("cagents-os", ("--features", "ui")),
     "repository": _lane("cagents-repository"),
     "repository-host": _lane("cagents-repository", ("--features", "host")),
+    "install": _lane("cagents-install", ("--features", "host")),
     "terminal-client": _lane("cagents-terminal-client"),
     "terminal-client-ui": _lane("cagents-terminal-client", ("--features", "ui")),
     "host": _lane("cagents-host"),
@@ -95,7 +97,7 @@ LANES = {
 # The lane tasks check the same before review, so an iteration need not. mise.toml's [vars] define
 # the lanes. The transcript's leaves are checked alone, as main's `transcript`
 # lane is, so an edit to them is not followed by a check of the application.
-CHECKED_AS = {"cli": "cli", "shared-cli": "cli", "os": "cli", "os-host": "host", "os-ui": "ui", "repository": "cli", "repository-host": "host", "host": "host", "chat-host": "host", "terminal-host": "host", "source-control": "host", "source-control-ui": "ui", "conversation-history": "host", "shared-host": "host", "shared-ui": "ui", "ui": "ui", "ui-kit": "ui",
+CHECKED_AS = {"cli": "cli", "shared-cli": "cli", "os": "cli", "os-host": "host", "os-ui": "ui", "repository": "cli", "repository-host": "host", "install": "host", "host": "host", "chat-host": "host", "terminal-host": "host", "source-control": "host", "source-control-ui": "ui", "conversation-history": "host", "shared-host": "host", "shared-ui": "ui", "ui": "ui", "ui-kit": "ui",
               "terminal-client": "cli", "terminal-client-ui": "ui", "ui-terminal": "ui",
               "storage-host": "host", "storage-ui": "ui",
               "ui-accounts": "accounts",

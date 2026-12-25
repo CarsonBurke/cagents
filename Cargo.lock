@@ -942,6 +942,7 @@ dependencies = [
  "bitflags 2.13.1",
  "blake3",
  "cagents-ids",
+ "cagents-install",
  "cagents-mobile-api",
  "cagents-os",
  "cagents-repository",
@@ -1054,6 +1055,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "sha2",
  "tempfile",
  "tracing",
@@ -1234,6 +1236,22 @@ version = "0.0.0"
 dependencies = [
  "serde",
  "uuid",
+]
+
+[[package]]
+name = "cagents-install"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "cagents-os",
+ "ed25519-dalek",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tracing",
 ]
 
 [[package]]

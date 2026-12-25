@@ -149,6 +149,10 @@ require_desktop_source() {
     repository_git grep -q -E -e '^[[:space:]]+scripts/release-metadata assemble[[:space:]]' \
         "$commit" -- .github/workflows/release.yml \
         || fail "$commit predates the combined desktop Release workflow; select a commit that includes it"
+    if version_after 0.2.20 "$version"; then return 0; fi
+    repository_git grep -q -E -e '^[[:space:]]+scripts/release-files make[[:space:]]' \
+        "$commit" -- .github/workflows/release.yml \
+        || fail "$commit predates the file lists every release has from 0.2.20 on; select a commit that makes them"
 }
 
 published_releases() {
