@@ -120,7 +120,8 @@ pub(super) fn expects_parked_prepare(
 
 pub(in crate::host) struct Grant {
     attempt: uuid::Uuid,
-    source: Session,
+    /// What the helper is to know as its own.
+    issued: Session,
     resolved: Session,
     record: Session,
     handle: Handle,
@@ -151,7 +152,7 @@ impl Grant {
         // cached final snapshots cannot certify a current attachment.
         let resolved = self
             .handle
-            .resolve_retained_source(&self.source)
+            .resolve_retained_source(&self.issued)
             .map_err(retryable_unavailable)?;
         let mut expected = self.record.clone();
         expected.launch.session_id = resolved.launch.session_id.clone();
@@ -246,6 +247,37 @@ fn open_finished_run(host: &SharedHost, source: &Session) -> Result<bool, Protoc
     }
 }
 
+/// Opens a chat whose provider ran in the service that an update ended: the
+/// person didn't stop it, so it comes back by itself. Nothing is sent to it.
+/// False when `source` is no such chat.
+///
+/// Where that fails, its window offers to reopen it, as it does for a chat that
+/// stopped for another reason.
+fn open_ended_with_update(host: &SharedHost, source: &Session) -> Result<bool, ProtocolError> {
+    let proof = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if !state.ended_with_update.contains(&source.id) {
+            return Ok(false);
+        }
+        state.proof().clone()
+    };
+    // After a restart of the computer, chats come back as that finds them.
+    if super::native_recovery::lost_daemon_chat(host, source, &proof)
+        .and_then(|held| held.proof)
+        .is_none_or(|ended| ended.boot_id != proof.boot_id)
+    {
+        return Ok(false);
+    }
+    super::super::agent_execution::reopen_for_window(host, source).map_err(|reason| {
+        tracing::warn!(chat = %source.id, %reason, "a chat that ended with an update did not open again");
+        ProtocolError::new(
+            ProtocolErrorCode::TerminalNotFound,
+            format!("This conversation stopped when the background service disconnected, and did not open again. {reason}"),
+            true,
+        )
+    })
+}
+
 fn resolve_with_policy(
     host: &SharedHost,
     client: ClientId,
@@ -289,10 +321,13 @@ fn resolve_with_policy(
         && crate::upgrade::floor::load().is_ok_and(|ledger| ledger.resume_source(source).is_some())
     {
         super::floor_history::recover(host, source).map_err(unavailable)?;
-    } else if missing && !open_finished_run(host, source)? {
+    } else if missing && !open_finished_run(host, source)? && !open_ended_with_update(host, source)?
+    {
         // Client zero is the existing unattached startup-adoption mode.
         // Resolve must not subscribe this connection before its Attach.
-        if let Err(native_error) = super::native_recovery::restore_for_start(host, 0, source) {
+        if let Err(native_error) =
+            super::native_recovery::restore_without_snapshot_for_start(host, source)
+        {
             let parked = matches!(
                 source.native_continuity,
                 chat::NativeContinuity::Durable { .. }
@@ -396,11 +431,20 @@ fn resolve_with_policy(
             }
             return Ok(resolved);
         }
+        let session = record.session();
+        // A daemon that ran the provider itself issued `source` before there
+        // was a helper to know it. That it names this chat is settled above.
+        let before_helper = super::ran_in_daemon(source.launch.provider)
+            && !source.native_continuity.retains_provider();
         Grant {
             attempt,
-            source: source.clone(),
+            issued: if before_helper {
+                session.clone()
+            } else {
+                source.clone()
+            },
             resolved,
-            record: record.session(),
+            record: session,
             handle: record.handle(),
             execution_instance: record.execution_instance(),
             proof: state.proof().clone(),

@@ -6,7 +6,7 @@ use cagents_window_store::SnapshotBase;
 use chat_ui::{
     kept_draft_tests::{close, close_confirmed, saved, switch_to_terminal},
     tests::{
-        attach_start, chat_runtime, draft_chat, hold_for_the_next_turn, live_chat,
+        attach_start, chat_runtime, draft_chat, draft_chat_in, hold_for_the_next_turn, live_chat,
         live_chat_for_provider, live_chat_in, settle, starting_chat_in, submit, write,
     },
 };
@@ -56,7 +56,9 @@ impl Window {
         app.shared_views = shared_views::State::for_workspace(&workspace);
         app.workspace = Cagents::rebuild_workspace(&workspace);
         app.durable = Arc::new(workspace);
+        app.restore_unsent_text(app.durable.unsent_text.clone());
         app.restore_carets();
+        app.restore_aside_drafts();
         app.restore_owed_to_devices();
         drop(app.initialize_runtimes());
         app.carry_changes();
@@ -174,6 +176,29 @@ impl Window {
         workspace.chat_drafts.remove(&card);
         workspace.kept_chat_drafts.remove(&card);
         self.write(&workspace);
+        let id = card.to_string();
+        let connection =
+            rusqlite::Connection::open(self.directory.path().join("sessions.sqlite3")).unwrap();
+        connection
+            .execute_batch("PRAGMA foreign_keys = ON;")
+            .unwrap();
+        connection
+            .execute(
+                "DELETE FROM transcript_metadata
+                 WHERE terminal_id IN (SELECT terminal_id FROM terminal_recipes WHERE card_id = ?1)",
+                [&id],
+            )
+            .unwrap();
+        connection
+            .execute("DELETE FROM terminal_recipes WHERE card_id = ?1", [&id])
+            .unwrap();
+        connection
+            .execute("DELETE FROM browser_restore WHERE card_id = ?1", [&id])
+            .unwrap();
+        connection
+            .execute("DELETE FROM cards WHERE card_id = ?1", [&id])
+            .unwrap();
+        self.cards.remove(&card);
     }
 
     /// What `facet` carries for `key`, as JSON.
@@ -943,4 +968,306 @@ fn a_legacy_kept_record_without_saved_still_puts_unsaved_drafts_aside() {
     window = window.killed(&mut app);
     let aside = window.kept_aside().expect("legacy draft is put aside");
     assert_eq!(aside[&card].text, "from an older build");
+}
+
+/// An open chat's draft that gave way to an older version's save stays in
+/// composer prompt history (Up-arrow) across restarts until edited, sent, or
+/// expired, without clobbering the newer text or showing a startup notice.
+#[test]
+fn older_draft_aside_is_offered_in_composer_history_until_used_or_expired() {
+    for later in ["newer", ""] {
+        let mut window = Window::new();
+        let mut app = window.open();
+        let card = draft_chat(&mut app);
+        write(&mut app, card, "old");
+        window.save(&mut app);
+        write(&mut app, card, ", and more");
+        window = window.killed(&mut app);
+        window.older(card, later);
+
+        // Both on the startup that put it aside and on a subsequent startup
+        // within 30 days, Up recalls the older text and Down restores the
+        // newer text without consuming the aside entry.
+        for _ in 0..2 {
+            let mut app = window.open();
+            assert!(app.status.is_none());
+            assert_eq!(shown(&app, card).0, later);
+            let target = chat_runtime(&app, card).target;
+            drop(app.update(Message::ChatUi(chat_ui::Action::HistoryOlder(target))));
+            assert_eq!(
+                app.chat_composer_text(card).as_deref(),
+                Some("old, and more")
+            );
+            drop(app.update(Message::ChatUi(chat_ui::Action::HistoryNewer(target))));
+            assert_eq!(app.chat_composer_text(card).as_deref(), Some(later));
+            window = window.killed(&mut app);
+            assert_eq!(window.aside(card).as_deref(), Some("old, and more"));
+        }
+
+        // Editing the recalled older text adopts it and forgets DRAFT_ASIDE.
+        let mut app = window.open();
+        let target = chat_runtime(&app, card).target;
+        drop(app.update(Message::ChatUi(chat_ui::Action::HistoryOlder(target))));
+        assert_eq!(
+            app.chat_composer_text(card).as_deref(),
+            Some("old, and more")
+        );
+        composed(
+            &mut app,
+            card,
+            text_editor::Action::Edit(text_editor::Edit::Insert('!')),
+        );
+        window = window.killed(&mut app);
+        assert_eq!(window.aside(card), None);
+    }
+
+    // Sending identical text in a live chat also forgets DRAFT_ASIDE, and an
+    // expired aside is no longer offered.
+    let mut window = Window::new();
+    let mut app = window.open();
+    let card = live_chat(&mut app, Some("a thread"));
+    write(&mut app, card, "old");
+    window.save(&mut app);
+    write(&mut app, card, ", and more");
+    window = window.killed(&mut app);
+    window.older(card, "newer");
+
+    let mut app = window.open();
+    attach_start(&mut app, card, Some("a thread"));
+    let target = chat_runtime(&app, card).target;
+    drop(app.update(Message::ChatUi(chat_ui::Action::HistoryOlder(target))));
+    assert_eq!(
+        app.chat_composer_text(card).as_deref(),
+        Some("old, and more")
+    );
+    submit(&mut app, card);
+    settle(&mut app, card, Ok(()));
+    assert_eq!(app.chat_composer_text(card).as_deref(), Some("newer"));
+    window = window.killed(&mut app);
+    assert_eq!(window.aside(card), None);
+
+    // After 30 days, an expired DRAFT_ASIDE is dropped and not offered.
+    let mut app = window.open();
+    let expired = Aside {
+        draft: true,
+        gave_way_at_unix_ms: unix_millis() - KeptChatDraft::RETENTION_MS - 1,
+        text: Composer {
+            text: "too old".into(),
+            attachments: Vec::new(),
+        },
+    };
+    app.carried
+        .store
+        .as_ref()
+        .unwrap()
+        .keep(CarriedKey::Card(card), DRAFT_ASIDE, &expired);
+    window = window.killed(&mut app);
+    let mut app = window.open();
+    attach_start(&mut app, card, Some("a thread"));
+    let target = chat_runtime(&app, card).target;
+    drop(app.update(Message::ChatUi(chat_ui::Action::HistoryOlder(target))));
+    assert_ne!(app.chat_composer_text(card).as_deref(), Some("too old"));
+    window = window.killed(&mut app);
+    assert_eq!(window.aside(card), None);
+}
+
+/// Closed chats' kept drafts that gave way to a later save are offered among
+/// the kept drafts when no newer kept draft exists, and in the reopened chat's
+/// composer history when a newer kept draft won.
+#[test]
+fn closed_chat_kept_aside_is_offered_among_kept_drafts_and_composer_history() {
+    let project = tempfile::tempdir().unwrap();
+
+    // Part 1: An unsaved closed chat in KEPT_ASIDE appears among kept drafts
+    // and reopens with its text when chosen, forgetting KEPT_ASIDE.
+    let mut window = Window::new();
+    let mut app = window.open();
+    let first = live_chat_in(&mut app, Provider::Claude, project.path(), Some("first"));
+    write(&mut app, first, "already saved");
+    drop(app.begin_chat_close(first));
+    window.save(&mut app);
+
+    let second = live_chat_in(&mut app, Provider::Claude, project.path(), Some("second"));
+    write(&mut app, second, "unsaved closed");
+    drop(app.begin_chat_close(second));
+    window = window.killed(&mut app);
+
+    let _reopened_first = window.older_reopens(first);
+    let mut app = window.open();
+    assert!(app.status.is_none());
+    let entry = app
+        .kept_chat_entry(second)
+        .expect("aside closed chat appears among kept drafts");
+    let before = open_panes(&app);
+    drop(app.reopen_kept_chat(entry));
+    let reopened_second = open_panes(&app)
+        .into_iter()
+        .find(|card| !before.contains(card))
+        .expect("reopening creates a pane");
+    assert_eq!(shown(&app, reopened_second).0, "unsaved closed");
+    window = window.killed(&mut app);
+    assert!(window.kept_aside().is_none());
+
+    // Part 2: When a closed chat has a newer kept draft in sessions.sqlite3
+    // and an older draft in KEPT_ASIDE, reopening puts the newer draft in the
+    // composer and offers the older one via Up-arrow.
+    let mut window = Window::new();
+    let mut app = window.open();
+    let closed = draft_chat_in(&mut app, Provider::Claude, project.path());
+    write(&mut app, closed, "newer closed");
+    close(&mut app, closed);
+    window.save(&mut app);
+
+    let mut aside_drafts = HashMap::new();
+    aside_drafts.insert(
+        closed,
+        KeptChatDraft {
+            text: "older closed".into(),
+            closed_at_unix_ms: unix_millis(),
+            ..KeptChatDraft::default()
+        },
+    );
+    let kept_aside = Aside {
+        draft: true,
+        gave_way_at_unix_ms: unix_millis(),
+        text: serde_json::json!({
+            "draft": true,
+            "drafts": aside_drafts,
+            "prompts": [],
+            "cards": [],
+        }),
+    };
+    app.carried
+        .store
+        .as_ref()
+        .unwrap()
+        .keep(CarriedKey::Window, KEPT_ASIDE, &kept_aside);
+    window = window.killed(&mut app);
+
+    let mut app = window.open();
+    let entry = app
+        .kept_chat_entry(closed)
+        .expect("closed chat has a kept draft");
+    let before = open_panes(&app);
+    drop(app.reopen_kept_chat(entry));
+    let reopened = open_panes(&app)
+        .into_iter()
+        .find(|card| !before.contains(card))
+        .expect("reopening creates a pane");
+    let target = chat_runtime(&app, reopened).target;
+    assert_eq!(
+        app.chat_composer_text(reopened).as_deref(),
+        Some("newer closed")
+    );
+    drop(app.update(Message::ChatUi(chat_ui::Action::HistoryOlder(target))));
+    assert_eq!(
+        app.chat_composer_text(reopened).as_deref(),
+        Some("older closed")
+    );
+    drop(app.update(Message::ChatUi(chat_ui::Action::HistoryNewer(target))));
+    assert_eq!(
+        app.chat_composer_text(reopened).as_deref(),
+        Some("newer closed")
+    );
+
+    // Adopting the recalled older draft forgets KEPT_ASIDE.
+    drop(app.update(Message::ChatUi(chat_ui::Action::HistoryOlder(target))));
+    composed(
+        &mut app,
+        reopened,
+        text_editor::Action::Edit(text_editor::Edit::Insert('!')),
+    );
+    window = window.killed(&mut app);
+    assert!(window.kept_aside().is_none());
+}
+
+/// Quick chat text that gave way to a later save in `window.unsent.aside` is
+/// offered in quick chat's composer history without clobbering the newer save.
+#[test]
+fn quick_chat_aside_is_offered_in_quick_chat_composer_history() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().to_str().unwrap().to_owned();
+    let open_with_project = |window: &Window| {
+        let mut app = window.open();
+        chat_ui::add_project(&mut app, "repo", &root);
+        app
+    };
+    for later in [Some("newer quick"), None] {
+        let mut window = Window::new();
+        let mut app = open_with_project(&window);
+        let session = app
+            .new_draft_session(Provider::Claude, project.path().to_path_buf())
+            .unwrap();
+        drop(app.open_quick_chat());
+        let quick = app.quick_chat.shown_card().expect("quick chat opens");
+        write(&mut app, quick, "old quick");
+        let _ = app.save_unsent_text_soon();
+        window.save(&mut app);
+        write(&mut app, quick, ", and more");
+        let _ = app.save_unsent_text_soon();
+        window = window.killed(&mut app);
+
+        let mut workspace = window
+            .store
+            .load_workspace(window.id, None)
+            .unwrap()
+            .unwrap();
+        workspace.carried = None;
+        workspace.active_worktree = Some(format!("/{}", CardId::new()).into());
+        workspace.unsent_text.chat = later.map(|text| crate::model::UnsentChat {
+            session: session.clone(),
+            text: text.into(),
+            attachments: Vec::new(),
+        });
+        window.write(&workspace);
+
+        for _ in 0..2 {
+            let mut app = open_with_project(&window);
+            assert!(app.status.is_none());
+            drop(app.open_quick_chat());
+            let quick = app.quick_chat.shown_card().expect("quick chat opens");
+            let target = chat_runtime(&app, quick).target;
+            assert_eq!(
+                app.chat_composer_text(quick).as_deref(),
+                Some(later.unwrap_or(""))
+            );
+            drop(app.update(Message::ChatUi(chat_ui::Action::HistoryOlder(target))));
+            assert_eq!(
+                app.chat_composer_text(quick).as_deref(),
+                Some("old quick, and more")
+            );
+            drop(app.update(Message::ChatUi(chat_ui::Action::HistoryNewer(target))));
+            assert_eq!(
+                app.chat_composer_text(quick).as_deref(),
+                Some(later.unwrap_or(""))
+            );
+            window = window.killed(&mut app);
+            assert!(
+                window
+                    .carried_json(CarriedKey::Window, typed::UNSENT_ASIDE)
+                    .is_some()
+            );
+        }
+
+        let mut app = open_with_project(&window);
+        drop(app.open_quick_chat());
+        let quick = app.quick_chat.shown_card().expect("quick chat opens");
+        let target = chat_runtime(&app, quick).target;
+        drop(app.update(Message::ChatUi(chat_ui::Action::HistoryOlder(target))));
+        assert_eq!(
+            app.chat_composer_text(quick).as_deref(),
+            Some("old quick, and more")
+        );
+        composed(
+            &mut app,
+            quick,
+            text_editor::Action::Edit(text_editor::Edit::Insert('!')),
+        );
+        window = window.killed(&mut app);
+        assert!(
+            window
+                .carried_json(CarriedKey::Window, typed::UNSENT_ASIDE)
+                .is_none()
+        );
+    }
 }

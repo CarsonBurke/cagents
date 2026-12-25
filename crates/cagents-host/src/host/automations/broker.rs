@@ -345,6 +345,7 @@ impl Handle {
         revision: u64,
         request: Uuid,
         confirmed: bool,
+        shown_command: Option<u64>,
     ) -> Result<Firing, service::Error> {
         if !confirmed {
             return Err(
@@ -401,6 +402,7 @@ impl Handle {
             request,
             automation.next,
             confirmed,
+            shown_command,
             &routed.route,
             service::now()?,
         )?;
@@ -660,10 +662,12 @@ impl Handle {
         request: Uuid,
         next: Option<crate::automations::Occurrence>,
         confirmed: bool,
+        shown_command: Option<u64>,
         route: &AccountRoute,
         now: u64,
     ) -> Result<(Claimed, Option<PendingLaunch<'_>>), String> {
         self.claim_off_schedule(|registry| {
+            registry.require_shown_command(id, shown_command)?;
             registry.claim_automation_routed(
                 id,
                 revision,
@@ -1653,8 +1657,17 @@ impl Handle {
         // next prompt starts a new conversation. One of the steward queue is
         // closed too: its item says that it needs the person.
         let when = &detail.definition.when;
+        let unsent_interrupted = run.state == crate::agent_execution::State::Interrupted
+            && self
+                .0
+                .registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .run_interrupted_before_send(run.id)?;
         let replaces = match run.state {
-            crate::agent_execution::State::Interrupted => when.outlives_interruption(),
+            crate::agent_execution::State::Interrupted => {
+                when.outlives_interruption() || unsent_interrupted
+            }
             crate::agent_execution::State::Failed => {
                 when.answers_prompts() && detail.definition.session_mode == SessionMode::Reuse
             }
@@ -1788,6 +1801,17 @@ impl Handle {
                         .is_some_and(|finished| now >= finished && now - finished < 5_000) =>
             {
                 Ok(true)
+            }
+            Err(error) if unsent_interrupted && agent.session.is_none() => {
+                // Keep the schedule enabled while waiting for an unproved
+                // cut launch to settle (or a reboot to prove it ended);
+                // retry on the ordinary scheduler cadence without blocking.
+                tracing::debug!(
+                    run = %run.id,
+                    %error,
+                    "unstarted automation launch teardown not yet confirmed; retrying later"
+                );
+                Ok(false)
             }
             Err(error) => {
                 let news = registry.block_automation_release(

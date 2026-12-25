@@ -1005,6 +1005,32 @@ impl RemoteActor {
             .recv_timeout(ACKNOWLEDGEMENT_WAIT)
             .map_err(|_| Rejection::Unacknowledged(UNACKNOWLEDGED_INPUT.into()))?
     }
+    /// As [`Self::submit`], tagging the input with `name` via [`Self::once`]
+    /// so a `takes_once` helper refuses duplicate deliveries under the same
+    /// name as [`ALREADY_TAKEN`].
+    pub(in crate::chat::runtime) fn submit_once(
+        &self,
+        name: String,
+        run: Option<crate::model::RunId>,
+        command: Command,
+    ) -> Result<(), Rejection> {
+        if let Some(paged) = self.page_ended(&command) {
+            return paged.map_err(Rejection::Refused);
+        }
+        let payload = self
+            .input(run, command, false, false)
+            .map_err(Rejection::Refused)?;
+        let names = if name.is_empty() {
+            Vec::new()
+        } else {
+            vec![name]
+        };
+        let payload = self.once(names, payload);
+        let receiver = self.enqueue_payload(payload).map_err(Rejection::Refused)?;
+        receiver
+            .recv_timeout(ACKNOWLEDGEMENT_WAIT)
+            .map_err(|_| Rejection::Unacknowledged(UNACKNOWLEDGED_INPUT.into()))?
+    }
     /// Moves a closed conversation's window as its reader asks, among what its
     /// helper left here. `None` for any other command, and while there is a
     /// helper to ask.
@@ -1261,6 +1287,38 @@ impl RemoteActor {
             .map_err(|_| Rejection::Unacknowledged(UNACKNOWLEDGED_INPUT.into()))?
     }
 
+    /// As [`Self::deliver_mailbox`], tagging the input with `name` via
+    /// [`Self::once`] so a `takes_once` helper refuses duplicate deliveries
+    /// under the same name as [`ALREADY_TAKEN`].
+    pub(in crate::chat::runtime) fn deliver_mailbox_once(
+        &self,
+        name: String,
+        run: crate::model::RunId,
+        text: String,
+        evidence: crate::agent_execution::mailbox::FrameEvidence,
+    ) -> Result<(), Rejection> {
+        let names = if name.is_empty() {
+            Vec::new()
+        } else {
+            vec![name]
+        };
+        let payload = self.once(
+            names,
+            InputPayload::Mailbox {
+                run: Some(run),
+                text,
+                evidence,
+                steer: false,
+            },
+        );
+        let receiver = self
+            .enqueue_payload_within(payload, ACKNOWLEDGEMENT_WAIT)
+            .map_err(Rejection::Refused)?;
+        receiver
+            .recv_timeout(ACKNOWLEDGEMENT_WAIT)
+            .map_err(|_| Rejection::Unacknowledged(UNACKNOWLEDGED_INPUT.into()))?
+    }
+
     pub fn interrupt(
         &self,
         run: Option<crate::model::RunId>,
@@ -1278,6 +1336,12 @@ impl RemoteActor {
     /// [`stops_one_turn`](super::Resident::stops_one_turn).
     pub fn interrupt_turn(&self, generation: u64) -> Result<(), Rejection> {
         self.request_stop(InputPayload::InterruptTurn { generation })
+    }
+
+    /// Stops one task left running, for a helper that
+    /// [`stops_one_task`](super::Resident::stops_one_task).
+    pub fn stop_task(&self, item: String) -> Result<(), Rejection> {
+        self.request_stop(InputPayload::StopTask(item))
     }
 
     fn request_stop(&self, payload: InputPayload) -> Result<(), Rejection> {
@@ -1401,6 +1465,16 @@ impl RemoteActor {
         if snapshot.exited && !snapshot.provider_parked {
             let state = self.state();
             snapshot.provider_parked = state.completed && state.provider_parked;
+        }
+        if !snapshot.requests.is_empty() && snapshot.request_asked_at.is_empty() {
+            let state = self.state();
+            if !state.request_asked_at.is_empty() {
+                for request in &snapshot.requests {
+                    if let Some(&at) = state.request_asked_at.get(&request.id) {
+                        snapshot.request_asked_at.insert(request.id.clone(), at);
+                    }
+                }
+            }
         }
         if let Some(frames) = self.0.frames.get() {
             frames.recognize_snapshot(snapshot);

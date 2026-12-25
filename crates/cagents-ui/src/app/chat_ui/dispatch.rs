@@ -1140,6 +1140,9 @@ impl Cagents {
             Action::CancelQueued(target) => return self.cancel_queued(target),
             Action::RetryRefusedView(target) => return self.retry_refused_view_send(target),
             Action::Switch(card) => return self.handle_chat_switch(card),
+            Action::CodexEnded(card, terminal, result) => {
+                return self.codex_ended_for_chat(card, terminal, result);
+            }
             Action::RetainedCopyCommitted(card, result) => {
                 if let Err(error) = result {
                     self.status = Some(TransientNotice::failure(
@@ -3012,6 +3015,20 @@ impl Cagents {
                 }
                 return self.chat_send(target, command, false);
             }
+            Action::StopTask(target, item) => {
+                if self.pressed_again(target) {
+                    return Task::none();
+                }
+                return self.stop_left_running(target, item);
+            }
+            Action::TaskStopFinished(target, item, at, outcome) => {
+                self.note_task_stop(target, &item, at, Some(outcome));
+            }
+            Action::TaskStopOverdue(target, item, at) => {
+                self.note_task_stop(target, &item, at, None);
+            }
+            // The transcript is drawn again with what was learnt.
+            Action::TaskStopsKnown(_) => {}
             Action::StopScheduled(target, stop) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
@@ -3369,6 +3386,17 @@ impl Cagents {
                         if let Some(id) = &pending.recall {
                             runtime.recall_failed(id, &error);
                         }
+                        None
+                    }
+                    // Held for the next turn, they met one that began by
+                    // itself. They stay held, for when that one has ended.
+                    (Err(error), None)
+                        if !pending.followups.is_empty()
+                            && error == chat::failure::delivery::TURN_BEGAN =>
+                    {
+                        runtime.commands.expect_turn(&pending);
+                        resave = true;
+                        let _ = runtime.present();
                         None
                     }
                     (Err(error), None)

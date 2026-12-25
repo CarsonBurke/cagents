@@ -379,6 +379,28 @@ fn a_goal_command_that_waited_out_the_turn_never_reaches_the_model() {
     assert_eq!(methods(&run), ["turn/start"]);
 }
 
+/// The goal's next turn began before the message arrived, in a Codex that
+/// keeps no queue for it.
+#[test]
+fn a_message_that_meets_the_goals_turn_is_refused_in_plain_words() {
+    let mut codex = adapter();
+    let mut snapshot = chat::Snapshot::default();
+    shown(
+        &mut codex,
+        &mut snapshot,
+        turn("turn/started", "turn-1", "inProgress"),
+    );
+    let refused = codex.command(Command::Prompt {
+        text: "Also check the logs".into(),
+        attachments: Vec::new(),
+        mode: PromptMode::Send,
+    });
+    assert_eq!(
+        refused.map(|step| step.writes),
+        Err(chat::failure::delivery::TURN_BEGAN.into())
+    );
+}
+
 /// `/goal` typed between two of the goal's turns starts none, so its answer
 /// ends the wait for one that the actor shows.
 #[test]
@@ -472,6 +494,100 @@ fn reopening_tells_an_unfinished_goal_once_and_a_finished_one_not_at_all() {
         updated("Fix the build", "complete"),
     );
     assert!(rows(&finished).is_empty());
+}
+
+/// Codex keeps goals for each account apart. A chat that moved without its
+/// goal says so once, whether Codex tells of its goal here before or after.
+#[test]
+fn a_goal_left_with_another_account_is_told_once() {
+    const LEFT: &str = "The goal stayed with the account this chat was on before. \
+        Send it again after /goal to set it here: Fix the build";
+    let cleared = || {
+        json!({"method":"thread/goal/cleared",
+            "params":{"threadId":"thread-exact"}})
+    };
+    let left = |codex: &mut Codex, snapshot: &mut chat::Snapshot| {
+        let step = codex.goal_stayed_behind("Fix the build".into());
+        crate::chat::runtime::project_events_for_test(snapshot, step.events);
+    };
+    for told_first in [false, true] {
+        let (mut codex, mut snapshot) = (adapter(), chat::Snapshot::default());
+        if told_first {
+            shown(&mut codex, &mut snapshot, cleared());
+        }
+        left(&mut codex, &mut snapshot);
+        if !told_first {
+            assert!(rows(&snapshot).is_empty(), "Codex has yet to say");
+            shown(&mut codex, &mut snapshot, cleared());
+        }
+        shown(&mut codex, &mut snapshot, cleared());
+        left(&mut codex, &mut snapshot);
+        assert_eq!(rows(&snapshot), [(Role::System, LEFT)]);
+    }
+
+    // An earlier one, done on this account, isn't it.
+    let (mut codex, mut snapshot) = (adapter(), chat::Snapshot::default());
+    left(&mut codex, &mut snapshot);
+    shown(
+        &mut codex,
+        &mut snapshot,
+        updated("Check the logs", "complete"),
+    );
+    assert_eq!(rows(&snapshot), [(Role::System, LEFT)]);
+
+    // Back on the account that has it, or opened without a move.
+    let (mut codex, mut snapshot) = (adapter(), chat::Snapshot::default());
+    left(&mut codex, &mut snapshot);
+    shown(
+        &mut codex,
+        &mut snapshot,
+        updated("Fix the build", "paused"),
+    );
+    shown(&mut codex, &mut snapshot, cleared());
+    assert_eq!(
+        rows(&snapshot),
+        [
+            (
+                Role::System,
+                "Goal paused: Fix the build. Send /goal resume to go on with it."
+            ),
+            (Role::System, "Goal cleared.")
+        ]
+    );
+    let mut reopened = chat::Snapshot::default();
+    shown(&mut adapter(), &mut reopened, cleared());
+    assert!(rows(&reopened).is_empty());
+}
+
+#[test]
+fn only_a_goal_neither_done_nor_cleared_is_left_unfinished() {
+    let mut codex = adapter();
+    let mut snapshot = chat::Snapshot::default();
+    assert_eq!(codex.stopped_continuity().unfinished_goal(), None);
+    for (status, unfinished) in [
+        ("active", true),
+        ("paused", true),
+        ("usageLimited", true),
+        ("complete", false),
+    ] {
+        shown(&mut codex, &mut snapshot, updated("Fix the build", status));
+        assert_eq!(
+            codex.stopped_continuity().unfinished_goal().as_deref(),
+            unfinished.then_some("Fix the build"),
+            "{status}"
+        );
+    }
+    shown(
+        &mut codex,
+        &mut snapshot,
+        updated("Fix the build", "active"),
+    );
+    shown(
+        &mut codex,
+        &mut snapshot,
+        json!({"method":"thread/goal/cleared","params":{"threadId":"thread-exact"}}),
+    );
+    assert_eq!(codex.stopped_continuity().unfinished_goal(), None);
 }
 
 /// Codex starts an active goal's next turn whatever ended the last one, so an
@@ -734,6 +850,7 @@ fn a_stop_reaches_the_turn_a_goal_had_just_begun() {
     let shown = codex.receive(works("two")).unwrap();
     assert_eq!(methods(&shown), ["turn/interrupt"]);
     assert_eq!(shown.writes[0]["params"]["turnId"], "two");
+    assert!(!codex.interrupted_turn_ended(), "a close waits for it");
 }
 
 /// Codex asks for something during turn "one" of `thread`, and the reader
@@ -1808,4 +1925,84 @@ fn a_pick_while_the_goals_model_is_set_replaces_it() {
     slash(&mut codex, "/goal resume").unwrap();
     codex.interrupt_by_reader().unwrap();
     assert!(pick(&mut codex, "last-model").writes.is_empty());
+}
+
+#[test]
+fn a_closes_interrupt_is_over_when_its_own_turn_ends() {
+    let mut codex = adapter();
+    for frame in [
+        updated("Fix the build", "active"),
+        turn("turn/started", "one", "inProgress"),
+    ] {
+        codex.receive(frame).unwrap();
+    }
+    assert!(!codex.interrupted_turn_ended());
+    codex.command(Command::Interrupt).unwrap();
+    assert!(!codex.interrupted_turn_ended());
+    for frame in [
+        turn("turn/completed", "one", "interrupted"),
+        turn("turn/started", "two", "inProgress"),
+    ] {
+        codex.receive(frame).unwrap();
+        assert!(codex.interrupted_turn_ended());
+    }
+    assert!(codex.activity.is_busy());
+    // Another interrupt is for the turn that runs now.
+    codex.command(Command::Interrupt).unwrap();
+    assert!(!codex.interrupted_turn_ended());
+}
+
+/// A close waits for the goal's next turn only once the stop interrupts it.
+#[test]
+fn a_goals_next_turn_holds_a_close_once_it_is_interrupted() {
+    let mut codex = adapter();
+    for frame in [
+        updated("Fix the build", "active"),
+        turn("turn/started", "one", "inProgress"),
+    ] {
+        codex.receive(frame).unwrap();
+    }
+    let stop = codex.interrupt_by_reader().unwrap();
+    for frame in [
+        turn("turn/completed", "one", "interrupted"),
+        turn("turn/started", "two", "inProgress"),
+        json!({"id":stop.writes[0]["id"],
+            "result":{"goal":goal_of("Fix the build", "paused")}}),
+    ] {
+        codex.receive(frame).unwrap();
+        assert!(codex.interrupted_turn_ended());
+    }
+    let shown = codex.receive(works("two")).unwrap();
+    assert_eq!(methods(&shown), ["turn/interrupt"]);
+    assert!(!codex.interrupted_turn_ended());
+    codex
+        .receive(turn("turn/completed", "two", "interrupted"))
+        .unwrap();
+    assert!(codex.interrupted_turn_ended());
+}
+
+#[test]
+fn a_goals_next_turn_is_due_for_a_moment_after_the_last() {
+    let mut codex = adapter();
+    codex.receive(updated("Fix the build", "active")).unwrap();
+    assert!(codex.next_turn_due(), "the goal was just set");
+    codex
+        .receive(turn("turn/started", "one", "inProgress"))
+        .unwrap();
+    assert!(!codex.next_turn_due(), "it is under way");
+    codex
+        .receive(turn("turn/completed", "one", "completed"))
+        .unwrap();
+    assert!(codex.next_turn_due());
+    // What Codex counts meanwhile makes the wait no longer.
+    let ended = codex.goals.next_turn_from;
+    codex.receive(updated("Fix the build", "active")).unwrap();
+    assert_eq!(codex.goals.next_turn_from, ended);
+    codex.goals.next_turn_from = Instant::now().checked_sub(NEXT_TURN_WAIT);
+    assert!(!codex.next_turn_due(), "Codex never went on");
+
+    for status in ["paused", "usageLimited", "complete"] {
+        codex.receive(updated("Fix the build", status)).unwrap();
+        assert!(!codex.next_turn_due(), "{status}");
+    }
 }

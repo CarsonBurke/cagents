@@ -414,12 +414,27 @@ fn daemon_hint_start(message: &str) -> Option<usize> {
         return Some(start);
     }
 
-    if let Some((reason, tail)) = message.rsplit_once("`cagents agent close ")
-        && let Some(agent) = tail.strip_suffix("`, then start another")
-        && agent.parse::<cagents::model::AgentId>().is_ok()
-        && reason.ends_with(". Whoever started this agent can instead run ")
-    {
-        return Some(reason.len());
+    if let Some((reason, tail)) = message.rsplit_once("`cagents agent close ") {
+        if let Some(agent) = tail.strip_suffix("`, then start another")
+            && agent.parse::<cagents::model::AgentId>().is_ok()
+            && reason.ends_with(". Whoever started this agent can instead run ")
+        {
+            return Some(reason.len());
+        }
+        if let Some(agent) = tail
+            .strip_suffix("`, then try again.")
+            .filter(|_| reason.ends_with(". Close it with "))
+            .or_else(|| {
+                tail.strip_suffix(
+                    "`, and ask the owners of the other running work before trying again.",
+                )
+                .filter(|_| reason.ends_with(". Close your agent with "))
+            })
+            && agent.len() == 8
+            && agent.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Some(reason.len());
+        }
     }
 
     let (reason, tail) = message.rsplit_once("`cagents resume ")?;
@@ -536,6 +551,24 @@ pub(super) fn relative_time(at_ms: u64, now_ms: u64) -> String {
         format!("in {amount} {unit}")
     } else {
         format!("{amount} {unit} ago")
+    }
+}
+
+/// How long has passed since `since_ms` as of `now_ms`, for wait durations
+/// such as `(waiting 12 min)`. Clock skew where `since_ms > now_ms` reads as
+/// `<1 min`.
+pub(crate) fn elapsed(since_ms: u64, now_ms: u64) -> String {
+    let seconds = now_ms.saturating_sub(since_ms) / 1000;
+    if seconds < 60 {
+        "<1 min".into()
+    } else if seconds < 3600 {
+        format!("{} min", seconds / 60)
+    } else if seconds < 86400 {
+        format!("{} hr", seconds / 3600)
+    } else if seconds < 172800 {
+        "1 day".into()
+    } else {
+        format!("{} days", seconds / 86400)
     }
 }
 
@@ -698,6 +731,18 @@ mod tests {
     }
 
     #[test]
+    fn cli_elapsed_formats_wait_durations_and_handles_clock_skew() {
+        assert_eq!(elapsed(120_000, 120_000), "<1 min");
+        assert_eq!(elapsed(180_000, 120_000), "<1 min");
+        assert_eq!(elapsed(61_000, 120_000), "<1 min");
+        assert_eq!(elapsed(60_000, 120_000), "1 min");
+        assert_eq!(elapsed(0, 5 * 60_000), "5 min");
+        assert_eq!(elapsed(0, 2 * 3_600_000), "2 hr");
+        assert_eq!(elapsed(0, 86_400_000), "1 day");
+        assert_eq!(elapsed(0, 3 * 86_400_000), "3 days");
+    }
+
+    #[test]
     fn cli_sizes_use_binary_units() {
         assert_eq!(size(0), "0 B");
         assert_eq!(size(1023), "1023 B");
@@ -819,6 +864,20 @@ mod tests {
 
     #[test]
     fn hints_are_runnable_commands_in_one_line() {
+        let worktree_refusal = "A chat is running in this worktree (7584e428, metrics). \
+             Close it with `cagents agent close 99998888`, then try again.";
+        assert_eq!(
+            qualify_daemon_hint(worktree_refusal, || device_program("fw16")),
+            "A chat is running in this worktree (7584e428, metrics). \
+             Close it with `cagents --device fw16 agent close 99998888`, then try again."
+        );
+        let mixed_refusal = "A chat is running in this worktree (7584e428, metrics; a1b2c3d4). \
+             Close your agent with `cagents agent close 99998888`, and ask the owners of the other running work before trying again.";
+        assert_eq!(
+            qualify_daemon_hint(mixed_refusal, || device_program("fw16")),
+            "A chat is running in this worktree (7584e428, metrics; a1b2c3d4). \
+             Close your agent with `cagents --device fw16 agent close 99998888`, and ask the owners of the other running work before trying again."
+        );
         assert_eq!(hint::<&str>(&[]), "");
         assert_eq!(
             hint(&[

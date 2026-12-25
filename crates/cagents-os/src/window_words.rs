@@ -320,6 +320,38 @@ impl Listener {
         }
     }
 
+    /// Like [`Self::hear`], but stops without reading more bytes from the
+    /// socket once `stop` becomes readable or closed, returning
+    /// [`Heard::Nothing`] after any already-buffered words are drained.
+    pub fn hear_until_stopped(&mut self, stop: BorrowedFd<'_>, deadline: Option<Instant>) -> Heard {
+        loop {
+            if let Some((word, descriptors)) = self.next_word() {
+                return Heard::Word(word, descriptors);
+            }
+            if self.ended {
+                return Heard::End;
+            }
+            match crate::descriptor::wait_for_activity_or_stop(
+                self.socket.as_fd(),
+                libc::POLLIN,
+                stop,
+                deadline,
+            ) {
+                Ok(crate::descriptor::WaitActivity::Ready) => {
+                    let _ = self.read();
+                }
+                Ok(
+                    crate::descriptor::WaitActivity::Timeout
+                    | crate::descriptor::WaitActivity::Stopped,
+                ) => return Heard::Nothing,
+                Err(error) => {
+                    tracing::warn!(%error, "could not wait for a window's words");
+                    self.ended = true;
+                }
+            }
+        }
+    }
+
     /// The next whole word that has arrived.
     fn next_word(&mut self) -> Option<(Word, Vec<OwnedFd>)> {
         while let Some(more) = self.unread[self.searched..]
@@ -918,5 +950,48 @@ mod tests {
         assert_eq!(heard(&mut listener).0, Word::Show);
         assert!(matches!(listener.hear(soon()), Heard::End));
         assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn hear_until_stopped_leaves_unread_socket_bytes_for_another_reader() {
+        let (host_end, guest_end) = pair().unwrap();
+        let watcher_end = host_end.try_clone().unwrap();
+        let (stop_read, stop_write) = crate::descriptor::pipe(true).unwrap();
+        let (guest, _) = on(guest_end).unwrap();
+        let (_, mut listener) = on(host_end).unwrap();
+        let (_, mut watcher) = on(watcher_end).unwrap();
+
+        // Once `stop_write` is closed, `hear_until_stopped` must not consume
+        // bytes waiting in the kernel socket, leaving them intact for `watcher`.
+        drop(stop_write);
+        guest.say(Word::Show).unwrap();
+        assert!(matches!(
+            listener.hear_until_stopped(stop_read.as_fd(), None),
+            Heard::Nothing
+        ));
+        assert_eq!(heard(&mut watcher).0, Word::Show);
+
+        // Words already buffered in memory before stopping are still drained.
+        let (host_end, guest_end) = pair().unwrap();
+        let (stop_read, stop_write) = crate::descriptor::pipe(true).unwrap();
+        let (guest, _) = on(guest_end).unwrap();
+        let (_, mut listener) = on(host_end).unwrap();
+        guest.say(Word::Ready).unwrap();
+        guest.say(Word::Show).unwrap();
+        // Wait for both lines to arrive in the socket before the first read.
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(matches!(
+            listener.hear_until_stopped(stop_read.as_fd(), soon()),
+            Heard::Word(Word::Ready, _)
+        ));
+        drop(stop_write);
+        assert!(matches!(
+            listener.hear_until_stopped(stop_read.as_fd(), None),
+            Heard::Word(Word::Show, _)
+        ));
+        assert!(matches!(
+            listener.hear_until_stopped(stop_read.as_fd(), None),
+            Heard::Nothing
+        ));
     }
 }
