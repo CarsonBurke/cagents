@@ -350,7 +350,10 @@ work and one that needs an answer. Every agent has a worktree of its own: one
 in a project's main checkout would put a card named `main` on the board.
 
 Run `prepare` on the day you take the pictures. The seeded chats date from it,
-while `live` dates the board's cards from the moment it runs.
+while `live` dates the board's cards from the moment it runs. `prepare` and
+`hero-prepare` also write the settings the pictures use: the dark theme, usage
+meters that show what each account has left, and context meters that show what
+a chat has used.
 
 ```sh
 export CAGENTS_EVIDENCE_TASK=~/.local/state/cev/website
@@ -1322,7 +1325,8 @@ app-server items such as `commandExecution` and `fileChange`, and give the
 reply. An optional `"threadId"` UUID keeps the conversation's ID across
 captures, `"running"` holds the turn working mid-task, and `"tokenUsage"`
 publishes its context counts. Without the file the thread is named `Offline
-tool rows`; the sidebar's row is the `Open channel NAME` target that
+tool rows`. A thread that `home/.codex/session_index.jsonl` names, as a seeded
+workspace's are, keeps that name either way. The sidebar's row is the `Open channel NAME` target that
 `evidence drive click` takes, not screen text. For example, to capture a sent
 prompt with a file attached:
 

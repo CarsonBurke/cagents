@@ -136,7 +136,7 @@ WEBSITE = {
     "web-dashboard": Project(
         owner="northwind-ui",
         worktrees={
-            "feat-chart-dark-mode": Worktree("Read the header's colors from theme tokens", 5 * HOUR),
+            "feat-chart-dark-mode": Worktree("Add dark mode to the dashboard's header", 5 * HOUR),
             "feat-saved-filters": Worktree("Save a table's filters as a view", 2 * DAY, dirty=True,
                                            pull_request=PullRequest(203, draft=True)),
             "fix-table-columns": Worktree("Remember the table's column widths", 10 * DAY),

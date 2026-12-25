@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import tomllib
 import unittest
 from collections import Counter
 from pathlib import Path
@@ -556,8 +557,8 @@ class Scenes(unittest.TestCase):
         worktree), read from the script."""
         script = (REPOSITORY / "tests/fixtures/website-scene.sh").read_text()
         live = script[script.index("\nlive)"):script.index("\nhero-prepare)")]
-        found = re.findall(r"open_channel (\S+) '([^']+)' ([^\s)]+)", live)
-        self.assertEqual(len(found), live.count("$(open_channel "))
+        found = re.findall(r"^ +\w+=\$\(open_channel (\S+) '([^']+)' (\S+)\)$", live, re.M)
+        self.assertEqual(len(found), live.count("open_channel "))
         return found
 
     def test_the_longest_title_is_the_apps(self):
@@ -655,6 +656,133 @@ class Scenes(unittest.TestCase):
                         self.assertEqual((pull["headRefOid"], pull["headRefName"], pull["number"]),
                                          (head, branch, planned.pull_request.number))
             self.assertEqual(seeds, {})
+
+
+SCENE_TOOL = """\
+#!/usr/bin/python3
+import json, os, sys
+state = os.environ["SCENE_STATE"]
+calls = json.load(open(state)) if os.path.exists(state) else []
+argv = sys.argv[1:]
+calls.append(argv)
+json.dump(calls, open(state, "w"))
+argv = [word for word in argv if word not in ("cli", "--json")]
+command = " ".join(argv[:2])
+tries = sum(1 for call in calls if [word for word in call if word not in ("cli", "--json")] == argv)
+if command == "channel list":
+    made = [call[call.index("--title") + 1] for call in calls if "spawn" in call and "--title" in call]
+    print(json.dumps({"data": {"channels": [{"id": "made-" + title, "title": title} for title in made
+                                            if title == os.environ.get("SCENE_MADE")]}}))
+    sys.exit()
+if command == os.environ["SCENE_REFUSES"] and tries <= int(os.environ.get("SCENE_TIMES", "1")):
+    print("a line that is not JSON", file=sys.stderr)
+    print(json.dumps({"ok": False, "error": {"kind": "protocol", "message": "database is locked", "details": {
+        "code": os.environ["SCENE_CODE"], "retryable": os.environ["SCENE_CODE"] == "store_busy",
+        "message": "database is locked"}}}), file=sys.stderr)
+    sys.exit(1)
+number = os.environ.get("SCENE_ID", str(len(calls)))
+if command == "account link":
+    home = argv[-1].replace("~", os.environ["CAGENTS_EVIDENCE_TASK"] + "/fixture/home", 1)
+    with open(os.environ["CAGENTS_EVIDENCE_TASK"] + "/fixture/config/cagents-development/accounts.toml", "a") as file:
+        file.write(f'[[account]]\\nlinked_home = "{home}"\\n')
+print(json.dumps({"account link": {"data": {"account": "claude/" + str(len(calls))}},
+                  "account list": {"data": {"accounts": [{"id": "claude/work"}]}},
+                  "channel spawn": {"data": {"channel": {"id": number}}},
+                  "agent spawn": {"data": {"agent": {"id": number}}}}.get(command, {})))
+"""
+
+
+class SceneSteps(unittest.TestCase):
+    """website-scene.sh, with native-evidence replaced by a tool that records
+    what it is asked and refuses as the app does."""
+
+    def setUp(self):
+        self.task = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="fixture-scene-", dir="/var/tmp")))
+        self.fixture = self.task / "fixture"
+        run("generate", "--profile", "website", "--seed", "4", "--root", str(self.fixture))
+        self.tool = self.task / "tool"
+        self.tool.write_text(SCENE_TOOL)
+        self.tool.chmod(0o700)
+        # `prepare` or the app makes it.
+        (self.fixture / "config/cagents-development").mkdir(parents=True)
+        # Waiting between tries is the script's; this only shortens it.
+        (self.task / "bin").mkdir()
+        (self.task / "bin/sleep").symlink_to("/usr/bin/true")
+
+    def step(self, step, refuses="", code="store_busy", **extra):
+        state = self.task / "calls.json"
+        state.unlink(missing_ok=True)
+        result = subprocess.run(
+            ["bash", str(REPOSITORY / "tests/fixtures/website-scene.sh"), step], capture_output=True, text=True,
+            env={**os.environ, "PATH": f"{self.task / 'bin'}:{os.environ['PATH']}",
+                 "CAGENTS_EVIDENCE_TASK": str(self.task), "CAGENTS_EVIDENCE_TOOL": str(self.tool),
+                 "SCENE_STATE": str(state), "SCENE_REFUSES": refuses, "SCENE_CODE": code, **extra})
+        return result, json.loads(state.read_text())
+
+    def spawned(self, calls, kind):
+        return [call for call in calls if call[2:4] == [kind, "spawn"]]
+
+    def test_live_asks_again_while_the_store_is_busy(self):
+        for refuses in ("account link", "channel spawn", "agent spawn"):
+            with self.subTest(refuses=refuses):
+                result, calls = self.step("live", refuses)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                asked = [call for call in calls if call[2:4] == refuses.split()]
+                self.assertEqual(asked[::2], asked[1::2], "each is asked for again, unchanged")
+                agents = self.spawned(calls, "agent")
+                keys = {call[call.index("--idempotency-key") + 1] for call in agents}
+                self.assertEqual(len(keys), 6)
+                self.assertTrue(all(call[call.index("--channel") + 1] for call in agents))
+
+    def test_a_channel_made_before_the_refusal_is_not_made_twice(self):
+        result, calls = self.step("live", "channel spawn", SCENE_MADE="Render invoices as PDF")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        titles = Counter(call[call.index("--title") + 1] for call in self.spawned(calls, "channel"))
+        self.assertEqual(titles["Render invoices as PDF"], 1)
+        last = self.spawned(calls, "agent")[-1]
+        self.assertEqual(last[last.index("--channel") + 1], "made-Render invoices as PDF")
+
+    def test_live_stops_at_a_channel_it_cannot_make(self):
+        for case, code, environment, tries in (("refused for good", "invalid_request", {"SCENE_TIMES": "99"}, 1),
+                                               ("busy throughout", "store_busy", {"SCENE_TIMES": "99"}, 30)):
+            with self.subTest(case=case):
+                result, calls = self.step("live", "channel spawn", code, **environment)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("database is locked", result.stderr)
+                self.assertEqual(len(self.spawned(calls, "channel")), tries)
+                self.assertEqual(self.spawned(calls, "agent"), [])
+
+    def test_steps_stop_at_an_empty_id(self):
+        for step in ("live", "hero"):
+            with self.subTest(step=step):
+                result, calls = self.step(step, SCENE_ID="")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("a reply had no ID", result.stderr)
+                self.assertEqual(len(self.spawned(calls, "channel")), 1)
+                self.assertEqual(self.spawned(calls, "agent"), [])
+
+    def test_hero_starts_its_nine_agents(self):
+        result, calls = self.step("hero", "agent spawn")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        agents = self.spawned(calls, "agent")
+        self.assertEqual(agents[::2], agents[1::2])
+        self.assertEqual(len(agents), 18)
+
+    def test_preparing_writes_the_settings_the_pictures_use(self):
+        known = (REPOSITORY / "src/settings.rs").read_text()
+        for step in ("prepare", "hero-prepare"):
+            with self.subTest(step=step):
+                settings = self.fixture / "config/cagents-development/settings.toml"
+                settings.unlink(missing_ok=True)
+                result, calls = self.step(step)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                written = tomllib.loads(settings.read_text())
+                self.assertEqual(written, {"schema_version": 3, "app_theme": "dark", "account_usage_display": "left",
+                                           "context_usage_display": "used"})
+                self.assertIn(f"SETTINGS_SCHEMA_VERSION: u32 = {written.pop('schema_version')};", known)
+                for name in written:
+                    self.assertIn(f"pub {name}: ", known)
+                self.assertEqual(calls[-1], ["save-seed"])
 
 
 STUB = """\
