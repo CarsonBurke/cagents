@@ -169,6 +169,7 @@ impl UniformRows {
                 rows,
                 self.gap,
                 self.column_padding(),
+                iced::Length::Fill,
                 None,
                 None,
             );
