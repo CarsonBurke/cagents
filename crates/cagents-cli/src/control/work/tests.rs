@@ -1478,6 +1478,7 @@ fn many_snapshots_list_in_a_bounded_page() {
         snapshots.clone(),
         None,
         "cagents work snapshots --project notes",
+        super::super::budget::LINE_WIDTH,
         1_800_000_000_000,
     );
     let lines: Vec<&str> = output.human.lines().collect();
@@ -1498,7 +1499,13 @@ fn many_snapshots_list_in_a_bounded_page() {
     assert_eq!(output.data["snapshots"][59]["refname"], "stash@{59}");
     assert!(output.data.get("omitted").is_none());
 
-    let output = snapshots_output(snapshots, Some(5), "cagents work snapshots", 0);
+    let output = snapshots_output(
+        snapshots,
+        Some(5),
+        "cagents work snapshots",
+        super::super::budget::LINE_WIDTH,
+        0,
+    );
     assert_eq!(output.data["snapshots"].as_array().unwrap().len(), 5);
     assert_eq!(output.data["snapshots"][0]["refname"], "stash@{0}");
     assert_eq!(output.data["omitted"], 55);

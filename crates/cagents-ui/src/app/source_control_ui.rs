@@ -58,16 +58,20 @@ impl InspectorSources {
         Some((entry.model, needs_reload))
     }
 
-    pub(super) fn store_demoted(&mut self, key: ActiveWorktreeKey, mut model: SourceControlModel) {
-        // The panel's next binding refuses the page this one waits for.
-        model.abandon_history_page();
+    pub(super) fn store_demoted(
+        &mut self,
+        key: ActiveWorktreeKey,
+        model: SourceControlModel,
+        had_inflight: bool,
+    ) {
         if let Some(existing) = self.entries.remove(&key)
             && let Some(cancel) = existing.cancel
         {
             cancel.cancel();
         }
-        let dirty =
-            matches!(model.data_state, sidebar::SidebarDataState::Loading) || model.is_reloading();
+        let dirty = had_inflight
+            || matches!(model.data_state, sidebar::SidebarDataState::Loading)
+            || model.is_reloading();
         self.entries.insert(
             key,
             SecondarySource {
@@ -183,7 +187,13 @@ impl Cagents {
                 };
                 // The rows stand as built. The worktree row and the branch
                 // comparison are kept current exactly as a rebuild would.
-                self.apply_worktree_status(&key, &snapshot.status);
+                self.apply_worktree_snapshot(&key, &snapshot);
+                if let Some(source) = self.sidebar_model.source_control.as_ref() {
+                    self.sidebar_state.settle_changes_tab(source);
+                    self.sidebar_state.settle_pull_choice(source);
+                    self.sidebar_state.retain_picked_changes(source);
+                    self.sidebar_state.adopt_operation_message(source);
+                }
                 let branch = self.refresh_branch_changes(&snapshot);
                 self.leave_empty_branch();
                 let amended = self.load_amended_message(&key);
@@ -195,8 +205,8 @@ impl Cagents {
             }
             Err(error) => {
                 crate::ui_trace::forget("changes shown");
-                self.replace_source_control(SourceControlModel::failed(key, error));
-                self.cancel_branch_changes();
+                self.replace_source_control(SourceControlModel::failed(key.clone(), error));
+                self.cancel_branch_changes_for(&key);
                 // A device that could not be read once is tried again later.
                 return ControlFlow::Continue(if crate::device::is_remote() {
                     self.schedule_device_source_read()
@@ -208,7 +218,7 @@ impl Cagents {
         let Some(snapshot) = model.source_snapshot().cloned() else {
             return ControlFlow::Break(Task::none());
         };
-        self.apply_worktree_status(&key, &snapshot.status);
+        self.apply_worktree_snapshot(&key, &snapshot);
         self.replace_source_control(model);
         crate::ui_trace::arrived("changes shown");
         // A worktree's first read decides which Git view it opens on.
@@ -368,6 +378,25 @@ impl Cagents {
                 .delay(self.refresh_ui.watching())
         };
         self.refresh_ui.source_reload.expedite(now + delay);
+    }
+
+    /// Shows a snapshot's status and preferred remote on the sidebar rows it
+    /// read.
+    fn apply_worktree_snapshot(&mut self, key: &ActiveWorktreeKey, snapshot: &RepositorySnapshot) {
+        self.apply_worktree_status(key, &snapshot.status);
+        let default_remote =
+            crate::repository::preferred_remote(&snapshot.remotes).map(str::to_owned);
+        if let Some(project) = self
+            .sidebar_model
+            .projects
+            .iter_mut()
+            .find(|project| project.id == key.project_id)
+        {
+            project.default_remote.clone_from(&default_remote);
+        }
+        self.refresh_ui
+            .git
+            .note_default_remote(key.project_id, default_remote);
     }
 
     /// Shows a read's status on the sidebar row of the worktree it read.
@@ -746,7 +775,24 @@ impl Cagents {
                 tasks.push(self.secondary_source_snapshot_task(key));
             }
         }
+        self.retain_active_source_requests();
         Task::batch(tasks)
+    }
+
+    /// Drops in-flight branch, commit, and history-page tracking for
+    /// worktrees that are no longer shown by either the primary panel or any
+    /// open secondary inspector.
+    fn retain_active_source_requests(&mut self) {
+        let mut active: HashSet<ActiveWorktreeKey> =
+            self.inspector_sources.entries.keys().cloned().collect();
+        if let Some(primary) = self.sidebar_state.active_worktree() {
+            active.insert(primary.clone());
+        }
+        if let Some(bound) = self.sidebar_model.source_control.as_ref() {
+            active.insert(bound.key.clone());
+        }
+        self.branch_ui.retain_only(&active);
+        self.history_ui.retain_only(&active);
     }
 
     pub(super) fn reload_secondary_source_control(
@@ -789,18 +835,19 @@ impl Cagents {
         }
         entry.cancel = None;
         let dirty_during_read = entry.dirty;
-        let status = match result {
+        let failed = result.is_err();
+        let snapshot = match result {
             Ok(SourceControlRead::Changed(model)) => {
                 let mut next = *model;
                 entry.model.carry_mutation_into(&mut next);
-                let status = next.source_snapshot().map(|s| s.status.clone());
+                let snapshot = next.source_snapshot().cloned();
                 entry.model = next;
-                status
+                snapshot
             }
             Ok(SourceControlRead::Unchanged { digest }) => {
                 entry.model.set_reloading(false);
                 entry.model.set_source_digest(digest);
-                entry.model.source_snapshot().map(|s| s.status.clone())
+                entry.model.source_snapshot().cloned()
             }
             Err(error) => {
                 let mut next = SourceControlModel::failed(key.clone(), error);
@@ -811,16 +858,22 @@ impl Cagents {
         };
         self.sidebar_state.retain_picked_changes(&entry.model);
         self.sidebar_state.adopt_operation_message(&entry.model);
-        if let Some(status) = status {
-            self.apply_worktree_status(&key, &status);
-        }
+        let branch = if let Some(snapshot) = snapshot {
+            self.apply_worktree_snapshot(&key, &snapshot);
+            self.refresh_branch_changes_for(&key, &snapshot)
+        } else if failed {
+            self.cancel_branch_changes_for(&key);
+            Task::none()
+        } else {
+            Task::none()
+        };
         let amended = self.load_amended_message(&key);
         let follow_up = if dirty_during_read {
             self.secondary_source_snapshot_task(key)
         } else {
             self.load_pending_history()
         };
-        ControlFlow::Continue(Task::batch([amended, follow_up]))
+        ControlFlow::Continue(Task::batch([branch, amended, follow_up]))
     }
 
     pub(super) fn secondary_directory_files_loaded(
@@ -1387,7 +1440,7 @@ mod tests {
         let (request, read) = reload_reply(app.reload_source_control(&key), &key).await;
         assert_eq!(changed_rows(&read), 1);
         drop(app.source_control_loaded(key.clone(), request, Ok(read)));
-        app.cancel_branch_changes();
+        app.cancel_branch_changes_for(&key);
 
         let model = app.sidebar_model.source_control.as_mut().unwrap();
         // Without a kept digest, the worker has to compare the actual read
@@ -1879,24 +1932,36 @@ mod tests {
 
         // Demoting a still-loading primary must mark the secondary entry dirty so
         // `sync_inspector_sources` restarts a read rather than leaving it stuck.
-        sources.store_demoted(key_a.clone(), SourceControlModel::loading(key_a.clone()));
+        sources.store_demoted(
+            key_a.clone(),
+            SourceControlModel::loading(key_a.clone()),
+            false,
+        );
+        assert!(sources.entries[&key_a].dirty);
+
+        // Demoting a ready primary whose background snapshot read was in flight
+        // must also mark the secondary entry dirty so the read is retried.
+        let mut ready_a = SourceControlModel::ready(key_a.clone(), &snapshot());
+        ready_a.set_reloading(false);
+        sources.store_demoted(key_a.clone(), ready_a, true);
         assert!(sources.entries[&key_a].dirty);
 
         // Promoting a ready secondary entry that had a dirty flag or in-flight read
         // must tell `rebind_source_control` that a reload is required.
         let mut ready = SourceControlModel::ready(key_b.clone(), &snapshot());
         ready.set_reloading(false);
-        sources.store_demoted(key_b.clone(), ready);
+        sources.store_demoted(key_b.clone(), ready, false);
         assert!(!sources.entries[&key_b].dirty);
         sources.entries.get_mut(&key_b).unwrap().dirty = true;
         let (_, needs_reload) = sources.take_model(&key_b).expect("promoted");
         assert!(needs_reload);
     }
 
-    /// The page a demoted model waits for is refused when it arrives, so the
-    /// inspector still showing it has to be free to ask again.
+    /// Demoting a model into an open secondary inspector keeps its in-flight
+    /// history page intact because history page generations are tracked per
+    /// worktree until the worktree is evicted.
     #[test]
-    fn demoting_a_model_forgets_the_history_page_it_waits_for() {
+    fn demoting_a_model_preserves_inflight_history_page() {
         let mut sources = InspectorSources::default();
         let key = ActiveWorktreeKey {
             project_id: ProjectId::new(),
@@ -1905,17 +1970,577 @@ mod tests {
         };
         let mut first = SourceControlModel::ready(key.clone(), &snapshot());
         first.mark_history_requested();
-        sources.store_demoted(key.clone(), first);
+        sources.store_demoted(key.clone(), first, false);
         let model = &sources.entries[&key].model;
-        assert!(!model.history_loading && !model.history_requested());
+        assert!(model.history_loading && model.history_requested());
+    }
 
-        // A later page is asked for again by its button, not by itself.
-        let mut later = SourceControlModel::ready(key.clone(), &snapshot());
-        later.append_history(&[]);
-        later.mark_history_requested();
-        sources.store_demoted(key.clone(), later);
-        let model = &sources.entries[&key].model;
-        assert!(!model.history_loading && model.history_requested());
+    async fn task_messages(task: Task<Message>) -> Vec<Message> {
+        use iced::futures::StreamExt;
+
+        let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+            return Vec::new();
+        };
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut messages = Vec::new();
+            while let Some(action) = stream.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(message)) = action {
+                    messages.push(message);
+                }
+            }
+            messages
+        })
+        .await
+        .expect("tasks finished")
+    }
+
+    fn read_worktree_snapshot(key: &ActiveWorktreeKey) -> SourceControlRead {
+        let options = crate::repository::SnapshotOptions {
+            untracked_changes: false,
+            untracked_files: false,
+        };
+        let (read, _) = cagents_source_control::answer_repository(
+            RepositoryRequest::Snapshot {
+                worktree: key.canonical_path.clone(),
+                options,
+                previous: None,
+                files: true,
+                ignored: false,
+            },
+            &CancellationToken::default(),
+        )
+        .unwrap()
+        .into_browsing_snapshot()
+        .unwrap();
+        let SnapshotRead::Changed { snapshot, digest } = read else {
+            panic!("expected changed snapshot");
+        };
+        source_control_read(key.clone(), None, *snapshot, digest, FileTree::Deferred)
+    }
+
+    #[tokio::test]
+    async fn secondary_inspector_loads_branch_comparison_and_on_base_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let root_main = base.join("repo");
+        std::fs::create_dir_all(&root_main).unwrap();
+        let git = |cwd: &Path, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(cwd)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_COMMON_DIR")
+                .env_remove("GIT_INDEX_FILE")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&root_main, &["init", "-q", "-b", "main"]);
+        std::fs::write(root_main.join("base.txt"), "base\n").unwrap();
+        git(&root_main, &["add", "base.txt"]);
+        git(&root_main, &["commit", "-qm", "Initial commit"]);
+        git(
+            &root_main,
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+        );
+        git(
+            &root_main,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+
+        let root_a = base.join("wt-a");
+        git(
+            &root_main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature-a",
+                root_a.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(root_a.join("a.txt"), "a\n").unwrap();
+        git(&root_a, &["add", "a.txt"]);
+        git(&root_a, &["commit", "-qm", "Feature A commit"]);
+
+        let root_b = base.join("wt-b");
+        git(
+            &root_main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature-b",
+                root_b.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(root_b.join("feature.txt"), "b\n").unwrap();
+        git(&root_b, &["add", "feature.txt"]);
+        git(&root_b, &["commit", "-qm", "Feature B commit"]);
+
+        let project_id = ProjectId::new();
+        let key_main = ActiveWorktreeKey {
+            project_id,
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: root_main.clone(),
+        };
+        let key_a = ActiveWorktreeKey {
+            project_id,
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: root_a,
+        };
+        let key_b = ActiveWorktreeKey {
+            project_id,
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: root_b,
+        };
+
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.sidebar_model = SidebarModel::ready(
+            sidebar::SidebarMode::Expanded,
+            vec![sidebar::SidebarProject::new(
+                project_id,
+                crate::repository::RepositoryId::new(),
+                "Checkout".into(),
+                root_main.join(".git"),
+                vec![
+                    sidebar::test_support::panel_worktree(&key_main, "main"),
+                    sidebar::test_support::panel_worktree(&key_a, "feature-a"),
+                    sidebar::test_support::panel_worktree(&key_b, "feature-b"),
+                ],
+                Vec::new(),
+            )],
+        )
+        .with_source_control(Some(SourceControlModel::loading(key_a.clone())));
+        assert!(
+            app.sidebar_state
+                .sync_active_worktree(&app.sidebar_model, &sidebar::test_support::focus_on(&key_a))
+        );
+        let req_b = app.inspector_sources.next_generation();
+        app.inspector_sources.entries.insert(
+            key_b.clone(),
+            SecondarySource {
+                model: SourceControlModel::loading(key_b.clone()),
+                generation: req_b,
+                cancel: Some(CancellationToken::default()),
+                dirty: false,
+            },
+        );
+        let req_main = app.inspector_sources.next_generation();
+        app.inspector_sources.entries.insert(
+            key_main.clone(),
+            SecondarySource {
+                model: SourceControlModel::loading(key_main.clone()),
+                generation: req_main,
+                cancel: Some(CancellationToken::default()),
+                dirty: false,
+            },
+        );
+        app.sidebar_state
+            .set_secondary_worktrees(HashSet::from([key_b.clone(), key_main.clone()]));
+
+        // Loading secondary worktree B's snapshot must start its branch
+        // comparison without disturbing primary worktree A.
+        let read_b = read_worktree_snapshot(&key_b);
+        let ControlFlow::Continue(task_b) =
+            app.secondary_source_control_loaded(key_b.clone(), req_b, Ok(read_b))
+        else {
+            panic!("secondary snapshot should continue with branch comparison");
+        };
+        assert!(matches!(
+            app.inspector_sources.entries[&key_b].model.branch_changes,
+            sidebar::BranchChanges::Loading(_)
+        ));
+        assert!(app.branch_ui.is_pending(&key_b));
+
+        // Loading primary worktree A concurrently must NOT cancel secondary B's
+        // in-flight branch comparison.
+        let req_a = app.refresh_ui.source_generation;
+        let read_a = read_worktree_snapshot(&key_a);
+        let ControlFlow::Continue(task_a) =
+            app.source_control_loaded(key_a.clone(), req_a, Ok(read_a))
+        else {
+            panic!("primary snapshot should continue with branch comparison");
+        };
+        assert!(app.branch_ui.is_pending(&key_a));
+        assert!(app.branch_ui.is_pending(&key_b));
+
+        for message in task_messages(task_b).await {
+            if let Message::BranchUi(action) = message {
+                drop(app.update_branch_ui(action));
+            }
+        }
+        match &app.inspector_sources.entries[&key_b].model.branch_changes {
+            sidebar::BranchChanges::Ready(branch) => {
+                assert!(
+                    branch
+                        .rows
+                        .iter()
+                        .any(|row| row.entry.path == repo_path("feature.txt")),
+                    "secondary Branch tab must list committed files on the secondary branch"
+                );
+            }
+            other => panic!("expected secondary branch comparison Ready, got {other:?}"),
+        }
+
+        for message in task_messages(task_a).await {
+            if let Message::BranchUi(action) = message {
+                drop(app.update_branch_ui(action));
+            }
+        }
+        assert!(matches!(
+            source(&app).branch_changes,
+            sidebar::BranchChanges::Ready(_)
+        ));
+
+        // A secondary worktree checked out on the base branch resolves to OnBase.
+        let read_main = read_worktree_snapshot(&key_main);
+        let ControlFlow::Continue(_) =
+            app.secondary_source_control_loaded(key_main.clone(), req_main, Ok(read_main))
+        else {
+            panic!("base secondary snapshot should continue");
+        };
+        assert!(matches!(
+            app.inspector_sources.entries[&key_main]
+                .model
+                .branch_changes,
+            sidebar::BranchChanges::OnBase
+        ));
+    }
+
+    #[tokio::test]
+    async fn promoting_and_demoting_inspectors_preserves_branch_amend_and_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let root_main = base.join("repo");
+        std::fs::create_dir_all(&root_main).unwrap();
+        let git = |cwd: &Path, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(cwd)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_COMMON_DIR")
+                .env_remove("GIT_INDEX_FILE")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&root_main, &["init", "-q", "-b", "main"]);
+        std::fs::write(root_main.join("base.txt"), "base\n").unwrap();
+        git(&root_main, &["add", "base.txt"]);
+        git(&root_main, &["commit", "-qm", "Initial commit"]);
+        git(
+            &root_main,
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+        );
+        git(
+            &root_main,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+
+        let root_a = base.join("wt-a");
+        git(
+            &root_main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature-a",
+                root_a.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(root_a.join("a.txt"), "a\n").unwrap();
+        git(&root_a, &["add", "a.txt"]);
+        git(&root_a, &["commit", "-qm", "Feature A commit"]);
+        // Leave WT A dirty so it settles on Changes while clean WT B settles on Branch.
+        std::fs::write(root_a.join("a.txt"), "a edited\n").unwrap();
+
+        let root_b = base.join("wt-b");
+        git(
+            &root_main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature-b",
+                root_b.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(root_b.join("b.txt"), "b\n").unwrap();
+        git(&root_b, &["add", "b.txt"]);
+        git(&root_b, &["commit", "-qm", "Feature B commit"]);
+
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let mut pane_a = super::super::tests::terminal_card_state();
+        pane_a.width_fraction = 0.5;
+        if let CardKind::Terminal(session) = &mut pane_a.kind {
+            session.launch.working_directory = root_a.clone();
+        }
+        let pane_a_id = pane_a.id;
+
+        let mut pane_b = super::super::tests::terminal_card_state();
+        pane_b.width_fraction = 0.5;
+        if let CardKind::Terminal(session) = &mut pane_b.kind {
+            session.launch.working_directory = root_b.clone();
+        }
+        let pane_b_id = pane_b.id;
+
+        super::super::tests::install_workspace(&mut app, [pane_a, pane_b], Some(pane_a_id));
+        app.cards.insert(pane_a_id, CardRuntime::Loading);
+        app.cards.insert(pane_b_id, CardRuntime::Loading);
+        app.index_cards();
+        drop(app.workspace.resize_viewport(1800.0));
+
+        let project_id = ProjectId::new();
+        let key_a = ActiveWorktreeKey {
+            project_id,
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: root_a,
+        };
+        let key_b = ActiveWorktreeKey {
+            project_id,
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: root_b,
+        };
+        app.sidebar_model = SidebarModel::ready(
+            sidebar::SidebarMode::Expanded,
+            vec![sidebar::SidebarProject::new(
+                project_id,
+                crate::repository::RepositoryId::new(),
+                "Checkout".into(),
+                root_main.join(".git"),
+                vec![
+                    sidebar::test_support::panel_worktree(&key_a, "feature-a"),
+                    sidebar::test_support::panel_worktree(&key_b, "feature-b"),
+                ],
+                Vec::new(),
+            )],
+        );
+
+        app.context_sections
+            .set_open(context_sections::Section::Workspace, true);
+        app.open_pane_inspector_now(pane_a_id);
+        app.open_pane_inspector_now(pane_b_id);
+        drop(app.workspace.focus(pane_a_id));
+        app.sync_pane_inspectors();
+        drop(app.rebind_source_control());
+        assert_eq!(app.sidebar_state.active_worktree(), Some(&key_a));
+        assert!(app.inspector_sources.entries.contains_key(&key_b));
+
+        // Load WT A (primary) snapshot, keeping WT A's branch comparison in flight.
+        let req_a = app.refresh_ui.source_generation;
+        let ControlFlow::Continue(task_a) =
+            app.source_control_loaded(key_a.clone(), req_a, Ok(read_worktree_snapshot(&key_a)))
+        else {
+            panic!("primary load should continue");
+        };
+        let branch_msgs_a = task_messages(task_a).await;
+        assert!(app.branch_ui.is_pending(&key_a));
+
+        // Load WT B (secondary) snapshot and settle its branch comparison to Ready.
+        let req_b = app.inspector_sources.entries[&key_b].generation;
+        let ControlFlow::Continue(task_b) = app.secondary_source_control_loaded(
+            key_b.clone(),
+            req_b,
+            Ok(read_worktree_snapshot(&key_b)),
+        ) else {
+            panic!("secondary load should continue");
+        };
+        for message in task_messages(task_b).await {
+            if let Message::BranchUi(action) = message {
+                drop(app.update_branch_ui(action));
+            }
+        }
+        assert!(matches!(
+            app.inspector_sources.entries[&key_b].model.branch_changes,
+            sidebar::BranchChanges::Ready(_)
+        ));
+
+        // Start in-flight History page requests for both WT A and WT B.
+        app.sidebar_state.apply(&SidebarAction::SetChangesTab {
+            key: key_a.clone(),
+            tab: sidebar::ChangesTab::History,
+        });
+        let history_msgs = task_messages(app.load_pending_history()).await;
+        assert!(source(&app).history_loading);
+        assert!(app.inspector_sources.entries[&key_b].model.history_loading);
+
+        // Start an in-flight Amend read on WT A (primary), and leave WT B
+        // (secondary) with an unread Amend draft so promotion must load it.
+        app.sidebar_state.apply(&SidebarAction::AmendChanged {
+            key: key_a.clone(),
+            amend: true,
+        });
+        let amend_msgs_a = task_messages(app.load_amended_message(&key_a)).await;
+        app.sidebar_state.apply(&SidebarAction::AmendChanged {
+            key: key_b.clone(),
+            amend: true,
+        });
+        let head_b = app.inspector_sources.entries[&key_b]
+            .model
+            .head_oid
+            .as_deref()
+            .unwrap()
+            .to_owned();
+        drop(app.load_amended_message(&key_b));
+        app.sidebar_state.apply(&SidebarAction::AmendedMessageRead {
+            key: key_b.clone(),
+            head: head_b,
+            message: None,
+        });
+
+        // Switch focus to Pane B: promote WT B -> primary, demote WT A -> secondary.
+        drop(app.workspace.focus(pane_b_id));
+        app.sync_pane_inspectors();
+        let promote_task = app.rebind_source_control();
+        assert_eq!(app.sidebar_state.active_worktree(), Some(&key_b));
+        assert!(app.source_control_is_bound(&key_b));
+        assert!(app.inspector_sources.entries.contains_key(&key_a));
+
+        // Clean promoted WT B with branch commits settles onto Branch.
+        assert_eq!(app.sidebar_state.changes_tab(), sidebar::ChangesTab::Branch);
+
+        // Promoted WT B's unread Amend draft is loaded on promotion.
+        for message in task_messages(promote_task).await {
+            if let Message::Sidebar(action) = message {
+                drop(app.update_sidebar(action));
+            }
+        }
+        assert_eq!(
+            app.sidebar_state.commit_message_for(&key_b),
+            "Feature B commit"
+        );
+
+        // Demoted WT A's in-flight Amend read still lands into WT A's parked draft.
+        for message in amend_msgs_a {
+            if let Message::Sidebar(action) = message {
+                drop(app.update_sidebar(action));
+            }
+        }
+        assert_eq!(
+            app.sidebar_state.commit_message_for(&key_a),
+            "Feature A commit"
+        );
+
+        // Demoted WT A's in-flight branch comparison was NOT cancelled and lands
+        // into WT A's secondary inspector.
+        assert!(app.branch_ui.is_pending(&key_a));
+        for message in branch_msgs_a {
+            if let Message::BranchUi(action) = message {
+                drop(app.update_branch_ui(action));
+            }
+        }
+        assert!(matches!(
+            app.inspector_sources.entries[&key_a].model.branch_changes,
+            sidebar::BranchChanges::Ready(_)
+        ));
+
+        // Both in-flight history pages land after promote/demote.
+        for message in history_msgs {
+            if let Message::SourceControlHistory {
+                generation,
+                key,
+                page,
+                head,
+                result,
+            } = message
+            {
+                drop(app.source_control_history(generation, key, page, head, result));
+            }
+        }
+        assert!(source(&app).history_loaded && !source(&app).history.is_empty());
+        assert!(
+            app.inspector_sources.entries[&key_a].model.history_loaded
+                && !app.inspector_sources.entries[&key_a]
+                    .model
+                    .history
+                    .is_empty()
+        );
+
+        // Start in-flight CommitFiles reads on both WT A (secondary) and WT B
+        // (primary), then promote WT A back to primary and demote WT B.
+        let oid_a = app.inspector_sources.entries[&key_a].model.history[0]
+            .oid
+            .clone();
+        let oid_b = source(&app).history[0].oid.clone();
+        let commit_msgs_a = task_messages(app.open_history_commit(key_a.clone(), oid_a)).await;
+        let commit_msgs_b = task_messages(app.open_history_commit(key_b.clone(), oid_b)).await;
+
+        drop(app.workspace.focus(pane_a_id));
+        app.sync_pane_inspectors();
+        drop(app.rebind_source_control());
+        assert_eq!(app.sidebar_state.active_worktree(), Some(&key_a));
+        assert!(app.inspector_sources.entries.contains_key(&key_b));
+
+        for message in commit_msgs_a.into_iter().chain(commit_msgs_b) {
+            if let Message::CommitUi(action) = message {
+                drop(app.update_commit_ui(action));
+            }
+        }
+        assert!(matches!(
+            source(&app)
+                .commit_changes
+                .as_ref()
+                .and_then(|changes| changes.result.as_ref()),
+            Some(Ok(_))
+        ));
+        assert!(matches!(
+            app.inspector_sources.entries[&key_b]
+                .model
+                .commit_changes
+                .as_ref()
+                .and_then(|changes| changes.result.as_ref()),
+            Some(Ok(_))
+        ));
+
+        // Closing Pane B's inspector evicts WT B and drops its branch/history tracking.
+        let evicted_page = app.history_ui.next_page_request_for(&key_b);
+        assert!(app.history_ui.accepts_page_for(&key_b, evicted_page));
+        drop(app.set_pane_inspector_open(pane_b_id, false));
+        app.settle_pane_inspectors();
+        app.sync_pane_inspectors();
+        drop(app.rebind_source_control());
+        assert!(!app.inspector_sources.entries.contains_key(&key_b));
+        assert!(!app.branch_ui.is_pending(&key_b));
+        assert!(!app.history_ui.accepts_page_for(&key_b, evicted_page));
     }
 
     #[test]
@@ -2079,6 +2704,7 @@ mod tests {
             github: GitHubAvailability::NotAssociated,
             review_binding: None,
             head_repositories: HashMap::new(),
+            default_remote: None,
         };
         app.observe_git_repository(&loaded, generation);
         let Message::GitUi(initial_read) = task_message(app.start_git_reads()).await else {

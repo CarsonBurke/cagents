@@ -143,7 +143,6 @@ const CONFIRMED: u8 = 3;
 const UNCONFIRMED_REPORT_HINT: &str = r#"{"version":4}"#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct AgentResumeHint {
     version: u8,
     recipe: LaunchRecipe,

@@ -416,6 +416,59 @@ class TortureProviderHookTests(unittest.TestCase):
             cframes = [json.loads(l) for l in cron_step.stdout.splitlines() if l.strip()]
             self.assertEqual(cframes[0]["message"]["content"][0]["name"], "mcp__cagents__CronCreate")
 
+    def test_find_matching_approval_request_supports_raw_and_opaque_ids(self):
+        legacy = {
+            "id": "req-question-appr-chat-1-0001-1",
+            "kind": "Question",
+            "fields": [{"id": "q1", "label": "Other text"}],
+        }
+        opaque_q = {
+            "id": "0195f2e0-opaque-question-id",
+            "kind": "Question",
+            "fields": [{"id": "q1", "label": "Proceed with torture step appr-chat-2-0002?"}],
+        }
+        opaque_bash = {
+            "id": "0195f2e0-opaque-bash-id",
+            "kind": "Approval",
+            "description": "Run torture command for appr-chat-3-0003",
+            "subject": {"command": "echo approved-appr-chat-3-0003"},
+        }
+        empty_id = {
+            "id": "",
+            "kind": "Approval",
+            "description": "Run torture command for appr-chat-4-0004",
+        }
+        reqs = [legacy, opaque_q, opaque_bash, empty_id]
+
+        self.assertIs(
+            torture.find_matching_approval_request(
+                reqs, "req-question-appr-chat-1-0001-", "appr-chat-1-0001"
+            ),
+            legacy,
+        )
+        self.assertIs(
+            torture.find_matching_approval_request(
+                reqs, "req-question-appr-chat-2-0002-", "appr-chat-2-0002"
+            ),
+            opaque_q,
+        )
+        self.assertIs(
+            torture.find_matching_approval_request(
+                reqs, "req-bash-appr-chat-3-0003-", "appr-chat-3-0003"
+            ),
+            opaque_bash,
+        )
+        self.assertIsNone(
+            torture.find_matching_approval_request(
+                reqs, "req-bash-appr-chat-4-0004-", "appr-chat-4-0004"
+            )
+        )
+        self.assertIsNone(
+            torture.find_matching_approval_request(
+                reqs, "req-bash-missing-", "missing-token"
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
