@@ -1570,7 +1570,10 @@ fn waits(app: &mut Cagents, target: Target, url: &str, width: u32, budget: &Budg
     let outcome = read_within(budget, url, width);
     assert!(matches!(outcome, Outcome::Deferred(_)));
     let task = app.handle_chat_action(Action::FigureLoaded(target, id, attempt, outcome));
-    iced::runtime::task::into_stream(task).expect("it waits for memory")
+    let mut wait = iced::runtime::task::into_stream(task).expect("it waits for memory");
+    // A task yields once before it starts.
+    assert!(heard(&mut wait).is_none());
+    wait
 }
 
 /// What `wait` asks for, if it has heard of memory given back.
