@@ -271,12 +271,6 @@ pub enum Message {
     /// The person chose this pane: its tab, its row, a command or a link
     /// to it. See [`Cagents::placement_anchor`].
     FocusCard(CardId),
-    /// The person opened this pane with a key pressed in `list`, which keeps
-    /// the keyboard if all of it is still in view beside what it opened.
-    ShowBeside {
-        card: CardId,
-        list: CardId,
-    },
     /// A pane's own widget took the keyboard, which a hover handoff does
     /// too, so this focuses the pane without choosing it.
     PaneWidgetFocused(CardId),
@@ -860,6 +854,11 @@ pub enum Message {
     PullRequestReview {
         card: CardId,
         action: pull_request_review::Action,
+    },
+    /// What came of a comment sent to the agent that made a pull request.
+    CommentAnswered {
+        comment: uuid::Uuid,
+        result: Result<(), crate::candidates::CommentOutcome>,
     },
     /// Whose work the pull request an agent is asked about on `card` is, the
     /// session that has it now first.

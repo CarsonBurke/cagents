@@ -891,7 +891,8 @@ impl Cagents {
                 Some(CardRuntime::Work) => {
                     !(self.candidates_enabled() && self.work_ui.shows_candidates())
                 }
-                Some(CardRuntime::PullRequests(_)) => true,
+                // One of the candidates waits for its comment box.
+                Some(CardRuntime::PullRequests(pane)) => pane.from_candidates.is_none(),
                 Some(CardRuntime::Automations) => !self.automation_pane_needs_open(card),
                 Some(CardRuntime::Accounts) => true,
                 _ => false,
@@ -1808,6 +1809,9 @@ impl Cagents {
         {
             return (self.update_candidates_ui(action), Projection::Full);
         }
+        if !captured && let Some(task) = self.candidate_key(&event) {
+            return (task, Projection::Full);
+        }
         if is_save_press(&event)
             && let Some(card) = self.workspace.focused()
             && !self.pane_content_inputs_blocked(card)
@@ -1954,7 +1958,13 @@ impl Cagents {
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
             return None;
         };
-        let answer = pane.review.answer_id()?.clone();
+        // Going through the candidates, the box takes text from the start.
+        let answer = if pane.from_candidates.is_some() {
+            pane.review.triage_id()
+        } else {
+            pane.review.answer_id()
+        };
+        let answer = answer?.clone();
         // One typed right after a word, before the box has the keyboard, is
         // part of it.
         if text.trim().is_empty() && pane.review.answer_is_empty() {
@@ -2037,6 +2047,13 @@ impl Cagents {
             {
                 repository_widget::find_focus_id(card)
             }
+            // One of the candidates is answered, or passed over, from the box
+            // beneath its description.
+            Some(CardRuntime::PullRequests(pane)) if pane.from_candidates.is_some() => pane
+                .review
+                .triage_id()
+                .cloned()
+                .unwrap_or_else(|| self.card_header_widget_id(card)),
             // A page that waits on a dialog takes no typing, and its dialog
             // the keys that answer it. A PDF shown in its place scrolls.
             #[cfg(target_os = "linux")]

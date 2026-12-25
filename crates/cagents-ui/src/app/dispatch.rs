@@ -305,7 +305,6 @@ impl Cagents {
                 | Message::FoldInProgress { .. }
                 | Message::FocusCard(_)
                 | Message::Landing(_)
-                | Message::ShowBeside { .. }
                 | Message::PaneWidgetFocused(_)
                 | Message::TerminalReviewMode { .. }
                 | Message::FocusAdjacent(_)
@@ -1117,10 +1116,6 @@ impl Cagents {
                 // card, even if no view has observed its acknowledgment yet.
                 self.set_terminal_review_owner(None);
                 self.choose_workspace_card(id)
-            }
-            Message::ShowBeside { card, list } => {
-                self.set_terminal_review_owner(None);
-                self.show_beside(card, list)
             }
             Message::PaneWidgetFocused(id) => {
                 self.set_terminal_review_owner(None);
@@ -3097,6 +3092,7 @@ impl Cagents {
             Message::PullRequestReview { card, action } => {
                 self.handle_pull_request_review(card, action)
             }
+            Message::CommentAnswered { comment, result } => self.comment_answered(comment, result),
             Message::AgentAsked { card, ask, workers } => {
                 self.put_in_agents_chat(card, *ask, &workers)
             }

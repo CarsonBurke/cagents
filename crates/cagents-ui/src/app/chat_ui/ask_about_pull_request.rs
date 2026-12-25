@@ -211,6 +211,14 @@ impl Cagents {
     }
 }
 
+/// Asks whose work the pull request `target` is.
+pub(in crate::app) fn whose_work(target: &ReviewTarget) -> Asked {
+    Asked {
+        scope: crate::work::Scope::All,
+        subject: pull_request(target),
+    }
+}
+
 fn pull_request(target: &ReviewTarget) -> Subject {
     Subject::PullRequest {
         repository: Some(target.repository.clone()),
@@ -241,7 +249,7 @@ pub(super) fn workers_on(subject: Subject) -> impl Future<Output = Vec<TerminalI
 
 /// The sessions that made the changes asked about and still remember them,
 /// the one that has the work now first.
-fn workers(context: &Context, asked: Asked) -> Result<Vec<TerminalId>, String> {
+pub(in crate::app) fn workers(context: &Context, asked: Asked) -> Result<Vec<TerminalId>, String> {
     // With no daemon running there is no agent to ask either.
     let mut client = context.connect_for(false, Purpose::Read, Activity::ViewWork)?;
     let shown = client

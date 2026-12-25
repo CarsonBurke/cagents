@@ -57,27 +57,6 @@ fn workspace_with_widths(widths: &[CardWidth], viewport: f32) -> Workspace {
     workspace
 }
 
-/// A pane rests in view when all of it is, wherever the camera is on its way
-/// from.
-#[test]
-fn a_pane_rests_in_view_only_whole() {
-    let halves = [CardWidth::Fraction(0.5); 3];
-    let mut workspace = workspace_with_widths(&halves, 1_000.0);
-    let ids: Vec<_> = workspace.order().collect();
-    let resting = |workspace: &Workspace| {
-        ids.iter()
-            .map(|id| workspace.rests_in_view(*id))
-            .collect::<Vec<_>>()
-    };
-    workspace.focus(ids[1]).unwrap();
-    assert_eq!(resting(&workspace), [true, true, false]);
-    workspace.focus(ids[2]).unwrap();
-    assert_eq!(resting(&workspace), [false, true, true]);
-    let whole = workspace_with_widths(&[CardWidth::Fraction(1.0); 2], 600.0);
-    let ids: Vec<_> = whole.order().collect();
-    assert!(whole.rests_in_view(ids[0]) && !whole.rests_in_view(ids[1]));
-}
-
 fn renamed(card: &WorkspaceCard, name: &str) -> WorkspaceCard {
     WorkspaceCard::new(card.id, name, card.width).unwrap()
 }

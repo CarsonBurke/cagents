@@ -18,13 +18,15 @@ use cosmic::{
 
 use super::{
     Action, CHAT_KEY, Cursor, FILTER_ID, Halt, LIST_ID, PROJECT_CONTROL_ID, STEWARD_KEY, State,
-    candidates, files, old_id, row_id,
+    candidates, files, old_id,
+    outbox::{self, Standing},
+    row_id,
     rows::{self, Group, Line, Row},
 };
 use crate::{
     candidates::{
-        Candidate,
-        steward::{Mode, Request, State as Stage},
+        Candidate, CommentOutcome,
+        steward::{Mode, State as Stage},
     },
     design::{self, space},
     interaction::{RichTip, context_menu_lazy, focused_unclaimed_key, is_space, tooltip},
@@ -169,6 +171,7 @@ impl<'a> View<'a> {
             .line_height(design::PRIMARY_CONTROL_SIZE);
         let mut header = vec![toolbar.into()];
         header.extend(self.notice());
+        header.extend(self.comment_without_row());
         header.extend(
             self.work
                 .unread(state.filter.project.as_deref())
@@ -335,6 +338,40 @@ impl<'a> View<'a> {
             crate::live_read::Retry::of(&state.list, self.gated(Action::Refresh)),
             self.daemon_health,
         ))
+    }
+
+    /// Keeps the text of a comment that didn't surely arrive within reach
+    /// once its pull request has left the list.
+    fn comment_without_row(&self) -> Option<Element<'a, Action>> {
+        let comment = self.state.comment_without_row()?;
+        let place = outbox::name(&comment.pull_request);
+        let said = match &comment.outcome {
+            CommentOutcome::NotSent(why) => format!("Your comment on {place} wasn’t sent: {why}"),
+            _ => format!("Your comment on {place} may not have arrived."),
+        };
+        let words = widget::column::with_capacity(2)
+            .push(
+                design::caption(said)
+                    .class(cosmic::theme::Text::Custom(design::warning_text))
+                    .wrapping(iced::widget::text::Wrapping::Word),
+            )
+            .push(ui_controls::fade_text(comment.text.as_str()))
+            .width(Length::Fill);
+        Some(
+            widget::row::with_capacity(3)
+                .push(words)
+                .push(
+                    ui_controls::button::quiet("Copy")
+                        .on_press_maybe(self.gated(Action::CopyComment(comment.id))),
+                )
+                .push(
+                    ui_controls::button::quiet("Discard")
+                        .on_press_maybe(self.gated(Action::DiscardComment(comment.id))),
+                )
+                .spacing(space::S)
+                .align_y(Alignment::Center)
+                .into(),
+        )
     }
 
     fn body(&self) -> Element<'a, Action> {
@@ -742,20 +779,8 @@ impl<'a> View<'a> {
                 .map(|chat| button("Open chat", tip, CHAT_KEY, Action::OpenChat(chat))),
         );
         actions.extend(self.state.steward_toggle(row).map(|command| {
-            let (label, tip) = match &command {
-                steward_ui::Command::Ask(Request::Remove { .. }) => {
-                    ("Don’t steward", "Take it off the queue")
-                }
-                steward_ui::Command::Ask(Request::Mark { mode, .. }) => (
-                    if self.state.stewarded(&row.card).is_some() {
-                        "Steward again"
-                    } else {
-                        mode.label()
-                    },
-                    steward_ui::mode_detail(*mode),
-                ),
-                _ => (Mode::Soft.label(), steward_ui::mode_detail(Mode::Soft)),
-            };
+            let again = self.state.stewarded(&row.card).is_some();
+            let (label, tip) = steward_ui::toggle_words(&command, again);
             button(label, tip, STEWARD_KEY, Action::Steward(command))
         }));
         // A Space on one presses it, and selects the row anywhere else in it.
@@ -854,6 +879,30 @@ impl<'a> View<'a> {
                 "You have feedback you haven’t sent"
             };
             say(words.into(), design::accent_text);
+        }
+        // What came of the person's own comment is told whatever else is.
+        let comment = entry
+            .item
+            .filter(|_| entry.row.pull_request)
+            .and_then(|item| state.outbox.standing(&item.pull_request.as_ref()?.url));
+        if let Some(comment) = comment {
+            let (text, class): (Cow<'a, str>, TextClass) = match comment {
+                Standing::Sending => ("Sending your comment…".into(), design::muted_text),
+                Standing::NotSent(why) => (
+                    format!("Your comment wasn’t sent: {why}").into(),
+                    design::destructive_text,
+                ),
+                Standing::Unsure => (
+                    "Your comment may not have arrived".into(),
+                    design::warning_text,
+                ),
+                Standing::Arrived => ("Your comment was sent".into(), design::muted_text),
+            };
+            said.push(Said {
+                text,
+                class,
+                drawn: true,
+            });
         }
         // The agent that waits there is the one that stewards it, or else
         // keeps the one that does from going on.

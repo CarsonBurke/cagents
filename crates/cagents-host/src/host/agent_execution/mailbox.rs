@@ -1241,9 +1241,13 @@ fn leave_as(
             }
         };
         let wrote = match to {
-            // What it said was settled when it arrived.
+            // What it said was settled when it arrived. The message is kept by
+            // now: an error here would have its sender send it again.
             Some(to) if message.state == State::Pending => {
-                writes(&registry, &origin, &message.from, to)?
+                writes(&registry, &origin, &message.from, to).unwrap_or_else(|error| {
+                    tracing::warn!(%error, "could not lift the stop of a session sent a message");
+                    None
+                })
             }
             _ => None,
         };

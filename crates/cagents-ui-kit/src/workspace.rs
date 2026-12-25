@@ -1250,17 +1250,6 @@ impl Workspace {
                 .is_some_and(|(bands, index)| bands.visible.contains(index))
     }
 
-    /// Whether all of the card is in view once the camera is where it is
-    /// heading.
-    pub fn rests_in_view(&self, id: CardId) -> bool {
-        let start = self.camera.target();
-        !self.is_hidden(id)
-            && self.card_geometry(id).is_some_and(|card| {
-                card.start >= start - WIDTH_TOLERANCE
-                    && card.end <= start + self.viewport_width + WIDTH_TOLERANCE
-            })
-    }
-
     /// Whether a card on screen is one the camera is leaving or crossing on
     /// its way somewhere else, rather than one it is heading for.
     pub fn is_passing(&self, id: CardId) -> bool {
