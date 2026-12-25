@@ -212,6 +212,13 @@ impl Cagents {
         if focus_changed {
             Arc::make_mut(&mut self.durable).focused = focused;
         }
+        if self
+            .input_focus
+            .arriving
+            .is_some_and(|(card, _)| Some(card) != focused)
+        {
+            self.input_focus.arriving = None;
+        }
         let mut tasks = Vec::new();
         if inspector_source_changed {
             self.sync_pull_request_inspector();
@@ -295,12 +302,22 @@ impl Cagents {
             }
         }
         if let Some(card) = self.workspace.take_widget_focus_request() {
-            tasks.push(self.focus_pane_keyboard(card));
-        } else if self.shows_unasked()
+            let arrived = self.input_focus.arriving.take();
+            tasks.push(match arrived {
+                Some((_, unasked)) => {
+                    self.unasked_after(unasked.front, |app| app.focus_pane_keyboard(card))
+                }
+                None => self.focus_pane_keyboard(card),
+            });
+        } else if let Some(unasked) = self.shows_unasked()
             && let Some(card) = self.workspace.focused()
+            && !self
+                .workspace
+                .visibility(card)
+                .is_some_and(VisibilityClass::is_mounted)
         {
-            // A pane out of view would claim the keyboard once scrolled to.
-            self.workspace.discard_widget_focus_request(card);
+            // Once scrolled to, it would take the keyboard from what has it.
+            self.input_focus.arriving.get_or_insert((card, unasked));
         }
         tasks.push(self.restore_repository_editor_focus());
         reconcile_now |= self.take_passing_sweep();

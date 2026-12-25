@@ -36,6 +36,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -106,6 +107,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _showsBranches.value = show
         workPrefs.edit().putBoolean("branches", show).apply()
     }
+
+    private val _reading = MutableStateFlow(emptyMap<Destination, List<WorkPlace>>())
+
+    /**
+     * The work a destination's list showed when one of it was opened, in the
+     * list's order. It stays while the person goes through it, so what is
+     * merged or touched meanwhile moves nothing under them.
+     */
+    val reading: StateFlow<Map<Destination, List<WorkPlace>>> = _reading.asStateFlow()
+
+    fun read(from: Destination, places: List<WorkPlace>) = _reading.update { it + (from to places) }
 
     /** Has one [MainViewModel] for each of [links], and lets go of the rest. */
     private fun hold(links: List<ComputerLink>) {
