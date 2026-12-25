@@ -5391,7 +5391,14 @@ pub(super) fn worktree_view(
         }
     }
     let description = if unreadable {
-        tooltip.to_string()
+        let mut lines = Vec::new();
+        if worktree.branch.is_some() {
+            lines.push(worktree.path.display().to_string());
+        }
+        if !deleting && let Some(failure) = failure {
+            lines.push(unreadable_caption(failure));
+        }
+        lines.join("\n")
     } else {
         chrome.description.to_string()
     };

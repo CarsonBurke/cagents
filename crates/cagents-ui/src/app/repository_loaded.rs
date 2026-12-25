@@ -489,6 +489,9 @@ impl Cagents {
                             .push(SidebarWorktree::from_repository(record, status.as_ref()));
                     }
                     let existing_id = existing.id;
+                    if !superseded {
+                        self.refresh_ui.gone.remove(&existing_id);
+                    }
                     if let Some(repository) = shared_repository {
                         self.shared_project_recovery.remember_alias(
                             repository.clone(),
