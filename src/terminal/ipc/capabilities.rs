@@ -54,6 +54,9 @@ pub enum Capability {
     AgentSettings,
     Arrange,
     WorktreeDeletion,
+    /// Reads `worktree_deletion::Content::Disconnected`, which a review holds
+    /// for no other client. It is no operation of its own.
+    WorktreeDisconnected,
     CandidateItems,
     StewardQueue,
     WorktreeClearing,
@@ -93,6 +96,8 @@ pub enum Capability {
     AgentStandings,
     WatchFiles,
     SearchFiles,
+    SendOnce,
+    ChatReopens,
 }
 
 impl Capability {
@@ -138,6 +143,7 @@ impl Capability {
         Self::AgentSettings,
         Self::Arrange,
         Self::WorktreeDeletion,
+        Self::WorktreeDisconnected,
         Self::CandidateItems,
         Self::StewardQueue,
         Self::WorktreeClearing,
@@ -177,6 +183,8 @@ impl Capability {
         Self::AgentStandings,
         Self::WatchFiles,
         Self::SearchFiles,
+        Self::SendOnce,
+        Self::ChatReopens,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -222,6 +230,7 @@ impl Capability {
             Self::AgentSettings => "agent.settings.v1",
             Self::Arrange => "workspace.arrange.v1",
             Self::WorktreeDeletion => "worktree.deletion.v1",
+            Self::WorktreeDisconnected => "worktree.away.v1",
             Self::CandidateItems => "candidate.items.v1",
             Self::StewardQueue => "steward.queue.v1",
             Self::WorktreeClearing => "worktree.clearing.v1",
@@ -263,6 +272,8 @@ impl Capability {
             Self::AgentStandings => "agent.standing.v1",
             Self::WatchFiles => "device.files.watch.v1",
             Self::SearchFiles => "device.files.search.v1",
+            Self::SendOnce => "agent.send_once.v1",
+            Self::ChatReopens => "chat.reopens.v1",
         }
     }
 

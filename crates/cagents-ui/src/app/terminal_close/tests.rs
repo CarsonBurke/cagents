@@ -2198,7 +2198,7 @@ fn a_removal_dropped_for_an_update_is_given_up() {
     assert!(app.card_state(first).unwrap().existence.is_open());
     assert!(!app.terminal_close_state.closed_cards.contains(&first));
     assert!(
-        app.status.is_some(),
+        app.notice_stands(NoticeKey::CloseKept(first)),
         "the pane stays, so the reader is told"
     );
 }
@@ -3163,7 +3163,7 @@ fn a_close_during_update_preparation_says_why_it_waits() {
     app.window_exit.update_prepared = true;
     drop(app.update(Message::CloseCard(settings)));
     assert!(app.card_state(settings).unwrap().existence.is_open());
-    let notice = app.status.as_ref().expect("the refusal is reported");
+    let notice = &app.notices.recent().next().expect("it is said").notice;
     assert!(
         notice.message.contains("update is being prepared"),
         "{notice:?}"
@@ -3179,7 +3179,7 @@ fn a_close_behind_a_dialog_says_the_dialog_comes_first() {
     drop(app.update(Message::CloseCard(settings)));
     assert!(app.card_state(settings).unwrap().existence.is_open());
     assert!(app.workspace.pending_close().is_none());
-    let notice = app.status.as_ref().expect("the refusal is reported");
+    let notice = &app.notices.recent().next().expect("it is said").notice;
     assert!(notice.message.contains("open dialog first"), "{notice:?}");
 }
 
@@ -3231,7 +3231,7 @@ fn a_close_during_another_rename_says_to_finish_it() {
     drop(app.update(Message::CloseCard(settings)));
     assert!(app.chrome_ui.is_open());
     assert!(app.workspace.pending_close().is_none());
-    let notice = app.status.as_ref().expect("the refusal is reported");
+    let notice = &app.notices.recent().next().expect("it is said").notice;
     assert!(notice.message.contains("rename first"), "{notice:?}");
     assert!(notice.message.contains("“Settings”"), "{notice:?}");
 }
@@ -3465,6 +3465,29 @@ fn close_kept_notices_retire_when_transfer_or_terminal_start_settles() {
         kept_elsewhere.contains("“Build shell”"),
         "expected pane title in {kept_elsewhere}"
     );
+}
+
+#[test]
+fn a_close_that_another_users_process_outlives_says_it_cannot_be_stopped() {
+    use crate::terminal::ipc::{LostProcess, ProcessStart};
+
+    let process = |proved| LostProcess {
+        process: ProcessStart {
+            pid: 4242,
+            start: 100,
+        },
+        name: "sudo".into(),
+        command: "sudo journalctl -f".into(),
+        proved,
+    };
+    let detail = format_unconfirmed_exited_detail("", &[process(true)]);
+    assert!(detail.contains("run as another user"), "{detail}");
+    assert!(
+        detail.contains("- sudo (PID 4242): sudo journalctl -f"),
+        "{detail}"
+    );
+    let detail = format_unconfirmed_exited_detail("", &[process(false)]);
+    assert!(!detail.contains("another user"), "{detail}");
 }
 
 #[test]

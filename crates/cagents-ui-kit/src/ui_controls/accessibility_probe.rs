@@ -68,16 +68,62 @@ pub fn headless_renderer() -> cosmic::Renderer {
 pub fn headless_renderer_in(font: cosmic::iced::Font) -> cosmic::Renderer {
     use cosmic::iced::advanced::renderer::Headless;
 
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(<cosmic::Renderer as Headless>::new(
-            font,
-            cosmic::iced::Pixels::from(16),
-            Some("tiny-skia"),
-        ))
-        .expect("create a headless renderer")
+    // Drawing in software waits for nothing, so this needs no Tokio runtime,
+    // which a test that runs in one couldn't start.
+    cosmic::iced::futures::executor::block_on(<cosmic::Renderer as Headless>::new(
+        font,
+        cosmic::iced::Pixels::from(16),
+        Some("tiny-skia"),
+    ))
+    .expect("create a headless renderer")
+}
+
+/// What the Menu key publishes in `element` while its control `focused` has
+/// the keyboard.
+pub fn press_menu_key<Message>(
+    mut element: Element<'_, Message>,
+    focused: cosmic::iced::advanced::widget::Id,
+) -> Vec<Message> {
+    use cosmic::iced::{
+        Event,
+        advanced::{Shell, clipboard, widget::operation},
+        keyboard::{self, Key, Location, Modifiers, key},
+    };
+    let renderer = headless_renderer();
+    let window = Rectangle::with_size(Size::new(600.0, 400.0));
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, window.size()),
+    );
+    element.as_widget_mut().operate(
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        &mut operation::focusable::focus::<()>(focused),
+    );
+    let menu = Key::Named(key::Named::ContextMenu);
+    let mut published = Vec::new();
+    element.as_widget_mut().update(
+        &mut tree,
+        &Event::Keyboard(keyboard::Event::KeyPressed {
+            key: menu.clone(),
+            modified_key: menu,
+            physical_key: key::Physical::Code(key::Code::ContextMenu),
+            location: Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: None,
+            repeat: false,
+        }),
+        Layout::new(&node),
+        mouse::Cursor::Unavailable,
+        &renderer,
+        &mut clipboard::Null,
+        &mut Shell::new(&mut published),
+        &window,
+    );
+    published
 }
 
 /// The bounds of each focusable control in `element`, laid out `width`
@@ -139,6 +185,50 @@ pub fn control_bounds<Message>(
         .into_iter()
         .map(|control| (control.name, control.bounds))
         .collect()
+}
+
+/// What a press at the end of the field named `name` in `view` asks for,
+/// where [`clear`](super::field::clear) stands when the field has one.
+///
+/// A field doesn't list the controls inside it among the named ones, so the
+/// press goes by position.
+pub fn press_field_end<'a, Message: 'a>(
+    view: impl Fn() -> Element<'a, Message>,
+    name: &str,
+) -> Vec<Message> {
+    use cosmic::iced::advanced::clipboard;
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Point};
+
+    let bounds = control_bounds(view(), 900.0)
+        .into_iter()
+        .find_map(|(control, bounds)| (control == name).then_some(bounds))
+        .expect("the view has the field");
+    // Within the inset of the edge, and half the control's own width in.
+    let at = Point::new(
+        bounds.x + bounds.width - crate::design::list::INSET - 9.0,
+        bounds.center_y(),
+    );
+    let mut renderer = headless_renderer();
+    let mut ui = UserInterface::build(
+        view(),
+        Size::new(900.0, 2000.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    let mut messages = Vec::new();
+    let _ = ui.update(
+        &[
+            Event::Mouse(mouse::Event::CursorMoved { position: at }),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ],
+        mouse::Cursor::Available(at),
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut messages,
+    );
+    messages
 }
 
 struct NamedControl {

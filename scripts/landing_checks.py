@@ -17,11 +17,16 @@ CLOSES = r"close[sd]?|fix(?:e[sd])?|resolve[sd]?"
 REPAIRS = r"repair(?:s|ed)?"
 
 
+def naming(repository):
+    """Matches what comes before the number of an issue of REPOSITORY."""
+    repository = re.escape(repository)
+    return rf"(?:https://github\.com/{repository}/issues/|{repository}#|#|GH-)"
+
+
 def link(words, repository, issue=r"\d+", code=f"{CODE}|"):
     """Matches code, or one of WORDS linking an issue of REPOSITORY."""
-    repository = re.escape(repository)
     return re.compile(rf"{code}\b(?P<word>{words})(?P<gap>:?\s+)"
-                      rf"(?P<target>(?:https://github\.com/{repository}/issues/|{repository}#|#|GH-)"
+                      rf"(?P<target>{naming(repository)}"
                       rf"(?P<issue>{issue})(?!\d))", re.IGNORECASE)
 
 
@@ -51,6 +56,8 @@ def is_reverted(commit, subject, undone):
 
 
 ITEM = re.compile(r"^(?P<indent> {0,3})(?:[-*+]|\d+[.)])\s+(?P<text>\S.*)")
+# A line that only opens or closes a block, too far in for CODE.
+FENCE = re.compile(r"\s+(?:```|~~~)[^\s`]*\s*")
 HEADING = re.compile(r"^ {0,3}(?P<level>#{1,6})\s+\S")
 # How each line of an account ends: "Stop X: done, tests/x.py", "Y: not done, #12".
 # Whatever follows the outcome counts, in any markup.
@@ -80,13 +87,25 @@ def listed(body):
     return [items for items in lists if len(items) > 1]
 
 
-def accounts(description, issue):
-    """The items under each heading of DESCRIPTION that names ISSUE, down to
-    the next heading of its level."""
-    found, level, indent = [], 0, 0
-    for line in prose(description).splitlines():
+def shown(code):
+    """In place of a code block: a line as far in as all of the block is, or
+    nothing when it is empty or doesn't end. Code spans stay."""
+    if not code["fence"]:
+        return code[0]
+    lines = [line for line in code[0].splitlines() if line.strip()]
+    if len(lines) < 3 or not lines[-1].lstrip().startswith(code["fence"]):
+        return ""
+    return " " * min(len(line) - len(line.lstrip(" ")) for line in lines) + "\0"
+
+
+def accounts(description, repository, issue):
+    """The items under each heading of DESCRIPTION that names ISSUE of REPOSITORY,
+    down to the next heading of its level."""
+    named = re.compile(rf"(?<![\w./-]){naming(repository)}{issue}(?!\d)", re.IGNORECASE)
+    found, level, indent, inside = [], 0, 0, 0
+    for line in re.sub(CODE, shown, description).splitlines():
         if heading := HEADING.match(line):
-            if re.search(rf"#{issue}(?!\d)", line):
+            if named.search(line):
                 found.append([])
                 level = len(heading["level"])
             elif len(heading["level"]) <= level:
@@ -95,19 +114,23 @@ def accounts(description, issue):
             continue
         elif (item := ITEM.match(line)) and (not found[-1] or len(item["indent"]) <= indent):
             found[-1].append(item["text"])
-            indent = len(item["indent"])
-        elif found[-1] and line.strip():
+            indent, inside = len(item["indent"]), item.start("text")
+        elif line.endswith("\0"):
+            # A block within the item, such as a command's output, is part of what it says.
+            if found[-1] and len(line) > inside:
+                found[-1][-1] += " (code)"
+        elif found[-1] and line.strip() and not FENCE.fullmatch(line):
             found[-1][-1] += " " + line.strip()
     return found
 
 
-def missing_account(description, issue, title, body):
-    """What DESCRIPTION, which closes ISSUE, still has to say about it, or None."""
+def missing_account(description, repository, issue, title, body):
+    """What DESCRIPTION, which closes ISSUE of REPOSITORY, still has to say about it, or None."""
     lists = listed(body)
     if not lists:
         return None
     # Of several headings that name the issue, one is its account.
-    unsaid, found = None, accounts(description, issue)
+    unsaid, found = None, accounts(description, repository, issue)
     for items in found:
         left = [item for item in items if not VERDICT.search(item)]
         if len(left) < len(items) and (unsaid is None or len(left) < len(unsaid)):
