@@ -169,6 +169,30 @@ fn a_usable_device_on_an_older_release_is_offered_its_update_once() {
     let _ = app.update_device_update(Action::Start("build-host".into()));
     assert!(app.device_update_ui.run.is_none());
 
+    // Another window's update replaces the background service without this
+    // one seeing it gone: the new one is asked what it runs, once.
+    let bind = |app: &mut Cagents, id: &str| {
+        let _ = app.update_notifications(notification_ui::Action::HostDisconnected);
+        let _ = app.update_notifications(notification_ui::Action::HostBound(
+            crate::model::HostSessionProof {
+                host_session_id: crate::model::HostSessionId::new(id),
+                boot_id: crate::model::BootId::new("boot"),
+                host_incarnation: crate::model::HostIncarnation::new(id),
+            },
+        ));
+    };
+    app.device_update_ui.release.asked = true;
+    for _ in 0..2 {
+        bind(&mut app, "old");
+        assert_eq!(need(&app), Some(Need::Behind("0.0.1".into())));
+    }
+    bind(&mut app, "new");
+    assert_eq!(need(&app), None);
+    assert!(app.device_update_ui.release.asked, "the new one is asked");
+    let _ = app.update_device_update(Action::Behind("0.0.1".into(), None));
+    bind(&mut app, "new");
+    assert_eq!(need(&app), Some(Need::Behind("0.0.1".into())));
+
     let _ = app.update_device_update(Action::Dismiss);
     let _ = app.update_device_update(Action::Behind("0.0.1".into(), None));
     assert_eq!(need(&app), None);

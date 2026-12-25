@@ -4,8 +4,9 @@
 //! version to keep when the device file changed meanwhile. See
 //! `device_service::copy_edits` for the copy's record and its lifetime.
 use super::*;
-use crate::device_service::copy_edits::{self, Base, Content, Gone, Record, Sent};
+use crate::device_service::copy_edits::{self, Base, Content, Gone, Reason, Record, Sent};
 use notify::Watcher as _;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -28,6 +29,10 @@ const LEFT_COPY_INTERVAL: Duration = Duration::from_secs(15);
 /// How many times in a row a save is sent again from a device file whose
 /// change lost nothing, before it counts as failed.
 const MAX_RESENDS: u8 = 3;
+/// How many returns of the device in a row may send a save that still gets no
+/// answer. A device that answers everything but this save seems to go and
+/// come back around each attempt, which must not go on forever.
+const MAX_RETURNS: u8 = 5;
 
 /// The events that may change a copy. Notify passes its `Any` and `Other`
 /// events, such as a rescan after its queue overflowed, whatever the mask.
@@ -62,6 +67,15 @@ pub(super) struct EditedCopy {
     /// How many times a save went again by itself since one was saved or the
     /// person last acted: see [`MAX_RESENDS`].
     resends: u8,
+    /// The device answered again while a save was under way, which went to the
+    /// connection from before, or while the person was asked about discarding
+    /// one it didn't answer: that save goes again should it get no answer, or
+    /// once the person keeps the edits.
+    returned: bool,
+    /// How many times a save went again because the device came back, since
+    /// one was saved, made anew or the person last acted: see
+    /// [`MAX_RETURNS`].
+    returns: u8,
     /// How far the notice of a large save under way last said it had come,
     /// in tenths.
     tenths: u64,
@@ -77,6 +91,18 @@ impl EditedCopy {
     /// an edit whose save went unanswered.
     fn undone(&self) -> bool {
         !self.record.submitted.is_empty() && self.local.content() == Some(&self.record.base.content)
+    }
+
+    /// The device gave its last save no answer, and the person isn't being
+    /// asked about discarding it.
+    fn unanswered(&self) -> bool {
+        matches!(
+            self.state,
+            State::Failed {
+                failure: Failure::Unanswered(_),
+                discard: false,
+            }
+        )
     }
 
     /// Forgets the submission of a save the device certainly didn't take. An
@@ -127,12 +153,33 @@ enum State {
 /// Why a save didn't happen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Failure {
-    /// Refused or unanswered, for this reason.
+    /// The device or this computer refused it, for this reason.
     Refused(String),
+    /// The device gave no answer: it goes again once the device does.
+    Unanswered(String),
     /// The device's cagents saves only text, which the copy isn't.
     Outdated,
     /// The device file is no longer where the copy was taken from.
     Gone(Gone),
+}
+
+impl From<Reason> for Failure {
+    fn from(reason: Reason) -> Self {
+        if reason.lost {
+            Self::Unanswered(reason.text)
+        } else {
+            Self::Refused(reason.text)
+        }
+    }
+}
+
+/// The copies whose saves the device didn't answer, going to it one after
+/// another now that it answers again.
+#[derive(Default)]
+pub(super) struct Returning {
+    /// The one being read or sent.
+    current: Option<uuid::Uuid>,
+    waiting: VecDeque<uuid::Uuid>,
 }
 
 /// What a copy's watch saw settle.
@@ -179,6 +226,12 @@ pub enum Event {
         id: uuid::Uuid,
         change: Option<Change>,
         asked: bool,
+    },
+    /// What the copy holds now that the device answers again: see
+    /// [`Returning`].
+    Returned {
+        id: uuid::Uuid,
+        change: Option<Change>,
     },
     /// The device holds this many bytes of a save under way, of how many.
     Sending {
@@ -502,7 +555,7 @@ fn send(copy: &Path, record: &Record, content: &Content, progress: impl FnMut(u6
         record,
         content,
         |save| match save {
-            Save::Text(request) => request_editor_write(request).map_err(SaveFailure::from),
+            Save::Text(request) => request_editor_write(request),
             Save::File {
                 root,
                 path,
@@ -511,8 +564,8 @@ fn send(copy: &Path, record: &Record, content: &Content, progress: impl FnMut(u6
             } => file_replace::request_replace(copy, root, path, expected, sha256, progress)
                 .map_err(|failure| match failure {
                     file_replace::Failure::Outdated => SaveFailure::Outdated,
-                    file_replace::Failure::Failed(message) => SaveFailure::Failed(message),
-                    file_replace::Failure::Unanswered(message) => SaveFailure::Unanswered(message),
+                    file_replace::Failure::Failed(reason) => SaveFailure::Failed(reason),
+                    file_replace::Failure::Unanswered(reason) => SaveFailure::Unanswered(reason),
                 }),
         },
         request_observed,
@@ -626,6 +679,8 @@ impl Cagents {
                 state: State::Idle,
                 dirty: false,
                 resends: 0,
+                returned: false,
+                returns: 0,
                 tenths: 0,
                 unwatched: false,
                 hold: writable.hold,
@@ -724,7 +779,7 @@ impl Cagents {
                     "Discard your edits to {name}? They're only in this computer's copy, which \
                      will be deleted."
                 ),
-                Failure::Refused(_) | Failure::Outdated => format!(
+                Failure::Refused(_) | Failure::Unanswered(_) | Failure::Outdated => format!(
                     "Discard your edits to {name}? This computer's copy will be deleted; {name} \
                      on {device} stays as it is."
                 ),
@@ -767,7 +822,7 @@ impl Cagents {
             .with_details(location),
             (
                 State::Failed {
-                    failure: Failure::Refused(reason),
+                    failure: Failure::Refused(reason) | Failure::Unanswered(reason),
                     ..
                 },
                 _,
@@ -800,13 +855,110 @@ impl Cagents {
             } if self.device_ui.open => Some((id, self.device_copies_waiting())),
             _ => None,
         };
+        let settles = match event {
+            Event::Returned { id, .. } => Some((id, false)),
+            Event::Sent { id, .. } => Some((id, true)),
+            _ => None,
+        };
         let task = self.device_copy_event(event);
+        let task = match settles {
+            Some((id, sent)) => Task::batch([task, self.returned_copy_settled(id, sent)]),
+            None => task,
+        };
         match chose {
             Some((id, waiting)) => {
                 Task::batch([task, self.refocus_after_device_copy_choice(id, &waiting)])
             }
             None => task,
         }
+    }
+
+    /// The device answers again: the saves it gave no answer to go to it
+    /// once more, one after another, as Try again sends each. One it answers,
+    /// whatever it says, isn't sent again by itself.
+    pub(super) fn send_unanswered_device_copies(&mut self) -> Task<Message> {
+        let current = self.external_opens.copies_returning.current;
+        let mut waiting = Vec::new();
+        for (&id, copy) in &mut self.external_opens.device_copies {
+            match copy.state {
+                State::Sending
+                | State::Failed {
+                    failure: Failure::Unanswered(_),
+                    discard: true,
+                } => copy.returned = true,
+                _ if copy.unanswered() && current != Some(id) => waiting.push(id),
+                _ => {}
+            }
+        }
+        self.external_opens.copies_returning.waiting = waiting.into();
+        self.send_next_returned_copy()
+    }
+
+    /// Sends the next copy [`Self::send_unanswered_device_copies`] left
+    /// waiting, unless one is on its way or none still waits for the device.
+    fn send_next_returned_copy(&mut self) -> Task<Message> {
+        let opens = &mut self.external_opens;
+        if opens.copies_returning.current.is_some() {
+            return Task::none();
+        }
+        while let Some(id) = opens.copies_returning.waiting.pop_front() {
+            if opens
+                .device_copies
+                .get(&id)
+                .is_some_and(|copy| copy.unanswered() && copy.returns < MAX_RETURNS)
+            {
+                opens.copies_returning.current = Some(id);
+                return self.read_device_copy_as(id, move |change| Event::Returned { id, change });
+            }
+        }
+        Task::none()
+    }
+
+    /// Sends the copy `id`, read as its turn came, unless something else
+    /// became of it meanwhile. One that is missing, or holds other than what
+    /// last settled, may be half written: it keeps its notice, and its watch
+    /// sends what settles.
+    fn send_returned_copy(&mut self, id: uuid::Uuid, change: Option<Change>) -> Task<Message> {
+        let opens = &mut self.external_opens;
+        if opens.copies_returning.current != Some(id) {
+            return Task::none();
+        }
+        let Some((copy, change)) = opens.device_copies.get_mut(&id).zip(change) else {
+            return Task::none();
+        };
+        if !copy.unanswered() || copy.local != change {
+            return Task::none();
+        }
+        copy.returns += 1;
+        copy.resends = 0;
+        self.device_copy_changed(id, change)
+    }
+
+    /// The copy `id` was read as its turn came or, with `sent`, a save of it
+    /// ended: the next one waiting for the device goes, or this one again, if
+    /// the device came back only after its save was on its way.
+    fn returned_copy_settled(&mut self, id: uuid::Uuid, sent: bool) -> Task<Message> {
+        let opens = &mut self.external_opens;
+        let copy = opens.device_copies.get_mut(&id);
+        if copy
+            .as_ref()
+            .is_some_and(|copy| copy.state == State::Sending)
+        {
+            return Task::none();
+        }
+        let current = opens.copies_returning.current == Some(id);
+        if current {
+            opens.copies_returning.current = None;
+        }
+        if let Some(copy) = copy.filter(|copy| sent && copy.unanswered()) {
+            if std::mem::take(&mut copy.returned) {
+                opens.copies_returning.waiting.push_back(id);
+            } else if current {
+                // Gone again: the rest would only wait on it in turn.
+                opens.copies_returning.waiting.clear();
+            }
+        }
+        self.send_next_returned_copy()
     }
 
     fn device_copy_event(&mut self, event: Event) -> Task<Message> {
@@ -816,6 +968,7 @@ impl Cagents {
                 Some(change) => self.device_copy_changed(id, change),
                 None => self.device_copy_unread(id, asked),
             },
+            Event::Returned { id, change } => self.send_returned_copy(id, change),
             Event::Sending {
                 id,
                 received,
@@ -871,6 +1024,7 @@ impl Cagents {
                     return Task::none();
                 }
                 copy.resends = 0;
+                copy.returns = 0;
                 // What the copy holds now, which may not be what last
                 // failed, answers it; a failure again says so again.
                 self.resolve_notice(NoticeKey::DeviceCopy(id));
@@ -904,7 +1058,18 @@ impl Cagents {
                 }
                 self.report_device_copy_state(id);
                 self.report_status_notice();
-                self.focus_device_copy_choice(id, "discard")
+                let focused = self.focus_device_copy_choice(id, "discard");
+                // The device came back while the question stood.
+                let returned = self
+                    .external_opens
+                    .device_copies
+                    .get_mut(&id)
+                    .is_some_and(|copy| std::mem::take(&mut copy.returned));
+                if !returned {
+                    return focused;
+                }
+                self.external_opens.copies_returning.waiting.push_back(id);
+                Task::batch([focused, self.send_next_returned_copy()])
             }
             Event::Discarded {
                 id,
@@ -959,6 +1124,16 @@ impl Cagents {
     /// Reads the copy `id` now, off the UI thread, `asked` by the person's
     /// choice.
     fn read_device_copy(&self, id: uuid::Uuid, asked: bool) -> Task<Message> {
+        self.read_device_copy_as(id, move |change| Event::Read { id, change, asked })
+    }
+
+    /// Reads the copy `id` now, off the UI thread, for the `event` made of
+    /// what it holds.
+    fn read_device_copy_as(
+        &self,
+        id: uuid::Uuid,
+        event: impl Fn(Option<Change>) -> Event + Send + 'static,
+    ) -> Task<Message> {
         let Some(copy) = self.external_opens.device_copies.get(&id) else {
             return Task::none();
         };
@@ -970,9 +1145,7 @@ impl Cagents {
                     .ok()
                     .flatten()
             },
-            move |change| {
-                cosmic::Action::App(Message::DeviceCopy(Event::Read { id, change, asked }))
-            },
+            move |change| cosmic::Action::App(Message::DeviceCopy(event(change))),
         )
     }
 
@@ -1047,6 +1220,7 @@ impl Cagents {
             State::Failed { .. } => copy.resends.min(MAX_RESENDS - 1),
             _ => copy.resends,
         };
+        copy.returns = 0;
         if std::mem::take(&mut copy.unwatched) {
             self.resolve_notice(NoticeKey::DeviceCopyWatch(id));
         }
@@ -1134,6 +1308,7 @@ impl Cagents {
             return Task::none();
         };
         copy.state = State::Sending;
+        copy.returned = false;
         copy.tenths = 0;
         // Something else goes now, so an app saving the discarded edits
         // again saves what the person chose to send.
@@ -1162,7 +1337,10 @@ impl Cagents {
                     })
                     .await
                     .unwrap_or_else(|error| {
-                        (String::new().into(), Sent::Unconfirmed(error.to_string()))
+                        (
+                            String::new().into(),
+                            Sent::Unconfirmed(error.to_string().into()),
+                        )
                     });
                     receiver.close();
                     sent
@@ -1253,6 +1431,7 @@ impl Cagents {
                 copy.record.base = base;
                 copy.record.submitted.clear();
                 copy.resends = 0;
+                copy.returns = 0;
                 copy.state = State::Idle;
                 let destination = copy.record.root.join(&copy.record.path);
                 let saved = format!("Saved {} to {device}", destination.display());
@@ -1302,7 +1481,7 @@ impl Cagents {
             }
             Sent::Failed(reason) | Sent::Unconfirmed(reason) => {
                 copy.dirty = false;
-                self.device_copy_failed(id, Failure::Refused(reason))
+                self.device_copy_failed(id, reason.into())
             }
             // The original, sent only to take back an edit the device turns
             // out not to have: nothing is left to save or choose.
@@ -1351,6 +1530,9 @@ impl Cagents {
         };
         if !confirmed {
             *discard = true;
+            // Its turn to go to the device again passes meanwhile.
+            let returning = &self.external_opens.copies_returning;
+            copy.returned |= returning.current == Some(id) || returning.waiting.contains(&id);
             self.report_device_copy_state(id);
             // The question replaced the notice the keyboard was on.
             self.report_status_notice();
@@ -2553,6 +2735,281 @@ pub(super) mod tests {
         assert!(submitted(&app).is_empty());
         changed(&mut app, id, "original");
         assert_eq!(state(&app, id), State::Idle, "sent once");
+    }
+
+    /// A save that brought back no answer, as when the connection is lost.
+    fn lost() -> Sent {
+        Sent::Failed(Reason {
+            text: "Lost the connection to the device".into(),
+            lost: true,
+        })
+    }
+
+    /// Reads what `task` was started to read, without the saves that follow.
+    async fn read(app: &mut Cagents, task: Task<Message>) {
+        for event in answers(task).await {
+            drop(app.update(Message::DeviceCopy(event)));
+        }
+    }
+
+    fn saved(content: &str) -> Sent {
+        Sent::Saved {
+            base: Base {
+                content: content.into(),
+                revision: other_revision(),
+            },
+            durability: None,
+        }
+    }
+
+    /// Every save the device didn't answer goes to it again once it does,
+    /// one after another and once each time it comes back. One it refused,
+    /// and one the person is asked about discarding, wait for the person.
+    #[tokio::test]
+    async fn a_device_that_answers_again_gets_the_saves_it_did_not_answer() {
+        use crate::daemon_health::State as Health;
+        let copies = [(); 4].map(|()| writable("/remote/project", "first", "original"));
+        let mut app = app();
+        let ids = copies.each_ref().map(|test| {
+            std::fs::write(&test.copy, "mine").unwrap();
+            let id = app.watch_device_copy(test.copy.clone(), test.writable.clone(), false);
+            changed(&mut app, id, "mine");
+            id
+        });
+        let [one, other, refused, discarding] = ids;
+        for id in [one, other, discarding] {
+            sent(&mut app, id, "mine", lost());
+        }
+        sent(&mut app, refused, "mine", Sent::Failed("refused".into()));
+        drop(app.update(Message::DeviceCopy(Event::Discard {
+            id: discarding,
+            confirmed: false,
+        })));
+        let waits = [state(&app, refused), state(&app, discarding)];
+
+        let task = app.send_unanswered_device_copies();
+        read(&mut app, task).await;
+        let sending = |app: &Cagents| {
+            ids.into_iter()
+                .filter(|id| state(app, *id) == State::Sending)
+                .collect::<Vec<_>>()
+        };
+        let [first] = sending(&app)[..] else {
+            panic!("one goes at a time");
+        };
+        assert!(first == one || first == other);
+        round(
+            &mut app,
+            Message::DeviceCopy(Event::Sent {
+                id: first,
+                content: "mine".into(),
+                sent: saved("mine"),
+            }),
+        )
+        .await;
+        let second = if first == one { other } else { one };
+        assert_eq!(sending(&app), [second], "the next follows");
+        assert_eq!(state(&app, first), State::Idle);
+
+        // Gone again before it answered: it waits for the next return.
+        round(
+            &mut app,
+            Message::DeviceCopy(Event::Sent {
+                id: second,
+                content: "mine".into(),
+                sent: lost(),
+            }),
+        )
+        .await;
+        assert!(sending(&app).is_empty(), "once for each return");
+        assert!(in_window(&app, second).is_some(), "said again");
+        drop(app.update(Message::DaemonHealth(Health::Unreachable {
+            since: std::time::SystemTime::now(),
+        })));
+        assert_eq!(app.external_opens.copies_returning.current, None);
+        drop(app.update(Message::DaemonHealth(Health::Responsive)));
+        assert_eq!(app.external_opens.copies_returning.current, Some(second));
+        assert_eq!(
+            [state(&app, refused), state(&app, discarding)],
+            waits,
+            "these wait for the person"
+        );
+    }
+
+    /// The device can be back before a save sent to its old connection is
+    /// given up: that one goes again too, here the original of an edit undone
+    /// after its own save went unanswered.
+    #[tokio::test]
+    async fn a_save_given_up_after_the_device_came_back_goes_again() {
+        let test = writable("/remote/project", "first", "original");
+        let mut app = app();
+        let id = app.watch_device_copy(test.copy.clone(), test.writable.clone(), false);
+        let given_up = || {
+            Sent::Unconfirmed(Reason {
+                text: "Lost the connection to the device".into(),
+                lost: true,
+            })
+        };
+        let unconfirmed = || Event::Sent {
+            id,
+            content: "original".into(),
+            sent: given_up(),
+        };
+        changed(&mut app, id, "mine");
+        sent(&mut app, id, "mine", given_up());
+        changed(&mut app, id, "original");
+        assert_eq!(state(&app, id), State::Sending);
+        drop(app.send_unanswered_device_copies());
+        round(&mut app, Message::DeviceCopy(unconfirmed())).await;
+        assert_eq!(state(&app, id), State::Sending);
+        // The copy holds the original, so what goes takes the edit back.
+        let copy = &app.external_opens.device_copies[&id];
+        assert!(copy.undone());
+        assert!(copy.record.submitted.contains(&copy_edits::digest("mine")));
+
+        round(&mut app, Message::DeviceCopy(unconfirmed())).await;
+        assert!(
+            app.external_opens.device_copies[&id].unanswered(),
+            "once for each return"
+        );
+
+        // A device that comes back around each attempt but never answers it
+        // is left alone in the end, until the person tries again.
+        let mut sends = 1;
+        loop {
+            let task = app.send_unanswered_device_copies();
+            read(&mut app, task).await;
+            if state(&app, id) != State::Sending {
+                break;
+            }
+            sends += 1;
+            assert!(sends <= MAX_RETURNS, "it must end");
+            drop(app.update(Message::DeviceCopy(unconfirmed())));
+        }
+        assert_eq!(sends, MAX_RETURNS);
+        round(&mut app, Message::DeviceCopy(Event::Retry(id))).await;
+        assert_eq!(state(&app, id), State::Sending);
+    }
+
+    /// The person asked to discard the edits between the device's return and
+    /// the copy being read, so nothing goes until they answer.
+    #[tokio::test]
+    async fn a_returned_save_the_person_may_discard_is_not_sent() {
+        let test = writable("/remote/project", "first", "original");
+        std::fs::write(&test.copy, "mine").unwrap();
+        let mut app = app();
+        let id = app.watch_device_copy(test.copy.clone(), test.writable.clone(), false);
+        changed(&mut app, id, "mine");
+        sent(&mut app, id, "mine", lost());
+        let task = app.send_unanswered_device_copies();
+        drop(app.update(Message::DeviceCopy(Event::Discard {
+            id,
+            confirmed: false,
+        })));
+        read(&mut app, task).await;
+        assert!(matches!(
+            state(&app, id),
+            State::Failed { discard: true, .. }
+        ));
+        assert_eq!(app.external_opens.copies_returning.current, None);
+
+        // Kept, they go to the device that came back.
+        round(&mut app, Message::DeviceCopy(Event::KeepEdits(id))).await;
+        assert_eq!(state(&app, id), State::Sending);
+
+        // So they do when it comes back while the question stands, but not
+        // unless it came back.
+        for returns in [false, true] {
+            sent(&mut app, id, "mine", lost());
+            drop(app.update(Message::DeviceCopy(Event::Discard {
+                id,
+                confirmed: false,
+            })));
+            if returns {
+                let task = app.send_unanswered_device_copies();
+                assert!(answers(task).await.is_empty(), "nothing is even read");
+            }
+            round(&mut app, Message::DeviceCopy(Event::KeepEdits(id))).await;
+            assert_eq!(state(&app, id) == State::Sending, returns);
+            if !returns {
+                changed(&mut app, id, "mine");
+                assert_eq!(state(&app, id), State::Sending);
+            }
+        }
+    }
+
+    /// An app can empty a file before it writes it: what the copy holds
+    /// before its watch says it settled never goes to the device.
+    #[tokio::test]
+    async fn a_returned_save_whose_copy_is_being_written_waits_for_its_watch() {
+        let test = writable("/remote/project", "first", "original");
+        std::fs::write(&test.copy, "mine").unwrap();
+        let mut app = app();
+        let id = app.watch_device_copy(test.copy.clone(), test.writable.clone(), false);
+        changed(&mut app, id, "mine");
+        sent(&mut app, id, "mine", lost());
+
+        std::fs::write(&test.copy, "").unwrap();
+        let task = app.send_unanswered_device_copies();
+        read(&mut app, task).await;
+        let copy = &app.external_opens.device_copies[&id];
+        assert!(copy.unanswered(), "nothing was sent");
+        assert_eq!(copy.returns, 0, "only a save that went counts");
+        assert_eq!(copy.local, Change::Holds("mine".into()));
+        assert_eq!(app.external_opens.copies_returning.current, None);
+
+        std::fs::write(&test.copy, "mine, since").unwrap();
+        changed(&mut app, id, "mine, since");
+        assert_eq!(state(&app, id), State::Sending, "its watch sends it");
+    }
+
+    /// A copy that can't be read here doesn't keep the others from the
+    /// device, whichever comes first.
+    #[tokio::test]
+    async fn a_returned_copy_that_is_missing_does_not_hold_up_the_others() {
+        for missing_first in [true, false] {
+            let copies = [(); 2].map(|()| writable("/remote/project", "first", "original"));
+            let mut app = app();
+            let [missing, kept] = copies.each_ref().map(|test| {
+                std::fs::write(&test.copy, "mine").unwrap();
+                let id = app.watch_device_copy(test.copy.clone(), test.writable.clone(), false);
+                changed(&mut app, id, "mine");
+                sent(&mut app, id, "mine", lost());
+                id
+            });
+            std::fs::remove_file(&copies[0].copy).unwrap();
+            let order = if missing_first {
+                [missing, kept]
+            } else {
+                [kept, missing]
+            };
+            app.external_opens.copies_returning.waiting = order.into();
+
+            // One read for each copy at most before `kept` goes.
+            let mut task = app.send_next_returned_copy();
+            for _ in order {
+                if state(&app, kept) == State::Sending {
+                    break;
+                }
+                let read = answers(std::mem::replace(&mut task, Task::none())).await;
+                for event in read {
+                    task = app.update(Message::DeviceCopy(event));
+                }
+            }
+            assert_eq!(state(&app, kept), State::Sending, "{missing_first}");
+            round(
+                &mut app,
+                Message::DeviceCopy(Event::Sent {
+                    id: kept,
+                    content: "mine".into(),
+                    sent: saved("mine"),
+                }),
+            )
+            .await;
+            assert_eq!(state(&app, kept), State::Idle);
+            assert!(app.external_opens.device_copies[&missing].unanswered());
+            assert_eq!(app.external_opens.copies_returning.current, None);
+        }
     }
 
     /// The original, sent to take back an edit, asks nothing when the device
