@@ -105,12 +105,23 @@ pub(super) static WORKTREE_PR_CACHE: LazyLock<
     Mutex<HashMap<WorktreePrCacheKey, WorktreePrLookup>>,
 > = LazyLock::new(|| Mutex::new(HashMap::new()));
 pub(super) static WORKTREE_PR_LOOKUP_LOCK: Mutex<()> = Mutex::new(());
-/// How many pushes of each branch have been seen, so an answer asked for
-/// before one is not kept as the answer after it.
-pub(super) static WORKTREE_PR_PUSHES: LazyLock<Mutex<HashMap<(GitHubRepoKey, String), u64>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// The pushes of a branch that have been seen, so an answer asked for before
+/// one is not kept as the answer after it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct WorktreePrPushes {
+    count: u64,
+    /// When the last was seen, in Unix seconds.
+    last_at: Option<u64>,
+}
 
-pub(super) fn worktree_pr_pushes(head_repository: &GitHubRepoKey, branch: &str) -> u64 {
+pub(super) static WORKTREE_PR_PUSHES: LazyLock<
+    Mutex<HashMap<(GitHubRepoKey, String), WorktreePrPushes>>,
+> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(super) fn worktree_pr_pushes(
+    head_repository: &GitHubRepoKey,
+    branch: &str,
+) -> WorktreePrPushes {
     WORKTREE_PR_PUSHES
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -123,7 +134,8 @@ pub(super) fn worktree_pr_pushes(head_repository: &GitHubRepoKey, branch: &str) 
 /// request at the checkout's commit is the newest, so the listing shows it
 /// before a lookup would. A push asks again at once
 /// ([`worktree_pr_pushed`]), as does a change the listing shows to one at
-/// another commit.
+/// another commit. Checks move without either, so while the listing shows
+/// the pull request, its row there is the one shown.
 pub(super) const WORKTREE_PR_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 /// How long an open pull request stands while GitHub calls its checks
 /// failing. That can be over a check replaced since, or one whose own checks
@@ -173,11 +185,14 @@ fn github_calls_failing(pr: &crate::github::PullRequest) -> bool {
 /// whatever GitHub said of its pull request may have changed, so its next
 /// refresh asks again. A merged answer stands, being its commit's.
 pub(crate) fn worktree_pr_pushed(head_repository: &GitHubRepoKey, branch: &str) {
-    *WORKTREE_PR_PUSHES
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .entry((head_repository.clone(), branch.to_owned()))
-        .or_default() += 1;
+    {
+        let mut pushes = WORKTREE_PR_PUSHES.lock().unwrap_or_else(|p| p.into_inner());
+        let pushes = pushes
+            .entry((head_repository.clone(), branch.to_owned()))
+            .or_default();
+        pushes.count += 1;
+        pushes.last_at = Some(unix_ms() / 1000);
+    }
     WORKTREE_PR_CACHE
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -366,11 +381,22 @@ pub(super) fn attached_worktree_pull_requests(
         .iter()
         .map(|head| worktree_pr_pushes(&head.head_repository, &head.branch))
         .collect::<Vec<_>>();
+    // Other processes share their answers, and one from before what is known
+    // of a branch here would only repeat it.
+    let changed = ask
+        .iter()
+        .zip(&pushes)
+        .map(|(&index, pushes)| {
+            listed[index]
+                .and_then(|at| u64::try_from(at.as_second()).ok())
+                .max(pushes.last_at)
+        })
+        .collect::<Vec<_>>();
     let reading = crate::github::Reading::start();
-    let mut answers = github.resolve_branch_heads(key, &heads, cancellation);
+    let mut answers = github.resolve_changed_branch_heads(key, &heads, &changed, cancellation);
     github.list_failing_checks(
         key,
-        answers.iter_mut().filter_map(|answer| match answer {
+        answers.iter_mut().filter_map(|(answer, _)| match answer {
             crate::github::BranchPullRequest::Found(pr) => Some(pr.as_mut()),
             _ => None,
         }),
@@ -378,8 +404,9 @@ pub(super) fn attached_worktree_pull_requests(
         cancellation,
     );
     let read = reading.finish();
-    for ((index, answer), pushes) in ask.into_iter().zip(answers).zip(pushes) {
+    for ((index, (answer, shared_at)), pushes) in ask.into_iter().zip(answers).zip(pushes) {
         let (branch, oid, path, head_repository, ids) = &missing[index];
+        let read = shared_at.map_or(read, |at| read.map(|read| shared_read(read, at)));
         let found = match answer {
             crate::github::BranchPullRequest::Found(pr) => (pr.head_ref_oid == *oid
                 || pr_head_is_ancestor(path, &pr.head_ref_oid, oid))
@@ -417,7 +444,7 @@ pub(super) fn attached_worktree_pull_requests(
                 {
                     let now = Instant::now();
                     WorktreePrLookup {
-                        answered: now,
+                        answered: shared_at.map_or(now, |at| shared_instant(now, unix_ms(), at)),
                         used: now,
                         listed: listed[index],
                         found,
@@ -426,6 +453,24 @@ pub(super) fn attached_worktree_pull_requests(
             );
     }
     refresh.sorted()
+}
+
+/// `read` as another process made it at `at`, in Unix seconds, with the same
+/// credentials.
+fn shared_read(read: crate::work::Read, at: u64) -> crate::work::Read {
+    let at_unix_ms = at.saturating_mul(1000);
+    crate::work::Read {
+        at_unix_ms,
+        checks_at_unix_ms: at_unix_ms,
+        ..read
+    }
+}
+
+/// When it was `at`, in Unix seconds, on the clock that says `now` at
+/// `now_unix_ms`.
+fn shared_instant(now: Instant, now_unix_ms: u64, at: u64) -> Instant {
+    let age = Duration::from_millis(now_unix_ms.saturating_sub(at.saturating_mul(1000)));
+    now.checked_sub(age).unwrap_or(now)
 }
 
 impl ArchivedPrRefresh {
@@ -553,10 +598,21 @@ pub(super) fn apply_attached_worktree_prs(
         } else if let Some(pr) = first_recent {
             row.set_pull_request(pr.clone());
         } else if let Some(association) = first_archived.or_else(|| valid_archived().next()) {
-            let pr = &association.pull_request;
-            row.set_archived_pull_request(
-                SidebarPullRequest::from_github(project.id, pr).read_by(association.read),
-            );
+            let found = SidebarPullRequest::from_github(project.id, &association.pull_request)
+                .read_by(association.read);
+            // The association proves whose pull request it is; what it says of
+            // the checks can be far older than the listing. A listing from
+            // before its last change is the older one, and a finished pull
+            // request comes there without its checks and review.
+            let listed = recent.iter().find(|pr| {
+                pr.url == found.url
+                    && !pr.is_terminal()
+                    && pr.updated_at_unix_ms >= found.updated_at_unix_ms
+            });
+            match listed {
+                Some(pr) => row.set_pull_request(pr.clone()),
+                None => row.set_archived_pull_request(found),
+            }
         } else if row.archived_pull_request().is_some_and(|shown| {
             candidates().any(|association| association.pull_request.url == shown.url)
         }) {
@@ -604,5 +660,120 @@ mod tests {
             };
             assert_eq!(worktree_pr_current(&lookup), stands);
         }
+    }
+
+    /// A checkout with a commit it hasn't pushed keeps its branch's lookup
+    /// while checks finish, which the listing shows.
+    #[test]
+    fn a_checkout_ahead_of_its_pull_request_shows_the_listings_checks() {
+        use crate::sidebar::{CheckStatus, WorktreePullRequestState as State};
+        let pull_request = |state: &str, updated: &str, checks: Option<&str>| {
+            let mut pr = crate::github::fixture_pull_request(7);
+            pr.state.0 = state.into();
+            pr.updated_at = updated.into();
+            pr.head_repository = Some(crate::github::GitHubHeadRepository { name: "r".into() });
+            pr.head_repository_owner = Some(crate::github::GitHubActor {
+                login: "o".into(),
+                name: None,
+                is_bot: false,
+            });
+            pr.status_check_rollup = checks.map(|state| {
+                serde_json::from_value(serde_json::json!([
+                    {"__typename": "StatusContext", "context": "All checks", "state": state},
+                ]))
+                .unwrap()
+            });
+            pr
+        };
+        let record = WorktreeRecord {
+            id: crate::model::WorktreeId::new(),
+            path: "/repo/feature".into(),
+            created_at_unix_ms: None,
+            head_oid: Some("b".repeat(40)),
+            branch: Some("refs/heads/feature".into()),
+            detached: false,
+            bare: false,
+            lock: Default::default(),
+            prunable_reason: None,
+        };
+        let shown = |found: crate::github::PullRequest, listed: &[crate::github::PullRequest]| {
+            let project_id = ProjectId::new();
+            let mut row = SidebarWorktree::from_repository(&record, None);
+            row.head_repository = found.head_repository_key();
+            let mut project = SidebarProject::new(
+                project_id,
+                RepositoryId::new(),
+                "repo".into(),
+                "/repo".into(),
+                vec![row],
+                listed
+                    .iter()
+                    .map(|pr| {
+                        SidebarPullRequest::from_github(project_id, pr)
+                            .read_by(Some(crate::work::Read::new("me", 2_000)))
+                    })
+                    .collect(),
+            );
+            project.github_ready = true;
+            apply_attached_worktree_prs(
+                &mut project,
+                &[(record.clone(), None)],
+                &[ArchivedWorktreePr {
+                    pull_request: found,
+                    worktree: record.id,
+                    validated_head: record.head_oid.clone().unwrap(),
+                    read: Some(crate::work::Read::new("me", 1_000)),
+                }],
+            );
+            let pr = project.worktrees[0].pull_request().unwrap();
+            (pr.state.unwrap(), pr.checks, pr.read_at)
+        };
+        let (before, after) = ("2026-12-01T10:00:00Z", "2026-12-01T11:00:00Z");
+        let pending = || pull_request("OPEN", before, Some("PENDING"));
+        let own = (State::Open, CheckStatus::Pending, Some(1_000));
+
+        // CI finishing doesn't change when it was last updated.
+        let failed = pull_request("OPEN", before, Some("FAILURE"));
+        assert_eq!(
+            shown(pending(), &[failed]),
+            (State::Open, CheckStatus::Failing, Some(2_000))
+        );
+        // Not listed, or only another one, it has its own answer.
+        let mut other = pull_request("OPEN", before, Some("FAILURE"));
+        other.number = 8;
+        other.url = "https://github.com/o/r/pull/8".parse().unwrap();
+        assert_eq!(shown(pending(), &[]), own);
+        assert_eq!(shown(pending(), &[other]), own);
+        // A listing from before it merged is the older one, and one that shows
+        // it merged leaves out its checks.
+        let merged = pull_request("MERGED", after, Some("SUCCESS"));
+        let kept = (State::Merged, CheckStatus::Passing, Some(1_000));
+        assert_eq!(shown(merged.clone(), &[pending()]), kept);
+        let sparse = pull_request("MERGED", after, None);
+        assert_eq!(shown(merged, &[sparse]), kept);
+    }
+
+    #[test]
+    fn a_shared_answer_is_as_old_as_its_read() {
+        let read = shared_read(crate::work::Read::new("me", 900_000), 700);
+        assert_eq!(read, crate::work::Read::new("me", 700_000));
+        // The lookup expires as if this process had asked then.
+        let now = Instant::now();
+        let answered = shared_instant(now, 900_500, 700);
+        assert_eq!(now - answered, Duration::from_millis(200_500));
+        // One dated ahead of this clock is no older than now.
+        assert_eq!(shared_instant(now, 900_500, 901), now);
+    }
+
+    #[test]
+    fn a_push_is_dated_so_an_answer_from_before_it_isnt_reused() {
+        let key = GitHubRepoKey::new("github.com", None, "acme", "dated-push").unwrap();
+        assert_eq!(worktree_pr_pushes(&key, "feature").last_at, None);
+        let before = unix_ms() / 1000;
+        worktree_pr_pushed(&key, "feature");
+        let pushes = worktree_pr_pushes(&key, "feature");
+        assert_eq!(pushes.count, 1);
+        assert!(pushes.last_at >= Some(before));
+        assert_eq!(worktree_pr_pushes(&key, "other").count, 0);
     }
 }

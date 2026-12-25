@@ -25,17 +25,22 @@ const OTHER_FRESH_SECS: u64 = 2 * 60;
 /// How soon a read that failed is tried again. Each further failure doubles
 /// it, up to eight times this.
 const RETRY_SECS: u64 = 60;
-/// How long the last answer is shown while no newer one can be had.
+/// How long the last answer is shown while reads miss.
 const KEPT_SECS: u64 = 15 * 60;
+/// How long it is shown while little of the quota is left. GitHub renews a
+/// quota within the hour, and until then the only other answer is the summary
+/// these checks already explained. Finished checks of the same commit change
+/// only when someone runs them again.
+const LOW_QUOTA_KEPT_SECS: u64 = 60 * 60 + KEPT_SECS;
 
 impl<E: ProcessExecutor> GitHubService<E> {
     /// Lists the checks of each open pull request here that GitHub only calls
     /// failing. The answers are shared between processes for a few minutes,
     /// by head commit, and only those not remembered are asked for, unless
     /// little of the quota is left. One whose checks can't be read within
-    /// `wait` keeps its last answer for that commit. Without one, or when they
-    /// don't account for what GitHub says, it stays as it was, so this never
-    /// fails what it is for.
+    /// `wait`, or aren't for the quota, keeps its last answer for that commit
+    /// for a while. Without one, or when they don't account for what GitHub
+    /// says, it stays as it was, so this never fails what it is for.
     pub fn list_failing_checks<'a>(
         &self,
         repository: &GitHubRepoKey,
@@ -74,8 +79,14 @@ impl<E: ProcessExecutor> GitHubService<E> {
             }
         }
         // A request costs the same however few it asks for, so it takes along
-        // the rows due next, unless someone waits for it: more take longer.
-        if wait > BROWSING_CHECKS_WAIT {
+        // the rows due next, unless someone waits for it or it asks again
+        // after a miss: more take longer.
+        let retries = asked.iter().any(|&index| {
+            remembered[index]
+                .as_ref()
+                .is_some_and(|entry| entry.missed.is_some())
+        });
+        if wait > BROWSING_CHECKS_WAIT && !retries {
             fresh.sort_unstable();
             let room = asked.len().next_multiple_of(PULL_REQUEST_CHECKS_BATCH) - asked.len();
             asked.extend(fresh.into_iter().take(room).map(|(_, index)| index));
@@ -99,7 +110,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 let entry = match answer {
                     Numbered::PullRequest(listed) => CachedNumbered {
                         recorded_at: now,
-                        expires_at: now.saturating_add(KEPT_SECS),
+                        expires_at: now.saturating_add(LOW_QUOTA_KEPT_SECS),
                         value: CachedNumberedValue::PullRequest(listed),
                         missed: None,
                     },
@@ -124,13 +135,18 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 let _ = repo_cache::record_numbered_batch(root, updates, now);
             }
         }
+        let kept_secs = if polling::runs_low(&repository.authority()) {
+            LOW_QUOTA_KEPT_SECS
+        } else {
+            KEPT_SECS
+        };
         for (row, entry) in rows.into_iter().zip(remembered) {
             if let Some(CachedNumbered {
                 recorded_at,
                 value: CachedNumberedValue::PullRequest(listed),
                 ..
             }) = entry
-                && now.saturating_sub(recorded_at) < KEPT_SECS
+                && now.saturating_sub(recorded_at) < kept_secs
                 && listed.head_ref_oid == row.head_ref_oid
                 && accounts_for_its_state(&listed)
             {
@@ -186,7 +202,9 @@ fn is_held_back(entry: &CachedNumbered, wait_ms: u64, now: u64) -> bool {
 }
 
 /// What is remembered of a `row` whose read got no answer: its last one, or
-/// that it has none, which is as old as can be.
+/// that it has none, which is as old as can be. Misses are counted from the
+/// first that waited as long as this one, since those of a shorter wait, such
+/// as a page's, say nothing of a longer.
 fn missed(
     last: Option<CachedNumbered>,
     row: &PullRequest,
@@ -196,15 +214,20 @@ fn missed(
     let count = last
         .as_ref()
         .and_then(|last| last.missed)
+        .filter(|missed| missed.wait_ms >= wait_ms)
         .map_or(0, |missed| missed.count);
-    let (recorded_at, value) = match last {
-        Some(last) => (last.recorded_at, last.value),
-        None => (0, CachedNumberedValue::PullRequest(Box::new(row.clone()))),
+    let (recorded_at, expires_at, value) = match last {
+        Some(last) => (last.recorded_at, last.expires_at, last.value),
+        None => (
+            0,
+            0,
+            CachedNumberedValue::PullRequest(Box::new(row.clone())),
+        ),
     };
     CachedNumbered {
         recorded_at,
-        // Past what is shown of it, so misses go on being counted.
-        expires_at: now.saturating_add(KEPT_SECS),
+        // Past the longest wait for a retry, so misses go on being counted.
+        expires_at: expires_at.max(now.saturating_add(KEPT_SECS)),
         value,
         missed: Some(MissedRead {
             at: now,
@@ -661,6 +684,117 @@ mod tests {
         cache.age(KEPT_SECS);
         assert_eq!(miss(), (vec![failing.clone()], vec![vec![7]]));
         assert_eq!(miss(), (vec![failing.clone()], vec![]));
+    }
+
+    /// Whether a refresh that gets no answer asked about `rows`.
+    fn missed_refresh(repository: &GitHubRepoKey, rows: &[PullRequest]) -> bool {
+        !read(repository, rows.to_vec(), |_| None).1.is_empty()
+    }
+
+    #[test]
+    fn each_miss_in_a_row_doubles_the_wait_up_to_eight_minutes() {
+        let cache = SharedCache::new();
+        let repository = repository("backoff-checks");
+        let failing = [row(&repository, 7, "FAILURE")];
+        assert!(missed_refresh(&repository, &failing));
+        for minutes in [1, 2, 4, 8, 8] {
+            // Short of it by more than the test takes.
+            cache.age(minutes * 60 - 30);
+            assert!(!missed_refresh(&repository, &failing), "{minutes}");
+            cache.age(30);
+            assert!(missed_refresh(&repository, &failing), "{minutes}");
+        }
+    }
+
+    #[test]
+    fn a_pages_misses_dont_lengthen_a_refreshs_wait() {
+        let cache = SharedCache::new();
+        let repository = repository("page-misses");
+        let failing = [row(&repository, 7, "FAILURE")];
+        for minutes in [1, 2, 4] {
+            let (_, asked) = read_with(
+                &repository,
+                failing.to_vec(),
+                BROWSING_CHECKS_WAIT,
+                "",
+                |_| None,
+            );
+            assert_eq!(asked, [[7]], "{minutes}");
+            cache.age(minutes * 60);
+        }
+        // The first to wait longer, it is tried again after a minute.
+        assert!(missed_refresh(&repository, &failing));
+        assert!(!missed_refresh(&repository, &failing));
+        cache.age(RETRY_SECS);
+        assert!(missed_refresh(&repository, &failing));
+        cache.age(RETRY_SECS);
+        assert!(!missed_refresh(&repository, &failing));
+    }
+
+    #[test]
+    fn a_retry_takes_no_other_rows_along() {
+        let cache = SharedCache::new();
+        let repository = repository("lone-retry");
+        let head = "a".repeat(40);
+        let rows = [
+            row(&repository, 1, "FAILURE"),
+            row(&repository, 2, "FAILURE"),
+        ];
+        let answer = |number| Some(listed(&repository, number, &head, &[("FAILURE", 5)]));
+        assert!(missed_refresh(&repository, &rows[1..]));
+        let (_, asked) = read(&repository, rows[..1].to_vec(), answer);
+        assert_eq!(asked, [[1]]);
+        cache.age(RETRY_SECS);
+        let (_, asked) = read(&repository, rows.to_vec(), answer);
+        assert_eq!(asked, [[2]]);
+        // Answered, it goes along again with one that is due.
+        cache.age(FAILING_FRESH_SECS - RETRY_SECS);
+        let (_, asked) = read(&repository, rows.to_vec(), answer);
+        assert_eq!(asked, [[1, 2]]);
+    }
+
+    #[test]
+    fn a_replaced_check_stays_replaced_while_little_quota_is_left() {
+        let cache = SharedCache::new();
+        let repository = repository("low-quota-replaced");
+        let head = "a".repeat(40);
+        let failing = row(&repository, 7, "FAILURE");
+        let quota = |remaining: u64| {
+            format!(
+                "HTTP/2.0 200 OK\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: {remaining}\r\nX-RateLimit-Reset: {}\r\n\r\n",
+                polling::now() + 3600
+            )
+        };
+        let read_low = |row: &PullRequest| {
+            let (rows, asked) = read_with(
+                &repository,
+                vec![row.clone()],
+                REFRESH_CHECKS_WAIT,
+                &quota(900),
+                |number| {
+                    Some(listed(
+                        &repository,
+                        number,
+                        &head,
+                        &[("CANCELLED", 1), ("SUCCESS", 5)],
+                    ))
+                },
+            );
+            (rows[0].check_outcome().unwrap(), !asked.is_empty())
+        };
+        // Its own answer says that little is left.
+        assert_eq!(read_low(&failing), (CheckOutcome::Passing, true));
+        cache.age(KEPT_SECS);
+        assert_eq!(read_low(&failing), (CheckOutcome::Passing, false));
+        // Another commit's checks are its own.
+        let mut pushed = failing.clone();
+        pushed.head_ref_oid = "b".repeat(40);
+        assert_eq!(read_low(&pushed), (CheckOutcome::Failing, false));
+        // With the quota back, an answer this old no longer stands for a miss.
+        polling::observed(&repository.authority(), quota(5000).as_bytes());
+        let (rows, asked) = read(&repository, vec![failing.clone()], |_| None);
+        assert_eq!(rows, std::slice::from_ref(&failing));
+        assert_eq!(asked, [[7]]);
     }
 
     #[test]
