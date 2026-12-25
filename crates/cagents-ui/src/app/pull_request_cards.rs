@@ -757,9 +757,10 @@ impl Cagents {
         let check = dialog.check();
         let publishes = push.is_some();
         let branch = dialog.branch.clone();
-        self.report_notice(TransientNotice::progress(
+        let submission = uuid::Uuid::new_v4();
+        self.status = Some(TransientNotice::progress(
             Raised::Asked,
-            NoticeKey::PullRequestCreate(dialog.project_id, dialog.worktree.clone()),
+            NoticeKey::PullRequestCreation(submission),
             if publishes {
                 format!("Publishing {branch}, then creating the pull request…")
             } else {
@@ -784,6 +785,7 @@ impl Cagents {
             .await;
             Message::PullRequestCreated {
                 dialog: Box::new(dialog),
+                submission,
                 generation,
                 published,
                 result,

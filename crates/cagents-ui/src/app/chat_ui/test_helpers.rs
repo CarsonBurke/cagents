@@ -210,6 +210,15 @@ pub(in crate::app) fn ready_message_for_pending_switch(
     ))
 }
 
+/// What Find looks for in the chat in `card`, while it is open.
+#[cfg(test)]
+pub(in crate::app) fn found_for_test(app: &Cagents, card: CardId) -> Option<&str> {
+    match app.cards.get(&card) {
+        Some(CardRuntime::Chat(runtime)) => runtime.find.as_deref(),
+        _ => panic!("the card holds a chat"),
+    }
+}
+
 #[cfg(test)]
 pub(in crate::app) fn show_chat_snapshot_for_test(
     app: &mut Cagents,

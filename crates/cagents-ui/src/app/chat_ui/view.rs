@@ -3962,6 +3962,35 @@ fn delivery_has_body(
     )
 }
 
+/// A delivery's heading as its first line, which its row shows, and the lines
+/// after it, which wait for its detail.
+fn delivery_heading_lines(heading: &str) -> (&str, &str) {
+    heading
+        .split_once(['\r', '\n'])
+        .map_or((heading, ""), |(first, rest)| {
+            (first, rest.trim_start_matches(['\r', '\n']))
+        })
+}
+
+/// How much of a heading's first line its row carries.
+const DELIVERY_TITLE_CHARS: usize = 1024;
+
+/// What an opened delivery draws of its heading above its body, in the order
+/// drawn: the later lines, then a first line longer than its row carries.
+/// Each comes with where in the message a selection finds it.
+fn delivery_heading_detail<'a>(
+    first: &'a str,
+    remainder: &'a str,
+) -> impl Iterator<Item = ([u32; 2], &'a str)> {
+    let overlong = first.chars().nth(DELIVERY_TITLE_CHARS).is_some();
+    [
+        (!remainder.is_empty()).then_some(([3, 0], remainder)),
+        overlong.then_some(([3, 1], first)),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 /// The agent a report's title names, as `Agent "NAME"` or `Agent NAME`
 /// say it.
 fn delivery_agent_name(title: &str) -> Option<&str> {
@@ -4707,7 +4736,10 @@ fn cost_estimate_label(estimate: crate::chat::pricing::CostEstimate) -> (String,
         "{amount} est.{}",
         if estimate.partial { " · observed" } else { "" }
     );
-    let mut tooltip = "API-equivalent text token estimate using the model, cached input, and service tier reported for observed requests. Rates checked 2026-10-12. ChatGPT plan usage is not billed per token; tool fees and regional premiums are excluded.".to_owned();
+    let mut tooltip = format!(
+        "API-equivalent text token estimate using the model, cached input, and service tier reported for observed requests. Rates checked {}. ChatGPT plan usage is not billed per token; tool fees and regional premiums are excluded.",
+        crate::chat::pricing::RATES_CHECKED
+    );
     if estimate.partial {
         tooltip.push_str(" Some usage could not be fully priced or reconciled, including unobserved earlier requests. This is a partial estimate, not a complete chat total.");
     }

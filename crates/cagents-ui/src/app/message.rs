@@ -780,6 +780,8 @@ pub enum Message {
     },
     PullRequestCreated {
         dialog: Box<PullRequestDialog>,
+        /// Whose [`NoticeKey::PullRequestCreation`] this answers.
+        submission: uuid::Uuid,
         generation: u64,
         /// Whether its branch was pushed for it first.
         published: bool,

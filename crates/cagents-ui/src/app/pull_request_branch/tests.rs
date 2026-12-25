@@ -1,8 +1,8 @@
 use super::*;
 use crate::app::dialog_ui::tests::{key_control, key_press};
 use crate::app::tests::{
-    authorize_pull_request_test, context_inspector_test_app, pull_request_completion,
-    pull_request_test_dialog, pull_request_test_failure,
+    authorize_pull_request_test, awaited_pull_request, context_inspector_test_app,
+    pull_request_completion, pull_request_test_dialog, pull_request_test_failure,
 };
 use crate::process::ProcessFailure;
 use crate::repository::{MutationFailure, Oid, PushTarget, ValidatedBranchName};
@@ -441,6 +441,7 @@ fn published(app: &mut Cagents, result: Result<PullRequestCreationOutcome, PullR
     drop(app.update(Message::SubmitPullRequest));
     let failed = Message::PullRequestCreated {
         dialog: Box::new(sent),
+        submission: awaited_pull_request(app).unwrap(),
         generation: app.dialogs.pull_request_generation,
         published: true,
         result,

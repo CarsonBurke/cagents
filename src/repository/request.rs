@@ -195,6 +195,11 @@ pub enum RepositoryRequest {
         worktree: PathBuf,
         checkouts: Vec<PathBuf>,
     },
+    /// Makes one side of a conflict the file and its resolution, answered
+    /// with [`RepositoryReply::Discarded`]: [`Self::RestoreDiscarded`] puts
+    /// the conflict back as it was. A request of its own, so that a device
+    /// from before it refuses it. Appended.
+    ResolveConflict(ResolveConflictRequest),
 }
 
 /// Work put aside in the stash, which all worktrees of a repository share.
@@ -267,6 +272,9 @@ pub struct SavedDiscard {
     /// Names the discard to [`RepositoryRequest::RestoreDiscarded`].
     pub recovery: String,
     pub paths: Vec<RepoPath>,
+    /// It chose a side of a conflict, which putting it back opens again.
+    #[serde(default)]
+    pub conflict: bool,
 }
 
 /// What a discard or its undo did, and the copies still kept.
@@ -276,6 +284,9 @@ pub struct Discarded {
     /// Names the discard to [`RepositoryRequest::RestoreDiscarded`]. `None`
     /// when nothing it took away is left to put back.
     pub recovery: Option<String>,
+    /// [`SavedDiscard::conflict`].
+    #[serde(default)]
+    pub conflict: bool,
 }
 
 impl Discarded {
@@ -284,6 +295,7 @@ impl Discarded {
         Some(SavedDiscard {
             recovery: self.recovery.clone()?,
             paths: self.outcome.applied_paths().to_vec(),
+            conflict: self.conflict,
         })
     }
 
@@ -291,6 +303,7 @@ impl Discarded {
         Self {
             outcome,
             recovery: None,
+            conflict: false,
         }
     }
 }
@@ -337,6 +350,7 @@ impl RepositoryRequest {
             Self::Stage(request) | Self::StageWithConflictMarkers(request) => &request.worktree,
             Self::Unstage(request) => &request.worktree,
             Self::ApplyIndexPatch(request) => &request.worktree,
+            Self::ResolveConflict(request) => &request.worktree,
             Self::Discard(request) | Self::DiscardUndoably(request) => &request.worktree,
             Self::Commit { request, .. } => &request.worktree,
             Self::Push(request)
@@ -383,6 +397,7 @@ impl RepositoryRequest {
             Self::Stage(request) | Self::StageWithConflictMarkers(request) => &mut request.worktree,
             Self::Unstage(request) => &mut request.worktree,
             Self::ApplyIndexPatch(request) => &mut request.worktree,
+            Self::ResolveConflict(request) => &mut request.worktree,
             // Preserve validation of the path the caller supplied.
             Self::Discard(request) | Self::DiscardUndoably(request)
                 if request.worktree.is_absolute() =>
@@ -632,11 +647,13 @@ impl RepositoryReply {
                 ours,
                 theirs,
                 worktree,
+                conflict,
             }) => Self::Diff(DiffContent::Unmerged {
                 base: bound(base),
                 ours: bound(ours),
                 theirs: bound(theirs),
                 worktree: bound(worktree),
+                conflict,
             }),
             reply => reply,
         }
@@ -725,6 +742,19 @@ mod tests {
         let path = RepoPath::parse("src/main.rs").unwrap();
         let oid = Oid::parse("0123456789abcdef0123456789abcdef01234567").unwrap();
         let branch = ValidatedBranchName::parse("main").unwrap();
+        let shown = ShownConflict {
+            base: None,
+            ours: Some(IndexVersion {
+                mode: 0o100_755,
+                oid: oid.clone(),
+            }),
+            theirs: None,
+            file: "absent".into(),
+            head: Some(oid.clone()),
+            operation: Some(OperationKind::Merge),
+            progress: None,
+            applying: None,
+        };
         let replies = [
             RepositoryReply::Mutation(MutationOutcome::PartiallyApplied {
                 paths: vec![path.clone()],
@@ -770,6 +800,11 @@ mod tests {
                 ours: text(3),
                 theirs: DiffSide::Binary { bytes: 9 },
                 worktree: DiffSide::Oversize { bytes: 1 << 30 },
+                conflict: Some(Box::new(Conflict {
+                    shown: shown.clone(),
+                    ours: "main (this branch)".into(),
+                    theirs: "topic (being merged)".into(),
+                })),
             }),
         ];
         let replies = replies.into_iter().chain([
@@ -827,7 +862,13 @@ mod tests {
                 worktree: "/srv/demo".into(),
                 basis: DiffBasis::CommitToParent { oid, parent: None },
                 path: path.clone(),
-                old_path: Some(path),
+                old_path: Some(path.clone()),
+            }),
+            RepositoryRequest::ResolveConflict(ResolveConflictRequest {
+                worktree: "/srv/demo".into(),
+                path,
+                shown,
+                keep: ConflictSide::Theirs,
             }),
             RepositoryRequest::Continue {
                 worktree: "/srv/demo".into(),
@@ -959,5 +1000,50 @@ mod tests {
             serde_json::from_str::<PushOutcome>(&old).unwrap(),
             pushed(Vec::new())
         );
+    }
+
+    /// Choosing a side replaces a file, so a device that doesn't know the
+    /// request, or the side asked for, has to refuse rather than do something
+    /// near it. One that doesn't send the conflict offers no choice.
+    #[test]
+    fn choosing_a_side_of_a_conflict_is_refused_by_what_does_not_know_it() {
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code)]
+        enum OldRequest {
+            Stage(StageRequest),
+            StageWithConflictMarkers(StageRequest),
+            Discard(DiscardRequest),
+        }
+        let sent = RepositoryRequest::ResolveConflict(ResolveConflictRequest {
+            worktree: "/srv/demo".into(),
+            path: RepoPath::parse("src/main.rs").unwrap(),
+            shown: ShownConflict {
+                base: None,
+                ours: None,
+                theirs: None,
+                file: "absent".into(),
+                head: None,
+                operation: None,
+                progress: None,
+                applying: None,
+            },
+            keep: ConflictSide::Ours,
+        });
+        assert!(sent.mutates());
+        assert_eq!(sent.worktree(), Path::new("/srv/demo"));
+        let json = serde_json::to_string(&sent).unwrap();
+        serde_json::from_str::<OldRequest>(&json).unwrap_err();
+        serde_json::from_str::<RepositoryRequest>(&json.replace("\"Ours\"", "\"Both\""))
+            .unwrap_err();
+
+        let old = serde_json::json!({
+            "Unmerged": {
+                "base": text(1), "ours": text(2), "theirs": text(3), "worktree": text(4),
+            }
+        });
+        let DiffContent::Unmerged { conflict, .. } = serde_json::from_value(old).unwrap() else {
+            panic!("expected an unmerged path");
+        };
+        assert_eq!(conflict, None);
     }
 }
