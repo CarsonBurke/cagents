@@ -2920,8 +2920,10 @@ struct Departed {
 
 /// Looking for a [`Departed`] change in what is committed.
 enum Search {
-    /// Stopped when it is dropped.
-    Running(iced::task::Handle),
+    Running(
+        #[expect(dead_code, reason = "held only to stop the search when dropped")]
+        iced::task::Handle,
+    ),
     /// Git couldn't be asked, so it is tried again once the worktree moves,
     /// or for a commit once `HEAD` does, or after a while.
     Failed { retry_at: Instant },

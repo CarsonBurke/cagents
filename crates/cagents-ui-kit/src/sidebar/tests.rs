@@ -18184,13 +18184,7 @@ fn tree_starts_collapsed_and_flat_ignores_expansion() {
         ["src", "src/app.rs", "src/sidebar.rs", "README.md"]
     );
     // Diff and change review always expand, independent of the file tree.
-    let (expanded, _) = visible_file_rows(
-        &source.files,
-        &SidebarState::default().expanded_directories,
-        "",
-        false,
-        true,
-    );
+    let (expanded, _) = visible_file_rows(&source.files, &BTreeSet::new(), "", false, true);
     assert_eq!(
         expanded
             .iter()
@@ -22016,7 +22010,7 @@ fn the_inspector_git_views_are_named_pills() {
 fn a_summary_and_the_pill_beneath_it_count_the_changes_once() {
     let model = panel_model();
     let mut state = panel_state(&model);
-    state.changes_tab = ChangesTab::Changes;
+    state.worktree_view.changes_tab = ChangesTab::Changes;
     let source = model.source_control.as_ref();
     let count = source.unwrap().change_count_label.clone().unwrap();
     let counts = |panel: InspectorPanel<'_>| {
