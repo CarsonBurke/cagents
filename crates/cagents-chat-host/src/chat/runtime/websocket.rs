@@ -494,7 +494,8 @@ impl Actor {
             if self.stop.load(Ordering::Acquire) && closing.is_none() {
                 closing = Some(Instant::now());
             }
-            let busy = self.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
+            let busy = self.state.lock().unwrap_or_else(|p| p.into_inner()).busy
+                && !(interrupt_sent && self.only_a_later_turn_runs());
             if closing.is_some()
                 && !close_sent
                 && !peer_closed

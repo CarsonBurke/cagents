@@ -783,6 +783,7 @@ fn create_inner(
             turn_pricing: Default::default(),
             history_turn: None,
             held_stop: HeldStop::None,
+            interrupted: InterruptedTurn::None,
             stopped: None,
             turn_boundary: NamedTurnBoundary::default(),
             notification_revision: 0,
@@ -961,6 +962,16 @@ fn side_prompt(question: &chat::SideQuestion) -> String {
 /// The JSON-RPC error code of an app-server too busy to take a request now,
 /// which asks to be retried later.
 const SERVER_OVERLOADED: i64 = -32001;
+
+/// The turn an interrupt was for, by the ID Codex gave it.
+#[derive(Default, PartialEq, Eq)]
+enum InterruptedTurn {
+    /// No interrupt was sent, or its turn has no name yet.
+    #[default]
+    None,
+    Named(String),
+    Ended,
+}
 
 /// A stop, which leaves the queue for the reader. Codex starts nothing from it
 /// after an interrupted turn, not even a message added since, until asked for
@@ -1356,6 +1367,8 @@ struct Codex {
     /// A stop asked for while this thread's `turn/start` was unanswered,
     /// sent as `turn/interrupt` once the turn's ID is known.
     held_stop: HeldStop,
+    /// The turn the last interrupt was for.
+    interrupted: InterruptedTurn,
     /// The stop of the running turn, or of the last, until another starts.
     stopped: Option<Stopped>,
     /// Exact live notice authority. Scalar status and paged history must not

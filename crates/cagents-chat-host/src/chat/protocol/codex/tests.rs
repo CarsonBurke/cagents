@@ -2992,6 +2992,25 @@ fn a_message_codex_refuses_after_a_stop_does_not_start_the_queue() {
     }
 }
 
+/// No turn runs by then, so a close has none to wait for.
+#[test]
+fn a_stop_before_the_queue_starts_again_keeps_it() {
+    let (mut adapter, older) = turn_with_a_queue();
+    adapter.command(Command::Interrupt).unwrap();
+    queue_turn(&mut adapter, "first", "interrupted");
+    let (request, since) = queue_message(&mut adapter, "since");
+    assert!(
+        adapter
+            .command(Command::Interrupt)
+            .unwrap()
+            .writes
+            .is_empty()
+    );
+    assert!(adapter.interrupted_turn_ended());
+    adapter.receive(json!({"id":request,"result":{}})).unwrap();
+    assert!(queue_started(&mut adapter, &[&older, &since]).is_none());
+}
+
 /// Codex can refuse what would have started a turn after it closed the
 /// conversation, whose queue is then left alone.
 #[test]
@@ -4081,6 +4100,7 @@ pub(super) fn adapter() -> Codex {
         turn_pricing: Default::default(),
         history_turn: None,
         held_stop: HeldStop::None,
+        interrupted: Default::default(),
         stopped: None,
         turn_boundary: NamedTurnBoundary::default(),
         notification_revision: 0,

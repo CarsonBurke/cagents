@@ -413,17 +413,23 @@ impl Adapter for Codex {
             // asked before a turn is known waits for that reply.
             Command::Interrupt => {
                 self.goals.keep_turn();
-                match self.turn().map(str::to_owned) {
-                    Some(turn) => self.call(&mut step, "turn/interrupt", json!({"threadId":self.thread,"turnId":turn}), Pending::Other)?,
-                    None if self.starting_turn() => self.held_stop = HeldStop::Waiting,
+                self.interrupted = match self.turn().map(str::to_owned) {
+                    Some(turn) => {
+                        self.call(&mut step, "turn/interrupt", json!({"threadId":self.thread,"turnId":turn}), Pending::Other)?;
+                        InterruptedTurn::Named(turn)
+                    }
+                    None if self.starting_turn() => {
+                        self.held_stop = HeldStop::Waiting;
+                        InterruptedTurn::None
+                    }
                     // First, as it also keeps what it withholds from being sent.
-                    None if self.withhold_text_for_goal() => {}
+                    None if self.withhold_text_for_goal() => InterruptedTurn::None,
                     // The turn has stopped, and what was written since is
                     // about to start the next.
                     None if self.stopped.as_ref().is_some_and(|stopped| !stopped.written.is_empty())
-                        && !self.pending.values().any(|pending| matches!(pending, Pending::QueueStart(_))) => {}
+                        && !self.pending.values().any(|pending| matches!(pending, Pending::QueueStart(_))) => InterruptedTurn::Ended,
                     None => return Err("There is no known active Codex turn to interrupt".into()),
-                }
+                };
                 self.stop_queue();
             }
             // The client's form of the model's own `interrupt_agent`: a child
@@ -587,6 +593,15 @@ impl Adapter for Codex {
     fn held_stop(&self) -> HeldStop {
         self.held_stop
     }
+
+    fn interrupted_turn_ended(&self) -> bool {
+        self.interrupted == InterruptedTurn::Ended
+    }
+
+    fn next_turn_due(&self) -> bool {
+        !self.activity.is_busy() && self.goals.next_turn_due()
+    }
+
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
         let reply = frame.get("id").is_some() && frame.get("method").is_none();
         let mut step = self.receive_frame(frame)?;
