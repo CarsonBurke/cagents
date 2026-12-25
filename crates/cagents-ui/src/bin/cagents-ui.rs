@@ -234,7 +234,6 @@ pub(crate) fn main_with_before_start(
         return report(Err(error));
     }
     // SAFETY: no thread has been started yet.
-    #[cfg(target_os = "macos")]
     let ask_login_shell_again = unsafe { cagents::account::probe::login_path::adopt_in_window() };
 
     // Diagnostics come before every other statement. The startup sequence
@@ -278,7 +277,6 @@ pub(crate) fn main_with_before_start(
     let send_diagnostics = cagents::diagnostics::start_chat_send_writer()
         .inspect_err(|_| eprintln!("{PRODUCT}: chat send diagnostics are unavailable"))
         .ok();
-    #[cfg(target_os = "macos")]
     if let Some(ask) = ask_login_shell_again {
         std::thread::spawn(ask);
     }
@@ -1279,6 +1277,7 @@ fn relaunch() -> Result<(), String> {
         .arg("ui")
         .env_remove(cagents::instance::UI_LAUNCH_HANDSHAKE_ENV)
         .env_remove(cagents::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV)
+        .env(cagents::instance::UI_LAUNCH_FROM_APP_ENV, "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

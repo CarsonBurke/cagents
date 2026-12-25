@@ -546,6 +546,30 @@ fn shell_recovery_keeps_selected_provider_homes_without_accepting_other_override
 }
 
 #[test]
+fn a_shell_restarts_after_the_login_shell_changes() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let mut checkpoint = checkpoint(directory.path());
+    let source = &mut checkpoint.terminals[0].source;
+    let install = |name: &str| {
+        let program = directory.path().join(name);
+        fs::write(&program, "").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        program.display().to_string()
+    };
+    source.launch.program = install("fish");
+    assert_eq!(recovery_plan(source).unwrap().1, RecoveryKind::Shell);
+    source.launch.arguments = vec!["-c".into(), "touch already-ran".into()];
+    assert!(recovery_plan(source).is_err());
+    source.launch.arguments.clear();
+    source.launch.program = install("deploy");
+    assert!(recovery_plan(source).is_err());
+    // A shell that is no longer installed starts nothing.
+    source.launch.program = directory.path().join("zsh").display().to_string();
+    assert!(recovery_plan(source).is_err());
+}
+
+#[test]
 fn agent_without_exact_identity_reopens_its_picker_from_the_best_evidence() {
     let directory = tempfile::tempdir().unwrap();
     let mut checkpoint = checkpoint(directory.path());
@@ -1632,6 +1656,40 @@ fn an_unreadable_process_in_an_unmarked_session_is_ruled_out() {
     ));
 }
 
+/// Linux cuts a process name at 15 bytes, which can split a character. One
+/// such program mustn't block every Close and Retry, nor hide a survivor.
+#[cfg(any(feature = "host", feature = "ui"))]
+#[test]
+fn a_process_name_cut_inside_a_character_neither_stops_a_scan_nor_hides_a_survivor() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = checkpoint(directory.path()).terminals.remove(0).source;
+    let name = &"обработка".as_bytes()[..15];
+    assert!(std::str::from_utf8(name).is_err());
+    let pid = u32::MAX - 1;
+    readable_process(directory.path(), pid, "S", "PATH=/bin\0", 100);
+    let process = directory.path().join(pid.to_string());
+    let stat = process_stat(pid, "S", 1, pid, 100);
+    let (before, after) = stat.split_once("process").unwrap();
+    let stat = [before.as_bytes(), name, after.as_bytes()].concat();
+    fs::write(process.join("stat"), stat).unwrap();
+    fs::write(process.join("comm"), [name, b"\n"].concat()).unwrap();
+    let scan = || surviving_process(&source, u32::MAX, directory.path(), &[]);
+    assert_eq!(scan(), Ok(None));
+
+    fs::write(
+        process.join("environ"),
+        format!("CAGENTS_TERMINAL_ID={}\0", source.id),
+    )
+    .unwrap();
+    let survivor = scan().unwrap().unwrap();
+    assert_eq!((survivor.pid, survivor.link), (pid, SurvivorLink::Lineage));
+    assert_eq!(survivor.name.as_deref(), Some("обработ\u{fffd}"));
+
+    // A record without what follows the name still proves nothing.
+    fs::write(process.join("stat"), [before.as_bytes(), name].concat()).unwrap();
+    assert!(matches!(scan(), Err(ScanError::Incomplete(_))));
+}
+
 /// A zombie shows no arguments for as long as its parent leaves it, and it
 /// has stopped running, so it mustn't block every Close and Retry.
 #[cfg(any(feature = "host", feature = "ui"))]
@@ -2441,6 +2499,60 @@ fn carried_terminals_keep_one_identity_one_writer_and_a_consistent_lineage() {
     writers.terminals[0].source.launch = exact.clone();
     writers.terminals[0].recipe = recovery_recipe(&writers.terminals[0].source).unwrap();
     assert!(writers.validate().is_err());
+}
+
+/// An agent that moved on with `/clear` or `/resume` keeps its first
+/// conversation in its arguments. Opening that one elsewhere must not stop an
+/// update that keeps both running.
+#[test]
+fn a_carried_agent_lets_others_keep_the_conversation_it_left() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut saved = checkpoint(directory.path());
+    let terminal = saved.terminals.remove(0);
+    let resuming = |id: &str| LaunchRecipe {
+        program: "claude".into(),
+        arguments: vec!["--resume".into(), id.into()],
+        ..terminal.recipe.clone()
+    };
+    let left = "12345678-1234-4234-8234-123456789abc";
+    let current = "22345678-1234-4234-8234-123456789abc";
+    let mut moved = carry(terminal.clone());
+    moved.source.launch = resuming(left);
+    moved.source.resume_hint = crate::model::agent_recovery::hint_from_launch(&resuming(current));
+    saved.carried.push(moved);
+    let carried_in = |id: &str| {
+        let mut other = carry(terminal.clone());
+        other.source.id = TerminalId::new();
+        other.source.launch = resuming(id);
+        let mut saved = saved.clone();
+        saved.carried.push(other);
+        saved
+    };
+    let refused = |saved: &Checkpoint| {
+        let error = saved.validate().unwrap_err();
+        assert!(error.contains("duplicate conversation writers"), "{error}");
+    };
+    carried_in(left).validate().unwrap();
+    refused(&carried_in(current));
+
+    let mut chat = retained_claude_checkpoint(directory.path()).chats.remove(0);
+    chat.source.launch.session_id = Some(left.into());
+    chat.launch = chat.source.launch.clone();
+    let mut retained = saved.clone();
+    retained.chats.push(chat);
+    retained.validate().unwrap();
+
+    // Starting another writer of it would meet the first agent's arguments.
+    let mut restarted = saved.clone();
+    let mut writer = terminal.clone();
+    writer.source.id = TerminalId::new();
+    writer.source.launch = resuming(left);
+    writer.recipe = recovery_recipe(&writer.source).unwrap();
+    restarted.terminals.push(writer);
+    refused(&restarted);
+    let chat = &mut retained.chats[0];
+    chat.source.native_continuity = crate::chat::NativeContinuity::ReconnectOnly;
+    refused(&retained);
 }
 
 #[test]

@@ -1096,6 +1096,21 @@ impl Cagents {
         };
         Task::batch([navigation, whole])
     }
+
+    /// Shows `selected`'s transcript, or the conversation's own with `None`,
+    /// and searches it for what Find has open. The reader stays where they are.
+    pub(super) fn show_subagent(
+        &mut self,
+        target: Target,
+        selected: Option<String>,
+    ) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        runtime.select_subagent(selected);
+        self.resume_current_find(target, true)
+    }
+
     /// Counts the matches in the reader's row again, once all that was being
     /// added to it is there.
     fn recount_find(&mut self, target: Target) -> Task<Message> {
@@ -1178,6 +1193,9 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        // The window on its way to rows kept over a reconnect is only shown
+        // once it holds the reader's place, wherever among them that is.
+        let moves = moves && runtime.kept_place.is_none();
         let away = place
             .item
             .as_ref()
@@ -1626,6 +1644,8 @@ impl Cagents {
             runtime.find_navigation.cancel_navigation();
         }
         runtime.find_navigation.whole.await_window(at);
+        // The match is beyond the rows kept over a reconnect.
+        runtime.let_go_of_kept_place();
         // A page on its way can move every place, so the window is asked for
         // once it has arrived.
         if !runtime.commands.is_idle()

@@ -459,6 +459,7 @@ impl Cagents {
             chat_preferences: self.settings_persistence.pending_chat_preferences.clone(),
             reset_generation,
             kept_copy: self.settings_persistence.kept_copy.clone(),
+            keeps_trust: self.settings_ui.device_trust.is_some(),
         })
     }
 
@@ -872,6 +873,11 @@ impl Cagents {
         field: SettingsField,
         value: String,
     ) -> Task<Message> {
+        if field == SettingsField::TrustProjectsInChats
+            && let Some(change) = self.trust_projects_on_device(value == "true")
+        {
+            return change;
+        }
         self.settings_ui.pending.remove(&field);
         self.settings_ui.draft.set(field, value.clone());
         match settings_update(&self.settings, field, &value) {
@@ -1385,6 +1391,14 @@ impl Cagents {
         self.settings_persistence.kept_copy = kept;
         let new_chats = self.new_chat_defaults();
         let previous = std::mem::take(&mut self.settings);
+        // This computer's trusted projects aren't shown in a device's window,
+        // so nothing there may change them.
+        if self.settings_ui.device_trust.is_some() {
+            self.settings.trust_projects_in_chats = previous.trust_projects_in_chats;
+            self.settings
+                .project_trust
+                .clone_from(&previous.project_trust);
+        }
         // A second reset asked for while the first is still being saved goes
         // back to what was there before either.
         self.settings_persistence

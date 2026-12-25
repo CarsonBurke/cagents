@@ -36,15 +36,17 @@ pub(super) fn execute(
             base_branch,
         } => {
             let directory = match directory {
-                // A scoped agent runs on the daemon's device, and the work it
-                // files is where it runs the command, not where it launched.
-                None if context.scoped() => std::env::current_dir().ok(),
+                // This computer's directory names nothing on another device,
+                // whoever asks.
                 None if cagents::device::is_remote() => {
                     return Err(AppError::new(
                         "candidate_directory",
                         "Give --directory with an absolute path on the selected device",
                     ));
                 }
+                // The work an agent files is where it runs the command, not
+                // where it launched.
+                None if context.scoped() => std::env::current_dir().ok(),
                 directory => Some(absolute_path(directory)?),
             };
             (

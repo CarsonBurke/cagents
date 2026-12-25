@@ -1470,7 +1470,10 @@ impl Cagents {
                 }
                 if let Some(undone) = self.undo_failed_reset() {
                     effects = undone;
+                    // The notice says how it went. A failed save is never
+                    // acknowledged, so "Saving…" would stay.
                     self.settings_ui.save_error = None;
+                    self.settings_ui.feedback = None;
                     let mut notice = TransientNotice::warning(
                         Raised::Asked,
                         "Couldn't reset your settings, so they are as they were.",
@@ -1519,10 +1522,8 @@ impl Cagents {
                     }
                     // Asked before anything stops: from here on the background
                     // service goes too, which holds up a change made just now.
-                    if let Some(lost) = self.unsent_changes_lost_by(LeavingBy::Update) {
-                        let _ = request.response.send(format!(
-                            "error: {lost} To update without that, close the window it was done in."
-                        ));
+                    if let Some(refusal) = self.unsent_changes_refusing_update() {
+                        let _ = request.response.send(refusal);
                         return Task::none();
                     }
                     // The update restarts every window from what is on disk.
@@ -3077,6 +3078,7 @@ impl Cagents {
             }
             Message::ContextInspector(action) => self.handle_context_inspector_action(action),
             Message::SelectSettingsCategory(category) => {
+                self.forget_project_trust_answers();
                 self.palette.clear_pressed_key_filter();
                 self.settings_ui.search.clear();
                 self.settings_ui.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
@@ -3098,12 +3100,8 @@ impl Cagents {
                 crate::settings_widgets::reveal_content_start()
             }
             Message::SettingsChanged { field, value } => self.apply_setting_input(field, value),
-            Message::TrustProject { project, trusted } => {
-                self.settings.project_trust.insert(project, trusted);
-                let save = self.save_settings_task(false);
-                self.refresh_settings_feedback();
-                save
-            }
+            Message::TrustProject { project, trusted } => self.trust_project(project, trusted),
+            Message::DeviceProjectTrust(action) => self.update_device_project_trust(action),
             Message::SettingsDraftChanged { field, value } => {
                 self.queue_setting_input(field, value)
             }
@@ -3857,6 +3855,7 @@ impl Cagents {
         self.reconcile_terminal_review_owner();
         let settings_due = self.settings_blur_pending();
         let settings = self.flush_settings_on_blur();
+        let trust = self.refresh_project_trust_answers();
         let (close, advanced) = self.settle_close_queue();
         let channels = if channel_cleanup_paused {
             self.resume_project_channel_deletions()
@@ -3864,7 +3863,7 @@ impl Cagents {
             None
         };
         let resumed = channels.is_some();
-        let task = Task::batch([task, settings, close].into_iter().chain(channels));
+        let task = Task::batch([task, settings, trust, close].into_iter().chain(channels));
         // The shared tail can change the workspace of a repaint or camera
         // update too. A close that is still waiting owes no extra work.
         if settings_due
@@ -3894,6 +3893,7 @@ impl Cagents {
         self.sync_popup_keyboard_nav();
         self.note_recent_pane();
         self.report_status_notice();
+        self.settle_device_switch();
         self.resolve_card_notices();
         if projection == Projection::Full && !camera_only {
             self.reconcile_startup_pane_notice();
@@ -4031,6 +4031,8 @@ impl Cagents {
         projection_stage!("automation_accounts", self.sync_automation_accounts());
         let installs = projection_stage!("installs", self.sync_installs());
         let start_page = projection_stage!("start_page", self.sync_start_page());
+        let device_trust =
+            projection_stage!("device_project_trust", self.sync_device_project_trust());
         // Last, after everything above that may change the accounts, so the
         // frame this update ends in reads its conversations' account choices.
         projection_stage!(
@@ -4054,6 +4056,7 @@ impl Cagents {
             arrived,
             installs,
             start_page,
+            device_trust,
         ])
     }
 }

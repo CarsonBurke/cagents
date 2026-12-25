@@ -196,6 +196,7 @@ mod flow_layout;
 mod frozen_source_tests;
 pub(super) mod images;
 mod kept_draft;
+mod kept_place;
 pub(in crate::app) mod limit_wait;
 mod reported_reset;
 use field_value::FieldValue;
@@ -225,6 +226,7 @@ mod permissions;
 mod plan_changes;
 mod preparation;
 mod project_trust;
+pub(in crate::app) use project_trust::Answers as TrustAnswers;
 mod prompt;
 mod prose;
 #[cfg(test)]
@@ -4552,9 +4554,9 @@ pub(super) struct Runtime {
     /// the wakeup: its row says it is stopping while it is still scheduled
     /// and the turn that is to stop it has yet to end.
     schedule_stops: Vec<view::ScheduleStop>,
-    /// The turn a Stop pressed here was for, by its generation: it reads as
-    /// stopping until it ends, whatever its provider still says of it.
-    stopped_turn: Option<u64>,
+    /// The turn a Stop pressed here was for: it reads as stopping until it
+    /// ends, whatever its provider still says of it.
+    stopped_turn: Option<status::StoppedTurn>,
     /// The scheduled run whose details the inspector shows beneath its row.
     schedule_shown: Option<view::ScheduleStop>,
     changes: changes::State,
@@ -4562,6 +4564,12 @@ pub(super) struct Runtime {
     logical_prose: logical_prose::State,
     fork_requested: bool,
     fork_seen: Option<String>,
+    /// The message the person chose, here, to go back to before, until that is
+    /// done or refused.
+    going_back: Option<runtime::GoingBack>,
+    /// The provider's draft with its hidden characters written out, when it
+    /// holds any.
+    revealed_draft: Option<String>,
     snapshot: Arc<Snapshot>,
     prose_layout: Arc<logical_prose::Layout>,
     provider_queue: std::cell::RefCell<prompt::ProviderQueue>,
@@ -4766,8 +4774,8 @@ pub(super) struct Runtime {
     answers: view::Answers,
     /// Answers a window saved, whose question hasn't come back.
     saved_answers: Vec<crate::model::UnsentAnswer>,
-    /// The requests whose answer was sent and may have arrived.
-    doubtful_answers: HashSet<String>,
+    /// The questions whose answer was sent and may have arrived.
+    doubtful_answers: HashSet<unsent_answers::AskedField>,
     /// The pending requests whose refusal the reader is writing a note for.
     denial_notes: HashSet<String>,
     /// The card of each pending request.
@@ -4802,6 +4810,9 @@ pub(super) struct Runtime {
     /// Why something tried in this pane didn't happen, told at the
     /// composer rather than as a failure; see [`composer_note`].
     composer_notes: composer_note::Notes,
+    /// The provider's suggested draft this window has put in the composer,
+    /// until the reader sends what they made of it.
+    placed_offer: Option<String>,
     /// A Send was turned away because another window started the
     /// conversation, which says so again once this composer gives way to it.
     /// Unlike the note, it outlives what changes the draft, such as a paste.
@@ -4880,6 +4891,8 @@ pub(super) struct Runtime {
     /// The conversation index the window was last moved to, while the
     /// reader is still in the unloaded history around it.
     sought: Option<u64>,
+    /// The rows a reader far back keeps while a new connection loads them.
+    kept_place: Option<kept_place::KeptPlace>,
     /// The message of their own the reader is on the way to.
     own_message: Option<own_messages::Going>,
     /// The conversation's window was last told to stay with the reader
@@ -4996,6 +5009,11 @@ const UNSENT_ATTACHMENT_BLOCKER: &str =
     "An attachment hasn't reached its chat's device. Retry or discard it in that chat first.";
 /// The same of a chat without a connection, whose pane offers neither.
 const UNCONNECTED_ATTACHMENT_BLOCKER: &str = "An attachment hasn't reached its chat's device, and that chat isn't connected. Close that chat first, or reconnect it to send the attachment.";
+/// The same of an answer begun to a question that asks for a secret.
+const SECRET_ANSWER_BLOCKER: &str =
+    "Submit or clear the secret answer you started first. Secrets aren't saved.";
+/// The same where the question is behind the chat's terminal.
+const PARKED_SECRET_ANSWER_BLOCKER: &str = "Switch the chat back from its terminal, then submit or clear the secret answer you started. Secrets aren't saved.";
 pub(super) use chat::compose::{COMPACT_COMMAND, PERMISSIONS_COMMAND, permissions_available};
 use chat::compose::{SlashInvocation, slash_invocation};
 

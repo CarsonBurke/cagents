@@ -143,6 +143,9 @@ pub(super) enum NoticeKey {
     /// Browser profile storing cookies without a system keyring, said once.
     #[cfg(target_os = "linux")]
     BrowserKeyring,
+    /// Taking this page over from its agent. The page becoming the person's,
+    /// or its agent going, withdraws it.
+    BrowserTakeOver(crate::model::BrowserId),
     /// Saving the reservation for this already running terminal.
     TerminalSave(CardId, TerminalId),
     /// Starting or restoring the terminal in this card.
@@ -194,6 +197,9 @@ pub(super) enum NoticeKey {
     /// Opening the image the app stores itself with this digest, read
     /// from the device, in another app.
     StoredImageOpen(String),
+    /// Recreating the worktree at this path, which the device didn't answer.
+    /// Reading its project again says how it went.
+    DeviceRecreate(PathBuf),
     /// Worktrees deleted with nothing left to bring back. The report of the
     /// next one names them all, so it takes this one's place.
     WorktreesDeleted,
@@ -201,6 +207,13 @@ pub(super) enum NoticeKey {
     WorktreeRestore(uuid::Uuid),
     /// Reviewing a merged checkout before removing it.
     MergedWorktree(crate::model::WorktreeId),
+    /// The window in this slot, which a switch to this one left open. It
+    /// closing, or its person keeping both, withdraws this.
+    WindowStillOpen(String),
+    /// Switching this window to another device, or opening a device's window,
+    /// which couldn't be done. What stood in the way being over withdraws
+    /// this, and so does trying again.
+    DeviceSwitch,
     /// The device's home disk is almost full, said once until it has room.
     DiskNearlyFull,
     /// Preparing to check out the pull request reviewed in this card.
@@ -852,7 +865,7 @@ pub(super) fn device_layouts_restore_notice(unread: usize) -> Option<TransientNo
 pub(super) fn chat_return_unsaved_notice(card: CardId) -> TransientNotice {
     TransientNotice::error(Raised::Background, "A chat's move to a terminal is not saved")
         .with_details(
-            "The terminal keeps running in this pane, but the change is not saved. If saving does not recover, close the pane: that ends the terminal and clears this notice.",
+            "The terminal is still running. Leave this pane open until cagents can save again; Notices says what is stopping it.",
         )
         .with_key(NoticeKey::ChatReturn(card))
 }
@@ -1426,7 +1439,13 @@ pub(super) fn save_lane_view(
                 "Database: {path}\nFirst failure: {} · Attempts: {attempts}\nLast saved: {last_success}",
                 unix_time_label(*first_failed_at_unix_ms),
             ),
-            "Automatic retries are still running; cagents remains usable.".into(),
+            match category {
+                crate::session::SaveFailureCategory::DiskFull => {
+                    "Free up some space. cagents keeps trying to save."
+                }
+                _ => "cagents keeps trying to save. Leave this window open until it has.",
+            }
+            .into(),
             None,
         ),
         SessionSaveHealth::RetryExhausted {
@@ -1490,7 +1509,7 @@ pub(super) fn save_lane_view(
             NoticeSeverity::Error,
             "Changes in this window can't be saved".to_owned(),
             format!("Database: {path}\nLast saved: {last_success}"),
-            "Keep cagents open if you need the running terminals, then restart it to save again."
+            "Copy anything you haven't sent or saved, then restart cagents. Your chats and terminals keep running."
                 .into(),
             None,
         ),

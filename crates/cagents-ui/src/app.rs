@@ -49,6 +49,7 @@ mod device_health;
 mod device_keys;
 mod device_load_ui;
 mod device_mirrors;
+mod device_project_trust;
 mod device_reconnect;
 mod device_refusals;
 mod device_source_watch;
@@ -1653,7 +1654,9 @@ impl Application for Cagents {
             );
         }
         let activation_rx = activation_rx.unwrap_or_else(|| async_channel::unbounded().1);
-        let settings_ui = settings_ui::State::from_settings(&settings);
+        let mut settings_ui = settings_ui::State::from_settings(&settings);
+        settings_ui.device_trust = crate::device::selected()
+            .map(|device| device_project_trust::State::new(device.name.clone()));
         let shared_views = shared_views::State::for_workspace(&durable);
         let project_ui = project_ui::State::for_workspace(&durable, &projects);
         let workspace_history = crate::tab_history::TabHistory::from_recent(
@@ -2144,9 +2147,10 @@ impl Application for Cagents {
                 UiActivationSource(self.activation_rx.clone()),
                 ui_activation_stream,
             )
-            .map(|activation| match activation.update {
-                Some(request) => Message::UiUpdate(request),
-                None => match (activation.session, activation.notice) {
+            .map(|activation| match (activation.update, activation.held) {
+                (Some(request), _) => Message::UiUpdate(request),
+                (None, Some(held)) => Message::Device(device_ui::Action::WindowHeld(held)),
+                (None, None) => match (activation.session, activation.notice) {
                     (Some(session), _) => Message::ActivateSession {
                         session,
                         token: activation.token,

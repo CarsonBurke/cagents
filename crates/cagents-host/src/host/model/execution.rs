@@ -2,6 +2,7 @@
 
 mod admission;
 pub(super) mod limits;
+pub(super) mod sandbox;
 pub(super) mod saved_conversation;
 
 pub(in crate::host) use admission::Selection;
@@ -2195,14 +2196,32 @@ impl Registry {
         }
     }
 
-    /// An agent that another agent started in the provider's `conversation`,
-    /// closed or not. Reopened from the provider's history, a conversation has
+    /// An open agent that another agent started in the provider's
+    /// `conversation`. Reopened from the provider's history, a conversation has
     /// a session no agent is in. A chat's record names its conversation. A
     /// terminal's names one it was started to resume; one seen in it later is
     /// known to its pane alone.
-    pub(in crate::host) fn agent_started_with(
+    pub(in crate::host) fn open_agent_started_with(
         &self,
         conversation: &str,
+    ) -> Result<Option<Agent>, String> {
+        self.agent_started_in(conversation, false)
+    }
+
+    /// [`Self::open_agent_started_with`], or else the closed agent that had
+    /// the conversation last. Closing an agent ends what it may do but not the
+    /// sandbox its conversation runs in.
+    pub(in crate::host) fn open_or_closed_agent_started_with(
+        &self,
+        conversation: &str,
+    ) -> Result<Option<Agent>, String> {
+        self.agent_started_in(conversation, true)
+    }
+
+    fn agent_started_in(
+        &self,
+        conversation: &str,
+        or_closed: bool,
     ) -> Result<Option<Agent>, String> {
         let conversation = conversation.to_lowercase();
         if conversation.is_empty() {
@@ -2216,11 +2235,13 @@ impl Registry {
                      WHERE kind = 'terminal' AND instr(lower(descriptor), ?1) > 0
                  )
                  SELECT record, session_id IS NOT NULL AND session_id IN seen AS shown
-                 FROM agents WHERE shown OR instr(lower(record), ?1) > 0",
+                 FROM agents
+                 WHERE (closed = 0 OR ?2) AND (shown OR instr(lower(record), ?1) > 0)
+                 ORDER BY closed, closed * rowid DESC",
             )
             .and_then(|mut query| {
                 query
-                    .query_map([&conversation], |row| {
+                    .query_map(params![conversation, or_closed], |row| {
                         Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
                     })?
                     .collect::<Result<Vec<_>, _>>()

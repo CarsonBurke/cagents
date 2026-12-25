@@ -645,6 +645,49 @@ fn explicit_recovery_request_binds_original_census_windows_and_typed_origin() {
 }
 
 #[test]
+fn a_captured_terminal_may_have_finished_but_not_belong_to_another_daemon() {
+    for (foreign, accepted) in [(false, true), (true, false)] {
+        let root = crate::test_fixture::tempdir().unwrap();
+        let preparation = preparation(root.path());
+        let path = &preparation.authority.checkpoint_path;
+        let checkpoint = checkpoint(&preparation, "Prepared");
+        save(path, &checkpoint);
+        let source = preparation.authority.source.clone();
+        let mut census = preparation.authority.census.clone();
+        let mut other = census.terminals[0].clone();
+        other.id = TerminalId::new();
+        other.continuity = if foreign {
+            TerminalContinuity::DetachedSameBoot {
+                host_session_id: source.host_session_id.clone(),
+                boot_id: source.boot_id.clone(),
+                host_incarnation: HostIncarnation::new("another-daemon"),
+            }
+        } else {
+            TerminalContinuity::RelaunchAvailable {
+                recipe: other.launch.clone(),
+                last_exit: None,
+            }
+        };
+        census.terminals.push(other);
+        persist_bound_capture(
+            path,
+            &CapturedCensus {
+                producer: Some(CaptureProducer::Acknowledged {
+                    job: preparation.authority.job.clone(),
+                    request_hash: preparation.authority.job_request_hash.clone(),
+                }),
+                source,
+                checkpoint_hash: Some(digest(&checkpoint)),
+                census,
+                windows: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(PendingRecovery::inspect_at(path).is_ok(), accepted);
+    }
+}
+
+#[test]
 fn explicit_recovery_uses_exact_census_bytes_with_unknown_fields() {
     let root = crate::test_fixture::tempdir().unwrap();
     let preparation = preparation(root.path());

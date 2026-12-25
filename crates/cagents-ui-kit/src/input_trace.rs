@@ -413,8 +413,8 @@ struct Sample {
     /// Window positions of the two latest pointer samples.
     previous: Option<Point>,
     current: Option<Point>,
-    /// When a key or a mouse button was last pressed, or an input method
-    /// last changed what it is composing.
+    /// When a key, a mouse button or a finger was last pressed, or an input
+    /// method last changed what it is composing.
     pressed: Option<Instant>,
     /// Whether an input method holds uncommitted text, which moving keyboard
     /// focus would take out from under the person writing it.
@@ -449,7 +449,8 @@ impl InputTrace {
                 sample.previous = None;
                 sample.current = None;
             }
-            Event::Mouse(mouse::Event::ButtonPressed(_)) => {
+            Event::Mouse(mouse::Event::ButtonPressed(_))
+            | Event::Touch(touch::Event::FingerPressed { .. }) => {
                 sample.pressed = Some(Instant::now());
             }
             Event::Keyboard(press @ keyboard::Event::KeyPressed { .. }) => {
@@ -530,8 +531,8 @@ impl InputTrace {
         });
     }
 
-    /// Whether a key or a mouse button was pressed, or an input method
-    /// composed, anywhere in the window at or after `instant`.
+    /// Whether a key, a mouse button or a finger was pressed, or an input
+    /// method composed, anywhere in the window at or after `instant`.
     #[must_use]
     pub fn pressed_since(&self, instant: Instant) -> bool {
         self.0
@@ -1272,14 +1273,20 @@ mod tests {
 
     #[test]
     fn presses_are_timed_wherever_they_land() {
-        let trace = InputTrace::default();
-        let before = Instant::now();
-        assert!(!trace.pressed_since(before));
-        trace.record(&Event::Mouse(mouse::Event::ButtonPressed(
-            mouse::Button::Right,
-        )));
-        assert!(trace.pressed_since(before));
-        assert!(!trace.pressed_since(Instant::now() + std::time::Duration::from_secs(1)));
+        for press in [
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
+            Event::Touch(touch::Event::FingerPressed {
+                id: touch::Finger(1),
+                position: Point::ORIGIN,
+            }),
+        ] {
+            let trace = InputTrace::default();
+            let before = Instant::now();
+            assert!(!trace.pressed_since(before));
+            trace.record(&press);
+            assert!(trace.pressed_since(before), "{press:?}");
+            assert!(!trace.pressed_since(Instant::now() + std::time::Duration::from_secs(1)));
+        }
     }
 
     #[test]

@@ -209,6 +209,9 @@ pub enum Action {
     ),
     /// What the project a draft is about to start in brings was read.
     ProjectTrustChecked(Box<project_trust::Checked>),
+    /// The settings' list of projects was read, by the read's number. `None`
+    /// where it couldn't be.
+    ProjectTrustListed(u64, Option<Vec<cagents_ui_settings::ProjectAnswer>>),
     /// The person chose whether to trust the project a draft asks about.
     AnswerProjectTrust(Target, bool),
     /// Explicitly continue a settled saved-history reader in this same pane.
@@ -303,6 +306,8 @@ pub enum Action {
     Interrupt(Target),
     /// Lets a cancel waiting for its second press lapse, if it is that one.
     DisarmInterrupt(Target, Instant),
+    /// The Stop pressed at this time has had long enough to end its turn.
+    StopOverdue(Target, Instant),
     /// Takes back the message waiting for an automatic account switch to
     /// send it, keeping it in the composer.
     CancelAutomaticSend(CardId),
@@ -642,6 +647,9 @@ pub enum Action {
     /// Goes on toward the turn that filed a candidate, by the ticket of the
     /// press that asked, with what the daemon said of where it is.
     SeekFiledTurn(u64, Option<Result<Option<Box<chat::find::Found>>, String>>),
+    /// Goes on toward the place kept over a reconnect, with what the daemon
+    /// said of where it is.
+    SeekKeptPlace(Target, Option<kept_place::Answer>),
     /// The first and last item on screen, where a search starts from.
     FindFrom(Target, Option<(String, String)>),
     /// Where the person's own message beyond the loaded window is, by the
@@ -929,6 +937,7 @@ impl Action {
             | Self::FindGroups(target, ..)
             | Self::FindWhole(target, ..)
             | Self::FindFrom(target, ..)
+            | Self::SeekKeptPlace(target, ..)
             | Self::OwnMessage(target, ..)
             | Self::FindRoomChanged(target, ..)
             | Self::FindRoomSettled(target)
@@ -1059,6 +1068,7 @@ impl Action {
             Self::DeviceDraftStartPermissionChecked(..) => "DeviceDraftStartPermissionChecked",
             Self::LocalDraftStartPermissionChecked(..) => "LocalDraftStartPermissionChecked",
             Self::ProjectTrustChecked(..) => "ProjectTrustChecked",
+            Self::ProjectTrustListed(..) => "ProjectTrustListed",
             Self::AnswerProjectTrust(..) => "AnswerProjectTrust",
             Self::ResumeSaved(..) => "ResumeSaved",
             Self::HistoryResumeCheckpointed(..) => "HistoryResumeCheckpointed",
@@ -1102,6 +1112,7 @@ impl Action {
             Self::Command(..) => "Command",
             Self::Interrupt(..) => "Interrupt",
             Self::DisarmInterrupt(..) => "DisarmInterrupt",
+            Self::StopOverdue(..) => "StopOverdue",
             Self::CancelAutomaticSend(..) => "CancelAutomaticSend",
             Self::CommandFinished(..) => "CommandFinished",
             Self::StopCameLate(..) => "StopCameLate",
@@ -1243,6 +1254,7 @@ impl Action {
             Self::FindGroups(..) => "FindGroups",
             Self::FindWhole(..) => "FindWhole",
             Self::SeekFiledTurn(..) => "SeekFiledTurn",
+            Self::SeekKeptPlace(..) => "SeekKeptPlace",
             Self::FindFrom(..) => "FindFrom",
             Self::OwnMessage(..) => "OwnMessage",
             Self::FindTryAgain(..) => "FindTryAgain",
@@ -1357,6 +1369,7 @@ impl Action {
                 | Self::DeviceDraftStartPermissionChecked(..)
                 | Self::LocalDraftStartPermissionChecked(..)
                 | Self::ProjectTrustChecked(..)
+                | Self::ProjectTrustListed(..)
                 | Self::DraftPermissionResolved(..)
                 | Self::DraftModelConfigured(..)
                 | Self::RefreshDraftPermissions
@@ -1364,6 +1377,7 @@ impl Action {
                 | Self::FindGroups(..)
                 | Self::FindWhole(..)
                 | Self::SeekFiledTurn(..)
+                | Self::SeekKeptPlace(..)
                 | Self::FindFrom(..)
                 | Self::OwnMessage(..)
                 // The sensor reports a size once.
@@ -1462,6 +1476,7 @@ impl Action {
                 | Self::RestoredPromptHistory(..)
                 | Self::ClearCopied(..)
                 | Self::DisarmInterrupt(..)
+                | Self::StopOverdue(..)
                 | Self::Files(..)
                 | Self::Tick
                 | Self::AccountPicker(_, false)

@@ -49,6 +49,8 @@ pub mod transcript_output;
 
 #[cfg(test)]
 use handshake::HandshakePolicy;
+#[cfg(target_os = "linux")]
+pub use launch::tell_desktop;
 #[cfg(all(feature = "ui", target_os = "linux"))]
 pub(crate) use launch::ui_recovery_deadline;
 pub use launch::{
@@ -725,6 +727,12 @@ impl ControlClient {
     ))]
     pub(crate) fn capabilities(&self) -> crate::terminal_ipc::capabilities::Capabilities {
         self.capabilities
+    }
+
+    /// As if the daemon predated `capability`.
+    #[cfg(all(any(test, feature = "test-support"), feature = "host"))]
+    pub fn forget_capability(&mut self, capability: crate::terminal_ipc::capabilities::Capability) {
+        self.capabilities = self.capabilities.without(capability);
     }
 
     /// The stream and proof of a connection that has asked nothing since its
@@ -3605,6 +3613,24 @@ impl ControlClient {
         }
     }
 
+    /// Refuses a prompt that `authority`'s session would give an agent on the
+    /// selected device, where its daemon would show it as the person's own:
+    /// one from before it told a linked computer's prompts apart.
+    pub fn check_follow_up(&self, authority: &Authority) -> Result<(), ControlError> {
+        use crate::terminal_ipc::capabilities::Capability;
+        match crate::device::selected() {
+            Some(device)
+                if authority.token().is_some() && !self.supports(Capability::LinkedPrompts) =>
+            {
+                Err(ControlError::DeviceAccess(format!(
+                    "{0} runs an earlier version of cagents, which would show this prompt as the person's own, so it was not sent. Send it with `cagents send`, or have cagents updated there with `cagents device update {0}`",
+                    device.name
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// `request` as the calling session makes it on the selected device.
     ///
     /// A session's own capability names it only to this computer's daemon.
@@ -3626,6 +3652,27 @@ impl ControlClient {
         sign: Signer,
         deadline: Option<Instant>,
     ) -> Result<ClientRequest, ControlError> {
+        if let ClientRequest::Agent {
+            authority,
+            operation,
+        } = &request
+            && operation.follows_up()
+        {
+            self.check_follow_up(authority)?;
+        }
+        // Refused here too: a device from before it refused these takes them.
+        if let ClientRequest::Command {
+            authority,
+            operation: crate::commands::Request::Run(run),
+        } = &request
+            && run.agent.is_some()
+            && authority.token().is_some()
+            && crate::device::selected().is_some()
+        {
+            return Err(ControlError::DeviceAccess(
+                crate::commands::NOT_ON_A_DEVICES_AGENT.into(),
+            ));
+        }
         // A proof's own requests are part of renewal.
         if !matches!(
             request,
@@ -3637,6 +3684,7 @@ impl ControlClient {
             ClientRequest::Agent { authority, .. }
             | ClientRequest::Automation { authority, .. }
             | ClientRequest::Command { authority, .. }
+            | ClientRequest::Candidates { authority, .. }
             | ClientRequest::Authenticate { authority } => authority,
             _ => return Ok(request),
         };
@@ -3672,6 +3720,10 @@ impl ControlClient {
             ClientRequest::Command { operation, .. } => ClientRequest::Command {
                 authority: peer,
                 operation,
+            },
+            ClientRequest::Candidates { request, .. } => ClientRequest::Candidates {
+                authority: peer,
+                request,
             },
             ClientRequest::Authenticate { .. } => ClientRequest::Authenticate { authority: peer },
             request => request,
@@ -3822,6 +3874,26 @@ impl ControlClient {
         self.request_named_until(request, deadline)
     }
 
+    /// Waits for mail, or for a change to the device's sessions, on a
+    /// connection [`Self::prove_relay`] proved; `None` from a device whose
+    /// daemon predates listing its sessions, which is sent nothing.
+    #[cfg(feature = "host")]
+    pub fn relay_watch(
+        &mut self,
+        request: crate::device_trust::RelayWatch,
+        deadline: Instant,
+    ) -> Result<Option<crate::device_trust::RelayNews>, ControlError> {
+        use crate::device_trust::{Sessions, SessionsReply};
+        match self.request_named_until(Sessions::Watch(request), deadline)? {
+            Some(SessionsReply::News(news)) => Ok(Some(news)),
+            Some(SessionsReply::Elsewhere(_)) => Err(ControlError::UnexpectedMessage {
+                expected: "a device's mail and sessions",
+                actual: "the sessions on its own devices",
+            }),
+            None => Ok(None),
+        }
+    }
+
     /// Reads this daemon's current mail-relay state for each linked device
     /// whose agents are allowed, or `None` when the daemon predates the query.
     pub fn device_relay_statuses(
@@ -3923,8 +3995,9 @@ impl ControlClient {
     /// `None` from a daemon that predates artifacts.
     pub fn show_artifact(
         &mut self,
-        request: crate::terminal_ipc::named::ArtifactShow,
+        mut request: crate::terminal_ipc::named::ArtifactShow,
     ) -> Result<Option<crate::artifact::Shown>, ControlError> {
+        request.authority = self.device_authority(request.authority)?;
         self.request_named(request)
     }
 

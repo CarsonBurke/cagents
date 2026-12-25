@@ -109,6 +109,19 @@ impl ControlClient {
         )
     }
 
+    /// Reads or changes which projects chats on the daemon's computer trust,
+    /// as a window on another computer does; see
+    /// [`crate::device_service::project_trust`]. `Ok(None)` from a daemon that
+    /// predates it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn project_trust(
+        &mut self,
+        request: crate::device_service::project_trust::Request,
+        timeout: Duration,
+    ) -> Result<Option<crate::device_service::project_trust::Reply>, ControlError> {
+        self.request_named_until(request, Instant::now() + timeout)
+    }
+
     /// Whether a landed worktree may be cleared with others. `Ok(None)` from
     /// a daemon that predates it.
     pub fn plan_worktree_clearing(
@@ -589,6 +602,28 @@ impl ControlClient {
         })
     }
 
+    /// The sessions on the devices agents on the daemon's computer may use;
+    /// see [`crate::device_trust::Sessions::Elsewhere`]. `Ok(None)` from a
+    /// daemon that predates this read, which is sent nothing.
+    pub fn elsewhere(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+    ) -> Result<Option<Vec<crate::device_trust::DeviceSessions>>, ControlError> {
+        use crate::device_trust::{Sessions, SessionsReply};
+        if !self.supports(Sessions::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        match self.request_named(Sessions::Elsewhere { authority })? {
+            Some(SessionsReply::Elsewhere(sessions)) => Ok(Some(sessions)),
+            Some(SessionsReply::News(_)) => Err(ControlError::UnexpectedMessage {
+                expected: "the sessions on linked devices",
+                actual: "a relay's news",
+            }),
+            None => Ok(None),
+        }
+    }
+
     /// Which session holds each card on the Work board of `scope`; see
     /// [`crate::work::holders`]. `Ok(None)` from a daemon that predates this
     /// read, which a caller tells from nobody holding any.
@@ -726,7 +761,7 @@ impl ControlClient {
 
     /// `authority` as the selected device knows it: a hosted session's
     /// capability there, proved as an agent request's is.
-    fn device_authority(
+    pub(super) fn device_authority(
         &mut self,
         authority: crate::agent_execution::Authority,
     ) -> Result<crate::agent_execution::Authority, ControlError> {
@@ -1178,7 +1213,7 @@ mod tests {
     }
 
     #[test]
-    fn a_legacy_hello_never_receives_an_editor_write_or_accounts_history() {
+    fn a_legacy_hello_never_receives_a_request_it_does_not_know() {
         use crate::device_service::editor::Request;
 
         let (stream, mut daemon) = UnixStream::pair().unwrap();
@@ -1271,6 +1306,18 @@ mod tests {
                 .unwrap(),
             None
         );
+        // Nor can it say or change which projects its chats trust.
+        for request in [
+            crate::device_service::project_trust::Request::Read,
+            crate::device_service::project_trust::Request::SetAutomatic(false),
+        ] {
+            assert_eq!(
+                client
+                    .project_trust(request, Duration::from_secs(5))
+                    .unwrap(),
+                None
+            );
+        }
         drop(client);
         peer.join().unwrap();
     }

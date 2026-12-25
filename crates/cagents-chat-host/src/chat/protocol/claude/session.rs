@@ -12,6 +12,32 @@ impl Claude {
         }
     }
 
+    /// Whether a project that is off has `rule` among what it forbids.
+    pub(super) fn limits_with(&self, behavior: chat::PermissionBehavior, rule: &str) -> bool {
+        self.limits
+            .get("permissions")
+            .and_then(|permissions| permissions[behavior.as_str()].as_array())
+            .is_some_and(|rules| rules.iter().any(|known| known == rule))
+    }
+
+    /// The permission settings as the chat shows them. What a project that is
+    /// off forbids is the project's there, though Claude Code has it from the
+    /// launch, as it has the chat's own rules.
+    pub(super) fn shown_permissions(
+        &self,
+        settings: &chat::PermissionSettings,
+    ) -> chat::PermissionSettings {
+        let mut settings = settings.clone();
+        for rule in &mut settings.rules {
+            if rule.source == super::super::claude_permissions::FLAG_SOURCE
+                && self.limits_with(rule.behavior, &rule.rule)
+            {
+                rule.source = "projectSettings".into();
+            }
+        }
+        settings
+    }
+
     /// Replayed history comes from before this process started, so a step
     /// it leaves running ended with an earlier process, such as one the
     /// system stopped. A background agent stays running: another process on
@@ -109,12 +135,17 @@ impl Claude {
         let mut changed = false;
         self.controls.retain(|_, request| {
             let retired = permission_control(request);
-            changed |= retired
-                && (request.get("_cagents_permission_update").is_some()
-                    || request.get("_cagents_deferred_update").is_some());
+            if retired {
+                changed |= changes_permissions(request);
+                self.unconfirmed_permissions
+                    .extend(sent_permission_change(request));
+            }
             !retired
         });
         if changed {
+            // Claude may have made the change all the same, so the next one
+            // starts from a fresh read.
+            self.permissions = None;
             step.events.push(Event::Error {
                 message: "Claude didn't confirm the permission settings change; the panel shows the settings it reports now".into(),
                 fatal: false,
@@ -122,6 +153,54 @@ impl Claude {
         }
         self.permissions_asked = None;
         false
+    }
+
+    /// Whether the settings the chat was saved with may still have to go back
+    /// to Claude, as from its start on. The settings are read and changed
+    /// only once those are back.
+    pub(super) fn restoring_settings(&self) -> bool {
+        !self.restore_settings.is_empty()
+            || self.controls.values().any(|request| {
+                string(request, "subtype") == "initialize"
+                    || request["_cagents_restore_setting"] == true
+            })
+    }
+
+    /// Settles a permission settings read or change that Claude answered with
+    /// a failure. What the last read reported stays in the panel.
+    pub(super) fn permission_request_failed(
+        &mut self,
+        request: &Value,
+        reason: &str,
+        step: &mut Step,
+    ) {
+        self.permissions_asked = None;
+        // Claude had taken a change it was asked to confirm.
+        if string(request, "subtype") == "get_settings" {
+            self.unconfirmed_permissions
+                .extend(sent_permission_change(request));
+        }
+        step.events.push(Event::Error {
+            message: format!("{}: {reason}", permission_failure(request)),
+            fatal: false,
+        });
+    }
+
+    /// Keeps a change that `snapshot` shows, so that the chat has it when it
+    /// comes back.
+    pub(super) fn keep_permission_change(
+        &mut self,
+        snapshot: &super::super::claude_permissions::Snapshot,
+        update: &chat::PermissionSettingsUpdate,
+    ) {
+        let (key, value) = snapshot.flag_setting(update);
+        self.settings.flags.insert(key.into(), value);
+        // One that a project that is off forbids too is now also the chat's.
+        if let chat::PermissionSettingsUpdate::AddRule { behavior, rule } = update
+            && self.limits_with(*behavior, rule)
+        {
+            self.added_rules.push((*behavior, rule.clone()));
+        }
     }
 
     pub(super) fn ask_permissions(&mut self, request: Value) -> Result<Step, String> {
@@ -137,6 +216,10 @@ impl Claude {
         } else {
             self.ready = true;
             step.events.push(Event::Ready(true));
+            if std::mem::take(&mut self.permissions_wanted) {
+                let read = self.ask_permissions(json!({"subtype":"get_settings"}))?;
+                step.writes.extend(read.writes);
+            }
             if self.resumed {
                 // The initialize reply proves --resume loaded this exact
                 // conversation. Publish it after restoring its settings.

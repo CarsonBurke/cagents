@@ -3,6 +3,7 @@
 //! versions whole; a chat's has only what the agent reported of them, and
 //! writes its lines with the same functions.
 use super::diff_selection::{OLD, UNIFIED, line};
+use crate::chat::quotation;
 use crate::diff_view::{DiffMode, DiffModel, DiffRowKind, FOLD_CONTEXT, PatchTarget};
 use crate::text_selection::document::Side;
 use std::fmt::Write as _;
@@ -286,17 +287,9 @@ pub fn quote<'a>(
             .filter(|extension| extension.chars().all(char::is_alphanumeric))
             .unwrap_or("")
     };
-    // Longer than any run of backticks in the code, which would end it.
-    let ticks = code
-        .split(|character| character != '`')
-        .map(str::len)
-        .max()
-        .unwrap_or(0);
-    let fence = "`".repeat((ticks + 1).max(3));
-    let mut quote = format!("About {reference}, in {comparison}:\n\n");
-    let _ = write!(quote, "{fence}{language}\n{code}{fence}\n");
+    let mut quote = quotation::about(reference, comparison, language, &code);
     if shown < count {
-        let _ = writeln!(quote, "(The first {shown} of {count} lines.)");
+        quote.push_str(&quotation::first_of(shown, count));
     }
     quote.push('\n');
     quote
