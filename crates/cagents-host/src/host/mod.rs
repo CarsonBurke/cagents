@@ -2524,6 +2524,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             .request_shutdown();
     }
     host.lifecycle().taking_up().open();
+    taking_up::again::start(&host);
 
     let mut runtime_error = None;
     let mut ordinary_exit_drain: Option<crate::daemon::child_reaper::ExitDrain> = None;

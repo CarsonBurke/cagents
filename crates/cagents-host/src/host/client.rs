@@ -629,9 +629,9 @@ fn serve_connection_inner<R: Into<Answer>>(
             }
             let taking_up = host.lifecycle().taking_up();
             let admitted = if unplaced {
-                taking_up.wait_for(Needs::Everything)
+                taking_up.wait_for(&host, Needs::Everything)
             } else {
-                taking_up.admit_resume(&resume)
+                taking_up.admit_resume(&host, &resume)
             };
             if let Err(error) = admitted {
                 let _ = push_error(&delivery, &host, envelope.request_id, error);
@@ -778,7 +778,7 @@ fn serve_connection_inner<R: Into<Answer>>(
             break;
         }
 
-        if let Err(error) = host.lifecycle().taking_up().admit(&envelope.request) {
+        if let Err(error) = host.lifecycle().taking_up().admit(&host, &envelope.request) {
             if push_error(&delivery, &host, envelope.request_id, error).is_err() {
                 break;
             }

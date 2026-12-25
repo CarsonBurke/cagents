@@ -17,7 +17,6 @@ pub(super) use spawn::{
     spawn_terminal_view_owned, validate_launch, validate_spawn_options,
 };
 pub(crate) use spawn::{send_error, spawn_terminal};
-pub(in crate::host) use upgrade::adopt_prepared_terminal;
 #[cfg(target_os = "linux")]
 pub(super) use upgrade::reconcile_reopened_terminal_authority;
 #[cfg(all(test, target_os = "linux"))]
@@ -31,6 +30,7 @@ pub(super) use upgrade::{
     retire_recovered_upgrade_chat, retire_stopped_upgrade_chat, retire_unattached_upgrade_chat,
     stopped_upgrade_reason, terminal_checkpoint, terminal_input_busy, unresolved_checkpoint,
 };
+pub(in crate::host) use upgrade::{adopt_orphaned_holder, adopt_prepared_terminal};
 #[cfg(target_os = "macos")]
 pub(super) use upgrade::{
     finish_installed_carried_terminals, parked_native_roster_matches,
