@@ -2727,7 +2727,7 @@ fn a_finished_run_read_after_a_restart_stays_finished_over_a_reboot() {
         agent_execution::HostedSession,
         chat::NativeContinuity,
         model::{BootId, CardId, CardKind, HostSessionProof},
-        workspace_model::views::Change,
+        workspace_model::views::{Change, ManagedDisplayIndex},
     };
 
     let (mut registry, _directory, mut definition) = fixture();
@@ -2769,7 +2769,21 @@ fn a_finished_run_read_after_a_restart_stays_finished_over_a_reboot() {
     let after_reboot = BootId::new("after-the-reboot");
     assert_eq!(registry.adopt_reopened_panes(&after_reboot).unwrap(), 0);
     assert!(registry.agent_process_ended(agent.id).unwrap());
-    assert_eq!(registry.agent(agent.id).unwrap().session, Some(source));
+    let agent = registry.agent(agent.id).unwrap();
+    assert_eq!(agent.session, Some(source));
+    let pane = registry
+        .pane_view(card)
+        .unwrap()
+        .unwrap()
+        .panes
+        .into_iter()
+        .find(|pane| pane.id == card)
+        .unwrap();
+    let model = registry.model().unwrap();
+    assert!(
+        ManagedDisplayIndex::new(&model).permits_projection(&agent, &pane),
+        "the run can still be read"
+    );
 }
 
 #[test]
