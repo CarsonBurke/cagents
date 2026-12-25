@@ -4104,7 +4104,9 @@ fn source_control_untracked_status_survives_membership_read_after_leaving_panel(
         }));
     };
     deliver_panel(&mut app, &panel);
-    let row = |app: &Cagents| &app.sidebar_model.project(project).unwrap().worktrees[0];
+    fn row(app: &Cagents) -> &SidebarWorktree {
+        &app.sidebar_model.projects[0].worktrees[0]
+    }
     assert_eq!(sidebar::worktree_indicators(row(&app)).dirty_count, Some(1));
     assert_eq!(
         sidebar::worktree_indicators(row(&app)).dirty,

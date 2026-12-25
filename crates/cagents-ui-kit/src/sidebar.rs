@@ -53,7 +53,7 @@ pub use attention::{
 };
 pub use digest::{
     ChangesDigest, ChatShare, NextStep, SummaryActions, changes_digest, changes_digest_for,
-    changes_summary,
+    changes_summary, conflicts_label,
 };
 
 mod attention_inputs;
