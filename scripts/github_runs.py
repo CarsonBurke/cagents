@@ -745,7 +745,8 @@ def start_missed(checkout, repository, runs, daily, keep):
             status, _, body = ask(f"{workflow}/dispatches", "--method", "POST", "-f", "ref=main")
             if status != 204:
                 raise Refused(f"HTTP {status} {body[:LINE_CHARACTERS]}")
-            said["created"] = now
+            # Not by this clock, which may be ahead: that would keep later ones from being started.
+            said["created"] = due_at
         except Refused as error:
             if error.retry_at:
                 raise

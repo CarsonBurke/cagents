@@ -644,7 +644,7 @@ Post job cleanup."""))
         def asked(at):
             return [path for path in self.read(wait=at - self.now)[1] if "/workflows/" in path]
 
-        # Yesterday's is long off the list of main's newest runs, though no run of a branch or by a push counts.
+        # Yesterday's is long off the list of main's newest runs, and no run of a branch counts.
         midnight = 20 * 24 * hour
         due = midnight + 9 * hour + 41 * 60
         self.now = due - 24 * hour + 300
@@ -660,22 +660,23 @@ Post job cleanup."""))
         self.assertEqual(self.said.getvalue(), "main-build-sentinel: macOS behavior started, as GitHub had not\n")
         self.assertEqual(asked(due + 24 * hour), [], "once a day")
 
-        # GitHub's own, however late, or one started by hand is enough.
-        self.now = due + 24 * hour + 50 * 60
-        self.run_at(2, None, path=MAC, event="schedule", status="queued")
-        self.assertEqual(asked(due + 25 * hour + 1), [])
-        self.assertEqual(asked(due + 48 * hour), [])
+        # GitHub's own within the hour is enough, and so is one that a person started.
+        for day, event in ((1, "schedule"), (2, "workflow_dispatch")):
+            self.now = due + day * 24 * hour + 50 * 60
+            self.run_at(1 + day, None, path=MAC, event=event, status="queued")
+            self.assertEqual(asked(due + (day * 24 + 1) * hour + 1), [], event)
+            self.assertEqual(asked(due + (day + 1) * 24 * hour), [], event)
 
         # One that GitHub refuses is tried again an hour later, and hides nothing that was read.
         self.answers[-1] = [start, 403, {}, "Resource not accessible"]
-        self.run_at(3, "failure")
-        self.job(3)
-        self.assertEqual(asked(due + 49 * hour + 1), [runs, start])
+        self.run_at(4, "failure")
+        self.job(4)
+        self.assertEqual(asked(due + 73 * hour + 1), [runs, start])
         self.assertRegex(self.said.getvalue(), r"^main-build-sentinel: macOS behavior could not be started: .+ HTTP 403\n$")
         known, _ = self.read()
         self.assertEqual(known[RUST]["lanes"], ["cli"])
-        self.assertEqual(asked(due + 50 * hour - 300), [])
-        self.assertEqual(asked(due + 50 * hour + 1), [runs, start])
+        self.assertEqual(asked(due + 74 * hour - 300), [])
+        self.assertEqual(asked(due + 74 * hour + 1), [runs, start])
 
     def test_the_files_no_rust_run_is_for_are_the_workflows_own(self):
         listed = (ROOT / COMPILES).read_text().partition("paths-ignore:\n")[2]
