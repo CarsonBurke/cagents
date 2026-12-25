@@ -348,7 +348,7 @@ fn provider_context_find_reveals_selected_scope_and_restores_disclosure() {
         // Find reveals the closed body; the next navigation indexes it through
         // the actual Catalog worker and binds the glyph-level hit.
         preparation::drain_fixture(runtime);
-        drop(app.handle_chat_ui(Action::FindNext(target, true)));
+        drop(find_navigation::step_for_test(&mut app, target, true));
         let task = app.resume_current_find(target, false);
         let reply = find_navigation::finish_indexing_for_test(&mut app, task);
         drop(app.handle_chat_ui(reply));
