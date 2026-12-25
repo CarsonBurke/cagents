@@ -2921,6 +2921,26 @@ if [ -n "$PREPARE_CANDIDATE" ]; then
     TRANSACTION_COMMITTED=1
     printf 'Prepared cagents %s candidate at %s; running services and launchers were preserved.\n' \
         "$VERSION" "$NEW_VERSION_DIR"
+    # An installed version that would now ask, wait and maybe refuse is replaced
+    # at once instead. Its updater waits for this installer meanwhile.
+    if [ -n "${CAGENTS_UI_UPDATE_GUARD_FD:-}" ]; then
+        taken_over=0
+        installer_tool "$NEW_VERSION_DIR/bin/cagents" take-over-update "$PREPARE_CANDIDATE" \
+            || taken_over=$?
+        if [ "$taken_over" -ge 128 ]; then
+            # Something killed it. A second run goes on from there.
+            taken_over=0
+            installer_tool "$NEW_VERSION_DIR/bin/cagents" take-over-update "$PREPARE_CANDIDATE" \
+                || taken_over=$?
+        fi
+        [ "$taken_over" -lt 128 ] || fail 'the update was cut short; open cagents to start it again'
+        [ "$taken_over" -eq 0 ] || fail 'the update could not be finished'
+        if [ "$(readlink -f -- "$PREFIX/current")" = "$(readlink -f -- "$NEW_VERSION_DIR")" ]; then
+            # The launch fence is gone, so no version is pruned here.
+            rm -f "$NEW_VERSION_DIR/$PREPARED_MARKER" "$NEW_VERSION_DIR/$PREPARED_MANIFEST"
+            refresh_launcher_caches
+        fi
+    fi
     exit 0
 fi
 
