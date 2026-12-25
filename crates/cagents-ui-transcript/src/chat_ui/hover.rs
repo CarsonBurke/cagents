@@ -1510,6 +1510,112 @@ mod tests {
         }
     }
 
+    /// The actions show while they have the keyboard, so a frame after focus
+    /// moves to them they are both laid out in the row and raised over it.
+    /// Tab counts them once, or it comes back to them instead of moving on.
+    #[test]
+    fn shown_actions_are_one_stop_between_their_message_and_the_next_control() {
+        use iced::advanced::widget::{Id, Operation};
+        use iced::runtime::{UserInterface, user_interface::Cache};
+        use iced::widget::{Space, column};
+
+        type Ui<'a> = UserInterface<'a, (), cosmic::Theme, cosmic::Renderer>;
+
+        /// Every focusable that has the keyboard, by its ID.
+        #[derive(Default)]
+        struct Focused(Vec<Option<Id>>);
+        impl Operation for Focused {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(
+                &mut self,
+                id: Option<&Id>,
+                _bounds: iced::Rectangle,
+                state: &mut dyn operation::Focusable,
+            ) {
+                if state.is_focused() {
+                    self.0.push(id.cloned());
+                }
+            }
+        }
+
+        /// Moves focus as the app does, then draws a frame.
+        fn step(ui: &mut Ui<'_>, renderer: &mut cosmic::Renderer, walk: Box<dyn Operation>) {
+            let mut walk = walk;
+            loop {
+                ui.operate(renderer, walk.as_mut());
+                match walk.finish() {
+                    operation::Outcome::Chain(next) => walk = next,
+                    _ => break,
+                }
+            }
+            let _ = ui.update(
+                &[iced::Event::Window(window::Event::RedrawRequested(
+                    std::time::Instant::now(),
+                ))],
+                mouse::Cursor::Unavailable,
+                renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut Vec::new(),
+            );
+        }
+        fn focused(ui: &mut Ui<'_>, renderer: &cosmic::Renderer) -> Vec<Option<Id>> {
+            let mut focused = Focused::default();
+            ui.operate(renderer, &mut focused);
+            focused.0
+        }
+
+        let [before, message, actions, after] =
+            ["before", "message", "actions", "after"].map(Id::new);
+        let button = |id: &Id| {
+            cosmic::widget::button::custom(Space::new().width(20.0).height(20.0))
+                .id(id.clone())
+                .on_press(())
+        };
+        let mut renderer = headless_renderer();
+        let mut ui: Ui<'_> = UserInterface::build(
+            column![
+                button(&before),
+                over_under(
+                    button(&message),
+                    button(&actions),
+                    false,
+                    Place::Beneath(iced::Alignment::Start),
+                    4.0,
+                ),
+                button(&after),
+            ],
+            Size::new(400.0, 400.0),
+            Cache::new(),
+            &mut renderer,
+        );
+
+        let to_actions = || Box::new(operation::focusable::focus::<()>(actions.clone()));
+        step(&mut ui, &mut renderer, to_actions());
+        assert_eq!(focused(&mut ui, &renderer), [Some(actions.clone())]);
+        let mut count = operation::focusable::count();
+        ui.operate(&renderer, &mut operation::black_box(&mut count));
+        let operation::Outcome::Some(count) = count.finish() else {
+            panic!("a count");
+        };
+        assert_eq!((count.focused, count.total), (Some(2), 4));
+
+        step(
+            &mut ui,
+            &mut renderer,
+            Box::new(operation::focusable::focus_previous::<()>()),
+        );
+        assert_eq!(focused(&mut ui, &renderer), [Some(message)], "Shift+Tab");
+        step(&mut ui, &mut renderer, to_actions());
+        step(
+            &mut ui,
+            &mut renderer,
+            Box::new(operation::focusable::focus_next::<()>()),
+        );
+        assert_eq!(focused(&mut ui, &renderer), [Some(after)], "Tab");
+    }
+
     #[test]
     fn under_overlay_preserves_base_height_and_only_reveals_when_hovered_or_pinned() {
         use iced::Alignment;

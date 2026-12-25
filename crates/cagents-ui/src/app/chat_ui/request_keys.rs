@@ -1025,6 +1025,72 @@ mod tests {
         assert_eq!(chat.runtime().snapshot.requests.len(), 1);
     }
 
+    /// A question's words are for the pointer to select: no stop on the way
+    /// back from its first answer, and once clicked they are what a screen
+    /// reader is told has the keyboard.
+    #[test]
+    fn a_questions_words_are_no_stop_and_are_named_once_clicked() {
+        use iced_accessibility::{A11yId, IdEq};
+
+        /// Where the question is drawn.
+        struct Words(Option<iced::Rectangle>);
+        impl Operation for Words {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn text(&mut self, _id: Option<&widget::Id>, bounds: iced::Rectangle, text: &str) {
+                if text == "Which shape?" {
+                    self.0.get_or_insert(bounds);
+                }
+            }
+        }
+
+        let mut chat = Chat::asked(&[question("one")]);
+        let first = {
+            let runtime = chat.runtime();
+            view::question_start_id(chat.target, &question("one"), &runtime.answers).unwrap()
+        };
+        let back = iced::widget::operation::focus_previous().map(cosmic::Action::App);
+        let (_, focused) = chat.plays(focus(first.clone()).chain(back), [drawn()]);
+        assert_ne!(focused, Some(Some(first)), "Shift+Tab moves on");
+        assert_ne!(focused, Some(None), "to a control");
+
+        let mut renderer = crate::app::tests::headless_renderer();
+        let mut words = Words(None);
+        let mut ui = UserInterface::build(
+            chat.app.card_view(chat.card, true, false),
+            WINDOW,
+            std::mem::take(&mut chat.cache),
+            &mut renderer,
+        );
+        ui.operate(&renderer, &mut words);
+        chat.cache = ui.into_cache();
+        let position =
+            words.0.expect("the question is drawn").position() + iced::Vector::new(4.0, 4.0);
+        let press = iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left);
+        let (_, focused) = chat.plays(
+            Task::none(),
+            [vec![
+                iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }),
+                iced::Event::Mouse(press),
+            ]],
+        );
+        let words = focused
+            .flatten()
+            .expect("the words clicked have the keyboard, by their ID");
+        let ui = UserInterface::build(
+            chat.app.card_view(chat.card, true, false),
+            WINDOW,
+            std::mem::take(&mut chat.cache),
+            &mut renderer,
+        );
+        let tree = ui.a11y_nodes(iced::mouse::Cursor::Unavailable);
+        let named = super::super::test_support::a11y_nodes(&tree)
+            .find(|node| IdEq::eq(node.id(), &A11yId::from(words.clone())))
+            .and_then(|node| node.node().label());
+        assert_eq!(named, Some("Which shape?"));
+    }
+
     /// An agent writes a question's answers, and may write one twice or leave
     /// it empty. Each is still a control of its own.
     #[test]
