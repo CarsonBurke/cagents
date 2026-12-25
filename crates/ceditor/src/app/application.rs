@@ -1072,6 +1072,9 @@ impl Application for Editor {
                         self.push_notice(format!("{reason}."));
                         return Task::none();
                     }
+                    if let RepositoryAction::ResolveConflict { shown, keep, .. } = &action {
+                        return self.resolve_conflict(id, shown, *keep);
+                    }
                     if let RepositoryAction::RefreshFiles { .. } = action {
                         return self.refresh(id);
                     }

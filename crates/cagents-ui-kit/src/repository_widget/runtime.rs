@@ -961,6 +961,42 @@ impl RepositoryRuntime {
         runtime
     }
 
+    /// The same file in conflict: changed in `main`, deleted in `topic`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn shown_conflict_fixture(card: CardId) -> (Self, ShownConflict) {
+        let mut runtime = Self::shown_diff_fixture(card);
+        let shown = ShownConflict {
+            base: None,
+            ours: None,
+            theirs: None,
+            file: "absent".into(),
+            head: None,
+            operation: None,
+            progress: None,
+            applying: None,
+        };
+        let text = |text: &str| DiffSide::Text {
+            text: text.into(),
+            bytes: text.len() as u64,
+            executable: false,
+        };
+        runtime.set_diff_state(
+            DiffBasis::IndexToWorktree,
+            DiffState::ready(RenderedDiff::NoText(DiffContent::Unmerged {
+                base: text("removed\nkept\n"),
+                ours: text("added\nkept\n"),
+                theirs: DiffSide::Absent,
+                worktree: text("added\nkept\n"),
+                conflict: Some(Box::new(Conflict {
+                    shown: shown.clone(),
+                    ours: "main (this branch)".into(),
+                    theirs: "topic (being merged)".into(),
+                })),
+            })),
+        );
+        (runtime, shown)
+    }
+
     /// The change at `index` of the comparison on screen, as its controls
     /// name it.
     #[cfg(any(test, feature = "test-support"))]
@@ -4250,6 +4286,49 @@ impl RepositoryRuntime {
             hunks,
             worktree_text: stage.then(|| model.after.to_string()),
         }))
+    }
+
+    /// The conflict on screen, once it is the open file's as last read and
+    /// not one that is being read again.
+    fn shown_conflict(&self) -> Option<&Conflict> {
+        match self.diff_state(&self.diff_basis)? {
+            DiffState::Ready(
+                RenderedDiff::NoText(DiffContent::Unmerged {
+                    conflict: Some(conflict),
+                    ..
+                }),
+                _,
+            ) if !self.index_mutation_in_flight
+                && !self.mutation_refresh_pending
+                && !self.blocks_navigation() =>
+            {
+                Some(conflict)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn can_resolve_conflict(&self) -> bool {
+        self.shown_conflict().is_some()
+    }
+
+    /// What keeping one side of the conflict that was `shown` asks Git to do,
+    /// or `None` when that is no longer the conflict on screen.
+    pub fn conflict_resolution(
+        &self,
+        shown: &ShownConflict,
+        keep: ConflictSide,
+    ) -> Option<ResolveConflictRequest> {
+        let conflict = self.shown_conflict()?;
+        if conflict.shown != *shown {
+            return None;
+        }
+        Some(ResolveConflictRequest {
+            worktree: self.descriptor.worktree.clone(),
+            path: RepoPath::parse(self.diff_pathspec()?.as_os_str()).ok()?,
+            shown: shown.clone(),
+            keep,
+        })
     }
 
     pub(super) fn revert_hunk(&mut self, card: CardId, hunk: &HunkRef) -> Task<RepositoryAction> {

@@ -329,6 +329,47 @@ impl GitFileLock {
         self.owns_lock()
     }
 
+    /// Replaces the file this locks with a copy of `contents`, as Git
+    /// publishes an index: written to the lock, which then takes the file's
+    /// name and so is held no longer. The copy keeps its modification time,
+    /// which Git compares with the files it records.
+    #[cfg(any(feature = "ui", feature = "host"))]
+    pub fn publish(&mut self, contents: &Path) -> Result<(), String> {
+        use std::os::unix::ffi::OsStrExt as _;
+        self.check()?;
+        let name = self
+            .name
+            .as_bytes()
+            .strip_suffix(b".lock")
+            .map(|name| OsStr::from_bytes(name).to_owned())
+            .ok_or("the Git lock has no file to replace")?;
+        let written = (|| {
+            let mut source = fs::File::open(contents)?;
+            let metadata = source.metadata()?;
+            std::io::copy(&mut source, &mut self.file)?;
+            let mode = fs_safety::metadata_beneath(&self.parent, Path::new(&name))
+                .map_err(std::io::Error::other)?
+                .permissions();
+            self.file.set_permissions(mode)?;
+            self.file
+                .set_times(fs::FileTimes::new().set_modified(metadata.modified()?))?;
+            self.file.sync_all()
+        })();
+        // The lock is still this one, and still to be removed, after a write
+        // that failed half-way.
+        self.version = Self::version(&self.file.metadata().map_err(|error| error.to_string())?);
+        written.map_err(|error| format!("cannot write the index: {error}"))?;
+        self.check()?;
+        fs_safety::rename_within(&self.parent, &self.name, &name)
+            .map_err(|error| error.to_string())?;
+        self.active = false;
+        if let Err(error) = fs_safety::sync_directory(&self.parent) {
+            // Published all the same; only a power cut could still undo it.
+            tracing::warn!(%error, "could not sync the index's folder");
+        }
+        Ok(())
+    }
+
     pub fn release(&mut self) -> Result<(), String> {
         if !std::mem::take(&mut self.active) {
             return Ok(());
