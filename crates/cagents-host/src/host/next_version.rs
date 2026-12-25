@@ -1,5 +1,7 @@
 //! Keeps the next version of cagents ready to run: looks for one every hour,
-//! after the computer woke up and on every new network, without a window.
+//! after the computer woke up and on every new network, without a window. It
+//! also keeps what starts cagents from outside of its versions as new as the
+//! version that runs.
 //!
 //! Looking, fetching and trying out happen in a process of their own, which
 //! lets everything else on the computer go first and can be ended at any
@@ -178,10 +180,14 @@ fn keep(program: PathBuf, enabled: fn() -> bool) -> io::Result<Keeper> {
     let mut schedule = Schedule::new(since_boot()?);
     let mut sleeps = SleepWatch::new(NAP);
     let mut network = cagents_stage::network();
+    let mut settled = false;
     service::spawn("cagents-next-version", TICK, move || {
         let Some(observed) = shared.wake.generation() else {
             return Next::Stop;
         };
+        if !settled {
+            settled = settle();
+        }
         let Ok(now) = since_boot() else {
             return wait(&shared, observed, TICK);
         };
@@ -209,6 +215,37 @@ fn keep(program: PathBuf, enabled: fn() -> bool) -> io::Result<Keeper> {
         Next::Continue
     })?;
     Ok(keeper)
+}
+
+/// Renews what starts cagents from outside of its versions, once this is the
+/// version that starts. False means that it is worth another try.
+fn settle() -> bool {
+    let renew = || -> install::Result<bool> {
+        let (install, running) = Install::of_running()?;
+        if install.current()?.name() != running.name() {
+            return Ok(false);
+        }
+        let lock = install.lock()?;
+        install.write_starter(&lock)?;
+        #[cfg(target_os = "linux")]
+        if let Some(folders) = directories::BaseDirs::new() {
+            let desktop = install::Desktop {
+                data: folders.data_dir(),
+                config: folders.config_dir(),
+            };
+            install.write_entries(&lock, &running, desktop)?;
+        }
+        Ok(true)
+    };
+    match renew() {
+        Ok(settled) => settled,
+        Err(install::Error::Busy) => false,
+        Err(install::Error::NotInstalled) => true,
+        Err(error) => {
+            tracing::warn!(%error, "could not renew what starts cagents");
+            true
+        }
+    }
 }
 
 fn wait(shared: &Shared, observed: u64, limit: Duration) -> Next {

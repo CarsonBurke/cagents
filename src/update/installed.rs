@@ -1064,6 +1064,16 @@ const EDITOR_ASSETS: &[&str] = &[
     EDITOR_DESKTOP,
     "icons/hicolor/scalable/apps/io.github.cagents.ceditor.svg",
 ];
+/// Where the installer's link for `member` leads: to the version's own, or to
+/// the one the background service keeps beside the versions.
+fn editor_targets(prefix: &Path, member: &str) -> [PathBuf; 2] {
+    let file = Path::new(member).file_name().unwrap_or_default();
+    [
+        prefix.join("current/share").join(member),
+        prefix.join("entries").join(file),
+    ]
+}
+
 const STANDALONE_EDITOR_LINK: &str = "../lib/ceditor/current/bin/ceditor";
 const EDITOR_LAUNCHER_MARKER: &str = "# cagents managed ceditor launcher v1";
 
@@ -1160,13 +1170,15 @@ pub(super) fn refresh_selected_editor_mime_database(candidate: &InstallLayout) {
 #[cfg(target_os = "linux")]
 fn owns_editor_desktop(prefix: &Path, data: &Path) -> bool {
     let desktop = data.join(EDITOR_DESKTOP);
-    let target = prefix.join("current/share").join(EDITOR_DESKTOP);
+    let targets = editor_targets(prefix, EDITOR_DESKTOP);
     // An earlier installer can have used an alias for this prefix.
-    owned_link_to(&desktop, &target)
+    targets.iter().any(|target| owned_link_to(&desktop, target))
         || (fs::symlink_metadata(&desktop)
             .is_ok_and(|meta| meta.is_symlink() && meta.uid() == crate::daemon::current_uid())
-            && desktop.canonicalize().ok().is_some_and(|resolved| {
-                target.canonicalize().as_ref().is_ok_and(|p| p == &resolved)
+            && desktop.canonicalize().is_ok_and(|resolved| {
+                targets
+                    .iter()
+                    .any(|target| target.canonicalize().is_ok_and(|path| path == resolved))
             }))
 }
 
@@ -1306,9 +1318,10 @@ fn restore_editor_launchers(prefix: &Path, home: &Path, data: &Path) {
 
     for member in EDITOR_ASSETS {
         let path = data.join(member);
-        if remove_link(&path, &prefix.join("current/share").join(member))
-            && *member == EDITOR_DESKTOP
-        {
+        let removed = editor_targets(prefix, member)
+            .iter()
+            .any(|target| remove_link(&path, target));
+        if removed && *member == EDITOR_DESKTOP {
             refresh_editor_mime_database(data);
         }
     }

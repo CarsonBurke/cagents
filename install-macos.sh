@@ -348,7 +348,11 @@ if [ "$UNINSTALL" -eq 1 ]; then
             *) [ -z "$runtime" ] || rm -rf "${runtime%/}/cagents/cagents" ;;
         esac
     fi
-    rm -rf "$PREFIX/versions" "$PREFIX/current"
+    # What the background service keeps beside the versions, and what a change
+    # that was cut off left of it.
+    rm -f "$PREFIX/current" "$PREFIX/previous" "$PREFIX/next" "$PREFIX/start" \
+        "$PREFIX/state.json" "$PREFIX"/.*.new
+    rm -rf "$PREFIX/versions" "$PREFIX/incoming"
     # Keep ownership of a nonempty prefix so it can still be used to reinstall.
     remaining=$(find "$PREFIX" -mindepth 1 -maxdepth 1 ! -name "${MARKER##*/}" -print) \
         || fail "could not inspect $PREFIX; kept its installation marker"

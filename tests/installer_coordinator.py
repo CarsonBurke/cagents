@@ -2657,6 +2657,52 @@ esac
                     self.assert_still_installed()
                     self.assertNotIn("daemon-stop", [e["event"] for e in self.events()])
 
+    def move_entries(self):
+        """Leave what the background service keeps beside the versions."""
+        entries = self.prefix / "entries"
+        entries.mkdir(exist_ok=True)
+        moved = {}
+        for member in ("share/applications/dev.cagents.Cagents.desktop",
+                       "share/autostart/dev.cagents.Cagents.Daemon.desktop",
+                       "share/applications/io.github.cagents.ceditor.desktop"):
+            link = self.managed_link(member)
+            if not link.is_symlink():
+                continue
+            entry = entries / link.name
+            self.write(entry, "[Desktop Entry]\n")
+            link.unlink()
+            link.symlink_to(entry)
+            moved[link] = str(entry)
+        self.assertGreaterEqual(len(moved), 2)
+        return moved
+
+    def test_an_update_leaves_the_entries_where_the_service_keeps_them(self):
+        self.assert_installed(self.install(), 'candidate')
+        moved = self.move_entries()
+        shutil.rmtree(self.prefix / "versions" / VERSION)
+        (self.prefix / "current").unlink()
+        self.calls.unlink()
+        self.assert_installed(self.install(), 'candidate')
+        for link, entry in moved.items():
+            self.assertEqual(os.readlink(link), entry)
+
+    def test_uninstall_removes_what_the_service_keeps_beside_the_versions(self):
+        for uninstaller in self.UNINSTALLERS:
+            with self.subTest(uninstaller=uninstaller):
+                self.install_serving()
+                moved = self.move_entries()
+                for link in ("previous", "next"):
+                    (self.prefix / link).symlink_to(f"versions/{VERSION}")
+                (self.prefix / "incoming/trash").mkdir(parents=True)
+                for name in ("start", "state.json", ".stage.lock", ".state.json.new"):
+                    (self.prefix / name).write_text("")
+                result = self.uninstall(uninstaller)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(self.prefix.exists(), result.stderr)
+                for link in moved:
+                    self.assertFalse(link.is_symlink(), link)
+                self.calls.unlink()
+
     def test_uninstall_after_an_update_lets_the_same_prefix_be_reinstalled(self):
         for uninstaller in self.UNINSTALLERS:
             with self.subTest(uninstaller=uninstaller):
