@@ -312,7 +312,7 @@ impl Adapter for Codex {
                     pending,
                     Pending::Turn { .. }
                         | Pending::QueueAdd
-                        | Pending::QueueStart
+                        | Pending::QueueStart(_)
                         | Pending::QueueList
                         | Pending::LoginRecovery { .. }
                 )
@@ -427,7 +427,7 @@ impl Adapter for Codex {
                     // The turn has stopped, and what was written since is
                     // about to start the next.
                     None if self.stopped.as_ref().is_some_and(|stopped| !stopped.written.is_empty())
-                        && !self.pending.values().any(|pending| matches!(pending, Pending::QueueStart)) => InterruptedTurn::Ended,
+                        && !self.pending.values().any(|pending| matches!(pending, Pending::QueueStart(_))) => InterruptedTurn::Ended,
                     None => return Err("There is no known active Codex turn to interrupt".into()),
                 };
                 self.stop_queue();
@@ -460,7 +460,7 @@ impl Adapter for Codex {
                 if matches!(operation, Command::StartQueued { .. }) && self.stop_unconfirmed() { return Err(STILL_STOPPING.into()); }
                 let (method, id, pending) = match operation {
                     Command::RemoveQueued { id } => ("thread/queue/delete", id.clone(), Pending::QueueDelete(id)),
-                    Command::StartQueued { id } => ("thread/queue/start", id, Pending::QueueStart),
+                    Command::StartQueued { id } => ("thread/queue/start", id, Pending::QueueStart(None)),
                     _ => unreachable!(),
                 };
                 self.call(&mut step, method, json!({"threadId":self.thread,"queuedSubmissionId":id}), pending)?;
