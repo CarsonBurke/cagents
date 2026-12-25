@@ -5521,7 +5521,7 @@ fn a_helper_makes_the_adapter_prepared_for_every_json_lines_provider_and_none_fo
     let mut claude_identity = None;
     for (provider, program) in [
         (Provider::Claude, "claude"),
-        (Provider::Omp, "omp"),
+        (Provider::Omp, "/fixture/omp"),
         (Provider::Antigravity, "agy"),
         (Provider::Muse, "muse"),
     ] {

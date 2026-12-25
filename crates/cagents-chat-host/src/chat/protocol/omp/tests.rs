@@ -7746,6 +7746,44 @@ fn omp_launch(program: String, arguments: &[&str], session_id: Option<&str>) -> 
     }
 }
 
+/// A helper makes the adapter again from what the daemon prepared. By then the
+/// settings may name another mode, or answer where they didn't before.
+#[test]
+fn a_helper_keeps_the_approval_mode_that_was_prepared() {
+    use crate::chat::protocol::{Prepared, create_prepared};
+
+    let directory = tempfile::tempdir().unwrap();
+    let program = directory.path().join("omp");
+    let settle_on = |mode: &str| {
+        std::fs::rename(omp_with_settings(directory.path(), mode), &program).unwrap();
+    };
+    let made_again = |launch: &Launch, changed_to: &str| {
+        let (spec, adapter) = create(launch).unwrap();
+        let prepared = Prepared::of(launch, adapter.as_ref()).unwrap();
+        settle_on(changed_to);
+        let (made, mut adapter) = create_prepared(prepared).unwrap();
+        let mode = adapter
+            .initialize()
+            .unwrap()
+            .events
+            .into_iter()
+            .find_map(|event| match event {
+                Event::PermissionMode(mode) => Some(mode),
+                _ => None,
+            })
+            .flatten();
+        assert_eq!(made.arguments, spec.arguments);
+        mode
+    };
+    settle_on("write");
+    let name = program.to_string_lossy().into_owned();
+    let launch = omp_launch(name, &["--model", "fixture/model"], None);
+    assert_eq!(made_again(&launch, "yolo").as_deref(), Some("write"));
+
+    std::fs::remove_file(&program).unwrap();
+    assert_eq!(made_again(&launch, "yolo"), None);
+}
+
 /// The exact launch a live installation persisted for a native OMP card:
 /// a session directory, no other options, and a UUIDv7 conversation. The
 /// rebuild has to carry that conversation into the resumed argv, because a
