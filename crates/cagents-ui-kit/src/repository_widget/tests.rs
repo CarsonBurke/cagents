@@ -3198,6 +3198,38 @@ fn save_completion_keeps_edits_made_while_the_write_was_in_flight_dirty() {
 }
 
 #[test]
+fn a_save_that_kept_another_version_does_not_blame_the_disk() {
+    let mut runtime = RepositoryRuntime::post_persist_warning_fixture(CardId::new());
+    let DocumentState::Editable(document) = &mut runtime.document else {
+        panic!("document should remain editable");
+    };
+    document.durability_warning = Some(format!(
+        "{} beside it as other",
+        crate::repository::editor_file::KEPT_ANOTHER_VERSION
+    ));
+    assert_eq!(runtime.save_error(), Some(KEPT_VERSION_SAVE));
+}
+
+#[test]
+fn a_version_kept_on_this_computer_says_what_the_next_save_waits_for() {
+    let card = CardId::new();
+    let mut runtime = RepositoryRuntime::post_persist_warning_fixture(card);
+    let waits = "until you move it out of that folder and choose Retry file recovery";
+    assert!(!runtime.kept_version_detail().contains(waits));
+
+    let held = crate::recovery_authority::RecoverySlot::reserve()
+        .unwrap()
+        .retain("a kept version".into(), || Ok(()));
+    runtime.editor_recovery = Some(held.clone());
+    assert!(runtime.kept_version_detail().contains(waits));
+    drop(runtime.request_save(card, false));
+    assert!(!runtime.is_saving(), "a save waits, as it says");
+
+    held.retry().unwrap();
+    assert!(!runtime.kept_version_detail().contains(waits));
+}
+
+#[test]
 fn post_persist_failure_uses_submitted_snapshot_as_baseline_and_fences_edit_back() {
     let card = CardId::new();
     let runtime = RepositoryRuntime::post_persist_warning_fixture(card);
