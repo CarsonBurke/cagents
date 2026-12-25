@@ -34,6 +34,8 @@ pub enum Action {
     Cancel,
     /// Takes up the comment that was last cancelled or deleted.
     Undo,
+    /// Goes to the comment being written.
+    ShowComposer,
     /// Lets go of it, and offers the one before it.
     Forget,
     Save,
@@ -344,6 +346,8 @@ pub(super) struct DiscussionState {
     saving: Vec<DraftSave>,
     /// How many written comments were cancelled.
     cancels: u64,
+    /// The comment gets the keyboard once the changes it is in are read.
+    pub(super) focus_waits: bool,
 }
 
 impl Default for DiscussionState {
@@ -384,6 +388,7 @@ impl Default for DiscussionState {
             cache_text: None,
             saving: Vec::new(),
             cancels: 0,
+            focus_waits: false,
         }
     }
 }
@@ -1329,32 +1334,13 @@ impl State {
                 if gone && let Some(place) = &place {
                     composer.destination = place.clone();
                 }
-                let reveal = match (&composer.destination, place) {
-                    // Above the diff, until its line is found again.
-                    (Destination::Line(_) | Destination::File(_), _)
-                        if self.composer_stale(&composer) =>
-                    {
-                        Some(Effect::RevealFileDiscussion)
-                    }
-                    (_, Some(Destination::File(_))) => Some(Effect::RevealFileDiscussion),
-                    (_, Some(Destination::Line(anchor)))
-                        if anchor.side == crate::github::ReviewDiffSide::Right =>
-                    {
-                        u32::try_from(anchor.line)
-                            .ok()
-                            .map(Effect::RevealLineDiscussion)
-                    }
-                    _ => None,
-                };
                 self.discussion.composer = Some(composer);
-                let path = self
-                    .draft_path()
-                    .and_then(|path| RepoPath::parse(path).ok());
-                if let Some(path) = path.filter(|path| self.selected.as_ref() != Some(path)) {
-                    self.select_file(path);
-                }
-                self.effects.extend(reveal);
-                return self.focus_composer();
+                return self.show_composer(place);
+            }
+            Action::ShowComposer => {
+                let place =
+                    (self.discussion.composer.as_ref()).and_then(|composer| self.place(composer));
+                return self.show_composer(place);
             }
             Action::Forget => drop(self.discussion.cancelled.pop()),
             Action::OpenLink(raw) => {
@@ -1380,6 +1366,10 @@ impl State {
                     return ActionTask::none();
                 }
                 match result {
+                    // Its lines can be found though the file changes no more.
+                    Ok(anchor) if !self.lists(&anchor.path) => {
+                        self.notice = Some(not_listed(&anchor.path));
+                    }
                     Ok(anchor) => {
                         if let Some(composer) = &mut self.discussion.composer {
                             composer.destination = Destination::Line(anchor);
@@ -1393,6 +1383,7 @@ impl State {
                                 "Found its line in the latest changes. Check it before posting."
                                     .into(),
                             );
+                            return self.update_discussion(Action::ShowComposer);
                         }
                     }
                     Err(error) => self.notice = Some(error),
@@ -1600,13 +1591,20 @@ impl State {
                 let Some(authority) = self.authority() else {
                     return ActionTask::none();
                 };
+                if let Destination::File(path) | Destination::Line(Anchor { path, .. }) =
+                    &composer.destination
+                    && !self.lists(path)
+                {
+                    self.notice = Some(not_listed(path));
+                    return ActionTask::none();
+                }
                 if matches!(composer.destination, Destination::File(_)) {
                     let composer = self.discussion.composer.as_mut().unwrap();
                     composer.authority = authority;
                     composer.range = self.range.clone();
                     self.cache_dirty = true;
                     self.discussion.drafts_saved = false;
-                    return ActionTask::none();
+                    return self.update_discussion(Action::ShowComposer);
                 }
                 let Destination::Line(anchor) = &composer.destination else {
                     return ActionTask::none();
@@ -2242,12 +2240,80 @@ impl State {
         )
     }
 
+    /// Goes to the comment being written, which is at `place`. In another file
+    /// than the one open it isn't there until that file's changes are read, so
+    /// the keyboard follows then.
+    fn show_composer(&mut self, place: Option<Destination>) -> ActionTask {
+        let Some(composer) = &self.discussion.composer else {
+            return ActionTask::none();
+        };
+        let reveal = match (&composer.destination, place) {
+            // Above the diff, until its line is found again.
+            (Destination::Line(_) | Destination::File(_), _) if self.composer_stale(composer) => {
+                Some(Effect::RevealFileDiscussion)
+            }
+            (_, Some(Destination::File(_))) => Some(Effect::RevealFileDiscussion),
+            (_, Some(Destination::Line(anchor))) => {
+                u32::try_from(anchor.line)
+                    .ok()
+                    .map(|line| Effect::RevealLineDiscussion {
+                        side: anchor.side,
+                        line,
+                    })
+            }
+            _ => None,
+        };
+        let path = match self.draft_path() {
+            // Any file shows a comment whose own is gone.
+            Some(path) if !self.lists(path) => match &self.selected {
+                Some(_) => None,
+                None => self.files.first().map(|file| file.entry.path.clone()),
+            },
+            path => path.and_then(|path| RepoPath::parse(path).ok()),
+        };
+        if let Some(path) = path.filter(|path| self.selected.as_ref() != Some(path)) {
+            self.select_file(path);
+        }
+        self.effects.extend(reveal);
+        let focus = self.focus_composer();
+        self.discussion.focus_waits = true;
+        focus
+    }
+
+    /// Settles what waited for the changes `runtime` shows, to be called when
+    /// it has been updated: they may have been read by then. A comment gone to
+    /// gets the keyboard, unless the reader has put it somewhere else since.
+    pub fn changes_read(
+        &mut self,
+        runtime: &crate::repository_widget::RepositoryRuntime,
+    ) -> ActionTask {
+        if self.opening_waits || runtime.shows_earlier_rows() {
+            return ActionTask::none();
+        }
+        if self.notice.as_deref() == Some(super::viewed::STILL_READ) {
+            self.notice = None;
+        }
+        let shown = self.discussion.focus_waits
+            && self
+                .selected
+                .as_ref()
+                .is_some_and(|selected| runtime.selected_path() == Some(selected.as_path()))
+            && self.is_current(runtime.selected_diff_basis())
+            && runtime.can_show_file_discussion();
+        if !shown {
+            return ActionTask::none();
+        }
+        self.discussion.focus_waits = false;
+        crate::interaction::focus_if_free(self.question_ids.composer.clone())
+    }
+
     /// Moves the keyboard to the comment being written beside the code, which
     /// goes back from its preview to be written, and scrolls to it.
     fn focus_composer(&mut self) -> ActionTask {
         if let Some(composer) = &mut self.discussion.composer {
             composer.preview = false;
         }
+        self.discussion.focus_waits = false;
         iced::widget::operation::focus(self.question_ids.composer.clone())
             .chain(crate::interaction::reveal_focused())
     }
@@ -2376,6 +2442,20 @@ impl State {
         .into();
         Some(Self::notice_row(cancelled.said.as_str().into(), ways_out))
     }
+
+    /// Where the words are that were left half written on another file. It
+    /// comes and goes as files are chosen, so [`Self::file_list`] has it
+    /// beneath the files; a shell that hides those shows it beneath the diff.
+    pub fn left_draft_notice(&self, modal_open: bool) -> Option<Element<'_, super::Action>> {
+        let path = self.left_draft()?;
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let row = Self::notice_row(
+            format!("Your comment on {name} isn’t sent yet.").into(),
+            crate::ui_controls::button::quiet("Go to it")
+                .on_press_maybe((!modal_open).then(|| self.review_action(Action::ShowComposer))),
+        );
+        Some(crate::interaction::tooltip_above(row, path))
+    }
 }
 
 /// Why a cached review's thread controls are disabled, in the words of its
@@ -2386,6 +2466,11 @@ const REVIEW_POPUP_OFFSET: f32 = 30.0;
 const REVIEW_POPUP_WIDTH: f32 = 380.0;
 /// A few lines, for an answer in a sentence or two.
 const COMMENT_BOX_HEIGHT: f32 = 72.0;
+
+/// Why a comment can't be put on the latest changes.
+fn not_listed(path: &str) -> String {
+    format!("{path} isn’t in the latest changes. Copy your comment before you cancel it.")
+}
 
 /// Where a new comment beside `thread` goes.
 fn thread_place(thread: &PullRequestReviewThread) -> Destination {
@@ -2626,6 +2711,32 @@ impl State {
         self.draft_path()
             .filter(|draft| path == Some(Path::new(draft)))
             .filter(|_| !sent && self.is_written(composer))
+    }
+
+    /// The file other than the selected one that has words the reader can still
+    /// send. Those whose place moved are shown above every file.
+    fn left_draft(&self) -> Option<&str> {
+        let composer = self.discussion.composer.as_ref()?;
+        let path = self.written_on(self.draft_path().map(Path::new))?;
+        let anchored = matches!(
+            composer.destination,
+            Destination::Line(_) | Destination::File(_)
+        );
+        let shown = self
+            .selected
+            .as_ref()
+            .is_some_and(|selected| selected.as_path() == Path::new(path))
+            || (self.selected.is_some() && anchored && self.composer_stale(composer));
+        let reachable = self.lists(path)
+            || (anchored && self.composer_stale(composer) && !self.files.is_empty());
+        (reachable && !shown).then_some(path)
+    }
+
+    /// Whether the pull request changes the file at `path`.
+    fn lists(&self, path: &str) -> bool {
+        self.files
+            .iter()
+            .any(|file| file.entry.path.as_path() == Path::new(path))
     }
 
     /// Closes the open comment if nothing is written in it, so that it doesn't
