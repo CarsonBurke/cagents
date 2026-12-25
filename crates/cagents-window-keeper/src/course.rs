@@ -134,9 +134,20 @@ enum Why {
     Lost,
 }
 
+/// A program that is to be started.
+#[derive(Debug)]
+struct Wish {
+    start: Start,
+    why: Why,
+    /// What the window calls this wish. Whatever it's told about it comes with that, so that
+    /// it doesn't take the end of one for the end of the next.
+    ask: Option<Value>,
+}
+
 #[derive(Debug)]
 struct Next {
     side: Side,
+    ask: Option<Value>,
     stage: Stage,
     until: Instant,
     /// Started again after a crash, not to replace a program.
@@ -147,8 +158,10 @@ struct Next {
 pub(crate) struct Course {
     has: Option<Side>,
     next: Option<Next>,
-    /// What was asked to be started and why, until it's running.
-    asked: Option<(Start, Why)>,
+    /// What is to be started, until it's running.
+    asked: Option<Wish>,
+    /// And what after that, once the program before it has ended.
+    later: Option<Wish>,
     /// The last thing the old program said, for the new one.
     left: Option<Value>,
     /// The program that had the window before `next` and has ended, or before the one that
@@ -160,12 +173,25 @@ pub(crate) struct Course {
 
 impl Course {
     pub fn begin(&mut self, start: Start) -> Vec<Do> {
-        self.asked = Some((start.clone(), Why::Asked));
+        self.start(start, Why::Asked)
+    }
+
+    fn start(&mut self, start: Start, why: Why) -> Vec<Do> {
+        self.wish(Wish {
+            start,
+            why,
+            ask: None,
+        })
+    }
+
+    fn wish(&mut self, wish: Wish) -> Vec<Do> {
+        let start = wish.start.clone();
+        self.asked = Some(wish);
         vec![Do::Start(start)]
     }
 
     pub fn started(&mut self, id: Id, now: Instant) -> Vec<Do> {
-        let Some((start, why)) = self.asked.take() else {
+        let Some(Wish { start, why, ask }) = self.asked.take() else {
             return vec![Do::Kill(id)];
         };
         let side = Side {
@@ -197,6 +223,7 @@ impl Course {
         };
         self.next = Some(Next {
             side,
+            ask,
             stage,
             until,
             again,
@@ -212,9 +239,9 @@ impl Course {
     /// What was to be started can't be.
     pub fn not_started(&mut self) -> Vec<Do> {
         match self.asked.take() {
-            Some(_) if self.has.is_some() => self.keep_the_old(),
+            Some(wish) if self.has.is_some() => self.keep_the_old(wish.ask),
             // Without a keeper it may do.
-            Some((start, _)) => vec![Do::StepAside(start)],
+            Some(wish) => vec![Do::StepAside(wish.start)],
             None => Vec::new(),
         }
     }
@@ -241,19 +268,30 @@ impl Course {
         let mut todo = Vec::new();
         if self.has.as_ref().is_some_and(|side| side.id == id) {
             if is("closing") || is("withdraw") {
+                self.later = None;
                 todo.extend(self.stop_next(now));
             }
             if let Some(start) = word.get("replace").and_then(start_of)
                 && self.asked.is_none()
             {
-                match self.next.as_ref().map(|next| next.stage) {
+                let wish = Wish {
+                    start,
+                    why: Why::Asked,
+                    ask: word.get("ask").cloned(),
+                };
+                match self.stage() {
                     None => {}
                     Some(Stage::Coming | Stage::Waiting) => todo.extend(self.drop_next()),
+                    // It hasn't let go, and the one that was to have the window ends first.
+                    Some(Stage::Letting | Stage::Ending) => {
+                        self.later = Some(wish);
+                        todo.extend(self.stop_next(now));
+                        return todo;
+                    }
                     // It's too late to change that.
-                    Some(_) => return todo,
+                    Some(Stage::Given { .. } | Stage::Showing { .. }) => return todo,
                 }
-                self.asked = Some((start.clone(), Why::Asked));
-                todo.push(Do::Start(start));
+                todo.extend(self.wish(wish));
             }
             if let Some(gone) = word.get("gone")
                 && self.stage() == Some(Stage::Letting)
@@ -268,9 +306,10 @@ impl Course {
             return todo;
         };
         if word.contains_key("cant") {
+            let ask = next.ask.clone();
             todo.extend(self.stop_next(now));
             if self.next.is_none() {
-                todo.extend(self.keep_the_old());
+                todo.extend(self.keep_the_old(ask));
             }
         } else if is("ready") && next.stage == Stage::Coming {
             next.stage = Stage::Waiting;
@@ -289,6 +328,8 @@ impl Course {
     pub fn ended(&mut self, id: Id, how: Ended, sight: &impl Sight, now: Instant) -> Vec<Do> {
         if self.has.as_ref().is_some_and(|side| side.id == id) {
             let side = self.has.take().expect("just seen");
+            // It was its wish; the one that comes instead has its own.
+            self.later = None;
             if side.closing || how.meant && !side.gone {
                 let mut todo = self.drop_next();
                 todo.push(Do::End(how.status));
@@ -315,7 +356,7 @@ impl Course {
             return Vec::new();
         };
         match &self.has {
-            Some(_) => self.keep_the_old(),
+            Some(_) => self.keep_the_old(next.ask),
             None if next.again
                 && (next.side.closing || how.meant && next.stage != Stage::Ending) =>
             {
@@ -330,19 +371,27 @@ impl Course {
 
     /// The compositor has ended the connection, and every window with it.
     pub fn lost(&mut self, now: Instant) -> Vec<Do> {
-        self.unproven = None;
-        let sides = [self.has.take(), self.next.take().map(|next| next.side)];
+        (self.unproven, self.later) = (None, None);
+        let (has, next) = (self.has.take(), self.next.take());
         let mut todo: Vec<Do> = Vec::new();
-        todo.extend(sides.iter().flatten().map(|side| Do::Kill(side.id)));
-        let start = match (sides, self.before.take()) {
-            ([Some(has), _], _) => has.again,
-            (_, Some(before)) => before,
-            ([None, Some(next)], None) => next.again,
-            ([None, None], None) => return todo,
+        let sides = has.iter().chain(next.as_ref().map(|next| &next.side));
+        todo.extend(sides.map(|side| Do::Kill(side.id)));
+        let start = match (has, next, self.before.take()) {
+            (Some(has), ..) if has.closing => {
+                todo.push(Do::End(0));
+                return todo;
+            }
+            (None, Some(next), _) if next.again && next.side.closing => {
+                todo.push(Do::End(0));
+                return todo;
+            }
+            (Some(has), ..) => has.again,
+            (None, _, Some(before)) => before,
+            (None, Some(next), None) => next.side.again,
+            (None, None, None) => return todo,
         };
         if self.may_start_again(now) {
-            self.asked = Some((start.clone(), Why::Lost));
-            todo.push(Do::Start(start));
+            todo.extend(self.start(start, Why::Lost));
         } else {
             // What the compositor refuses may be the keeper's doing.
             todo.push(Do::StepAside(start));
@@ -368,7 +417,7 @@ impl Course {
                 old.asked = true;
                 next.stage = Stage::Letting;
                 next.until = now + TO_GONE;
-                vec![Do::Hold, Do::Say(old.id, json!({ "let_go": true }))]
+                vec![Do::Hold, Do::Say(old.id, about("let_go", next.ask.clone()))]
             }
             Stage::Waiting => Vec::new(),
             Stage::Letting if late => {
@@ -485,18 +534,21 @@ impl Course {
         next.iter().map(|next| Do::Kill(next.side.id)).collect()
     }
 
-    /// The program that has the window hears that nothing came of the next one, and goes on
-    /// if it was to let go.
-    fn keep_the_old(&mut self) -> Vec<Do> {
+    /// The program that has the window hears that nothing came of what it asked for, and goes
+    /// on if it was to let go. Then it gets what it has asked for since.
+    fn keep_the_old(&mut self, ask: Option<Value>) -> Vec<Do> {
         self.left = None;
         let Some(old) = &mut self.has else {
             return Vec::new();
         };
-        let mut todo = vec![Do::Say(old.id, json!({ "stay": true }))];
+        let mut todo = vec![Do::Say(old.id, about("stay", ask))];
         if old.asked {
             todo.push(Do::LetThrough);
         }
         (old.asked, old.gone) = (false, false);
+        if let Some(wish) = self.later.take() {
+            todo.extend(self.wish(wish));
+        }
         todo
     }
 
@@ -510,8 +562,7 @@ impl Course {
         if !sight.stands() || !self.may_start_again(now) {
             return vec![Do::End(how.status)];
         }
-        self.asked = Some((start.clone(), Why::Crashed));
-        vec![Do::Start(start)]
+        self.start(start, Why::Crashed)
     }
 
     fn may_start_again(&mut self, now: Instant) -> bool {
@@ -525,6 +576,15 @@ impl Course {
         self.crashes.push_back(now);
         self.crashes.len() <= RESTARTS
     }
+}
+
+/// A word about something the window has asked for, by the name it gave that.
+fn about(name: &str, ask: Option<Value>) -> Value {
+    let mut word = json!({ name: true });
+    if let Some(ask) = ask {
+        word["ask"] = ask;
+    }
+    word
 }
 
 fn start_of(word: &Value) -> Option<Start> {

@@ -895,3 +895,262 @@ fn a_number_that_went_to_another_object_is_no_picture_any_more() {
     stage.heard();
     assert_eq!(stage.screen.the(I::WlDataSource), shown);
 }
+
+#[test]
+fn a_program_that_makes_itself_a_new_window_goes_on_with_that() {
+    let mut stage = Stage::new();
+    let mut old = stage.first();
+    stage.proxy.says_when(old.id, false);
+    take_away(&mut stage, &mut old);
+    assert_eq!(stage.proxy.falls_apart(), Some(old.id));
+    stage.heard();
+    let side = &mut old.side;
+    let surface = side.create(I::WlSurface, 6);
+    side.say(Message::new(old.compositor, rq::wl_compositor::create_surface).word(surface));
+    let xdg = side.create(I::XdgSurface, 6);
+    let get = Message::new(old.base, rq::xdg_wm_base::get_xdg_surface);
+    side.say(get.words(&[xdg, surface]));
+    let top = side.create(I::XdgToplevel, 6);
+    side.say(Message::new(xdg, rq::xdg_surface::get_toplevel).word(top));
+    stage.turn();
+    assert_eq!(stage.proxy.falls_apart(), None);
+    let heard = stage.heard();
+    assert!(heard.contains(&"xdg_toplevel.destroy".into()));
+    assert!(heard.ends_with(&["xdg_surface.get_toplevel".into()]));
+}
+
+#[test]
+fn keys_wait_while_a_program_falls_apart() {
+    let mut stage = Stage::new();
+    let mut old = stage.first();
+    let (surface, keyboard, top) = (
+        stage.screen.the(I::WlSurface),
+        stage.screen.the(I::WlKeyboard),
+        stage.screen.the(I::XdgToplevel),
+    );
+    let enter = Message::new(keyboard, ev::wl_keyboard::enter);
+    stage.event(enter.words(&[20, surface]).bytes(&[]));
+    stage.proxy.says_when(old.id, false);
+    take_away(&mut stage, &mut old);
+    old.heard();
+    let key = Message::new(keyboard, ev::wl_keyboard::key);
+    stage.event(key.words(&[21, 0, 46, 1]));
+    stage.event(Message::new(top, ev::xdg_toplevel::close));
+    assert_eq!(old.heard(), Vec::<String>::new());
+    drop(old);
+    stage.turn();
+    let mut new = stage.open(6);
+    new.answer_configure(7);
+    stage.draw(&mut new);
+    stage.proxy.show(new.id).unwrap();
+    stage.turn();
+    let told = new.heard();
+    assert!(told.contains(&"wl_keyboard.key".into()));
+    assert!(told.contains(&"xdg_toplevel.close".into()));
+}
+
+#[test]
+fn a_program_that_has_left_can_still_have_closed_its_window() {
+    let mut stage = Stage::new();
+    let mut old = stage.first();
+    let id = old.id;
+    stage.proxy.says_when(id, false);
+    take_away(&mut stage, &mut old);
+    drop(old);
+    assert_eq!(stage.turn(), [id]);
+    assert!(stage.proxy.stands());
+    stage.heard();
+    // Of another one that would be no news.
+    stage.proxy.says_when(id + 1, true);
+    assert!(stage.proxy.stands());
+    stage.proxy.says_when(id, true);
+    stage.turn();
+    assert!(!stage.proxy.stands());
+    assert!(stage.heard().contains(&"xdg_toplevel.destroy".into()));
+}
+
+#[test]
+fn a_decoration_taken_away_alone_can_be_had_again_or_goes_with_the_window() {
+    let mut stage = Stage::new();
+    let mut old = stage.first();
+    stage.proxy.says_when(old.id, false);
+    let kept = stage.screen.the(I::ZxdgToplevelDecorationV1);
+    let manager = old.side.the(I::ZxdgDecorationManagerV1);
+    let destroy = rq::zxdg_toplevel_decoration_v1::destroy;
+    let decoration = old.side.the(I::ZxdgToplevelDecorationV1);
+    old.side.say(Message::new(decoration, destroy));
+    stage.turn();
+    old.heard();
+    stage.heard();
+    let again = old.side.create(I::ZxdgToplevelDecorationV1, 1);
+    let get = rq::zxdg_decoration_manager_v1::get_toplevel_decoration;
+    old.side
+        .say(Message::new(manager, get).words(&[again, old.top]));
+    let set = rq::zxdg_toplevel_decoration_v1::set_mode;
+    old.side.say(Message::new(again, set).word(2));
+    stage.turn();
+    let heard = stage.screen.hear();
+    // A second one would end the connection.
+    assert_eq!(
+        names(&heard),
+        [
+            "zxdg_toplevel_decoration_v1.unset_mode",
+            "zxdg_toplevel_decoration_v1.set_mode"
+        ]
+    );
+    assert!(heard.iter().all(|heard| heard.object == kept));
+
+    old.side.say(Message::new(again, destroy));
+    stage.turn();
+    assert_eq!(stage.heard(), Vec::<String>::new());
+    // The rest of the window only goes after its decoration.
+    stage.proxy.says_when(old.id, true);
+    old.side
+        .say(Message::new(old.top, rq::xdg_toplevel::destroy));
+    stage.turn();
+    assert_eq!(
+        stage.heard(),
+        [
+            "zxdg_toplevel_decoration_v1.destroy",
+            "xdg_toplevel.destroy"
+        ]
+    );
+}
+
+#[test]
+fn an_input_method_counts_only_the_new_programs_words() {
+    let mut stage = Stage::new();
+    let mut old = stage.first();
+    let surface = stage.screen.the(I::WlSurface);
+    let input = stage.screen.the(I::ZwpTextInputV3);
+    stage.event(Message::new(input, ev::zwp_text_input_v3::enter).word(surface));
+    for _ in 0..3 {
+        old.side
+            .say(Message::new(old.input, rq::zwp_text_input_v3::commit));
+    }
+    let word = Message::new(input, ev::zwp_text_input_v3::preedit_string);
+    stage.event(word.text("ni").words(&[0, 2]));
+    stage.event(Message::new(input, ev::zwp_text_input_v3::done).word(3));
+    assert!(!stage.proxy.quiet(), "a word is half typed");
+    stage.event(Message::new(input, ev::zwp_text_input_v3::done).word(3));
+    assert!(stage.proxy.quiet());
+
+    let mut new = stage.open(6);
+    new.answer_configure(7);
+    stage.draw(&mut new);
+    stage.heard();
+    stage.proxy.show(new.id).unwrap();
+    stage.turn();
+    let heard = stage.screen.hear();
+    let said = heard
+        .iter()
+        .filter(|h| h.face == I::ZwpTextInputV3)
+        .map(|h| h.name);
+    assert_eq!(said.collect::<Vec<_>>(), ["disable", "commit"]);
+    let told = new.side.hear();
+    assert_eq!(
+        told[position(&told, I::ZwpTextInputV3, "enter")].words,
+        [new.surface]
+    );
+    new.side
+        .say(Message::new(new.input, rq::zwp_text_input_v3::enable));
+    new.side
+        .say(Message::new(new.input, rq::zwp_text_input_v3::commit));
+    stage.turn();
+    stage.event(Message::new(input, ev::zwp_text_input_v3::done).word(5));
+    let told = new.side.hear();
+    assert_eq!(told[position(&told, I::ZwpTextInputV3, "done")].words, [1]);
+}
+
+#[test]
+fn a_popup_of_a_hidden_program_belongs_to_the_window_and_waits_with_it() {
+    let mut stage = Stage::new();
+    let _old = stage.first();
+    let mut new = stage.open(6);
+    new.answer_configure(7);
+    stage.heard();
+    let side = &mut new.side;
+    let positioner = side.create(I::XdgPositioner, 6);
+    side.say(Message::new(new.base, rq::xdg_wm_base::create_positioner).word(positioner));
+    let surface = side.create(I::WlSurface, 6);
+    side.say(Message::new(new.compositor, rq::wl_compositor::create_surface).word(surface));
+    let xdg = side.create(I::XdgSurface, 6);
+    let get = Message::new(new.base, rq::xdg_wm_base::get_xdg_surface);
+    side.say(get.words(&[xdg, surface]));
+    let popup = side.create(I::XdgPopup, 6);
+    let get = Message::new(xdg, rq::xdg_surface::get_popup);
+    side.say(get.words(&[popup, new.xdg, positioner]));
+    side.say(Message::new(surface, rq::wl_surface::commit));
+    stage.turn();
+    let heard = stage.screen.hear();
+    let window = stage.screen.all(I::XdgSurface)[0];
+    assert_eq!(
+        heard[position(&heard, I::XdgSurface, "get_popup")].words[1],
+        window
+    );
+    assert_eq!(heard.last().unwrap().name, "commit");
+    let window_surface = new.surface;
+    new.surface = surface;
+    stage.draw(&mut new);
+    assert!(!stage.heard().contains(&"wl_surface.attach".into()));
+    new.surface = window_surface;
+    stage.draw(&mut new);
+    stage.proxy.show(new.id).unwrap();
+    stage.turn();
+    let heard = stage.screen.hear();
+    let shown = heard
+        .iter()
+        .filter(|h| h.name == "commit" && h.face == I::WlSurface);
+    let shown: Vec<u32> = shown.map(|h| h.object).collect();
+    let surfaces = stage.screen.all(I::WlSurface);
+    assert_eq!(shown.len(), 2);
+    // The window last, so that everything appears at once.
+    assert_eq!(shown[1], surfaces[0]);
+}
+
+#[test]
+fn many_changes_leave_nothing_behind() {
+    let mut stage = Stage::new();
+    let mut has = stage.first();
+    let mut counts = Vec::new();
+    for _ in 0..30 {
+        let mut new = stage.open(6);
+        new.answer_configure(7);
+        stage.draw(&mut new);
+        stage.proxy.show(new.id).unwrap();
+        stage.turn();
+        stage.screen.hear();
+        stage.turn();
+        has = new;
+        counts.push(stage.screen.objects.len());
+    }
+    // What can't be destroyed in Wayland, or only with the devices that came from it: the
+    // globals each program binds.
+    let each = GLOBALS.len();
+    let grown = counts[29] - counts[9];
+    assert!(grown <= 20 * each, "{grown} objects more after 20 changes");
+    for face in [
+        I::WlSurface,
+        I::XdgToplevel,
+        I::WlPointer,
+        I::WlKeyboard,
+        I::WlDataDevice,
+    ] {
+        stage.screen.the(face);
+    }
+    stage.draw(&mut has);
+    assert!(stage.heard().ends_with(&["wl_surface.commit".into()]));
+}
+
+#[test]
+fn a_program_that_talks_nonsense_only_loses_itself() {
+    let mut stage = Stage::new();
+    let _old = stage.first();
+    let mut new = stage.open(6);
+    stage.heard();
+    new.side.say(Message::new(4000, 3).word(1));
+    assert_eq!(stage.turn(), [new.id]);
+    assert!(stage.proxy.stands());
+    assert!(!stage.heard().contains(&"xdg_toplevel.destroy".into()));
+    let _ = (new.seat, new.top, Duration::ZERO);
+}

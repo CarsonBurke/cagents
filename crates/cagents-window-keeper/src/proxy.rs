@@ -174,6 +174,8 @@ pub struct Proxy {
     pub(crate) clients: BTreeMap<u32, Client>,
     next_client: u32,
     pub(crate) owner: Option<u32>,
+    /// The last owner that has gone.
+    last: Option<u32>,
     pub(crate) window: Option<Window>,
     /// What the last owner left at the compositor.
     left: Vec<u32>,
@@ -219,6 +221,7 @@ impl Proxy {
             clients: BTreeMap::new(),
             next_client: 1,
             owner: None,
+            last: None,
             window: None,
             left: Vec::new(),
             seats: HashMap::new(),
@@ -300,12 +303,16 @@ impl Proxy {
     /// A program says that it will say when it closes its window, or that it does so now.
     /// Until then the window stays, whatever becomes of the program.
     pub fn says_when(&mut self, id: u32, closing: bool) {
-        let Some(client) = self.clients.get_mut(&id) else {
-            return;
-        };
-        client.says_when = !closing;
-        if closing && self.owner == Some(id) {
-            self.drop_orphan();
+        if let Some(client) = self.clients.get_mut(&id) {
+            client.says_when = !closing;
+        }
+        // It may have left already, with nobody after it.
+        let its = self.owner.or(self.last) == Some(id);
+        if closing
+            && its
+            && let Err(error) = self.drop_orphan()
+        {
+            log(format_args!("{error}"));
         }
     }
 
@@ -316,22 +323,32 @@ impl Proxy {
         self.owner.filter(|_| orphan)
     }
 
-    /// The window the owner has taken away without a word goes after all.
-    fn drop_orphan(&mut self) {
-        let Some(window) = &self.window else { return };
-        if self
-            .ups
-            .get(&window.top)
-            .is_some_and(|top| top.to.is_some())
-        {
-            return;
-        }
-        let its = [window.surface, window.xdg, window.top];
-        let its = |up: &u32| its.contains(up) || self.about.get(up) == Some(&window.top);
-        let (go, stay) = std::mem::take(&mut self.left).into_iter().partition(its);
+    /// What the owner has taken away of its window without a word goes after all, and all
+    /// that was around it if the owner has left.
+    fn drop_orphan(&mut self) -> io::Result<()> {
+        let Some(window) = &self.window else {
+            return Ok(());
+        };
+        let (its, top) = ([window.surface, window.xdg, window.top], window.top);
+        let nobodys = self.owner.is_none();
+        let goes = |up: &u32| {
+            its.contains(up)
+                || self.about.get(up) == Some(&top)
+                || nobodys && !self.sources.serves(*up)
+        };
+        let (go, stay) = std::mem::take(&mut self.left).into_iter().partition(goes);
         self.left = stay;
-        self.window = None;
         self.tear_down(go);
+        if self.ups.get(&top).is_some_and(|top| top.to.is_some()) {
+            return Ok(());
+        }
+        self.window = None;
+        // Keys that waited for the next owner are this one's after all.
+        if self.holding {
+            Ok(())
+        } else {
+            self.let_through()
+        }
     }
 
     /// From now on keys, presses and the like wait for the next owner.
@@ -498,6 +515,7 @@ impl Proxy {
         }
         if self.owner == Some(id) {
             self.owner = None;
+            self.last = Some(id);
             self.left.append(&mut objects);
             self.sources.abandoned(!client.socket.ended());
             for (serial, base) in std::mem::take(&mut self.pings) {
@@ -739,7 +757,18 @@ impl Proxy {
                 }
             }
             // It has thought better of it: a new window instead of the one it took away.
-            (I::XdgSurface, rq::xdg_surface::get_toplevel) => self.drop_orphan(),
+            (I::XdgSurface, rq::xdg_surface::get_toplevel) if self.falls_apart().is_some() => {
+                self.drop_orphan()?;
+            }
+            // A window with a picture can't get a new one of these.
+            (
+                I::ZxdgDecorationManagerV1,
+                rq::zxdg_decoration_manager_v1::get_toplevel_decoration,
+            ) => {
+                if let Some(kept) = self.kept_decoration(self.up_of(id, word(1))) {
+                    return self.decorate_again(id, &message, kept);
+                }
+            }
             (I::XdgToplevel, rq::xdg_toplevel::destroy)
                 if self.window.as_ref().is_some_and(|w| Some(w.top) == up) =>
             {
@@ -798,6 +827,32 @@ impl Proxy {
             && face.describe().requests[usize::from(opcode)].ends
             && ([window.surface, window.xdg, window.top].contains(&up)
                 || face == I::ZxdgToplevelDecorationV1 && self.about.get(&up) == Some(&window.top))
+    }
+
+    /// The decoration of a toplevel that was taken away without a word.
+    fn kept_decoration(&self, top: Option<u32>) -> Option<u32> {
+        let top = top?;
+        let mut left = self.left.iter().copied();
+        left.find(|up| self.about.get(up) == Some(&top))
+    }
+
+    /// The owner asks for the decoration it has taken away.
+    fn decorate_again(&mut self, id: u32, message: &Message, kept: u32) -> io::Result<()> {
+        let decoration = message.words[0];
+        let version = self.clients[&id].objects[&message.object].version;
+        let client = self.clients.get_mut(&id).expect("it spoke");
+        client.know(decoration, I::ZxdgToplevelDecorationV1, version);
+        self.link(id, decoration, kept);
+        // It hasn't said yet what it prefers this time.
+        self.up.send(Message::new(
+            kept,
+            rq::zxdg_toplevel_decoration_v1::unset_mode,
+        ));
+        if let Some(mode) = self.window.as_ref().and_then(|window| window.decoration) {
+            let configure = ev::zxdg_toplevel_decoration_v1::configure;
+            self.say(id, Message::new(decoration, configure).word(mode));
+        }
+        Ok(())
     }
 
     // ---- from a hidden program ----
@@ -1354,8 +1409,7 @@ impl Proxy {
                     I::ZxdgDecorationManagerV1,
                     rq::zxdg_decoration_manager_v1::get_toplevel_decoration,
                 ) if second == sketch.top => {
-                    let mut left = self.left.iter().copied();
-                    let its = left.find(|up| self.about.get(up) == Some(&window.top));
+                    let its = self.kept_decoration(Some(window.top));
                     if its.is_none() {
                         // The one before had none, and it's too late to ask for one.
                         return Taken::ForNothing;
@@ -1545,15 +1599,13 @@ impl Proxy {
             }
             _ if up.dead => Ok(()),
             // Nobody to tell for the moment: the next owner hears it.
-            _ if (self.holding || self.owner.is_none() && self.window.is_some())
-                && self.is_input(&up, &message) =>
-            {
+            _ if self.is_input(&up, &message) && (self.holding || self.nobody_draws()) => {
                 // Where the pointer went after what is kept of it matters too.
                 let kept = |message: &Message| {
                     let face = self.ups.get(&message.object).map(|up| up.face);
                     face == Some(I::WlPointer)
                 };
-                if self.owner.is_some() || up.face != I::WlPointer || self.kept.iter().any(kept) {
+                if !self.nobody_draws() || up.face != I::WlPointer || self.kept.iter().any(kept) {
                     self.kept.push(message);
                 } else {
                     // Without a program behind the window a press can only be a mistake.
@@ -1563,6 +1615,11 @@ impl Proxy {
             }
             _ => self.deliver(message),
         }
+    }
+
+    /// There is a window and no program for it, or one that has taken it away already.
+    fn nobody_draws(&self) -> bool {
+        self.window.is_some() && self.owner.is_none() || self.falls_apart().is_some()
     }
 
     fn is_input(&self, up: &Up, message: &Message) -> bool {
@@ -1716,7 +1773,8 @@ impl Proxy {
     /// none for the moment, a new one is on its way.
     fn ping(&mut self, message: Message) -> io::Result<()> {
         let serial = message.words[0];
-        let base = self.owner.and_then(|owner| {
+        let owner = self.owner.filter(|_| !self.nobody_draws());
+        let base = owner.and_then(|owner| {
             let objects = &self.clients.get(&owner)?.objects;
             let base = objects
                 .iter()
