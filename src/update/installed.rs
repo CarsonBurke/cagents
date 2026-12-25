@@ -193,7 +193,13 @@ pub(super) fn publish_selection(
         (switched || (selected && staged), selected)
     };
     #[cfg(not(target_os = "linux"))]
-    let selected = false;
+    let (switched, selected) = {
+        let staged = !switched
+            && read_private(&candidate.version_root.join(LOCAL_STAGE_MARKER), 256).is_ok();
+        let selected =
+            staged && selected_candidate(&candidate.prefix, &candidate.version_root).is_ok();
+        (switched || selected, false)
+    };
     if switched {
         match fs::rename(
             candidate.version_root.join(LOCAL_STAGE_MARKER),
@@ -402,7 +408,11 @@ pub(super) fn perform(
             "the installed candidate changed; inspect the installation again",
         ));
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(target_os = "macos")]
+    if matches!(candidate, Candidate::Release(_)) {
+        candidate.digest()?;
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(replaced) =
         takeover::replace(state, job, &layout, takeover::Fence::Acquired).transpose()
     {

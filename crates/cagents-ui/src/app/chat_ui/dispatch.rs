@@ -228,7 +228,9 @@ impl Cagents {
         let task = match draft_before {
             Some((target, before)) if attached || self.draft_mark(target) != before => {
                 // Written in, a placeholder is a chat that every window shows.
-                let save = if self.chat_ui.default_chats.contains(&target.card)
+                let save = if self.quick_chat.card(target.card).is_some() {
+                    self.save_unsent_text_soon()
+                } else if self.chat_ui.default_chats.contains(&target.card)
                     && !self.chat_is_unused(target.card)
                 {
                     self.save_navigation_soon()
@@ -643,6 +645,48 @@ impl Cagents {
         text
     }
 
+    /// Sends Stop to a live turn and takes back what was lined up behind it.
+    pub(super) fn interrupt_live_turn(&mut self, target: Target) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        runtime.interrupt_armed = None;
+        runtime.forget_late_stop();
+        // Before the turn has begun, Stop also takes back what was
+        // lined up behind it. The provider is still told to stop, so
+        // the turn ends as it begins.
+        let turn = runtime.snapshot.turn_generation;
+        let asked = runtime.next_command;
+        let written = (runtime.composer.text(), runtime.attachments.len());
+        let before = runtime.withdraw_before_turn();
+        let returned = written != (runtime.composer.text(), runtime.attachments.len());
+        // What is held from here on was written after this Stop.
+        runtime.release_followups(turn.wrapping_add(u64::from(before)));
+        // Nothing written before it starts by itself, so the rest of
+        // the queue comes back too. The provider hears of the Stop
+        // first, and starts nothing it still holds.
+        let stop = self.chat_send(target, Command::Interrupt, false);
+        let overdue = match self.chat_runtime_mut(target) {
+            Some(runtime) if runtime.next_command != asked => {
+                runtime.stop_pressed(turn.wrapping_add(u64::from(before)))
+            }
+            _ => Task::none(),
+        };
+        let back = self.take_back_queue(target);
+        if returned {
+            self.persist();
+        }
+        // The keyboard goes where the text went, as when the queue
+        // is taken back without a Stop.
+        let focus = if (returned || back.is_some()) && self.workspace.focused() == Some(target.card)
+        {
+            dictation::focus_composer(target)
+        } else {
+            Task::none()
+        };
+        Task::batch([stop, overdue, focus, back.unwrap_or_else(Task::none)])
+    }
+
     pub(super) fn handle_chat_action(&mut self, action: Action) -> Task<Message> {
         if let Some(target) = action.device_files_target() {
             if let Action::Attach(_) = action {
@@ -692,8 +736,12 @@ impl Cagents {
                     && !self.page_takes_while_connecting(target.card, &action)
                     && !(action.only_writes()
                         && self.chat_rejoins_quietly(target.card)
-                        && (!action.writes_draft() || !self.chat_composer_read_only(target.card))))
-                || self.waits_for_chat_return(target.card)
+                        && (!action.writes_draft() || !self.chat_composer_read_only(target.card)))
+                    && !(matches!(action, Action::Interrupt(_))
+                        && self.quiet_reconnect_takes_stop(target.card)))
+                || (self.waits_for_chat_return(target.card)
+                    && !(matches!(action, Action::Interrupt(_))
+                        && self.quiet_reconnect_takes_stop(target.card)))
                 || self
                     .card_state(target.card)
                     .is_none_or(|state| !state.existence.is_open()))
@@ -1092,6 +1140,9 @@ impl Cagents {
             Action::CancelQueued(target) => return self.cancel_queued(target),
             Action::RetryRefusedView(target) => return self.retry_refused_view_send(target),
             Action::Switch(card) => return self.handle_chat_switch(card),
+            Action::CodexEnded(card, terminal, result) => {
+                return self.codex_ended_for_chat(card, terminal, result);
+            }
             Action::RetainedCopyCommitted(card, result) => {
                 if let Err(error) = result {
                     self.status = Some(TransientNotice::failure(
@@ -2477,7 +2528,7 @@ impl Cagents {
                 // Stop pressed again, as with Escape, while the first is on
                 // its way: the control says so, and so does the composer
                 // until that stop has gone.
-                if runtime.commands.stopping() {
+                if runtime.stopping() {
                     let provider = runtime.session.launch.provider.label();
                     runtime.note_while(
                         composer_note::Cause::Stopping,
@@ -2493,42 +2544,15 @@ impl Cagents {
                         Message::ChatUi(Action::DisarmInterrupt(target, at))
                     });
                 }
-                runtime.interrupt_armed = None;
-                runtime.forget_late_stop();
-                // Before the turn has begun, Stop also takes back what was
-                // lined up behind it. The provider is still told to stop, so
-                // the turn ends as it begins.
-                let turn = runtime.snapshot.turn_generation;
-                let asked = runtime.next_command;
-                let written = (runtime.composer.text(), runtime.attachments.len());
-                let before = runtime.withdraw_before_turn();
-                let returned = written != (runtime.composer.text(), runtime.attachments.len());
-                // What is held from here on was written after this Stop.
-                runtime.release_followups(turn.wrapping_add(u64::from(before)));
-                // Nothing written before it starts by itself, so the rest of
-                // the queue comes back too. The provider hears of the Stop
-                // first, and starts nothing it still holds.
-                let stop = self.chat_send(target, Command::Interrupt, false);
-                let overdue = match self.chat_runtime_mut(target) {
-                    Some(runtime) if runtime.next_command != asked => {
-                        runtime.stop_pressed(turn.wrapping_add(u64::from(before)))
+                if runtime.reconnects_quietly() {
+                    runtime.interrupt_armed = None;
+                    runtime.forget_late_stop();
+                    if !runtime.turn_under_way() {
+                        return Task::none();
                     }
-                    _ => Task::none(),
-                };
-                let back = self.take_back_queue(target);
-                if returned {
-                    self.persist();
+                    return self.stop_once_returned(target, Instant::now());
                 }
-                // The keyboard goes where the text went, as when the queue
-                // is taken back without a Stop.
-                let focus = if (returned || back.is_some())
-                    && self.workspace.focused() == Some(target.card)
-                {
-                    dictation::focus_composer(target)
-                } else {
-                    Task::none()
-                };
-                return Task::batch([stop, overdue, focus, back.unwrap_or_else(Task::none)]);
+                return self.interrupt_live_turn(target);
             }
             Action::SendQueuedNow(target) => {
                 if let Some(runtime) = self.chat_runtime(target) {
@@ -2641,8 +2665,8 @@ impl Cagents {
                     }
                 }
             }
-            Action::OpenEdit(target, key, item, _card) => {
-                return self.open_edit_in_editor_pane(target, key, item);
+            Action::OpenEdit(target, key, item, control) => {
+                return self.open_edit_in_editor_pane(target, key, item, control);
             }
             Action::ReviewTurnEdits(target) => {
                 if !matches!(self.cards.get(&target.card), Some(CardRuntime::Chat(runtime)) if runtime.target == target)
@@ -2991,6 +3015,20 @@ impl Cagents {
                 }
                 return self.chat_send(target, command, false);
             }
+            Action::StopTask(target, item) => {
+                if self.pressed_again(target) {
+                    return Task::none();
+                }
+                return self.stop_left_running(target, item);
+            }
+            Action::TaskStopFinished(target, item, at, outcome) => {
+                self.note_task_stop(target, &item, at, Some(outcome));
+            }
+            Action::TaskStopOverdue(target, item, at) => {
+                self.note_task_stop(target, &item, at, None);
+            }
+            // The transcript is drawn again with what was learnt.
+            Action::TaskStopsKnown(_) => {}
             Action::StopScheduled(target, stop) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
@@ -3348,6 +3386,17 @@ impl Cagents {
                         if let Some(id) = &pending.recall {
                             runtime.recall_failed(id, &error);
                         }
+                        None
+                    }
+                    // Held for the next turn, they met one that began by
+                    // itself. They stay held, for when that one has ended.
+                    (Err(error), None)
+                        if !pending.followups.is_empty()
+                            && error == chat::failure::delivery::TURN_BEGAN =>
+                    {
+                        runtime.commands.expect_turn(&pending);
+                        resave = true;
+                        let _ = runtime.present();
                         None
                     }
                     (Err(error), None)
@@ -3978,6 +4027,7 @@ impl Cagents {
             Action::OpenChangedFile(target, path) => {
                 return self.chat_open_changed_file(target, path);
             }
+            Action::OpenHeldEdit => return self.open_held_edit(),
             Action::ChangedFileResolved(target, id, reported, result) => {
                 return self.chat_changed_file_resolved(target, id, reported, result);
             }

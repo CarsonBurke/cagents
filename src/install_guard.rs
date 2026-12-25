@@ -152,6 +152,7 @@ pub fn sanitize_child_environment(command: &mut Command) {
         crate::update::recovery::CENSUS_ENV,
         crate::update::recovery::OUTCOME_ENV,
         OWNER_CLI_ENV,
+        crate::install::REPLACED_CURRENT_ENV,
         "CAGENTS_ARCHIVE",
         "CAGENTS_CHECKSUMS",
         "CAGENTS_REPOSITORY",

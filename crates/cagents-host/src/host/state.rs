@@ -386,6 +386,7 @@ struct SharedLifecycleInner {
     /// `u64::MAX` means `None`; otherwise `Some(promotions.len() as u64)`.
     parked_update_promotions: AtomicU64,
     startup_recovery: Mutex<Option<String>>,
+    shutdown_waiting: Mutex<Option<String>>,
     taking_up: TakingUp,
 }
 
@@ -399,6 +400,7 @@ impl Default for SharedLifecycle {
             #[cfg(target_os = "macos")]
             parked_update_promotions: AtomicU64::new(u64::MAX),
             startup_recovery: Mutex::new(None),
+            shutdown_waiting: Mutex::new(None),
             taking_up: TakingUp::default(),
         }))
     }
@@ -545,6 +547,22 @@ impl SharedLifecycle {
             None if self.shutting_down() => ShutdownState::Draining,
             None => ShutdownState::Running,
         }
+    }
+
+    pub(in crate::host) fn set_shutdown_waiting(&self, waiting: Option<String>) {
+        *self
+            .0
+            .shutdown_waiting
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = waiting;
+    }
+
+    pub(in crate::host) fn shutdown_waiting(&self) -> Option<String> {
+        self.0
+            .shutdown_waiting
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     pub(in crate::host) fn close_ordinary_exit_registration(&self) {
@@ -2272,6 +2290,9 @@ pub(crate) struct HostState {
     /// Exact work receipts retained for adopted restarts. Closing a restart
     /// that took no work leaves its agent stopped for a later resume.
     pub(super) idle_adoptions: BTreeMap<TerminalId, super::agent_execution::ChatWork>,
+    /// Chats whose providers ran in the service that an update ended. They open
+    /// again as soon as a window asks for them.
+    pub(super) ended_with_update: BTreeSet<TerminalId>,
     /// Work sent to each resident instance, including before agent adoption.
     pub(super) chat_work_instances:
         BTreeMap<TerminalId, (uuid::Uuid, super::agent_execution::ChatWork)>,
@@ -2590,7 +2611,7 @@ impl HostState {
             claim_epoch: uuid::Uuid::new_v4(),
             device_id: SharedDeviceId::new(Arc::clone(&leaf_watch)),
             codex_listeners: super::chat::SharedCodexListenerRoots::new(
-                super::chat::CodexListenerRoots::at(std::env::temp_dir()),
+                super::chat::CodexListenerRoots::in_temporary_directory(),
             ),
             terminals: presentation::TerminalRecords::new(presentation.clone()),
             terminal_completions: retention::Completions::default(),
@@ -2633,6 +2654,7 @@ impl HostState {
             mail_posted,
             execution: execution::ExecutionCoordination::default(),
             idle_adoptions: BTreeMap::new(),
+            ended_with_update: BTreeSet::new(),
             chat_work_instances: BTreeMap::new(),
             stopped_automation_chats: BTreeMap::new(),
             retiring_providers: super::chat::presentation::RetiringProviders::new(
@@ -3431,7 +3453,14 @@ impl HostState {
         let mut resident: BTreeSet<TerminalId> = self.terminals.keys().copied().collect();
         resident.extend(self.spawning.iter().copied());
         resident.extend(self.startup_custody.iter().copied());
-        resident.extend(self.held_agents().map(|(id, _)| id));
+        resident.extend(self.held_originals().map(|(id, _)| id));
+        resident.extend(self.held_agents().flat_map(|(id, held)| {
+            std::iter::once(id).chain(held.sources.iter().flat_map(|source| {
+                std::iter::once(source.id)
+                    .chain(source.terminal.as_ref().map(|terminal| terminal.id))
+            }))
+        }));
+        resident.extend(self.handoff_terminals.keys().copied());
         resident.extend(self.terminal_retirements.keys().copied());
         resident.extend(self.publication_pending.keys().copied());
         resident.extend(self.chats.keys().copied());
@@ -3454,6 +3483,16 @@ impl HostState {
             .filter_map(|record| record.session.transcript_path.clone())
             .collect();
         transcripts.extend(self.spawning_transcripts.values().cloned());
+        transcripts.extend(
+            self.publication_pending
+                .values()
+                .filter_map(|pending| pending.source.transcript_path.clone()),
+        );
+        transcripts.extend(
+            self.held_agents()
+                .flat_map(|(_, held)| held.sources.iter())
+                .filter_map(conversation_transcript),
+        );
         transcripts.extend(
             self.chats
                 .values()

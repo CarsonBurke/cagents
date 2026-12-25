@@ -110,6 +110,46 @@ impl PrivateDir {
         leave(self.directory.take().unwrap().keep())
     }
 
+    /// Reclaims the directory on a thread of its own once its provider has
+    /// ended, so callers do not wait for a look at other processes.
+    ///
+    /// A directory inside a base the daemon sweeps (`/tmp`, `/var/tmp`) runs
+    /// detached and returns `None`: if the caller exits before the scan
+    /// finishes, the daemon's sweep removes the orphaned directory. A
+    /// directory outside those bases returns its thread handle so a holder can
+    /// finish removing it on exit rather than leaving a path nobody else
+    /// sweeps.
+    #[cfg(feature = "host")]
+    pub fn reclaim_in_background(mut self) -> Option<std::thread::JoinHandle<()>> {
+        let directory = self.directory.take()?;
+        if !self.launched {
+            return None;
+        }
+        let path = directory.keep();
+        #[cfg(target_os = "macos")]
+        {
+            let _ = path;
+            None
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let swept = is_swept(&path);
+            let target = path.clone();
+            match std::thread::Builder::new()
+                .name("cagents-codex-temp".into())
+                .spawn(move || {
+                    let _ = reclaim(target);
+                }) {
+                Ok(handle) => (!swept).then_some(handle),
+                Err(_) if swept => None,
+                Err(_) => {
+                    let _ = reclaim(path);
+                    None
+                }
+            }
+        }
+    }
+
     /// Gives the directory up after a provider that ran no commands, so nobody
     /// uses what it left empty.
     pub(crate) fn close_after_check(mut self) {
@@ -212,17 +252,20 @@ fn owner(path: &Path) -> Option<Owner> {
     })
 }
 
+fn is_swept(path: &Path) -> bool {
+    swept_bases().is_ok_and(|bases| {
+        bases
+            .iter()
+            .any(|base| path.parent() == Some(base.as_path()))
+    })
+}
+
 /// Reaping a provider does not rule out tools which left its group and still
 /// use its directory. Only a look at every process of the user does, which
 /// takes seconds on a busy machine. Somebody waits for the provider's end, an
 /// update most of all, so the daemon looks later, and once for all of them.
 fn leave(path: PathBuf) -> io::Result<()> {
-    let swept = swept_bases().is_ok_and(|bases| {
-        bases
-            .iter()
-            .any(|base| path.parent() == Some(base.as_path()))
-    });
-    if !swept {
+    if !is_swept(&path) {
         // A launch can name another temporary directory, and nobody else
         // would come by there.
         return reclaim(path);
@@ -522,6 +565,22 @@ fn proc_entry<T>(result: io::Result<T>) -> io::Result<Option<T>> {
 fn protect_path(unused: &mut HashSet<PathBuf>, path: &[u8]) {
     for part in Path::new(OsStr::from_bytes(path)).ancestors() {
         unused.remove(part);
+        if unused.is_empty() {
+            return;
+        }
+        // A directory can appear under another spelling of its root, such as
+        // `/tmp` and `/var/tmp` when they are the same folder. Its name carries
+        // the owner's namespace, PID, start ticks, creation time and random
+        // suffix, so the name alone identifies the candidate.
+        if let Some(name) = part.file_name()
+            && name.as_bytes().starts_with(PREFIX.as_bytes())
+            && owner(part).is_some()
+        {
+            unused.retain(|candidate| candidate.file_name() != Some(name));
+            if unused.is_empty() {
+                return;
+            }
+        }
     }
 }
 
@@ -1029,6 +1088,67 @@ mod tests {
         assert_eq!(
             unused(proc, &candidates).unwrap(),
             HashSet::from([unrelated])
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")] // A procfs census.
+    fn another_spelling_of_the_same_temp_root_still_protects_a_candidate() {
+        let fixture = tempfile::tempdir().unwrap();
+        let proc = fixture.path();
+        let process = fake_process(proc, 1);
+        fs::create_dir(process.join("fd")).unwrap();
+        fs::create_dir_all(process.join("task/1")).unwrap();
+
+        let name = |suffix: &str| format!("{PREFIX}1-2-3-4-{suffix}");
+        let by_fd = PathBuf::from("/tmp").join(name("Fd1234"));
+        let by_fd_alias = PathBuf::from("/var/tmp").join(name("Fd1234"));
+        let by_env = PathBuf::from("/tmp").join(name("Env567"));
+        let by_cwd = PathBuf::from("/tmp").join(name("Cwd890"));
+        let by_map = PathBuf::from("/tmp").join(name("Map123"));
+        let unused_codex = PathBuf::from("/tmp").join(name("Free99"));
+        let unused_plain = PathBuf::from("/tmp/plain");
+
+        // The process refers to every live directory through `/var/tmp`,
+        // including descendant files, deleted mappings, and trailing slashes.
+        symlink(by_fd_alias.join("nested/file"), process.join("fd/3")).unwrap();
+        symlink(
+            Path::new("/var/tmp").join(name("Cwd890")),
+            process.join("task/1/cwd"),
+        )
+        .unwrap();
+        symlink(
+            Path::new("/var/tmp").join(format!("{}-extra/file", name("Free99"))),
+            process.join("fd/4"),
+        )
+        .unwrap();
+        symlink("/var/tmp/plain/file", process.join("fd/5")).unwrap();
+        fs::write(
+            process.join("environ"),
+            format!("TMPDIR=/var/tmp/{}/\0", name("Env567")),
+        )
+        .unwrap();
+        fs::write(
+            process.join("maps"),
+            format!(
+                "7fa-7fb r--p 00000000 08:07 12345  /var/tmp/{}/blob (deleted)\n",
+                name("Map123")
+            ),
+        )
+        .unwrap();
+
+        let candidates = HashSet::from([
+            by_fd,
+            by_fd_alias,
+            by_env,
+            by_cwd,
+            by_map,
+            unused_codex.clone(),
+            unused_plain.clone(),
+        ]);
+        assert_eq!(
+            unused(proc, &candidates).unwrap(),
+            HashSet::from([unused_codex, unused_plain])
         );
     }
 

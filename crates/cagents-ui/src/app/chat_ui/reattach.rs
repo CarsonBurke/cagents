@@ -200,6 +200,9 @@ impl Runtime {
             return;
         }
         self.rejoin = rejoin;
+        if rejoin != Rejoin::Quiet {
+            self.clear_stop_on_return();
+        }
         if self.visible.load(Ordering::Relaxed) {
             self.reconcile_failure_ui();
         }
@@ -278,6 +281,17 @@ impl Reattach {
         self.chats
             .get(&card)
             .is_some_and(|lost| matches!(lost.step, Step::Waiting(_) | Step::Attaching(_)))
+    }
+
+    /// Whether `card`'s conversation is still on its way back, or was given
+    /// up on without being told why another attempt could not work.
+    fn unresolved(&self, card: CardId) -> bool {
+        self.chats.get(&card).is_some_and(|lost| {
+            matches!(
+                lost.step,
+                Step::Waiting(_) | Step::Attaching(_) | Step::GaveUp { again: true }
+            )
+        })
     }
 
     /// Whether `card`'s conversation waits for an attempt still to come.
@@ -499,7 +513,7 @@ impl Cagents {
                 runtime.disconnected
                     && !runtime.latest_snapshot().exited
                     && (reattach.pending(card)
-                        || ((reattach.tracks(card)
+                        || ((reattach.unresolved(card)
                             // The first start of one that only has its page
                             // yet may be what brings that service up.
                             || self.card_service_unavailable(card)
@@ -563,6 +577,40 @@ impl Cagents {
             Some(CardRuntime::Chat(runtime))
                 if runtime.reconnects_quietly() && matches!(runtime.idle_resume, Some((None, _)))
         )
+    }
+
+    /// Whether `Action::Interrupt` for `card` is handled while this chat
+    /// reconnects quietly, rather than being rejected as a pending start:
+    /// either nothing waits for its return yet, or a Stop already does.
+    pub(super) fn quiet_reconnect_takes_stop(&self, card: CardId) -> bool {
+        matches!(
+            self.cards.get(&card),
+            Some(CardRuntime::Chat(runtime))
+                if runtime.reconnects_quietly()
+                    && (runtime.idle_resume.is_none() || runtime.stop_on_return)
+        ) && !self.waiting_workspace_chat_transition(card)
+            && !self.first_send_held(card)
+            && (!self.chat_start_pending(card) || self.chat_attaches_quietly(card))
+    }
+
+    /// Stops `target`'s turn once its conversation is back while it reconnects
+    /// quietly. Unlike [`Self::run_once_returned`], the composer stays editable
+    /// and leaving `Rejoin::Quiet` clears the pending stop silently.
+    pub(super) fn stop_once_returned(&mut self, target: Target, now: Instant) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        runtime.stop_on_return = true;
+        let _ = runtime.present();
+        // Nobody would answer while the daemon is known to be gone, and the
+        // next one is asked as soon as it answers.
+        if matches!(
+            self.daemon_health_ui.health,
+            crate::daemon_health::State::Away { .. }
+        ) {
+            return Task::none();
+        }
+        self.reattach_now(target.card, now)
     }
 
     /// Runs `pending` once `target`'s conversation is back. An attempt that
@@ -774,10 +822,10 @@ impl Cagents {
         let blocked = matches!(self.cards.get(&card),
             Some(CardRuntime::Chat(runtime)) if runtime.start_blocked.is_some());
         // The attempt reached no daemon to ask: its connection or handshake
-        // failed, or closed as it was installed while the daemon is away.
+        // failed, or closed as it was installed while its device's service is away.
         let unreached = match refused {
             Some(chat::Recovery::Unreached | chat::Recovery::Unresponsive) => true,
-            None => self.daemon_out_of_reach(),
+            None => self.card_service_out_of_reach(card),
             Some(_) => false,
         };
         let reattach = &mut self.chat_ui.reattach;
@@ -920,15 +968,12 @@ impl Cagents {
             })
             .collect::<Vec<_>>();
         due.sort_unstable_by_key(|(hidden, due, _)| (*hidden, *due));
-        // A window that speaks another protocol than the daemon cannot
+        // A window that speaks another protocol than a card's daemon cannot
         // attach to it, however often it asks. The daemon's banner says what
         // to do, and the daemon that answers after it is asked again.
-        let incompatible = matches!(
-            self.daemon_health_ui.health,
-            crate::daemon_health::State::Incompatible { .. }
-        );
         let mut tasks = Vec::new();
         for (_, _, card) in due {
+            let incompatible = self.card_service_incompatible(card);
             let session = match self.reattach_readiness(card) {
                 Readiness::Now(session) if !incompatible => session,
                 Readiness::Later if !incompatible => {
@@ -2618,6 +2663,10 @@ mod tests {
         // What the open question reads as it is drawn.
         assert!(app.chat_close_dialog_visible());
         assert_eq!(app.chat_working_session(card), Some((session, false)));
+        let text =
+            super::super::tests::texts(app.chat_close_dialog(), iced::Size::new(900.0, 980.0))
+                .join("\n");
+        assert!(text.contains("It may still be working"), "{text}");
         drop(app.update(Message::CancelChatClose));
 
         drop(app.update(Message::EndCard(card)));
@@ -2642,6 +2691,97 @@ mod tests {
         lose(&mut app, card, Instant::now());
         make_attempt(&mut app, card);
         refuse(&mut app, card, chat::Recovery::Blocked);
+        assert_eq!(app.chat_working_session(card), None);
+    }
+
+    /// Stopping the daemon on a chat's device, or speaking another protocol
+    /// than its daemon, says nothing about whether its agent stopped: closing
+    /// still asks, an open close question keeps saying it may still be working,
+    /// and a chat on another device is not dropped when this computer's service
+    /// is incompatible (#9818).
+    #[test]
+    fn a_chat_whose_device_service_stopped_or_is_incompatible_asks_and_keeps_going() {
+        // Reattaching gives up because the daemon stopped while the close
+        // question is already open: the dialog keeps its "may still be working"
+        // wording, End chat still asks, and X only takes the tab.
+        let mut app = test_app();
+        let card = live_chat(&mut app, Some("thread"));
+        let session = chat_runtime(&app, card).session.id;
+        attach_only(&mut app, card);
+        lose(&mut app, card, Instant::now());
+        drop(app.update(Message::EndCard(card)));
+        assert!(app.chat_close_asked(card));
+        make_attempt(&mut app, card);
+        refuse(&mut app, card, chat::Recovery::DaemonStopped);
+        assert!(app.chat_ui.reattach.gave_up(card));
+        assert_eq!(chat_runtime(&app, card).rejoin, Rejoin::DaemonStopped);
+        assert!(app.chat_close_dialog_visible());
+        assert_eq!(app.chat_working_session(card), Some((session, false)));
+        let text =
+            super::super::tests::texts(app.chat_close_dialog(), iced::Size::new(900.0, 980.0))
+                .join("\n");
+        assert!(text.contains("It may still be working"), "{text}");
+        drop(app.update(Message::CancelChatClose));
+
+        drop(app.update(Message::EndCard(card)));
+        assert!(app.chat_close_asked(card));
+        drop(app.update(Message::CancelChatClose));
+        app.observe_agent_activity_for_card(card, None);
+        drop(app.update(Message::CloseCard(card)));
+        assert!(app.dialogs.chat_close_confirm.is_none());
+        assert!(app.is_put_away(card));
+        assert!(
+            app.card_state(card)
+                .is_some_and(|state| state.existence.is_open())
+        );
+
+        // Primary daemon becomes incompatible: primary chat stops reattaching
+        // yet still asks on End chat and puts away on CloseCard, while a chat
+        // on another device keeps its reattach entry untouched.
+        let mut app = test_app();
+        let here = live_chat(&mut app, Some("here"));
+        let there = live_chat(&mut app, Some("there"));
+        let here_session = chat_runtime(&app, here).session.id;
+        let there_session = chat_runtime(&app, there).session.id;
+        crate::app::device_keys::place_card_on(&mut app, there, crate::app::device_keys::away());
+        let now = Instant::now();
+        lose(&mut app, here, now);
+        lose(&mut app, there, now);
+        drop(app.update(Message::DaemonHealth(Health::Incompatible {
+            since: std::time::SystemTime::now(),
+            actual: 1,
+        })));
+        let due = app.chat_ui.reattach.due(here).unwrap();
+        drop(app.pump_reattach(due));
+        assert!(!app.chat_ui.reattach.tracks(here));
+        assert!(
+            app.chat_ui.reattach.tracks(there),
+            "another device's chat is not evicted by this computer's protocol mismatch"
+        );
+        assert_eq!(app.chat_working_session(here), Some((here_session, false)));
+        assert_eq!(
+            app.chat_working_session(there),
+            Some((there_session, false))
+        );
+        drop(app.update(Message::EndCard(here)));
+        assert!(app.chat_close_asked(here));
+        drop(app.update(Message::CancelChatClose));
+        app.observe_agent_activity_for_card(here, None);
+        drop(app.update(Message::CloseCard(here)));
+        assert!(app.is_put_away(here));
+    }
+
+    /// A refusal that rules out another attempt (`Step::GaveUp { again: false }`)
+    /// is an answer rather than an outage, so closing does not ask (#9818).
+    #[test]
+    fn a_chat_given_up_with_no_retry_closes_unasked() {
+        let mut app = test_app();
+        let card = live_chat(&mut app, Some("thread"));
+        lose(&mut app, card, Instant::now());
+        make_attempt(&mut app, card);
+        refuse(&mut app, card, chat::Recovery::NotAdmitted);
+        assert!(app.chat_ui.reattach.gave_up(card));
+        assert!(!app.chat_out_of_reach(card));
         assert_eq!(app.chat_working_session(card), None);
     }
 
@@ -4188,6 +4328,554 @@ mod tests {
         assert_eq!(
             chat_runtime(&app, card).composer.text().trim_end(),
             "Second prompt"
+        );
+    }
+
+    /// A busy chat whose daemon is replaced at `now` so it enters
+    /// `Rejoin::Quiet` while still showing its running turn.
+    fn busy_chat_quietly_lost(app: &mut Cagents, now: Instant) -> CardId {
+        use crate::agent::{Activity, ActivityState};
+        let card = live_chat_for_provider(app, Provider::Claude, Some(THREAD));
+        let target = chat_runtime(app, card).target;
+        let _ = app.chat_runtime_mut(target).unwrap().set_visible(true);
+        let handle = Arc::clone(chat_runtime(app, card).handle().unwrap());
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.ready = true;
+        snapshot.busy = true;
+        snapshot.turn_generation = 2;
+        snapshot.generation += 1;
+        handle.publish_snapshot_for_test(snapshot);
+        app.chat_runtime_mut(target).unwrap().refresh();
+        assert!(chat_runtime(app, card).snapshot.busy);
+        let working = Activity::new(Provider::Claude, ActivityState::Working);
+        app.observe_agent_activity_for_card(card, Some(working));
+        lose_quietly(app, card, now);
+        card
+    }
+
+    /// Answers the in-flight reattach attempt for `card` with a fixture handle
+    /// whose initial snapshot has been mutated by `mutate`.
+    fn reconnect_with(app: &mut Cagents, card: CardId, mutate: impl FnOnce(&mut Snapshot)) {
+        let attempt = app.chat_ui.attempt(card).expect("an attempt is out");
+        let target = attempt.target;
+        let thread = attempt.session.launch.session_id.clone();
+        let handle = fixture_handle(app, card, thread.as_deref().or(Some("thread")));
+        let _ = handle.set_visible(true);
+        let mut snapshot = (*handle.snapshot()).clone();
+        mutate(&mut snapshot);
+        snapshot.generation += 1;
+        handle.publish_snapshot_for_test(snapshot);
+        answer_start(app, target, Ok(handle));
+    }
+
+    /// The Stop button's accessible `(label, is_disabled, description)` in
+    /// `card`'s rendered pane.
+    fn stop_button_a11y(app: &Cagents, card: CardId) -> Option<(String, bool, Option<String>)> {
+        let renderer = crate::app::tests::headless_renderer();
+        let mut chat = app.chat_view(card);
+        let (tree, node) =
+            test_support::laid_out(&mut chat, &renderer, iced::Size::new(960.0, 900.0));
+        let accessible = chat.as_widget().a11y_nodes(
+            iced::advanced::Layout::new(&node),
+            &tree,
+            iced::mouse::Cursor::Unavailable,
+        );
+        test_support::a11y_nodes(&accessible)
+            .map(iced_accessibility::A11yNode::node)
+            .filter(|node| node.role() == iced_accessibility::accesskit::Role::Button)
+            .map(|node| {
+                (
+                    node.label().unwrap_or_default().to_owned(),
+                    node.is_disabled(),
+                    node.description().map(str::to_owned),
+                )
+            })
+            .find(|(label, _, _)| label.starts_with("Stop the turn") || label == "Stopping…")
+    }
+
+    /// Clicks the Stop button in `card`'s rendered pane and returns the
+    /// messages published.
+    fn click_stop_button(app: &Cagents, card: CardId) -> Vec<Message> {
+        let renderer = crate::app::tests::headless_renderer();
+        let viewport = iced::Rectangle::with_size(iced::Size::new(960.0, 900.0));
+        let mut chat = app.chat_view(card);
+        let (mut tree, node) = test_support::laid_out(&mut chat, &renderer, viewport.size());
+        let accessible = chat.as_widget().a11y_nodes(
+            iced::advanced::Layout::new(&node),
+            &tree,
+            iced::mouse::Cursor::Unavailable,
+        );
+        let bounds = test_support::button_bounds(&accessible, "Stop the turn")
+            .expect("Stop button should be rendered");
+        let mut messages = Vec::new();
+        test_support::click(
+            &mut chat,
+            &mut tree,
+            iced::advanced::Layout::new(&node),
+            &renderer,
+            iced::mouse::Cursor::Available(test_support::centre(bounds)),
+            &viewport,
+            &mut messages,
+        );
+        messages
+    }
+
+    /// Focuses `card`'s composer and presses Escape, returning the messages
+    /// published.
+    fn press_escape_in_composer(app: &Cagents, card: CardId) -> Vec<Message> {
+        use iced::advanced::{Layout, Shell, clipboard};
+        let renderer = crate::app::tests::headless_renderer();
+        let viewport = iced::Rectangle::with_size(iced::Size::new(960.0, 900.0));
+        let mut chat = app.chat_view(card);
+        let (mut tree, node) = test_support::laid_out(&mut chat, &renderer, viewport.size());
+        test_support::operated(
+            &mut chat,
+            &mut tree,
+            &node,
+            &renderer,
+            iced::advanced::widget::operation::focusable::focus::<()>(card_control_id(
+                card,
+                "chat-composer",
+            )),
+        );
+        let escape = iced::Event::Keyboard(test_support::coded_key(
+            keyboard::key::Named::Escape,
+            keyboard::key::Code::Escape,
+        ));
+        let mut messages = Vec::new();
+        chat.as_widget_mut().update(
+            &mut tree,
+            &escape,
+            Layout::new(&node),
+            iced::mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+        messages
+    }
+
+    /// Pressing the Stop button or Escape on a busy chat during `Rejoin::Quiet`
+    /// queues Stop without an "isn't connected" refusal, keeps the composer
+    /// editable with Escape's normal modal priority, stays idempotent on repeat
+    /// presses, survives failed attempts while quiet, and dispatches
+    /// `Command::Interrupt` immediately once the live handle attaches still
+    /// busy.
+    #[test]
+    fn stop_and_escape_during_quiet_reconnect_stop_a_still_busy_turn() {
+        for attaching in [false, true] {
+            for via_escape in [false, true] {
+                let mut app = test_app();
+                let card = busy_chat_quietly_lost(&mut app, Instant::now());
+                if attaching {
+                    make_attempt(&mut app, card);
+                }
+                let target = chat_runtime(&app, card).target;
+                assert_eq!(chat_runtime(&app, card).rejoin, Rejoin::Quiet);
+                assert_eq!(
+                    stop_button_a11y(&app, card).map(|(label, disabled, _)| (label, disabled)),
+                    Some(("Stop the turn".into(), false)),
+                    "Stop button must be enabled during Rejoin::Quiet (attaching={attaching})"
+                );
+
+                // An open menu above the composer still takes Escape before
+                // Stop during Rejoin::Quiet.
+                if via_escape {
+                    app.chat_runtime_mut(target).unwrap().composer_actions = true;
+                    let dismissed = press_escape_in_composer(&app, card);
+                    assert!(
+                        dismissed.iter().any(|message| matches!(
+                            message,
+                            Message::ChatUi(Action::ComposerActions(actual, false))
+                                if *actual == target
+                        )),
+                        "Escape should close the open + menu first: {dismissed:?}"
+                    );
+                    assert!(
+                        !dismissed.iter().any(|message| matches!(
+                            message,
+                            Message::ChatUi(Action::Interrupt(..))
+                        ))
+                    );
+                    app.chat_runtime_mut(target).unwrap().composer_actions = false;
+                }
+
+                let triggered = if via_escape {
+                    press_escape_in_composer(&app, card)
+                } else {
+                    click_stop_button(&app, card)
+                };
+                assert!(
+                    triggered.iter().any(|message| matches!(
+                        message,
+                        Message::ChatUi(Action::Interrupt(actual)) if *actual == target
+                    )),
+                    "attaching={attaching}, via_escape={via_escape}: {triggered:?}"
+                );
+                for message in triggered {
+                    drop(app.update(message));
+                }
+
+                let runtime = chat_runtime(&app, card);
+                assert!(runtime.stop_waits_for_return());
+                assert!(runtime.stopping());
+                assert!(runtime.idle_resume.is_none());
+                assert_eq!(runtime.composer_note(), None);
+                assert!(
+                    !app.chat_composer_read_only(card),
+                    "composer must stay editable while Stop waits for quiet reconnect"
+                );
+                assert!(
+                    !visible_text(&app, card)
+                        .iter()
+                        .any(|text| text == "Connecting to this chat…"),
+                    "Stop during Rejoin::Quiet must not flip the pane to Connecting"
+                );
+                assert_eq!(
+                    stop_button_a11y(&app, card),
+                    Some((
+                        "Stopping…".into(),
+                        true,
+                        Some("Claude Code is stopping this turn.".into()),
+                    ))
+                );
+
+                // With the composer empty and Stop already queued, pressing
+                // Escape still closes an open menu before reporting that the
+                // turn is already stopping.
+                app.chat_runtime_mut(target).unwrap().composer_actions = true;
+                let dismissed = press_escape_in_composer(&app, card);
+                assert!(dismissed.iter().any(|message| matches!(
+                    message,
+                    Message::ChatUi(Action::ComposerActions(actual, false)) if *actual == target
+                )));
+                assert!(
+                    !dismissed
+                        .iter()
+                        .any(|message| matches!(message, Message::ChatUi(Action::Interrupt(..))))
+                );
+                app.chat_runtime_mut(target).unwrap().composer_actions = false;
+
+                // A second Escape on the empty editable composer reaches
+                // Interrupt and reports already-stopping idempotently without
+                // a "still starting" or "isn't connected" refusal.
+                let again = press_escape_in_composer(&app, card);
+                assert!(
+                    again.iter().any(|message| matches!(
+                        message,
+                        Message::ChatUi(Action::Interrupt(actual)) if *actual == target
+                    )),
+                    "empty composer Escape should still reach Interrupt: {again:?}"
+                );
+                for message in again {
+                    drop(app.update(message));
+                }
+                let runtime = chat_runtime(&app, card);
+                assert!(runtime.stop_waits_for_return());
+                assert_eq!(
+                    runtime.composer_note(),
+                    Some("Claude Code is already stopping this turn.")
+                );
+
+                // Survives a failed reconnect attempt while still quiet.
+                if attempt(&app, card).is_none() {
+                    make_attempt(&mut app, card);
+                }
+                refuse(&mut app, card, chat::Recovery::Unreached);
+                assert_eq!(chat_runtime(&app, card).rejoin, Rejoin::Quiet);
+                assert!(chat_runtime(&app, card).stop_waits_for_return());
+
+                // Once the reconnected live handle attaches still busy,
+                // Command::Interrupt dispatches immediately.
+                make_attempt(&mut app, card);
+                reconnect_with(&mut app, card, |snapshot| {
+                    snapshot.busy = true;
+                    snapshot.turn_generation = 2;
+                });
+                let runtime = chat_runtime(&app, card);
+                assert!(runtime.connected());
+                assert!(!runtime.stop_waits_for_return());
+                assert!(runtime.idle_resume.is_none());
+                assert!(runtime.commands.stopping());
+                assert!(
+                    runtime
+                        .commands
+                        .in_flight()
+                        .is_some_and(commands::PendingCommand::stops_turn),
+                    "queued Stop must dispatch immediately on Ready"
+                );
+                assert_eq!(runtime.error, None);
+                assert!(notices(&app).is_empty());
+            }
+        }
+    }
+
+    /// While Stop waits for quiet reconnect, the composer remains editable and
+    /// submitting a draft neither swallows the draft nor clobbers the pending
+    /// Stop: on reconnect, Stop runs first when still busy (and clears
+    /// silently when already idle) while the draft is queued or sent cleanly.
+    #[test]
+    fn draft_submitted_while_stop_waits_for_quiet_reconnect_is_kept_and_ordered_after_stop() {
+        for still_busy in [true, false] {
+            let mut app = test_app();
+            let card = busy_chat_quietly_lost(&mut app, Instant::now());
+            let target = chat_runtime(&app, card).target;
+            drop(app.update(Message::ChatUi(Action::Interrupt(target))));
+            assert!(chat_runtime(&app, card).stop_waits_for_return());
+            assert!(!app.chat_composer_read_only(card));
+
+            write(&mut app, card, "Do this after stopping");
+            assert_eq!(
+                chat_runtime(&app, card).composer.text().trim(),
+                "Do this after stopping"
+            );
+            let mode = chat_runtime(&app, card).submit_modes()[0];
+            assert_eq!(mode, PromptMode::Queue);
+            drop(app.update(Message::ChatUi(Action::Submit(target, mode))));
+            let runtime = chat_runtime(&app, card);
+            assert!(
+                runtime.stop_waits_for_return(),
+                "submitting a draft must not overwrite stop_on_return"
+            );
+            assert!(
+                runtime.send_waits_for_provider(),
+                "draft must be queued for reconnect, not silently swallowed"
+            );
+            assert_eq!(runtime.composer_note(), None);
+
+            if attempt(&app, card).is_none() {
+                make_attempt(&mut app, card);
+            }
+            reconnect_with(&mut app, card, |snapshot| {
+                snapshot.busy = still_busy;
+                snapshot.turn_generation = 2;
+            });
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.connected());
+            assert!(!runtime.stop_waits_for_return());
+            assert!(runtime.idle_resume.is_none());
+            assert_eq!(runtime.error, None);
+            if still_busy {
+                assert!(
+                    runtime
+                        .commands
+                        .in_flight()
+                        .is_some_and(commands::PendingCommand::stops_turn),
+                    "Stop must reach the still-busy turn first"
+                );
+                assert_eq!(runtime.followups.len(), 1);
+                assert_eq!(runtime.followups[0].text.trim(), "Do this after stopping");
+            } else {
+                assert_eq!(
+                    runtime
+                        .commands
+                        .in_flight()
+                        .and_then(|pending| pending.sent.as_deref()),
+                    Some("Do this after stopping"),
+                    "already-idle chat skips Stop and sends the draft cleanly"
+                );
+            }
+        }
+    }
+
+    /// A Stop queued during `Rejoin::Quiet` clears cleanly with no error or
+    /// composer note when the reconnected chat has already finished its turn
+    /// or exited.
+    #[test]
+    fn queued_stop_during_quiet_reconnect_clears_when_reconnected_chat_is_idle_or_exited() {
+        for exited in [false, true] {
+            let mut app = test_app();
+            let card = busy_chat_quietly_lost(&mut app, Instant::now());
+            let target = chat_runtime(&app, card).target;
+            drop(app.update(Message::ChatUi(Action::Interrupt(target))));
+            // Second press sets the Cause::Stopping note, which must also clear.
+            drop(app.update(Message::ChatUi(Action::Interrupt(target))));
+            assert!(chat_runtime(&app, card).stop_waits_for_return());
+            assert_eq!(
+                chat_runtime(&app, card).composer_note(),
+                Some("Claude Code is already stopping this turn.")
+            );
+
+            if attempt(&app, card).is_none() {
+                make_attempt(&mut app, card);
+            }
+            reconnect_with(&mut app, card, |snapshot| {
+                snapshot.busy = false;
+                snapshot.exited = exited;
+                snapshot.turn_generation = 2;
+            });
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.connected());
+            assert!(!runtime.stop_waits_for_return(), "exited={exited}");
+            assert!(runtime.idle_resume.is_none(), "exited={exited}");
+            assert!(!runtime.stopping(), "exited={exited}");
+            assert!(
+                runtime.commands.is_idle(),
+                "must not send Interrupt to an idle/exited chat (exited={exited})"
+            );
+            assert_eq!(runtime.error, None, "exited={exited}");
+            assert_eq!(runtime.composer_note(), None, "exited={exited}");
+        }
+    }
+
+    /// A Stop queued during `Rejoin::Quiet` clears immediately and silently
+    /// (with no refusal note) the moment the pane leaves `Rejoin::Quiet` or
+    /// reconnect gives up—even while an attempt is in flight—and does not
+    /// trigger on an unrelated future turn if that attempt later succeeds.
+    #[test]
+    fn queued_stop_during_quiet_reconnect_clears_when_reconnect_fails_or_becomes_visible() {
+        // Case 1a: quiet window expires before the next attempt is due.
+        let mut app = test_app();
+        let lost = Instant::now();
+        drop(app.update(Message::DaemonHealth(Health::Away {
+            since: std::time::SystemTime::now(),
+        })));
+        let card = busy_chat_quietly_lost(&mut app, lost);
+        let target = chat_runtime(&app, card).target;
+        drop(app.update(Message::ChatUi(Action::Interrupt(target))));
+        assert!(chat_runtime(&app, card).stop_waits_for_return());
+        assert!(attempt(&app, card).is_none());
+
+        app.chat_ui
+            .reattach
+            .chats
+            .get_mut(&card)
+            .unwrap()
+            .quiet_until = Some(lost);
+        app.show_reattaching(lost);
+        let runtime = chat_runtime(&app, card);
+        assert_ne!(runtime.rejoin, Rejoin::Quiet);
+        assert!(!runtime.stop_waits_for_return());
+        assert!(!runtime.stopping());
+        assert_eq!(runtime.composer_note(), None);
+
+        // A later reconnect onto a new busy turn must not fire the cleared Stop.
+        drop(app.update(Message::DaemonHealth(Health::Responsive)));
+        if attempt(&app, card).is_none() {
+            make_attempt(&mut app, card);
+        }
+        reconnect_with(&mut app, card, |snapshot| {
+            snapshot.busy = true;
+            snapshot.turn_generation = 3;
+        });
+        assert!(chat_runtime(&app, card).commands.is_idle());
+        assert_eq!(chat_runtime(&app, card).composer_note(), None);
+
+        // Case 1b: quiet window expires as the due attempt launches; Stop
+        // clears immediately (before the attempt answers) and does not fire
+        // even if that in-flight attempt later succeeds onto a busy turn.
+        let mut app = test_app();
+        let lost = Instant::now();
+        drop(app.update(Message::DaemonHealth(Health::Away {
+            since: std::time::SystemTime::now(),
+        })));
+        let card = busy_chat_quietly_lost(&mut app, lost);
+        let target = chat_runtime(&app, card).target;
+        drop(app.update(Message::ChatUi(Action::Interrupt(target))));
+        assert!(chat_runtime(&app, card).stop_waits_for_return());
+        drop(app.pump_reattach(lost + UNMENTIONED));
+        let runtime = chat_runtime(&app, card);
+        assert_ne!(runtime.rejoin, Rejoin::Quiet);
+        assert!(attempt(&app, card).is_some());
+        assert!(!runtime.stop_waits_for_return());
+        assert!(!runtime.stopping());
+        assert_eq!(runtime.composer_note(), None);
+        reconnect_with(&mut app, card, |snapshot| {
+            snapshot.busy = true;
+            snapshot.turn_generation = 3;
+        });
+        assert!(chat_runtime(&app, card).commands.is_idle());
+        assert_eq!(chat_runtime(&app, card).composer_note(), None);
+
+        // Case 2: reconnect fails with a permanent refusal (gives up).
+        let mut app = test_app();
+        let card = busy_chat_quietly_lost(&mut app, Instant::now());
+        let target = chat_runtime(&app, card).target;
+        drop(app.update(Message::ChatUi(Action::Interrupt(target))));
+        if attempt(&app, card).is_none() {
+            make_attempt(&mut app, card);
+        }
+        refuse(&mut app, card, chat::Recovery::Blocked);
+        let runtime = chat_runtime(&app, card);
+        assert!(!runtime.stop_waits_for_return());
+        assert!(!runtime.stopping());
+        assert_eq!(runtime.composer_note(), None);
+
+        // Case 3: outage banner turns the pane visible (`OutOfReach`) while an
+        // attempt is in flight—Stop clears immediately before the attempt
+        // answers, with no refusal note, and does not fire if it succeeds.
+        let mut app = test_app();
+        let card = busy_chat_quietly_lost(&mut app, Instant::now());
+        let target = chat_runtime(&app, card).target;
+        drop(app.update(Message::ChatUi(Action::Interrupt(target))));
+        assert!(attempt(&app, card).is_some());
+        drop(app.update(Message::DaemonHealth(away())));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.rejoin, Rejoin::OutOfReach);
+        assert!(!runtime.stop_waits_for_return());
+        assert!(!runtime.stopping());
+        assert_eq!(runtime.composer_note(), None);
+        reconnect_with(&mut app, card, |snapshot| {
+            snapshot.busy = true;
+            snapshot.turn_generation = 3;
+        });
+        assert!(chat_runtime(&app, card).commands.is_idle());
+        assert_eq!(chat_runtime(&app, card).composer_note(), None);
+    }
+
+    /// When Stop is genuinely disabled on a visibly disconnected busy chat,
+    /// its disabled tooltip / accessible description explains why; while a
+    /// transitioning `Rejoin::Quiet` pane does not leak disconnect copy.
+    #[test]
+    fn disabled_stop_button_explains_why_when_visibly_disconnected() {
+        let mut app = test_app();
+        let card = busy_chat_quietly_lost(&mut app, Instant::now());
+        app.chat_loss_shows_for_test(card);
+        assert_eq!(chat_runtime(&app, card).rejoin, Rejoin::Following);
+        assert_eq!(
+            stop_button_a11y(&app, card),
+            Some((
+                "Stop the turn".into(),
+                true,
+                Some("Reconnecting to this chat. Stop is available once it's back.".into()),
+            ))
+        );
+
+        let target = chat_runtime(&app, card).target;
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .set_rejoin(Rejoin::Left);
+        assert_eq!(
+            stop_button_a11y(&app, card),
+            Some((
+                "Stop the turn".into(),
+                true,
+                Some("This chat isn't connected. Reconnect to stop this turn.".into()),
+            ))
+        );
+
+        // Transitioning while `Rejoin::Quiet` (WaitingForWorkspace) disables
+        // Stop without leaking visible-disconnect copy.
+        let mut app = test_app();
+        let card = busy_chat_quietly_lost(&mut app, Instant::now());
+        make_attempt(&mut app, card);
+        let attaching = attempt(&app, card).expect("reattach attempt in flight");
+        app.set_workspace_reopening(Some(
+            crate::app::shared_views::WorkspaceReopening::Unverified,
+        ));
+        let handle = fixture_handle(&app, card, Some(THREAD));
+        let ready = Ready(Arc::new(Mutex::new(Some(Ok(handle)))));
+        drop(app.update(Message::ChatUi(Action::Ready(attaching, ready))));
+        assert!(app.waiting_workspace_chat_transition(card));
+        assert_eq!(chat_runtime(&app, card).rejoin, Rejoin::Quiet);
+        assert_eq!(
+            stop_button_a11y(&app, card),
+            Some((
+                "Stop the turn".into(),
+                true,
+                Some("This chat isn't ready to stop right now.".into()),
+            ))
         );
     }
 }

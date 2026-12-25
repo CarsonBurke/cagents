@@ -5,7 +5,7 @@
 use std::{
     ffi::CStr,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     os::{
         fd::{AsFd, AsRawFd, FromRawFd},
         unix::{
@@ -196,11 +196,14 @@ struct Receipt {
 }
 
 pub(in crate::host::automations) enum Status {
+    /// No precheck helper was ever spawned for this firing: there is no lease
+    /// (and no evidence a real owner started), or only a legacy synthetic
+    /// unknown-start record from an earlier daemon.
+    NotLaunched,
     Running,
     Complete(Outcome),
     /// The owner ended after recording its start and without a receipt, which
-    /// cannot prove that descendants died, or it isn't known whether there was
-    /// one. Another kernel boot settles either.
+    /// cannot prove that descendants died. Another kernel boot settles it.
     CleanupUnconfirmed,
 }
 
@@ -270,7 +273,7 @@ impl Worker {
                 nothing_created: error.kind() != io::ErrorKind::AlreadyExists,
                 error,
             })?;
-        let (lease, mut command) = match Self::prepare_launch(&directory, request) {
+        let (lease, mut command) = match Self::prepare_launch(root, &directory, request) {
             Ok(prepared) => prepared,
             Err(error) => {
                 // This call made the directory and no helper exists yet, so
@@ -320,9 +323,14 @@ impl Worker {
 
     /// Everything before spawn: failure here proves no helper can exist.
     fn prepare_launch(
+        root: &Path,
         directory: &Path,
         request: &Request,
     ) -> io::Result<(crate::instance::OwnedLock, Command)> {
+        #[cfg(not(test))]
+        let executable = crate::process::current_executable()?;
+        #[cfg(test)]
+        let executable = test_helper_executable()?;
         create_record(directory, "request", request)?;
         let lease = OpenOptions::new()
             .read(true)
@@ -334,11 +342,9 @@ impl Worker {
         let lease = crate::instance::owned_file_lock(lease, libc::LOCK_EX | libc::LOCK_NB)?;
         lease.sync_all()?;
         File::open(directory)?.sync_all()?;
+        File::open(root)?.sync_all()?;
         let fd = lease.as_raw_fd();
-        #[cfg(not(test))]
-        let mut command = Command::new(crate::process::current_executable()?);
-        #[cfg(test)]
-        let mut command = Command::new(test_helper_executable()?);
+        let mut command = Command::new(executable);
         command
             .args([SUPERVISOR])
             .arg(directory)
@@ -576,38 +582,202 @@ impl Worker {
         File::open(root)?.sync_all()
     }
 
-    /// There is no lease, so the daemon or the computer stopped around the
-    /// launch, and what this firing left may have been lost with it. It is
-    /// recorded as started in this boot, the last it can have been, which lets
-    /// the next one settle it. That also keeps it from ever being launched.
-    fn record_unknown_start(&self) -> io::Result<()> {
-        crate::secure_file::prepare_private_directory(&self.directory)?;
-        // The lease comes last: one without a recorded start would say that
-        // nothing ran.
-        match read_record::<Started>(&self.directory.join("started")) {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => create_record(
-                &self.directory,
-                "started",
-                &Started {
-                    firing: self.firing,
-                    revision: self.revision,
-                    boot: crate::daemon::read_boot_id().map_err(io::Error::other)?,
-                    pid: 0,
-                    start: 0,
-                },
-            )?,
+    fn ensure_no_retirement(&self) -> io::Result<&Path> {
+        let root = self
+            .directory
+            .parent()
+            .ok_or_else(|| io::Error::other("Precheck directory has no owning root"))?;
+        if !validate_root_if_present(root)? {
+            return Ok(root);
+        }
+        match root.join(retirement_name(self.firing)).symlink_metadata() {
+            Ok(_) => Err(io::Error::other(
+                "Precheck already has a durable retirement record",
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(root),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn validate_unlaunched_directory(&self) -> io::Result<Option<fs::Metadata>> {
+        let root = self
+            .directory
+            .parent()
+            .ok_or_else(|| io::Error::other("Precheck directory has no owning root"))?;
+        if !validate_root_if_present(root)? {
+            return Ok(None);
+        }
+        let metadata = match self.directory.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Precheck directory is not a real directory",
+            ));
         }
-        create_record(&self.directory, "lease", &())?;
-        match self.directory.parent() {
-            Some(root) => File::open(root)?.sync_all(),
-            None => Ok(()),
+        if metadata.uid() != current_uid() || metadata.mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Precheck directory is not private",
+            ));
         }
+        Ok(Some(metadata))
+    }
+
+    fn validate_unlaunched_entries(&self, allow_lease: bool) -> io::Result<()> {
+        let entries = fs::read_dir(&self.directory)?
+            .take(9)
+            .collect::<io::Result<Vec<_>>>()?;
+        if entries.len() > 8 {
+            return Err(io::Error::other("Unexpected precheck file count"));
+        }
+        for entry in &entries {
+            let name = entry.file_name();
+            let name = name
+                .to_str()
+                .ok_or_else(|| io::Error::other("Unexpected precheck file"))?;
+            let path = entry.path();
+            private_file(&path)?;
+            match name {
+                "started" => {
+                    if !is_synthetic_unknown_start(&path, self.firing, self.revision)? {
+                        return Err(io::Error::other(
+                            "Precheck start proof indicates an owner started",
+                        ));
+                    }
+                }
+                name if (allow_lease && name == "lease")
+                    || name == "request"
+                    || is_unlaunched_staging_name(name) => {}
+                _ => return Err(io::Error::other("Unexpected precheck file")),
+            }
+        }
+        Ok(())
+    }
+
+    fn inspect_unlaunched_without_lease(&self) -> io::Result<Status> {
+        if self.validate_unlaunched_directory()?.is_none() {
+            return Ok(Status::NotLaunched);
+        }
+        self.validate_unlaunched_entries(false)?;
+        Ok(Status::NotLaunched)
+    }
+
+    fn is_legacy_synthetic_unknown_start(
+        &self,
+        locked_lease: &mut crate::instance::OwnedLock,
+    ) -> io::Result<bool> {
+        if self.child.is_some() {
+            return Ok(false);
+        }
+        if !is_synthetic_lease_bytes(locked_lease)? {
+            return Ok(false);
+        }
+        if self.validate_unlaunched_directory()?.is_none() {
+            return Err(io::Error::other("Precheck directory disappeared"));
+        }
+        self.validate_unlaunched_entries(true)?;
+        Ok(true)
+    }
+
+    /// Removes files left by a launch that never spawned a helper (or a legacy
+    /// synthetic unknown-start record), after re-proving that no helper or
+    /// retirement custody exists.
+    pub fn discard_unlaunched(&self) -> io::Result<()> {
+        if self.child.is_some() {
+            return Err(io::Error::other(
+                "Cannot discard precheck files while an owner process is tracked",
+            ));
+        }
+        let root = self.ensure_no_retirement()?;
+        let Some(identity) = self.validate_unlaunched_directory()? else {
+            return Ok(());
+        };
+        let entries = fs::read_dir(&self.directory)?
+            .take(9)
+            .collect::<io::Result<Vec<_>>>()?;
+        if entries.len() > 8 {
+            return Err(io::Error::other("Unexpected precheck file count"));
+        }
+        let mut has_lease = false;
+        let mut has_synthetic_started = false;
+        let mut other_paths = Vec::new();
+        for entry in &entries {
+            let name = entry.file_name();
+            let name = name
+                .to_str()
+                .ok_or_else(|| io::Error::other("Unexpected precheck file"))?;
+            let path = entry.path();
+            private_file(&path)?;
+            match name {
+                "lease" => has_lease = true,
+                "started" => {
+                    if !is_synthetic_unknown_start(&path, self.firing, self.revision)? {
+                        return Err(io::Error::other(
+                            "Precheck has a real start record and cannot be discarded",
+                        ));
+                    }
+                    has_synthetic_started = true;
+                }
+                name if name == "request" || is_unlaunched_staging_name(name) => {
+                    other_paths.push(path);
+                }
+                _ => return Err(io::Error::other("Unexpected precheck file")),
+            }
+        }
+        let lease_lock = if has_lease {
+            if !has_synthetic_started {
+                return Err(io::Error::other(
+                    "Precheck lease exists without a legacy synthetic start record",
+                ));
+            }
+            let lease_path = self.directory.join("lease");
+            let lease = private_file(&lease_path)?;
+            let mut locked =
+                crate::instance::owned_file_lock(lease, libc::LOCK_EX | libc::LOCK_NB)?;
+            let held = locked.metadata()?;
+            let named = lease_path.symlink_metadata()?;
+            if (held.dev(), held.ino()) != (named.dev(), named.ino()) {
+                return Err(io::Error::other("Precheck lease was replaced"));
+            }
+            if !is_synthetic_lease_bytes(&mut locked)? {
+                return Err(io::Error::other(
+                    "Precheck lease is not a legacy synthetic record",
+                ));
+            }
+            Some(locked)
+        } else {
+            None
+        };
+        let current = self.directory.symlink_metadata()?;
+        if !current.is_dir() || (current.dev(), current.ino()) != (identity.dev(), identity.ino()) {
+            return Err(io::Error::other("Precheck directory was replaced"));
+        }
+        // Crash-safe unlink order: durably remove the synthetic lease first so
+        // any crash or power loss before directory removal leaves a state
+        // `status()` still proves `NotLaunched` rather than a bare lease
+        // without `started`.
+        if let Some(locked) = lease_lock {
+            fs::remove_file(self.directory.join("lease"))?;
+            drop(locked);
+            File::open(&self.directory)?.sync_all()?;
+        }
+        if has_synthetic_started {
+            fs::remove_file(self.directory.join("started"))?;
+        }
+        for path in other_paths {
+            fs::remove_file(path)?;
+        }
+        fs::remove_dir(&self.directory)?;
+        File::open(root)?.sync_all()
     }
 
     pub fn status(&mut self) -> io::Result<Status> {
         self.reaped()?;
+        self.ensure_no_retirement()?;
         match read_record::<Receipt>(&self.directory.join("receipt")) {
             Ok(receipt) => {
                 if receipt.firing != self.firing || receipt.revision != self.revision {
@@ -621,21 +791,32 @@ impl Worker {
             Err(error) => return Err(error),
         }
         let lease = match private_file(&self.directory.join("lease")) {
+            Ok(lease) => lease,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                self.record_unknown_start()?;
-                private_file(&self.directory.join("lease"))?
+                if self.child.is_some() {
+                    return Err(io::Error::other(
+                        "Precheck lease disappeared while owner process is tracked",
+                    ));
+                }
+                return self.inspect_unlaunched_without_lease();
             }
-            lease => lease?,
+            Err(error) => return Err(error),
         };
         match crate::instance::owned_file_lock(lease, libc::LOCK_EX | libc::LOCK_NB) {
-            Ok(_lease) => {
+            Ok(mut locked_lease) => {
                 // The owner can publish between the first read and releasing its
                 // lease. Check again while excluding a still-starting owner.
-                if let Ok(receipt) = read_record::<Receipt>(&self.directory.join("receipt"))
-                    && receipt.firing == self.firing
-                    && receipt.revision == self.revision
-                {
-                    return Ok(Status::Complete(receipt.outcome));
+                match read_record::<Receipt>(&self.directory.join("receipt")) {
+                    Ok(receipt) => {
+                        if receipt.firing != self.firing || receipt.revision != self.revision {
+                            return Err(io::Error::other(
+                                "Precheck receipt belongs to another firing",
+                            ));
+                        }
+                        return Ok(Status::Complete(receipt.outcome));
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
                 }
                 let started = match read_record::<Started>(&self.directory.join("started")) {
                     Ok(started) => started,
@@ -651,6 +832,12 @@ impl Worker {
                     return Err(io::Error::other(
                         "Precheck start proof belongs to another firing",
                     ));
+                }
+                if started.pid == 0
+                    && started.start == 0
+                    && self.is_legacy_synthetic_unknown_start(&mut locked_lease)?
+                {
+                    return Ok(Status::NotLaunched);
                 }
                 if started.boot != crate::daemon::read_boot_id().map_err(io::Error::other)? {
                     // A different kernel boot proves old descendants extinct,
@@ -934,6 +1121,48 @@ fn validate_request(request: &Request) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+fn validate_root_if_present(root: &Path) -> io::Result<bool> {
+    crate::secure_file::reject_symlink_components(root)?;
+    match root.symlink_metadata() {
+        Ok(meta) => {
+            if !meta.is_dir() || meta.uid() != current_uid() || meta.mode() & 0o022 != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Precheck root is not a safely owned directory",
+                ));
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn is_unlaunched_staging_name(name: &str) -> bool {
+    [".request-", ".lease-"].iter().any(|prefix| {
+        name.strip_prefix(prefix).is_some_and(|suffix| {
+            Uuid::parse_str(suffix).is_ok_and(|id| id.hyphenated().to_string() == suffix)
+        })
+    })
+}
+
+fn is_synthetic_unknown_start(path: &Path, firing: Uuid, revision: u64) -> io::Result<bool> {
+    let started: Started = read_record(path)?;
+    if started.firing != firing || started.revision != revision {
+        return Err(io::Error::other(
+            "Precheck start proof belongs to another firing",
+        ));
+    }
+    Ok(started.pid == 0 && started.start == 0)
+}
+
+fn is_synthetic_lease_bytes(locked: &mut crate::instance::OwnedLock) -> io::Result<bool> {
+    locked.file_mut().seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::with_capacity(5);
+    locked.file_mut().take(5).read_to_end(&mut bytes)?;
+    Ok(bytes == b"null")
 }
 
 fn private_file(path: &Path) -> io::Result<File> {
@@ -1561,56 +1790,423 @@ mod tests {
     }
 
     #[test]
-    fn a_launch_that_left_no_lease_is_settled_by_the_next_boot() {
-        // The daemon stopped before it made the directory, or before the lease.
-        for made in [false, true] {
+    fn a_started_launch_without_receipt_is_settled_by_the_next_boot() {
+        let root = tempfile::tempdir().unwrap();
+        crate::secure_file::prepare_private_directory(root.path()).unwrap();
+        let firing = Uuid::new_v4();
+        let directory = root.path().join(firing.to_string());
+        crate::secure_file::prepare_private_directory(&directory).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(directory.join("lease"))
+            .unwrap();
+        create_record(
+            &directory,
+            "started",
+            &Started {
+                firing,
+                revision: 1,
+                boot: crate::daemon::read_boot_id().unwrap(),
+                pid: std::process::id(),
+                start: 1,
+            },
+        )
+        .unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                Worker::recover(root.path(), firing, 1).status().unwrap(),
+                Status::CleanupUnconfirmed
+            ));
+        }
+        assert!(
+            Worker::recover(root.path(), firing, 1)
+                .discard_unlaunched()
+                .is_err(),
+            "a real started precheck cannot be discarded as unlaunched"
+        );
+        let target = root.path().metadata().unwrap();
+        let request = Request {
+            firing,
+            revision: 1,
+            directory: root.path().into(),
+            target_identity: crate::automations::DirectoryIdentity {
+                device: target.dev(),
+                inode: target.ino(),
+            },
+            precheck: Precheck {
+                command: "exit 0".into(),
+                timeout_seconds: 5,
+            },
+        };
+        let refused = Worker::launch(root.path(), &request).err().unwrap();
+        assert_eq!(refused.error.kind(), io::ErrorKind::AlreadyExists);
+
+        let path = directory.join("started");
+        let mut started: Started = read_record(&path).unwrap();
+        started.boot = crate::model::BootId::new("previous-kernel-boot");
+        fs::remove_file(&path).unwrap();
+        create_record(&directory, "started", &started).unwrap();
+        let mut worker = Worker::recover(root.path(), firing, 1);
+        assert!(matches!(
+            worker.status().unwrap(),
+            Status::Complete(Outcome::Stopped {
+                state: FiringState::Interrupted,
+                ..
+            })
+        ));
+        assert!(worker.retire().unwrap());
+        assert!(!directory.exists());
+    }
+
+    #[test]
+    fn no_lease_proves_not_launched_across_pre_lease_and_legacy_unknown_start_states() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let write_private = |path: &Path, bytes: &[u8]| {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .unwrap()
+                .write_all(bytes)
+                .unwrap();
+        };
+        let synthetic_started = |directory: &Path, firing: Uuid, revision: u64| {
+            create_record(
+                directory,
+                "started",
+                &Started {
+                    firing,
+                    revision,
+                    boot: crate::daemon::read_boot_id().unwrap(),
+                    pid: 0,
+                    start: 0,
+                },
+            )
+            .unwrap();
+        };
+
+        // 0: root does not exist yet
+        // 1: root exists (0o755) without firing directory
+        // 2: empty private firing directory
+        // 3: pre-lease request and staging temp files without a lease
+        // 4: partial legacy unknown-start (synthetic started without lease)
+        // 5: full legacy unknown-start (synthetic started + b"null" lease + request)
+        for case in 0..=5 {
+            let base = tempfile::tempdir().unwrap();
+            let root = base.path().join("prechecks");
+            let firing = Uuid::new_v4();
+            let directory = root.join(firing.to_string());
+            match case {
+                0 => {}
+                1 => {
+                    fs::create_dir(&root).unwrap();
+                    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+                }
+                2 => {
+                    crate::secure_file::prepare_private_directory(&root).unwrap();
+                    crate::secure_file::prepare_private_directory(&directory).unwrap();
+                }
+                3 => {
+                    crate::secure_file::prepare_private_directory(&root).unwrap();
+                    crate::secure_file::prepare_private_directory(&directory).unwrap();
+                    write_private(&directory.join("request"), b"{}");
+                    write_private(
+                        &directory.join(format!(".request-{}", Uuid::new_v4())),
+                        b"partial",
+                    );
+                    write_private(
+                        &directory.join(format!(".lease-{}", Uuid::new_v4())),
+                        b"null",
+                    );
+                }
+                4 => {
+                    crate::secure_file::prepare_private_directory(&root).unwrap();
+                    crate::secure_file::prepare_private_directory(&directory).unwrap();
+                    synthetic_started(&directory, firing, 1);
+                }
+                5 => {
+                    crate::secure_file::prepare_private_directory(&root).unwrap();
+                    crate::secure_file::prepare_private_directory(&directory).unwrap();
+                    write_private(&directory.join("request"), b"{}");
+                    synthetic_started(&directory, firing, 1);
+                    create_record(&directory, "lease", &()).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let mut worker = Worker::recover(&root, firing, 1);
+            assert!(
+                matches!(worker.status().unwrap(), Status::NotLaunched),
+                "case {case} must prove NotLaunched"
+            );
+            if case <= 1 {
+                assert!(
+                    !directory.exists(),
+                    "case {case}: status() must not fabricate files on disk"
+                );
+            }
+            if case == 3 {
+                assert!(
+                    !directory.join("started").exists() && !directory.join("lease").exists(),
+                    "pre-lease status() must not synthesize started or lease"
+                );
+            }
+            worker.discard_unlaunched().unwrap();
+            assert!(
+                !directory.exists(),
+                "case {case}: discard_unlaunched must leave no firing directory"
+            );
+            // Calling discard_unlaunched again is idempotent once absent.
+            worker.discard_unlaunched().unwrap();
+        }
+    }
+
+    #[test]
+    fn unreadable_or_unsafe_lease_and_unexpected_files_fail_closed() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let write_private = |path: &Path, bytes: &[u8]| {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .unwrap()
+                .write_all(bytes)
+                .unwrap();
+        };
+        let setup = || {
             let root = tempfile::tempdir().unwrap();
             crate::secure_file::prepare_private_directory(root.path()).unwrap();
             let firing = Uuid::new_v4();
             let directory = root.path().join(firing.to_string());
-            if made {
-                crate::secure_file::prepare_private_directory(&directory).unwrap();
-                // One that stopped as it recorded this left it half done.
-                create_record(&directory, &format!(".lease-{}", Uuid::new_v4()), &()).unwrap();
-            }
-            for _ in 0..2 {
-                assert!(matches!(
-                    Worker::recover(root.path(), firing, 1).status().unwrap(),
-                    Status::CleanupUnconfirmed
-                ));
-            }
-            let target = root.path().metadata().unwrap();
-            let request = Request {
-                firing,
-                revision: 1,
-                directory: root.path().into(),
-                target_identity: crate::automations::DirectoryIdentity {
-                    device: target.dev(),
-                    inode: target.ino(),
-                },
-                precheck: Precheck {
-                    command: "exit 0".into(),
-                    timeout_seconds: 5,
-                },
-            };
-            let refused = Worker::launch(root.path(), &request).err().unwrap();
-            assert_eq!(refused.error.kind(), io::ErrorKind::AlreadyExists);
+            crate::secure_file::prepare_private_directory(&directory).unwrap();
+            (root, firing, directory)
+        };
 
-            let path = directory.join("started");
-            let mut started: Started = read_record(&path).unwrap();
-            started.boot = crate::model::BootId::new("previous-kernel-boot");
-            fs::remove_file(&path).unwrap();
-            create_record(&directory, "started", &started).unwrap();
+        // 1. Unsafe mode (0o644) lease fails closed.
+        {
+            let (root, firing, directory) = setup();
+            write_private(&directory.join("lease"), b"");
+            fs::set_permissions(directory.join("lease"), fs::Permissions::from_mode(0o644))
+                .unwrap();
+            let mut worker = Worker::recover(root.path(), firing, 1);
+            assert!(worker.status().is_err());
+            assert!(worker.discard_unlaunched().is_err());
+            assert!(directory.join("lease").exists());
+        }
+
+        // 2. Unreadable (0o000) lease fails closed for non-root users.
+        if unsafe { libc::geteuid() } != 0 {
+            let (root, firing, directory) = setup();
+            write_private(&directory.join("lease"), b"");
+            fs::set_permissions(directory.join("lease"), fs::Permissions::from_mode(0o000))
+                .unwrap();
+            let mut worker = Worker::recover(root.path(), firing, 1);
+            assert!(worker.status().is_err());
+            assert!(worker.discard_unlaunched().is_err());
+            assert!(directory.join("lease").exists());
+        }
+
+        // 3. Symlink (valid and dangling), directory, and hardlinked leases fail closed.
+        for kind in ["symlink", "dangling", "dir", "hardlink"] {
+            let (root, firing, directory) = setup();
+            let lease = directory.join("lease");
+            match kind {
+                "symlink" => {
+                    let target = root.path().join("target");
+                    write_private(&target, b"");
+                    symlink(&target, &lease).unwrap();
+                }
+                "dangling" => {
+                    symlink(root.path().join("missing"), &lease).unwrap();
+                }
+                "dir" => {
+                    crate::secure_file::prepare_private_directory(&lease).unwrap();
+                }
+                "hardlink" => {
+                    write_private(&lease, b"");
+                    fs::hard_link(&lease, root.path().join("alias")).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let mut worker = Worker::recover(root.path(), firing, 1);
+            assert!(worker.status().is_err(), "lease kind {kind}");
+            assert!(worker.discard_unlaunched().is_err(), "lease kind {kind}");
+            assert!(lease.symlink_metadata().is_ok(), "lease kind {kind}");
+        }
+
+        // 4. Real 0-byte lease paired with synthetic pid:0 started must stay
+        //    CleanupUnconfirmed and refuse discard.
+        {
+            let (root, firing, directory) = setup();
+            write_private(&directory.join("lease"), b"");
+            create_record(
+                &directory,
+                "started",
+                &Started {
+                    firing,
+                    revision: 1,
+                    boot: crate::daemon::read_boot_id().unwrap(),
+                    pid: 0,
+                    start: 0,
+                },
+            )
+            .unwrap();
             let mut worker = Worker::recover(root.path(), firing, 1);
             assert!(matches!(
                 worker.status().unwrap(),
-                Status::Complete(Outcome::Stopped {
-                    state: FiringState::Interrupted,
-                    ..
-                })
+                Status::CleanupUnconfirmed
             ));
-            assert!(worker.retire().unwrap());
-            assert!(!directory.exists());
+            assert!(worker.discard_unlaunched().is_err());
+            assert!(directory.join("lease").exists());
+        }
+
+        // 5. Locked synthetic lease reports Running and refuses discard.
+        {
+            let (root, firing, directory) = setup();
+            create_record(
+                &directory,
+                "started",
+                &Started {
+                    firing,
+                    revision: 1,
+                    boot: crate::daemon::read_boot_id().unwrap(),
+                    pid: 0,
+                    start: 0,
+                },
+            )
+            .unwrap();
+            create_record(&directory, "lease", &()).unwrap();
+            let held = private_file(&directory.join("lease")).unwrap();
+            let _lock =
+                crate::instance::owned_file_lock(held, libc::LOCK_EX | libc::LOCK_NB).unwrap();
+            let mut worker = Worker::recover(root.path(), firing, 1);
+            assert!(matches!(worker.status().unwrap(), Status::Running));
+            assert!(worker.discard_unlaunched().is_err());
+        }
+
+        // 6. Without lease: real started, corrupt started, wrong-revision
+        //    started, unexpected files, staging files for started/receipt,
+        //    unsafe permissions, >8 entries, symlink/unsafe directory, and
+        //    existing retirement record all fail closed.
+        for case in 0..=11 {
+            let (root, firing, directory) = setup();
+            match case {
+                0 => create_record(
+                    &directory,
+                    "started",
+                    &Started {
+                        firing,
+                        revision: 1,
+                        boot: crate::daemon::read_boot_id().unwrap(),
+                        pid: std::process::id(),
+                        start: 1,
+                    },
+                )
+                .unwrap(),
+                1 => write_private(&directory.join("started"), b"not-json"),
+                2 => create_record(
+                    &directory,
+                    "started",
+                    &Started {
+                        firing,
+                        revision: 2,
+                        boot: crate::daemon::read_boot_id().unwrap(),
+                        pid: 0,
+                        start: 0,
+                    },
+                )
+                .unwrap(),
+                3 => write_private(&directory.join("cancel"), b""),
+                4 => write_private(&directory.join("extra"), b""),
+                5 => write_private(
+                    &directory.join(format!(".started-{}", Uuid::new_v4())),
+                    b"{}",
+                ),
+                6 => write_private(
+                    &directory.join(format!(".receipt-{}", Uuid::new_v4())),
+                    b"{}",
+                ),
+                7 => {
+                    write_private(&directory.join("request"), b"{}");
+                    fs::set_permissions(
+                        directory.join("request"),
+                        fs::Permissions::from_mode(0o644),
+                    )
+                    .unwrap();
+                }
+                8 => {
+                    for _ in 0..9 {
+                        write_private(
+                            &directory.join(format!(".request-{}", Uuid::new_v4())),
+                            b"{}",
+                        );
+                    }
+                }
+                9 => {
+                    fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+                }
+                10 => {
+                    fs::remove_dir(&directory).unwrap();
+                    symlink(root.path().join("missing"), &directory).unwrap();
+                }
+                11 => {
+                    fs::remove_dir(&directory).unwrap();
+                    write_private(&root.path().join(retirement_name(firing)), b"{}");
+                }
+                _ => unreachable!(),
+            }
+            let mut worker = Worker::recover(root.path(), firing, 1);
+            assert!(worker.status().is_err(), "fail-closed case {case}");
+            assert!(
+                worker.discard_unlaunched().is_err(),
+                "fail-closed case {case}"
+            );
+        }
+
+        // 7. Legacy synthetic pair with an unexpected extra file fails closed.
+        {
+            let (root, firing, directory) = setup();
+            create_record(
+                &directory,
+                "started",
+                &Started {
+                    firing,
+                    revision: 1,
+                    boot: crate::daemon::read_boot_id().unwrap(),
+                    pid: 0,
+                    start: 0,
+                },
+            )
+            .unwrap();
+            create_record(&directory, "lease", &()).unwrap();
+            write_private(&directory.join("extra"), b"unexpected");
+            let mut worker = Worker::recover(root.path(), firing, 1);
+            assert!(worker.status().is_err());
+            assert!(worker.discard_unlaunched().is_err());
+            assert!(directory.join("lease").exists());
+            assert!(directory.join("extra").exists());
+        }
+
+        // 8. World-writable root (0o777) fails closed whether or not the
+        //    firing directory exists.
+        for absent in [false, true] {
+            let (root, firing, directory) = setup();
+            if absent {
+                fs::remove_dir(&directory).unwrap();
+            }
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o777)).unwrap();
+            let mut worker = Worker::recover(root.path(), firing, 1);
+            assert!(worker.status().is_err(), "0o777 root absent={absent}");
+            assert!(
+                worker.discard_unlaunched().is_err(),
+                "0o777 root absent={absent}"
+            );
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
         }
     }
 

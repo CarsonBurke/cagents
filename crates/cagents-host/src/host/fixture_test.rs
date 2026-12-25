@@ -257,6 +257,7 @@ pub(super) fn synthetic_user_admission(owner: u32, cli: &Path) -> super::DaemonA
         lease: None,
         retirement_owned_by_updater: false,
         workspace_candidate: None,
+        replaced_current: None,
         standby: None,
         supervision: Default::default(),
         fixture_provider_scheduler: false,

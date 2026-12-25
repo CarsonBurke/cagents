@@ -148,6 +148,9 @@ pub enum Action {
     /// and sends the first message that came back for it.
     RetryRefusedView(Target),
     Switch(CardId),
+    /// The daemon ended the Codex a person ran in this terminal, and what
+    /// resumes its conversation; or why it didn't.
+    CodexEnded(CardId, TerminalId, Result<String, chat::StartFailure>),
     Ready(Target, Ready),
     ReopeningReady(Target, Ready),
     ReadyAfterExitedQueue(Target, TerminalId, Arc<Vec<chat::QueuedMessage>>, Ready),
@@ -436,6 +439,9 @@ pub enum Action {
     /// Captured by the rendered surface, independently of later focus changes.
     OpenDocumentFrom(Target, Option<PathBuf>, String),
     OpenChangedFile(Target, PathBuf),
+    /// Opens the edited file that waited for its worktree's changes; see
+    /// [`Cagents::held_edit_due`].
+    OpenHeldEdit,
     ChangedFileResolved(Target, u64, PathBuf, Result<PathBuf, String>),
     OpenImage(Target, RowTarget),
     LoadImage(Target, RowTarget),
@@ -596,6 +602,14 @@ pub enum Action {
     /// Asks the agent to cancel scheduled work: the provider offers no
     /// other way to.
     StopScheduled(Target, view::ScheduleStop),
+    /// Stops one command the agent left running, by the row that started it.
+    StopTask(Target, String),
+    /// How that Stop, pressed at the instant given, went.
+    TaskStopFinished(Target, String, Instant, chat::TaskStop),
+    /// The command has had time enough to go since that Stop.
+    TaskStopOverdue(Target, String, Instant),
+    /// Whether one command can be stopped alone is known, where it wasn't.
+    TaskStopsKnown(Target),
     /// Runs a job or wakeup that came due while the agent had exited, as
     /// soon as the conversation can take it.
     RunMissed(Target, view::ScheduleStop),
@@ -1075,6 +1089,7 @@ impl Action {
             Self::CancelQueued(..) => "CancelQueued",
             Self::RetryRefusedView(..) => "RetryRefusedView",
             Self::Switch(..) => "Switch",
+            Self::CodexEnded(..) => "CodexEnded",
             Self::Ready(..) => "Ready",
             Self::SavedViewOpened(..) => "SavedViewOpened",
             Self::PageWaited(..) => "PageWaited",
@@ -1203,6 +1218,7 @@ impl Action {
             Self::OpenSharedUrl(..) => "OpenSharedUrl",
             Self::OpenDocumentFrom(..) => "OpenDocumentFrom",
             Self::OpenChangedFile(..) => "OpenChangedFile",
+            Self::OpenHeldEdit => "OpenHeldEdit",
             Self::ChangedFileResolved(..) => "ChangedFileResolved",
             Self::OpenImage(..) => "OpenImage",
             Self::LoadImage(..) => "LoadImage",
@@ -1270,6 +1286,10 @@ impl Action {
             Self::ComposerName(..) => "ComposerName",
             Self::BranchPicker(..) => "BranchPicker",
             Self::StopScheduled(..) => "StopScheduled",
+            Self::StopTask(..) => "StopTask",
+            Self::TaskStopFinished(..) => "TaskStopFinished",
+            Self::TaskStopOverdue(..) => "TaskStopOverdue",
+            Self::TaskStopsKnown(..) => "TaskStopsKnown",
             Self::RunMissed(..) => "RunMissed",
             Self::ScheduleShown(..) => "ScheduleShown",
             Self::ChangesPicker(..) => "ChangesPicker",
@@ -1473,6 +1493,7 @@ impl Action {
             | Self::AppendProviderDraft(..)
             | Self::Command(..)
             | Self::Interrupt(..)
+            | Self::StopTask(..)
             | Self::CancelAutomaticSend(..)
             | Self::RetryUnconfirmed(..)
             | Self::DismissUnconfirmed(..)
@@ -1706,6 +1727,9 @@ impl Action {
             | Self::UnconfirmedBecame(..)
             | Self::AskDeliveringAgain(..)
             | Self::CommandsDue(..)
+            | Self::TaskStopFinished(..)
+            | Self::TaskStopOverdue(..)
+            | Self::TaskStopsKnown(..)
             | Self::AgentsHover(..)
             | Self::ContinuedOn(..)
             | Self::FailureCopied(..)
@@ -1784,6 +1808,8 @@ impl Action {
             | Self::RequestKeyboard(..)
             | Self::ComposerRests
             | Self::HandoffFinished(..)
+            // Codex has ended by then, or says why it hasn't.
+            | Self::CodexEnded(..)
             | Self::CloseFinished(..)
             | Self::HeldCloseFinished(..)
             | Self::FreshCloseFinished(..)
@@ -1796,6 +1822,8 @@ impl Action {
             | Self::RetryParkedStop(..)
             | Self::HistoryViewportChanged(..)
             | Self::ReadingMoved(..)
+            // The person pressed the edit earlier; this is its wait ending.
+            | Self::OpenHeldEdit
             // Closing what is open is never refused.
             | Self::DismissPicker(..) => false,
         }

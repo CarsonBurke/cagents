@@ -93,7 +93,7 @@ impl Acp {
                         step
                     }
                 };
-                self.queue_held = false;
+                self.queue_hold = None;
                 Ok(step)
             }
             Command::Slash { command } => {
@@ -105,7 +105,7 @@ impl Acp {
                 };
                 let id = self.item_id();
                 // Only a message lets go of what a stop or a refusal held.
-                let held = self.queue_held;
+                let held = self.queue_hold;
                 let step = self.start_turn(
                     vec![json!({"type": "text", "text": text})],
                     vec![Item {
@@ -123,7 +123,7 @@ impl Acp {
                 if let Some(turn) = &mut self.turn {
                     turn.command = true;
                 }
-                self.queue_held = held;
+                self.queue_hold = held;
                 Ok(step)
             }
             Command::Compact if self.compacts() => self.command(Command::Slash {
@@ -480,7 +480,7 @@ impl Acp {
                 } else {
                     // During one, it goes first when the turn ends, though
                     // the turn is a command that left the queue held.
-                    self.queue_held = false;
+                    self.queue_hold = None;
                     self.queued.insert(0, queued);
                     self.queue_changed(&mut step);
                 }
@@ -559,7 +559,10 @@ impl Adapter for Acp {
         self.was_ready && !self.mode_pending()
     }
 
-    fn delegation_restrictions(&self) -> Vec<crate::agent_execution::permission::Restriction> {
+    fn delegation_restrictions(
+        &self,
+        _process: &ProcessSpec,
+    ) -> Vec<crate::agent_execution::permission::Restriction> {
         self.permission_settings
             .as_ref()
             .map(|settings| settings.delegation_restrictions.clone())
@@ -590,6 +593,21 @@ impl Adapter for Acp {
         debug_assert!(self.queued_turn_pending());
         self.queued_turn_reserved = false;
         self.activity.set_reserved(false);
+    }
+
+    fn login_recovered(&mut self) {
+        if !self.profile.rereads_sign_in || self.queue_hold != Some(QueueHold::SignIn) {
+            return;
+        }
+        self.queue_hold = None;
+        if !self.queued.is_empty()
+            && !self.queued_turn_reserved
+            && self.turn.is_none()
+            && self.accepts_turn().is_ok()
+        {
+            self.activity.set_reserved(true);
+            self.queued_turn_reserved = true;
+        }
     }
 
     fn prepare_queued_turn(&mut self) -> Result<Step, String> {
@@ -1035,7 +1053,7 @@ impl Adapter for Acp {
             // It goes on in a mode the person chose to leave.
             self.subagents_may_edit = false;
         }
-        if restarted.is_err() && !self.queued.is_empty() && !self.queue_held {
+        if restarted.is_err() && !self.queued.is_empty() && self.queue_hold.is_none() {
             // The turn this change waited on held the queue back for it.
             self.activity.set_reserved(true);
             self.queued_turn_reserved = true;

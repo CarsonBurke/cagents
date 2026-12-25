@@ -45,13 +45,15 @@ mod reroute;
 mod resume_settings;
 pub mod rollout;
 mod session;
+mod stopped_commands;
 mod terminals;
 mod terms;
 
 pub use confirmed::ThreadPolicy;
 #[cfg(test)]
 pub(crate) use resume_settings::answer_until_resume;
-pub use resume_settings::{RecordedMode, recorded_mode, unrecorded_since};
+pub use resume_settings::may_lose_denied_paths;
+pub(super) use resume_settings::{recorded_mode, unrecorded_since};
 
 /// The Codex configuration key for a thread's reasoning effort. A launch
 /// recipe names it as `--config model_reasoning_effort=<effort>`, the way the
@@ -560,8 +562,10 @@ fn require_owned_listener_path(socket: &std::path::Path) -> Result<(), super::Se
 
 /// Only authenticated holder recovery supplies this identity. The runtime
 /// additionally verifies the exact retained app-server peer before initialize.
+/// `project` is what the conversation's project holds it to, if to anything.
 pub fn create_restored_for_start(
     recovery: &crate::chat::native_holder::Recovery,
+    project: Option<crate::project_trust::CodexTrust>,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
     let confirmed = recovery
         .server_identity
@@ -570,7 +574,11 @@ pub fn create_restored_for_start(
     if recovery.server_process.is_none() {
         return Err("Missing retained app-server process identity".into());
     }
-    create_inner(&recovery.source.launch, None, Some(confirmed), None)
+    let (spec, mut adapter) = create_inner(&recovery.source.launch, None, Some(confirmed), None)?;
+    if let Some(project) = project {
+        adapter.trust_project(project);
+    }
+    Ok((spec, adapter))
 }
 
 fn create_inner(
@@ -732,10 +740,13 @@ fn create_inner(
                 socket.display()
             )));
         }
-        // Linux sun_path is 108 bytes. The symlink resolves to this exact
-        // verified socket, not a discovered/newest daemon or a different
-        // CODEX_HOME.
-        let connect_socket = if socket.as_os_str().as_encoded_bytes().len() >= 108 {
+        // Unix `sockaddr_un::sun_path` holds `OWNED_LISTENER_PATH_CAPACITY`
+        // bytes including the trailing NUL (108 on Linux, 104 on macOS). The
+        // symlink resolves to this exact verified socket, not a
+        // discovered/newest daemon or a different CODEX_HOME.
+        let connect_socket = if socket.as_os_str().as_encoded_bytes().len()
+            >= OWNED_LISTENER_PATH_CAPACITY
+        {
             let directory = PathBuf::from("/tmp")
                 .join(format!("cagents-codex-{}", uuid::Uuid::new_v4().simple()));
             std::fs::DirBuilder::new()
@@ -822,7 +833,11 @@ fn create_inner(
             pending: BTreeMap::new(),
             requests: BTreeMap::new(),
             request_limit_notified: false,
-            terminals: terminals::Terminals::new(joined_server),
+            terminals: terminals::Terminals::new(
+                joined_server,
+                super::saved::root(),
+                launch.session_id.as_deref(),
+            ),
             active_items: BTreeMap::new(),
             unknown_kinds: BTreeMap::new(),
             output_streams: BTreeMap::new(),
@@ -1202,6 +1217,12 @@ enum Pending {
     QueueList(std::time::Instant),
     /// The commands still running past their turns.
     Terminals,
+    /// Ending one of them, by Codex's own ID for its item, whose answer says
+    /// whether it ended.
+    StopTerminal {
+        item: String,
+        asked: std::time::Instant,
+    },
     ChildResume(String),
     ChildUnsubscribe(String),
     ChildRpc {
@@ -2309,6 +2330,14 @@ fn thread_name(value: &Value) -> Option<String> {
         .as_str()
         .filter(|name| !name.trim().is_empty())
         .map(str::to_owned)
+}
+/// The service tier Codex names. It takes `fast`, but gives it back as
+/// `priority`, and lists a model's by that ID too.
+fn service_tier(value: &Value) -> Option<String> {
+    value.as_str().map(|tier| match tier {
+        "priority" => "fast".into(),
+        tier => tier.into(),
+    })
 }
 /// The thread that spawned a subagent's thread, as its metadata names it.
 fn parent_thread(metadata: &Value) -> Option<&str> {

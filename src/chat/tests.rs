@@ -340,9 +340,9 @@ fn only_the_prompt_cagents_sent_reads_as_its_note() {
 #[test]
 fn a_stop_is_explained_by_what_cagents_asked_next() {
     use super::{
-        CONTINUE_AFTER_CUT, CONTINUE_AFTER_UPDATE, CONTINUE_PAST_LIMIT, CUT_OFF_NOTICE, Item,
-        ItemContent, Phase, Role, STOPPED_BY_UPDATE_NOTICE, explain_stop, is_stopped_notice,
-        recognize_internal_prompt, stop_explained_by, stopped_notice,
+        CONTINUE_AFTER_CUT, CONTINUE_AFTER_UPDATE, CONTINUE_PAST_LIMIT, CUT_OFF_NOTICE,
+        CUT_SHORT_NOTICE, Item, ItemContent, Phase, Role, STOPPED_BY_UPDATE_NOTICE, explain_stop,
+        is_stopped_notice, recognize_internal_prompt, stop_explained_by, stopped_notice,
     };
     let asked = |role, text: &str| Item {
         id: "next".into(),
@@ -376,6 +376,8 @@ fn a_stop_is_explained_by_what_cagents_asked_next() {
     assert!(explain_stop(&mut marker, STOPPED_BY_UPDATE_NOTICE));
     assert!(is_stopped_notice(&marker.content));
     assert!(!explain_stop(&mut marker, STOPPED_BY_UPDATE_NOTICE));
+    assert!(explain_stop(&mut marker, CUT_SHORT_NOTICE));
+    assert!(is_stopped_notice(&marker.content));
     let mut other = asked(Role::User, "Carry on");
     assert!(!explain_stop(&mut other, STOPPED_BY_UPDATE_NOTICE));
 }
@@ -1240,6 +1242,41 @@ fn antigravity_recovery_changes_only_the_selected_home() {
     assert!(is_account_recovery(&source, &replacement));
     assert!(is_account_recovery(&replacement, &source));
     replacement.launch.recipe.arguments.push("--sandbox".into());
+    assert!(!is_account_recovery(&source, &replacement));
+}
+
+/// A Codex chat that a person began by hand names no server, and on another
+/// account it can be given one of its own.
+#[test]
+#[cfg(any(feature = "host", feature = "ui"))]
+fn a_codex_chat_begun_by_hand_is_recovered_on_another_account_with_its_own_server() {
+    let provider = Provider::Codex;
+    let account = crate::account::Account::system(provider);
+    let mut source = fresh_session(
+        provider,
+        crate::model::TerminalId::new(),
+        "/work".into(),
+        &account,
+    )
+    .unwrap();
+    let thread = uuid::Uuid::new_v4().to_string();
+    source.launch.session_id = Some(thread.clone());
+    source.launch.recipe.arguments = vec!["resume".into(), thread];
+    let mut replacement = source.account_successor();
+    let account = crate::account::Account::linked(provider, uuid::Uuid::new_v4(), "/linked".into());
+    account.bind_home(&mut replacement.launch.recipe).unwrap();
+    assert!(is_account_recovery(&source, &replacement));
+    let allocator = crate::model::HostSessionProof {
+        host_session_id: "session".into(),
+        boot_id: "boot".into(),
+        host_incarnation: "incarnation".into(),
+    };
+    assert!(replacement.claim_owned_codex_listener_for_unserved_thread(
+        std::path::Path::new("/run/cagents"),
+        &allocator
+    ));
+    assert!(is_account_recovery(&source, &replacement));
+    replacement.launch.recipe.arguments.push("--search".into());
     assert!(!is_account_recovery(&source, &replacement));
 }
 

@@ -157,6 +157,9 @@ pub(super) struct Goals {
     stopped_at: Option<Instant>,
     /// Rows that arrived before the answer to the `/goal` that caused them.
     held: Vec<Event>,
+    /// The goal the chat had on the account it moved from, until Codex says
+    /// whether it has one here.
+    left: Option<String>,
 }
 
 #[derive(Default)]
@@ -362,6 +365,23 @@ impl Goals {
             _ => told(goal),
         })
     }
+
+    pub(super) fn unfinished(&self) -> Option<&str> {
+        self.current
+            .as_ref()
+            .filter(|goal| goal.status != "complete")
+            .map(|goal| goal.objective.as_str())
+    }
+
+    /// The chat had `goal` on the account it moved from. Returns the row that
+    /// says it isn't here, once Codex has said so.
+    pub(super) fn stayed_behind(&mut self, goal: String) -> Option<Event> {
+        if !self.heard {
+            self.left = Some(goal);
+            return None;
+        }
+        self.unfinished().is_none().then(|| stayed_behind(&goal))
+    }
 }
 
 /// Whether two reports tell of the same goal.
@@ -384,6 +404,18 @@ fn told(goal: &Goal) -> String {
     format!("Goal {state}: {}", goal.objective)
 }
 
+/// Its ID is fixed, so a move asked for twice says it once.
+fn stayed_behind(goal: &str) -> Event {
+    let mut event = session_notice(format!(
+        "The goal stayed with the account this chat was on before. \
+         Send it again after /goal to set it here: {goal}"
+    ));
+    if let Event::Item(item) = &mut event {
+        item.id = "codex-goal:stayed-behind".into();
+    }
+    event
+}
+
 fn changed(status: &str) -> &'static str {
     match status {
         "active" => "Goal resumed.",
@@ -392,7 +424,7 @@ fn changed(status: &str) -> &'static str {
             "Goal blocked: Codex can't get further by itself. Send /goal resume to try again."
         }
         "usageLimited" => {
-            "Goal stopped by a usage limit. Send /goal resume once this account has usage again, or the whole goal after moving to another."
+            "Goal stopped by a usage limit. Once this account has usage again, send /goal resume if the goal hasn't gone on. After moving to another account, send the whole goal again."
         }
         "budgetLimited" => "Goal stopped: it used up its token budget.",
         "complete" => "Goal done.",
@@ -983,7 +1015,12 @@ impl Codex {
             self.forget_own_pause();
         }
         let opening = !self.goals.heard;
-        let Some(text) = self.goals.observe(goal(value)) else {
+        let text = self.goals.observe(goal(value));
+        let left = self.goals.left.take();
+        let Some(text) = text else {
+            if self.goals.unfinished().is_none() {
+                step.events.extend(left.as_deref().map(stayed_behind));
+            }
             return;
         };
         let mut event = session_notice(text);

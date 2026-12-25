@@ -15,6 +15,7 @@ use crate::{
         Session,
         permission_mode::{PLAN, meaning},
     },
+    model::TerminalId,
 };
 
 /// What was picked for one conversation.
@@ -106,6 +107,21 @@ impl Modes {
         };
     }
 
+    /// What was picked for `chat` before its provider named the conversation
+    /// goes on under that name, unless another was picked there since.
+    fn named(&mut self, chat: TerminalId, conversation: &str) {
+        let chat = chat.to_string();
+        if conversation != chat
+            && let Some(pick) = self.picks.get(&chat).cloned()
+        {
+            self.put(&chat, None);
+            let since = self.picks.get(conversation);
+            if since.is_none_or(|since| since.number < pick.number) {
+                self.put(conversation, Some(pick));
+            }
+        }
+    }
+
     /// Returns what it takes the place of.
     fn pick(&mut self, conversation: &str, mode: &str) -> Option<Pick> {
         let before = self.picks.get(conversation).cloned();
@@ -128,15 +144,9 @@ impl Modes {
     }
 
     fn seen(&mut self, session: &Session, instance: uuid::Uuid, mode: &str) {
-        // Its provider has named it since.
         let chat = session.id.to_string();
         let conversation = session.launch.session_id.as_ref().unwrap_or(&chat);
-        if *conversation != chat
-            && let Some(pick) = self.picks.get(&chat).cloned()
-        {
-            self.put(&chat, None);
-            self.put(conversation, Some(pick));
-        }
+        self.named(session.id, conversation);
         let Some(mut pick) = self.picks.get(conversation).cloned() else {
             return;
         };
@@ -184,10 +194,18 @@ impl super::Handle {
         changed
     }
 
-    /// Somebody picks `mode` for `conversation`. Returns what to
-    /// [put back](Self::unpick_mode) where its process doesn't take it.
-    pub(in crate::host) fn pick_mode(&self, conversation: &str, mode: &str) -> Option<Pick> {
-        self.change_modes(|modes| modes.pick(conversation, mode))
+    /// Somebody picks `mode` for `conversation`, which `chat` shows. Returns
+    /// what to [put back](Self::unpick_mode) where its process doesn't take it.
+    pub(in crate::host) fn pick_mode(
+        &self,
+        chat: TerminalId,
+        conversation: &str,
+        mode: &str,
+    ) -> Option<Pick> {
+        self.change_modes(|modes| {
+            modes.named(chat, conversation);
+            modes.pick(conversation, mode)
+        })
     }
 
     pub(in crate::host) fn unpick_mode(&self, conversation: &str, before: Option<Pick>) {

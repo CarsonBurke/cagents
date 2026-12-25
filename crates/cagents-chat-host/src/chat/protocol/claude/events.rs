@@ -391,6 +391,7 @@ impl Claude {
                 send_now_ask_again,
                 hand_over,
                 held_stop_notice,
+                stop_drawn,
                 refused_calls,
                 root_message_starts,
                 root_results,
@@ -707,7 +708,7 @@ impl Claude {
                                 self.controls.retain(|_, other| {
                                     interrupt_generation(other) != Some(generation)
                                 });
-                                self.interrupt_accepted(generation, stop.reader, &mut step);
+                                self.interrupt_accepted(generation, &mut step);
                             }
                             self.settle_awaiting_courier(&mut step);
                             return Ok(step);
@@ -754,6 +755,24 @@ impl Claude {
                 let Some(request) = request else {
                     return Ok(step);
                 };
+                if request["_cagents_task"] == true {
+                    // Whoever asked to stop the command hears how it went;
+                    // the conversation did nothing wrong. The next level
+                    // says what still runs.
+                    let result = if string(response, "subtype") == "success" {
+                        Ok(())
+                    } else {
+                        Err(match response["error"].as_str().map(str::trim) {
+                            Some(reason) if !reason.is_empty() => reason.to_owned(),
+                            _ => "Claude Code gave no reason".into(),
+                        })
+                    };
+                    step.prompt_acknowledgement = Some(PromptAcknowledgement::Settled {
+                        request: id.into(),
+                        result,
+                    });
+                    return Ok(step);
+                }
                 let restoring_settings = request["_cagents_restore_setting"] == true;
                 let send_now = self
                     .send_now_request
@@ -1315,6 +1334,7 @@ impl Claude {
                 // the work, and so the run that asked for it: that turn's
                 // own result settles both.
                 let made_way = self.result_made_way(&frame);
+                self.settle_stop_drawn(made_way, &mut step);
                 // Until the messages it made way for start, the conversation
                 // is still at work on them.
                 let handing_over = made_way && !self.queued.is_empty();
@@ -1341,7 +1361,7 @@ impl Claude {
                 // acknowledgement when the result gives no explicit verdict.
                 let stopped = !made_way
                     && (native_stop
-                        || (matches!(interruption, Some(StopProgress::Accepted { .. }))
+                        || (interruption == Some(StopProgress::Accepted)
                             && frame["terminal_reason"] != "completed"));
                 let result_id = frame["uuid"]
                     .as_str()
@@ -1393,16 +1413,7 @@ impl Claude {
                     });
                 }
                 if stopped {
-                    self.settle_stopped_calls(None, &mut step);
-                    if native_stop {
-                        let generation = self.attention_generation;
-                        self.controls
-                            .retain(|_, request| interrupt_generation(request) != Some(generation));
-                    } else {
-                        self.save_stop(self.session_id.as_deref(), &stop);
-                        step.events
-                            .push(Event::Item(chat::stopped_notice(stop.id.clone())));
-                    }
+                    self.settle_stopped_turn(native_stop, &stop, &mut step);
                 }
                 if had_turn || frame["uuid"].as_str().is_some() {
                     TurnBoundary::Settled.publish(&mut step.events);

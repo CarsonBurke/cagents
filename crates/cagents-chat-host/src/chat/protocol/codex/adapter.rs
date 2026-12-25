@@ -15,6 +15,10 @@ impl Adapter for Codex {
         self.trust = Some(trust);
     }
 
+    fn project_limits(&self) -> crate::chat::native_holder::ProjectLimits {
+        crate::chat::native_holder::ProjectLimits::of(self.trust.as_ref())
+    }
+
     fn always_ask(&mut self) {
         if self.start.get("approvalPolicy").is_none() {
             self.start["approvalPolicy"] = APPROVALS[0].into();
@@ -42,15 +46,28 @@ impl Adapter for Codex {
     }
 
     fn stopped_continuity(&self) -> super::super::StoppedContinuity {
-        self.confirmed_policy
+        let policy = self
+            .confirmed_policy
             .stopped(self.goal_stop_unanswered())
             // The next server isn't to be asked for settings that aren't the
             // chat's.
-            .filter(|_| self.unconfirmed.is_none())
-            .map_or(
-                super::super::StoppedContinuity::None,
-                super::super::StoppedContinuity::Codex,
-            )
+            .filter(|_| self.unconfirmed.is_none());
+        let unfinished_goal = self.goals.unfinished().map(str::to_owned);
+        if policy.is_none() && unfinished_goal.is_none() {
+            super::super::StoppedContinuity::None
+        } else {
+            super::super::StoppedContinuity::Codex {
+                policy,
+                unfinished_goal,
+            }
+        }
+    }
+
+    fn goal_stayed_behind(&mut self, goal: String) -> Step {
+        Step {
+            events: self.goals.stayed_behind(goal).into_iter().collect(),
+            ..Step::default()
+        }
     }
 
     fn unanswered_permission_mode(&self) -> Option<String> {
@@ -534,6 +551,9 @@ impl Adapter for Codex {
     fn initialization_pending(&self) -> bool {
         self.initializing
     }
+    fn stop_task(&mut self, item: &str) -> Result<Step, String> {
+        self.stop_terminal(item)
+    }
 
     fn command(&mut self, command: Command) -> Result<Step, String> {
         let mut step = Step::default();
@@ -646,9 +666,8 @@ impl Adapter for Codex {
             Command::Branch { id } => {
                 if self.activity.is_busy() || !self.direct_input { return Err("Fork requires an idle writable Codex conversation".into()); }
                 if id.as_ref().is_some_and(|id| !self.branch_points.iter().any(|point| &point.id == id)) { return Err("Choose a completed turn from this conversation".into()); }
-                let mut params = json!({"threadId":self.thread,"lastTurnId":id,"excludeTurns":true});
-                // The branch has the modes of its source, as a resumed one has.
-                self.settle_project(&mut params, false);
+                let mut params = self.fork_params();
+                params["lastTurnId"] = json!(id);
                 self.call(&mut step, "thread/fork", params, Pending::Fork)?;
             }
             Command::Answer { request_id, action, answers } => self.answer(request_id, action, answers, &mut step)?,
@@ -936,7 +955,7 @@ impl Codex {
         let input = self.input(text, attachments.clone())?;
         let mode = match mode {
             PromptMode::Send if self.activity.is_busy() => {
-                return Err("A Codex turn is active; explicitly steer or queue instead".into());
+                return Err(chat::failure::delivery::TURN_BEGAN.into());
             }
             // The goal can have begun another turn, which the stop then
             // interrupts together with any message Codex added to it. In the

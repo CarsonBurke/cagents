@@ -5760,10 +5760,29 @@ mod keyboard_table_tests {
             .view(category.label(), "")
             .unwrap();
             let toggled = click_labeled(&mut closed_row, "Choose Font");
-            let [Action::FontPicker(toggle_action)] = toggled.as_slice() else {
-                panic!("expected Toggle action from Choose Font, got {toggled:?}");
-            };
-            let _ = picker.update_with_families(toggle_action.clone(), value, &installed);
+            assert!(
+                toggled.iter().any(|action| matches!(
+                    action,
+                    Action::FontPicker(font_picker::FontPickerAction::Toggle(action_field))
+                        if *action_field == field
+                )),
+                "expected Toggle action from Choose Font, got {toggled:?}"
+            );
+            for action in toggled {
+                let Action::FontPicker(picker_action) = action else {
+                    panic!("expected FontPicker action from Choose Font, got {action:?}");
+                };
+                assert!(
+                    matches!(
+                        picker_action,
+                        font_picker::FontPickerAction::Unfocused(action_field)
+                            | font_picker::FontPickerAction::Toggle(action_field)
+                            if action_field == field
+                    ),
+                    "unexpected FontPicker action from Choose Font: {picker_action:?}"
+                );
+                let _ = picker.update_with_families(picker_action, value, &installed);
+            }
             assert!(picker.is_open(), "combobox menu opens on chevron click");
 
             let mut open_row = settings_group(

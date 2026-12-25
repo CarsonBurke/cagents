@@ -786,6 +786,7 @@ mod tests {
             execution_environment: None,
             execution_recipe: None,
             archived_history: None,
+            launched_ceiling: None,
         };
         let mut root = Held::start();
         let mut holder = Held::start();
@@ -943,6 +944,7 @@ mod tests {
             execution_environment: None,
             execution_recipe: None,
             archived_history: None,
+            launched_ceiling: None,
         };
         let mut record = Record {
             version: 5,
@@ -1363,6 +1365,7 @@ mod tests {
             execution_environment: None,
             execution_recipe: None,
             archived_history: None,
+            launched_ceiling: None,
         };
         let live_self = Process::read(std::process::id() as i32).unwrap();
         let dead_holder = Process {

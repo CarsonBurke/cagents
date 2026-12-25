@@ -3523,6 +3523,14 @@ fn device_recreate_and_open_folder_stay_on_the_device() {
         vec![row(&main, "main"), row(&linked, "feat/reporting")],
     );
     assert!(!app.recreating_device_worktree(&linked));
+    app.resolve_card_notices();
+    assert!(
+        !app.notices
+            .entries
+            .iter()
+            .any(|entry| entry.notice.message == WAIT_FOR_OPERATION),
+        "nothing is waited for any more"
+    );
     assert_eq!(app.missing_checkout(channel), None, "the banner is gone");
     // A reload that can't reach the device ends it too.
     load(&mut app, reload + 1, vec![row(&main, "main")]);
@@ -7871,6 +7879,69 @@ fn a_localhost_link_in_a_device_window_opens_the_devices_port() {
         app.status.as_ref().unwrap().message,
         format!("Port {there} on links-test opens as port {here} on this computer.")
     );
+}
+
+/// The folder is read as what it is on the device, whatever this window or the
+/// registry had it for.
+#[test]
+fn a_device_folder_follows_its_own_repository() {
+    use crate::device_service::{Navigation, NavigationWorktree};
+    let folder = PathBuf::from("/device/around/notes");
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let project = ProjectId::new();
+    *app.sidebar_model.projects = vec![
+        SidebarProject::new(
+            project,
+            RepositoryId(project.as_uuid()),
+            "Notes".into(),
+            folder.clone(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .with_kind(ProjectKind::Folder),
+    ];
+    let plain = Navigation {
+        repository: folder.clone(),
+        worktrees: vec![NavigationWorktree {
+            path: folder.clone(),
+            ..Default::default()
+        }],
+    };
+    let mut own = plain.clone();
+    own.repository = folder.join(".git");
+    own.worktrees[0].branch = Some("refs/heads/main".into());
+    let mut around = own.clone();
+    around.repository = "/device/around/.git".into();
+    assert!(plain.is_folder() && !own.is_folder());
+    assert!(!lost_own_repository(&folder, &Ok(own.clone())));
+    assert!(lost_own_repository(&folder, &Ok(around)));
+
+    let status = StatusSnapshot {
+        dirty: crate::repository::DirtyState {
+            staged: 1,
+            ..Default::default()
+        },
+        ..StatusSnapshot::default()
+    };
+    for (generation, answer, kind) in [
+        (1, &own, ProjectKind::Git),
+        (2, &plain, ProjectKind::Folder),
+        (3, &own, ProjectKind::Git),
+    ] {
+        app.repository_load.generations.insert(project, generation);
+        drop(app.device_project_loaded(project, generation, Ok(answer.clone())));
+        let row = app.sidebar_model.project(project).unwrap();
+        assert_eq!(row.kind, kind);
+        assert_eq!(row.repository, folder);
+        assert!(row.unreachable.is_none());
+        // One asked for before the repository went may answer after.
+        drop(app.device_statuses_read(project, Ok(vec![(folder.clone(), status.clone())])));
+        let row = app.sidebar_model.project(project).unwrap();
+        assert_eq!(
+            row.worktrees.iter().any(|tree| tree.shows_status(&status)),
+            kind == ProjectKind::Git
+        );
+    }
 }
 
 /// Opens `file` of `directory`, which holds `text` on the device, as the

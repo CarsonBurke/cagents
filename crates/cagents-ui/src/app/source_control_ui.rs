@@ -11,7 +11,7 @@ use std::ops::ControlFlow;
 const DEVICE_SOURCE_READ_FOCUSED: Duration = Duration::from_secs(3);
 const DEVICE_SOURCE_READ_UNFOCUSED: Duration = Duration::from_secs(15);
 const DEVICE_SOURCE_READ_IDLE: Duration = Duration::from_secs(30);
-/// How often it tries again after a read failed.
+/// How often it tries again once reads keep failing.
 const DEVICE_SOURCE_READ_FAILED: Duration = Duration::from_secs(30);
 /// How often it reads what a device reports the changes of, for what no
 /// watcher sees, such as a new ignored file.
@@ -27,6 +27,9 @@ const DEVICE_SOURCE_READ_WATCHED: Duration = Duration::from_secs(5 * 60);
 pub(super) struct InspectorSources {
     pub(super) entries: HashMap<ActiveWorktreeKey, SecondarySource>,
     next_generation: u64,
+    /// The commit each worktree let go was showing, latest last, so going
+    /// back to one finds it open.
+    open_commits: VecDeque<(ActiveWorktreeKey, sidebar::CommitChanges)>,
 }
 
 pub(super) struct SecondarySource {
@@ -34,6 +37,17 @@ pub(super) struct SecondarySource {
     pub(super) generation: u64,
     pub(super) cancel: Option<CancellationToken>,
     pub(super) dirty: bool,
+    /// The view its last read was made for, that of the worktree the panel
+    /// was bound to. `None` until this entry is read.
+    pub(super) read_for: Option<SourceView>,
+}
+
+/// What of the panel's view a read lists only when asked: untracked files,
+/// the insides of open folders, and what a folder project's filter finds.
+pub(super) struct SourceView {
+    untracked: bool,
+    expanded: BTreeSet<RepoPath>,
+    files_query: String,
 }
 
 impl InspectorSources {
@@ -79,6 +93,7 @@ impl InspectorSources {
                 generation: 0,
                 cancel: None,
                 dirty,
+                read_for: None,
             },
         );
     }
@@ -91,20 +106,45 @@ impl InspectorSources {
             .cloned()
             .collect();
         for key in drop_keys {
-            if let Some(entry) = self.entries.remove(&key)
-                && let Some(cancel) = entry.cancel
-            {
-                cancel.cancel();
+            if let Some(entry) = self.entries.remove(&key) {
+                if let Some(cancel) = entry.cancel {
+                    cancel.cancel();
+                }
+                self.park_open_commit(entry.model);
             }
         }
     }
+
+    /// Keeps the commit `model` shows for when its worktree is shown again.
+    /// One whose files are unread has nothing left to read them.
+    fn park_open_commit(&mut self, model: SourceControlModel) {
+        if let Some(commit) = model
+            .commit_changes
+            .filter(|commit| matches!(commit.result, Some(Ok(_))))
+        {
+            if self.open_commits.len() == PARKED_COMMITS {
+                self.open_commits.pop_front();
+            }
+            self.open_commits.push_back((model.key, commit));
+        }
+    }
+
+    fn take_open_commit(&mut self, key: &ActiveWorktreeKey) -> Option<sidebar::CommitChanges> {
+        let index = self.open_commits.iter().position(|(of, _)| of == key)?;
+        self.open_commits.remove(index).map(|(_, commit)| commit)
+    }
 }
+
+/// How many worktrees keep the commit they were left showing.
+const PARKED_COMMITS: usize = 16;
 
 /// Only idle polls build up a streak. An explicit read or activity during a
 /// poll starts fresh even if the older answer arrives afterward.
 #[derive(Default)]
 pub(super) struct DeviceSourcePoll {
     unchanged: u32,
+    /// Reads that failed since one last answered.
+    failed: u32,
     observing: bool,
 }
 
@@ -113,16 +153,27 @@ impl DeviceSourcePoll {
         self.observing = true;
     }
 
-    pub(super) fn finished(&mut self, changed: bool) {
-        if changed {
-            self.unchanged = 0;
-        } else if self.observing {
-            self.unchanged = (self.unchanged + 1).min(5);
+    /// A read ended; `changed` is `None` for one that failed.
+    pub(super) fn finished(&mut self, changed: Option<bool>) {
+        match changed {
+            Some(false) if self.observing => self.unchanged = (self.unchanged + 1).min(5),
+            Some(false) => {}
+            Some(true) | None => self.unchanged = 0,
         }
+        self.failed = if changed.is_none() {
+            self.failed.saturating_add(1)
+        } else {
+            0
+        };
         self.observing = false;
     }
 
     pub(super) fn delay(&self, focused: bool) -> Duration {
+        // A device often answers again at once, so only the second failure
+        // in a row slows the reads down.
+        if self.failed > 1 {
+            return DEVICE_SOURCE_READ_FAILED;
+        }
         let base = if focused {
             DEVICE_SOURCE_READ_FOCUSED
         } else {
@@ -130,6 +181,21 @@ impl DeviceSourcePoll {
         };
         (base * 2u32.pow(self.unchanged.saturating_sub(1))).min(DEVICE_SOURCE_READ_IDLE)
     }
+}
+
+/// Whether a read found its checkout other than `shown` was read from. The
+/// same rows can carry a new digest, such as when a file that was already
+/// modified is edited again, so only a matching digest says it did not move.
+pub(super) fn checkout_moved(
+    shown: Option<&SourceControlModel>,
+    result: &Result<SourceControlRead, String>,
+) -> bool {
+    let digest = match result {
+        Ok(SourceControlRead::Unchanged { digest }) => digest.as_ref(),
+        Ok(SourceControlRead::Changed(model)) => model.source_digest(),
+        Err(_) => return false,
+    };
+    digest.is_none() || shown.and_then(SourceControlModel::source_digest) != digest
 }
 
 impl Cagents {
@@ -152,32 +218,18 @@ impl Cagents {
         if !self.source_control_is_bound(&key) {
             return ControlFlow::Break(Task::none());
         }
-        // Identical rows can still carry a new digest, such as when a file
-        // that was already modified is edited again. Only a matching digest
-        // proves a device poll found the checkout unchanged.
-        let repository_changed = match &result {
-            Ok(SourceControlRead::Unchanged {
-                digest: Some(digest),
-            }) => {
-                self.sidebar_model
-                    .source_control
-                    .as_ref()
-                    .and_then(SourceControlModel::source_digest)
-                    != Some(digest)
-            }
-            _ => true,
-        };
+        let moved = checkout_moved(self.sidebar_model.source_control.as_ref(), &result);
         self.refresh_ui
             .device_source_poll
-            .finished(repository_changed);
+            .finished(result.is_ok().then_some(changed || moved));
+        let panes = self.device_checkout_read(&key, moved);
         let model = match result {
             Ok(SourceControlRead::Changed(model)) => *model,
             Ok(SourceControlRead::Unchanged { digest }) => {
                 let Some(source) = self.sidebar_model.source_control.as_mut() else {
                     return ControlFlow::Break(Task::none());
                 };
-                source.set_reloading(false);
-                source.set_source_digest(digest);
+                source.read_unchanged(digest);
                 // The worker compared against the snapshot this model was
                 // built from when the read began. A model that no longer
                 // holds one was replaced or edited since, and the request
@@ -188,25 +240,16 @@ impl Cagents {
                 // The rows stand as built. The worktree row and the branch
                 // comparison are kept current exactly as a rebuild would.
                 self.apply_worktree_status(&key, &snapshot.status);
-                if let Some(source) = self.sidebar_model.source_control.as_ref() {
-                    self.sidebar_state.settle_changes_tab(source);
-                    self.sidebar_state.settle_pull_choice(source);
-                    self.sidebar_state.retain_picked_changes(source);
-                    self.sidebar_state.adopt_operation_message(source);
-                }
-                let branch = self.refresh_branch_changes(&snapshot);
-                self.leave_empty_branch();
-                let amended = self.load_amended_message(&key);
                 return ControlFlow::Continue(Task::batch([
-                    branch,
-                    amended,
-                    self.load_deferred_files(),
+                    panes,
+                    self.settle_bound_source(&key, &snapshot),
                 ]));
             }
             Err(error) => {
                 crate::ui_trace::forget("changes shown");
-                self.replace_source_control(SourceControlModel::failed(key.clone(), error));
-                self.cancel_branch_changes_for(&key);
+                if let Some(source) = self.sidebar_model.source_control.as_mut() {
+                    source.read_failed(error);
+                }
                 // A device that could not be read once is tried again later.
                 return ControlFlow::Continue(if crate::device::is_remote() {
                     self.schedule_device_source_read()
@@ -221,17 +264,40 @@ impl Cagents {
         self.apply_worktree_status(&key, &snapshot.status);
         self.replace_source_control(model);
         crate::ui_trace::arrived("changes shown");
-        // A worktree's first read decides which Git view it opens on.
+        ControlFlow::Continue(Task::batch([
+            panes,
+            self.settle_bound_source(&key, &snapshot),
+        ]))
+    }
+
+    /// Settles what the panel takes from the rows it now shows for `key`,
+    /// just read or found unchanged.
+    fn settle_bound_source(
+        &mut self,
+        key: &ActiveWorktreeKey,
+        snapshot: &RepositorySnapshot,
+    ) -> Task<Message> {
+        // A worktree's first rows decide which Git view it opens on.
         if let Some(source) = self.sidebar_model.source_control.as_ref() {
             self.sidebar_state.settle_changes_tab(source);
             self.sidebar_state.settle_pull_choice(source);
             self.sidebar_state.retain_picked_changes(source);
             self.sidebar_state.adopt_operation_message(source);
         }
-        let branch = self.refresh_branch_changes(&snapshot);
+        let branch = self.refresh_branch_changes(snapshot);
         self.leave_empty_branch();
-        let amended = self.load_amended_message(&key);
-        ControlFlow::Continue(Task::batch([branch, amended, self.load_deferred_files()]))
+        let amended = self.load_amended_message(key);
+        Task::batch([branch, amended, self.load_deferred_files()])
+    }
+
+    /// A device's panes watch only the file they have open, and learn from
+    /// the reads of its Changes that the rest of their checkout changed.
+    fn device_checkout_read(&mut self, key: &ActiveWorktreeKey, moved: bool) -> Task<Message> {
+        if moved && crate::device::is_remote() && self.mark_changed_panes(|pane| pane == key) {
+            self.refresh_changed_panes()
+        } else {
+            Task::none()
+        }
     }
 
     /// Reads the bound worktree again when Files is shown over rows whose
@@ -262,25 +328,32 @@ impl Cagents {
     }
 
     /// Settles a read of a folder project, which a device keeps current as
-    /// it does its Changes.
-    pub(super) fn device_folder_read(&mut self, changed: bool) -> Task<Message> {
+    /// it does its Changes. `changed` is `None` for a read that failed.
+    pub(super) fn device_folder_read(&mut self, changed: Option<bool>) -> Task<Message> {
         if !crate::device::is_remote() {
             return Task::none();
         }
         self.refresh_ui
             .source_reload
-            .read_finished(Instant::now(), changed);
+            .read_finished(Instant::now(), changed != Some(false));
         self.refresh_ui.device_source_poll.finished(changed);
         self.schedule_device_source_read()
+    }
+
+    /// Whether anything on screen shows the changes or files of a worktree.
+    pub(super) fn any_source_on_screen(&self) -> bool {
+        self.source_control_on_screen() || !self.inspector_sources.entries.is_empty()
     }
 
     /// Has the device report changes to the shown Changes or Files, and owes
     /// them another read for when it doesn't: soon at first, then less often
     /// while nothing changes, and rarely once it reports.
     pub(super) fn schedule_device_source_read(&mut self) -> Task<Message> {
-        if !self.workspace_shown() {
+        if !self.any_source_on_screen() {
             self.reset_device_source_poll();
             self.refresh_ui.source_reload.forget();
+            // Nothing says what changes from here on.
+            self.refresh_ui.source_missed = true;
             self.refresh_ui.device_source_watch.release();
             return Task::none();
         }
@@ -295,33 +368,67 @@ impl Cagents {
         {
             return;
         }
-        let Some(source) = self
-            .sidebar_model
-            .source_control
-            .as_ref()
-            .filter(|source| !source.busy())
-        else {
+        let bound = self.sidebar_model.source_control.as_ref();
+        let others = self.inspector_sources.entries.values();
+        let mut shown = (bound
+            .filter(|_| self.source_control_on_screen())
+            .into_iter())
+        .chain(others.map(|entry| &entry.model))
+        .peekable();
+        if shown.peek().is_none() || bound.is_some_and(SourceControlModel::busy) {
             return;
-        };
+        }
         // A folder project's filter searches all of it. Its results stand
         // until the filter changes or the window regains focus rather than
         // being searched for again each time.
-        if source
-            .folder_listing()
+        if bound
+            .and_then(SourceControlModel::folder_listing)
             .is_some_and(|listing| !listing.query.is_empty())
         {
             return;
         }
-        let wait = if matches!(source.data_state, sidebar::SidebarDataState::Error(_)) {
-            DEVICE_SOURCE_READ_FAILED
-        } else if self.refresh_ui.device_source_watch.reports() {
-            DEVICE_SOURCE_READ_WATCHED
+        // One that failed is tried again without waiting for a change.
+        let failed = shown.any(|source| source.failure().is_some());
+        let wait = if !failed && self.refresh_ui.device_source_watch.reports() {
+            // No report tells when Git can be asked again for a change.
+            self.device_search_wait()
+                .unwrap_or(DEVICE_SOURCE_READ_WATCHED)
         } else {
             self.refresh_ui
                 .device_source_poll
                 .delay(self.refresh_ui.watching())
         };
         self.refresh_ui.source_reload.poll(Instant::now() + wait);
+    }
+
+    /// How long until a pane in view looks again for a change that Git
+    /// couldn't be asked about, no sooner than a device is read anyway.
+    fn device_search_wait(&self) -> Option<Duration> {
+        let wait = (self.cards.iter())
+            .filter_map(|(&card, runtime)| match runtime {
+                CardRuntime::Repository(runtime) if self.workspace.stays_visible(card) => {
+                    runtime.search_wait()
+                }
+                _ => None,
+            })
+            .min()?;
+        let poll = self
+            .refresh_ui
+            .device_source_poll
+            .delay(self.refresh_ui.watching());
+        Some(wait.max(poll))
+    }
+
+    /// Brings a device's next read forward for a search that failed, or whose
+    /// pane came into view, after it was owed.
+    pub(super) fn expedite_device_search(&mut self) {
+        if crate::device::is_remote()
+            && let Some(wait) = self.device_search_wait()
+        {
+            self.refresh_ui
+                .source_reload
+                .expedite(Instant::now() + wait);
+        }
     }
 
     /// Searches a device's folder once typing in its filter pauses, so that
@@ -346,10 +453,11 @@ impl Cagents {
     }
 
     /// Returning to a device window catches up immediately. Actions in
-    /// Changes restore the normal interval, without delaying a sooner read
-    /// or interrupting one in flight.
+    /// Changes, and a change found in another worktree on screen, restore the
+    /// normal interval, without delaying a sooner read or interrupting one in
+    /// flight.
     pub(super) fn device_source_activity(&mut self, regained_focus: bool) {
-        if !crate::device::is_remote() || !self.workspace_shown() {
+        if !crate::device::is_remote() || !self.any_source_on_screen() {
             return;
         }
         self.reset_device_source_poll();
@@ -509,6 +617,7 @@ impl Cagents {
             MutationKind::Stash => Some("Stashed your changes"),
             MutationKind::RestoreStash => Some("Restored the stash"),
             MutationKind::DropStash => Some("Deleted the stash"),
+            MutationKind::AddToGitignore => Some("Added to .gitignore"),
             // Git may have stopped again at a later step.
             MutationKind::Continue => Some("Continued past that step"),
             MutationKind::Skip => Some("Skipped that step"),
@@ -557,7 +666,8 @@ impl Cagents {
             | MutationKind::Skip
             | MutationKind::Stash
             | MutationKind::RestoreStash
-            | MutationKind::DropStash => None,
+            | MutationKind::DropStash
+            | MutationKind::AddToGitignore => None,
         };
         self.source_control_mutations.remove(&key.canonical_path);
         if committed && let Some(revision) = mutation.commit_revision {
@@ -693,45 +803,62 @@ impl Cagents {
             .map(|entry| &mut entry.model)
     }
 
-    /// Deduplicated set of worktree keys required by open, visible inspectors
-    /// and mounted diff panes other than the window's primary bound worktree.
-    pub(super) fn needed_secondary_inspector_keys(&self) -> HashSet<ActiveWorktreeKey> {
-        let mut keys = HashSet::new();
-        let primary = self.sidebar_state.active_worktree();
-        let active_channel_elsewhere = !self.slots_shown()
-            && self
-                .durable
-                .active_channel
-                .is_some_and(|channel| self.channel_elsewhere(channel));
-        let slot_channel_elsewhere = |card: CardId| {
-            self.slots_shown()
-                && channels_holding(&self.durable.channels, card)
-                    .next()
-                    .is_some_and(|channel| self.channel_elsewhere(channel.id))
-        };
-        for (card, _) in self.workspace.mounted_visibility() {
-            if self.card_elsewhere(card) {
-                continue;
-            }
-            if self.pane_inspectors.is_visible(card) && self.workspace_open(card) {
-                let scope = self.work_summary(card).scope;
-                if let Some(key) = self.pane_worktree_key(card, &scope)
-                    && primary != Some(&key)
-                {
-                    keys.insert(key);
+    /// The worktrees whose files the panes in view compare. A pane the camera
+    /// only passes on its way to another is not worth a read, and one on
+    /// another device has none here.
+    fn visible_diff_worktrees(&self) -> impl Iterator<Item = ActiveWorktreeKey> + '_ {
+        (self.workspace.mounted_visibility())
+            .filter(|(card, _)| self.workspace.stays_visible(*card) && !self.pane_elsewhere(*card))
+            .filter_map(|(card, _)| match self.cards.get(&card) {
+                Some(CardRuntime::Repository(runtime)) if runtime.shows_diff() => {
+                    self.sidebar_model.worktree_at(&runtime.descriptor.worktree)
                 }
+                _ => None,
+            })
+    }
+
+    /// Whether `card` is on another device itself, or in a channel that is.
+    fn pane_elsewhere(&self, card: CardId) -> bool {
+        let channel = if self.slots_shown() {
+            channels_holding(&self.durable.channels, card)
+                .next()
+                .map(|channel| channel.id)
+        } else {
+            self.durable.active_channel
+        };
+        self.card_elsewhere(card) || channel.is_some_and(|channel| self.channel_elsewhere(channel))
+    }
+
+    /// Whether the bound worktree's changes are on screen: its list in an
+    /// inspector, or a diff that steps through it.
+    pub(super) fn source_control_on_screen(&self) -> bool {
+        self.workspace_shown()
+            || self
+                .sidebar_state
+                .active_worktree()
+                .is_some_and(|active| self.visible_diff_worktrees().any(|key| key == *active))
+    }
+
+    /// Deduplicated set of worktree keys required by open, visible inspectors
+    /// and diffs, and by an edit waiting to open as one, other than the
+    /// window's primary bound worktree.
+    pub(super) fn needed_secondary_inspector_keys(&self) -> HashSet<ActiveWorktreeKey> {
+        let primary = self.sidebar_state.active_worktree();
+        let held = self.input_focus.held_edit.as_ref();
+        let mut keys: HashSet<_> = self
+            .visible_diff_worktrees()
+            .chain(held.map(|held| held.worktree.clone()))
+            .filter(|key| primary != Some(key))
+            .collect();
+        for (card, _) in self.workspace.mounted_visibility() {
+            if !self.pane_inspectors.is_visible(card)
+                || !self.workspace_open(card)
+                || self.card_elsewhere(card)
+            {
                 continue;
             }
-            if !active_channel_elsewhere
-                && !slot_channel_elsewhere(card)
-                && matches!(
-                    self.cards.get(&card),
-                    Some(CardRuntime::Repository(runtime)) if runtime.shows_diff()
-                )
-                && self.work_summary(card).scope == pull_request_ui::WorkScope::Focus
-                && let Some(directory) = self.inspected_directory(card)
-                && let Some(key) = self.sidebar_model.worktree_at(directory)
-                && !self.folder_scope(&key)
+            let scope = self.work_summary(card).scope;
+            if let Some(key) = self.pane_worktree_key(card, &scope)
                 && primary != Some(&key)
             {
                 keys.insert(key);
@@ -740,27 +867,36 @@ impl Cagents {
         keys
     }
 
-    /// Ensures every worktree shown by an open secondary inspector has one
+    /// A worktree's model before its first read, with what outlasted the last
+    /// one: the change being made to it and the commit it was left showing.
+    pub(super) fn unread_source(&mut self, key: &ActiveWorktreeKey) -> SourceControlModel {
+        let mut source = if self.folder_scope(key) {
+            SourceControlModel::loading_folder(key.clone())
+        } else {
+            SourceControlModel::loading(key.clone())
+        };
+        source.commit_changes = self.inspector_sources.take_open_commit(key);
+        show_mutation_in(
+            self.source_control_mutations.get(&key.canonical_path),
+            &mut source,
+        );
+        source
+    }
+
+    /// Ensures every worktree shown by a secondary inspector or diff has one
     /// shared `SourceControlModel`, evicting worktrees no longer shown.
     pub(super) fn sync_inspector_sources(&mut self) -> Task<Message> {
         let needed = self.needed_secondary_inspector_keys();
         self.inspector_sources.retain_only(&needed);
         self.sidebar_state.set_secondary_worktrees(needed.clone());
+        // Changes seen since wait out their burst, as the bound worktree's do.
+        let waits = self.refresh_ui.source_reload.due().is_some();
         let mut tasks = Vec::new();
         for key in needed {
-            let folder = self.folder_scope(&key);
             let browse_files = self.worktree_shows_files(&key);
             let needs_start = match self.inspector_sources.entries.get(&key) {
                 None => {
-                    let mut source = if folder {
-                        SourceControlModel::loading_folder(key.clone())
-                    } else {
-                        SourceControlModel::loading(key.clone())
-                    };
-                    show_mutation_in(
-                        self.source_control_mutations.get(&key.canonical_path),
-                        &mut source,
-                    );
+                    let source = self.unread_source(&key);
                     self.inspector_sources.entries.insert(
                         key.clone(),
                         SecondarySource {
@@ -768,13 +904,15 @@ impl Cagents {
                             generation: 0,
                             cancel: None,
                             dirty: false,
+                            read_for: None,
                         },
                     );
                     true
                 }
                 Some(entry) => {
                     entry.cancel.is_none()
-                        && (entry.dirty || (browse_files && !entry.model.files_built()))
+                        && (entry.dirty && !(waits && entry.generation > 0)
+                            || browse_files && !entry.model.files_built())
                 }
             };
             if needs_start {
@@ -783,6 +921,48 @@ impl Cagents {
         }
         self.retain_active_source_requests();
         Task::batch(tasks)
+    }
+
+    fn source_view(&self) -> SourceView {
+        SourceView {
+            untracked: self.sidebar_state.section_expanded(PanelSection::Untracked),
+            expanded: self
+                .sidebar_state
+                .expanded_directory_paths()
+                .cloned()
+                .collect(),
+            files_query: self.sidebar_state.files_query().to_owned(),
+        }
+    }
+
+    /// Notes that `key`, on screen beside the bound worktree, is being read
+    /// for the view the panel has now.
+    pub(super) fn note_secondary_read_view(&mut self, key: &ActiveWorktreeKey) {
+        let view = self.source_view();
+        if let Some(entry) = self.inspector_sources.entries.get_mut(key) {
+            entry.read_for = Some(view);
+        }
+    }
+
+    /// Whether the panel, now showing `key` in its own view, draws open
+    /// something that was left out when `key` was read for another
+    /// worktree's: it would be drawn as empty.
+    pub(super) fn secondary_read_lacks_view(&self, key: &ActiveWorktreeKey) -> bool {
+        let Some(entry) = self.inspector_sources.entries.get(key) else {
+            return false;
+        };
+        let Some(read) = &entry.read_for else {
+            return false;
+        };
+        let view = self.source_view();
+        let mut opened = view.expanded.difference(&read.expanded);
+        if self.folder_scope(key) {
+            return view.files_query != read.files_query || opened.next().is_some();
+        }
+        // Only the insides of ignored folders are read by request.
+        view.untracked && !read.untracked
+            || opened
+                .any(|path| (entry.model.files.iter()).any(|row| row.ignored && row.path == *path))
     }
 
     /// Drops in-flight branch, commit, and history-page tracking for
@@ -841,7 +1021,12 @@ impl Cagents {
         }
         entry.cancel = None;
         let dirty_during_read = entry.dirty;
-        let failed = result.is_err();
+        self.refresh_ui.source_reload.read_finished(
+            Instant::now(),
+            !matches!(result, Ok(SourceControlRead::Unchanged { .. })),
+        );
+        let moved = checkout_moved(Some(&entry.model), &result);
+        let found = result.is_ok().then_some(moved);
         let snapshot = match result {
             Ok(SourceControlRead::Changed(model)) => {
                 let mut next = *model;
@@ -851,14 +1036,11 @@ impl Cagents {
                 snapshot
             }
             Ok(SourceControlRead::Unchanged { digest }) => {
-                entry.model.set_reloading(false);
-                entry.model.set_source_digest(digest);
+                entry.model.read_unchanged(digest);
                 entry.model.source_snapshot().cloned()
             }
             Err(error) => {
-                let mut next = SourceControlModel::failed(key.clone(), error);
-                entry.model.carry_mutation_into(&mut next);
-                entry.model = next;
+                entry.model.read_failed(error);
                 None
             }
         };
@@ -867,19 +1049,24 @@ impl Cagents {
         let branch = if let Some(snapshot) = snapshot {
             self.apply_worktree_status(&key, &snapshot.status);
             self.refresh_branch_changes_for(&key, &snapshot)
-        } else if failed {
-            self.cancel_branch_changes_for(&key);
-            Task::none()
         } else {
             Task::none()
         };
+        let panes = self.device_checkout_read(&key, moved);
         let amended = self.load_amended_message(&key);
-        let follow_up = if dirty_during_read {
-            self.secondary_source_snapshot_task(key)
-        } else {
-            self.load_pending_history()
-        };
-        ControlFlow::Continue(Task::batch([branch, amended, follow_up]))
+        if found == Some(true) {
+            self.device_source_activity(false);
+        } else if !self.source_control_on_screen() {
+            // Otherwise the bound worktree's reads set the pace.
+            self.refresh_ui.device_source_poll.finished(found);
+        }
+        if dirty_during_read {
+            self.refresh_ui
+                .source_reload
+                .owe_others(Instant::now(), false);
+        }
+        let history = self.load_pending_history();
+        ControlFlow::Continue(Task::batch([panes, branch, amended, history]))
     }
 
     pub(super) fn secondary_directory_files_loaded(
@@ -899,16 +1086,20 @@ impl Cagents {
         }
         entry.cancel = None;
         let dirty_during_read = entry.dirty;
+        self.refresh_ui
+            .source_reload
+            .read_finished(Instant::now(), !matches!(result, Ok(None)));
         match result {
-            Ok(None) => entry.model.set_reloading(false),
+            Ok(None) => entry.model.read_unchanged(None),
             Ok(Some(source)) => entry.model = *source,
-            Err(error) => entry.model = SourceControlModel::failed_folder(key.clone(), error),
+            Err(error) => entry.model.read_failed(error),
         }
         if dirty_during_read {
-            self.secondary_source_snapshot_task(key)
-        } else {
-            Task::none()
+            self.refresh_ui
+                .source_reload
+                .owe_others(Instant::now(), false);
         }
+        Task::none()
     }
 }
 
@@ -1446,12 +1637,12 @@ mod tests {
         let (request, read) = reload_reply(app.reload_source_control(&key), &key).await;
         assert_eq!(changed_rows(&read), 1);
         drop(app.source_control_loaded(key.clone(), request, Ok(read)));
-        app.cancel_branch_changes_for(&key);
+        app.branch_ui.retain_only(&HashSet::new());
 
         let model = app.sidebar_model.source_control.as_mut().unwrap();
         // Without a kept digest, the worker has to compare the actual read
         // with the snapshot captured when the reload starts.
-        model.set_source_digest(None);
+        model.read_unchanged(None);
         model.branch_changes = sidebar::BranchChanges::Unavailable("Waiting for a branch read");
         let snapshot = Arc::clone(model.source_snapshot().unwrap());
         assert!(snapshot.status.dirty.is_dirty());
@@ -1640,6 +1831,22 @@ mod tests {
                 .source_snapshot()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_failed_read_keeps_the_rows_until_the_next_one() {
+        let (mut app, key) = bound();
+        reload(&mut app, &key, snapshot());
+        let shown = source(&app).source_snapshot().unwrap().clone();
+        drop(app.reload_source_control(&key));
+        let request = app.refresh_ui.source_generation;
+        drop(app.source_control_loaded(key.clone(), request, Err("index.lock exists".into())));
+        assert_eq!(source(&app).failure(), Some("index.lock exists"));
+        assert!(!source(&app).is_reloading());
+        assert!(Arc::ptr_eq(source(&app).source_snapshot().unwrap(), &shown));
+        // The same rows again: they are kept, and no longer in doubt.
+        reload(&mut app, &key, snapshot());
+        assert_eq!(source(&app).failure(), None);
     }
 
     /// Retrying an unreadable ignored folder clears its error before the
@@ -1963,6 +2170,43 @@ mod tests {
         assert!(needs_reload);
     }
 
+    /// The fold is one for the window, so what a worktree in another pane
+    /// lists has to follow it too.
+    #[test]
+    fn folding_untracked_rereads_every_worktree_shown() {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        app.sidebar_model = sidebar::test_support::panel_model();
+        app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+        let (bound, other) = (
+            sidebar::test_support::main_key(),
+            sidebar::test_support::fix_key(),
+        );
+        assert!(app.source_control_is_bound(&bound));
+        let read = app.inspector_sources.next_generation();
+        app.inspector_sources.entries.insert(
+            other.clone(),
+            SecondarySource {
+                model: SourceControlModel::ready(other.clone(), &snapshot()),
+                generation: read,
+                cancel: None,
+                dirty: false,
+                read_for: None,
+            },
+        );
+        for pressed in [bound, other.clone()] {
+            let before = (
+                app.refresh_ui.source_generation,
+                app.inspector_sources.entries[&other].generation,
+            );
+            drop(app.update_sidebar(SidebarAction::ToggleSection {
+                key: pressed,
+                section: PanelSection::Untracked,
+            }));
+            assert_ne!(app.refresh_ui.source_generation, before.0);
+            assert_ne!(app.inspector_sources.entries[&other].generation, before.1);
+        }
+    }
+
     /// Demoting a model into an open secondary inspector keeps its in-flight
     /// history page intact because history page generations are tracked per
     /// worktree until the worktree is evicted.
@@ -2149,6 +2393,7 @@ mod tests {
                 generation: req_b,
                 cancel: Some(CancellationToken::default()),
                 dirty: false,
+                read_for: None,
             },
         );
         let req_main = app.inspector_sources.next_generation();
@@ -2159,6 +2404,7 @@ mod tests {
                 generation: req_main,
                 cancel: Some(CancellationToken::default()),
                 dirty: false,
+                read_for: None,
             },
         );
         app.sidebar_state
@@ -2550,7 +2796,7 @@ mod tests {
     }
 
     #[test]
-    fn watch_change_during_inflight_secondary_read_retriggers_snapshot() {
+    fn a_change_during_a_secondary_read_owes_it_another() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let key = ActiveWorktreeKey {
             project_id: ProjectId::new(),
@@ -2567,6 +2813,7 @@ mod tests {
                 cancel: Some(cancel),
                 // Simulate a git-watch event arriving while `req` was in flight.
                 dirty: true,
+                read_for: None,
             },
         );
         let handled = app.secondary_source_control_loaded(
@@ -2577,11 +2824,14 @@ mod tests {
             ))),
         );
         assert!(matches!(handled, ControlFlow::Continue(_)));
-        let entry = &app.inspector_sources.entries[&key];
         assert!(
-            entry.generation > req && entry.cancel.is_some(),
-            "a dirty flag raised during an in-flight read must immediately start a fresh read"
+            app.inspector_sources.entries[&key].cancel.is_none(),
+            "saves without pause don't read back to back"
         );
+        let due = app.refresh_ui.source_reload.due().expect("a read is owed");
+        drop(app.update_refresh(refresh_ui::Action::SourceReload(due)));
+        let entry = &app.inspector_sources.entries[&key];
+        assert!(entry.generation > req && entry.cancel.is_some());
     }
 
     #[tokio::test]

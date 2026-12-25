@@ -208,6 +208,7 @@ fn checked_close_waits_for_an_adopted_reaped_roots_exact_release() {
             execution_environment: None,
             execution_recipe: None,
             archived_history: None,
+            launched_ceiling: None,
         }),
         ..TerminalConfig::default()
     };
@@ -336,6 +337,7 @@ fn completed_retirement_waits_for_exact_holder_exit_and_authenticated_receipt() 
         execution_environment: None,
         execution_recipe: None,
         archived_history: None,
+        launched_ceiling: None,
     };
     let handle = TerminalHandle::spawn(
         source.clone(),
@@ -1518,6 +1520,7 @@ fn failed_fresh_worker_start_closes_or_preserves_its_exact_family() {
                 execution_environment: None,
                 execution_recipe: None,
                 archived_history: None,
+                launched_ceiling: None,
             }),
             ..TerminalConfig::default()
         };
@@ -1630,6 +1633,7 @@ fn unpublished_holder_timeout_leaves_the_id_available() {
             execution_environment: None,
             execution_recipe: None,
             archived_history: None,
+            launched_ceiling: None,
         }),
         ..TerminalConfig::default()
     };
@@ -1755,6 +1759,7 @@ fn fail_transcript_after_root_reap(detached_job: bool) {
             execution_environment: None,
             execution_recipe: None,
             archived_history: None,
+            launched_ceiling: None,
         }),
         ..TerminalConfig::default()
     };
@@ -1898,6 +1903,7 @@ fn completed_worker_survives_two_daemon_crashes_without_relaunching() {
                     execution_environment: None,
                     execution_recipe: None,
                     archived_history: None,
+                    launched_ceiling: None,
                 },
                 None,
             )
@@ -3146,6 +3152,7 @@ fn deferred_natural_close_keeps_registered_holder_receipt_authority() {
         execution_environment: None,
         execution_recipe: None,
         archived_history: None,
+        launched_ceiling: None,
     };
     let (commands, inbox) = command_channel(1);
     let (events, event_receiver) = crossbeam_channel::unbounded();
@@ -7679,6 +7686,7 @@ fn every_inherited_marker_is_dropped_from_the_child_environment() {
         command.env(name, "planted");
     }
     command.env(holder::CUSTODY_MARKER_ENV, "planted");
+    command.env(crate::install::REPLACED_CURRENT_ENV, "0.2.21");
     command.env("CLAUDE_CONFIG_DIR", "/home/a/.claude");
 
     scrub_inherited_markers(&mut command);
@@ -7691,6 +7699,12 @@ fn every_inherited_marker_is_dropped_from_the_child_environment() {
         None,
         "{} survived the scrub",
         holder::CUSTODY_MARKER_ENV
+    );
+    assert_eq!(
+        command.get_env(crate::install::REPLACED_CURRENT_ENV),
+        None,
+        "{} survived the scrub",
+        crate::install::REPLACED_CURRENT_ENV
     );
     assert_eq!(
         command.get_env("CLAUDE_CONFIG_DIR"),
@@ -8623,6 +8637,7 @@ fn parked_adoption_abort_leaves_shared_crash_history_untouched() {
         execution_environment: None,
         execution_recipe: None,
         archived_history: None,
+        launched_ceiling: None,
     };
     let first = TerminalHandle::spawn(
         source.clone(),
@@ -8711,6 +8726,7 @@ fn natural_exit_racing_shutdown_publishes_receipt_while_live_shutdown_does_not()
         execution_environment: None,
         execution_recipe: None,
         archived_history: None,
+        launched_ceiling: None,
     };
     let natural = TerminalHandle::spawn(
         natural_source.clone(),
@@ -8758,6 +8774,7 @@ fn natural_exit_racing_shutdown_publishes_receipt_while_live_shutdown_does_not()
         execution_environment: None,
         execution_recipe: None,
         archived_history: None,
+        launched_ceiling: None,
     };
     let live = TerminalHandle::spawn(
         live_source.clone(),

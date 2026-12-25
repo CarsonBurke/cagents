@@ -32,6 +32,7 @@ pub use commit_all::{CommitAll, commit_all};
 pub use device_review::{
     DeviceReview, device_polling_scope, review_outdated, window_picture, window_review,
 };
+pub use files::add_to_gitignore;
 pub use history_mutations::HistoryMutations;
 pub use index::{DiscardedFile, Index};
 #[cfg(feature = "ui")]
@@ -261,6 +262,9 @@ fn run<E: ProcessExecutor>(
         } => {
             RepositoryReply::WorkRange(service.work_range(&worktree, &base, &head, cancellation)?)
         }
+        RepositoryRequest::InHistory { worktree, commit } => {
+            RepositoryReply::InHistory(service.in_history(&worktree, &commit, cancellation)?)
+        }
         RepositoryRequest::PushRemote { worktree, branch } => {
             RepositoryReply::PushRemote(service.push_remote(&worktree, &branch, cancellation)?)
         }
@@ -277,6 +281,9 @@ fn run<E: ProcessExecutor>(
             }
             RepositoryReply::PushPreview(preview)
         }
+        RepositoryRequest::AddToGitignore { worktree, path } => RepositoryReply::Mutation(
+            add_to_gitignore(service, &worktree, path, checkout, cancellation)?,
+        ),
     })
 }
 

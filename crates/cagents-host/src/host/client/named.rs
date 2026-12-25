@@ -13,11 +13,13 @@ use crate::terminal_ipc::named::{
     CandidateItemsReply, CandidateList, CandidateRevision, ChatAccountRoute, ChatAnswerPending,
     ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatContinueOn, ChatFind, ChatFindReply,
     ChatLatest, ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatOwnWindow,
-    ChatPendingRequests, ChatPendingRequestsReply, ChatReopens, ChatRunningCommands,
-    ChatRunningCommandsReply, ChatSent, ChatSentReply, ChatSettle, ChatStop, ChatStopReply,
-    ChatUnfinished, ChatUnfinishedReply, ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel,
-    HostedChat, InterruptAgent, LimitWaits, MergePullRequest, MergePullRequestReply, MobileSession,
-    MobileSessions, MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
+    ChatPendingRequests, ChatPendingRequestsReply, ChatReopens, ChatRequestTime, ChatRequestTimes,
+    ChatRequestTimesReply, ChatRunningCommands, ChatRunningCommandsReply, ChatSent, ChatSentReply,
+    ChatSettle, ChatStop, ChatStopReply, ChatTaskStop, ChatTaskStopReply, ChatUnfinished,
+    ChatUnfinishedReply, ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel,
+    DaemonShutdownWaiting, DaemonShutdownWaitingReply, HostedChat, InterruptAgent, LimitWaitChange,
+    LimitWaits, MergePullRequest, MergePullRequestReply, MobileSession, MobileSessions,
+    MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
     PhoneWatchingReply, PrepareTerminalTranscript, PresentNotices, PresentNoticesReply, Recorded,
     RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
     ResolveExistingChat, RoutingUsage, SearchFiles, SendOnce, SessionListing, SessionListingV2,
@@ -89,11 +91,18 @@ pub(super) fn serve(
         )
         .is_ok();
     }
+    let entered = Instant::now();
     let taking_up = host.lifecycle().taking_up();
     if !taking_up.has_everything()
         && let Err(error) = taking_up.wait_for(host, needs(&frame, capability))
     {
         return push_error(delivery, host, frame.request_id, error).is_ok();
+    }
+    if capability == Some(ChatTaskStop::CAPABILITY) {
+        return match chats::stop_task(host, client_id, delivery, &frame, &proof) {
+            Ok(()) => true,
+            Err(error) => push_error(delivery, host, frame.request_id, error).is_ok(),
+        };
     }
     let replay =
         (capability == Some(AttachCheckedTerminal::CAPABILITY)).then(|| delivery.replay_hold());
@@ -118,7 +127,10 @@ pub(super) fn serve(
             stream,
             &frame,
             &proof,
-            negotiated,
+            RequestMeta {
+                negotiated,
+                entered,
+            },
             pending_transcript,
             &mut hook_claim,
         )
@@ -210,21 +222,40 @@ fn relays(
     }
 }
 
+struct RequestMeta {
+    negotiated: Capabilities,
+    entered: Instant,
+}
+
 fn dispatch(
     host: &SharedHost,
     client_id: ClientId,
     stream: &UnixStream,
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
-    negotiated: Capabilities,
+    request: RequestMeta,
     pending_transcript: &mut Option<PendingTranscript>,
     hook_claim: &mut Option<crate::host::model::ConversationClaim>,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
     use crate::device_service;
 
-    match frame.capability().filter(|&name| negotiated.contains(name)) {
+    match frame
+        .capability()
+        .filter(|&name| request.negotiated.contains(name))
+    {
         Some(crate::device_trust::RelayStatuses::CAPABILITY) => {
             device::relay_statuses(host, client_id, frame, proof)
+        }
+        Some(DaemonShutdownWaiting::CAPABILITY) => {
+            let DaemonShutdownWaiting = payload::<DaemonShutdownWaiting>(frame)?;
+            reply::<DaemonShutdownWaiting>(
+                frame,
+                proof,
+                DaemonShutdownWaitingReply {
+                    waiting: host.lifecycle().shutdown_waiting(),
+                },
+                Vec::new(),
+            )
         }
         Some(crate::device_trust::Sessions::CAPABILITY) => {
             device::sessions(host, client_id, frame, proof)
@@ -256,11 +287,16 @@ fn dispatch(
         Some(ChatFind::CAPABILITY) => chats::find(host, client_id, frame, proof),
         Some(ChatOwnWindow::CAPABILITY) => chats::own_window(host, client_id, frame, proof),
         Some(HostedChat::CAPABILITY) => chats::hosted(host, client_id, frame, proof),
+        Some(terminals::EndCodexForChat::CAPABILITY) => {
+            terminals::end_codex_for_chat(host, client_id, frame, proof)
+        }
         Some(ChatStop::CAPABILITY) => chats::stop(host, client_id, frame, proof),
         Some(ChatAccountRoute::CAPABILITY) => {
             accounts::route_chat(host, client_id, stream, frame, proof)
         }
-        Some(LimitWaits::CAPABILITY) => chats::limit_waits(host, client_id, frame, proof),
+        Some(LimitWaits::CAPABILITY) => {
+            chats::limit_waits(host, client_id, frame, proof, request.entered)
+        }
         Some(ChatContinueOn::CAPABILITY) => chats::continue_on(host, client_id, frame, proof),
         Some(ChatChildren::CAPABILITY) => agents::chat_children(host, client_id, frame, proof),
         Some(crate::device_trust::Relay::CAPABILITY) => {
@@ -336,7 +372,7 @@ fn dispatch(
             worktrees::remove(host, client_id, frame, proof)
         }
         Some(crate::worktree_deletion::Request::CAPABILITY) => {
-            worktrees::delete(host, client_id, frame, proof, negotiated)
+            worktrees::delete(host, client_id, frame, proof, request.negotiated)
         }
         Some(crate::work::Restore::CAPABILITY) => worktrees::restore(host, client_id, frame, proof),
         Some(WorktreeCreation::CAPABILITY) => {
@@ -356,6 +392,9 @@ fn dispatch(
         }
         Some(crate::work::PlanClearing::CAPABILITY) => {
             worktrees::plan_clearing(host, client_id, frame, proof)
+        }
+        Some(crate::work::RemovalBlocker::CAPABILITY) => {
+            worktrees::removal_blocker(host, client_id, frame, proof)
         }
         Some(WorkFetch::CAPABILITY) => worktrees::fetch(host, client_id, frame, proof),
         Some(device_service::file_upload::TerminalFilePart::CAPABILITY) => {
@@ -377,6 +416,7 @@ fn dispatch(
         Some(ChatPendingRequests::CAPABILITY) => {
             chats::pending_requests(host, client_id, stream, frame, proof)
         }
+        Some(ChatRequestTimes::CAPABILITY) => chats::request_times(host, client_id, frame, proof),
         Some(ArtifactShow::CAPABILITY) => agents::show_artifact_page(host, frame, proof),
         Some(crate::mobile::access::Request::CAPABILITY) => {
             device::phone_access(host, client_id, frame, proof)
@@ -631,6 +671,7 @@ fn reopen_observed_project(
 /// request.
 fn needs(frame: &NamedEnvelope, capability: Option<Capability>) -> Needs {
     match capability {
+        Some(DaemonShutdownWaiting::CAPABILITY) => Needs::Nothing,
         Some(AttachCheckedTerminal::CAPABILITY) => payload::<AttachCheckedTerminal>(frame)
             .map_or(Needs::Nothing, |attach| {
                 Needs::Session(Kind::Terminal, attach.terminal_id)
@@ -638,6 +679,21 @@ fn needs(frame: &NamedEnvelope, capability: Option<Capability>) -> Needs {
         Some(Typing::CAPABILITY) => payload::<Typing>(frame).map_or(Needs::Nothing, |typing| {
             Needs::Session(Kind::Terminal, typing.terminal)
         }),
+        Some(ChatStop::CAPABILITY) => payload::<ChatStop>(frame).map_or(Needs::Nothing, |stop| {
+            Needs::Session(Kind::Native, stop.chat)
+        }),
+        Some(LimitWaits::CAPABILITY) => {
+            payload::<LimitWaits>(frame).map_or(Needs::Nothing, limit_waits_needs)
+        }
+        _ => Needs::Everything,
+    }
+}
+
+fn limit_waits_needs(request: LimitWaits) -> Needs {
+    match request.chats.as_slice() {
+        [chat] if request.change == Some(LimitWaitChange::Stop) => {
+            Needs::Session(Kind::Native, *chat)
+        }
         _ => Needs::Everything,
     }
 }
@@ -951,5 +1007,73 @@ mod tests {
         );
         // One that wasn't agreed on is answered like any that isn't known.
         assert_eq!(needs(&frame, None), Needs::Everything);
+    }
+
+    #[test]
+    fn chat_stop_and_single_limit_wait_stop_wait_only_for_their_own_chat() {
+        let chat = TerminalId::new();
+        let proof = HostSessionProof {
+            host_session_id: crate::model::HostSessionId::new("session"),
+            boot_id: crate::model::BootId::new("boot"),
+            host_incarnation: crate::model::HostIncarnation::new("incarnation"),
+        };
+        let stop = NamedEnvelope::new(
+            PROTOCOL_VERSION,
+            1,
+            proof.clone(),
+            ChatStop::CAPABILITY,
+            ChatStop { chat, seen: 3 },
+        )
+        .unwrap();
+        assert_eq!(
+            needs(&stop, Some(ChatStop::CAPABILITY)),
+            Needs::Session(Kind::Native, chat)
+        );
+        assert_eq!(needs(&stop, None), Needs::Everything);
+
+        let limit_stop = NamedEnvelope::new(
+            PROTOCOL_VERSION,
+            2,
+            proof.clone(),
+            LimitWaits::CAPABILITY,
+            LimitWaits {
+                chats: vec![chat],
+                change: Some(LimitWaitChange::Stop),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            needs(&limit_stop, Some(LimitWaits::CAPABILITY)),
+            Needs::Session(Kind::Native, chat)
+        );
+        assert_eq!(needs(&limit_stop, None), Needs::Everything);
+
+        for other in [
+            LimitWaits {
+                chats: vec![chat],
+                change: None,
+            },
+            LimitWaits {
+                chats: vec![chat],
+                change: Some(LimitWaitChange::Start),
+            },
+            LimitWaits {
+                chats: vec![chat, TerminalId::new()],
+                change: Some(LimitWaitChange::Stop),
+            },
+        ] {
+            let frame = NamedEnvelope::new(
+                PROTOCOL_VERSION,
+                3,
+                proof.clone(),
+                LimitWaits::CAPABILITY,
+                other,
+            )
+            .unwrap();
+            assert_eq!(
+                needs(&frame, Some(LimitWaits::CAPABILITY)),
+                Needs::Everything
+            );
+        }
     }
 }

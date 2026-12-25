@@ -71,7 +71,7 @@ pub use handle::CompactionOwner;
 pub use handle::ReadFailure;
 #[cfg(any(test, feature = "test-support"))]
 pub use handle::RetainedInputOutcome;
-pub use handle::{Handle, InteractiveTurn, ProviderState};
+pub use handle::{Handle, InteractiveTurn, ProviderState, RetainedLiveState};
 /// Process evidence only, without the reader lease: no retirement authority.
 pub use retained_actor::execution_exit::abandoned as retained_actor_abandoned;
 pub use retained_actor::execution_exit::codex_abandoned as codex_execution_abandoned;
@@ -87,8 +87,9 @@ pub use retained_actor::transport::scripted_helper::{Script, ScriptedHelper};
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub use retained_actor::transport::startup_observation;
 pub use retained_actor::transport::{
-    ActorIdentity, RetirementInspection, RetirementUnconfirmed, VerifiedRetirement,
-    requires_uuid_session_id, retained_continuity, supports_retained_json_lines,
+    ActorIdentity, ActorInspection, RetirementInspection, RetirementUnconfirmed,
+    VerifiedRetirement, requires_uuid_session_id, retained_continuity,
+    supports_retained_json_lines,
 };
 mod retained_actor;
 /// Synthetic retained-actor receipts for the daemon's collection tests.
@@ -260,7 +261,7 @@ pub fn await_history_release(directory: &std::path::Path) {
 
 /// The refusal of a decline-only answer whose action the provider doesn't
 /// read as turning the request down, or whose request is no longer pending.
-pub const NOT_A_DECLINE: &str = crate::chat::SETTLED_RUN_DECLINE_ONLY;
+pub const NOT_A_DECLINE: &str = "A settled run may only decline a current pending request";
 
 #[derive(Clone, Copy)]
 enum IdleClose {
@@ -328,6 +329,8 @@ enum ActorCommand {
         written: Option<crossbeam_channel::Sender<()>>,
     },
     IdleCompact(Option<uuid::Uuid>),
+    /// See [`super::protocol::Adapter::goal_stayed_behind`].
+    GoalStayedBehind(String),
     CheckUpdateReadiness(crossbeam_channel::Sender<UpdateReadiness>),
     /// See [`super::protocol::Adapter::mode_wait`].
     ModeWait(crossbeam_channel::Sender<Option<String>>),
@@ -354,6 +357,9 @@ enum ActorCommand {
     InterruptTurn {
         generation: u64,
     },
+    /// Stops one task left running, by its `item`; see
+    /// [`super::protocol::Adapter::stop_task`].
+    StopTask(String),
 }
 
 impl ActorCommand {
@@ -1076,10 +1082,11 @@ pub(super) struct ProviderPolicy {
 }
 
 impl ProviderPolicy {
-    fn of(adapter: &dyn Adapter) -> Self {
+    /// Of the process `spec` is about to start.
+    fn of(adapter: &dyn Adapter, spec: &ProcessSpec) -> Self {
         let metadata = adapter.provider_metadata();
         Self {
-            delegation_restrictions: adapter.delegation_restrictions(),
+            delegation_restrictions: adapter.delegation_restrictions(spec),
             antigravity_startup: metadata.antigravity_startup_policy(),
             codex_idle: metadata.codex_idle_policy(),
         }
@@ -1389,6 +1396,9 @@ struct Actor {
     /// The interactive callers waiting for the provider's exact reply to
     /// their prompt, by its request, oldest first.
     prompt_replies: VecDeque<(String, CommandReply)>,
+    /// Those waiting to hear whether one task stopped, by the request, each
+    /// until it has waited [`COMMAND_ACKNOWLEDGEMENT`].
+    task_stops: Vec<(String, Instant, CommandReply)>,
     /// The courier waiting to hear whether the provider took its steer.
     courier_reply: Option<CommandReply>,
     /// The provider's output ended and every frame of it was read, so it
@@ -1763,7 +1773,8 @@ fn accepts_prompt(state: &Snapshot) -> bool {
 /// The person's `command` as it goes now. A message written for an idle
 /// conversation asks for a turn of its own. When another turn began before it
 /// arrived, by itself or for another window, it waits for the next one. A
-/// slash command may only mean something between turns, so it is refused.
+/// command the conversation has may only mean something between turns, so it
+/// is refused. Other words that begin with `/`, such as a path, are a message.
 /// While `stopping`, as [`Adapter::stop_unconfirmed`] says, a message for the
 /// turn being stopped waits too.
 fn meets_turn(state: &Snapshot, stopping: bool, command: Command) -> Command {
@@ -1775,7 +1786,8 @@ fn meets_turn(state: &Snapshot, stopping: bool, command: Command) -> Command {
         } if state.capabilities.queue
             && match mode {
                 super::PromptMode::Send => {
-                    (state.busy || stopping) && !text.trim_start().starts_with('/')
+                    (state.busy || stopping)
+                        && crate::chat::compose::slash_invocation(&text, state).is_none()
                 }
                 super::PromptMode::Steer => stopping,
                 super::PromptMode::Queue => false,

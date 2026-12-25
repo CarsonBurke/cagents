@@ -2506,7 +2506,8 @@ impl ConnectionContext {
         });
         fs::set_permissions(&transport.directory, fs::Permissions::from_mode(0o700))?;
         let path = transport.directory.join("daemon.sock");
-        let listener = crate::descriptor::bind(&path)?;
+        let listener =
+            crate::descriptor::with_socket_address(&path, |path| crate::descriptor::bind(path))?;
         listener.set_nonblocking(true)?;
         let owned = transport.clone();
         let worker = thread::Builder::new()
