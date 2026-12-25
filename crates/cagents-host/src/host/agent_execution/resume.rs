@@ -1855,26 +1855,37 @@ pub(super) fn resolve<'a>(
         [one] => Some(*one),
         _ => None,
     };
-    let chosen = only(
-        stopped
-            .iter()
-            .copied()
-            .filter(|member| member.session.id != lineage_id.0 && matches(&member.session.id))
-            .collect(),
-    )
-    .or_else(|| {
+    let chosen = if let Some(agent) = named_agent {
         only(
             stopped
                 .iter()
                 .copied()
                 .filter(|member| {
-                    agent_of(member.session.id).is_some_and(|agent| {
-                        named_agent.is_some_and(|named| named.id == agent.id) || matches(&agent.id)
-                    })
+                    agent.session.as_ref().map(HostedSession::id) == Some(member.session.id)
+                        || agent_of(member.session.id).is_some_and(|bound| bound.id == agent.id)
                 })
                 .collect(),
         )
-    })
+    } else {
+        only(
+            stopped
+                .iter()
+                .copied()
+                .filter(|member| member.session.id != lineage_id.0 && matches(&member.session.id))
+                .collect(),
+        )
+        .or_else(|| {
+            only(
+                stopped
+                    .iter()
+                    .copied()
+                    .filter(|member| {
+                        agent_of(member.session.id).is_some_and(|agent| matches(&agent.id))
+                    })
+                    .collect(),
+            )
+        })
+    }
     .or_else(|| {
         stopped
             .iter()
@@ -3252,5 +3263,44 @@ mod tests {
         );
         assert!(conflict.contains(&first_agent.to_string()), "{conflict}");
         assert!(conflict.contains(&third_session.to_string()), "{conflict}");
+
+        // Within the same lineage, a stopped sibling session whose ID starts
+        // with the agent's hex-looking `--name` must not override the agent's
+        // own session.
+        let sibling_session: TerminalId = "cafe0000-0000-4000-8000-000000000004".parse().unwrap();
+        let same_lineage_members = [
+            make_member(
+                first_session,
+                Lineage(first_session),
+                Some("cafe"),
+                Some(first_agent),
+                true,
+            ),
+            make_member(
+                sibling_session,
+                Lineage(first_session),
+                Some("older-sibling"),
+                None,
+                true,
+            ),
+        ];
+        let cafe_agents = [make_agent(
+            first_agent,
+            Some("cafe"),
+            Origin::User,
+            first_session,
+        )];
+        assert!(matches!(
+            resolve(
+                same_lineage_members.iter(),
+                &cafe_agents,
+                &Origin::User,
+                "cafe",
+                |_| Ok(vec![sibling_session, first_session]),
+                |_| true,
+            )
+            .unwrap(),
+            Resolved::Stopped(id, _) if id == first_session
+        ));
     }
 }

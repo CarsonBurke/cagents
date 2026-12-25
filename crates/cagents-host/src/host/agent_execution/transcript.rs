@@ -394,11 +394,12 @@ fn page(
 }
 
 fn named_agents(host: &SharedHost, handle: &str) -> Result<Vec<Agent>, String> {
-    let handle = handle.trim().to_ascii_lowercase();
-    if handle.is_empty()
-        || handle == "parent"
-        || (handle.len() == 36 && uuid::Uuid::parse_str(&handle).is_ok())
-    {
+    let trimmed = handle.trim();
+    if trimmed.is_empty() || trimmed == "parent" {
+        return Ok(Vec::new());
+    }
+    let handle = trimmed.to_ascii_lowercase();
+    if handle.len() == 36 && uuid::Uuid::parse_str(&handle).is_ok() {
         return Ok(Vec::new());
     }
     super::registry(host)?
@@ -578,10 +579,11 @@ fn add_saved_consoles(
     handle: &str,
 ) -> Result<HashSet<TerminalId>, String> {
     let mut durable_consoles = HashSet::new();
-    let prefix = handle.trim().to_ascii_lowercase();
-    if prefix == "parent" || prefix.is_empty() {
+    let trimmed = handle.trim();
+    if trimmed.is_empty() || trimmed == "parent" {
         return Ok(durable_consoles);
     }
+    let prefix = trimmed.to_ascii_lowercase();
     let (origin, _) = match super::checked_caller(host, authority) {
         Ok(caller) => caller,
         // The regular directory can still answer using its usual rules.
@@ -2877,6 +2879,30 @@ mod tests {
         );
         assert!(conflict.contains(first_agent_id), "{conflict}");
         assert!(conflict.contains(OTHER), "{conflict}");
+
+        // Exact lowercase `parent` keeps its reserved meaning, while `PARENT`
+        // resolves an open agent named `parent` consistently across lookup and
+        // resolution.
+        let named_parent = named_agent_record(
+            first_agent_id,
+            Some("parent"),
+            Origin::User,
+            Some(first_session),
+        );
+        assert_eq!(
+            resolve(
+                &listed,
+                &HashMap::new(),
+                &HashSet::new(),
+                &[named_parent],
+                Some(&Origin::User),
+                "PARENT",
+            )
+            .unwrap()
+            .session
+            .id,
+            first_session
+        );
     }
 
     #[test]

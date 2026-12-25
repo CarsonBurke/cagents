@@ -159,10 +159,11 @@ impl Missing {
             // `compact` takes only IDs; `resume` also takes agent names.
             ("No session or agent matches ", Takes::Id),
         ];
+        const RESUME_SUFFIX: &str = "; `cagents resume` lists the stopped sessions you can resume";
         let (mut takes, rest) = NOT_HERE
             .iter()
             .find_map(|(start, takes)| Some((*takes, message.strip_prefix(start)?)))?;
-        if takes == Takes::Id && rest.contains("`cagents resume`") {
+        if takes == Takes::Id && rest.ends_with(RESUME_SUFFIX) {
             takes = Takes::Recipient;
         }
         let plain = |handle: &String| handle.trim().to_ascii_lowercase();
@@ -456,6 +457,14 @@ mod tests {
             format!("No session or agent matches {handle}; list them with `cagents sessions --all`")
         };
         assert!(Missing::from(&compact("tests"), &["tests".to_owned()]).is_none());
+        // A compact handle containing the resume command text cannot spoof resume.
+        assert!(
+            Missing::from(
+                &compact("`cagents resume`"),
+                &["`cagents resume`".to_owned()]
+            )
+            .is_none()
+        );
         // A name that could be an ID is still not taken for one.
         let lab = [device("lab", vec![row(0x7c0f_ba49, Some("cafe"), true)])];
         let saved = ["studio", "lab"];
