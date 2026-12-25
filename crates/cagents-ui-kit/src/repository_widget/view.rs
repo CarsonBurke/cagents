@@ -2253,6 +2253,16 @@ pub(super) fn disk_notice<'a>(
         (runtime.can_save() && !runtime.has_editor_recovery())
             .then_some(RepositoryAction::Save { card, overwrite })
     };
+    // Beside a save that failed for its own reason, a way to keep the text
+    // that doesn't need this file. Only the standalone editor can ask where.
+    let save_as = |failed: bool| -> Option<Element<'a, RepositoryAction>> {
+        (failed && runtime.standalone && document.dirty).then(|| {
+            button::secondary("Save as\u{2026}")
+                .description("Save your text as another file")
+                .on_press(RepositoryAction::SaveAs { card })
+                .into()
+        })
+    };
     // What the failing component reported, beneath what it means.
     let mut cause = None;
     let (heading, detail, actions): (
@@ -2316,27 +2326,23 @@ pub(super) fn disk_notice<'a>(
                 "Your unsaved edits are kept. Reload takes the new version, and you can undo it.",
             ),
         };
-        (
-            Some(heading),
-            save_error.unwrap_or(detail).into(),
-            vec![
-                button::primary("Reload")
-                    .description("Replace your edits with the file on disk")
-                    .on_press_maybe(reload)
-                    .into(),
-                button::secondary("Compare")
-                    .instead("Hide comparison", comparing)
-                    .description("Show how your edits differ from the file on disk")
-                    .on_press(RepositoryAction::CompareWithDisk { card })
-                    .into(),
-                button::secondary("Keep mine")
-                    .description("Keep your edits; the next save replaces the file on disk")
-                    .on_press_maybe(
-                        choosable.then_some(RepositoryAction::KeepBufferVersion { card }),
-                    )
-                    .into(),
-            ],
-        )
+        let mut actions: Vec<Element<'a, RepositoryAction>> = vec![
+            button::primary("Reload")
+                .description("Replace your edits with the file on disk")
+                .on_press_maybe(reload)
+                .into(),
+            button::secondary("Compare")
+                .instead("Hide comparison", comparing)
+                .description("Show how your edits differ from the file on disk")
+                .on_press(RepositoryAction::CompareWithDisk { card })
+                .into(),
+            button::secondary("Keep mine")
+                .description("Keep your edits; the next save replaces the file on disk")
+                .on_press_maybe(choosable.then_some(RepositoryAction::KeepBufferVersion { card }))
+                .into(),
+        ];
+        actions.extend(save_as(save_error.is_some()));
+        (Some(heading), save_error.unwrap_or(detail).into(), actions)
     } else if let Some(problem) = &document.disk_problem {
         // A save that failed since is the newer news.
         let save_error = document
@@ -2356,7 +2362,7 @@ pub(super) fn disk_notice<'a>(
                 .on_press_maybe(choosable.then_some(RepositoryAction::OpenInstead { card }))
                 .into()
         };
-        let actions = match problem {
+        let mut actions: Vec<Element<'a, RepositoryAction>> = match problem {
             DiskProblem::Deleted => vec![
                 button::primary("Save again")
                     .description("Create the file again with this text")
@@ -2398,6 +2404,9 @@ pub(super) fn disk_notice<'a>(
             }
             DiskProblem::NotText { .. } => vec![overwrite(), open_instead()],
         };
+        actions.extend(save_as(
+            save_error.is_some_and(|error| error != SAVE_CONFLICT),
+        ));
         (
             Some(problem.heading()),
             save_error.map_or_else(|| problem.detail(document).into(), Into::into),
@@ -2439,7 +2448,10 @@ pub(super) fn disk_notice<'a>(
                     })
                     .on_press_maybe(reload)
                     .into(),
-            ],
+            ]
+            .into_iter()
+            .chain(save_as(document.error.is_some()))
+            .collect(),
         )
     } else {
         let error = document.error.as_deref()?;
@@ -2460,6 +2472,13 @@ pub(super) fn disk_notice<'a>(
                     .into(),
             );
         } else if document.write_protection == super::WriteProtection::Refused {
+            let mut actions: Vec<Element<'a, RepositoryAction>> = vec![
+                button::primary("Save anyway")
+                    .description("Save your text; the file keeps its permissions")
+                    .on_press_maybe(save(true))
+                    .into(),
+            ];
+            actions.extend(save_as(true));
             return Some(notice(
                 Some("Read-only file"),
                 format!(
@@ -2468,13 +2487,10 @@ pub(super) fn disk_notice<'a>(
                 )
                 .into(),
                 None,
-                vec![
-                    button::primary("Save anyway")
-                        .description("Save your text; the file keeps its permissions")
-                        .on_press_maybe(save(true))
-                        .into(),
-                ],
+                actions,
             ));
+        } else {
+            actions.extend(save_as(true));
         }
         (None, error.into(), actions)
     };

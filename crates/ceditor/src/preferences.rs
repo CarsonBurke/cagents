@@ -417,6 +417,7 @@ pub struct EditorShortcuts {
     pub open_file: String,
     pub open_folder: String,
     pub save_file: String,
+    pub save_as: String,
     pub close_tab: String,
     pub find_in_file: String,
     pub replace_in_file: String,
@@ -447,6 +448,7 @@ impl Default for EditorShortcuts {
             open_file: "Ctrl+O".into(),
             open_folder: "Ctrl+Shift+O".into(),
             save_file: "Ctrl+S".into(),
+            save_as: "Ctrl+Shift+S".into(),
             close_tab: "Ctrl+W".into(),
             find_in_file: "Ctrl+F".into(),
             replace_in_file: "Ctrl+H".into(),
@@ -542,6 +544,7 @@ fn parse_shortcuts(
     // Explicit keys are taken as written and claim their chord
     // before the defaulted ones are resolved.
     let optional = [
+        ("save_as", &mut shortcuts.save_as),
         ("go_to_line", &mut shortcuts.go_to_line),
         ("replace_in_file", &mut shortcuts.replace_in_file),
         ("back", &mut shortcuts.back),
@@ -641,6 +644,14 @@ mod tests {
         assert_eq!(shortcuts.review_previous_file, "Alt+Right");
         let saved = toml::to_string(&shortcuts).unwrap();
         assert_eq!(parsed(&saved), shortcuts);
+    }
+
+    #[test]
+    fn save_as_yields_its_chord_to_an_older_table() {
+        let shortcuts = parsed("filter_files = \"ctrl+shift+s\"\n");
+        assert_eq!(shortcuts.filter_files, "ctrl+shift+s");
+        assert!(shortcuts.save_as.is_empty());
+        assert_eq!(parsed("").save_as, "Ctrl+Shift+S");
     }
 
     #[test]

@@ -1052,6 +1052,11 @@ pub enum RepositoryAction {
         card: CardId,
         editor_id: String,
     },
+    /// Saves the open text as another file. The application asks where, so
+    /// only one that can ask offers it.
+    SaveAs {
+        card: CardId,
+    },
     /// Puts the whole of the image the pane shows on the clipboard. The
     /// application answers it, from the pixels already decoded for display.
     CopyImage {
@@ -1398,6 +1403,7 @@ impl RepositoryAction {
             | Self::BackToFiles { card }
             | Self::OpenExternal { card, .. }
             | Self::CopyImage { card }
+            | Self::SaveAs { card }
             | Self::StageSelected { card, .. }
             | Self::StageHunk { card, .. }
             | Self::StageLines { card, .. }

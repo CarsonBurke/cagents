@@ -3282,6 +3282,43 @@ fn a_file_notice_offers_no_save_while_a_recovery_is_pending() {
     }
 }
 
+/// Text whose file can't take it can go elsewhere, but only where the
+/// application can ask where: the shared row serves both.
+#[test]
+fn a_failed_save_offers_save_as_only_in_a_standalone_editor() {
+    let card = CardId::new();
+    let mut runtime = RepositoryRuntime::dirty_fixture(card);
+    let offers = |runtime: &RepositoryRuntime| {
+        let DocumentState::Editable(document) = &runtime.document else {
+            panic!("document should remain editable");
+        };
+        let notice = super::view::disk_notice(card, runtime, document).expect("a notice");
+        element_labels(notice)
+            .iter()
+            .any(|label| label == "Save as\u{2026}")
+    };
+    let fail = |runtime: &mut RepositoryRuntime, error: &str| {
+        let DocumentState::Editable(document) = &mut runtime.document else {
+            panic!("document should remain editable");
+        };
+        document.error = Some(error.into());
+        document.conflict = error == SAVE_CONFLICT;
+    };
+    for standalone in [false, true] {
+        runtime.set_standalone(standalone);
+        fail(&mut runtime, "Permission denied (os error 13)");
+        assert_eq!(offers(&runtime), standalone);
+        fail(&mut runtime, SAVE_CONFLICT);
+        assert!(!offers(&runtime), "Reload and Overwrite answer this");
+    }
+    fail(&mut runtime, "Permission denied (os error 13)");
+    let DocumentState::Editable(document) = &mut runtime.document else {
+        panic!("document should remain editable");
+    };
+    document.write_protection = WriteProtection::Refused;
+    assert!(offers(&runtime), "beside Save anyway");
+}
+
 #[test]
 fn pre_persist_failure_keeps_original_baseline_and_unsaved_buffer_dirty() {
     let card = CardId::new();

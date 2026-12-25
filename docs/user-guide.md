@@ -2776,6 +2776,10 @@ scripts/run-ceditor-development /path/to/project   # isolated development identi
   to reach offscreen tabs; **Escape** cancels the drag.
 - **Ctrl+T** or the plus control creates an untitled note in a scratch folder
   next to the editor settings; **Ctrl+S** then chooses where it lives.
+- **Ctrl+Shift+S** saves the active file as another file and opens it in a tab
+  of its own, unsaved edits included. A file that can't be saved offers the same
+  beside the reason. The first file goes back to its saved text only once the
+  new one holds your edits, and undoing there brings them back.
 - Its settings, including file-list mode, are stored separately from cagents.
 - Right-click a file to rename, duplicate, or copy its absolute or relative
   path. Rename and duplicate never overwrite an existing file. Unsaved changes

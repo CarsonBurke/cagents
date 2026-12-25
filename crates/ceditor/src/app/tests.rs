@@ -9598,6 +9598,7 @@ fn a_note_saved_as_keeps_what_was_typed_while_its_file_opened() {
     drop(app.finish_save_as(id, Ok(Some(destination.clone()))));
     paste(&mut app, id, "second\n");
     let note = SavedNote {
+        original: None,
         card: id,
         selection_epoch: app.selection_epoch,
         scratch,
@@ -10884,6 +10885,272 @@ fn refuse_saves(app: &mut Editor, id: CardId) {
         // Bound to the window's by an earlier save: the window moves on.
         app.operation_recovery = Default::default();
     }
+}
+
+/// `dirty_tab` on a read-only file, whose save was refused, with `copy.txt`
+/// beside its folder chosen in the Save as chooser. The task opens the copy.
+fn saved_as_copy() -> (tempfile::TempDir, PathBuf, Editor, CardId, Task<Message>) {
+    let (parent, root, mut app, id) = dirty_tab(false);
+    let file = root.join("a.txt");
+    let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&file, permissions).unwrap();
+    let save = app.update(Message::Repository(RepositoryAction::Save {
+        card: id,
+        overwrite: false,
+    }));
+    run_tasks(&mut app, save);
+    assert!(app.tab(id).unwrap().runtime.save_error().is_some());
+    drop(app.update(Message::Repository(RepositoryAction::SaveAs { card: id })));
+    assert!(app.pending_save_as.contains_key(&id));
+    let copy = root.with_file_name("copy.txt");
+    let opening = app.finish_save_as(id, Ok(Some(copy.clone())));
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "typed alpha");
+    assert!(
+        app.tab(id).unwrap().runtime.is_dirty(),
+        "the edits stay until the copy is open"
+    );
+    (parent, copy, app, id, opening)
+}
+
+fn text_in(app: &Editor, id: CardId) -> Option<String> {
+    app.tab(id).unwrap().runtime.editor_text()
+}
+
+#[test]
+fn a_file_that_cannot_be_saved_goes_on_as_another_file() {
+    let (_parent, copy, mut app, id, opening) = saved_as_copy();
+    run_tasks(&mut app, opening);
+
+    assert_eq!(app.tabs.len(), 2);
+    assert_eq!(app.tabs[0].id, id);
+    let opened = app.tabs[1].id;
+    assert_eq!(app.active, Some(opened));
+    assert_eq!(app.tabs[1].shown_file(), Some(copy.as_path()));
+    assert_eq!(text_in(&app, opened).as_deref(), Some("typed alpha"));
+    // The first file is back at what is on disk, and says no more of the
+    // save that failed. One undo brings the edits back there too.
+    let tab = app.tab(id).unwrap();
+    assert!(!tab.runtime.is_dirty());
+    assert_eq!(tab.runtime.save_error(), None);
+    assert_eq!(text_in(&app, id).as_deref(), Some("alpha"));
+    drop(app.update(Message::Repository(RepositoryAction::Undo { card: id })));
+    assert_eq!(text_in(&app, id).as_deref(), Some("typed alpha"));
+    assert!(app.tab(id).unwrap().runtime.is_dirty());
+}
+
+#[test]
+fn what_is_typed_while_the_copy_opens_goes_into_it() {
+    let (_parent, copy, mut app, id, opening) = saved_as_copy();
+    paste(&mut app, id, "more ");
+    run_tasks(&mut app, opening);
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "typed more alpha");
+    assert!(!app.tab(id).unwrap().runtime.is_dirty());
+}
+
+/// The edits leave the first file only once the copy on disk holds them.
+#[test]
+fn edits_stay_in_the_file_when_the_copy_does_not_hold_them() {
+    // Something else writes the copy, with and without more typed here.
+    for typed in [false, true] {
+        let (_parent, copy, mut app, id, opening) = saved_as_copy();
+        if typed {
+            paste(&mut app, id, "more ");
+        }
+        std::fs::write(&copy, "newer\n").unwrap();
+        run_tasks(&mut app, opening);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "newer\n");
+        assert!(app.tab(id).unwrap().runtime.is_dirty(), "typed: {typed}");
+        let expected = if typed {
+            "typed more alpha"
+        } else {
+            "typed alpha"
+        };
+        assert_eq!(text_in(&app, id).as_deref(), Some(expected));
+        let said = app
+            .notices_text()
+            .is_some_and(|notices| notices.contains("still in a.txt"));
+        assert_eq!(said, typed);
+    }
+
+    // The copy is gone before it opens.
+    let (_parent, copy, mut app, id, opening) = saved_as_copy();
+    std::fs::remove_file(&copy).unwrap();
+    run_tasks(&mut app, opening);
+    assert_eq!(app.tabs.len(), 1);
+    assert_eq!(text_in(&app, id).as_deref(), Some("typed alpha"));
+    assert!(app.tab(id).unwrap().runtime.is_dirty());
+    let notices = app.notices_text().unwrap();
+    assert!(notices.contains("still in a.txt"), "{notices}");
+}
+
+#[test]
+fn a_cancelled_or_failed_save_as_leaves_the_file_as_it_was() {
+    let (_parent, root, mut app, id) = dirty_tab(false);
+    let nowhere = root.join("missing").join("copy.txt");
+    for chosen in [Ok(None), Err("no chooser".into()), Ok(Some(nowhere))] {
+        drop(app.save_as(id));
+        let task = app.finish_save_as(id, chosen);
+        run_tasks(&mut app, task);
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(text_in(&app, id).as_deref(), Some("typed alpha"));
+        assert!(app.tab(id).unwrap().runtime.is_dirty());
+        assert!(app.pending_save_as.is_empty());
+    }
+    let notices = app.notices_text().unwrap();
+    assert!(notices.contains("no chooser"), "{notices}");
+    assert!(notices.contains("copy.txt"), "{notices}");
+}
+
+#[test]
+fn a_save_still_running_keeps_the_edits_in_the_file() {
+    let (_parent, root, mut app, id) = dirty_tab(false);
+    let copy = root.with_file_name("copy.txt");
+    std::fs::write(&copy, "typed alpha").unwrap();
+    let save = app.update(Message::Repository(RepositoryAction::Save {
+        card: id,
+        overwrite: false,
+    }));
+    assert!(app.tab(id).unwrap().runtime.is_saving());
+    let note = SavedNote {
+        original: Some(root.join("a.txt")),
+        card: id,
+        selection_epoch: app.selection_epoch,
+        scratch: None,
+        path: copy.clone(),
+        text: "typed alpha".into(),
+        view: crate::preferences::TabView::default(),
+        // It has waited for that save as long as it does.
+        waits: 100,
+    };
+    drop(app.open_saved_note(note, Editor::resolve_open(copy)));
+    assert_eq!(app.tabs.len(), 2);
+    assert!(app.tab(id).unwrap().runtime.is_dirty());
+    assert_eq!(text_in(&app, id).as_deref(), Some("typed alpha"));
+    run_tasks(&mut app, save);
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "typed alpha"
+    );
+}
+
+/// Choosing the file itself, or a link to it, is Ctrl+S.
+#[cfg(unix)]
+#[test]
+fn a_file_saved_as_itself_is_saved() {
+    for through_link in [false, true] {
+        let (_parent, root, mut app, id) = dirty_tab(false);
+        let file = root.join("a.txt");
+        let link = root.with_file_name("link.txt");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        drop(app.save_as(id));
+        let chosen = if through_link { &link } else { &file };
+        let task = app.finish_save_as(id, Ok(Some(chosen.clone())));
+        run_tasks(&mut app, task);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "typed alpha");
+        assert!(link.is_symlink());
+        assert_eq!(app.tabs.len(), 1);
+        assert!(!app.tab(id).unwrap().runtime.is_dirty());
+    }
+}
+
+/// The other tab's own edits could still replace the copy on disk.
+#[test]
+fn edits_stay_while_the_chosen_file_has_edits_of_its_own() {
+    let (_parent, root, mut app, id) = dirty_tab(false);
+    let copy = root.with_file_name("copy.txt");
+    std::fs::write(&copy, "theirs").unwrap();
+    let open = app.add(Editor::resolve_open(copy.clone()).unwrap(), true);
+    run_tasks(&mut app, open);
+    let other = app.active.unwrap();
+    assert_ne!(other, id);
+    paste(&mut app, other, "unsaved ");
+
+    drop(app.save_as(id));
+    app.pending_save_as.get_mut(&id).unwrap().replaces = file_version(&copy);
+    let task = app.finish_save_as(id, Ok(Some(copy.clone())));
+    drop(task);
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "typed alpha");
+    let note = SavedNote {
+        original: Some(root.join("a.txt")),
+        card: id,
+        selection_epoch: app.selection_epoch,
+        scratch: None,
+        path: copy.clone(),
+        text: "typed alpha".into(),
+        view: crate::preferences::TabView::default(),
+        waits: 0,
+    };
+    drop(app.open_saved_note(note, Editor::resolve_open(copy)));
+    assert_eq!(app.tabs.len(), 2);
+    assert!(app.tab(id).unwrap().runtime.is_dirty());
+    assert_eq!(text_in(&app, other).as_deref(), Some("unsaved theirs"));
+}
+
+/// A chooser answered after the tab went on to another file saves the text
+/// it was opened for, and leaves the tab alone.
+#[test]
+fn a_copy_of_a_file_its_tab_has_left_opens_on_its_own() {
+    let (_parent, root, mut app, id) = dirty_tab(false);
+    drop(app.save_as(id));
+    let save = app.update(Message::Repository(RepositoryAction::Save {
+        card: id,
+        overwrite: false,
+    }));
+    run_tasks(&mut app, save);
+    let next = app.request_file(id, "b.txt".into());
+    run_tasks(&mut app, next);
+    paste(&mut app, id, "kept ");
+    let copy = root.with_file_name("copy.txt");
+    let task = app.finish_save_as(id, Ok(Some(copy.clone())));
+    run_tasks(&mut app, task);
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "typed alpha");
+    assert_eq!(app.tabs.len(), 2);
+    assert_eq!(text_in(&app, id).as_deref(), Some("kept beta"));
+    assert!(app.tab(id).unwrap().runtime.is_dirty());
+}
+
+#[test]
+fn saving_as_another_file_answers_the_prompt_that_holds_the_window_open() {
+    let (_parent, root, mut app, id) = dirty_tab(false);
+    drop(app.save_as(id));
+    drop(app.update(Message::CloseWindow));
+    assert_eq!(app.closing, Some(id));
+    // Cancelled, the chooser leaves the prompt as it was.
+    drop(app.finish_save_as(id, Ok(None)));
+    assert_eq!(app.closing, Some(id));
+    assert!(app.exiting);
+
+    let (_parent, other_root, mut other, card) = dirty_tab(false);
+    drop(other.save_as(card));
+    drop(other.update(Message::CloseWindow));
+    let copy = other_root.with_file_name("copy.txt");
+    drop(other.finish_save_as(card, Ok(Some(copy.clone()))));
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "typed alpha");
+    assert!(other.tabs.is_empty(), "the window closes");
+    for root in [root, other_root] {
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "alpha"
+        );
+    }
+}
+
+#[test]
+fn the_save_as_chord_asks_where_unless_a_dialog_is_open() {
+    let (_parent, _root, mut app, id) = dirty_tab(false);
+    let mut chord = character_key("s", keyboard::key::Code::KeyS);
+    let keyboard::Event::KeyPressed { modifiers, .. } = &mut chord else {
+        unreachable!("a press");
+    };
+    *modifiers = keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT;
+    assert_eq!(app.pressed_shortcut(&chord), Some(EditorShortcut::SaveAs));
+    app.settings_open = true;
+    drop(app.update(Message::Key(chord.clone(), false)));
+    assert!(app.pending_save_as.is_empty());
+    app.settings_open = false;
+    drop(app.update(Message::Key(chord, false)));
+    assert!(app.pending_save_as.contains_key(&id));
 }
 
 #[test]

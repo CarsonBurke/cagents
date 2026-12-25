@@ -1016,6 +1016,9 @@ impl Application for Editor {
                     if let RepositoryAction::CopyImage { card } = action {
                         return self.copy_image(card);
                     }
+                    if let RepositoryAction::SaveAs { card } = action {
+                        return self.save_as(card);
+                    }
                     if let RepositoryAction::Language { card, action } = action {
                         return self.editor_language(card, action);
                     }

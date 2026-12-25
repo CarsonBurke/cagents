@@ -731,22 +731,46 @@ impl Editor {
         })
     }
 
+    /// Whether tab `id` still shows `original`, a file being saved as
+    /// another, so that its live text stands for what was saved.
+    fn still_shows(&self, id: CardId, original: &Path) -> bool {
+        self.tab(id).is_some_and(|tab| {
+            !self.saves_as(tab)
+                && tab.runtime.has_editable_document()
+                && tab.shown_file() == Some(original)
+        })
+    }
+
+    /// Asks where to save tab `id`. A note or a deleted file moves to the
+    /// chosen file; any other file keeps its tab, and its edits until they
+    /// are in the copy: see [`Self::open_saved_copy`].
     pub(super) fn save_as(&mut self, id: CardId) -> Task<Message> {
-        let Some(tab) = self.tab(id).filter(|tab| self.saves_as(tab)) else {
+        let Some(tab) = self
+            .tab(id)
+            .filter(|tab| self.saves_as(tab) || tab.runtime.has_editable_document())
+        else {
             return Task::none();
         };
-        // A deleted file is offered its own name, in the nearest folder that
-        // is still there.
-        let deleted = (!self.tab_is_untitled(tab))
+        let original = if self.saves_as(tab) {
+            None
+        } else {
+            let Some(file) = tab.shown_file() else {
+                return Task::none();
+            };
+            Some(file.to_path_buf())
+        };
+        // A file is offered its own name, in its folder, or in the nearest
+        // one that is still there.
+        let file = (!self.tab_is_untitled(tab))
             .then(|| tab.owned_file.clone())
             .flatten();
-        let folder = deleted.as_deref().and_then(|file| {
+        let folder = file.as_deref().and_then(|file| {
             file.ancestors()
                 .skip(1)
                 .find(|folder| folder.is_dir())
                 .map(Path::to_path_buf)
         });
-        let file_name = deleted
+        let file_name = file
             .as_deref()
             .or(tab
                 .pending_file
@@ -756,7 +780,7 @@ impl Editor {
             .and_then(|path| path.file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Untitled".into());
-        let file_name = if deleted.is_some() {
+        let file_name = if file.is_some() {
             file_name
         } else {
             suggested_note_name(
@@ -769,6 +793,7 @@ impl Editor {
             return Task::none();
         }
         let pending = PendingSaveAs {
+            original,
             scratch: self.untitled_scratch_path(id),
             text: self.untitled_text(id),
             language: self.tab(id).and_then(Self::tab_language),
@@ -776,19 +801,20 @@ impl Editor {
             replaces: None,
         };
         self.pending_save_as.insert(id, pending);
-        Self::choose_place(id, deleted.is_some(), folder, file_name)
+        Self::choose_place(id, file.is_some(), folder, file_name)
     }
 
-    /// Asks where to save, starting at `file_name` in `folder`.
+    /// Asks where to save, starting at `file_name` in `folder`. `named`
+    /// says the text has a file already, which a note doesn't.
     fn choose_place(
         id: CardId,
-        deleted: bool,
+        named: bool,
         folder: Option<PathBuf>,
         file_name: String,
     ) -> Task<Message> {
         cosmic::task::future(async move {
             let mut dialog = cosmic::dialog::file_chooser::save::Dialog::new()
-                .title(if deleted { "Save as" } else { "Save note" }.to_owned())
+                .title(if named { "Save as" } else { "Save note" }.to_owned())
                 .file_name(file_name);
             if let Some(folder) = folder {
                 dialog = dialog.directory(folder);
@@ -827,11 +853,29 @@ impl Editor {
         }
         // Edits made while the chooser was open belong to the saved note: its
         // tab is about to close, so anything left out of the file would be lost.
-        let open = self.tab(id).is_some_and(|tab| self.saves_as(tab))
-            && match (self.untitled_scratch_path(id), &pending.scratch) {
-                (Some(current), Some(chosen)) => paths_equal(&current, chosen),
-                (current, chosen) => current == *chosen,
-            };
+        let open = match &pending.original {
+            Some(original) => self.still_shows(id, original),
+            None => {
+                self.tab(id).is_some_and(|tab| self.saves_as(tab))
+                    && match (self.untitled_scratch_path(id), &pending.scratch) {
+                        (Some(current), Some(chosen)) => paths_equal(&current, chosen),
+                        (current, chosen) => current == *chosen,
+                    }
+            }
+        };
+        // Choosing the file itself is an ordinary save of it, which asks
+        // about a newer version on disk as one does.
+        if open
+            && pending
+                .original
+                .as_deref()
+                .is_some_and(|original| paths_equal(&path, original))
+        {
+            return self.update(Message::Repository(RepositoryAction::Save {
+                card: id,
+                overwrite: false,
+            }));
+        }
         let (text, language) = if open {
             (
                 self.untitled_text(id),
@@ -864,9 +908,10 @@ impl Editor {
                         "\u{201c}{name}\u{201d} {why}, so nothing was saved. Choose again where to save."
                     )),
                 );
-                let deleted = self.tab(id).is_some_and(|tab| tab.deleted);
+                let named =
+                    pending.original.is_some() || self.tab(id).is_some_and(|tab| tab.deleted);
                 let folder = path.parent().map(Path::to_path_buf);
-                let place = Self::choose_place(id, deleted, folder, name.into_owned());
+                let place = Self::choose_place(id, named, folder, name.into_owned());
                 self.pending_save_as.insert(
                     id,
                     PendingSaveAs {
@@ -893,7 +938,18 @@ impl Editor {
             }
         }
         if self.exiting {
-            if open {
+            if pending.original.is_some() {
+                // Its edits are in the copy, so the prompt about them is
+                // answered. One about another tab waits for its own answer.
+                if self.closing != Some(id) || !open || !self.edits_are_in(id, &path) {
+                    return Task::none();
+                }
+                if let Some(tab) = self.tab_mut(id) {
+                    tab.discard_on_exit = true;
+                }
+                self.closing = None;
+                self.close_confirmed = false;
+            } else if open {
                 self.remove_tab(id);
             }
             return self.continue_exit();
@@ -904,13 +960,14 @@ impl Editor {
             .and_then(Self::saved_view)
             .unwrap_or_default();
         self.selection_epoch = self.selection_epoch.wrapping_add(1);
-        if open {
+        if open && pending.original.is_none() {
             // Saved from the close prompt, the tab closes once the note's
             // writes settle rather than reopening as the file.
             self.opening_saved_notes
                 .insert(id, pending.close && self.closing == Some(id));
         }
         let note = SavedNote {
+            original: pending.original,
             card: id,
             selection_epoch: self.selection_epoch,
             scratch: pending.scratch,
@@ -930,6 +987,112 @@ impl Editor {
             Message::NoteSaved(Box::new(note), result)
         });
         Task::batch([stayed, opening])
+    }
+
+    /// Whether tab `id` can give up its unsaved edits because the file at
+    /// `path` holds them, and nothing else is about to write that file.
+    fn edits_are_in(&self, id: CardId, path: &Path) -> bool {
+        let Some(text) = self
+            .tab(id)
+            .filter(|tab| {
+                // A newer version of its own file is still the reader's
+                // choice, made in the notice above the text.
+                tab.mutation.is_none()
+                    && tab.runtime.can_abandon_unsaved_changes()
+                    && !tab.runtime.has_save_conflict()
+            })
+            .and_then(|tab| tab.runtime.written_text())
+        else {
+            return false;
+        };
+        let edited_elsewhere = path
+            .canonicalize()
+            .ok()
+            .and_then(|file| self.file_owner(&file))
+            .and_then(|owner| self.tab(owner))
+            .is_some_and(|tab| tab.runtime.blocks_navigation());
+        !edited_elsewhere && std::fs::read(path).is_ok_and(|on_disk| on_disk == text.as_bytes())
+    }
+
+    /// Opens the file that `note.original` was saved as, in a tab beside it.
+    ///
+    /// The original keeps its edits until the copy on disk is seen to hold
+    /// them. Only then does it go back to its saved text, as one step that
+    /// undo takes back, and its recovery copy goes with the edits. When
+    /// anything stands in the way it keeps them, whatever that costs in
+    /// tidiness: a copy that can't be opened, a save still running, or
+    /// another program writing the copy.
+    fn open_saved_copy(
+        &mut self,
+        note: SavedNote,
+        original: &Path,
+        result: Result<Opened, String>,
+    ) -> Task<Message> {
+        let first = original.file_name().unwrap_or_default().to_string_lossy();
+        let opened = match result {
+            Ok(opened) => opened,
+            Err(error) => {
+                self.push_notice(format!(
+                    "Saved {}, but couldn\u{2019}t open it: {error}. Your edits are still in {first} too.",
+                    note.path.display()
+                ));
+                return Task::none();
+            }
+        };
+        let shown = self.still_shows(note.card, original);
+        // Typed while the copy was being opened. Text that is no longer
+        // unsaved was saved to the original, or undone there.
+        let since = self
+            .tab(note.card)
+            .filter(|tab| shown && tab.runtime.is_dirty())
+            .and_then(|tab| tab.runtime.written_text())
+            .filter(|text| *text != note.text);
+        if let Some(text) = since {
+            match note.write_since(&text) {
+                Ok(None) => {}
+                Ok(Some(kept)) => self.push_notice(kept_version_notice(&note.path, &kept)),
+                Err(refusal) => {
+                    let reason = match refusal {
+                        ReplaceRefusal::Changed => {
+                            "The file changed after your text was saved there.".into()
+                        }
+                        ReplaceRefusal::Failed(error) => {
+                            format!("Couldn\u{2019}t save it: {error}.")
+                        }
+                    };
+                    self.push_notice(format!(
+                        "{}: {reason} What you typed since is still in {first}.",
+                        note.path.display()
+                    ));
+                }
+            }
+        }
+        let drops = shown && self.edits_are_in(note.card, &note.path);
+        let focus = note.selection_epoch == self.selection_epoch;
+        let count = self.tabs.len();
+        let mut tasks = vec![self.add_at(opened, focus, note.view.editor)];
+        if self.tabs.len() > count {
+            let mut tab = self.tabs.pop().expect("a tab was just added");
+            if note.view.preview {
+                tab.pending_preview_scroll =
+                    Some(note.view.sanitized_preview_scroll().unwrap_or(0.0));
+            }
+            tab.pending_find = note.view.sanitized_find();
+            let beside = self
+                .tabs
+                .iter()
+                .position(|tab| tab.id == note.card)
+                .map_or(self.tabs.len(), |index| index + 1);
+            self.tabs.insert(beside, tab);
+        }
+        if drops
+            && self
+                .tab_mut(note.card)
+                .is_some_and(|tab| tab.runtime.abandon_unsaved_changes())
+        {
+            tasks.push(self.drain(note.card));
+        }
+        Task::batch(tasks)
     }
 
     /// Opens a note's new file in the tab that showed the note, where the
@@ -960,6 +1123,9 @@ impl Editor {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 Message::NoteSaved(Box::new(note), result)
             });
+        }
+        if let Some(original) = note.original.clone() {
+            return self.open_saved_copy(note, &original, result);
         }
         let close = self.opening_saved_notes.remove(&note.card).unwrap_or(false);
         let focus = note.selection_epoch == self.selection_epoch;

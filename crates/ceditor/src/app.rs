@@ -393,8 +393,11 @@ pub fn opening_window(geometry: Option<crate::preferences::WindowGeometry>) -> (
         .unwrap_or((DEFAULT_WINDOW_SIZE, false))
 }
 
-/// An untitled note whose Save As chooser is open.
+/// An untitled note or a file whose Save as chooser is open.
 struct PendingSaveAs {
+    /// The file whose text is saved as another, or `None` for a note or a
+    /// deleted file, which moves there instead.
+    original: Option<PathBuf>,
     /// The note's scratch file, which identifies it: its tab can move on to
     /// another note while the chooser is up.
     scratch: Option<PathBuf>,
@@ -412,9 +415,11 @@ struct PendingSaveAs {
     replaces: Option<FileRevision>,
 }
 
-/// A note saved to a file of its own, on its way to opening there.
+/// A note or a file saved as another file, on its way to opening there.
 #[derive(Debug, Clone)]
 pub struct SavedNote {
+    /// The file whose text this is; see [`PendingSaveAs::original`].
+    original: Option<PathBuf>,
     /// The tab that showed the note, which the file takes over in place.
     card: CardId,
     selection_epoch: u64,
@@ -833,6 +838,7 @@ pub(crate) enum EditorShortcut {
     OpenFile,
     OpenFolder,
     SaveFile,
+    SaveAs,
     CloseTab,
     FindInFile,
     ReplaceInFile,
@@ -889,6 +895,7 @@ impl crate::preferences::EditorShortcuts {
             EditorShortcut::OpenFile => self.open_file = value,
             EditorShortcut::OpenFolder => self.open_folder = value,
             EditorShortcut::SaveFile => self.save_file = value,
+            EditorShortcut::SaveAs => self.save_as = value,
             EditorShortcut::CloseTab => self.close_tab = value,
             EditorShortcut::FindInFile => self.find_in_file = value,
             EditorShortcut::ReplaceInFile => self.replace_in_file = value,
@@ -917,6 +924,7 @@ impl crate::preferences::EditorShortcuts {
             EditorShortcut::OpenFile => &self.open_file,
             EditorShortcut::OpenFolder => &self.open_folder,
             EditorShortcut::SaveFile => &self.save_file,
+            EditorShortcut::SaveAs => &self.save_as,
             EditorShortcut::CloseTab => &self.close_tab,
             EditorShortcut::FindInFile => &self.find_in_file,
             EditorShortcut::ReplaceInFile => &self.replace_in_file,
@@ -946,6 +954,7 @@ impl crate::preferences::EditorShortcuts {
             (&self.open_file, false),
             (&self.open_folder, false),
             (&self.save_file, false),
+            (&self.save_as, true),
             (&self.close_tab, false),
             (&self.find_in_file, false),
             (&self.replace_in_file, true),
@@ -1012,6 +1021,7 @@ impl Editor {
                 EditorShortcut::OpenFile,
                 EditorShortcut::OpenFolder,
                 EditorShortcut::SaveFile,
+                EditorShortcut::SaveAs,
                 EditorShortcut::CloseTab,
                 EditorShortcut::FindInFile,
                 EditorShortcut::ReplaceInFile,
@@ -1076,6 +1086,11 @@ impl Editor {
                     overwrite: false,
                 }))
             });
+        }
+        if pressed == Some(EditorShortcut::SaveAs) {
+            return self
+                .active
+                .map(|card| self.update(Message::Repository(RepositoryAction::SaveAs { card })));
         }
         if pressed == Some(EditorShortcut::CloseTab) {
             return self.active.map(|card| self.update(Message::CloseTab(card)));
@@ -2028,6 +2043,12 @@ impl Editor {
                                 "Save the active file or open Save as for an untitled note.",
                                 EditorShortcut::SaveFile,
                                 &self.shortcut_draft.save_file,
+                            ),
+                            shortcut_setting(
+                                "Save as",
+                                "Save the active file as another file and continue there. Leave empty to unbind.",
+                                EditorShortcut::SaveAs,
+                                &self.shortcut_draft.save_as,
                             ),
                             shortcut_setting(
                                 "Close tab",

@@ -221,6 +221,7 @@ impl RepositoryRuntime {
             | RepositoryAction::AskAboutLines { .. }
             | RepositoryAction::OpenInDeviceFiles { .. }
             | RepositoryAction::CopyImage { .. }
+            | RepositoryAction::SaveAs { .. }
             | RepositoryAction::DirectorySearchLoaded { .. } => Task::none(),
             RepositoryAction::Clipboard { card, op } => {
                 self.language.context_menu_at = None;
