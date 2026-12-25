@@ -1076,10 +1076,10 @@ fn reopen_at(
         ));
     }
     if crashed == Some(super::super::chat::CrashResume::Repeated)
-        && !matches!(basis, Basis::Explicit(Origin::User))
+        && !matches!(basis, Basis::Explicit(_))
     {
         return Err(format!(
-            "{} stopped again before it finished a turn, so it was not started once more. A person can start it with `cagents resume {}` in their own terminal; then send the message again",
+            "{} stopped again before it finished a turn, so it was not started once more. Run `cagents resume {}`, then send the message again",
             source.launch.provider.label(),
             source.id
         ));

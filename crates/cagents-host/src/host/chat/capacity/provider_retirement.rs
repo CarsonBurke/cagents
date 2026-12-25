@@ -973,7 +973,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
                 .same_actor(&handle)
         );
         std::fs::remove_file(permissions).unwrap();
-        // That was the one start this crash allows without the person.
+        // That was the one start a message gets after this crash.
         agent_execution::tests::eventually(
             || crash_resume(&host, &current()) == Some(CrashResume::Repeated),
             "the failed attempt was not counted",

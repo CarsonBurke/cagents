@@ -152,8 +152,8 @@ pub(super) fn refusal(state: &HostState, source: &Session) -> Option<String> {
 pub(in crate::host) enum CrashResume {
     Ready,
     /// It was already started again after it stopped, and hasn't finished a
-    /// turn since. Only the person starts it once more, not a message and not
-    /// an agent that resumes one of its own.
+    /// turn since. A message doesn't start it once more; pressing Resume chat
+    /// or running `cagents resume` does, whoever runs it.
     Repeated,
     /// Messages were still queued with it. A window that shows the chat has
     /// them, and gives them back to the person once it runs again. Nothing

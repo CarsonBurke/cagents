@@ -1308,7 +1308,7 @@ fn a_message_reopens_a_crashed_agent_once_until_it_finishes_a_turn() {
     );
     assert_eq!(prompts_with(&provider, "hold the first thought"), 1);
 
-    // It crashed again before finishing a turn, so only a person starts it.
+    // It crashed again before finishing a turn, so no message starts it.
     let refused = settled(&host, send("Carry on by yourself"));
     assert_eq!(refused.state, State::Failed, "{refused:?}");
     assert!(
@@ -1316,29 +1316,34 @@ fn a_message_reopens_a_crashed_agent_once_until_it_finishes_a_turn() {
             .result
             .diagnostic
             .as_deref()
-            .is_some_and(|reason| reason.contains("stopped again before it finished a turn")),
+            .is_some_and(|reason| reason.contains(&format!(
+                "stopped again before it finished a turn, so it was not started once more. Run `cagents resume {}`, then send the message again",
+                source.id
+            ))),
         "{refused:?}"
     );
     assert_eq!(loads(&provider), loaded + 1);
     assert_eq!(prompts_with(&provider, "Carry on by yourself"), 0);
 
-    // Nor does the session that owns the agent start it once more.
+    // Resuming it is asking for it, also for the session that owns the agent.
     let stopped = host.lock().unwrap().chats[&source.id].current_session();
     let owner = Origin::Child {
         parent: Lineage(TerminalId::new()),
     };
-    let refused = crate::host::agent_execution::resume::reopen(
+    crate::host::agent_execution::resume::reopen(
         &host,
         &stopped,
         crate::host::agent_execution::resume::Basis::Explicit(&owner),
     )
-    .err()
+    .map(drop)
     .unwrap();
-    assert!(
-        refused.contains("stopped again before it finished a turn"),
-        "{refused}"
-    );
-    assert_eq!(loads(&provider), loaded + 1);
+    assert_eq!(loads(&provider), loaded + 2);
+    assert_eq!(current().permission_mode().as_deref(), Some("plan"));
+    // The next crash still leaves it to be asked for.
+    crash_during("hold the thought once more");
+    let refused = settled(&host, send("Go on by yourself"));
+    assert_eq!(refused.state, State::Failed, "{refused:?}");
+    assert_eq!(loads(&provider), loaded + 2);
 
     // An attempt that fails to open doesn't make up for the crash.
     let resume =
