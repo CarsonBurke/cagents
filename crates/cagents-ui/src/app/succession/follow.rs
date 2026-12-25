@@ -209,6 +209,7 @@ pub(super) fn turn(focused: bool, then: impl FnOnce(Turn) + Send + 'static) -> s
 #[cfg(test)]
 mod tests {
     use std::{
+        fs::Permissions,
         io::{Read as _, Write as _},
         os::unix::net::UnixListener,
         sync::{Arc, Mutex},
@@ -226,7 +227,7 @@ mod tests {
                 std::fs::create_dir_all(&bin).unwrap();
                 let program = bin.join("cagents-ui");
                 std::fs::write(&program, "").unwrap();
-                std::fs::set_permissions(&program, PermissionsExt::from_mode(0o755)).unwrap();
+                std::fs::set_permissions(&program, Permissions::from_mode(0o755)).unwrap();
             }
             Self(versions)
         }
@@ -352,7 +353,7 @@ mod tests {
         // Its version comes without a window, or was removed.
         assert!(!following.meets(&versions.service("3", 10)));
         let program = versions.tree("2").join("bin/cagents-ui");
-        std::fs::set_permissions(&program, PermissionsExt::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&program, Permissions::from_mode(0o644)).unwrap();
         assert!(!following.meets(&versions.service("2", 10)));
     }
 
