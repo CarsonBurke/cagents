@@ -497,7 +497,7 @@ impl Cagents {
         if let Some((project, target)) = checkout {
             tasks.push(self.prepare_pr_checkout(card, project, target));
         }
-        self.cancel_stale_pr_creations();
+        self.cancel_stale_pr_checkouts();
         tasks.push(self.complete_closed_projects());
         tasks.push(self.pull_request_read(card));
         Task::batch(tasks)
