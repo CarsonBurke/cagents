@@ -749,8 +749,8 @@ the agent's provider process for a hosted caller, otherwise the shell that ran
 the runner. The grace period is meant to leave an instance alone while its
 agent moves on to its next step. A restarted provider is a new process,
 though, so the instance doesn't pass to it: it still stops 10 minutes after the
-first one ended. Outside a cagents session the starter is the runner's parent
-process. A tool that runs each command in a shell of its own, as an agent in a
+first one ended. Outside a cagents session the starter is the process that ran
+the runner, or the one that ran mise if a mise task did. A tool that runs each command in a shell of its own, as an agent in a
 plain terminal does, ends that shell as soon as the command returns, so its
 instance stops 10 minutes later; start it with `--keep` or `--ttl` instead. `CAGENTS_INSTANCE_GRACE_SECONDS` changes the 10 minutes for
 the instances a launch starts.
@@ -2755,16 +2755,21 @@ frontend and its retry on one thread after a crash. The log then has a
 `cargo-gate:` note naming the crate. The tests' temporary files are on an ext4
 image in memory, where a sync costs nothing.
 
-Nothing runs on a pull request. A push to `main` runs all four lanes, unless it
-changes only guides, the website or the mobile clients, which no lane builds or
-reads; `tests/lane_reads.py` holds the workflow to that. Two runs go at a
-time, even and odd by number, so one compiles what landed while the other tests,
-and each always finishes. Pushes made meanwhile wait: GitHub keeps only the
-newest queued run of each kind, so it tests everything that landed before it. A
-failure therefore belongs to one of the commits after the last run that passed.
+Nothing runs on a pull request. `main` is tested only at commits that compile:
+`.github/workflows/rust-compile.yml`, `Rust compile`, runs for every push to it,
+unless the push changes only guides, the website or the mobile clients, which no
+lane builds or reads; `tests/lane_reads.py` holds the workflow to that. When it
+passes, `Rust` runs all four lanes at the commit it checked. GitHub lists that run
+at `main`'s newest commit, so its title, `Rust at COMMIT`, names the one tested. Two
+runs go at a time, even and odd by number, so one compiles what landed while the
+other tests, and each always finishes. Commits that compile meanwhile wait: GitHub
+keeps only the newest queued run of each kind, so it tests everything that landed
+before it. A failure therefore belongs to one of the commits after the last run
+that passed. After a commit that doesn't compile, `Rust` has a run whose jobs were
+all skipped. Running `Rust compile` again for a commit starts the tests only while
+that commit is `main`'s newest, so that no older one is judged after a newer one.
 
-`.github/workflows/rust-compile.yml`, `Rust compile`, answers first whether `main`
-compiles. For each lane it checks and lints every target, then the executable as a
+For each lane `Rust compile` checks and lints every target, then the executable as a
 release selects it, which its verdict calls `shipped`. It links no executable and
 runs no test, and has its own queue, so it doesn't wait for tests. When it fails,
 the issue "Main GitHub sentinel: Rust compile failed" names the errors and
@@ -3779,6 +3784,11 @@ harness, it provides:
   steps script run under `set -e`; that happens only where shots were edited,
   never on the host. `raw/` holds the unedited originals, so never publish
   from it.
+- **Earlier shots are named.** A `--remote` task keeps its shots from one
+  `pair` to the next, so several steps files can fill one comparison. `pair`
+  ends by naming the pictures it took and those from before it, which may show
+  a revision that has changed since. `pair --together` first moves the earlier
+  ones to the task's `earlier/`, except those you edited.
 - **Identities at shot time.** The native app replaces deliverable account
   addresses with aliases in evidence sessions. The same task uses the same
   aliases across launches and sides that support redaction. Fixture addresses

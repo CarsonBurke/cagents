@@ -2719,7 +2719,8 @@ pub(super) fn said_after(
     let (Some(chat), Some(key)) = (hosted_chat(agent), run.provider_key.as_deref()) else {
         return Ok(None);
     };
-    transcript::after_turn(host, &named_chat(registry, chat)?, key, &run.result.text)
+    let chat = named_chat(registry, chat)?;
+    transcript::after_turn(host, &chat, key, &run.result.text)
 }
 
 /// Reads the turn `run` was cut off in from the conversation its provider
