@@ -123,6 +123,9 @@ pub(super) struct State {
     ask: u64,
     /// How it crashed, in one clause.
     crashed: Option<String>,
+    /// How the program crashed that this one was started after, until a
+    /// service is there to hear of it.
+    after_crash: Option<String>,
     host: Option<Host>,
     watcher: Option<Speaker>,
     /// The program before, while it lives.
@@ -146,6 +149,7 @@ impl Default for State {
             next: None,
             ask: 0,
             crashed: None,
+            after_crash: None,
             host: None,
             watcher: None,
             before: None,
@@ -170,6 +174,7 @@ impl State {
         state.opening = with.opening;
         state.me = with.me;
         state.following = Following::new(take_over::own_tree(), with.tried);
+        state.after_crash = with.after_crash;
         if let Some(Words {
             speaker,
             listener,
@@ -272,6 +277,15 @@ impl State {
         }
     }
 
+    /// Lets the service know how the program crashed that was asked for last,
+    /// unless another service has come since.
+    fn tells_of_successor(&self) {
+        let tree = self.following.asked().and_then(follow::Wanted::tree);
+        if let (Some(tree), Some(how)) = (tree, &self.crashed) {
+            tell_of_crash(tree.to_owned(), how);
+        }
+    }
+
     fn enter(&mut self, stage: Stage) -> u64 {
         STANDS_STILL.store(matches!(stage, Stage::Leaving { .. }), Ordering::Relaxed);
         self.stage = stage;
@@ -370,6 +384,14 @@ impl Drop for State {
         if let Some(watcher) = self.watcher.take() {
             watcher.hang_up();
         }
+    }
+}
+
+fn tell_of_crash(tree: PathBuf, how: &str) {
+    let told = cagents::terminal_ipc::local_daemon_socket_path()
+        .and_then(|socket| follow::tell_of_crash(socket, tree, how));
+    if let Err(error) = told {
+        tracing::warn!(%error, "nobody was told of a window's crash");
     }
 }
 
@@ -482,6 +504,12 @@ impl Cagents {
     pub(super) fn update_succession(&mut self, event: Event) -> Task<Message> {
         match event {
             Event::Serves(service) => {
+                let succession = &mut self.succession;
+                if let Some(how) = succession.after_crash.take()
+                    && let Some(tree) = succession.following.crashed_before(&service)
+                {
+                    tell_of_crash(tree, &how);
+                }
                 if self.succession.following.meets(&service) {
                     self.succession.looks = 0;
                     return self.follow();
@@ -645,9 +673,11 @@ impl Cagents {
                     let _ = answer.send(Answer::Stay);
                 }
                 succession.crashed = crashed;
+                succession.tells_of_successor();
             }
             (Stage::Asked(_), Some(Word::Stay(_, crashed))) => {
                 succession.crashed = crashed;
+                succession.tells_of_successor();
                 self.successor_failed();
             }
             (_, Some(Word::End)) => return self.commit_application_exit(None),
