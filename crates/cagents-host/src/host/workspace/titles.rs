@@ -191,6 +191,8 @@ enum Lead {
     Names(CardId, String, ChannelTitleSource),
     /// The leading one may still be there, or has no new name yet.
     Keeps,
+    /// The leading one's conversation metadata is busy; retry the refresh.
+    Retry,
     Nobody,
 }
 
@@ -200,6 +202,7 @@ fn lead(agents: Vec<(CardId, TerminalAgent)>, titled: bool, gave: impl Fn(CardId
     for (card, agent) in agents {
         match agent {
             TerminalAgent::Named(title, source) => return Lead::Names(card, title, source),
+            TerminalAgent::Busy => return Lead::Retry,
             TerminalAgent::Unknown if titled => return Lead::Keeps,
             TerminalAgent::Unnamed if gave(card) => return Lead::Keeps,
             TerminalAgent::Absent | TerminalAgent::Unknown | TerminalAgent::Unnamed => {}
@@ -246,14 +249,46 @@ pub(super) fn refresh(
     let Some(view) = view else {
         return Ok(None);
     };
-    let (agents, processes, still_said) = {
+    let console_fallbacks: HashMap<_, _> = view
+        .terminals()
+        .filter_map(|(card, session)| {
+            let title = registry.console_agent_title(session).transpose()?;
+            Some(title.map(|title| (card, title)))
+        })
+        .collect::<Result<_, _>>()
+        .map_err(unavailable)?;
+    let resolve_terminal = |card: CardId, agent: TerminalAgent, allow_unknown: bool| match agent {
+        TerminalAgent::Unnamed => console_fallbacks
+            .get(&card)
+            .cloned()
+            .map_or(TerminalAgent::Unnamed, |title| {
+                TerminalAgent::Named(title, Prompt)
+            }),
+        TerminalAgent::Unknown if allow_unknown => console_fallbacks
+            .get(&card)
+            .cloned()
+            .map_or(TerminalAgent::Unknown, |title| {
+                TerminalAgent::Named(title, Prompt)
+            }),
+        other => other,
+    };
+    let (agents, processes, still_said, busy_trailing) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.is_shutting_down() {
             return Ok(None);
         }
         let agents: Vec<_> = view
             .leading_terminals()
-            .map(|(card, session)| (card, state.terminal_agent(session)))
+            .map(|(card, session)| {
+                (
+                    card,
+                    resolve_terminal(
+                        card,
+                        state.terminal_agent(session),
+                        channel.title.is_empty(),
+                    ),
+                )
+            })
             .collect();
         let processes: HashMap<_, _> = view
             .leading_terminals()
@@ -262,11 +297,18 @@ pub(super) fn refresh(
                 Some((card, process))
             })
             .collect();
-        let still_said = view.terminals().any(|(_, session)| {
-            matches!(state.terminal_agent(session),
-                TerminalAgent::Named(title, _) if title == channel.title)
-        });
-        (agents, processes, still_said)
+        let mut still_said = false;
+        let mut busy_trailing = false;
+        for (card, session) in view.terminals() {
+            match resolve_terminal(card, state.terminal_agent(session), true) {
+                TerminalAgent::Named(title, _) if title == channel.title => {
+                    still_said = true;
+                }
+                TerminalAgent::Busy => busy_trailing = true,
+                _ => {}
+            }
+        }
+        (agents, processes, still_said, busy_trailing)
     };
     let last = named.get(&id).filter(|giver| giver.name == channel.title);
     // Where no terminal agent leads now, whether one gave the name shown. The
@@ -293,7 +335,7 @@ pub(super) fn refresh(
         Lead::Names(card, title, source) => {
             // A name the provider withdrew stays until the agent titles its
             // terminal anew: the title there now may be from before.
-            let retitled = matches!(target, Target::Terminal(terminal)
+            let retitled = matches!(target, Target::Terminal(terminal) | Target::Chat(terminal)
                 if view.terminals().any(|(pane, session)| pane == card && session.id == terminal));
             if source == Prompt && channel.title_source == Provider && !retitled && gave(card) {
                 return Ok(None);
@@ -317,6 +359,22 @@ pub(super) fn refresh(
             return Ok(None);
         }
         Lead::Keeps => return Ok(None),
+        Lead::Retry => {
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::QueueFull,
+                "Conversation metadata is busy; retry the channel title refresh",
+                true,
+            ));
+        }
+        Lead::Nobody
+            if last.is_none() && !still_said && !channel.title.is_empty() && busy_trailing =>
+        {
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::QueueFull,
+                "Conversation metadata is busy; retry the channel title refresh",
+                true,
+            ));
+        }
         Lead::Nobody => {}
     }
     let Some(card) = view.primary_chat() else {

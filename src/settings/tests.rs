@@ -1968,6 +1968,82 @@ fn revision_11_adds_a_close_chord_only_to_the_untouched_default() {
     assert_eq!(loaded.keyboard_shortcuts.close_focused_column, ["Ctrl+W"]);
 }
 
+/// Revision 12 adds `F7` and `Shift+F7` to step between diff changes, only
+/// where those actions were still on their revision-11 defaults and nothing
+/// else holds the new chords.
+#[cfg(target_os = "linux")] // Linux's defaults history
+#[test]
+fn revision_12_adds_f7_change_navigation_only_to_untouched_defaults() {
+    let load_revision_11 = |listed: &[(&str, &[&str])]| {
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+        document.insert("shortcut_defaults_revision".into(), 11.into());
+        let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        shortcuts.insert("review_next_change".into(), vec!["Alt+J"].into());
+        shortcuts.insert("review_previous_change".into(), vec!["Alt+K"].into());
+        for (action, chords) in listed {
+            shortcuts.insert((*action).into(), chords.to_vec().into());
+        }
+        fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+        let loaded = load(&path).unwrap();
+        save(&path, &loaded).unwrap();
+        assert_eq!(load(&path).unwrap(), loaded);
+        loaded
+    };
+
+    let loaded = load_revision_11(&[]);
+    assert_eq!(loaded.keyboard_shortcuts, KeyboardShortcuts::default());
+    assert_eq!(
+        loaded.keyboard_shortcuts.review_next_change,
+        ["Alt+J", "F7"]
+    );
+    assert_eq!(
+        loaded.keyboard_shortcuts.review_previous_change,
+        ["Alt+K", "Shift+F7"]
+    );
+    assert_eq!(
+        loaded.shortcut_defaults_revision,
+        SHORTCUT_DEFAULTS_REVISION
+    );
+
+    // Custom or extended bindings stay as the user set them.
+    for chosen in [&["Ctrl+Alt+J"][..], &["Alt+J", "F9"]] {
+        let loaded = load_revision_11(&[("review_next_change", chosen)]);
+        assert_eq!(loaded.keyboard_shortcuts.review_next_change, chosen);
+    }
+
+    // Another action holding F7 or Shift+F7 keeps it; change navigation keeps
+    // its free chord rather than conflicting.
+    let loaded = load_revision_11(&[("new_terminal", &["F7"]), ("clone_pane", &["Shift+F7"])]);
+    assert_eq!(loaded.keyboard_shortcuts.new_terminal, ["F7"]);
+    assert_eq!(loaded.keyboard_shortcuts.clone_pane, ["Shift+F7"]);
+    assert_eq!(loaded.keyboard_shortcuts.review_next_change, ["Alt+J"]);
+    assert_eq!(loaded.keyboard_shortcuts.review_previous_change, ["Alt+K"]);
+
+    // Both Linux and macOS default tables include F7 / Shift+F7 with zero faults.
+    for (platform, next, previous) in [
+        (
+            ShortcutPlatform::Linux,
+            ["Alt+J", "F7"],
+            ["Alt+K", "Shift+F7"],
+        ),
+        (
+            ShortcutPlatform::MacOs,
+            ["Cmd+Option+J", "F7"],
+            ["Cmd+Option+K", "Shift+F7"],
+        ),
+    ] {
+        let defaults = KeyboardShortcuts::for_platform(platform);
+        assert_eq!(defaults.review_next_change, next);
+        assert_eq!(defaults.review_previous_change, previous);
+        assert!(
+            defaults.fault_on(platform).is_none(),
+            "{platform:?} defaults must have no faults"
+        );
+    }
+}
+
 #[test]
 fn the_terminal_keys_choice_is_saved() {
     let directory = tempfile::tempdir().unwrap();
@@ -3308,12 +3384,26 @@ fn new_review_navigation_migration_preserves_existing_bindings() {
     shortcuts.insert("new_terminal".into(), vec!["Alt+J"].into());
     shortcuts.insert("search_projects".into(), vec!["Alt+Shift+Down"].into());
     let migrated: AppSettings = value.try_into().unwrap();
-    assert!(migrated.keyboard_shortcuts.review_next_change.is_empty());
+    assert_eq!(migrated.keyboard_shortcuts.review_next_change, ["F7"]);
     assert!(migrated.keyboard_shortcuts.review_next_unviewed.is_empty());
     assert_eq!(
         migrated.keyboard_shortcuts.review_previous_change,
-        ["Alt+K"]
+        ["Alt+K", "Shift+F7"]
     );
+    migrated.validate().unwrap();
+
+    // When another action already holds every default chord, the introduced
+    // action stays unbound.
+    let mut all_taken = toml::Value::try_from(AppSettings::default()).unwrap();
+    let shortcuts = all_taken
+        .get_mut("keyboard_shortcuts")
+        .unwrap()
+        .as_table_mut()
+        .unwrap();
+    shortcuts.remove("review_next_change");
+    shortcuts.insert("new_terminal".into(), vec!["Alt+J", "F7"].into());
+    let migrated: AppSettings = all_taken.try_into().unwrap();
+    assert!(migrated.keyboard_shortcuts.review_next_change.is_empty());
     migrated.validate().unwrap();
 }
 

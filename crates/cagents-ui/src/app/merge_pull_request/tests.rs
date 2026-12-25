@@ -510,7 +510,7 @@ fn merge_guards_match_pull_request_keys_case_insensitively() {
     assert!(unsent::is_same(&lower_key, &upper_key));
 
     let mut pr = test_support::pull_request(1);
-    pr.url = "https://github.com/Owner/Repo/pull/1".into();
+    pr.url = "https://github.com/Owner/Repo/pull/1".parse().unwrap();
     let pr_question = |held| Question {
         pull_request: pr.clone(),
         ..question(Vec::new(), held)
