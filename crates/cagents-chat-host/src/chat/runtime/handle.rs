@@ -248,7 +248,7 @@ impl Handle {
     pub fn start_remote_owned(
         spec: ProcessSpec,
         source: chat::Session,
-        prepared_identity: Option<chat::protocol::claude::PreparedIdentity>,
+        prepared: chat::protocol::Prepared,
         recovery_environment: BTreeMap<String, String>,
         opening: Option<chat::Item>,
         notify: impl Fn(Update) + Send + Sync + 'static,
@@ -256,7 +256,7 @@ impl Handle {
         RemoteActor::spawn(
             spec,
             source,
-            prepared_identity,
+            prepared,
             recovery_environment,
             opening,
             notify,
@@ -957,10 +957,7 @@ impl Handle {
                             .native_continuity,
                         crate::chat::NativeContinuity::Durable { .. }
                     );
-                owned_codex
-                    || self
-                        .antigravity_startup_policy()
-                        .is_some_and(|policy| policy.preserves_tool_rules())
+                owned_codex || local.preserves_tool_rules()
             }
         }
     }
@@ -1040,13 +1037,11 @@ impl Handle {
         }
     }
     /// The items changed since the last call, whole, and whether the
-    /// conversation is working; see [`super::Unread`]. Only a conversation
-    /// this process owns is followed this way; a retained actor keeps its
-    /// record in another process.
+    /// conversation is working; see [`super::Unread`].
     pub fn unread(&self, again: &[String]) -> Result<(super::Unread, bool), String> {
         match &self.0 {
             Owner::Local(local) => local.unread(again),
-            Owner::Remote(_) => Err("it is kept by another process".into()),
+            Owner::Remote(remote) => remote.unread(again),
         }
     }
     pub fn snapshot(&self, after: Option<u64>) -> Option<Snapshot> {
@@ -1453,20 +1448,13 @@ impl Handle {
             _ => None,
         }
     }
-    /// Launch-time restrictions on a local conversation's delegation, which
-    /// do not change with later account settings edits or provider mode
-    /// events, only when the provider restarts in a new permission mode.
+    /// Launch-time restrictions on a conversation's delegation, which do not
+    /// change with later account settings edits or provider mode events, only
+    /// when the provider restarts in a new permission mode.
     pub fn delegation_restrictions(&self) -> Vec<crate::agent_execution::permission::Restriction> {
         match &self.0 {
-            Owner::Local(local) => local
-                .0
-                .provider_policy
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .delegation_restrictions
-                .clone(),
-            // Retained remote actors currently run only Claude.
-            Owner::Remote(_) => Vec::new(),
+            Owner::Local(local) => local.delegation_restrictions(),
+            Owner::Remote(remote) => remote.delegation_restrictions(),
         }
     }
     /// What the leading pending request asks, in a line, read in place rather

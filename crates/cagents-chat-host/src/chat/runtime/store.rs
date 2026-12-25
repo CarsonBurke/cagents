@@ -437,6 +437,9 @@ pub struct Store {
     changed: Option<std::collections::HashSet<String>>,
     /// What changed since the conversation's follower last read it.
     following: unread::Following,
+    /// How many reads a follower in another process has had once it receives
+    /// the last one; see [`Self::unread_after`].
+    unread_served: u64,
     pub presented_generation: Option<u64>,
     pub presentation: Option<crate::chat::presentation::Presentation>,
     pub presented_children: std::collections::HashMap<String, Vec<std::sync::Arc<Item>>>,
@@ -953,6 +956,7 @@ impl Store {
                 dirty: true,
                 changed: Some(Default::default()),
                 following: Default::default(),
+                unread_served: 0,
                 presented_generation: None,
                 presentation: None,
                 presented_children: Default::default(),

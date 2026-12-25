@@ -2290,9 +2290,11 @@ with no context size. Either shape lists
 `/compact` and `/review` as its commands and `/commits`, `/solve-task` and
 `/writing-copy` as skills, in the one list ACP gives both. It ignores its
 arguments, so a launch recipe written for the real agent runs it unchanged,
-except Antigravity's `--app-data-dir DIR`: like `agy`, a process started
-with it keeps its conversations apart from the ones it lists otherwise, so
-the account check's own sessions are not listed as the reader's.
+except two of Antigravity's. Like `agy`, a process started with
+`--app-data-dir DIR` keeps its conversations apart from the ones it lists
+otherwise, so the account check's own sessions are not listed as the reader's.
+One started with `--cli_dir_name DIR` reads its settings there and exits with
+an error when there are none, so a chat that lost its private settings fails.
 Standalone runs set `HOME` and `FAKE_ACP_STATE` to paths under a marked
 fixture root. It contacts no model, account or network.
 
