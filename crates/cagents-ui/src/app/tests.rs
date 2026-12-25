@@ -14254,6 +14254,7 @@ mod repository_clone_navigation {
                 generation: secondary_gen,
                 cancel: None,
                 dirty: false,
+                read_for: None,
             },
         );
 
@@ -14334,6 +14335,7 @@ mod repository_clone_navigation {
                 generation: secondary_gen,
                 cancel: None,
                 dirty: false,
+                read_for: None,
             },
         );
         let primary_gen = app.refresh_ui.source_generation;
@@ -14370,6 +14372,7 @@ mod repository_clone_navigation {
                 generation: watch_gen,
                 cancel: None,
                 dirty: false,
+                read_for: None,
             },
         );
         let primary_gen_before_watch = app.refresh_ui.source_generation;
