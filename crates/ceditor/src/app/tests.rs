@@ -1424,6 +1424,28 @@ fn git_actions_discard_serializes_sibling_tabs_and_refreshes_their_buffers() {
     assert!(offered.discard_undo(&key).is_none());
 }
 
+#[test]
+fn marks_refused_after_their_tab_closed_are_said() {
+    let mut app = editor();
+    let refused = pull_request_review::ViewedOutcome::NotApplied("GitHub refused.".into());
+    drop(app.update(Message::PullRequestReview(
+        CardId::new(),
+        pull_request_review::Action::ViewedApplied {
+            sending: 1,
+            number: 7,
+            results: vec![(
+                cagents::repository::RepoPath::parse("a.rs").unwrap(),
+                true,
+                refused,
+            )],
+        },
+    )));
+    assert_eq!(
+        app.notice.as_deref(),
+        Some("Pull request #7: Could not mark a.rs as viewed. GitHub refused.")
+    );
+}
+
 fn editor() -> Editor {
     Editor {
         core: Core::default(),
@@ -9604,6 +9626,54 @@ fn closing_with_autosave_saves_and_closes_without_asking() {
         "typed alpha"
     );
     assert!(!app.closed_tabs.is_empty());
+}
+
+#[test]
+fn closing_two_files_of_one_folder_saves_both_without_asking() {
+    use cosmic::iced::futures::StreamExt;
+    let (_parent, root, mut app, first) = dirty_tab(true);
+    let task = app.add(
+        Opened {
+            root: root.clone(),
+            file: Some("b.txt".into()),
+            snapshot: None,
+            language: None,
+            symlinks: Vec::new(),
+        },
+        true,
+    );
+    run_tasks(&mut app, task);
+    let second = app.active.unwrap();
+    assert_ne!(first, second);
+    paste(&mut app, second, "typed ");
+    let closes = Task::batch([
+        app.update(Message::CloseTab(first)),
+        app.update(Message::CloseTab(second)),
+    ]);
+    let saves = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut saves = Vec::new();
+            let mut due = iced::runtime::task::into_stream(closes).unwrap();
+            while let Some(action) = due.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(message)) = action {
+                    saves.push(app.update(message));
+                }
+            }
+            saves
+        });
+    // The second waits for the first rather than being refused.
+    for id in [first, second] {
+        assert!(app.tab(id).unwrap().runtime.is_saving());
+    }
+    run_tasks(&mut app, Task::batch(saves));
+    assert_eq!(app.closing, None);
+    assert!(app.tabs.is_empty());
+    for (file, text) in [("a.txt", "typed alpha"), ("b.txt", "typed beta")] {
+        assert_eq!(std::fs::read_to_string(root.join(file)).unwrap(), text);
+    }
 }
 
 /// Runs `task` as [`run_tasks`] does, pasting `typed` into `id` once,

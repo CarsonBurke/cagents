@@ -368,6 +368,13 @@ async fn relay(
         let _ = client_to.write_all(page.as_bytes()).await;
     }
     let _ = client_to.shutdown().await;
+    // Closing on bytes the client is still sending resets the connection, and
+    // a client may then drop an answer it hasn't read, as macOS does.
+    let unread = async {
+        let mut buffer = [0; 1024];
+        while let Ok(1..) = client_from.read(&mut buffer).await {}
+    };
+    let _ = tokio::time::timeout(LAST_WORDS, unread).await;
 }
 
 /// The page a browser shows where the device's server did not answer.
