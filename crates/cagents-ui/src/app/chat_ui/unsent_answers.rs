@@ -189,17 +189,17 @@ impl Runtime {
                 .saved_answers
                 .iter()
                 .any(|answer| self.commands.answering(&answer.request))
+            // Last, since it takes the answers.
+            && let Some((words, sent)) = typed_words(std::mem::take(&mut self.saved_answers))
         {
-            if let Some((words, sent)) = typed_words(std::mem::take(&mut self.saved_answers)) {
-                // Whoever is writing goes on where they are.
-                self.prepend_to_draft_with_selection(&words, Vec::new(), true);
-                self.note_attempt(if sent {
-                    QUESTION_GONE_IN_DOUBT
-                } else {
-                    QUESTION_GONE
-                });
-                self.draft_echo_settled = true;
-            }
+            // Whoever is writing goes on where they are.
+            self.prepend_to_draft_with_selection(&words, Vec::new(), true);
+            self.note_attempt(if sent {
+                QUESTION_GONE_IN_DOUBT
+            } else {
+                QUESTION_GONE
+            });
+            self.draft_echo_settled = true;
         }
     }
 }
