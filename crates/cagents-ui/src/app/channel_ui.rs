@@ -3589,6 +3589,8 @@ impl Cagents {
         );
         self.channel_ui.failed.insert(id, error);
         self.refresh_sidebar_channels();
+        // Publishes what changed in its panes while it was being deleted.
+        self.persist();
     }
 
     /// Retires a channel the registry deleted for this window. A pane someone

@@ -3404,7 +3404,6 @@ impl Cagents {
         self.publish_detached_closes();
         // Prioritize the active/visible scope so its SeedView and edits are
         // queued ahead of background or historical scopes.
-        let mut scopes = scopes;
         if let Some(active) = self.active_view_scope()
             && let Some(index) = scopes.iter().position(|scope| *scope == active)
             && index > 0

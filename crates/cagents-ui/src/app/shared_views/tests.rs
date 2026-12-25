@@ -12466,6 +12466,12 @@ fn a_channel_the_registry_refuses_to_delete_stays_with_its_panes() {
     assert!(app.channel_ui.is_deleting(source) && here(&app));
     let mut deletions = asked();
     assert_eq!(deletions.len(), 1);
+    app.card_state_mut(pane.id).unwrap().width_fraction = 0.68;
+    app.persist();
+    assert!(
+        rx.try_recv().is_err(),
+        "a channel being deleted is withheld"
+    );
     let reason = "Fixture holds a session it could not restore";
     let refusal = test_server::refused(deletions.remove(0), reason);
     assert_eq!(refusal.len(), 1, "the refusal is the one answer");
@@ -12480,6 +12486,12 @@ fn a_channel_the_registry_refuses_to_delete_stays_with_its_panes() {
             .iter()
             .chain(app.notices.recent().map(|entry| &entry.notice))
             .any(|notice| notice.message.starts_with("Could not delete"))
+    );
+    assert!(
+        std::iter::from_fn(|| rx.try_recv().ok()).any(|edit| matches!(edit,
+            ModelEdit::ChangeView { scope, change, .. }
+                if scope == Scope::Channel(source) && change.pane_id() == pane.id)),
+        "what changed meanwhile is published"
     );
 
     drop(app.handle_channel_ui(super::super::channel_ui::Action::RetryFailed(source)));
