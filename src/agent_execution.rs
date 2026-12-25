@@ -1126,6 +1126,11 @@ pub enum Operation {
     /// whose answer was lost and that can't, or shouldn't, build the same
     /// request again. Answered with [`Reply::Submitted`]. Since protocol
     /// [`crate::terminal_ipc::SAVED_CONVERSATIONS`].
+    ///
+    /// The person can also give the ID of an agent, whoever started it. If
+    /// everything asked of it ended without being sent, that finds the
+    /// request that created it, its prompt followed by those that waited
+    /// behind it. Anything else, or an older daemon, finds nothing.
     Submitted(String),
 }
 
@@ -1201,6 +1206,12 @@ pub struct Interrupted {
 /// daemon knows such a run by exactly this text.
 pub const WAITS_FOR_SLOT: &str =
     "Not sent yet: no agent slot is free for its owner. It starts once one is.";
+
+/// How the diagnostic of a new agent's first run begins, once it is settled
+/// which account the agent starts on where its project was given another while
+/// it waited. The daemon knows by this text that it is settled, so rewording it
+/// would have saved runs that still wait settled again.
+pub const STARTED_ON: &str = "Started on ";
 
 /// What the diagnostic of an unfinished run says that this version leaves to a
 /// later one. A CLI knows such a run by this text.
