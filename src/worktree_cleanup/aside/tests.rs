@@ -910,7 +910,7 @@ fn a_lock_that_cannot_be_read_is_not_taken_for_none() {
     let id = removal.id;
     drop(removal);
     let mark = fixture.common.join("worktrees/made/locked");
-    fs::set_permissions(&mark, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&mark, fs::Permissions::from_mode(0o000)).unwrap();
     resume(&fixture.common, id).unwrap_err();
     assert!(made.exists() && records(&fixture.common).join(id.to_string()).exists());
     fs::set_permissions(&mark, fs::Permissions::from_mode(0o600)).unwrap();
@@ -982,7 +982,7 @@ fn a_lock_that_cannot_be_read_is_named_and_leaves_no_records() {
     let fixture = Fixture::new();
     fixture.git(&["worktree", "lock", "--reason", "mine", "linked"]);
     let mark = fixture.common.join("worktrees/linked/locked");
-    fs::set_permissions(&mark, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&mark, fs::Permissions::from_mode(0o000)).unwrap();
     let made = fixture.repository.join("made");
     for _ in 0..2 {
         let error = make_whole(
