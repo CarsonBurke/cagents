@@ -387,8 +387,15 @@ impl Registry {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
         let before = prompt_answerers_in(&tx)?;
-        let automation =
-            super::automations::set_enabled_in(&tx, id, expected_revision, enabled, None, now_ms)?;
+        let automation = super::automations::set_enabled_in(
+            &tx,
+            &self.validated_schema_cookie,
+            id,
+            expected_revision,
+            enabled,
+            None,
+            now_ms,
+        )?;
         let mut settled_any = false;
         if !waiting.is_empty() && automation.definition.when.answers_prompts() {
             let own = prompt_answering_automations_in(&tx)?;
