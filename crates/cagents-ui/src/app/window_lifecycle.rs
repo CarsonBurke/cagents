@@ -853,9 +853,20 @@ impl Cagents {
             return None;
         }
         self.dialogs.transient_work_close = None;
-        let failed = awaited
+        Some(if self.awaited_close_failed(&awaited) {
+            self.focus_after_dialog()
+        } else {
+            self.request_window_close(window)
+        })
+    }
+
+    /// Whether a chat the close waited for has settled badly, or anything has
+    /// failed since the close was asked for.
+    fn awaited_close_failed(&self, awaited: &overlay_stack::AwaitedClose) -> bool {
+        let holding: HashSet<CardId> = self.chat_ui.close_holds().collect();
+        awaited
             .chats
-            .iter()
+            .difference(&holding)
             .any(|card| self.chat_settled_badly(*card))
             || self
                 .status
@@ -863,12 +874,16 @@ impl Cagents {
                 .is_some_and(|notice| notice.severity == NoticeSeverity::Error)
             || self.notices.recent().any(|entry| {
                 entry.notice.severity == NoticeSeverity::Error && entry.raised_at >= awaited.asked
-            });
-        Some(if failed {
-            self.focus_after_dialog()
-        } else {
-            self.request_window_close(window)
-        })
+            })
+    }
+
+    /// Whether the window goes, with nothing more to answer, once the chats
+    /// its open question waits for have settled well.
+    pub(super) fn closes_once_chats_settle(&self) -> bool {
+        self.dialogs.awaited_close.as_ref().is_some_and(|awaited| {
+            !awaited.other && !awaited.chats.is_empty() && !self.awaited_close_failed(awaited)
+        }) && self.session.is_some()
+            && self.dirty_window_editors().next().is_none()
     }
 
     /// Asks whether `update`, which closes this window, may lose changes the

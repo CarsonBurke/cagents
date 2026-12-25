@@ -847,12 +847,7 @@ impl Cagents {
             }
         }
         let blocker = self.window_close_transient_blocker();
-        let closes_by_itself = blocker.is_some()
-            && self
-                .dialogs
-                .awaited_close
-                .as_ref()
-                .is_some_and(|awaited| !awaited.other && !awaited.chats.is_empty());
+        let closes_by_itself = blocker.is_some() && self.closes_once_chats_settle();
         let (title, detail) = if let Some(blocker) = blocker {
             ("Keep unsaved work before closing", Cow::Borrowed(blocker))
         } else if let Some(lost) = self.unsent_changes_lost_by(LeavingBy::Close) {
@@ -874,7 +869,9 @@ impl Cagents {
         let mut body: Vec<Element<'_, Message>> =
             vec![design::title(title).into(), notice_detail(detail)];
         if closes_by_itself {
-            body.push(notice_detail("The window closes by itself after that."));
+            body.push(notice_detail(
+                "The window closes by itself after that, unless something goes wrong.",
+            ));
         }
         Some(dialog_ui::overlay(
             dialog_ui::confirmation_surface(

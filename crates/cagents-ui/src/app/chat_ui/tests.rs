@@ -25591,6 +25591,35 @@ fn the_window_stays_when_the_start_it_waited_for_fails() {
     assert!(app.cards.contains_key(&card));
 }
 
+/// Unsaved edits get a question of their own once the chat has started, so
+/// the window doesn't promise to close by itself over them.
+#[test]
+fn a_close_over_unsaved_edits_promises_no_close_by_itself() {
+    let (mut app, _card, _target) = starting_app();
+    let (window, _directory) = closable_window(&mut app);
+    let editor = crate::app::tests::terminal_card_state();
+    let editor_id = editor.id;
+    Arc::make_mut(&mut app.durable).cards.push(editor);
+    crate::app::tests::insert_dirty_repository(&mut app, editor_id);
+    let promised = |app: &Cagents| {
+        texts(
+            cosmic::Application::dialog(app).unwrap(),
+            iced::Size::new(1200.0, 900.0),
+        )
+        .iter()
+        .any(|text| text.contains("closes by itself"))
+    };
+
+    drop(app.update(Message::WindowCloseRequested(window)));
+    assert_eq!(app.dialogs.transient_work_close, Some(window));
+    assert!(app.window_close_transient_blocker().is_some());
+    assert!(!promised(&app));
+
+    // With the edits gone, nothing more is asked.
+    app.cards.insert(editor_id, CardRuntime::Completed);
+    assert!(promised(&app));
+}
+
 /// What an earlier question waited for has no say in the one that asks about
 /// a window that can't be saved.
 #[test]
