@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use cagents_ui_composer::admission::{self, Admission, Cleanup, InputId, Mutation};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
+use super::pasted_picture::Picture;
 use super::*;
 use std::borrow::Cow;
 
@@ -254,6 +255,30 @@ impl Cagents {
         }
     }
 
+    /// Leaves `card`'s draft what its device didn't receive, or with
+    /// `sending`, what its device is being sent.
+    pub(in crate::app) fn owe_device_for_test(
+        &mut self,
+        card: CardId,
+        sources: Vec<Source>,
+        sending: bool,
+    ) {
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
+            panic!("the card has no chat");
+        };
+        if sending {
+            Arc::make_mut(&mut runtime.snapshot)
+                .capabilities
+                .attachments = true;
+            for source in sources {
+                let id = runtime.begin_attachment_insert().id();
+                runtime.attachment_inserts.sources.insert(id, source);
+            }
+        } else {
+            (runtime.attachment_inserts).keep_unsent(sources, "Stopped.".into(), None);
+        }
+    }
+
     /// Keeps that file for the closed `card`, as closing its chat does.
     pub(in crate::app) fn keep_undelivered_file(&mut self, card: CardId) {
         let drafts = &mut Arc::make_mut(&mut self.durable).kept_chat_drafts;
@@ -279,9 +304,9 @@ impl Unsent {
 }
 
 /// What an attachment sent to a device was made from.
-#[derive(Clone, Debug)]
-pub(super) enum Source {
-    Image(clipboard_image::Image),
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::app) enum Source {
+    Image(Picture),
     Files(Vec<PathBuf>),
 }
 
@@ -303,7 +328,7 @@ impl Source {
 
 /// Attachments a device window couldn't send, or stopped sending, and why.
 #[derive(Clone, Debug)]
-pub(super) struct Unsent {
+pub(in crate::app) struct Unsent {
     pub(super) sources: Vec<Source>,
     pub(super) reason: String,
     /// How the message waiting for them was to be sent, if one was. Sending
@@ -313,8 +338,42 @@ pub(super) struct Unsent {
     arrived: Vec<Arrived>,
 }
 
+/// What a device hasn't received of one draft, as the draft offers it again
+/// once its chat or this window reopens.
+pub(in crate::app) struct Owed<'a> {
+    pub(in crate::app) sources: Vec<&'a Source>,
+    pub(in crate::app) reason: &'a str,
+    pub(in crate::app) send: Option<PromptMode>,
+}
+
 impl Unsent {
-    /// The memory its images take. Files are only named.
+    /// What an earlier process of this window left of `sources`.
+    pub(in crate::app) fn left_by_window(
+        sources: Vec<Source>,
+        reason: String,
+        send: Option<PromptMode>,
+    ) -> Self {
+        Self {
+            sources,
+            reason: if reason.is_empty() {
+                unsent::REOPENED.into()
+            } else {
+                reason
+            },
+            send,
+            arrived: Vec::new(),
+        }
+    }
+
+    pub(in crate::app) fn owed(&self) -> Owed<'_> {
+        Owed {
+            sources: self.sources.iter().collect(),
+            reason: &self.reason,
+            send: self.send,
+        }
+    }
+
+    /// The room its images take. Files are only named.
     pub(super) fn byte_len(&self) -> usize {
         self.sources
             .iter()
@@ -450,6 +509,16 @@ impl Pending {
         all
     }
 
+    /// What a device is being sent, in the order it was put in.
+    fn going(&self) -> impl Iterator<Item = &Source> {
+        let ids = if self.sources.is_empty() {
+            Vec::new()
+        } else {
+            self.admission.staging_ids()
+        };
+        ids.into_iter().filter_map(move |id| self.sources.get(&id))
+    }
+
     /// What to call each attachment a device hasn't received.
     pub(super) fn left_unsent_labels(&self) -> Vec<String> {
         let sources = self.left_unsent().map(|unsent| unsent.sources);
@@ -477,7 +546,7 @@ impl Pending {
                 send: None,
                 arrived: Vec::new(),
             });
-            kept.sources.extend(self.sources.values().cloned());
+            kept.sources.extend(self.going().cloned());
             kept.reason = unsent::REOPENED.into();
         }
         if let Some(unsent) = &mut unsent {
@@ -515,7 +584,7 @@ impl Pending {
     #[cfg(test)]
     pub(super) fn leave_unsent_for_test(&mut self, image: clipboard_image::Image, file: PathBuf) {
         self.keep_unsent(
-            vec![Source::Image(image), Source::Files(vec![file])],
+            vec![Source::Image(image.into()), Source::Files(vec![file])],
             "The device stopped responding.".into(),
             None,
         );
@@ -549,6 +618,30 @@ impl Pending {
 }
 
 impl Runtime {
+    /// What this chat's device hasn't received, what is on its way there
+    /// included, and how the message that waits for it was to be sent.
+    pub(in crate::app) fn owed_to_device(&self) -> Option<Owed<'_>> {
+        let pending = &self.attachment_inserts;
+        if !pending.owes_device() {
+            return None;
+        }
+        let unsent = pending.unsent.as_ref();
+        let mut owed = unsent.map_or(
+            Owed {
+                sources: Vec::new(),
+                reason: "",
+                send: None,
+            },
+            Unsent::owed,
+        );
+        if !pending.sources.is_empty() {
+            owed.sources.extend(pending.going());
+            owed.reason = unsent::REOPENED;
+            owed.send = owed.send.or_else(|| self.attachment_send_mode());
+        }
+        Some(owed)
+    }
+
     pub(super) fn choosing_attachments(&self) -> bool {
         self.attachment_inserts.admission.chooser_open()
     }
@@ -1588,6 +1681,66 @@ impl Cagents {
                 .any(|runtime| runtime.attachment_inserts.owes_device())
     }
 
+    /// What each chat's device hasn't received: of those shown, parked, being
+    /// replaced and closed, in this order where a pane has more than one. A
+    /// chat that is a terminal now is parked and closed, and says it once. Not
+    /// that of the quick chat, whose message the window's next process opens
+    /// as another card.
+    pub(in crate::app) fn owed_to_devices(&self) -> impl Iterator<Item = (CardId, Owed<'_>)> {
+        let shown = self
+            .cards
+            .iter()
+            .filter_map(|(card, runtime)| match runtime {
+                CardRuntime::Chat(runtime) => Some((*card, runtime.owed_to_device()?)),
+                _ => None,
+            });
+        let chats = &self.chat_ui;
+        let parked = (chats.parked.iter())
+            .filter(|(card, _)| !self.kept_attachments_for_terminal(**card))
+            .filter_map(|(card, runtime)| Some((*card, runtime.owed_to_device()?)));
+        let without_runtime = (chats.unsent_attachments.iter())
+            .filter(|(card, _)| !self.kept_attachments_for_terminal(**card))
+            .chain(&chats.kept_attachments)
+            .map(|(card, unsent)| (*card, unsent.owed()));
+        (shown.chain(parked).chain(without_runtime))
+            .filter(|(card, _)| self.quick_chat.card(*card).is_none())
+    }
+
+    /// Whether `card` is a terminal and what its chat's device hasn't received
+    /// is kept with the closed chat made for that.
+    pub(super) fn kept_attachments_for_terminal(&self, card: CardId) -> bool {
+        let Some(CardKind::Terminal(terminal)) = self.card_state(card).map(|state| &state.kind)
+        else {
+            return false;
+        };
+        (self.durable.kept_chat_drafts.values())
+            .any(|draft| draft.unsent_attachments && draft.returned_terminal == Some(terminal.id))
+    }
+
+    /// Why an update must wait for the pane `runtime`. The window it opens
+    /// again has what this one carries, while one that a person closes may
+    /// never be opened again.
+    pub(in crate::app) fn pane_update_blocker(
+        &self,
+        runtime: &CardRuntime,
+    ) -> Option<&'static str> {
+        match runtime {
+            CardRuntime::Chat(chat) => chat.update_blocker(|owed| {
+                // See [`Self::owed_to_devices`].
+                self.quick_chat.card(chat.target.card).is_none() && self.carried.keeps(owed)
+            }),
+            other => other.restart_blocker(),
+        }
+    }
+
+    /// Puts back what an earlier process of this window left of what chats'
+    /// devices hadn't received, before any chat opens to take it.
+    pub(in crate::app) fn restore_owed_to_devices(&mut self) {
+        let (open, closed) = self.carried.found_attachments();
+        self.chat_ui.unsent_attachments.extend(open);
+        self.chat_ui.kept_attachments.extend(closed);
+    }
+
     fn handle_attachment_drop(
         &mut self,
         target: Target,
@@ -2099,20 +2252,21 @@ impl Cagents {
     }
 
     /// Saves a pasted image, in a device window by sending it to the
-    /// device, keeping it to send again should that fail.
+    /// device, keeping it to send again should that fail or this window end.
     fn stage_pasted_image(
         &mut self,
         mut job: Work<draft_input::Image>,
-        image: clipboard_image::Image,
+        picture: Picture,
         permit: OwnedSemaphorePermit,
     ) -> Task<Message> {
+        let files = (self.carried.files()).filter(|_| crate::device::is_remote());
         let Some(runtime) = self.chat_runtime_mut(job.target()) else {
             return Task::none();
         };
         let provider = runtime.session.launch.provider;
         runtime
             .attachment_inserts
-            .keep_source(job.input.id(), Source::Image(image.clone()));
+            .keep_source(job.input.id(), Source::Image(picture.clone()));
         job.worker.release_admission();
         staging_task(job.input.id(), move |progress| async move {
             let result = run_staging(
@@ -2121,6 +2275,17 @@ impl Cagents {
                 staging_idle_timeout(),
                 "Timed out while saving the pasted image. Try pasting it again.",
                 move |worker, activity| {
+                    let image = picture.load()?;
+                    if let Some(files) = files {
+                        match picture.keep(&files) {
+                            // The window carries it once it hears of it, not
+                            // only when the first part has arrived.
+                            Ok(()) => progress(0, picture.byte_len() as u64),
+                            Err(error) => {
+                                tracing::warn!(%error, "a pasted picture stays in memory");
+                            }
+                        }
+                    }
                     clipboard_image::save_active(
                         image,
                         provider,
@@ -2178,13 +2343,13 @@ impl Cagents {
                 return Task::none();
             };
             match source {
-                Source::Image(image) => {
+                Source::Image(picture) => {
                     let permit = StagingLane::Clipboard.workers().try_acquire_owned().ok();
                     let job = permit
                         .as_ref()
                         .and_then(|_| runtime.begin_clipboard_input());
                     let (Some(permit), Some(job)) = (permit, job) else {
-                        waiting.push(Source::Image(image));
+                        waiting.push(Source::Image(picture));
                         continue;
                     };
                     let draft_input::ClipboardReply::SaveImage(input) =
@@ -2195,7 +2360,7 @@ impl Cagents {
                     else {
                         unreachable!("a new paste is awaiting its clipboard");
                     };
-                    tasks.push(self.stage_pasted_image(job.next(input), image, permit));
+                    tasks.push(self.stage_pasted_image(job.next(input), picture, permit));
                 }
                 Source::Files(paths) => {
                     let permit = StagingLane::Paths.workers().try_acquire_owned().ok();
@@ -2294,7 +2459,8 @@ impl Cagents {
                     );
                     return Task::batch([settled, refusal]);
                 }
-                let queues_locally = runtime.holds_composer_prompt(mode, held_for_update);
+                let queues_locally = runtime.holds_composer_prompt(mode, held_for_update)
+                    || (mode == PromptMode::Queue && runtime.sends_by_reconnecting());
                 let turn_changed = match mode {
                     PromptMode::Steer => {
                         steer_turn != Some(runtime.snapshot.turn_generation)
@@ -2406,7 +2572,7 @@ impl Cagents {
                         let (Some(image), Some(permit)) = (image, permit) else {
                             unreachable!("image staging requires an image and a worker permit");
                         };
-                        return self.stage_pasted_image(job, image, permit);
+                        return self.stage_pasted_image(job, image.into(), permit);
                     }
                 }
             }
@@ -3893,6 +4059,34 @@ pub(super) mod tests {
         );
         assert_eq!(runtime.attachments.len(), 1);
         assert_eq!(runtime.composer_note(), Some(note.as_str()));
+    }
+
+    /// Sent again while the first files are still on their way, the message
+    /// waits for them once more, so nothing goes on asking for that.
+    #[test]
+    fn sending_again_before_the_attachments_land_ends_the_request_to() {
+        let _admission = attachment_draft::test_admission();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("sent-again"));
+        let target = chat_runtime(&app, card).target;
+        let (worker, lease) = attachment_draft::admit_drop().unwrap();
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        Arc::make_mut(&mut runtime.snapshot)
+            .capabilities
+            .attachments = true;
+        let _loading = runtime.begin_dropped_attachments(worker, lease);
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.note_drop("Left out third.txt.".into(), true, false, None);
+        runtime.settle_composer_note();
+        let note = format!("Left out third.txt. {SEND_AGAIN}");
+        assert_eq!(runtime.composer_note(), Some(note.as_str()));
+        assert!(!runtime.attachment_inserts.admission.has_pending_send());
+
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.attachment_inserts.admission.has_pending_send());
+        assert_eq!(runtime.composer_note(), None);
     }
 
     #[test]

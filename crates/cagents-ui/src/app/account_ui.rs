@@ -305,9 +305,19 @@ impl State {
         }
     }
 
+    /// Whether the startup read of the account registry is still running.
+    pub(in crate::app) fn reading_registry(&self) -> bool {
+        !self.registry_ready && self.discovery_running
+    }
+
     #[cfg(test)]
     pub(in crate::app) fn looking_for_test(&self) -> bool {
         self.discovery_running
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn discovery_generation_for_test(&self) -> u64 {
+        self.discovery_generation
     }
 
     /// Answers the look under way: whether `provider` is installed.
@@ -2346,7 +2356,7 @@ pub enum Action {
         program: Result<(PathBuf, Option<std::ffi::OsString>), String>,
     },
     /// The registry was read again, as another window may have changed it.
-    RegistryLoaded(Result<Registry, String>),
+    RegistryLoaded(Result<Box<Registry>, String>),
     /// A change this window made to the registry was written, or was not.
     Saved {
         origin: RegistrySaveOrigin,

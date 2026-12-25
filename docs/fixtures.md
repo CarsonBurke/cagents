@@ -1326,6 +1326,8 @@ fixture thread resumes. Without the file, it keeps the usual `fixture-mini`
 catalog. This exercises catalog and selection handling, without checking
 which models or efforts a live account can use. Permissions chosen in the
 chat are retained too, and count over `home/.codex/fixture-permissions.json`.
+With `home/.codex/fixture-forgets-sandbox` present, a resumed thread has the
+sandbox `config.toml` names instead, or read-only, as in Codex 0.157.1.
 With `home/.codex/fixture-unconfirmed-model` present, thread start/resume omits
 the model field while turns keep their ordinary activity and completion frames.
 Remove the marker to report the selected model on the next start/resume.
@@ -2291,9 +2293,11 @@ with no context size. Either shape lists
 `/compact` and `/review` as its commands and `/commits`, `/solve-task` and
 `/writing-copy` as skills, in the one list ACP gives both. It ignores its
 arguments, so a launch recipe written for the real agent runs it unchanged,
-except Antigravity's `--app-data-dir DIR`: like `agy`, a process started
-with it keeps its conversations apart from the ones it lists otherwise, so
-the account check's own sessions are not listed as the reader's.
+except two of Antigravity's. Like `agy`, a process started with
+`--app-data-dir DIR` keeps its conversations apart from the ones it lists
+otherwise, so the account check's own sessions are not listed as the reader's.
+One started with `--cli_dir_name DIR` reads its settings there and exits with
+an error when there are none, so a chat that lost its private settings fails.
 Standalone runs set `HOME` and `FAKE_ACP_STATE` to paths under a marked
 fixture root. It contacts no model, account or network.
 
@@ -2643,7 +2647,8 @@ Codex listener that never opened its socket. While the file exists, a debug
 daemon whose `HOME` is inside a native-evidence task answers `StartupState`
 that way and gates requests as it does for a real startup recovery. The file
 is read on each request, so it can also be written or removed while the
-session runs. Remove it to end the hold; the daemon then reports ready, as one
+session runs. A daemon that is still starting takes no notice of it until it
+has started. Remove it to end the hold; the daemon then reports ready, as one
 that finished restoring does. No owner is actually retained, so this shows
 what clients are told and admitted, not how a real restore adopts its owners.
 Release builds and any other home ignore it. Save a seed with open chats

@@ -3292,6 +3292,44 @@ fn the_provider_exiting_ends_what_it_left_running() {
     assert_eq!(state.background(), None);
 }
 
+/// A connection can end while what it was to still runs, in the mode before.
+/// The adapter says so where the process itself is gone.
+#[test]
+fn a_connection_that_ends_keeps_the_mode_for_the_next_turn() {
+    let mut state = Snapshot::default();
+    let mut indices = Default::default();
+    let now = Some("yolo".to_owned());
+    let next = Some("readOnly".to_owned());
+    apply_event(&mut state, &mut indices, Event::PermissionMode(now.clone()));
+    let told = Event::NextPermissionMode(next.clone());
+    apply_event(&mut state, &mut indices, told);
+    assert_eq!(state.permission_mode, now);
+    assert_eq!(state.permission_mode_ahead(), next.as_deref());
+    apply_event(&mut state, &mut indices, Event::Exited { code: None });
+    assert_eq!(state.permission_mode, now);
+    assert_eq!(state.permission_mode_ahead(), next.as_deref());
+}
+
+/// What a chat reports of the mode it stays in says nothing of the refusal.
+#[test]
+fn a_refused_mode_is_known_until_another_shows() {
+    let mut state = Snapshot::default();
+    let mut indices = Default::default();
+    let mut tell = |event| {
+        apply_event(&mut state, &mut indices, event);
+        state.refused_permission_mode.clone()
+    };
+    let mode = |mode: &str| Some(mode.to_owned());
+    tell(Event::PermissionMode(mode("yolo")));
+    let refused = || Event::PermissionModeRefused("readOnly".into());
+    assert_eq!(tell(refused()), mode("readOnly"));
+    assert_eq!(tell(Event::PermissionMode(mode("yolo"))), mode("readOnly"));
+    assert_eq!(tell(Event::NextPermissionMode(None)), mode("readOnly"));
+    assert_eq!(tell(Event::NextPermissionMode(mode("plan"))), None);
+    tell(refused());
+    assert_eq!(tell(Event::PermissionMode(mode("plan"))), None);
+}
+
 /// Only an agent at work or asking for something is anything else.
 #[test]
 fn a_running_command_never_hides_work_or_a_request() {
@@ -3816,6 +3854,12 @@ fn codex_child_name_survives_sparse_metadata_and_takes_a_genuine_rename() {
             "codexHome":directory.path().to_str().unwrap(),"userAgent":"codex-child-name-fixture"
         }}))
         .unwrap();
+    let initialized = super::super::protocol::codex::answer_until_resume(
+        adapter.as_mut(),
+        initialized,
+        &json!({"result":{"config":{},"layers":[]}}),
+    )
+    .unwrap();
     let attach = initialized
         .writes
         .iter()
@@ -3904,6 +3948,12 @@ fn codex_child_name_session(
             "codexHome":directory.to_str().unwrap(),"userAgent":"codex-child-name-fixture"
         }}))
         .unwrap();
+    let initialized = super::super::protocol::codex::answer_until_resume(
+        adapter.as_mut(),
+        initialized,
+        &json!({"result":{"config":{},"layers":[]}}),
+    )
+    .unwrap();
     let attach = initialized
         .writes
         .iter()
@@ -7508,6 +7558,8 @@ fn real_unix_websocket_preserves_hidden_history_pongs_and_interrupts_before_clos
             | Update::Schedule { .. }
             | Update::BackgroundCommands(_)
             | Update::Latest(_)
+            | Update::LeftToDo
+            | Update::ForkMade(_)
             | Update::LoginVerificationFinished { .. }
             | Update::Execution { .. } => None,
         })
@@ -8244,13 +8296,14 @@ fn claude_clean_exit_reports_only_lost_reader_input() {
     crate::test_timing::eventually("the provider to stop reading", || {
         directory.path().join("stopped-reading").exists()
     });
-    handle
-        .command(Command::Prompt {
+    assert!(matches!(
+        handle.try_command(Command::Prompt {
             text: "Never read".into(),
             attachments: Vec::new(),
             mode: crate::chat::PromptMode::Send,
-        })
-        .unwrap();
+        }),
+        Err(Rejection::Unacknowledged(_))
+    ));
     std::fs::write(directory.path().join("prompt-sent"), b"").unwrap();
     let snapshot = finish_initialization_pipe(&handle);
     assert!(
@@ -8367,7 +8420,7 @@ for line in sys.stdin:
     assert_eq!(outcomes, vec![crate::notifications::Kind::Cancelled]);
 }
 
-fn prepare_python_provider_fixture(root: &std::path::Path) {
+pub(super) fn prepare_python_provider_fixture(root: &std::path::Path) {
     std::fs::write(root.join(".cagents-fixture-root"), "").unwrap();
     std::fs::create_dir(root.join("scripts")).unwrap();
     std::fs::write(
@@ -10176,6 +10229,12 @@ fn codex_asked(
             "codexHome":directory.to_str().unwrap(),"userAgent":"codex-answer-fixture"
         }}))
         .unwrap();
+    let initialized = super::super::protocol::codex::answer_until_resume(
+        adapter.as_mut(),
+        initialized,
+        &json!({"result":{"config":{},"layers":[]}}),
+    )
+    .unwrap();
     let attach = initialized
         .writes
         .iter()
@@ -11844,7 +11903,10 @@ fn provider_exit_during_a_write_reports_its_exit_status_not_the_broken_pipe() {
     let store = preflight(&spec, &mut initial).unwrap();
     let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
     until(&handle, |snapshot| !snapshot.items.is_empty());
-    handle.command(Command::Refresh).unwrap();
+    assert!(matches!(
+        handle.try_command(Command::Refresh),
+        Err(Rejection::Unacknowledged(_))
+    ));
     std::fs::write(&release, b"").unwrap();
     let snapshot = until(&handle, |snapshot| snapshot.exited);
     let failure = handle.failure();
@@ -14133,6 +14195,188 @@ fn commands_still_queued_when_the_chat_ends_are_refused() {
     handle.close().unwrap();
 }
 
+/// The mode the provider had isn't the one the person chose last, though the
+/// provider never heard of that one.
+#[test]
+fn a_mode_refused_as_the_chat_ends_is_not_settled() {
+    for chosen in [
+        Command::Interrupt,
+        Command::SetPermissionMode {
+            mode: "plan".into(),
+        },
+    ] {
+        let settles = matches!(chosen, Command::Interrupt);
+        let (handle, release) = pause_idle_stdio_actor();
+        let answer = handle
+            .enqueue_actor_command(ActorCommand::Provider {
+                run: None,
+                command: chosen,
+                decline_only: false,
+                by_agent: false,
+            })
+            .unwrap();
+        handle.request_stop();
+        release.send(()).unwrap();
+        assert_eq!(
+            answer.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Err(Rejection::Refused("Chat is closing".into()))
+        );
+        handle.close().unwrap();
+        assert!(handle.is_completed());
+        assert_eq!(handle.stopped_mode_settled(), settles);
+    }
+}
+
+/// Commands are refused as they are sent once the actor stopped taking them,
+/// which is before the chat counts as stopped, and from then on.
+#[test]
+fn a_mode_refused_as_it_is_sent_is_not_settled() {
+    let mode = || Command::SetPermissionMode {
+        mode: "plan".into(),
+    };
+    for chosen in [Command::Interrupt, mode()] {
+        let settles = matches!(chosen, Command::Interrupt);
+        let (entered, parked) = crossbeam_channel::bounded(1);
+        let (release, wait) = crossbeam_channel::bounded(1);
+        let spec = ProcessSpec::from(&crate::model::LaunchRecipe {
+            program: "/bin/sh".into(),
+            arguments: vec!["-c".into(), "exit 7".into()],
+            working_directory: std::env::temp_dir(),
+            environment: BTreeMap::new(),
+            unset_environment: Default::default(),
+        });
+        let mut initial = Step::default();
+        let store = preflight(&spec, &mut initial).unwrap();
+        // The worker reports the failed exit while it tears the chat down.
+        let handle =
+            LocalHandle::start(spec, Box::new(Echo), initial, store, None, move |update| {
+                if matches!(update, Update::FailureChanged) {
+                    entered.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+            })
+            .unwrap();
+        let send = |command| {
+            handle.enqueue_actor_command(ActorCommand::Provider {
+                run: None,
+                command,
+                decline_only: false,
+                by_agent: false,
+            })
+        };
+        parked.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(handle.0.draining.load(Ordering::Acquire));
+        assert!(!handle.is_completed());
+        assert!(send(chosen).is_err());
+        release.send(()).unwrap();
+        handle.close().unwrap();
+        assert!(handle.is_completed());
+        assert_eq!(handle.stopped_mode_settled(), settles);
+
+        assert!(send(mode()).is_err());
+        assert!(!handle.stopped_mode_settled());
+    }
+}
+
+/// A provider that ended can still have output to read, and commands that
+/// arrive meanwhile are refused before the worker empties its queue.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mode_refused_while_the_last_output_is_read_is_not_settled() {
+    struct Parks {
+        entered: crossbeam_channel::Sender<()>,
+        release: crossbeam_channel::Receiver<()>,
+    }
+    impl Adapter for Parks {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            panic!("no provider input expected")
+        }
+
+        fn receive(&mut self, frame: Value) -> Result<Step, String> {
+            if frame.is_number() {
+                self.entered.send(()).unwrap();
+                self.release.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            Ok(Step::default())
+        }
+    }
+
+    for chosen in [
+        Command::Interrupt,
+        Command::SetPermissionMode {
+            mode: "plan".into(),
+        },
+    ] {
+        let settles = matches!(chosen, Command::Interrupt);
+        let (entered, parked) = crossbeam_channel::bounded(1);
+        let (release, wait) = crossbeam_channel::bounded(1);
+        // The actor reads 8 KiB a pass. The second number is past what it read
+        // before the exit, and what follows takes it more passes.
+        let spec = ProcessSpec {
+            stdout_noise: None,
+            followed: false,
+            execution: None,
+            messages: None,
+            unset_environment: Default::default(),
+            transport: TransportSpec::JsonLines,
+            program: "/bin/sh".into(),
+            arguments: vec![
+                "-c".into(),
+                r#"printf '1\n"%09000d"\n2\n"%020000d"\n' 0 0; exit 7"#.into(),
+            ],
+            working_directory: std::env::temp_dir(),
+            environment: BTreeMap::new(),
+        };
+        let mut adapter = Parks {
+            entered,
+            release: wait,
+        };
+        let mut initial = adapter.initialize().unwrap();
+        let store = preflight(&spec, &mut initial).unwrap();
+        let handle =
+            LocalHandle::start(spec, Box::new(adapter), initial, store, None, |_| {}).unwrap();
+        parked.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Ended, and left for the actor to reap.
+        let provider = handle.provider_process().unwrap();
+        let mut status = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+        assert_eq!(
+            unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    provider.pid as libc::id_t,
+                    status.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            },
+            0
+        );
+        release.send(()).unwrap();
+        parked.recv_timeout(Duration::from_secs(5)).unwrap();
+        let answer = handle
+            .enqueue_actor_command(ActorCommand::Provider {
+                run: None,
+                command: chosen,
+                decline_only: false,
+                by_agent: false,
+            })
+            .unwrap();
+        release.send(()).unwrap();
+        // The worker's own refusal, once all is read, says that the provider
+        // exited.
+        assert_eq!(
+            answer.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Err(Rejection::Refused("Chat is closing".into()))
+        );
+        handle.close().unwrap();
+        assert!(handle.is_completed());
+        assert_eq!(handle.stopped_mode_settled(), settles);
+    }
+}
+
 #[test]
 fn idle_close_keeps_a_provider_that_has_work_scheduled() {
     let (handle, release) = pause_idle_stdio_actor();
@@ -14454,4 +14698,815 @@ fn idle_close_reports_unready_when_transient_work_is_in_flight() {
     );
     assert!(!handle.is_completed());
     handle.close().unwrap();
+}
+
+#[test]
+fn update_readiness_waits_for_codex_queue_list_reply() {
+    use tungstenite::Message;
+
+    let directory = crate::test_fixture::tempdir().unwrap();
+    let socket_path = directory.path().join("codex.sock");
+    let listener = crate::descriptor::bind(&socket_path).unwrap();
+    let launch = super::super::Launch {
+        provider: crate::agent::Provider::Codex,
+        session_id: None,
+        recipe: crate::model::LaunchRecipe {
+            program: "/nonexistent/codex".into(),
+            arguments: vec!["--sock".into(), socket_path.to_string_lossy().into_owned()],
+            working_directory: directory.path().into(),
+            environment: BTreeMap::from([(
+                "CODEX_HOME".into(),
+                directory.path().to_str().unwrap().into(),
+            )]),
+            unset_environment: Default::default(),
+        },
+        draft_model: None,
+    };
+    let (spec, mut adapter) = super::super::protocol::codex::create(&launch).unwrap();
+    let codex_home = directory.path().to_str().unwrap().to_owned();
+    let (asked_tx, asked_rx) = crossbeam_channel::bounded(1);
+    let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+    let server = thread::spawn(move || {
+        let (stream, _) = crate::descriptor::accept(&listener).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut socket = tungstenite::accept(stream).unwrap();
+        while let Ok(message) = socket.read() {
+            if message.is_close() {
+                break;
+            }
+            let Message::Text(text) = message else {
+                continue;
+            };
+            let frame: Value = serde_json::from_str(&text).unwrap();
+            let Some(id) = frame.get("id") else {
+                continue;
+            };
+            let result = match frame["method"].as_str().unwrap() {
+                "initialize" => json!({
+                    "userAgent": "codex-readiness-fixture/0.159.3",
+                    "codexHome": codex_home,
+                }),
+                "thread/start" => json!({
+                    "thread": {
+                        "id": "thread-readiness",
+                        "canAcceptDirectInput": true,
+                        "status": { "type": "idle" },
+                    },
+                    "model": "fixture-model",
+                    "initialTurnsPage": { "data": [], "nextCursor": null },
+                }),
+                "thread/queue/list" => {
+                    asked_tx.send(()).unwrap();
+                    if release_rx.recv_timeout(Duration::from_secs(10)).is_err() {
+                        break;
+                    }
+                    json!({ "data": [], "nextCursor": null })
+                }
+                "config/read" => json!({ "config": {} }),
+                "model/list"
+                | "skills/list"
+                | "thread/list"
+                | "thread/turns/list"
+                | "thread/backgroundTerminals/list" => {
+                    json!({ "data": [], "nextCursor": null })
+                }
+                method => panic!("unexpected Codex request {method}"),
+            };
+            if socket
+                .send(Message::Text(
+                    json!({ "id": id, "result": result }).to_string().into(),
+                ))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    asked_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(handle.snapshot(None).unwrap().ready);
+    assert_eq!(
+        handle.check_update_readiness().unwrap(),
+        UpdateReadiness::Unready
+    );
+    let generation = handle.snapshot(None).unwrap().generation;
+    assert_eq!(
+        handle.try_close_if_idle(generation).unwrap(),
+        IdleCloseOutcome::Unready
+    );
+
+    release_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while handle.check_update_readiness().unwrap() != UpdateReadiness::Idle {
+        assert!(
+            Instant::now() < deadline,
+            "chat never became idle after thread/queue/list reply"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    handle.close().unwrap();
+    assert!(!handle.0.may_begin.load(Ordering::Acquire));
+    server.join().unwrap();
+}
+
+/// Answering a WebSocket prompt must wait for the serialized frame to flush to
+/// the socket before recording a review note or acknowledging the caller: a
+/// peer that stalls and disconnects before flush yields `Unacknowledged` with
+/// no note, while one that resumes reading acknowledges and records the note.
+#[test]
+fn websocket_reviewed_answer_waits_for_flush_and_omits_note_on_disconnect() {
+    use std::os::unix::fs::MetadataExt;
+    use tungstenite::Message;
+
+    struct StagedAnswer {
+        inner: Box<dyn Adapter>,
+        asked: super::super::Request,
+        padding: usize,
+        command_staged: crossbeam_channel::Sender<()>,
+    }
+    impl Adapter for StagedAnswer {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            let Command::Answer {
+                request_id, action, ..
+            } = command
+            else {
+                return Err("fixture only answers pending requests".into());
+            };
+            let _ = self.command_staged.send(());
+            Ok(Step {
+                writes: vec![json!({
+                    "id": request_id,
+                    "result": {
+                        "decision": action,
+                        "padding": "x".repeat(self.padding),
+                    },
+                })],
+                events: vec![
+                    Event::RequestResolved { id: request_id },
+                    Event::Waiting(false),
+                ],
+                ..Step::default()
+            })
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![
+                    Event::Ready(true),
+                    Event::Request(self.asked.clone()),
+                    Event::Waiting(true),
+                ],
+                ..Step::default()
+            })
+        }
+        fn answer_declines(&self, request_id: &str, action: &str) -> bool {
+            self.inner.answer_declines(request_id, action)
+        }
+        fn answer_lasts(&self, request_id: &str, action: &str) -> Option<bool> {
+            self.inner.answer_lasts(request_id, action)
+        }
+        fn only_a_person_answers(&self, request: &super::super::Request) -> Option<bool> {
+            self.inner.only_a_person_answers(request)
+        }
+        fn plain_answer(
+            &self,
+            request: &super::super::Request,
+            action: &str,
+        ) -> Option<crate::chat::PlainAnswer> {
+            self.inner.plain_answer(request, action)
+        }
+        fn approval_line(
+            &self,
+            request: &super::super::Request,
+        ) -> Option<crate::chat::ApprovalLine> {
+            self.inner.approval_line(request)
+        }
+    }
+
+    let (probe, _) = UnixStream::pair().unwrap();
+    let mut sndbuf: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    assert_eq!(
+        unsafe {
+            libc::getsockopt(
+                probe.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&raw mut sndbuf).cast(),
+                &raw mut len,
+            )
+        },
+        0
+    );
+    drop(probe);
+    let padding = usize::try_from(sndbuf)
+        .unwrap_or(0)
+        .saturating_mul(4)
+        .clamp(1024 * 1024, 8 * 1024 * 1024);
+
+    let notes = |snapshot: &Snapshot| {
+        snapshot
+            .items
+            .iter()
+            .filter(|item| {
+                item.id
+                    .starts_with(crate::automations::prompts::NOTE_ID_PREFIX)
+            })
+            .count()
+    };
+
+    for flush_peer in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("codex.sock");
+        let listener = crate::descriptor::bind(&path).unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        let (release_server, server_released) = crossbeam_channel::bounded(1);
+        let (received_answer, answer_received) = crossbeam_channel::bounded(1);
+        let server = thread::spawn(move || {
+            let (stream, _) = crate::descriptor::accept(&listener).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            socket.send(Message::Text("{}".into())).unwrap();
+            // Stall reading until the test has confirmed the answer is pending flush.
+            server_released
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            if !flush_peer {
+                drop(socket);
+                return;
+            }
+            let Message::Text(text) = socket.read().unwrap() else {
+                panic!("expected text frame carrying the answer");
+            };
+            let frame: Value = serde_json::from_str(&text).unwrap();
+            received_answer
+                .send(frame["result"]["decision"].as_str().unwrap().to_owned())
+                .unwrap();
+            while socket.read().is_ok() {}
+        });
+
+        let (codex, asked) = codex_asked(
+            directory.path(),
+            "item/commandExecution/requestApproval",
+            json!({"command": "make", "availableDecisions": ["accept", "decline"]}),
+        );
+        let (staged_tx, staged_rx) = crossbeam_channel::bounded(1);
+        let mut adapter = StagedAnswer {
+            inner: codex,
+            asked,
+            padding,
+            command_staged: staged_tx,
+        };
+        let mut spec = json_lines_spec(Vec::new(), "/nonexistent/codex-websocket-fixture");
+        spec.transport = TransportSpec::UnixWebSocket {
+            socket: path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        };
+        let mut initial = adapter.initialize().unwrap();
+        let store = preflight(&spec, &mut initial).unwrap();
+        let handle =
+            LocalHandle::start(spec, Box::new(adapter), initial, store, None, |_| {}).unwrap();
+        let snapshot = until(&handle, |snapshot| {
+            snapshot.ready && snapshot.waiting && !snapshot.requests.is_empty()
+        });
+        let request = snapshot.requests[0].clone();
+        assert_eq!(notes(&snapshot), 0);
+
+        let review = reviewed_answer(&request, Some("decision-1"), true);
+        let caller = thread::spawn({
+            let handle = handle.clone();
+            move || handle.answer_reviewed(review)
+        });
+        staged_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        until(&handle, |snapshot| snapshot.requests.is_empty());
+        // Give the actor loop time to hit `WouldBlock` in `socket.write`/`flush`.
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !caller.is_finished(),
+            "flush_peer={flush_peer}: answer must not acknowledge before WebSocket flush"
+        );
+        assert_eq!(
+            notes(&handle.snapshot(None).unwrap()),
+            0,
+            "flush_peer={flush_peer}: review note must not be recorded before flush"
+        );
+
+        let released_at = Instant::now();
+        release_server.send(()).unwrap();
+        let outcome = caller.join().unwrap();
+        if flush_peer {
+            assert_eq!(outcome, Ok(()));
+            assert_eq!(
+                answer_received
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap(),
+                "decision-1"
+            );
+            assert_eq!(
+                notes(&handle.snapshot(None).unwrap()),
+                1,
+                "review note must be recorded before acknowledging a flushed answer"
+            );
+            handle.close().unwrap();
+        } else {
+            assert!(
+                matches!(outcome, Err(Rejection::Unacknowledged(_))),
+                "disconnect before flush must return Unacknowledged, got {outcome:?}"
+            );
+            assert!(
+                released_at.elapsed() < Duration::from_secs(5),
+                "disconnect before flush must fail fast instead of timing out"
+            );
+            let exited = until(&handle, |snapshot| snapshot.exited);
+            assert_eq!(
+                notes(&exited),
+                0,
+                "failed flush must leave no review note in the transcript"
+            );
+            handle.close().unwrap();
+        }
+        server.join().unwrap();
+    }
+}
+
+/// When a stdio provider has closed stdin while keeping stdout open, commands
+/// that stage stdin writes must fail fast with `Unacknowledged` instead of
+/// acknowledging before write or blocking while stdout drains, and reviewed
+/// answers must leave no review note in the transcript.
+#[test]
+fn stdio_answer_and_interrupt_fail_fast_without_false_ack_on_broken_pipe() {
+    struct PipeAnswer {
+        inner: Box<dyn Adapter>,
+        asked: super::super::Request,
+    }
+    impl Adapter for PipeAnswer {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            match command {
+                Command::Answer {
+                    request_id, action, ..
+                } => Ok(Step {
+                    writes: vec![json!({"id": request_id, "decision": action})],
+                    events: vec![
+                        Event::RequestResolved { id: request_id },
+                        Event::Waiting(false),
+                    ],
+                    ..Step::default()
+                }),
+                Command::Interrupt => Ok(Step {
+                    writes: vec![json!({"interrupt": true})],
+                    ..Step::default()
+                }),
+                _ => Err("fixture only accepts Answer and Interrupt".into()),
+            }
+        }
+        fn receive(&mut self, frame: Value) -> Result<Step, String> {
+            if frame["ready"] == true {
+                return Ok(Step {
+                    events: vec![
+                        Event::Ready(true),
+                        Event::Request(self.asked.clone()),
+                        Event::Waiting(true),
+                    ],
+                    ..Step::default()
+                });
+            }
+            Ok(Step::default())
+        }
+        fn answer_declines(&self, request_id: &str, action: &str) -> bool {
+            self.inner.answer_declines(request_id, action)
+        }
+        fn answer_lasts(&self, request_id: &str, action: &str) -> Option<bool> {
+            self.inner.answer_lasts(request_id, action)
+        }
+        fn only_a_person_answers(&self, request: &super::super::Request) -> Option<bool> {
+            self.inner.only_a_person_answers(request)
+        }
+        fn plain_answer(
+            &self,
+            request: &super::super::Request,
+            action: &str,
+        ) -> Option<crate::chat::PlainAnswer> {
+            self.inner.plain_answer(request, action)
+        }
+        fn approval_line(
+            &self,
+            request: &super::super::Request,
+        ) -> Option<crate::chat::ApprovalLine> {
+            self.inner.approval_line(request)
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let release = directory.path().join("release");
+    let (codex, asked) = codex_asked(
+        directory.path(),
+        "item/commandExecution/requestApproval",
+        json!({"command": "make", "availableDecisions": ["accept", "decline"]}),
+    );
+    let mut adapter = PipeAnswer {
+        inner: codex,
+        asked,
+    };
+    let spec = ProcessSpec {
+        working_directory: directory.path().into(),
+        ..json_lines_spec(
+            vec![
+                "-c".into(),
+                format!(
+                    "exec 0<&-; printf '%s\\n' '{{\"ready\":true}}'; \
+                     until [ -e '{}' ]; do sleep 0.01; done",
+                    release.display()
+                ),
+            ],
+            "/bin/sh",
+        )
+    };
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, Box::new(adapter), initial, store, None, |_| {}).unwrap();
+    let snapshot = until(&handle, |snapshot| {
+        snapshot.ready && snapshot.waiting && !snapshot.requests.is_empty()
+    });
+    let request = snapshot.requests[0].clone();
+    let notes = |snapshot: &Snapshot| {
+        snapshot
+            .items
+            .iter()
+            .filter(|item| {
+                item.id
+                    .starts_with(crate::automations::prompts::NOTE_ID_PREFIX)
+            })
+            .count()
+    };
+
+    let started = Instant::now();
+    let answered = handle.answer_reviewed(reviewed_answer(&request, Some("decision-1"), true));
+    assert!(
+        matches!(answered, Err(Rejection::Unacknowledged(_))),
+        "broken pipe must not acknowledge Answer, got {answered:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "broken pipe must fail Answer fast while stdout stays open"
+    );
+    assert_eq!(
+        notes(&handle.snapshot(None).unwrap()),
+        0,
+        "broken pipe must leave no review note in the transcript"
+    );
+
+    let started = Instant::now();
+    let interrupted = handle.try_command(Command::Interrupt);
+    assert!(
+        matches!(interrupted, Err(Rejection::Unacknowledged(_))),
+        "already-broken pipe must not acknowledge Interrupt, got {interrupted:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "already-broken pipe must fail Interrupt fast while stdout stays open"
+    );
+
+    std::fs::write(&release, b"").unwrap();
+    let exited = until(&handle, |snapshot| snapshot.exited);
+    assert_eq!(notes(&exited), 0);
+    assert!(
+        exited
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("Provider stdin")),
+        "{exited:?}"
+    );
+    handle.close().unwrap();
+}
+
+/// When a deferred courier steer fails before flushing on a broken pipe while
+/// the provider will drop an unstarted steer at clean exit, `begin_courier_prompt`
+/// must not mark it admitted or prematurely turn it into `Unacknowledged`: it
+/// stays pending for the actor's clean-exit `Refused` settlement.
+#[test]
+fn deferred_courier_steer_broken_pipe_keeps_clean_exit_refusal_without_admitting() {
+    struct DeferredSteer {
+        steer_pending: bool,
+    }
+    impl Adapter for DeferredSteer {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            Err("fixture only accepts deferred courier steers".into())
+        }
+        fn courier_steers(&self) -> bool {
+            !self.steer_pending
+        }
+        fn courier_steer(&mut self, command: Command) -> Result<Step, String> {
+            let Command::Prompt { text, .. } = command else {
+                return Err("fixture only accepts courier steer prompts".into());
+            };
+            self.steer_pending = true;
+            Ok(Step {
+                writes: vec![json!({"steer": text})],
+                ..Step::default()
+            })
+        }
+        fn courier_steer_pending(&self) -> bool {
+            self.steer_pending
+        }
+        fn courier_steer_unrun_at_close(&self) -> bool {
+            self.steer_pending
+        }
+        fn receive(&mut self, frame: Value) -> Result<Step, String> {
+            if frame["ready"] == true {
+                return Ok(Step {
+                    events: vec![
+                        Event::Ready(true),
+                        Event::Capabilities(super::super::Capabilities {
+                            steer: true,
+                            ..Default::default()
+                        }),
+                        Event::Status {
+                            busy: true,
+                            detail: "Fixture turn running".into(),
+                        },
+                    ],
+                    ..Step::default()
+                });
+            }
+            Ok(Step::default())
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let release = directory.path().join("release");
+    let mut adapter = DeferredSteer {
+        steer_pending: false,
+    };
+    let spec = ProcessSpec {
+        working_directory: directory.path().into(),
+        ..json_lines_spec(
+            vec![
+                "-c".into(),
+                format!(
+                    "exec 0<&-; printf '%s\\n' '{{\"ready\":true}}'; \
+                     until [ -e '{}' ]; do sleep 0.01; done",
+                    release.display()
+                ),
+            ],
+            "/bin/sh",
+        )
+    };
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, Box::new(adapter), initial, store, None, |_| {}).unwrap();
+    until(&handle, |snapshot| {
+        snapshot.ready && snapshot.busy && snapshot.capabilities.steer
+    });
+
+    let started = Instant::now();
+    let answer = handle
+        .begin_courier_prompt(
+            "into the turn".into(),
+            CourierEntry::Steer,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "broken pipe must wake begin_courier_prompt before its wait expires"
+    );
+    assert!(
+        !answer.admitted(),
+        "unflushed deferred steer must not be admitted"
+    );
+    assert_eq!(
+        answer.within(Duration::ZERO),
+        None,
+        "broken pipe must not prematurely settle a deferred steer as Unacknowledged"
+    );
+
+    std::fs::write(&release, b"").unwrap();
+    let outcome = answer
+        .within(Duration::from_secs(5))
+        .expect("clean provider exit must settle the deferred courier steer");
+    assert!(
+        matches!(&outcome, Err(Rejection::Refused(error)) if error.contains("before it started")),
+        "clean exit with unrun deferred steer must refuse, got {outcome:?}"
+    );
+    until(&handle, |snapshot| snapshot.exited);
+    handle.close().unwrap();
+}
+
+#[test]
+fn staged_flush_target_prefers_last_non_expendable_write() {
+    let write = |tag: &[u8], expendable| QueuedWrite {
+        bytes: tag.to_vec(),
+        expendable,
+        queued_turn: None,
+        on_flush: Vec::new(),
+    };
+    let mut pending = VecDeque::from([write(b"prior", false)]);
+    assert!(Actor::staged_flush_target(&mut pending, 1).is_none());
+
+    pending.push_back(write(b"only-expendable", true));
+    let target = Actor::staged_flush_target(&mut pending, 1).unwrap();
+    assert_eq!(target.bytes, b"only-expendable");
+
+    let pending_before = pending.len();
+    pending.push_back(write(b"first", false));
+    pending.push_back(write(b"second", false));
+    pending.push_back(write(b"metadata", true));
+    let target = Actor::staged_flush_target(&mut pending, pending_before).unwrap();
+    assert_eq!(target.bytes, b"second");
+}
+
+#[test]
+fn oversized_items_do_not_mark_the_chat_failed_or_needing_attention() {
+    use crate::{
+        agent::Provider,
+        agent_execution::{
+            Lineage,
+            directory::{Entry, Member, Relation, Surface},
+            topology::{SessionFilter, member_needs_attention},
+        },
+        chat::{CommandAction, DeliveryKind},
+        model::TerminalId,
+        notifications::Kind,
+    };
+
+    struct OversizedToolScript;
+    impl Adapter for OversizedToolScript {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            Err("fixture commands must not reach the decoder".into())
+        }
+        fn receive(&mut self, frame: serde_json::Value) -> Result<Step, String> {
+            let uncacheable_id = "u".repeat(70 * 1024);
+            let events = match frame.as_u64() {
+                Some(1) => vec![
+                    Event::Status {
+                        busy: true,
+                        detail: "Running command".into(),
+                    },
+                    Event::Item(Item {
+                        id: "toolu_01very_long".into(),
+                        role: Role::Assistant,
+                        content: ItemContent::Command {
+                            label: "Run script".into(),
+                            command: format!("echo {}", "a".repeat(80 * 1024)),
+                            working_directory: "/repo".into(),
+                            action: CommandAction::Run,
+                            status: ToolStatus::Succeeded,
+                            exit_code: Some(0),
+                            duration_ms: Some(12),
+                            output: "done\n".into(),
+                        },
+                        started_at: None,
+                        at: None,
+                    }),
+                    Event::Item(Item {
+                        id: uncacheable_id.clone(),
+                        role: Role::Assistant,
+                        content: ItemContent::Tool {
+                            name: "Bash".into(),
+                            input: "{}".into(),
+                            output: "start".into(),
+                            status: ToolStatus::Running,
+                        },
+                        started_at: None,
+                        at: None,
+                    }),
+                    Event::OutputDelta {
+                        id: uncacheable_id.clone(),
+                        offset: 5,
+                        delta: " more".into(),
+                    },
+                    Event::ToolInputDelta {
+                        id: uncacheable_id,
+                        offset: 0,
+                        delta: "{}".into(),
+                    },
+                ],
+                Some(2) => vec![
+                    Event::Item(Item {
+                        id: "reply".into(),
+                        role: Role::Assistant,
+                        content: ItemContent::Text {
+                            text: "All checks passed.".into(),
+                            thinking: false,
+                            phase: Phase::Final,
+                        },
+                        started_at: None,
+                        at: None,
+                    }),
+                    Event::Status {
+                        busy: false,
+                        detail: "Done".into(),
+                    },
+                    Event::TurnFinished {
+                        key: Some("turn-1".into()),
+                        outcome: Kind::Succeeded,
+                    },
+                ],
+                other => return Err(format!("unexpected fixture frame {other:?}")),
+            };
+            Ok(Step {
+                events,
+                ..Step::default()
+            })
+        }
+    }
+
+    let (receipts, snapshot) = notification_frames_with_snapshot_for_test(
+        Box::new(OversizedToolScript),
+        vec![serde_json::json!(1), serde_json::json!(2)],
+        false,
+    );
+    assert_eq!(snapshot.error, None, "oversized items must not fail a chat");
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].1.preview, "All checks passed.");
+    assert_eq!(snapshot.items.len(), 3);
+    assert_eq!(snapshot.items[0].id, "toolu_01very_long");
+    assert!(matches!(
+        &snapshot.items[0].content,
+        ItemContent::Command { command, output, .. }
+            if command.ends_with("… (shortened)") && output == "done\n"
+    ));
+    assert_eq!(snapshot.items[1].role, Role::System);
+    assert!(matches!(
+        &snapshot.items[1].content,
+        ItemContent::Delivery {
+            kind: DeliveryKind::Notice,
+            from,
+            sender,
+            summary,
+            body,
+        } if from.is_empty()
+            && sender.is_empty()
+            && summary == "A tool call here was too large to show"
+            && body.is_empty()
+    ));
+    assert_eq!(snapshot.items[2].id, "reply");
+
+    let id = TerminalId::new();
+    let mut member = Member {
+        session: Entry {
+            id,
+            surface: Surface::Chat,
+            provider: Some(Provider::Claude),
+            title: Some("Oversized tool call".into()),
+            channel: None,
+            view_scope: None,
+            channel_repository: None,
+            lineage_channel: None,
+            state: ActivityState::Working,
+            directory: None,
+            worktree: None,
+            project: None,
+            project_name: None,
+            delegation: None,
+            relation: Relation::Peer,
+            lineage: Lineage(id),
+        },
+        exited: snapshot.exited,
+        failure: snapshot.error.clone(),
+        active_at: None,
+        limit: None,
+        account: None,
+        cache: None,
+        context: None,
+        request: None,
+        background: None,
+        standing: None,
+    };
+    let attention = SessionFilter {
+        provider: None,
+        attention: true,
+    };
+    assert!(!member_needs_attention(&member));
+    assert!(!attention.matches(&member));
+
+    // Contrast: an actual chat error still places the session under --attention.
+    member.failure = Some("Provider request failed".into());
+    assert!(member_needs_attention(&member));
+    assert!(attention.matches(&member));
 }

@@ -832,19 +832,16 @@ IFS= read -r finish < finish
         },
     };
     let (spec, adapter) = chat::protocol::create(&source.launch).unwrap();
-    let prepared = adapter
-        .provider_metadata()
-        .prepared_claude_identity()
-        .unwrap();
+    let prepared = chat::protocol::Prepared::of(&source.launch, adapter.as_ref()).unwrap();
     let weak = Arc::downgrade(&host);
     let owner = Arc::new(std::sync::OnceLock::new());
     let callback_owner = owner.clone();
     let handle = Handle::start_remote_owned(
         spec,
         source.clone(),
-        Some(prepared),
+        prepared,
         BTreeMap::new(),
-        None,
+        Vec::new(),
         move |update| {
             if let Some(instance) = callback_owner.get() {
                 changed_owned(&weak, id, *instance, update);
@@ -4262,7 +4259,8 @@ fn legacy_codex_upgrade_publishes_issued_arguments_and_hydrates_the_exact_thread
                         ]}],"nextCursor":null}})
                 }
                 // The adapter reads Codex's effective configuration for where it compacts.
-                "config/read" => serde_json::json!({"config":{}}),
+                "config/read" => serde_json::json!({"config":{},"layers":[]}),
+                "thread/goal/get" => serde_json::json!({"goal":null}),
                 "model/list"
                 | "skills/list"
                 | "thread/list"

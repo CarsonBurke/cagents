@@ -54,6 +54,43 @@ struct Ran<'a> {
     project: Option<&'a str>,
 }
 
+/// Why a worktree whose pull request merged was not placed in `Landed`
+/// and stays instead of being cleared.
+fn merged_stay_reason(item: &Item, shell: Option<&Path>, path: &Path) -> String {
+    let mut reasons = Vec::new();
+    if item
+        .pull_request
+        .as_ref()
+        .is_some_and(|pull_request| !pull_request.contains_local_head)
+    {
+        reasons.push("it has commits beyond its merged pull request".to_owned());
+    }
+    match &item.dirty {
+        Some(dirty) if dirty.paths > 0 => {
+            reasons.push("it has uncommitted changes".to_owned());
+        }
+        None => {
+            reasons.push(match &item.error {
+                Some(error) => format!(
+                    "its changes could not be read: {}",
+                    super::super::format::home_shortened(error)
+                ),
+                None => "its changes could not be read".to_owned(),
+            });
+        }
+        Some(_) => {}
+    }
+    if !item.sessions.is_empty() {
+        reasons.push("a terminal or chat is open there".to_owned());
+    } else if shell.is_some_and(|directory| directory.starts_with(path)) {
+        reasons.push("this shell is inside it".to_owned());
+    }
+    if reasons.is_empty() {
+        return format!("its card is in {}", item.column.label());
+    }
+    reasons.join("; ")
+}
+
 /// The landed worktrees among `items` that the daemon is asked about, the
 /// rest of the landed ones with why they stay. `shell` is this command's own
 /// working directory, which would refuse the removal of a worktree it is in.
@@ -64,10 +101,25 @@ fn candidates(items: Vec<Item>, shell: Option<&Path>) -> (Vec<(Item, String)>, V
         let Some(worktree) = &item.worktree else {
             continue;
         };
-        if item.column != Column::Landed || worktree.primary {
+        if worktree.primary {
             continue;
         }
         let path = &worktree.path;
+        if item.column != Column::Landed {
+            let merged = !item.pinned
+                && item
+                    .pull_request
+                    .as_ref()
+                    .is_some_and(|pull_request| pull_request.state == PullRequestState::Merged);
+            if merged {
+                kept.push(Kept {
+                    item: item.label(),
+                    path: path.clone(),
+                    reason: merged_stay_reason(&item, shell, path),
+                });
+            }
+            continue;
+        }
         let reason = if !item.sessions.is_empty() {
             "a terminal or chat is open there"
         } else if shell.is_some_and(|directory| directory.starts_with(path)) {
@@ -153,6 +205,20 @@ fn clear(
     cleared
 }
 
+/// Fetches the project's remotes first when `fetch` is asked, then reads the
+/// Work board (asking for a fresh scan and forge poll after fetching).
+fn prepare_board<D>(
+    daemon: &mut D,
+    fetch: bool,
+    fetch_remotes: impl FnOnce(&mut D) -> Result<(), AppError>,
+    read_board: impl FnOnce(&mut D, bool) -> Result<Board, AppError>,
+) -> Result<Board, AppError> {
+    if fetch {
+        fetch_remotes(daemon)?;
+    }
+    read_board(daemon, fetch)
+}
+
 pub(super) fn remove(
     arguments: RemoveArgs,
     context: &ServiceRequestContext,
@@ -171,15 +237,28 @@ pub(super) fn remove(
         }
         scope => scope,
     };
-    let request = Request::Board {
-        scope: scope.clone(),
-        fresh: false,
-    };
-    let Response::Board(board) = daemon.send(request, BOARD_TIMEOUT)? else {
-        return Err(AppError::new("work", "Unexpected Work board response"));
-    };
     // Progress is for a person waiting; with --json, only errors are said.
     let progress = super::super::human_output();
+    let board = prepare_board(
+        &mut daemon,
+        arguments.fetch,
+        |daemon| daemon.fetch_work(&scope, progress),
+        |daemon, fresh| {
+            let request = Request::Board {
+                scope: scope.clone(),
+                fresh,
+            };
+            let timeout = if fresh {
+                FRESH_BOARD_TIMEOUT
+            } else {
+                BOARD_TIMEOUT
+            };
+            let Response::Board(board) = daemon.send(request, timeout)? else {
+                return Err(AppError::new("work", "Unexpected Work board response"));
+            };
+            Ok(board)
+        },
+    )?;
     let sorted = sort(
         board.items,
         local_directory().as_deref(),
@@ -246,6 +325,29 @@ pub(super) fn remove(
 }
 
 impl Daemon {
+    fn fetch_work(&mut self, scope: &Scope, progress: bool) -> Result<(), AppError> {
+        if !self
+            .client
+            .supports(cagents::terminal_ipc::capabilities::Capability::WorkFetch)
+        {
+            return Err(AppError::new(
+                "unsupported",
+                older_service("The running background service is older than this command."),
+            ));
+        }
+        if progress {
+            eprintln!("Fetching remotes...");
+        }
+        match self.client.work_fetch(scope.clone(), PLAN_TIMEOUT) {
+            Ok(Some(())) => Ok(()),
+            Ok(None) => Err(AppError::new(
+                "unsupported",
+                older_service("The running background service is older than this command."),
+            )),
+            Err(error) => Err(protocol_error(error)),
+        }
+    }
+
     fn plan_clearing(
         &mut self,
         scope: &Scope,

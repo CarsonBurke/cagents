@@ -1,6 +1,8 @@
 //! Named requests are decoded and authorized one operation at a time.
 
 use super::*;
+use crate::daemon::holder_registry::Kind;
+use crate::terminal::typing::Typing;
 use crate::terminal_ipc::named::{
     AccountCheck, AccountCheckReply, AccountChecked, AccountModels, AccountReport,
     AccountReportReply, AccountsHistory, AgentSchedule, AgentSettings, AgentStanding,
@@ -20,10 +22,11 @@ use crate::terminal_ipc::named::{
     RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
     ResolveExistingChat, RoutingUsage, SearchFiles, SendOnce, SessionListing, SessionListingV2,
     ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached,
-    StartAttachedReply, StewardQueue, StewardQueueReply, TerminalHookActivity,
-    UpdateInterruptionImpact, UsageReport, UsageReportReply, WatchFiles, WorkHolders,
-    WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
-    WorkspaceSequenceReply, WorktreeCreation,
+    StartAttachedReply, StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply,
+    TerminalHookActivity, UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport,
+    UsageReportReply, WatchFiles, WorkFetch, WorkHolders, WorkHoldersReply, WorkSentBack,
+    WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply,
+    WorktreeCreation,
 };
 
 mod accounts;
@@ -34,6 +37,7 @@ mod chats;
 mod device;
 mod project_trust;
 mod terminals;
+mod update;
 mod usage;
 mod work;
 mod workspace;
@@ -71,22 +75,6 @@ pub(super) fn serve(
         let _ = push_error(delivery, host, frame.request_id, error);
         return false;
     }
-    if frame.version != PROTOCOL_VERSION {
-        let _ = push_error(
-            delivery,
-            host,
-            frame.request_id,
-            ProtocolError::new(
-                ProtocolErrorCode::UnsupportedVersion,
-                format!(
-                    "protocol version {} is unsupported; expected {PROTOCOL_VERSION}",
-                    frame.version
-                ),
-                false,
-            ),
-        );
-        return false;
-    }
     let capability = frame.capability().filter(|&name| negotiated.contains(name));
     if host.peers().relays(client_id) && !relays(&frame, capability) {
         return push_error(
@@ -100,6 +88,12 @@ pub(super) fn serve(
             ),
         )
         .is_ok();
+    }
+    let taking_up = host.lifecycle().taking_up();
+    if !taking_up.has_everything()
+        && let Err(error) = taking_up.wait_for(host, needs(&frame, capability))
+    {
+        return push_error(delivery, host, frame.request_id, error).is_ok();
     }
     let replay =
         (capability == Some(AttachCheckedTerminal::CAPABILITY)).then(|| delivery.replay_hold());
@@ -115,6 +109,7 @@ pub(super) fn serve(
     } else {
         None
     };
+    let peer_request = super::super::device_trust::begin_request(host, client_id, delivery);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         dispatch(
             host,
@@ -133,7 +128,7 @@ pub(super) fn serve(
             false,
         ))
     });
-    match result {
+    let keep_open = match result {
         Ok((reply, extras)) => {
             #[cfg(feature = "development")]
             if capability == Some(AutomationOpenPane::CAPABILITY) {
@@ -142,7 +137,7 @@ pub(super) fn serve(
                 reply_fixture::delay_open_pane_reply(|| host.client_standing().peer_pid(client_id));
             }
             let reply = super::super::delivery::Outbound::named(reply);
-            if let Some(replay) = replay {
+            if let Some(replay) = &replay {
                 replay.push(reply).is_ok()
                     && extras.into_iter().all(|message| {
                         replay
@@ -160,7 +155,10 @@ pub(super) fn serve(
             }
         }
         Err(error) => push_error(delivery, host, frame.request_id, error).is_ok(),
-    }
+    };
+    drop(replay);
+    let lapsed = peer_request.is_some_and(super::super::device_trust::InFlightRequest::finish);
+    keep_open && !lapsed
 }
 
 /// Whether a connection that relays a linked computer's mail may ask this: it
@@ -259,6 +257,8 @@ fn dispatch(
         Some(WorkHolders::CAPABILITY) => work::holders(host, client_id, frame, proof),
         Some(WorkSentBack::CAPABILITY) => work::sent_back(host, client_id, frame, proof),
         Some(MergePullRequest::CAPABILITY) => work::merge(host, client_id, frame, proof),
+        Some(StartUpdate::CAPABILITY) => update::start(host, client_id, stream, frame, proof),
+        Some(UpdateStatus::CAPABILITY) => update::status(host, client_id, stream, frame, proof),
         Some(WorkShow::CAPABILITY) => work::show(host, client_id, frame, proof),
         Some(TerminalHookActivity::CAPABILITY) => {
             agents::hook_activity(host, client_id, frame, proof)
@@ -288,6 +288,7 @@ fn dispatch(
         Some(AttachCheckedTerminal::CAPABILITY) => {
             terminals::attach_checked(host, client_id, stream, frame, proof)
         }
+        Some(Typing::CAPABILITY) => terminals::typing(host, client_id, stream, frame, proof),
         Some(ReopenObservedProject::CAPABILITY) => {
             workspace::reopen_project(host, client_id, stream, frame, proof)
         }
@@ -322,6 +323,7 @@ fn dispatch(
         Some(crate::work::PlanClearing::CAPABILITY) => {
             worktrees::plan_clearing(host, client_id, frame, proof)
         }
+        Some(WorkFetch::CAPABILITY) => worktrees::fetch(host, client_id, frame, proof),
         Some(device_service::file_upload::TerminalFilePart::CAPABILITY) => {
             device::receive_terminal_file(host, client_id, frame, proof)
         }
@@ -347,6 +349,9 @@ fn dispatch(
         }
         Some(crate::device_service::project_trust::Request::CAPABILITY) => {
             project_trust::answer(host, client_id, frame, proof)
+        }
+        Some(crate::device_service::project_trust::v1::Request::CAPABILITY) => {
+            project_trust::answer_v1(host, client_id, frame, proof)
         }
         Some(PhoneWatching::CAPABILITY) => device::phone_watching(host, client_id, frame, proof),
         Some(PresentNotices::CAPABILITY) => {
@@ -384,12 +389,14 @@ fn dispatch(
 }
 
 /// A peer on [`AutomationWithVisibility`] predates automations an event
-/// starts and reads every definition as a schedule. It is refused anything
-/// about one, before it changes it, rather than sent a definition it can't
-/// read; [`AutomationJson`] carries them to newer peers.
-fn refuse_event_automation_to_older_peer(
+/// starts and reads every definition as a schedule, and one on
+/// [`AutomationJson`] may predate one of the events. It is refused anything
+/// about an automation it doesn't know the start of, before it changes it,
+/// rather than sent a definition it can't read.
+fn refuse_unknown_automation(
     host: &SharedHost,
     operation: &crate::automations::Request,
+    known: impl FnOnce(&crate::automations::When) -> bool,
 ) -> Result<(), ProtocolError> {
     use crate::automations::Request;
     let (Request::Show { id } | Request::Edit { id, .. } | Request::SetEnabled { id, .. }) =
@@ -400,12 +407,12 @@ fn refuse_event_automation_to_older_peer(
     let registry = super::super::agent_execution::registry(host)
         .map_err(|error| ProtocolError::new(ProtocolErrorCode::Internal, error, true))?;
     // A missing automation is the request's own refusal to give.
-    let event = registry
+    let unknown = registry
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .automation(*id)
-        .is_ok_and(|automation| automation.definition.when.is_event());
-    if event {
+        .is_ok_and(|automation| !known(&automation.definition.when));
+    if unknown {
         return Err(needs_newer_peer());
     }
     Ok(())
@@ -584,6 +591,21 @@ fn reopen_observed_project(
     )?;
     crate::daemon::wake();
     Ok(receipt)
+}
+
+/// What has to be there before `frame` can be answered, as for a baseline
+/// request.
+fn needs(frame: &NamedEnvelope, capability: Option<Capability>) -> Needs {
+    match capability {
+        Some(AttachCheckedTerminal::CAPABILITY) => payload::<AttachCheckedTerminal>(frame)
+            .map_or(Needs::Nothing, |attach| {
+                Needs::Session(Kind::Terminal, attach.terminal_id)
+            }),
+        Some(Typing::CAPABILITY) => payload::<Typing>(frame).map_or(Needs::Nothing, |typing| {
+            Needs::Session(Kind::Terminal, typing.terminal)
+        }),
+        _ => Needs::Everything,
+    }
 }
 
 fn payload<R: Operation>(frame: &NamedEnvelope) -> Result<R, ProtocolError> {
@@ -867,4 +889,33 @@ fn answer_pending(
         answer.answers.into_iter().map(Into::into).collect(),
         answer.expires_at_ms,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typing_waits_only_for_its_own_terminal() {
+        let terminal = TerminalId::new();
+        let typing = Typing {
+            terminal,
+            writer: uuid::Uuid::new_v4(),
+            first: 1,
+            input: None,
+        };
+        let proof = HostSessionProof {
+            host_session_id: crate::model::HostSessionId::new("session"),
+            boot_id: crate::model::BootId::new("boot"),
+            host_incarnation: crate::model::HostIncarnation::new("incarnation"),
+        };
+        let capability = Typing::CAPABILITY;
+        let frame = NamedEnvelope::new(PROTOCOL_VERSION, 1, proof, capability, typing).unwrap();
+        assert_eq!(
+            needs(&frame, Some(capability)),
+            Needs::Session(Kind::Terminal, terminal)
+        );
+        // One that wasn't agreed on is answered like any that isn't known.
+        assert_eq!(needs(&frame, None), Needs::Everything);
+    }
 }

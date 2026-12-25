@@ -39,6 +39,9 @@ fn source_label(source: &str) -> &str {
     }
 }
 
+/// Ends the turn that a mode chosen meanwhile waits for.
+pub(super) const STOP_TURN_CONTROL: &str = "chat-permission-stop";
+
 pub(super) fn retry_draft(denial: &chat::PermissionDenial) -> Option<String> {
     let input = denial.tool_input.as_ref()?;
     Some(chat::quotation::retry(&denial.tool_name, input))
@@ -113,15 +116,17 @@ impl Runtime {
                 }
                 controls.push(denial_control_id(card, &denial.tool_use_id, false));
             }
-            if !self.permission_change_waits_for_turn() {
-                controls.extend(
-                    self.snapshot
-                        .capabilities
-                        .permission_modes
-                        .iter()
-                        .map(|mode| mode_control_id(card, mode)),
-                );
+            if self.permission_mode_from_next_turn().is_some() && !self.commands.stopping() {
+                controls.push(card_control_id(card, STOP_TURN_CONTROL));
             }
+            controls.extend(
+                self.snapshot
+                    .capabilities
+                    .permission_modes
+                    .iter()
+                    .filter(|mode| self.permission_mode_refusal(mode).is_none())
+                    .map(|mode| mode_control_id(card, mode)),
+            );
         }
         controls
     }
@@ -404,34 +409,63 @@ impl Runtime {
                         .into(),
                 );
             }
-            let waits_for_turn = self.permission_change_waits_for_turn();
-            if waits_for_turn {
+            let provider = self.session.launch.provider;
+            let next = self.permission_mode_from_next_turn();
+            if let Some(next) = next {
+                // A draft puts Send in the place of the composer's Stop.
+                let stop = crate::ui_controls::button::quiet("Stop this turn")
+                    .id(card_control_id(target.card, STOP_TURN_CONTROL))
+                    .on_press_maybe(
+                        (enabled && !self.commands.stopping())
+                            .then(|| action(Action::Interrupt(target))),
+                    );
                 content.push(
                     widget::container(
-                        design::caption(self.permission_change_turn_refusal()).width(Length::Fill),
+                        widget::row::with_children(vec![
+                            design::caption(chat::permission_mode::from_the_next_turn(
+                                provider,
+                                snapshot.permission_mode.as_deref(),
+                                next,
+                            ))
+                            .width(Length::Fill)
+                            .into(),
+                            stop.into(),
+                        ])
+                        .spacing(space::S)
+                        .align_y(Alignment::Center),
                     )
                     .padding([0.0, design::POPOVER_ROW_INSET_X])
                     .into(),
                 );
             }
+            let limits = self
+                .turn_under_way()
+                .then(|| chat::permission_mode::turn_limits(provider, snapshot))
+                .flatten();
+            if let Some(limits) = limits {
+                content.push(
+                    widget::container(design::caption(limits).width(Length::Fill))
+                        .padding([0.0, design::POPOVER_ROW_INSET_X])
+                        .into(),
+                );
+            }
             let chosen = self.chosen_permission_mode();
             let modes = snapshot.capabilities.permission_modes.iter().map(|mode| {
                 let current = chosen == Some(mode.as_str());
-                crate::ui_controls::option_row(chat::permission_mode::label(
-                    self.session.launch.provider,
-                    mode,
-                ))
-                .description(chat::permission_mode::description(
-                    self.session.launch.provider,
-                    mode,
-                ))
-                .id(mode_control_id(target.card, mode))
-                .selected(current)
-                .on_press_maybe(
-                    (enabled && !waits_for_turn)
-                        .then(|| action(Action::PermissionMode(target, mode.clone()))),
-                )
-                .into()
+                let ends = next.is_some() && snapshot.permission_mode.as_ref() == Some(mode);
+                crate::ui_controls::option_row(chat::permission_mode::label(provider, mode))
+                    .description(if ends {
+                        chat::permission_mode::UNTIL_TURN_ENDS
+                    } else {
+                        chat::permission_mode::description(provider, mode)
+                    })
+                    .id(mode_control_id(target.card, mode))
+                    .selected(current)
+                    .on_press_maybe(
+                        (enabled && self.permission_mode_refusal(mode).is_none())
+                            .then(|| action(Action::PermissionMode(target, mode.clone()))),
+                    )
+                    .into()
             });
             content.push(crate::ui_controls::pointer_moves_focus(
                 widget::column::with_children(modes.collect::<Vec<_>>())
@@ -712,6 +746,11 @@ impl Cagents {
     }
 }
 
+/// Tall enough for all six Claude Code permission modes, page tabs, and the
+/// stacked default footer to sit visible without slicing the footer button,
+/// while still bounding long rule or denial lists cleanly.
+const PERMISSIONS_POPOVER_MAX_HEIGHT: f32 = 500.0;
+
 fn permissions_surface(
     content: Vec<Element<'_, Message>>,
     width: f32,
@@ -720,7 +759,7 @@ fn permissions_surface(
     widget::container(crate::ui_controls::popover_scroll(
         widget::column::with_children(content).spacing(design::POPOVER_SECTION_GAP),
         card_control_id(card, "chat-permissions-scroll"),
-        440.0,
+        PERMISSIONS_POPOVER_MAX_HEIGHT,
         space::XXS,
     ))
     .width(crate::ui_controls::scrolling_width(
@@ -846,6 +885,45 @@ mod tests {
         assert_eq!(
             notice(&snapshot).as_deref(),
             Some("Linear: get issue blocked")
+        );
+    }
+
+    /// All six Claude Code permission modes, the mode/rules/auto-context tabs,
+    /// and the stacked default footer fit inside [`PERMISSIONS_POPOVER_MAX_HEIGHT`]
+    /// without slicing the Make default button at the bottom of the popover.
+    #[test]
+    fn claude_permission_modes_and_default_footer_fit_without_clipping() {
+        use super::super::make_default::{DefaultFooter, DefaultPart, Press};
+        use super::super::test_support::laid_out;
+
+        let (mut runtime, _handle) = view::tests::furnished_runtime();
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.capabilities.permission_modes = vec![
+            "default".into(),
+            "acceptEdits".into(),
+            "auto".into(),
+            "plan".into(),
+            "dontAsk".into(),
+            "bypassPermissions".into(),
+        ];
+        snapshot.permissions = Some(chat::PermissionSettings {
+            rules: Vec::new(),
+            environment: Vec::new(),
+        });
+        let footer = DefaultFooter {
+            part: DefaultPart::PermissionMode,
+            text: "New Claude Code chats start with what you used last.".into(),
+            warns: false,
+            press: Some(Press::Make),
+        };
+        let renderer = crate::app::tests::headless_renderer();
+        let mut element = runtime.permissions_view(true, 520.0, None, Some(footer));
+        let (_tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 900.0));
+        // Outer container -> max_height container -> overflow_fade_y -> scrollable -> inner content.
+        let viewport_height = node.bounds().height;
+        assert!(
+            viewport_height < PERMISSIONS_POPOVER_MAX_HEIGHT,
+            "all six Claude modes and stacked default footer should fit without scrolling: height={viewport_height}"
         );
     }
 }

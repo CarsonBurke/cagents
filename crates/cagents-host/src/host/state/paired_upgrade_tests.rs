@@ -213,7 +213,8 @@ impl Peer {
                                     {"type":"agentMessage","id":"old-answer","text":"existing paired answer","phase":"final_answer"}]}],"nextCursor":null}})
                         }
                         // The adapter reads Codex's effective configuration for where it compacts.
-                        "config/read" => serde_json::json!({"config":{}}),
+                        "config/read" => serde_json::json!({"config":{},"layers":[]}),
+                        "thread/goal/get" => serde_json::json!({"goal":null}),
                         "model/list" | "skills/list" | "thread/list" | "thread/queue/list" | "thread/backgroundTerminals/list" => serde_json::json!({"data":[],"nextCursor":null}),
                         _ => panic!("unrequested provider work: {method}"),
                     };
@@ -860,6 +861,97 @@ fn legacy_paired_exact_recipe_survives_checkpoint_restore_and_strict_client_iden
         return;
     }
     run_pair("exact");
+}
+
+/// The view of an agent that a later version marked can't start here. Its chat
+/// has no provider of ours to start, and nothing else waits for either.
+#[test]
+fn a_paired_view_that_needs_a_newer_version_leaves_the_update_to_the_others() {
+    if isolated() {
+        return;
+    }
+    let PairedSource {
+        cwd,
+        peer,
+        host: original,
+        id,
+        saved,
+        ..
+    } = paired_source("exact");
+    let store_path = cwd.join("checkpoint");
+    let capability = original
+        .lock()
+        .unwrap()
+        .shutdown_preflight(Instant::now())
+        .unwrap()
+        .capability;
+    prepare_upgrade_with_policy(&original, capability, false, None, || {
+        Store::open(&store_path)
+    })
+    .unwrap();
+    finish_upgrade(&original).unwrap();
+
+    let mut registry =
+        crate::host::model::Registry::at(&cwd.join("replacement-model.sqlite3")).unwrap();
+    mark_for_newer(&mut registry, &cwd, saved);
+    let replacement = host("replacement");
+    replacement.lock().unwrap().install_model(registry);
+    let proc_root = cwd.join("empty-proc");
+    fs::create_dir(&proc_root).unwrap();
+    restore_upgrade_from(
+        &replacement,
+        Store::open(&store_path).unwrap(),
+        &proc_root,
+        None,
+    )
+    .unwrap();
+    let state = replacement.lock().unwrap();
+    assert!(!state.terminals.contains_key(&id));
+    assert!(state.chats.contains_key(&id));
+    drop(state);
+    crate::host::finish_chat_shutdown(&replacement).unwrap();
+    peer.finish();
+}
+
+/// Has an agent in `session` that a later version marked.
+fn mark_for_newer(registry: &mut crate::host::model::Registry, project: &Path, session: Session) {
+    use crate::agent_execution::{
+        Destination, HostedSession, Origin, Spec, Submit, Surface, Target,
+    };
+    registry
+        .apply(&crate::workspace_model::ModelEdit::OpenProject {
+            repository: project.into(),
+            name: "Fixture".into(),
+            kind: crate::model::ProjectKind::Folder,
+        })
+        .unwrap();
+    let submit = Submit {
+        name: None,
+        destination: Destination::New(Spec {
+            provider: Provider::Codex,
+            account: None,
+            target: Target {
+                repository: project.into(),
+                directory: project.into(),
+                placement: None,
+            },
+            surface: Surface::Chat,
+            model: None,
+            permission_mode: None,
+            reasoning_effort: None,
+        }),
+        prompt: "List the files here".into(),
+        idempotency_key: "marked".into(),
+    };
+    let agent = registry
+        .submit_agent(&Origin::User, &submit, 1)
+        .unwrap()
+        .agent
+        .id;
+    registry
+        .bind_agent(agent, None, HostedSession::Chat(session))
+        .unwrap();
+    registry.hold_for_newer(&agent.to_string());
 }
 
 /// A view started without approvals, by hand or by an older daemon, would set

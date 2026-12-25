@@ -3,7 +3,7 @@
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
-use super::{ExecutionError, Registry, automations::HELD};
+use super::{ExecutionError, Registry, automations::HELD, records::readable};
 use crate::{
     agent_execution::{Agent, HostedSession, Origin, Run, State},
     automations::{Firing, FiringState, LifecycleCause, SUBAGENTS_AT_WORK, Trigger},
@@ -368,12 +368,12 @@ fn read_pending(db: &Connection, limit: usize) -> Result<Vec<PendingAutomationAt
         .prepare(&format!(
             "SELECT a.run, a.revision, a.event,
                  (SELECT record FROM automation_firings WHERE run_id=a.run)
-             FROM {} ORDER BY a.ordinal LIMIT ?1",
+             FROM {} ORDER BY a.ordinal",
             ready()
         ))
         .map_err(|error| error.to_string())?;
     let rows = query
-        .query_map([limit.clamp(1, MAX_PAGE)], |row| {
+        .query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -382,53 +382,64 @@ fn read_pending(db: &Connection, limit: usize) -> Result<Vec<PendingAutomationAt
             ))
         })
         .map_err(|error| error.to_string())?;
-    rows.map(|row| {
-        let (run, revision, event, firing) = row.map_err(|error| error.to_string())?;
-        let run = run
-            .parse::<RunId>()
-            .map_err(|_| "Stored automation attention identity is invalid")?;
-        let revision = revision
-            .parse::<u64>()
-            .map_err(|_| "Stored automation attention revision is invalid")?;
-        let mut event: Event = decode(&event)?;
-        event.validate()?;
-        let key = if event.evidence.kind == Kind::Waiting {
-            format!("{run}:waiting:{revision}")
-        } else {
-            run.to_string()
-        };
-        if event.target != Target::AgentRun(run)
-            || event.content.is_some()
-            || event.destination.is_some()
-            || event.evidence.key != key
-            || !matches!(
-                event.evidence.kind,
-                Kind::Waiting
-                    | Kind::Succeeded
-                    | Kind::Failed
-                    | Kind::Interrupted
-                    | Kind::Cancelled
-            )
-        {
-            return Err("Stored automation attention is not an exact run edge".into());
+    // One that can't be read keeps its row and takes no place in the page.
+    rows.filter_map(|row| match row {
+        Ok((run, revision, event, firing)) => {
+            let edge = read_edge(db, &run, &revision, &event, firing);
+            readable("automation_run_attention", &run, edge).map(Ok)
         }
-        // Only the journal knows whether it may keep this, so it is never
-        // stored here. An alert without a name still opens its run.
-        event.content = firing
-            .and_then(|firing| decode::<Firing>(&firing).ok())
-            .and_then(|firing| {
-                let mut content = name_run(&firing)?;
-                if let Some(paused) = pause_of(db, &firing, event.evidence.kind) {
-                    content.preview = presentation::plain_preview(&paused);
-                }
-                Some(content)
-            });
-        Ok(PendingAutomationAttention {
-            receipt: AutomationAttentionReceipt { run, revision },
-            event,
-        })
+        Err(error) => Some(Err(error.to_string())),
     })
+    .take(limit.clamp(1, MAX_PAGE))
     .collect()
+}
+
+fn read_edge(
+    db: &Connection,
+    run: &str,
+    revision: &str,
+    event: &str,
+    firing: Option<String>,
+) -> Result<PendingAutomationAttention, String> {
+    let run = run
+        .parse::<RunId>()
+        .map_err(|_| "Stored automation attention identity is invalid")?;
+    let revision = revision
+        .parse::<u64>()
+        .map_err(|_| "Stored automation attention revision is invalid")?;
+    let mut event: Event = decode(event)?;
+    event.validate()?;
+    let key = if event.evidence.kind == Kind::Waiting {
+        format!("{run}:waiting:{revision}")
+    } else {
+        run.to_string()
+    };
+    if event.target != Target::AgentRun(run)
+        || event.content.is_some()
+        || event.destination.is_some()
+        || event.evidence.key != key
+        || !matches!(
+            event.evidence.kind,
+            Kind::Waiting | Kind::Succeeded | Kind::Failed | Kind::Interrupted | Kind::Cancelled
+        )
+    {
+        return Err("Stored automation attention is not an exact run edge".into());
+    }
+    // Only the journal knows whether it may keep this, so it is never
+    // stored here. An alert without a name still opens its run.
+    event.content = firing
+        .and_then(|firing| decode::<Firing>(&firing).ok())
+        .and_then(|firing| {
+            let mut content = name_run(&firing)?;
+            if let Some(paused) = pause_of(db, &firing, event.evidence.kind) {
+                content.preview = presentation::plain_preview(&paused);
+            }
+            Some(content)
+        });
+    Ok(PendingAutomationAttention {
+        receipt: AutomationAttentionReceipt { run, revision },
+        event,
+    })
 }
 
 /// Which automation a run is of, and what it was started for where one

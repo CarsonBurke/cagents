@@ -83,6 +83,20 @@ pub fn prune_saved_transcripts<G>(
     transcripts.and_then(|status| outcomes.map(|()| status))
 }
 
+/// Has this test binary keep what it saves beside a conversation where the
+/// product does, and so where a helper it starts does. For a test that runs
+/// alone in its process, with a data directory of its own.
+#[cfg(any(test, feature = "test-support"))]
+pub fn save_facts_in_this_test() {
+    saved::IN_THIS_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a server that answered a request with `error` answers it the same
+/// however often it is asked. Any other error can hold only for now.
+fn refuses_for_good(error: &Value) -> bool {
+    matches!(error["code"].as_i64(), Some(-32602..=-32600))
+}
+
 /// The stops updates made, which their providers record as they would the
 /// person's own.
 fn turns_stopped_by_updates() -> HashSet<String> {
@@ -889,6 +903,7 @@ pub enum ProviderMetadata {
         transcript_home: Option<AntigravityTranscriptHome>,
         startup_policy: Option<acp::antigravity::StartupPermissionPolicy>,
         login_version: Option<String>,
+        prepared: Option<acp::Prepared>,
     },
 }
 
@@ -923,6 +938,13 @@ impl ProviderMetadata {
         }
     }
 
+    fn into_prepared_acp(self) -> Option<acp::Prepared> {
+        match self {
+            Self::Antigravity { prepared, .. } => prepared,
+            _ => None,
+        }
+    }
+
     pub fn antigravity_login_version(&self) -> Option<&str> {
         match self {
             Self::Antigravity { login_version, .. } => login_version.as_deref(),
@@ -938,6 +960,73 @@ impl ProviderMetadata {
     }
 }
 
+/// A conversation's launch as its process gets it, and what its adapter
+/// decided while it was prepared. The helper that keeps the conversation
+/// makes the same adapter from this with [`create_prepared`].
+#[derive(Clone)]
+pub struct Prepared {
+    pub(crate) launch: Launch,
+    pub(crate) claude: Option<claude::PreparedIdentity>,
+    pub(crate) acp: Option<acp::Prepared>,
+}
+
+impl Prepared {
+    /// What `adapter`, made for `launch`, decided. It fails where a helper
+    /// could not make that adapter again.
+    pub fn of(launch: &Launch, adapter: &dyn Adapter) -> Result<Self, String> {
+        use crate::agent::Provider;
+        let metadata = adapter.provider_metadata();
+        let claude = metadata.prepared_claude_identity();
+        let acp = metadata.into_prepared_acp();
+        let complete = match launch.provider {
+            Provider::Claude => claude.is_some(),
+            Provider::Antigravity | Provider::Muse => acp.is_some(),
+            Provider::Omp => true,
+            Provider::Codex => false,
+        };
+        if !complete {
+            return Err(format!(
+                "{} was not prepared to run in a helper",
+                launch.provider.label()
+            ));
+        }
+        Ok(Self {
+            launch: launch.clone(),
+            claude,
+            acp,
+        })
+    }
+}
+
+/// Makes the adapter that was [`Prepared`] elsewhere, for a process started
+/// here.
+pub(crate) fn create_prepared(
+    prepared: Prepared,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
+    use crate::agent::Provider;
+    let Prepared {
+        launch,
+        claude,
+        acp,
+    } = prepared;
+    match launch.provider {
+        Provider::Claude => claude::create_prepared(
+            &launch,
+            claude.ok_or("Retained Claude actor launch lacks prepared identity")?,
+        ),
+        Provider::Antigravity | Provider::Muse => acp::create_prepared(
+            &launch,
+            acp.ok_or("Retained ACP actor launch lacks what was prepared for it")?,
+        ),
+        // Its command line says all that was decided.
+        Provider::Omp => omp::create(&launch),
+        Provider::Codex => Err(
+            "Codex uses the Unix WebSocket native holder rather than the JsonLines retained actor"
+                .into(),
+        ),
+    }
+}
+
 /// Provider-specific continuity state captured when an actor stops, exposed
 /// through the provider-neutral [`Adapter::stopped_continuity`] boundary.
 #[derive(Clone, Default)]
@@ -946,6 +1035,7 @@ pub enum StoppedContinuity {
     None,
     Claude(claude::ResumeSettings),
     Antigravity(acp::antigravity::StartupPermissionPolicy),
+    Codex(codex::ThreadPolicy),
 }
 
 impl StoppedContinuity {
@@ -959,6 +1049,13 @@ impl StoppedContinuity {
     pub fn antigravity_policy(&self) -> Option<acp::antigravity::StartupPermissionPolicy> {
         match self {
             Self::Antigravity(policy) => Some(policy.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn codex_policy(&self) -> Option<codex::ThreadPolicy> {
+        match self {
+            Self::Codex(policy) => Some(policy.clone()),
             _ => None,
         }
     }
@@ -977,6 +1074,15 @@ pub trait Adapter: Send {
         Vec::new()
     }
 
+    /// Writes out what the provider's process reads for as long as it runs,
+    /// such as Antigravity's private settings, which hold what it must ask
+    /// for, and names it in that process's `arguments`. The files last as
+    /// long as this adapter, so only the actor that keeps both calls this,
+    /// once and right before the process starts. An error refuses the start.
+    fn place_private_files(&mut self, _arguments: &mut Vec<String>) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Provider-specific launch and live-session metadata needed by the runtime
     /// or daemon (for example bootstrap identity, idle-resume policy, or pinned
     /// account metadata).
@@ -984,10 +1090,23 @@ pub trait Adapter: Send {
         ProviderMetadata::None
     }
 
+    /// Whether the provider runs the conversation, and doesn't only show what
+    /// is saved of it.
+    fn thread_loaded(&self) -> bool {
+        true
+    }
+
     /// Provider-specific continuity evidence captured when the local actor
     /// stops.
     fn stopped_continuity(&self) -> StoppedContinuity {
         StoppedContinuity::None
+    }
+
+    /// Whether the mode the provider last reported is the one the person last
+    /// chose. False while a choice waits or is unanswered: a provider that
+    /// stops then must not be started again in the mode it had before.
+    fn permission_mode_settled(&self) -> bool {
+        true
     }
 
     /// The permission mode the person last chose, where the provider hasn't
@@ -1065,6 +1184,35 @@ pub trait Adapter: Send {
     fn mode_pending(&self) -> bool {
         false
     }
+    /// The process is gone. What to show where a mode it had taken only waited
+    /// for a turn in the one before to end, or was still to follow that.
+    fn settle_mode_at_exit(&mut self) -> Vec<Event> {
+        Vec::new()
+    }
+    /// The conversation is to have `mode`, which this process is still to be
+    /// given. So nothing goes on there by itself before that. Said before the
+    /// adapter is initialized.
+    fn await_permission_mode(&mut self, _mode: &str) {}
+    /// An agent or an automation started the conversation, in `mode` where one
+    /// was named. That is no more than its starter had then. Said before the
+    /// adapter is initialized.
+    fn started_by_agent(&mut self, _mode: Option<&str>) {}
+    /// Nobody chose the mode just [awaited](Self::await_permission_mode): only
+    /// the provider's own record of the conversation names it. So nothing is
+    /// refused for want of it, unless the thread allows more than it was opened
+    /// with.
+    fn awaited_mode_is_recorded(&mut self) {}
+    /// The conversation is to have no more than the mode just
+    /// [awaited](Self::await_permission_mode). So nothing waits for it where the
+    /// thread opens with less.
+    fn awaited_mode_is_most(&mut self) {}
+    /// The conversation had `mode` under the account it leaves, and this
+    /// process isn't given it, since nobody is known to have chosen it. Said
+    /// before the adapter is initialized.
+    fn left_permission_mode(&mut self, _mode: &str) {}
+    /// The conversation's last process left this to finish, as its
+    /// [`Event::LeftToDo`] said. Also said before the adapter is initialized.
+    fn take_over(&mut self, _left: &str) {}
     /// What such a mode waits for, and what the person can do about it, where
     /// that can take long: a sentence that goes on with what it then allows.
     fn mode_wait(&self) -> Option<String> {
@@ -1164,6 +1312,11 @@ pub trait Adapter: Send {
     fn compaction_pending(&self) -> bool {
         false
     }
+    /// A queue operation or listing still awaits the provider's reply, so the
+    /// conversation's queue state is not yet settled for readiness checks.
+    fn queue_pending(&self) -> bool {
+        false
+    }
     /// The provider has yet to answer a stop that can still reach a turn it
     /// began by itself. What is sent meanwhile could join that turn and end
     /// with it, so it waits.
@@ -1190,6 +1343,12 @@ pub trait Adapter: Send {
     /// counts it delivered. Providers that hold a steer in the person's queue
     /// until they admit it keep the courier waiting for the turn to end.
     fn courier_steers(&self) -> bool {
+        false
+    }
+    /// Whether the provider takes the courier's messages into its running
+    /// turns at all, whatever stands in the way at this moment. While it
+    /// does, a message waits for the turn instead of for its end.
+    fn takes_courier_steers(&self) -> bool {
         false
     }
     /// Starts a turn with the courier's `command`, a [`Command::Prompt`]

@@ -35,6 +35,40 @@ fn an_application_pages_tab_menu_offers_only_what_applies_to_it() {
     }
 }
 
+/// What the palette offers of the tab menu does what the menu does (#1110).
+#[test]
+fn the_palette_sends_what_the_tab_menu_sends() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    crate::app::chat_ui::tests::draft_chat(&mut app);
+    let chat = crate::app::chat_ui::tests::draft_chat(&mut app);
+    crate::app::chat_ui::tests::set_forkable(&mut app, chat, false);
+    assert_eq!(app.workspace.focused(), Some(chat));
+
+    let offered = app.palette_entries();
+    let menu = app.pane_menu_entries(chat);
+    // A chat's action is written without what it holds.
+    let written = |message: &Message| match message {
+        Message::ChatUi(chat_ui::Action::BranchPicker(target, open)) => {
+            format!("BranchPicker({target:?}, {open})")
+        }
+        message => format!("{message:?}"),
+    };
+    for wanted in ["Copy path", "Close other panes", "Fork chat…"] {
+        let in_palette = offered
+            .iter()
+            .find(|(label, ..)| label.as_str() == wanted)
+            .map(|(_, _, message)| written(message));
+        let in_menu = menu.iter().find_map(|entry| match entry {
+            widget::menu::Item::Button(label, _, action) if label.as_str() == wanted => {
+                Some(written(&widget::menu::Action::message(action)))
+            }
+            _ => None,
+        });
+        assert!(in_menu.is_some(), "the menu has {wanted}");
+        assert_eq!(in_palette, in_menu, "{wanted}");
+    }
+}
+
 /// A close that starts under a rename would have its message dropped, so the
 /// pane stays queued until the rename ends.
 #[test]
@@ -3375,10 +3409,39 @@ fn a_tabs_description_repeats_nothing_its_name_says() {
             crate::agent::ActivityState::Question,
         ),
     );
-    let marked = app.tab_attention(card).description();
+    let marked = app.tab_attention(card).pane_description();
     let (name, description) = tab(&app, card);
     assert!(name.ends_with(&marked), "{name}");
     assert_eq!(description, "");
+
+    app.sidebar_state.clear_agent_activity(card);
+    app.sidebar_state
+        .restore_unread_updates(std::collections::BTreeMap::from([(card, None)]));
+    let (name, description) = tab(&app, card);
+    assert!(name.ends_with(", Unread"), "{name}");
+    assert!(!name.contains("1 unread chat"), "{name}");
+    assert_eq!(description, "");
+}
+
+/// An `alert` while the page loads leaves it loading until it is answered.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_shrunk_tab_marks_what_a_loading_page_asks_rather_than_its_loading() {
+    let (mut app, card) = super::super::tests::app_showing_a_page();
+    let Some(CardRuntime::Browser(browser)) = app.cards.get_mut(&card) else {
+        panic!("the pane has a browser");
+    };
+    browser.load_state = Some("interactive".into());
+    let mark = |app: &Cagents, compact| {
+        let status = app.tab_status(card, "Starting");
+        super::status_mark(status.as_ref(), app.tab_attention(card), compact)
+    };
+    assert_eq!(mark(&app, true), Some(super::TabMark::Spinner));
+    app.sidebar_state
+        .set_page_dialogs(std::collections::BTreeSet::from([card]));
+    assert_eq!(mark(&app, true), None);
+    // A wider one shows both.
+    assert_eq!(mark(&app, false), Some(super::TabMark::Spinner));
 }
 
 /// A chat's tab says that it is out of usage only where neither its
@@ -3587,6 +3650,144 @@ fn new_tab_menu_names_rows_and_disables_unavailable_editor() {
             true,
             Some("Open a channel in the project you want to browse".to_owned()),
         )
+    );
+}
+
+/// Hovering the Editor row in the new-tab menu opens its tooltip with its
+/// shortcut even while disabled, naming why it waits underneath until a
+/// project checkout is available.
+#[test]
+fn new_tab_menu_editor_tooltip_keeps_shortcut_and_unavailable_reason() {
+    use crate::interaction::{RichTip, TipBody, tip_host};
+    use crate::model::{ProjectId, WorktreeId};
+    use crate::sidebar::{SidebarProject, SidebarWorktree};
+    use cosmic::iced::advanced::{
+        Layout, Shell, clipboard, layout,
+        widget::{Operation, Tree, operation::Focusable},
+    };
+    use cosmic::iced::{Event, Rectangle, Size, mouse, window};
+
+    fn editor_tooltip(app: &Cagents) -> Option<TipBody<'static>> {
+        struct EditorBounds(Option<Rectangle>);
+        impl Operation for EditorBounds {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn focusable(
+                &mut self,
+                id: Option<&widget::Id>,
+                bounds: Rectangle,
+                _: &mut dyn Focusable,
+            ) {
+                if id == Some(&widget::Id::new("chrome.new-tab.editor")) {
+                    self.0 = Some(bounds);
+                }
+            }
+        }
+
+        let renderer = super::super::tests::headless_renderer();
+        let viewport = Rectangle::with_size(Size::new(design::COMMAND_POPOVER_WIDTH, 400.0));
+        let mut element = tip_host(app.new_tab_menu().map(|_| None), true, Some);
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let mut bounds = EditorBounds(None);
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut bounds);
+        let pointer = bounds.0.expect("Editor row in new-tab menu").center();
+        let mut shown = None;
+        let mut step = |event| {
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Available(pointer),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            for tip in messages.into_iter().flatten() {
+                shown = tip.map(|surface| surface.body);
+            }
+        };
+        step(Event::Mouse(mouse::Event::CursorMoved {
+            position: pointer,
+        }));
+        step(Event::Window(window::Event::RedrawRequested(
+            Instant::now() + Duration::from_secs(2),
+        )));
+        shown
+    }
+
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    assert_eq!(
+        editor_tooltip(&app),
+        Some(TipBody::from(
+            RichTip::new("New editor").note("Open a project to browse its files")
+        ))
+    );
+
+    app.settings.keyboard_shortcuts.new_editor = vec!["Ctrl+Shift+E".into()];
+    assert_eq!(
+        editor_tooltip(&app),
+        Some(TipBody::from(
+            RichTip::new("New editor")
+                .shortcut("Ctrl+Shift+E")
+                .note("Open a project to browse its files")
+        ))
+    );
+
+    let main = PathBuf::from("/repo");
+    let feature = PathBuf::from("/repo/.worktrees/feature");
+    app.sidebar_model.projects.push(SidebarProject::new(
+        ProjectId::new(),
+        crate::repository::RepositoryId::new(),
+        "repo".into(),
+        main.clone(),
+        vec![
+            SidebarWorktree::from_durable(WorktreeId::new(), main, Some("main".into())),
+            SidebarWorktree::from_durable(
+                WorktreeId::new(),
+                feature.clone(),
+                Some("feature".into()),
+            ),
+        ],
+        Vec::new(),
+    ));
+    app.active_workspace = Some(feature);
+    assert_eq!(
+        editor_tooltip(&app),
+        Some(TipBody::from(
+            RichTip::new("New editor").shortcut("Ctrl+Shift+E")
+        ))
+    );
+
+    app.sidebar_model.projects.push(SidebarProject::new(
+        ProjectId::new(),
+        crate::repository::RepositoryId::new(),
+        "other".into(),
+        PathBuf::from("/other"),
+        vec![SidebarWorktree::from_durable(
+            WorktreeId::new(),
+            PathBuf::from("/other"),
+            Some("main".into()),
+        )],
+        Vec::new(),
+    ));
+    app.active_workspace = None;
+    assert_eq!(
+        editor_tooltip(&app),
+        Some(TipBody::from(
+            RichTip::new("New editor")
+                .shortcut("Ctrl+Shift+E")
+                .note("Open a channel in the project you want to browse")
+        ))
     );
 }
 
@@ -3917,15 +4118,14 @@ fn settings_reset_opened_over_palette_or_popup_restores_keyboard_nav() {
     let _ = app.update(Message::Palette(palette_ui::Action::Dismiss));
     assert!(app.core.keyboard_nav());
 
-    // Opened over an open chrome popup that closes before the dialog ends.
+    // An open menu takes the press aimed past it, so nothing is asked under it.
     let _ = app.update(Message::ChromeUi(Action::ToggleNewTab));
     assert_eq!(app.chrome_ui.popup, Some(Popup::NewTab));
     assert!(!app.core.keyboard_nav());
     let _ = app.update(Message::ResetSettings);
-    assert!(!app.core.keyboard_nav());
-    assert_eq!(app.settings_ui.reset_keyboard_nav, Some(true));
+    assert!(!app.settings_ui.reset_confirm);
+    assert_eq!(app.settings_ui.reset_keyboard_nav, None);
     let _ = app.update(Message::ChromeUi(Action::Close));
-    let _ = app.update(Message::CancelResetSettings);
     assert!(app.core.keyboard_nav());
 
     // A shell that had keyboard navigation off keeps it off.

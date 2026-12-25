@@ -67,6 +67,9 @@ struct QuestionIds {
     discard_in_composer: widget::Id,
     /// The comment being written beside the code.
     composer: widget::Id,
+    /// All of that comment's box, with its buttons.
+    composer_box: widget::Id,
+    composer_buttons: widget::Id,
     /// What begins a comment on the whole file.
     comment_on_file: widget::Id,
     /// The review popover's summary, and what submits it.
@@ -94,6 +97,8 @@ impl Default for QuestionIds {
             discard_in_review: widget::Id::unique(),
             discard_in_composer: widget::Id::unique(),
             composer: widget::Id::unique(),
+            composer_box: widget::Id::unique(),
+            composer_buttons: widget::Id::unique(),
             comment_on_file: widget::Id::unique(),
             summary: widget::Id::unique(),
             submit: widget::Id::unique(),
@@ -656,6 +661,13 @@ impl ListedPullRequest {
         self.read_at
     }
 
+    /// When its checks were read, which can be before the listing was.
+    fn checks_read_at(&self) -> u64 {
+        self.pull_request
+            .checks_read_at
+            .map_or(self.read_at, |at| at.min(self.read_at))
+    }
+
     pub(crate) fn extend_confirmed_at(&mut self, confirmed_at: u64) -> bool {
         if confirmed_at <= self.confirmed_at {
             return false;
@@ -703,14 +715,17 @@ impl ListedPullRequest {
     fn lapses_at(&self, now: u64) -> Option<u64> {
         let state = WorktreePullRequestState::from_github(&self.pull_request)?;
         let state_until = state.holds_until(Some(self.confirmed_at));
-        let evidence_until = (matches!(
+        let open = matches!(
             state,
             WorktreePullRequestState::Open | WorktreePullRequestState::Draft
-        ) && (CheckStatus::of(&self.pull_request) != CheckStatus::Unknown
-            || self.pull_request.work_review().is_some()
-            || pull_request_has_conflicts(&self.pull_request)))
+        );
+        let evidence_until = (open
+            && (self.pull_request.work_review().is_some()
+                || pull_request_has_conflicts(&self.pull_request)))
         .then(|| state.holds_until(Some(self.read_at)));
-        [Some(state_until), evidence_until]
+        let checks_until = (open && CheckStatus::of(&self.pull_request) != CheckStatus::Unknown)
+            .then(|| state.holds_until(Some(self.checks_read_at())));
+        [Some(state_until), evidence_until, checks_until]
             .into_iter()
             .flatten()
             .filter(|&at| at > now && at != u64::MAX)
@@ -1011,6 +1026,9 @@ pub struct State {
     /// Where the list of pull requests is scrolled, and how tall its view.
     browser_viewport: crate::interaction::ListScroll,
     browser_scroll_id: widget::Id,
+    /// What this pane's lists are named after, if it is the same one in every
+    /// process; see [`Self::name_lists_after_pane`].
+    lists_of: Option<String>,
     /// The pull request opened last, whose place in the list the reader keeps
     /// after it is closed, couldn't be read, or left the list.
     last_opened: Option<u64>,
@@ -1157,7 +1175,8 @@ impl State {
         if restores {
             self.claim_drafts(&snapshot.viewer);
         }
-        self.restore_selection = snapshot.selected.clone();
+        let cached_selection = snapshot.selected;
+        self.restore_selection = cached_selection.clone();
         self.seen = viewed::Seen::restored(&snapshot.viewer, &snapshot.viewed_at);
         // The row the review was opened from may have come without it.
         if let Some(target) = &mut self.target
@@ -1196,7 +1215,12 @@ impl State {
             .collect();
         self.rebuild_rows();
         self.load = LoadState::Ready;
+        let dirty_before_land = self.cache_dirty;
         self.land();
+        // Restoring the selection already saved in the cache does not dirty it.
+        if !dirty_before_land && self.selected == cached_selection {
+            self.cache_dirty = false;
+        }
     }
 
     /// What the cache is to hold of this review, once it is known whose it
@@ -1340,6 +1364,14 @@ impl State {
         Self::with_git(api, Arc::new(git))
     }
 
+    /// Names the lists after `pane`, which no other has and which is the same
+    /// in every process, so that they [keep their
+    /// place](crate::interaction::window_places()).
+    pub fn name_lists_after_pane(&mut self, pane: String) {
+        self.browser_scroll_id = widget::Id::new(format!("{pane}.pull-requests"));
+        self.lists_of = Some(pane);
+    }
+
     /// [`Self::new`] with Git chosen at run time, such as a device's.
     pub fn with_git(api: Arc<dyn GitHubReviewApi>, git: ReviewGit) -> Self {
         Self {
@@ -1380,6 +1412,7 @@ impl State {
             browser_keys: BTreeMap::new(),
             browser_viewport: crate::interaction::ListScroll::default(),
             browser_scroll_id: widget::Id::unique(),
+            lists_of: None,
             last_opened: None,
             browser_filter: BrowserFilter::default(),
             browser_held_at: 0,
@@ -1973,6 +2006,10 @@ impl State {
         }
         let mut applied = self.apply_repository_effects(card, runtime);
         applied.focus = ActionTask::batch([applied.focus, self.changes_read(card, runtime)]);
+        let task = match self.stays_in_view(runtime) {
+            Some(stays) => ActionTask::batch([task, stays]),
+            None => task,
+        };
         (task, applied)
     }
 
@@ -2577,6 +2614,7 @@ impl State {
                 };
                 if self.files[index].sync == ViewedSync::Unknown {
                     self.notice = Some("Viewed state is still loading. Wait for the remaining files, then try again.".into());
+                    self.pages.error = None;
                     self.pages.hydrate_all = true;
                     return ActionTask::none();
                 }
@@ -3050,6 +3088,16 @@ impl State {
             .flatten()
     }
 
+    /// The lists of a pull request that has just been opened.
+    fn name_lists_after(&mut self, number: u64) {
+        if let Some(pane) = &self.lists_of {
+            self.file_scroll_id = widget::Id::new(format!("{pane}.pull-request.{number}.files"));
+            if let Some(description) = &mut self.description {
+                description.name_after(&format!("{pane}.pull-request.{number}"));
+            }
+        }
+    }
+
     fn open(&mut self, target: ReviewTarget) -> ActionTask {
         let number = target.pull_request.number;
         if self.reviews(&target.repository, &target.worktree, number) {
@@ -3071,6 +3119,7 @@ impl State {
             self.cache_dirty |= self.discussion.has_unwritten_drafts();
         }
         self.target = Some(target);
+        self.name_lists_after(number);
         self.last_opened = Some(number);
         self.return_to_viewed();
         self.load = LoadState::Loading;
@@ -3377,6 +3426,7 @@ impl State {
         self.discussion.loading = false;
         self.viewed_after_load.clear();
         self.pages.loading = false;
+        self.pages.revalidating = None;
         let generation = self.generation;
         let load = self.load_generation;
         let cancellation = self.cancellation.clone();
@@ -3420,16 +3470,7 @@ impl State {
             self.clear_answered_notice();
         }
         self.read_error = None;
-        let entries_changed = self
-            .files
-            .iter()
-            .map(|f| &f.entry)
-            .ne(loaded.entries.iter());
-        let previous: HashMap<RepoPath, (bool, ViewedSync)> = self
-            .files
-            .drain(..)
-            .map(|file| (file.entry.path, (file.viewed, file.sync)))
-            .collect();
+        let previous_files = std::mem::take(&mut self.files);
         // The open file compares against the whole basis, which the base
         // moving under the pull request changes as surely as a new head.
         let basis_changed = self
@@ -3467,6 +3508,7 @@ impl State {
             // revision. Later marks keep showing until demanded, then only
             // their own page is reread.
             self.pages.loading = false;
+            self.pages.revalidating = None;
             self.pages.revalidate.clear();
             self.pages.error = None;
         }
@@ -3483,6 +3525,31 @@ impl State {
             self.comparisons = viewed::Comparisons::default();
         }
         self.files = join_files(&loaded.entries, &loaded.files);
+        if !revision_changed && loaded.next_file_cursor.is_some() && !self.pages.origin.is_empty() {
+            for file in &loaded.files.files {
+                if let Ok(path) = RepoPath::parse(&file.path) {
+                    self.pages.origin.remove(&path);
+                }
+            }
+            if !self.pages.origin.is_empty() {
+                let listed: BTreeSet<RepoPath> = self
+                    .files
+                    .iter()
+                    .map(|file| file.entry.path.clone())
+                    .collect();
+                for file in &previous_files {
+                    if !listed.contains(&file.entry.path)
+                        && self.pages.origin.contains_key(&file.entry.path)
+                    {
+                        self.files.push(ReviewFile {
+                            entry: file.entry.clone(),
+                            viewed: false,
+                            sync: ViewedSync::Unknown,
+                        });
+                    }
+                }
+            }
+        }
         self.keep_seen_of(&loaded.context.viewer);
         self.put_back_refused();
         self.read_marks(&loaded.files.files, &loaded.range);
@@ -3500,6 +3567,10 @@ impl State {
                 }
             }
         }
+        let previous: HashMap<&RepoPath, (bool, ViewedSync)> = previous_files
+            .iter()
+            .map(|file| (&file.entry.path, (file.viewed, file.sync)))
+            .collect();
         let mut verify_later_marks = false;
         for file in &mut self.files {
             if let Some(viewed) = self.viewed.wanted(&file.entry.path) {
@@ -3538,12 +3609,7 @@ impl State {
             self.pages.error = None;
             self.pages.hydrate_all = true;
         }
-        self.cache_dirty |= authority_changed
-            || entries_changed
-            || self
-                .files
-                .iter()
-                .any(|file| previous.get(&file.entry.path) != Some(&(file.viewed, file.sync)));
+        self.cache_dirty |= authority_changed || previous_files != self.files;
         self.files_truncated = loaded.files.truncated;
         self.rebuild_rows();
         self.clear_answered_mark();
@@ -3624,6 +3690,7 @@ impl State {
         if self.files[index].sync == ViewedSync::Unknown {
             self.pages.wanted = Some(self.files[index].entry.path.clone());
             self.pages.seek_unviewed = true;
+            self.pages.error = None;
         } else {
             select(self, self.files[index].entry.path.clone());
         }
@@ -3678,6 +3745,7 @@ impl State {
         self.landing = None;
         self.mark_wait.end();
         self.discussion.focus_waits = false;
+        self.discussion.settling = None;
         self.discussion.focus_failed = false;
         self.selected = Some(path);
         if matches!(
@@ -4462,56 +4530,89 @@ impl State {
     ) -> Element<'a, Action> {
         let selected = self.selected.as_ref() == Some(&row.path);
         let counts = line_change_counts(file.entry.added_lines, file.entry.removed_lines);
-        let mut trailing: Vec<Element<'a, Action>> = Vec::with_capacity(6);
-        if draft {
-            trailing.push(
-                widget::tooltip(
-                    design::caption("Draft"),
-                    design::caption("Your comment here isn't sent yet"),
-                    widget::tooltip::Position::Top,
-                )
-                .into(),
-            );
-        }
         let updated = self.updated_since_viewed(file);
-        if updated {
-            trailing.push(
-                widget::tooltip(
-                    design::caption("Updated"),
-                    design::caption("Changed since you viewed it"),
-                    widget::tooltip::Position::Top,
-                )
-                .into(),
-            );
-        }
-        if let Some(letter) = change_letter(&file.entry.kind) {
-            trailing.push(
-                design::caption(letter)
-                    .class(cosmic::theme::Text::Custom(change_text_style(
-                        &file.entry.kind,
-                    )))
-                    .into(),
-            );
-        }
-        if !counts.is_empty() {
-            trailing.push(crate::ui_controls::change_counts(&counts));
-        }
         let (comments, unresolved) = self.discussion_counts(&row.path.display());
-        if comments > 0 {
-            trailing.push(
-                widget::tooltip(
+        let talks = (comments > 0).then(|| {
+            let mut talks = tallied(comments as u64, "comment");
+            if unresolved > 0 {
+                talks.push_str(", ");
+                talks.push_str(&tallied(unresolved as u64, "unresolved thread"));
+            }
+            talks
+        });
+        // The name is what tells the rows apart, so what stands after it says
+        // less where they don't fit side by side. What is left out is in the
+        // tooltip of the change's letter, which always shows.
+        let trail = |marks: Marks, lines: bool, talk: bool| -> Element<'a, Action> {
+            let mut parts: Vec<Element<'a, Action>> = Vec::with_capacity(5);
+            let mut mark = |there: bool, word: &'static str, glyph: Icon, says: &'static str| {
+                let shown: Element<'a, Action> = match marks {
+                    Marks::Words => design::caption(word).into(),
+                    Marks::Glyphs => {
+                        crate::ui_controls::passive_icon(glyph, design::COMPACT_ICON_SIZE)
+                    }
+                    Marks::None => return,
+                };
+                if there {
+                    parts.push(row_tip(shown, says));
+                }
+            };
+            mark(draft, "Draft", Icon::Edit, UNSENT_HERE);
+            mark(updated, "Updated", Icon::Changes, CHANGED_SINCE);
+            let unmarked = matches!(marks, Marks::None);
+            let left_out: Vec<&str> = [
+                (draft && unmarked).then_some(UNSENT_HERE),
+                (updated && unmarked).then_some(CHANGED_SINCE),
+                (!lines && !counts.is_empty()).then_some(counts.as_str()),
+                talks.as_deref().filter(|_| !talk),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if let Some(letter) = change_letter(&file.entry.kind) {
+                let letter = design::caption(letter).class(cosmic::theme::Text::Custom(
+                    change_text_style(&file.entry.kind),
+                ));
+                parts.push(if left_out.is_empty() {
+                    letter.into()
+                } else {
+                    row_tip(letter, left_out.join("\n"))
+                });
+            }
+            if lines && !counts.is_empty() {
+                parts.push(crate::ui_controls::change_counts(&counts));
+            }
+            if let Some(talks) = talks.as_ref().filter(|_| talk) {
+                parts.push(row_tip(
                     design::caption(if unresolved > 0 {
                         format!("{comments} · {unresolved} open")
                     } else {
                         format!("{comments}")
                     }),
-                    design::caption(format!(
-                        "{comments} comments, {unresolved} unresolved threads"
-                    )),
-                    widget::tooltip::Position::Top,
-                )
-                .into(),
-            );
+                    talks.clone(),
+                ));
+            }
+            widget::row::with_children(parts)
+                .spacing(space::S)
+                .align_y(Alignment::Center)
+                .into()
+        };
+        let marked = draft || updated;
+        let mut trails = Vec::with_capacity(6);
+        if marked {
+            trails.push(trail(Marks::Words, true, true));
+        }
+        trails.push(trail(Marks::Glyphs, true, true));
+        trails.push(trail(Marks::Glyphs, false, true));
+        if comments > 0 {
+            trails.push(trail(Marks::Glyphs, false, false));
+        }
+        if marked {
+            trails.push(trail(Marks::None, false, false));
+        }
+        if marked || comments > 0 {
+            // A name that is cut either way costs the row none of them.
+            trails.push(trail(Marks::Glyphs, false, true));
         }
         let mark = self.row_mark(row);
         let known = !matches!(file.sync, ViewedSync::Unknown | ViewedSync::Unlisted);
@@ -4531,7 +4632,7 @@ impl State {
             (self.context.is_some() && !modal_open)
                 .then(|| self.fenced(Action::ToggleViewed(row.path.clone()))),
         );
-        trailing.push(marked_control(viewed, mark.control(1)));
+        let viewed = marked_control(viewed, mark.control(1));
         let name = crate::ui_controls::file_label(&*row.label).width(Length::Fill);
         let name: Element<'a, Action> = if file.viewed {
             name.class(cosmic::theme::Text::Custom(design::muted_text))
@@ -4550,22 +4651,40 @@ impl State {
             widget::container(crate::file_icon::icon(row.path.as_path()))
                 .center_x(Length::Fixed(ROW_ICON_WIDTH))
                 .into(),
-            name,
-            widget::row::with_children(trailing)
-                .spacing(space::S)
-                .align_y(Alignment::Center)
-                .into(),
+            widget::row::with_children(vec![
+                crate::ui_controls::yielding_to(
+                    name,
+                    crate::ui_controls::file_name_room(&row.label),
+                    trails,
+                    space::XS,
+                ),
+                viewed,
+            ])
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .into(),
         ])
         .spacing(space::XS)
         .align_y(Alignment::Center)
         .height(Length::Fill);
+        // Whatever the row has room to show.
+        let changed = |lines: Option<u64>, how: &str| {
+            let lines = lines.filter(|lines| *lines > 0)?;
+            Some(format!("{} {how}", tallied(lines, "line")))
+        };
+        let says = [
+            Some(format!("Review {}", row.path.display())),
+            change_word(&file.entry.kind).map(str::to_owned),
+            changed(file.entry.added_lines, "added"),
+            changed(file.entry.removed_lines, "removed"),
+            talks,
+            draft.then(|| "your comment here isn't sent yet".to_owned()),
+            updated.then(|| "changed since you viewed it".to_owned()),
+        ];
+        let says: Vec<String> = says.into_iter().flatten().collect();
         button::custom(row_content(content, mark))
             .class(sidebar_button_style(selected))
-            .name(if updated {
-                format!("Review {}, changed since you viewed it", row.path.display())
-            } else {
-                format!("Review {}", row.path.display())
-            })
+            .name(says.join(", "))
             .selected(selected)
             .padding([0.0, space::XS])
             .height(Length::Fixed(design::DENSE_ROW_HEIGHT))
@@ -4701,7 +4820,7 @@ impl State {
                 Some(WorktreePullRequestState::Open | WorktreePullRequestState::Draft)
             );
             let checks_confirmed = open
-                && Holds::at(self.browser_held_at, Some(row.read_at))
+                && Holds::at(self.browser_held_at, Some(row.checks_read_at()))
                     .shows(WorktreePullRequestState::Open);
             let request = (open && requests_confirmed)
                 .then(|| self.requests.requested().get(&pr.number))
@@ -4981,9 +5100,12 @@ impl State {
                     let pull_request = &row.pull_request;
                     let row: Element<'a, Action> = widget::container(browser_row(
                         pull_request,
-                        Holds::at(self.browser_held_at, Some(row.confirmed_at)),
-                        Holds::at(self.browser_held_at, Some(row.read_at)),
-                        request_holds,
+                        RowHolds {
+                            state: Holds::at(self.browser_held_at, Some(row.confirmed_at)),
+                            evidence: Holds::at(self.browser_held_at, Some(row.read_at)),
+                            checks: Holds::at(self.browser_held_at, Some(row.checks_read_at())),
+                            request: request_holds,
+                        },
                         self.requests.label(pull_request.number),
                         self.shows(&source.repository, pull_request.number),
                         modal_open,
@@ -5070,16 +5192,14 @@ impl State {
             windowed,
             |offset, height| Action::BrowserViewport { offset, height },
         );
-        let mut find =
+        let find = crate::ui_controls::field::clearable(
             crate::ui_controls::field::search("Search title, #123, @author", &self.browser_query)
-                .on_input(Action::BrowserQuery);
-        if !modal_open && !self.browser_query.is_empty() {
-            find = find.trailing_icon(crate::ui_controls::field::clear(Action::BrowserQuery(
-                String::new(),
-            )));
-        }
+                .on_input(Action::BrowserQuery),
+            &self.browser_query,
+            (!modal_open).then(|| Action::BrowserQuery(String::new())),
+        );
         let controls = widget::column::with_children(vec![
-            find.into(),
+            find,
             crate::ui_controls::field::select(
                 &BrowserFilter::ALL,
                 Some(self.browser_filter as usize),
@@ -5366,28 +5486,38 @@ fn pull_request_has_conflicts(pull_request: &PullRequest) -> bool {
             .is_some_and(|status| status.0 == "DIRTY")
 }
 
+/// Whether each thing a browser row says still holds, which depends on when it
+/// was read.
+#[derive(Debug, Clone, Copy, Default)]
+struct RowHolds {
+    /// Whether it is open, a draft, merged or closed.
+    state: Holds,
+    /// Its review and conflicts, read with the listing.
+    evidence: Holds,
+    checks: Holds,
+    request: Holds,
+}
+
 /// One pull request in the browser: state glyph, title, and number, author,
 /// review/conflict status and checks beneath.
 fn browser_row<'a>(
     pull_request: &'a PullRequest,
-    state_holds: Holds,
-    checks_holds: Holds,
-    request_holds: Holds,
+    holds: RowHolds,
     review_request: Option<&'a str>,
     selected: bool,
     modal_open: bool,
 ) -> Element<'a, Action> {
     let last_state = WorktreePullRequestState::from_github(pull_request);
-    let state = state_holds.shown(last_state);
+    let state = holds.state.shown(last_state);
     let open = matches!(
         state,
         Some(WorktreePullRequestState::Open | WorktreePullRequestState::Draft)
     );
     let status = state
         .map(|state| state.label_in_sentence().to_owned())
-        .or_else(|| last_state.map(|state| state_holds.lapsed_words_in_sentence(Some(state))));
-    let evidence_holds = open && checks_holds.shows(WorktreePullRequestState::Open);
-    let checks = if evidence_holds {
+        .or_else(|| last_state.map(|state| holds.state.lapsed_words_in_sentence(Some(state))));
+    let evidence_holds = open && holds.evidence.shows(WorktreePullRequestState::Open);
+    let checks = if open && holds.checks.shows(WorktreePullRequestState::Open) {
         CheckStatus::of(pull_request)
     } else {
         CheckStatus::Unknown
@@ -5417,7 +5547,7 @@ fn browser_row<'a>(
     if conflicts {
         facts.push((Cow::Borrowed("Conflicts"), Some(design::destructive_text)));
     }
-    let requested = if open && request_holds.shows(WorktreePullRequestState::Open) {
+    let requested = if open && holds.request.shows(WorktreePullRequestState::Open) {
         review_request
     } else {
         None
@@ -5560,6 +5690,7 @@ impl<'a> BrowserRow<'a> {
                     None => format!("Review pull request #{number} {title}"),
                 })
                 .selected(selected)
+                .current(selected)
                 .padding([space::XS, space::S])
                 .width(Length::Fill)
                 .on_press_maybe(on_press),
@@ -5582,6 +5713,52 @@ fn viewed_control<'a>(
     // The accent is for what someone marked.
     let mark = if viewed.is_some() { mark } else { mark.quiet() };
     mark.tip(crate::interaction::TipBody::from(tip).shortcut(chord.map(str::to_owned)))
+}
+
+/// What a file's row says of a comment on it that isn't sent.
+const UNSENT_HERE: &str = "Your comment here isn't sent yet";
+/// And of one that isn't as it was when it was marked viewed.
+const CHANGED_SINCE: &str = "Changed since you viewed it";
+
+/// `count` of what `one` names, in words.
+fn tallied(count: u64, one: &str) -> String {
+    format!("{count} {one}{}", if count == 1 { "" } else { "s" })
+}
+
+/// How a file's row says that it has an unsent comment or was updated.
+#[derive(Clone, Copy)]
+enum Marks {
+    Words,
+    /// Their meaning is in the tooltip.
+    Glyphs,
+    None,
+}
+
+/// `content`, part of a file's row, with what it means above it on hover.
+fn row_tip<'a>(
+    content: impl Into<Element<'a, Action>>,
+    says: impl Into<std::borrow::Cow<'a, str>> + 'a,
+) -> Element<'a, Action> {
+    widget::tooltip(
+        content,
+        design::caption(says),
+        widget::tooltip::Position::Top,
+    )
+    .into()
+}
+
+/// What [`change_letter`] stands for.
+fn change_word(kind: &ChangeKind) -> Option<&'static str> {
+    Some(match kind {
+        ChangeKind::Added | ChangeKind::Untracked => "added",
+        ChangeKind::Modified => "modified",
+        ChangeKind::Deleted => "deleted",
+        ChangeKind::Renamed => "renamed",
+        ChangeKind::Copied => "copied",
+        ChangeKind::TypeChanged => "type changed",
+        ChangeKind::Unmerged => "unmerged",
+        ChangeKind::Ignored | ChangeKind::Unknown(_) => return None,
+    })
 }
 
 /// A one-letter change status, as review tools conventionally show it.

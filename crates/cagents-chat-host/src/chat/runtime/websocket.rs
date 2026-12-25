@@ -482,6 +482,7 @@ impl Actor {
         let startup_started = Instant::now();
         let mut startup_progress = None;
         let mut flushing = false;
+        let mut flushing_acks: Vec<FlushedCommand> = Vec::new();
         let mut closing = None;
         let mut close_sent = false;
         let mut peer_closed = false;
@@ -539,7 +540,10 @@ impl Actor {
             let mut idle_close_granted = false;
             if !flushing && !close_sent && !peer_closed {
                 idle_close_granted = self.drain_commands(closing.is_some())?;
-                if let Some(super::QueuedWrite { bytes, .. }) = self.pending.pop_front() {
+                if let Some(super::QueuedWrite {
+                    bytes, on_flush, ..
+                }) = self.pending.pop_front()
+                {
                     self.queued -= bytes.len();
                     let text = String::from_utf8(bytes).map_err(|error| error.to_string())?;
                     // WouldBlock means tungstenite has accepted and buffered this
@@ -548,10 +552,13 @@ impl Actor {
                         Ok(()) => {}
                         Err(error) if would_block(&error) => {}
                         Err(error) => {
+                            drop(on_flush);
+                            self.fail_pending_acks();
                             self.read_remaining(&mut socket);
                             return Err(connection_lost(format!("Codex WebSocket write: {error}")));
                         }
                     }
+                    flushing_acks.extend(on_flush);
                     flushing = true;
                 }
             }
@@ -564,10 +571,18 @@ impl Actor {
                         } else {
                             Some(Instant::now())
                         };
+                        if !flushing_acks.is_empty() {
+                            let flushed = std::mem::take(&mut flushing_acks);
+                            self.complete_flushed(flushed);
+                        }
                     }
-                    Err(WsError::ConnectionClosed) => return self.websocket_closed(busy),
+                    Err(WsError::ConnectionClosed) => {
+                        return self.websocket_closed(busy || !flushing_acks.is_empty());
+                    }
                     Err(error) if would_block(&error) => {}
                     Err(error) => {
+                        flushing_acks.clear();
+                        self.fail_pending_acks();
                         self.read_remaining(&mut socket);
                         return Err(connection_lost(format!("Codex WebSocket flush: {error}")));
                     }
@@ -767,14 +782,31 @@ impl Actor {
     }
 
     fn websocket_closed(&self, busy: bool) -> Result<(), String> {
-        if busy
-            || !self.pending.is_empty()
-            || (!self.stop.load(Ordering::Acquire)
-                && (!self.first_frame || self.adapter.initialization_pending()))
-        {
+        let asked = self.stop.load(Ordering::Acquire);
+        // A subagent, a question or a message still unanswered is work too.
+        let unsettled = || {
+            !self.first_frame
+                || self.adapter.initialization_pending()
+                || self.adapter.compaction_admission_pending()
+                || self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .holds_work()
+        };
+        if busy || !self.pending.is_empty() || (!asked && unsettled()) {
             Err(connection_lost(
                 "Codex closed the connection before pending work was confirmed",
             ))
+        } else if !asked && (self.child.is_some() || self.native_holder.is_some()) {
+            // Whatever its reason, this chat's own server is done with it. One
+            // that still runs is ended, as nothing else reads it. A shared
+            // server may let a reader go.
+            if self.native_installed.load(Ordering::Acquire) {
+                self.detached_work.hung_up();
+                self.release_native.store(true, Ordering::Release);
+            }
+            Err("Codex closed its connection to this chat".into())
         } else {
             Ok(())
         }

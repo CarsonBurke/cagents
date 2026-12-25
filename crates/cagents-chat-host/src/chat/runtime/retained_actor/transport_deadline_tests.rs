@@ -518,3 +518,110 @@ fn a_retained_input_whose_send_panics_is_left_for_the_pump_to_settle() {
     // Still fenced, but now as one the pump asks the helper about again.
     assert_eq!(unsent(&actor), Some(false));
 }
+
+#[test]
+fn a_chat_another_version_presents_stays_in_sight() {
+    use crate::chat::{
+        Item, ItemContent, Phase, Role,
+        presentation::{ItemChange, Presentation},
+        subject::UNREAD_ITEM,
+    };
+    use crate::terminal_ipc::ServerResponse;
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("actor");
+    let listener = crate::descriptor::bind(&socket).unwrap();
+    let actor = RemoteActor::fixture_at(socket);
+    let chat_id = actor.0.source.id;
+
+    let said = |id: &str| Item {
+        id: id.into(),
+        role: Role::Assistant,
+        content: ItemContent::Text {
+            text: "Done.".into(),
+            thinking: false,
+            phase: Phase::Final,
+        },
+        started_at: None,
+        at: None,
+    };
+    let at = |generation| Snapshot {
+        generation,
+        ..Default::default()
+    };
+    let change = |base: u64, order: &[&str], change: Item| {
+        json!(ServerResponse::ChatUpdate {
+            chat_id,
+            update: Presentation {
+                base_generation: base,
+                file_changes_unchanged: true,
+                metadata: at(base + 1),
+                order: order.iter().map(|&id| id.to_owned()).collect(),
+                changes: vec![ItemChange::Replace(change)],
+                children: Vec::new(),
+            },
+        })
+    };
+    let hologram = json!({"Hologram": {"depth": 3}});
+    let mut drawn = change(1, &["first", "drawn"], said("drawn"));
+    drawn["chat_update"]["update"]["changes"][0]["Replace"]["content"] = hologram.clone();
+    let mut all = json!(ServerResponse::ChatSnapshot {
+        chat_id,
+        snapshot: Some(Snapshot {
+            items: vec![Arc::new(said("first")), Arc::new(said("drawn"))],
+            ..at(2)
+        }),
+    });
+    all["chat_snapshot"]["snapshot"]["items"][1]["content"] = hologram;
+    let last = change(2, &["first", "drawn", "last"], said("last"));
+
+    let helper = thread::spawn(move || {
+        for (method, args, answer) in [
+            (
+                "presentation_codec",
+                json!([crate::terminal_ipc::PROTOCOL_VERSION]),
+                json!(false),
+            ),
+            ("presentation", json!([chat_id, 1]), drawn),
+            ("presentation", json!([chat_id, null]), all),
+            ("presentation", json!([chat_id, 2]), last),
+            ("presentation", json!([chat_id, 3]), Value::Null),
+        ] {
+            let (socket, _) = crate::descriptor::accept(&listener).unwrap();
+            let request: Invocation =
+                deadline_io::receive_until(&socket, Instant::now() + TIMEOUT).unwrap();
+            assert_eq!((request.method.as_str(), request.args), (method, args));
+            deadline_io::send_until(&socket, &Ok::<_, String>(answer), Instant::now() + TIMEOUT)
+                .unwrap();
+        }
+    });
+    let read = |after| {
+        actor
+            .presentation_wire(chat_id, after)
+            .unwrap()
+            .decode()
+            .unwrap()
+    };
+    let ServerResponse::ChatSnapshot {
+        snapshot: Some(shown),
+        ..
+    } = read(Some(1))
+    else {
+        panic!("a change nobody can read was not asked for as a whole");
+    };
+    assert_eq!(*shown.items[0], said("first"));
+    assert!(matches!(
+        &shown.items[1].content,
+        ItemContent::Text { text, .. } if text == UNREAD_ITEM
+    ));
+    // Later changes name the message that couldn't be read, too.
+    let ServerResponse::ChatUpdate { update, .. } = read(Some(2)) else {
+        panic!("a change that reads whole was not passed on");
+    };
+    let shown = update.apply(&shown).unwrap();
+    assert_eq!(shown.items.len(), 3);
+    assert!(matches!(
+        read(Some(3)),
+        ServerResponse::ChatSnapshot { snapshot: None, .. }
+    ));
+    helper.join().unwrap();
+}

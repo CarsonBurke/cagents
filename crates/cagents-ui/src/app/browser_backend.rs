@@ -173,7 +173,9 @@ impl State {
 
 impl Cagents {
     pub(super) fn browser_factory_task(&mut self) -> Task<Message> {
-        if self.window_exit.exit.is_some() {
+        // Two can't share what a browser keeps. It is asked for again once the
+        // program before this one has ended.
+        if self.window_exit.exit.is_some() || self.succession.one_lives_before() {
             return Task::none();
         }
         let Some(parent_id) = self.core.main_window_id() else {

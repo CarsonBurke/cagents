@@ -455,7 +455,7 @@ impl Continuations {
             .and_then(|snapshot| ResumePoint::last_sent(session.launch.provider, snapshot))
             .or_else(|| ResumePoint::saved(&session.launch));
         let kept = match &snapshot {
-            Some(snapshot) => Kept::of(snapshot),
+            Some(snapshot) => Kept::carried(host, &session, snapshot),
             None => Kept {
                 model: held.agent.spec.model.clone(),
                 reasoning: held.agent.spec.reasoning_effort.clone(),

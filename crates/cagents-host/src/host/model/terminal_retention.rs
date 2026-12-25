@@ -92,13 +92,14 @@ const PIN_GENERATION_SQL: &str = "SELECT generation FROM terminal_retention_pins
 
 pub(super) fn pinned_terminals(
     db: &Connection,
+    cookie_cache: &schema::CookieCache,
     candidates: &BTreeSet<TerminalId>,
 ) -> Result<BTreeSet<TerminalId>, String> {
     // Header/layout admission and membership use one snapshot. An old retained
     // connection must not treat a newer store as a successful empty census.
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Deferred)
         .map_err(|error| error.to_string())?;
-    schema::require_current(&tx)?;
+    schema::require_current_with_cache(&tx, cookie_cache)?;
     let mut pinned = BTreeSet::new();
     {
         let mut query = tx.prepare(PINNED_SQL).map_err(|error| error.to_string())?;
@@ -130,8 +131,7 @@ impl Registry {
     /// with its pin, so a window or Close need not wait for this commit's sync.
     /// A checkpoint or a WAL restart that lands on one still syncs.
     pub(crate) fn pin_window_terminals(&mut self, terminals: &[TerminalId]) -> Result<(), String> {
-        self.commit_without_sync(|tx| {
-            schema::require_current(tx)?;
+        self.commit_current_without_sync(|tx| {
             // Even delete/recreate must differ from a stale close's opaque receipt.
             let generation = uuid::Uuid::new_v4().to_string();
             for terminal in terminals {
@@ -152,7 +152,7 @@ impl Registry {
     ) -> Result<Option<String>, String> {
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Deferred)
             .map_err(|error| error.to_string())?;
-        schema::require_current(&tx)?;
+        schema::require_current_with_cache(&tx, &self.validated_schema_cookie)?;
         let generation = read_generation(&tx, terminal)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(generation)
@@ -168,7 +168,7 @@ impl Registry {
         }
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Deferred)
             .map_err(|error| error.to_string())?;
-        schema::require_current(&tx)?;
+        schema::require_current_with_cache(&tx, &self.validated_schema_cookie)?;
         let mut missing = Vec::new();
         {
             let mut query = tx.prepare(PIN_GENERATION_SQL).map_err(|e| e.to_string())?;
@@ -193,8 +193,7 @@ impl Registry {
         terminal: TerminalId,
         generation: &str,
     ) -> Result<(), String> {
-        self.commit_without_sync(|tx| {
-            schema::require_current(tx)?;
+        self.commit_current_without_sync(|tx| {
             tx.execute(
                 "DELETE FROM terminal_retention_pins WHERE terminal=?1 AND generation=?2",
                 params![terminal.to_string(), generation],
@@ -832,7 +831,6 @@ mod tests {
                 "agent_run_update_forgone",
                 "agent_run_limits",
                 "chat_limit_waits",
-                "chat_owed_modes",
                 "chat_accounts_left",
                 "automation_sign_in_waits",
                 "automation_sign_in_notices",
@@ -857,6 +855,10 @@ mod tests {
             .chain(super::super::COMMAND_RUNTIME_TABLES.iter().copied())
             {
                 assert_eq!(after.remove(table).unwrap(), Vec::<Vec<_>>::new());
+            }
+            // Schema 68 notes whose permission mode an older store never kept.
+            for row in after.remove("chat_owed_modes").unwrap() {
+                assert_eq!(row[1], rusqlite::types::Value::Text(String::new()));
             }
             // The build that opened the store, which none did before.
             assert_eq!(after.remove("last_opened").unwrap().len(), 1);

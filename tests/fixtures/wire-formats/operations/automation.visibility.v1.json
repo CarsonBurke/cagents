@@ -1,0 +1,664 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::AutomationWithVisibility"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::AutomationWithVisibilityReply"
+  },
+  "containers": {
+    "cagents::account::AccountId": {
+      "Newtype": "Str"
+    },
+    "cagents::agent::Provider": {
+      "Enum": [
+        [
+          "Omp",
+          "Unit"
+        ],
+        [
+          "Claude",
+          "Unit"
+        ],
+        [
+          "Codex",
+          "Unit"
+        ],
+        [
+          "Antigravity",
+          "Unit"
+        ],
+        [
+          "Muse",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::agent_execution::Spec": {
+      "Struct": [
+        [
+          "provider",
+          {
+            "Container": "cagents::agent::Provider"
+          }
+        ],
+        [
+          "account",
+          {
+            "Option": {
+              "Container": "cagents::account::AccountId"
+            }
+          }
+        ],
+        [
+          "target",
+          {
+            "Container": "cagents::agent_execution::Target"
+          }
+        ],
+        [
+          "surface",
+          {
+            "Container": "cagents::agent_execution::Surface"
+          }
+        ],
+        [
+          "model",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "permission_mode",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "reasoning_effort",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::agent_execution::Surface": {
+      "Enum": [
+        [
+          "Chat",
+          "Unit"
+        ],
+        [
+          "Terminal",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::agent_execution::Target": {
+      "Struct": [
+        [
+          "0",
+          "Str"
+        ],
+        [
+          "1",
+          "Str"
+        ],
+        [
+          "2",
+          {
+            "Option": {
+              "Container": "cagents::workspace_model::views::Scope"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::automations::HistoryCursor": {
+      "Struct": [
+        [
+          "created_ms",
+          "U64"
+        ],
+        [
+          "id",
+          "Bytes"
+        ]
+      ]
+    },
+    "cagents::automations::Precheck": {
+      "Struct": [
+        [
+          "command",
+          "Str"
+        ],
+        [
+          "timeout_seconds",
+          "U32"
+        ]
+      ]
+    },
+    "cagents::automations::Request": {
+      "Enum": [
+        [
+          "List",
+          {
+            "Struct": [
+              [
+                "after",
+                {
+                  "Option": "Bytes"
+                }
+              ],
+              [
+                "limit",
+                "U64"
+              ]
+            ]
+          }
+        ],
+        [
+          "Show",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ]
+            ]
+          }
+        ],
+        [
+          "Create",
+          {
+            "Struct": [
+              [
+                "definition",
+                {
+                  "Container": "cagents::automations::visibility_wire::BaselineDefinition"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "Edit",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ],
+              [
+                "revision",
+                "U64"
+              ],
+              [
+                "definition",
+                {
+                  "Container": "cagents::automations::visibility_wire::BaselineDefinition"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "SetEnabled",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ],
+              [
+                "revision",
+                "U64"
+              ],
+              [
+                "enabled",
+                "Bool"
+              ],
+              [
+                "confirmed",
+                "Bool"
+              ]
+            ]
+          }
+        ],
+        [
+          "Remove",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ],
+              [
+                "revision",
+                "U64"
+              ]
+            ]
+          }
+        ],
+        [
+          "RunNow",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ],
+              [
+                "execution_revision",
+                "U64"
+              ],
+              [
+                "request",
+                "Bytes"
+              ],
+              [
+                "confirmed",
+                "Bool"
+              ]
+            ]
+          }
+        ],
+        [
+          "Cancel",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ],
+              [
+                "firing",
+                "Bytes"
+              ]
+            ]
+          }
+        ],
+        [
+          "History",
+          {
+            "Struct": [
+              [
+                "id",
+                {
+                  "Option": "Bytes"
+                }
+              ],
+              [
+                "before",
+                {
+                  "Option": {
+                    "Container": "cagents::automations::HistoryCursor"
+                  }
+                }
+              ],
+              [
+                "limit",
+                "U64"
+              ]
+            ]
+          }
+        ],
+        [
+          "ShowFiring",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ]
+            ]
+          }
+        ],
+        [
+          "ShowRun",
+          {
+            "Struct": [
+              [
+                "run",
+                "Bytes"
+              ]
+            ]
+          }
+        ],
+        [
+          "Propose",
+          {
+            "Struct": [
+              [
+                "request",
+                "Bytes"
+              ],
+              [
+                "definition",
+                {
+                  "Container": "cagents::automations::visibility_wire::BaselineDefinition"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "Proposal",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ]
+            ]
+          }
+        ],
+        [
+          "PendingProposals",
+          {
+            "Struct": [
+              [
+                "repository",
+                "Str"
+              ],
+              [
+                "after",
+                {
+                  "Option": "Bytes"
+                }
+              ],
+              [
+                "limit",
+                "U64"
+              ]
+            ]
+          }
+        ],
+        [
+          "ResolveProposal",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ],
+              [
+                "revision",
+                "U64"
+              ],
+              [
+                "approved",
+                "Bool"
+              ]
+            ]
+          }
+        ],
+        [
+          "Audit",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ],
+              [
+                "before",
+                {
+                  "Option": "U64"
+                }
+              ],
+              [
+                "limit",
+                "U64"
+              ]
+            ]
+          }
+        ],
+        [
+          "PromptAnswering",
+          "Unit"
+        ],
+        [
+          "SetSessionPrompts",
+          {
+            "Struct": [
+              [
+                "session",
+                "Bytes"
+              ],
+              [
+                "answered",
+                "Bool"
+              ]
+            ]
+          }
+        ],
+        [
+          "PromptDecisions",
+          {
+            "Struct": [
+              [
+                "automation",
+                {
+                  "Option": "Bytes"
+                }
+              ],
+              [
+                "session",
+                {
+                  "Option": "Bytes"
+                }
+              ],
+              [
+                "limit",
+                "U64"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::automations::Schedule": {
+      "Struct": [
+        [
+          "pattern",
+          {
+            "Container": "cagents::automations::SchedulePattern"
+          }
+        ],
+        [
+          "timezone",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::automations::SchedulePattern": {
+      "Enum": [
+        [
+          "hourly",
+          {
+            "Struct": [
+              [
+                "minute",
+                "U8"
+              ]
+            ]
+          }
+        ],
+        [
+          "daily",
+          {
+            "Struct": [
+              [
+                "hour",
+                "U8"
+              ],
+              [
+                "minute",
+                "U8"
+              ]
+            ]
+          }
+        ],
+        [
+          "weekdays",
+          {
+            "Struct": [
+              [
+                "hour",
+                "U8"
+              ],
+              [
+                "minute",
+                "U8"
+              ]
+            ]
+          }
+        ],
+        [
+          "weekly",
+          {
+            "Struct": [
+              [
+                "weekday",
+                "U8"
+              ],
+              [
+                "hour",
+                "U8"
+              ],
+              [
+                "minute",
+                "U8"
+              ]
+            ]
+          }
+        ],
+        [
+          "cron",
+          {
+            "Struct": [
+              [
+                "expression",
+                "Str"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::automations::SessionMode": {
+      "Enum": [
+        [
+          "fresh",
+          "Unit"
+        ],
+        [
+          "reuse",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::automations::Visibility": {
+      "Enum": [
+        [
+          "headless",
+          "Unit"
+        ],
+        [
+          "headfull",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::automations::visibility_wire::BaselineDefinition": {
+      "Struct": [
+        [
+          "name",
+          "Str"
+        ],
+        [
+          "prompt",
+          "Str"
+        ],
+        [
+          "agent",
+          {
+            "Container": "cagents::agent_execution::Spec"
+          }
+        ],
+        [
+          "schedule",
+          {
+            "Container": "cagents::automations::Schedule"
+          }
+        ],
+        [
+          "session_mode",
+          {
+            "Container": "cagents::automations::SessionMode"
+          }
+        ],
+        [
+          "precheck",
+          {
+            "Option": {
+              "Container": "cagents::automations::Precheck"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::AutomationWithVisibility": {
+      "Struct": [
+        [
+          "authority",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "operation",
+          {
+            "Container": "cagents::automations::Request"
+          }
+        ],
+        [
+          "visibility",
+          {
+            "Option": {
+              "Container": "cagents::automations::Visibility"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::AutomationWithVisibilityReply": {
+      "Newtype": "Str"
+    },
+    "cagents::workspace_model::views::Scope": {
+      "Enum": [
+        [
+          "Channel",
+          {
+            "Newtype": "Bytes"
+          }
+        ],
+        [
+          "Worktree",
+          {
+            "Struct": [
+              [
+                "repository",
+                "Str"
+              ],
+              [
+                "path",
+                "Str"
+              ]
+            ]
+          }
+        ]
+      ]
+    }
+  }
+}

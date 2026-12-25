@@ -1,4 +1,4 @@
-use super::super::Registry;
+use super::super::{ReadonlyRegistry, Registry};
 use super::*;
 use crate::{
     model::{ChannelId, ChannelTitleSource, ProjectKind},
@@ -512,8 +512,9 @@ fn every_published_version_preserves_nonempty_model_identity_and_ordinals() {
 #[test]
 fn every_published_definition_has_tokens() {
     for version in OLDEST_PUBLISHED..=SCHEMA_VERSION {
-        let (published, open) = published_layouts(version).unwrap();
-        for layout in [published, open] {
+        let complete = published_complete_layout(version).unwrap();
+        let legacy_kind = published_legacy_kind_layout(version).unwrap();
+        for layout in [complete, legacy_kind] {
             require_tokens(layout).unwrap_or_else(|e| panic!("version {version}: {e}"));
         }
     }
@@ -926,7 +927,6 @@ fn published_eighteen_adds_only_empty_attention_outbox_and_preserves_audit() {
             "agent_run_update_forgone",
             "agent_run_limits",
             "chat_limit_waits",
-            "chat_owed_modes",
             "chat_accounts_left",
             "automation_sign_in_waits",
             "automation_sign_in_notices",
@@ -952,6 +952,8 @@ fn published_eighteen_adds_only_empty_attention_outbox_and_preserves_audit() {
                 0
             );
         }
+        // An older store owes no mode. Its chats are only noted as such.
+        assert!(registry.owed_modes().unwrap().is_empty());
         // These migrations extend existing tables. Strip the exact
         // added columns and compare the remaining published DDL.
         use super::super::native_actor_retirement::{CENSUS_ALLOCATION, CENSUS_BOOT};
@@ -2468,4 +2470,355 @@ fn schema_64_records_channel_creator_lineage_and_downgrades_cleanly() {
         .query_row("SELECT COUNT(*) FROM channels", [], |r| r.get(0))
         .unwrap();
     assert_eq!(count, 2);
+}
+
+#[test]
+fn current_wal_reopen_writes_no_wal_bytes_and_conditionally_chmods() {
+    let _clear = Clear;
+    let dir = fixture_dir();
+    let path = dir.path().join("fast-current.sqlite3");
+    let mut registry = Registry::at(&path).unwrap();
+    let applied = registry
+        .apply(&ModelEdit::OpenProject {
+            repository: "/work".into(),
+            name: "Work".into(),
+            kind: ProjectKind::Git,
+        })
+        .unwrap();
+    drop(registry);
+
+    let before = (bytes(&path), bytes(&wal(&path)));
+    assert!(!before.1.is_empty());
+    assert_eq!(
+        std::fs::symlink_metadata(&path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        FILE_MODE
+    );
+
+    let stages = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let observed = Rc::clone(&stages);
+    hook(move |stage| {
+        observed.borrow_mut().push(stage.to_owned());
+        Ok(())
+    });
+    let reopened = Registry::at(&path).unwrap();
+    assert_eq!(*stages.borrow(), ["inspected", "admitted", "committed"]);
+    assert_eq!(
+        (bytes(&path), bytes(&wal(&path))),
+        before,
+        "reopening a current WAL registry must write zero WAL bytes"
+    );
+    assert!(reopened.validated_schema_cookie.get().is_some());
+    assert_eq!(reopened.model().unwrap(), applied.model);
+    drop(reopened);
+
+    // Relaxed permissions are tightened after admission without writing WAL frames.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    stages.borrow_mut().clear();
+    let tightened = Registry::at(&path).unwrap();
+    assert_eq!(*stages.borrow(), ["inspected", "admitted", "committed"]);
+    assert_eq!((bytes(&path), bytes(&wal(&path))), before);
+    assert_eq!(
+        std::fs::symlink_metadata(&path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        FILE_MODE
+    );
+    assert_eq!(tightened.model().unwrap(), applied.model);
+}
+
+#[test]
+fn current_wal_reopen_falls_back_when_metadata_row_is_missing() {
+    let dir = fixture_dir();
+    let path = dir.path().join("missing-metadata.sqlite3");
+    drop(Registry::at(&path).unwrap());
+
+    let db = connect(&path, false).unwrap();
+    db.execute("DELETE FROM metadata", []).unwrap();
+    assert!(!has_metadata(&db).unwrap());
+    drop(db);
+
+    let reopened = Registry::at(&path).unwrap();
+    assert!(has_metadata(&reopened.db).unwrap());
+    let model = reopened.model().unwrap();
+    assert_eq!(model.sequence, 0);
+    assert!(reopened.validated_schema_cookie.get().is_some());
+    require_current(&reopened.db).unwrap();
+}
+
+#[test]
+fn readonly_database_is_refused_before_chmod() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let dir = fixture_dir();
+    let path = dir.path().join("readonly.sqlite3");
+    let mut registry = Registry::at(&path).unwrap();
+    registry
+        .apply(&ModelEdit::OpenProject {
+            repository: "/work".into(),
+            name: "Work".into(),
+            kind: ProjectKind::Git,
+        })
+        .unwrap();
+    drop(registry);
+
+    let wal_path = wal(&path);
+    let before = (bytes(&path), bytes(&wal_path));
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+    std::fs::set_permissions(&wal_path, std::fs::Permissions::from_mode(0o400)).unwrap();
+
+    let error = Registry::at(&path)
+        .err()
+        .expect("a read-only registry file must be refused");
+    assert!(!error.is_empty());
+    assert_eq!(
+        std::fs::symlink_metadata(&path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o400,
+        "refusal must happen before tightening permissions"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&wal_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o400
+    );
+    assert_eq!((bytes(&path), bytes(&wal_path)), before);
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(FILE_MODE)).unwrap();
+    // Writable main database with a read-only WAL must also be refused by BEGIN IMMEDIATE.
+    let wal_only_error = Registry::at(&path)
+        .err()
+        .expect("a read-only WAL sidecar must be refused");
+    assert!(!wal_only_error.is_empty());
+    assert_eq!(
+        std::fs::symlink_metadata(&wal_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o400
+    );
+    assert_eq!((bytes(&path), bytes(&wal_path)), before);
+
+    std::fs::set_permissions(&wal_path, std::fs::Permissions::from_mode(FILE_MODE)).unwrap();
+}
+
+#[test]
+fn cookie_cache_checks_version_and_schema_cookie_without_seeding_mid_transaction() {
+    let dir = fixture_dir();
+    let path = dir.path().join("cookie-cache.sqlite3");
+    let registry = Registry::at(&path).unwrap();
+    let initial_cookie = registry
+        .validated_schema_cookie
+        .get()
+        .expect("opening a registry must seed its schema cookie cache");
+
+    // A cache miss inside an active transaction must validate without seeding.
+    let unseeded = CookieCache::new(None);
+    let tx = registry.db.unchecked_transaction().unwrap();
+    assert!(!tx.is_autocommit());
+    require_current_with_cache(&tx, &unseeded).unwrap();
+    assert_eq!(unseeded.get(), None);
+    tx.commit().unwrap();
+
+    // Outside a transaction, a miss validates in a snapshot and seeds the cache.
+    assert!(registry.db.is_autocommit());
+    require_current_with_cache(&registry.db, &unseeded).unwrap();
+    assert_eq!(unseeded.get(), Some(initial_cookie));
+
+    // External user_version bump leaves schema_version unchanged, yet must be rejected.
+    let other = connect(&path, false).unwrap();
+    let future = SCHEMA_VERSION + 1;
+    other
+        .pragma_update(Some("main"), "user_version", future)
+        .unwrap();
+    let cookie_after_version_bump: i64 = other
+        .pragma_query_value(Some("main"), "schema_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(cookie_after_version_bump, initial_cookie);
+
+    let err = require_current_with_cache(&registry.db, &registry.validated_schema_cookie)
+        .expect_err("external future user_version must bypass cache and fail");
+    assert!(err.contains(&format!("schema {future}")), "{err}");
+    {
+        let tx = registry.db.unchecked_transaction().unwrap();
+        let err = require_current_with_cache(&tx, &registry.validated_schema_cookie)
+            .expect_err("mid-tx check must reject external future user_version");
+        assert!(err.contains(&format!("schema {future}")), "{err}");
+    }
+
+    // Restore user_version, then perform external DDL leaving user_version == SCHEMA_VERSION.
+    other
+        .pragma_update(Some("main"), "user_version", SCHEMA_VERSION)
+        .unwrap();
+    require_current_with_cache(&registry.db, &registry.validated_schema_cookie).unwrap();
+    other
+        .execute_batch("ALTER TABLE projects DROP COLUMN kind;")
+        .unwrap();
+    let version_after_ddl: u32 = other
+        .pragma_query_value(Some("main"), "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version_after_ddl, SCHEMA_VERSION);
+
+    let err = require_current_with_cache(&registry.db, &registry.validated_schema_cookie)
+        .expect_err("external legacy-kind DDL must bypass cache and fail");
+    assert!(err.contains("published schema"), "{err}");
+    {
+        let tx = registry.db.unchecked_transaction().unwrap();
+        let err = require_current_with_cache(&tx, &registry.validated_schema_cookie)
+            .expect_err("mid-tx check must reject external legacy-kind DDL");
+        assert!(err.contains("published schema"), "{err}");
+    }
+    assert_eq!(registry.validated_schema_cookie.get(), Some(initial_cookie));
+}
+
+#[test]
+fn readonly_registry_reads_without_writing_sees_fresh_snapshots_and_rejects_invalid_schemas() {
+    let dir = fixture_dir();
+    let path = dir.path().join("readonly-registry.sqlite3");
+    let mut registry = Registry::at(&path).unwrap();
+    registry
+        .apply(&ModelEdit::OpenProject {
+            repository: "/work".into(),
+            name: "Work".into(),
+            kind: ProjectKind::Git,
+        })
+        .unwrap();
+
+    let before = (bytes(&path), bytes(&wal(&path)));
+    let (projects, ran, named) = ReadonlyRegistry::read_snapshot(&path, |snapshot| {
+        Ok((
+            snapshot.projects()?,
+            snapshot.conversations_ran()?,
+            snapshot.names_directory(&[Path::new("/work")])?,
+        ))
+    })
+    .unwrap();
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].repository, Path::new("/work"));
+    assert!(ran.is_empty());
+    assert!(!named);
+    assert_eq!(
+        (bytes(&path), bytes(&wal(&path))),
+        before,
+        "ReadonlyRegistry::read_snapshot must not write"
+    );
+
+    let readonly = ReadonlyRegistry::open(&path).unwrap();
+    let seq1 = readonly.saved_session_inventory_sequence().unwrap();
+    assert_eq!(seq1, 1);
+    assert_eq!(
+        (bytes(&path), bytes(&wal(&path))),
+        before,
+        "ReadonlyRegistry::open and sequence reads must not write"
+    );
+
+    // Commits made after ReadonlyRegistry::open are visible on subsequent snapshots.
+    registry
+        .apply(&ModelEdit::OpenProject {
+            repository: "/second".into(),
+            name: "Second".into(),
+            kind: ProjectKind::Folder,
+        })
+        .unwrap();
+    let seq2 = readonly.saved_session_inventory_sequence().unwrap();
+    assert_eq!(seq2, 2);
+    let fresh_projects = readonly
+        .in_snapshot(|snapshot| snapshot.projects())
+        .unwrap();
+    assert_eq!(fresh_projects.len(), 2);
+
+    // External user_version = SCHEMA_VERSION + 1 is rejected by both existing and new readers.
+    registry
+        .db
+        .pragma_update(Some("main"), "user_version", SCHEMA_VERSION + 1)
+        .unwrap();
+    let before_future = (bytes(&path), bytes(&wal(&path)));
+    assert!(readonly.saved_session_inventory_sequence().is_err());
+    assert!(ReadonlyRegistry::open(&path).is_err());
+    assert!(ReadonlyRegistry::read_snapshot(&path, |snapshot| snapshot.projects()).is_err());
+    assert_eq!((bytes(&path), bytes(&wal(&path))), before_future);
+
+    // legacy_kind (missing projects.kind) is rejected by ReadonlyRegistry without writing.
+    let legacy_path = dir.path().join("readonly-legacy-kind.sqlite3");
+    let legacy_registry = Registry::at(&legacy_path).unwrap();
+    let legacy_reader = ReadonlyRegistry::open(&legacy_path).unwrap();
+    legacy_registry
+        .db
+        .execute_batch("ALTER TABLE projects DROP COLUMN kind;")
+        .unwrap();
+    let before_legacy = (bytes(&legacy_path), bytes(&wal(&legacy_path)));
+    assert!(legacy_reader.saved_session_inventory_sequence().is_err());
+    assert!(ReadonlyRegistry::open(&legacy_path).is_err());
+    assert!(ReadonlyRegistry::read_snapshot(&legacy_path, |snapshot| snapshot.projects()).is_err());
+    assert_eq!(
+        (bytes(&legacy_path), bytes(&wal(&legacy_path))),
+        before_legacy
+    );
+}
+
+#[test]
+fn complete_and_legacy_kind_admission_distinguish_open_from_strict_layout() {
+    let dir = fixture_dir();
+    let path = dir.path().join("layout-admission.sqlite3");
+    let registry = Registry::at(&path).unwrap();
+
+    let complete = inspect(&registry.db).unwrap();
+    assert_eq!(complete.version, SCHEMA_VERSION);
+    assert_eq!(
+        require_open_layout(&complete).unwrap(),
+        AdmittedLayout::Complete
+    );
+    assert_eq!(
+        require_openable(&complete).unwrap(),
+        AdmittedLayout::Complete
+    );
+    require_layout(&complete.objects).unwrap();
+    validate_current(&registry.db).unwrap();
+
+    // Dropping `projects.kind` yields the legacy_kind layout: openable for
+    // migration, but rejected by strict current-layout validation.
+    registry
+        .db
+        .execute_batch("ALTER TABLE projects DROP COLUMN kind;")
+        .unwrap();
+    let legacy_kind = inspect(&registry.db).unwrap();
+    assert_eq!(legacy_kind.version, SCHEMA_VERSION);
+    assert_eq!(
+        require_open_layout(&legacy_kind).unwrap(),
+        AdmittedLayout::Legacy
+    );
+    assert_eq!(
+        require_openable(&legacy_kind).unwrap(),
+        AdmittedLayout::Legacy
+    );
+    let err =
+        require_layout(&legacy_kind.objects).expect_err("strict layout must refuse legacy_kind");
+    assert!(
+        err.contains(&format!("published schema {SCHEMA_VERSION}")),
+        "{err}"
+    );
+    assert!(validate_current(&registry.db).is_err());
+
+    // Further schema damage is rejected by both open and strict checks.
+    registry
+        .db
+        .execute_batch("DROP TABLE navigation_orders;")
+        .unwrap();
+    let damaged = inspect(&registry.db).unwrap();
+    assert!(require_open_layout(&damaged).is_err());
+    assert!(require_openable(&damaged).is_err());
+    assert!(require_layout(&damaged.objects).is_err());
 }

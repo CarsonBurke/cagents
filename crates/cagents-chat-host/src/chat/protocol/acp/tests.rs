@@ -438,6 +438,46 @@ fn a_mode_update_before_dispatch_cannot_change_the_first_correlated_prompt() {
     }
 }
 
+/// A chat that is opened again can be given another mode than its launch names
+/// before its first prompt, which then goes in that one.
+#[test]
+fn a_mode_set_before_the_first_correlated_prompt_takes_the_place_of_the_launchs() {
+    let mut acp = adapter(&["--mode", "onRequest"], None);
+    let initialize = acp.initialize().unwrap();
+    let opened = acp
+        .receive(reply(only_write(&initialize), muse_initialize()))
+        .unwrap();
+    let options = |mode: &str| {
+        let mut options = muse_new()["configOptions"].clone();
+        options[0]["currentValue"] = json!(mode);
+        json!({"configOptions": options})
+    };
+    let mut new = muse_new();
+    new["configOptions"] = options("allowAll")["configOptions"].clone();
+    let step = acp.receive(reply(only_write(&opened), new)).unwrap();
+    let setting = only_write(&step).clone();
+    assert_eq!(setting["params"]["value"], "onRequest");
+    acp.receive(reply(&setting, options("onRequest"))).unwrap();
+    assert!(acp.stage == Stage::Ready);
+
+    let change = Command::SetPermissionMode {
+        mode: "allowAll".into(),
+    };
+    let setting = only_write(&acp.command(change).unwrap()).clone();
+    let run = crate::model::RunId::new();
+    let refused = acp.command_for_run(run, send("go", PromptMode::Send));
+    assert!(refused.is_err(), "the mode isn't confirmed yet");
+    acp.receive(reply(&setting, options("allowAll"))).unwrap();
+    let step = acp
+        .command_for_run(run, send("go", PromptMode::Send))
+        .unwrap();
+    let prompted = step
+        .writes
+        .iter()
+        .any(|frame| frame["method"] == "session/prompt");
+    assert!(prompted);
+}
+
 #[test]
 fn startup_can_use_the_legacy_mode_acknowledgment() {
     let mut acp = adapter(&["--mode", "plan"], None);
@@ -5665,8 +5705,8 @@ fn a_stopped_correlated_run_gives_steering_back() {
 }
 
 /// The courier steers another session's message into a turn only while the
-/// agent is at work on it as a conversation: not before the agent takes the
-/// turn up, while it is stopped, answers a run, or runs a slash command.
+/// agent is at work on it: not before the agent takes the turn up, while it
+/// is stopped, or runs a slash command.
 #[test]
 fn the_courier_steers_only_a_turn_the_agent_has_taken_up() {
     let mut acp = adapter(&[], None);
@@ -5702,7 +5742,50 @@ fn the_courier_steers_only_a_turn_the_agent_has_taken_up() {
     )
     .unwrap();
     acp.receive(update(&session, working)).unwrap();
-    assert!(!acp.courier_steers(), "a run's turn takes no message");
+    assert!(acp.courier_steers(), "a run's turn takes a message");
+}
+
+/// Another session's message joins the turn that answers a run, which stays
+/// that run's: it ends once, with the turn. A person's own message still
+/// waits for the next turn.
+#[test]
+fn a_courier_message_joins_a_runs_turn_and_leaves_the_run_to_it() {
+    use crate::agent_execution::ProviderEvent;
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    let run = crate::model::RunId::new();
+    let started = acp
+        .command_for_run(run, send("the run's", PromptMode::Send))
+        .unwrap();
+    let asked = only_write(&started).clone();
+    let says = |text: &str| {
+        update(
+            &session,
+            json!({"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": text}}),
+        )
+    };
+    acp.receive(says("Working. ")).unwrap();
+    let message = courier_steer(&mut acp, "From the lead: stop early.");
+    let steered = only_write(&message).clone();
+    assert_eq!(prompt_texts(&steered), ["From the lead: stop early."]);
+    assert!(steer(&mut acp, "mine").writes.is_empty());
+    assert_eq!(acp.queued.len(), 1, "the person's waits for the run");
+    acp.receive(says("Stopping early.")).unwrap();
+    let ends = |step: &Step| {
+        step.events
+            .iter()
+            .filter(|event| {
+                matches!(event, Event::Execution { run: ended, event: ProviderEvent::Finished { .. } }
+                    if *ended == run)
+            })
+            .count()
+    };
+    let end = json!({"stopReason": "end_turn"});
+    let first = acp.receive(reply(&asked, end.clone())).unwrap();
+    let last = acp.receive(reply(&steered, end)).unwrap();
+    assert_eq!(ends(&first) + ends(&last), 1);
+    assert_eq!(acp.take_courier_steer(), Some(Ok(())));
 }
 
 #[test]
@@ -9640,6 +9723,41 @@ fn mode_choices(acp: &Acp) -> Vec<String> {
 }
 
 #[test]
+fn a_mode_choice_is_unsettled_until_it_is_answered() {
+    for profile in [&TEST_PROFILE, &antigravity::PROFILE] {
+        let mut acp = adapter(&[], None);
+        acp.profile = profile;
+        // The mode it was started for isn't confirmed either.
+        assert!(!acp.permission_mode_settled());
+        ready(&mut acp);
+        assert!(acp.permission_mode_settled());
+
+        let plan = acp
+            .command(Command::SetPermissionMode {
+                mode: "plan".into(),
+            })
+            .unwrap();
+        let plan = only_write(&plan).clone();
+        assert!(!acp.permission_mode_settled());
+        // Chosen while the first waits for its answer, so not sent yet.
+        let auto = acp
+            .command(Command::SetPermissionMode {
+                mode: "auto".into(),
+            })
+            .unwrap();
+        assert!(auto.writes.is_empty());
+        let refused = acp.receive(refusal(&plan, -32603, "No")).unwrap();
+        let auto = only_write(&refused).clone();
+        assert!(!acp.permission_mode_settled());
+        let mut options = agy_new()["configOptions"].clone();
+        options[2]["currentValue"] = json!("auto");
+        acp.receive(reply(&auto, json!({"configOptions": options})))
+            .unwrap();
+        assert!(acp.permission_mode_settled());
+    }
+}
+
+#[test]
 fn stopped_antigravity_ignores_early_mode_reports_and_refuses_unconfirmed_live_changes() {
     let mut acp = Acp::new(&antigravity::PROFILE);
     acp.antigravity_startup_policy = Some(antigravity::StartupPermissionPolicy {
@@ -9895,6 +10013,143 @@ fn an_antigravity_resume_restores_the_confirmed_mode_from_its_own_home() {
     assert_eq!(resume(&saved, &records, false), (true, None));
 }
 
+/// A mode change that waits on the turn, or is withdrawn, never hides that the
+/// turn is being stopped or waits on its background commands.
+#[test]
+fn a_mode_change_keeps_saying_what_the_turn_is_at() {
+    let data = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let launch = antigravity_launch(home.path(), &["--mode", "default"]);
+    let records = antigravity_records(data.path(), home.path());
+    let startup =
+        antigravity::startup_following_choice(&launch, Some(&records), false, false).unwrap();
+    let (_, mut acp) =
+        prepare_startup(&antigravity::PROFILE, &launch, startup, Some(records)).unwrap();
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Start the build and wait for it.");
+    let choose = |acp: &mut Acp, mode: &str| {
+        let step = acp
+            .command(Command::SetPermissionMode { mode: mode.into() })
+            .unwrap();
+        statuses(&step)
+            .into_iter()
+            .map(|(busy, detail)| (busy, detail.to_owned()))
+            .collect::<Vec<_>>()
+    };
+
+    // At plain work, the change says what it waits for.
+    let waits = choose(&mut acp, BYPASS);
+    assert!(
+        matches!(waits.as_slice(), [(true, detail)]
+            if detail.contains("Always proceed when this turn ends")),
+        "{waits:?}"
+    );
+    assert_eq!(
+        choose(&mut acp, "default"),
+        [(true, "Working".to_owned())],
+        "withdrawn"
+    );
+
+    for frame in [
+        json!({"sessionUpdate": "tool_call", "toolCallId": "build", "kind": "execute",
+            "title": "make release", "status": "in_progress"}),
+        json!({"sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "The build runs in the background."}}),
+        json!({"sessionUpdate": "usage_update", "used": 200, "size": 1048576}),
+    ] {
+        acp.receive(update(&session, frame)).unwrap();
+    }
+    let background = [(true, chat::WAITING_ON_BACKGROUND_WORK.to_owned())];
+    assert_eq!(choose(&mut acp, BYPASS), background);
+    assert_eq!(choose(&mut acp, "default"), background, "withdrawn");
+
+    acp.command(Command::Interrupt).unwrap();
+    let stopping = [(true, chat::TURN_STOPPING.to_owned())];
+    assert_eq!(choose(&mut acp, BYPASS), stopping);
+    assert_eq!(choose(&mut acp, "default"), stopping, "withdrawn");
+}
+
+/// A helper takes over what was decided here. Were it to decide again, an
+/// account that approves everything by then would lift this conversation's
+/// rules.
+#[test]
+fn an_adapter_made_from_what_was_prepared_decides_nothing_again() {
+    use crate::chat::protocol::{self, create_for_start, create_prepared};
+
+    let home = tempfile::tempdir().unwrap();
+    let launch = antigravity_launch(home.path(), &[]);
+    let account = |permission: &str| {
+        save_antigravity_settings(
+            home.path(),
+            &json!({"toolPermission": permission, "permissions": {"deny": ["command(example)"]}})
+                .to_string(),
+        );
+    };
+    let hand_over = |launch: &Launch, adapter: &dyn Adapter| {
+        let mut prepared = protocol::Prepared::of(launch, adapter).unwrap();
+        let sent = serde_json::to_vec(&prepared.acp).unwrap();
+        prepared.acp = serde_json::from_slice(&sent).unwrap();
+        prepared
+    };
+
+    account("strict");
+    let (spec, adapter) = create_for_start(&launch).unwrap();
+    let prepared = hand_over(&launch, adapter.as_ref());
+    account("always-proceed");
+    let (mut made, mut helper) = create_prepared(prepared.clone()).unwrap();
+    assert_eq!(made.arguments, spec.arguments);
+    assert!(!adapter.delegation_restrictions().is_empty());
+    assert_eq!(
+        helper.delegation_restrictions(),
+        adapter.delegation_restrictions()
+    );
+    helper.place_private_files(&mut made.arguments).unwrap();
+    let settings = crate::agent::antigravity::settings_path(None, home.path());
+    let placed = settings
+        .parent()
+        .unwrap()
+        .join(made.arguments.last().unwrap());
+    let written: Value =
+        serde_json::from_slice(&std::fs::read(placed.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(written["toolPermission"], "strict");
+    assert_eq!(written["permissions"]["deny"], json!(["command(example)"]));
+    drop(helper);
+    assert!(!placed.exists());
+
+    // Without the rules it was to start with, it isn't started at all.
+    let mut unruled = prepared.clone();
+    let policy = &mut unruled.acp.as_mut().unwrap().policy;
+    policy.as_mut().unwrap().pinned = None;
+    assert!(create_prepared(unruled).is_err());
+    let mut unruled = prepared;
+    unruled.acp.as_mut().unwrap().policy = None;
+    assert!(create_prepared(unruled).is_err());
+
+    // One that approves everything goes on doing so.
+    let (spec, adapter) = create_for_start(&launch).unwrap();
+    let prepared = hand_over(&launch, adapter.as_ref());
+    account("strict");
+    let (mut made, mut helper) = create_prepared(prepared).unwrap();
+    helper.place_private_files(&mut made.arguments).unwrap();
+    assert_eq!(made.arguments, spec.arguments);
+    assert_eq!(
+        made.arguments.last().map(String::as_str),
+        Some(crate::agent::antigravity::BYPASS_SWITCH)
+    );
+    let policy = helper.provider_metadata().antigravity_startup_policy();
+    assert_eq!(policy.unwrap().mode(), BYPASS);
+
+    // A Muse chat still puts the model of the terminal it came from first.
+    let mut launch = launch;
+    launch.provider = crate::agent::Provider::Muse;
+    launch.recipe.program = "/opt/fixture/muse-upstream".into();
+    let (_, adapter) = protocol::create_for_terminal_handoff(&launch).unwrap();
+    let prepared = hand_over(&launch, adapter.as_ref());
+    assert!(!prepared.acp.as_ref().unwrap().prefer_loaded_model);
+    let (_, helper) = create_prepared(prepared).unwrap();
+    let again = hand_over(&launch, helper.as_ref());
+    assert!(!again.acp.unwrap().prefer_loaded_model);
+}
 /// On an organisation's account the switch leaves edits asking, so such a
 /// conversation also takes Antigravity's own mode that accepts them. Failing
 /// to is said, but neither ends the conversation nor changes its shown or
@@ -9997,7 +10252,6 @@ fn an_antigravity_that_approves_everything_also_accepts_edits() {
         }
     }
 }
-
 /// Antigravity takes Always proceed only as a switch of its process, so an
 /// open chat crossing it moves to a new process that resumes the same
 /// conversation, once the running turn ends, and its choice is kept.
@@ -10028,6 +10282,7 @@ fn an_open_antigravity_chat_restarts_across_always_proceed() {
         ]
     );
     assert!(acp.take_restart().is_none());
+    assert!(acp.permission_mode_settled());
 
     // A running turn holds the change, and its working status says so.
     let running = prompt(&mut acp, "Keep going");
@@ -10040,9 +10295,11 @@ fn an_open_antigravity_chat_restarts_across_always_proceed() {
     assert!(waiting.events.iter().any(|event| matches!(event,
         Event::Status { busy: true, detail } if detail.contains("Always proceed when this turn ends"))));
     assert!(acp.take_restart().is_none());
+    assert!(!acp.permission_mode_settled());
     acp.receive(reply(&running, json!({"stopReason":"end_turn"})))
         .unwrap();
     let restart = acp.take_restart().unwrap().unwrap();
+    assert!(!restart.adapter.permission_mode_settled());
     assert!(acp.take_restart().is_none());
     let mut arguments = spec.arguments.clone();
     restart.apply(&mut arguments).unwrap();
@@ -10377,7 +10634,9 @@ fn a_failed_antigravity_mode_write_cannot_revive_the_broader_receipt() {
     acp.receive(mode_update("auto")).unwrap();
     assert_eq!(saved().as_deref(), Some("default"));
     let rejected = refusal(only_write(&change), -32602, "Fixture refused the change");
-    acp.receive(rejected).unwrap();
+    let rejected = acp.receive(rejected).unwrap();
+    let told = Event::PermissionModeRefused("acceptEdits".into());
+    assert!(rejected.events.contains(&told));
     assert_eq!(saved().as_deref(), Some("auto"));
 
     let change = acp.command(set_mode("acceptEdits")).unwrap();

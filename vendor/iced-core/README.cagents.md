@@ -282,3 +282,11 @@ inside a character. `Text` also asks `Paragraph::highlight` for each selected
 line instead of the first alone. Covered by
 `plain_text_is_selected_on_the_line_that_was_pressed` in cagents-ui-kit.
 Remove both when upstream selects across lines.
+
+## Window state change notification
+
+`window::Event::StateChanged` notifies subscriptions when the window manager
+changes a window's fill state (maximized or full screen) on a platform whose
+toolkit does not report state changes directly, such as X11 `_NET_WM_STATE`
+in `vendor/iced-winit`. Remove this when upstream emits window state changes
+on X11.

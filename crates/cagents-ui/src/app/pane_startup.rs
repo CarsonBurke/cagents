@@ -639,15 +639,17 @@ impl Cagents {
                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
             }
             Err(error) => {
-                self.status = Some(
-                    self.fail_runtime_notice(
+                let notice = self
+                    .fail_runtime_notice(
                         Raised::asked_if(requested),
                         card,
                         error,
                         PaneFailure::Open,
                     )
-                    .with_key(NoticeKey::TerminalStart(card)),
-                );
+                    .with_key(NoticeKey::TerminalStart(card));
+                if requested || !self.startup_pane_notice_covers(card) {
+                    self.status = Some(notice);
+                }
                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
             }
         }
@@ -762,20 +764,38 @@ impl Cagents {
     /// Reads whether the main window is maximized or fullscreen from the
     /// windowing backend, which is what the shell's resize border consults.
     /// Wayland reports this through window states, which make the query
-    /// redundant; X11 has no such event, so there every resize asks again.
-    pub(super) fn query_window_filled(&self) -> Task<Message> {
+    /// redundant; elsewhere each resize and X11 `_NET_WM_STATE` change asks
+    /// again.
+    pub(super) fn query_window_filled(&mut self) -> Task<Message> {
         if self.window_geometry.state_observed {
             return Task::none();
         }
         let Some(window) = self.core.main_window_id() else {
             return Task::none();
         };
+        let asked_at = self.window_geometry.size_there;
+        let generation = self.window_geometry.next_fill_query_generation();
+        let was_fullscreen = self.window_geometry.fill.fullscreen;
         iced::window::is_maximized(window)
             .then(move |maximized| {
-                iced::window::mode(window)
-                    .map(move |mode| maximized || mode == iced::window::Mode::Fullscreen)
+                iced::window::mode(window).map(move |mode| window_lifecycle::WindowFill {
+                    maximized,
+                    fullscreen: match mode {
+                        iced::window::Mode::Fullscreen => true,
+                        iced::window::Mode::Windowed => false,
+                        // It isn't shown yet, and doesn't say.
+                        iced::window::Mode::Hidden => was_fullscreen,
+                    },
+                })
             })
-            .map(move |filled| cosmic::Action::App(Message::WindowFilled(window, filled)))
+            .map(move |fill| {
+                cosmic::Action::App(Message::WindowFilled {
+                    window,
+                    fill,
+                    asked_at,
+                    generation,
+                })
+            })
     }
 
     /// The most panes the person lets share the workspace's width.
@@ -1856,6 +1876,24 @@ impl Cagents {
             return self.open_document_link(anchor, url.as_str());
         }
         self.open_link_in(url, self.settings.link_destination(gesture))
+    }
+
+    /// Opens a clicked web or file link, routing exact GitHub pull request
+    /// links to the native review pane when the setting sends pull requests
+    /// there, no browser-link gesture is held, and an open local project
+    /// reviews that repository.
+    pub(super) fn open_clicked_pull_request_or_link(
+        &mut self,
+        source: Option<CardId>,
+        url: Url,
+    ) -> Task<Message> {
+        if self.clicked_link_gesture().is_none()
+            && let Ok(key) = crate::github_identity::PullRequestKey::from_url(url.as_str())
+            && let Some(project) = self.reviewable_project(&key.repository)
+        {
+            return self.review_pull_request(project, key.number, false);
+        }
+        self.open_clicked_link_from(source, url)
     }
 
     /// The link gesture held with a click: Ctrl on Linux, Command on macOS,

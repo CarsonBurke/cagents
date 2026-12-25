@@ -4160,15 +4160,15 @@ fn a_courier_steer_joins_the_running_turn_outside_the_persons_queue() {
         .unwrap();
     assert!(matches!(adapter.take_courier_steer(), Some(Err(_))));
 
-    // A turn being stopped or answering a correlated run takes none, and
-    // only a prompt is steered.
+    // A turn being stopped takes none, one answering a correlated run does,
+    // and only a prompt is steered.
     next_turn(&mut adapter);
     assert!(adapter.courier_steers());
     adapter.interruption = Some(StopProgress::Pending);
     assert!(!adapter.courier_steers());
     adapter.interruption = None;
     adapter.execution = Some(crate::model::RunId::new());
-    assert!(!adapter.courier_steers());
+    assert!(adapter.courier_steers());
     adapter.execution = None;
     assert!(adapter.courier_steer(Command::SendQueuedNow).is_err());
     // The person's own steer still joins their queue.
@@ -4176,6 +4176,87 @@ fn a_courier_steer_joins_the_running_turn_outside_the_persons_queue() {
         .send_prompt("mine".into(), Vec::new(), PromptMode::Steer)
         .unwrap();
     assert_eq!(adapter.queued.len(), 1);
+}
+
+/// Another session's message joins the turn that answers a run, or starts the
+/// next where that ends first: either way the run ends with its own turn.
+#[test]
+fn a_courier_message_leaves_a_run_to_its_own_turn() {
+    use crate::{agent_execution::ProviderEvent, notifications::Kind};
+    let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
+    let finished = |step: &Step| {
+        step.events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Execution {
+                    run,
+                    event: ProviderEvent::Finished { outcome },
+                } => Some((*run, *outcome)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    for taken_in_turn in [true, false] {
+        let mut adapter = Claude {
+            ready: true,
+            async_input: true,
+            ..Default::default()
+        };
+        let run = crate::model::RunId::new();
+        let started = adapter
+            .command_for_run(
+                run,
+                Command::Prompt {
+                    text: "the run's".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Send,
+                },
+            )
+            .unwrap();
+        let prompt = started
+            .writes
+            .iter()
+            .find(|frame| frame["type"] == "user")
+            .unwrap()["uuid"]
+            .clone();
+        assert!(!adapter.courier_steers(), "Claude has yet to start it");
+        assert!(adapter.takes_courier_steers());
+        adapter.receive(lifecycle(&prompt, "started")).unwrap();
+        adapter
+            .receive(stream(json!({"type":"message_start","message":{"id":"m"}})))
+            .unwrap();
+        let message = adapter
+            .courier_steer(Command::Prompt {
+                text: "[Message from Release notes]".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Steer,
+            })
+            .unwrap()
+            .writes[0]["uuid"]
+            .clone();
+        adapter.receive(lifecycle(&message, "queued")).unwrap();
+        if taken_in_turn {
+            let taken = adapter.receive(lifecycle(&message, "started")).unwrap();
+            assert!(finished(&taken).is_empty());
+            assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
+        }
+        assert_eq!(adapter.execution, Some(run));
+        let ended = adapter
+            .receive(json!({"type":"result","uuid":"r","subtype":"success","is_error":false}))
+            .unwrap();
+        assert_eq!(finished(&ended), [(run, Kind::Succeeded)]);
+        assert_eq!(adapter.execution, None);
+        assert_eq!(adapter.activity.is_busy(), !taken_in_turn);
+        if !taken_in_turn {
+            adapter.receive(lifecycle(&message, "started")).unwrap();
+            assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
+            let own = adapter
+                .receive(json!({"type":"result","uuid":"r2","subtype":"success","is_error":false}))
+                .unwrap();
+            assert!(finished(&own).is_empty(), "that turn answers no run");
+            assert!(!adapter.activity.is_busy());
+        }
+    }
 }
 
 #[test]
@@ -14900,6 +14981,7 @@ fn a_refused_model_restore_uses_the_launch_model_and_delivers_the_prompt() {
         session_id: uuid::Uuid::new_v4().to_string(),
         resumed: true,
         settings: saved.clone(),
+        limits: serde_json::Map::new(),
     };
     let session_id = identity.session_id.clone();
     let mut adapter = Claude {
@@ -15005,6 +15087,7 @@ fn restored_settings_keep_what_a_project_that_is_off_forbids() {
             session_id: uuid::Uuid::new_v4().to_string(),
             resumed: true,
             settings: saved,
+            limits: serde_json::Map::new(),
         }),
         ..Claude::default()
     };
@@ -15960,6 +16043,29 @@ fn auto_and_yolo_modes_are_advertised_and_sent_to_claude() {
                 .contains(&Event::PermissionMode(Some(mode.into())))
         );
     }
+    let ask = |adapter: &mut Claude, mode: &str| {
+        let step = adapter
+            .command(Command::SetPermissionMode { mode: mode.into() })
+            .unwrap();
+        let id = step.writes[0]["request_id"].clone();
+        move |adapter: &mut Claude| {
+            adapter
+                .receive(json!({"type":"control_response", "response":{
+                    "subtype":"error", "request_id":id, "error":"no"
+                }}))
+                .unwrap()
+                .events
+        }
+    };
+    let first = ask(&mut adapter, "plan");
+    let last = ask(&mut adapter, "manual");
+    let refused = |mode: &str| Event::PermissionModeRefused(mode.into());
+    assert!(!first(&mut adapter).contains(&refused("plan")));
+    assert!(last(&mut adapter).contains(&refused("manual")));
+
+    let during = ask(&mut adapter, "plan");
+    adapter.activity.start_turn();
+    assert!(!during(&mut adapter).contains(&refused("plan")));
 }
 
 #[test]

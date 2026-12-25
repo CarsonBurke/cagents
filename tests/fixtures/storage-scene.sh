@@ -66,7 +66,8 @@ env[b"LD_PRELOAD"] = library.encode()
 # The app starts a daemon of its own as soon as it misses this one.
 for attempt in range(8):
     if found := daemon():
-        os.kill(found[0], signal.SIGKILL if attempt else signal.SIGTERM)
+        # Asked, not killed: its supervisor would start a killed one again.
+        os.kill(found[0], signal.SIGTERM)
         for _ in range(6000):
             if not os.path.exists(f"/proc/{found[0]}"):
                 break

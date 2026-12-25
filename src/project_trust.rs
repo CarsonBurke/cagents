@@ -32,7 +32,7 @@ use crate::{
 mod off;
 
 pub use off::{
-    claude_mode_within, joined_server, start_claude_off, start_codex_off, start_off,
+    Asked, ClaudeOff, joined_server, start_claude_off, start_codex_off, start_off,
     without_servers_around,
 };
 
@@ -277,7 +277,7 @@ impl Place {
             project.kind == ProjectKind::Git && project.repository == folder
         };
         if !projects.iter().any(repository) {
-            return Self::of(folder, projects, home).or_else(|| Self::alone(folder, home));
+            return Self::of(folder, projects, home).or_else(|| Self::alone(folder, None));
         }
         let common = fs::canonicalize(folder).ok()?;
         let checkout = primary(&common).unwrap_or(common);
@@ -479,15 +479,30 @@ pub fn is_off_around(directory: &Path, home: Option<&Path>, settings: &AppSettin
 
 /// Whether new chats trust `folder`, one the settings list, by the person's
 /// choice in cagents, and the other folder it is off with, where it is.
+///
+/// The first is `None` where they haven't answered and trusting isn't
+/// automatic. What a provider doesn't hold back runs there, unlike where the
+/// project is off. A folder that can't be looked at may be off with another,
+/// so it is never said to be unanswered.
 pub fn listed(
     folder: &Path,
     projects: &[ModelProject],
     home: Option<&Path>,
     settings: &AppSettings,
-) -> (bool, Option<PathBuf>) {
-    let off = Place::listed(folder, projects, home)
+) -> (Option<bool>, Option<PathBuf>) {
+    let place = Place::listed(folder, projects, home);
+    let off = place
+        .as_ref()
         .and_then(|place| place.turned_off_by(|folder| answer(settings, folder)));
-    let trusted = off.is_none() && settings.trusts_project(folder) == Some(true);
+    let trusted = if off.is_some() {
+        Some(false)
+    } else {
+        settings.trusts_project(folder).or_else(|| match &place {
+            // A yes for the project it is a checkout of counts for it too.
+            Some(place) if place.standing != Standing::Unreadable => place.allowed(settings),
+            _ => Some(false),
+        })
+    };
     let own = crate::workspace_model::primary_checkout(folder);
     let off_with = off.map(|off| off.folder).filter(|folder| folder != own);
     (trusted, off_with)
@@ -607,9 +622,7 @@ pub enum Decision {
 /// that can't be must not turn into the default, which trusts.
 pub fn readable(read: crate::settings::FileRead) -> Option<AppSettings> {
     if let Some(problem) = &read.problem
-        && ["trust_projects_in_chats", "project_trust"]
-            .iter()
-            .any(|name| problem.hides(name))
+        && problem.hides_trust()
     {
         tracing::warn!(details = %problem.details, "Cannot read whether to trust projects");
         return None;
@@ -712,10 +725,10 @@ impl Brings {
     /// and how to have it.
     pub fn left_out(&self, remedy: &str) -> Item {
         let mut body = if self.found.is_empty() {
-            "This chat started without what the project may bring.".to_owned()
+            "This chat started without some of what the project may bring.".to_owned()
         } else {
             format!(
-                "This chat started without what the project brings: {}.",
+                "This chat started without these from the project: {}.",
                 self.found.join(", ")
             )
         };
@@ -752,6 +765,13 @@ impl Brings {
     }
 }
 
+/// What a chat of `provider` still runs of a project the person hasn't answered
+/// for. Codex and Muse hold hooks and MCP servers back until then.
+pub fn still_runs(provider: Provider, recipe: &LaunchRecipe) -> Option<String> {
+    (provider == Provider::Claude && claude::runs_the_rest(&recipe.arguments))
+        .then(|| "Its hooks, variables, helpers and other MCP servers still run.".into())
+}
+
 /// The row of a chat that started while the person's projects couldn't be read.
 pub fn projects_unread() -> Item {
     notice(
@@ -770,6 +790,50 @@ pub fn limits_not_taken() -> Item {
             "This chat asked for a stricter permission mode, which Codex didn’t take. The mode beside the message box is the one it has.".into(),
         )
     }
+}
+
+/// The row of a Codex chat that a goal or a waiting message set going before
+/// anything could hold it to its project's limits.
+pub fn reads_until_chosen() -> Item {
+    Item {
+        id: "cagents-project-reads-until-chosen".into(),
+        ..notice(
+            "This chat can only read files for now",
+            "A goal or a waiting message sets this chat going as soon as it opens, and its project is off. Choose a mode in the chat to let it do more.".into(),
+        )
+    }
+}
+
+/// The row of a resumed Codex chat whose project is off, for what it was saved
+/// with that can have come from the project and that nothing takes away: a
+/// `mode` nobody is known to have picked, a permission `profile`, and `folders`
+/// it can write to. `None` without any.
+pub fn kept_from_project(mode: bool, profile: Option<&str>, folders: &[&str]) -> Option<Item> {
+    let quoted = |name: &str| format!("“{}”", plain(name, MAX_NAME));
+    let mode = mode.then(|| {
+        "Its permission mode allows more than your own Codex configuration, and may come from the project. Choose a mode in the chat to keep or change it.".to_owned()
+    });
+    let profile = profile.map(|profile| {
+        format!(
+            "Codex keeps the permission profile {} for it, which your own configuration doesn’t choose. Choose a mode in the chat to leave it.",
+            quoted(profile)
+        )
+    });
+    let folders = (!folders.is_empty()).then(|| {
+        let names: Vec<_> = folders.iter().map(|folder| quoted(folder)).collect();
+        format!(
+            "Codex saved {} with the chat, so commands can write there in any mode that lets them write files. Start a new chat to end that.",
+            enumerated(&names)
+        )
+    });
+    let sentences: Vec<_> = mode.into_iter().chain(profile).chain(folders).collect();
+    (!sentences.is_empty()).then(|| Item {
+        id: "cagents-project-kept".into(),
+        ..notice(
+            "This chat may still have more from the project",
+            sentences.join(" "),
+        )
+    })
 }
 
 /// The row about a chat's project. A chat has one, whichever process shows it.
@@ -873,16 +937,42 @@ pub struct CodexTrust {
     /// The sandbox and approval policy to start the thread with where its
     /// launch names none, by their names in `thread/start`.
     pub modes: BTreeMap<&'static str, &'static str>,
-    /// Those that hold whatever its launch names, and when it is resumed.
+    /// Those that hold in place of looser ones, also when it is resumed. None
+    /// is stricter than a mode somebody asked for with the launch.
     pub limits: BTreeMap<&'static str, &'static str>,
     /// Those of the limits a resume itself is sent with. Each is the strictest
     /// mode there is, so it needs no look at the one the thread has. A goal or
     /// a waiting message can go on as soon as the thread is back.
     pub resumed: BTreeMap<&'static str, &'static str>,
-    /// More of the thread's configuration.
+    /// What else holds for the sandbox a resumed thread was saved with, where
+    /// the project is off.
+    pub saved: Option<SavedSandbox>,
+    /// More of the thread's configuration. The sandbox's part of it is for a
+    /// new thread: Codex gives up the one a thread was saved with for it.
     pub settings: Map<String, Value>,
     /// The project's settings that may limit the chat and couldn't be kept.
     pub left: BTreeSet<String>,
+}
+
+/// What a project that is off leaves of the sandbox and modes a Codex thread was
+/// saved with, which can have come from the project's own file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SavedSandbox {
+    /// The sandbox its launch names, where the person's own may allow more:
+    /// Codex goes by that one if it can't restore the thread's.
+    pub mode: Option<&'static str>,
+    /// The loosest sandbox and approval policy it is known to have without the
+    /// project, by their names in `thread/start`. One that may be any, or that
+    /// can't be told, isn't here.
+    pub known: BTreeMap<&'static str, &'static str>,
+    /// Settings of a sandbox that writes to the project, by their names in
+    /// `thread/settings/update`.
+    pub workspace: BTreeMap<&'static str, bool>,
+    /// The permission profiles the person's own configuration goes by.
+    pub profiles: BTreeSet<String>,
+    /// The folders, besides its own, that the person's configuration or the
+    /// launch lets the chat write to.
+    pub folders: BTreeSet<PathBuf>,
 }
 
 impl CodexTrust {
@@ -1435,6 +1525,13 @@ mod claude {
             .filter_map(Value::as_str)
     }
 
+    /// Whether a launch with `arguments` leaves the project's hooks and MCP
+    /// servers to Claude Code, which runs most of them without trust.
+    pub(super) fn runs_the_rest(arguments: &[String]) -> bool {
+        let options = Options::of(arguments);
+        !options.is_reduced && options.takes_project_servers
+    }
+
     /// What a launch's own options leave of a project's configuration.
     pub(super) struct Options<'a> {
         pub(super) sources: BTreeSet<&'a str>,
@@ -1502,7 +1599,7 @@ mod codex {
         pub(super) key: &'static str,
         pub(super) setting: &'static str,
         /// The settings that can choose it instead.
-        elsewhere: &'static [&'static str],
+        pub(super) elsewhere: &'static [&'static str],
         /// The strictest first.
         pub(super) modes: &'static [&'static str],
         /// The list of what the computer's policy allows of it.
@@ -1526,7 +1623,7 @@ mod codex {
     };
 
     impl Choice {
-        fn rank(&self, mode: &str) -> Option<usize> {
+        pub(super) fn rank(&self, mode: &str) -> Option<usize> {
             self.modes.iter().position(|known| *known == mode)
         }
 
@@ -1537,6 +1634,12 @@ mod codex {
                 "on-failure" => "on-request",
                 mode => mode,
             }
+        }
+
+        /// What keeps a thread from doing more than the mode at `rank`, if
+        /// anything does more.
+        pub(super) fn limit(&self, rank: usize) -> Option<(&'static str, &'static str)> {
+            (rank + 1 < self.modes.len()).then(|| (self.setting, self.mode(rank)))
         }
 
         /// How strict `project` asks to be. A value cagents doesn't know may
@@ -1576,6 +1679,16 @@ mod codex {
             self.configurations
                 .iter()
                 .any(|configuration| keys.iter().any(|key| configuration.contains_key(*key)))
+        }
+
+        /// The permission profiles it can go by.
+        pub(super) fn profiles(&self) -> BTreeSet<String> {
+            self.configurations
+                .iter()
+                .chain([&self.requirements])
+                .filter_map(|configuration| configuration.get("default_permissions")?.as_str())
+                .map(str::to_owned)
+                .collect()
         }
 
         /// The setting `path` leads to.
@@ -1618,7 +1731,11 @@ mod codex {
 
         /// What the person's `choice` is, or the launch's where `launched`
         /// names one. An error where it can't be told.
-        fn rank(&self, choice: &Choice, launched: &Launched) -> Result<Option<usize>, Left> {
+        pub(super) fn rank(
+            &self,
+            choice: &Choice,
+            launched: &Launched,
+        ) -> Result<Option<usize>, Left> {
             let mode = match launched.get(choice.setting) {
                 Some(mode) => *mode,
                 None if self.named(choice.elsewhere) => return Err(Left),
@@ -1679,6 +1796,63 @@ mod codex {
             } else {
                 Err(Left)
             }
+        }
+
+        /// The person's own mode of `choice` where the project's at `wanted`
+        /// allows more, `None` where it doesn't. An error where theirs can't
+        /// be told.
+        pub(super) fn looser(
+            &self,
+            choice: &Choice,
+            wanted: usize,
+        ) -> Result<Option<&'static str>, Left> {
+            // Codex puts the administrator's before a project's.
+            let managed = self
+                .configurations
+                .last()
+                .is_some_and(|managed| managed.contains_key(choice.key));
+            if managed || wanted == 0 {
+                return Ok(None);
+            }
+            let own = match self.rank(choice, &Launched::new())? {
+                Some(own) => own,
+                None => self
+                    .defaults()
+                    .get(choice.setting)
+                    .and_then(|mode| choice.rank(mode))
+                    .ok_or(Left)?,
+            };
+            if wanted <= own {
+                return Ok(None);
+            }
+            let mode = choice.mode(own);
+            if self.allows(choice, mode) {
+                Ok(Some(mode))
+            } else {
+                Err(Left)
+            }
+        }
+
+        /// The loosest mode of `choice` a thread can have without the project:
+        /// the person's own, or the one at `asked`, which its launch named for
+        /// somebody. `None` where that is any mode, or can't be told.
+        pub(super) fn known(
+            &self,
+            choice: &Choice,
+            asked: Option<usize>,
+        ) -> Option<(&'static str, &'static str)> {
+            // Codex puts the administrator's before a project's.
+            let managed = self
+                .configurations
+                .last()
+                .is_some_and(|managed| managed.contains_key(choice.key));
+            if managed {
+                return None;
+            }
+            // In a project it trusted before, Codex lets a chat write.
+            let own = self.rank(choice, &Launched::new()).ok()?.unwrap_or(1);
+            let rank = asked.map_or(own, |asked| asked.max(own));
+            (rank + 1 < choice.modes.len()).then(|| (choice.setting, choice.modes[rank]))
         }
 
         /// The strictest mode of `choice`, for where what the project forbids

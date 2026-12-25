@@ -121,6 +121,10 @@ impl Codex {
                 return Ok(step);
             }
             let pending = match pending {
+                Pending::BeforeResume { queue, renamed } => {
+                    self.looked_before_resume(queue, renamed, &frame, &mut step)?;
+                    return Ok(step);
+                }
                 Pending::Goal(request) => {
                     self.goal_answered(request, &frame, &mut step)?;
                     return Ok(step);
@@ -141,6 +145,16 @@ impl Codex {
                     }
                     return Ok(step);
                 }
+                Pending::GoalOn => {
+                    self.goal_on_answered(&frame, &mut step);
+                    return Ok(step);
+                }
+                Pending::GoalRest => {
+                    self.goal_rest_answered(&frame, &mut step);
+                    return Ok(step);
+                }
+                // Its report counted already.
+                Pending::ReportedMode => return Ok(step),
                 pending => pending,
             };
             if matches!(pending, Pending::RetiredChild) {
@@ -183,7 +197,7 @@ impl Codex {
             // The composer that wrote the message waits for this answer.
             let prompt = matches!(
                 pending,
-                Pending::Turn { .. } | Pending::Steer | Pending::QueueAdd
+                Pending::Turn { .. } | Pending::Steer | Pending::QueueAdd(_)
             )
             .then(|| string(&frame, "id").map(str::to_owned))
             .transpose()?;
@@ -255,7 +269,7 @@ impl Codex {
                     // for the thread.
                     let (trust, notice) = fallback.without_project(refusal);
                     self.trust_project(trust);
-                    self.project_notice = Some(notice);
+                    self.project_notices.push(notice);
                     self.attach(renamed.clone(), &mut step)?;
                     return Ok(step);
                 }
@@ -332,17 +346,77 @@ impl Codex {
                 }
                 // A server without the read compacts where its model's
                 // default says, which the usage reading still gives.
-                if matches!(pending, Pending::ChildList { .. } | Pending::Config) {
+                if matches!(pending, Pending::Config) {
+                    self.confirmed_policy.config_unread(error);
+                    self.open_with_config(&mut step)?;
                     return Ok(step);
                 }
-                if matches!(pending, Pending::QueueList) {
+                if matches!(pending, Pending::Profile) {
+                    self.profile_refused(error, &mut step);
+                    return Ok(step);
+                }
+                // The fork opens without, which is told with it.
+                if let Pending::ForkMode { id } = &pending {
+                    self.fork_mode_answered(id, false, &mut step);
+                    return Ok(step);
+                }
+                if let Pending::ForkGoal { id } = &pending {
+                    self.fork_goal_answered(id, None, &mut step);
+                    return Ok(step);
+                }
+                if let Pending::ForkFrees { id, frees } = &pending {
+                    self.fork_freed(id, *frees, Some(error), &mut step);
+                    return Ok(step);
+                }
+                if self.unarchives_for(&pending, error, &mut step)? {
+                    return Ok(step);
+                }
+                if let Pending::PermissionMode { mode, .. } = &pending {
+                    if mode_switch::gives_full_access(mode)
+                        && !self.pending.values().any(|pending| {
+                            matches!(pending, Pending::PermissionMode { mode, .. } if mode_switch::gives_full_access(mode))
+                        })
+                    {
+                        self.confirmed_policy.full_access_refused();
+                    }
+                    self.tell_refused_mode(mode, error, &mut step);
+                    self.settle_refused();
+                    self.mode_refused(&mut step);
+                }
+                if matches!(pending, Pending::ChildList { .. }) {
+                    return Ok(step);
+                }
+                if matches!(pending, Pending::QueueList(_)) {
                     self.queue_unlisted(&mut step)?;
                 }
-                if matches!(pending, Pending::QueueList) && error["code"].as_i64() == Some(-32601) {
+                if matches!(pending, Pending::QueueList(_))
+                    && error["code"].as_i64() == Some(-32601)
+                {
                     self.queue_available = false;
                     self.queue_listing.clear();
                     step.events.push(Event::QueueChanged(Vec::new()));
                     step.events.push(Event::Capabilities(self.capabilities()));
+                    return Ok(step);
+                }
+                // A server too old to keep a queue left nothing in it, nor is
+                // there anything of a thread that has no record.
+                if matches!(pending, Pending::LeftQueue)
+                    && (confirmed::keeps_no_queue(error) || resume_settings::has_no_record(error))
+                {
+                    self.empty_left_queue(&json!({"data":[]}), &mut step)?;
+                    return Ok(step);
+                }
+                if matches!(
+                    pending,
+                    Pending::LeftGoal { .. } | Pending::LeftGoalPause { .. }
+                ) && (goal::leaves_none(error)
+                        // An ordinary opening goes on as it would without
+                        // the read.
+                        || matches!(pending, Pending::LeftGoal { .. }) && self.restore.is_none())
+                {
+                    let unread =
+                        !goal::leaves_none(error) && !resume_settings::has_no_record(error);
+                    self.attach_without_goal(unread, &mut step)?;
                     return Ok(step);
                 }
                 if matches!(pending, Pending::Skills) {
@@ -358,7 +432,21 @@ impl Codex {
                     self.models = std::mem::take(&mut self.listing);
                     self.model_events(&mut step);
                 }
-                if let Pending::QueueDelete(id) = &pending {
+                if let Pending::QueueStart(_, Some(id)) = &pending
+                    && error["code"] == -32600
+                {
+                    // Codex went on to its queue first, so the message has its
+                    // turn already. What else was written may still wait.
+                    if error["message"] == format!("queued submission not found: {id}") {
+                        self.read_queue(&mut step)?;
+                        return Ok(step);
+                    }
+                    // Another turn began first, and the queue goes after it.
+                    if error["message"] == "thread already has an active or pending turn" {
+                        return Ok(step);
+                    }
+                }
+                if let Pending::QueueDelete { id, .. } = &pending {
                     let unsupported = error["code"].as_i64() == Some(-32601);
                     // Whatever the queue holds now, this entry was not taken
                     // out of it by the request.
@@ -416,9 +504,45 @@ impl Codex {
                         detail: chat::TURN_FAILED.into(),
                     });
                 }
+                if matches!(pending, Pending::Unloaded) && resume_settings::has_no_record(error) {
+                    self.show_unsaved(&mut step)?;
+                    return Ok(step);
+                }
+                let attaches = matches!(pending, Pending::Attach { .. });
+                if attaches && self.unloaded && self.thread.is_none() {
+                    self.start_refused(error, &mut step);
+                    return Ok(step);
+                }
+                let lists_queue = matches!(pending, Pending::LeftQueue);
+                let nothing = if lists_queue {
+                    resume_settings::queue_has_no_record(error)
+                } else {
+                    error["code"] == -32600 && resume_settings::has_no_record(error)
+                };
+                if self.opening.is_some()
+                    && self.thread.is_some()
+                    && (lists_queue
+                        || attaches && (nothing || resume_settings::refuses_settings(error)))
+                {
+                    self.open_after(error, nothing, &mut step)?;
+                    return Ok(step);
+                }
+                if matches!(pending, Pending::LeftGoalPause { .. })
+                    && self.goes_on_unpaused(&mut step)?
+                {
+                    return Ok(step);
+                }
                 let fatal = matches!(
                     pending,
-                    Pending::Initialize | Pending::Attach { .. } | Pending::Limits
+                    Pending::Initialize
+                        | Pending::LeftQueue
+                        | Pending::LeftQueueDelete
+                        | Pending::Unloaded
+                        | Pending::LeftGoal { .. }
+                        | Pending::LeftGoalPause { .. }
+                        | Pending::Attach { .. }
+                        | Pending::Unarchive(_)
+                        | Pending::Limits
                 );
                 let message = format!(
                     "{}{}",
@@ -432,6 +556,18 @@ impl Codex {
                         .map(str::to_owned)
                         .unwrap_or_else(|| error.to_string())
                 );
+                let message = match pending {
+                    Pending::Attach { .. } if self.restore.is_some() => {
+                        self.goals.with_resting(confirmed::resume_refused(&message))
+                    }
+                    Pending::Attach { .. } | Pending::Unarchive(_) | Pending::Limits => {
+                        self.goals.with_resting(message)
+                    }
+                    Pending::LeftGoal { .. } | Pending::LeftGoalPause { .. } => {
+                        self.goal_not_paused(&message)
+                    }
+                    _ => message,
+                };
                 if let Some(request) = prompt {
                     step.prompt_acknowledgement = Some(PromptAcknowledgement::Settled {
                         request,
@@ -464,10 +600,14 @@ impl Codex {
                 .ok_or("Codex RPC response is missing result/error")?;
             match pending {
                 Pending::IdleGoal { .. }
+                | Pending::BeforeResume { .. }
                 | Pending::Goal(_)
                 | Pending::GoalModel
-                | Pending::GoalStop { .. } => {
-                    unreachable!("goal answers handled before provider outcomes")
+                | Pending::GoalStop { .. }
+                | Pending::GoalOn
+                | Pending::GoalRest
+                | Pending::ReportedMode => {
+                    unreachable!("handled before provider outcomes")
                 }
                 Pending::LoginRecovery {
                     failure,
@@ -525,22 +665,27 @@ impl Codex {
                     self.server_identity = identity;
                     step.writes
                         .push(json!({"method":"initialized","params":{}}));
-                    self.attach(None, &mut step)?;
-                    self.call(
-                        &mut step,
-                        "model/list",
-                        json!({"limit":100}),
-                        Pending::Models,
-                    )?;
-                    // Configuration layers - the home's, the project's,
-                    // profiles and overrides - are Codex's to resolve.
-                    self.call(
-                        &mut step,
-                        "config/read",
-                        json!({"includeLayers":false,"cwd":self.cwd}),
-                        Pending::Config,
-                    )?;
-                    self.skills(&mut step)?;
+                    if self.restore.is_some() {
+                        self.list_left_queue(&mut step)?;
+                    } else if self.thread.is_some()
+                        && (self.retained_identity.is_none() || self.goals.was_paused_here())
+                    {
+                        self.read_left_goal(&mut step)?;
+                    } else {
+                        self.attach_thread(&mut step)?;
+                    }
+                }
+                Pending::LeftQueue => self.empty_left_queue(result, &mut step)?,
+                Pending::LeftGoal { .. } => self.left_goal_read(result, &mut step)?,
+                Pending::LeftGoalPause { .. } => self.left_goal_paused(result, &mut step)?,
+                Pending::LeftQueueDelete => {
+                    if !self
+                        .pending
+                        .values()
+                        .any(|pending| matches!(pending, Pending::LeftQueueDelete))
+                    {
+                        self.list_left_queue(&mut step)?;
+                    }
                 }
                 Pending::Attach {
                     renamed,
@@ -554,6 +699,16 @@ impl Codex {
                                 .into(),
                         );
                     }
+                    let asked = match self.restore.take() {
+                        Some(restore) => {
+                            restore
+                                .check(result)
+                                .map_err(|message| self.goals.with_resting(message))?;
+                            Some(restore.settings)
+                        }
+                        None => self.opening.take(),
+                    };
+                    self.confirmed_policy.attached(result);
                     let fresh = self.thread.is_none();
                     if fresh {
                         self.cursor = None;
@@ -564,6 +719,8 @@ impl Codex {
                     self.thread = Some(id.into());
                     self.renumbers_items = renumbers_items(thread);
                     self.attached = true;
+                    // From here on only the person archives it.
+                    self.unarchives = false;
                     self.direct_input = thread["canAcceptDirectInput"].as_bool() == Some(true);
                     self.idle_retirement.launch_approval = result["approvalPolicy"].clone();
                     self.idle_retirement.launch_sandbox = result["sandbox"].clone();
@@ -578,10 +735,12 @@ impl Codex {
                     self.running_model = self.effective_model.clone();
                     self.running_reasoning = self.effective_reasoning.clone();
                     self.observe_scalar_busy(thread["status"]["type"] == "active");
-                    self.report_permission_mode(
-                        permission_mode(&result["approvalPolicy"], &result["sandbox"]),
-                        &mut step,
-                    );
+                    let mode = asked
+                        .as_ref()
+                        .and_then(|asked| self.check_settings(asked, result, &mut step));
+                    let shown = self.mode_opened_in(asked.as_ref(), result, mode.is_some());
+                    self.mode_attached(shown, &mut step);
+                    self.go_on_with(mode.as_deref(), &mut step);
                     step.events
                         .push(Event::Waiting(waiting_on_user(&thread["status"])));
                     let cleared = matches!(renamed, Some(None));
@@ -632,19 +791,36 @@ impl Codex {
                         {
                             self.adopt_turn(id, &mut step);
                         }
+                    } else if self.history_loading {
+                        // Asked for while the thread was only shown.
+                        self.history_refresh = true;
                     } else {
                         self.history(&mut step, None)?;
                     }
+                    self.tell_unconfirmed(&mut step);
                     if !fresh && self.terminals.joined_server {
                         self.list_terminals(&mut step)?;
                     }
-                    if let Some(notice) = self.project_notice.take() {
-                        step.events.push(Event::Item(notice));
-                    }
-                    let looser = self.looser_than_limits(result);
+                    let notices = self.project_notices.drain(..).map(Event::Item);
+                    step.events.extend(notices);
+                    let looser = self.looser_than_limits(result, !fresh);
+                    let kept = self
+                        .trust
+                        .as_ref()
+                        .filter(|_| !fresh)
+                        .and_then(|trust| kept_from_project(trust, result, &looser));
+                    step.events.extend(kept.map(Event::Item));
+                    // The person can have chosen more, and a mode on its way is
+                    // within them.
+                    let looser = if self.chose_permissions || mode.is_some() {
+                        serde_json::Map::new()
+                    } else {
+                        looser
+                    };
                     // The policy may be one the configuration asks for.
                     let policy = &result["approvalPolicy"];
-                    let asks_less = self.start["approvalPolicy"] == APPROVALS[0]
+                    let asks_less = asked.is_none()
+                        && self.start["approvalPolicy"] == APPROVALS[0]
                         && policy.is_string()
                         && policy != APPROVALS[0];
                     if fresh && (asks_less || !looser.is_empty()) {
@@ -658,6 +834,10 @@ impl Codex {
                 }
                 Pending::Config => {
                     let config = &result["config"];
+                    let trusts_project = self.trusts_project();
+                    self.confirmed_policy.config_read(result, trusts_project);
+                    self.find_profile(config);
+                    self.open_with_config(&mut step)?;
                     let token_budget = &config["features"]["token_budget"];
                     self.context_config = ContextConfig {
                         // A limit scoped to what grows after the carried
@@ -963,6 +1143,11 @@ impl Codex {
                     let owns_current = notification_revision == self.notification_revision
                         || self.turn_boundary.current() == Some(id);
                     let early_completion = early.remove(id);
+                    let seen = self.turn_boundary.last_started() == Some(id)
+                        || early_completion
+                            .as_ref()
+                            .is_some_and(|early| early.terminal_observed);
+                    self.named_turn = (!seen).then(|| (id.to_owned(), std::time::Instant::now()));
                     // Only this answer binds the held Stop to our submitted
                     // request. A shared connection can announce another
                     // client's start before the answer names our turn. The
@@ -1105,12 +1290,12 @@ impl Codex {
                     }
                     self.reread(&mut step)?;
                 }
-                Pending::QueueAdd => self.read_queue(&mut step)?,
-                Pending::QueueStart => {
+                Pending::QueueAdd(_) => self.read_queue(&mut step)?,
+                Pending::QueueStart(..) => {
                     self.turn_taken_up(&frame["id"]);
                     self.read_queue(&mut step)?;
                 }
-                Pending::QueueDelete(id) => {
+                Pending::QueueDelete { id, .. } => {
                     self.submissions.removed(&id);
                     step.events.push(Event::QueueRemoval(chat::QueueRemoval {
                         id,
@@ -1118,19 +1303,15 @@ impl Codex {
                     }));
                     self.read_queue(&mut step)?;
                 }
-                Pending::Fork => {
-                    let id = string(&result["thread"], "id")?;
-                    if uuid::Uuid::parse_str(id).is_err() || self.thread.as_deref() == Some(id) {
-                        return Err("Codex did not create a distinct conversation".into());
-                    }
-                    self.call(
-                        &mut step,
-                        "thread/unsubscribe",
-                        json!({"threadId":id}),
-                        Pending::Other,
-                    )?;
-                    step.events.push(Event::Forked(id.into()));
+                Pending::Fork => self.fork_made(result, &mut step)?,
+                Pending::ForkMode { id } => self.fork_mode_answered(&id, true, &mut step),
+                Pending::ForkGoal { id } => {
+                    self.fork_goal_answered(&id, Some(&result["goal"]), &mut step);
                 }
+                Pending::ForkFrees { id, frees } => {
+                    self.fork_freed(&id, frees, None, &mut step);
+                }
+                Pending::Unarchive(asked) => self.open_unarchived(*asked, &mut step)?,
                 Pending::ChildList { generation, .. } if generation != self.listing_generation => {}
                 Pending::ChildList {
                     listed, deferred, ..
@@ -1246,7 +1427,8 @@ impl Codex {
                             return Ok(step);
                         }
                         self.read_child_name(&id, &result["thread"], &mut step);
-                        let looser = self.looser_than_limits(result);
+                        self.check_child(&id, result, &mut step);
+                        let looser = self.looser_than_limits(result, true);
                         if !self.chose_permissions && !looser.is_empty() {
                             self.hold_to_limits(&id, looser, &mut step)?;
                         }
@@ -1330,7 +1512,7 @@ impl Codex {
                         }
                     }
                 }
-                Pending::QueueList => {
+                Pending::QueueList(_) => {
                     if let Err(message) = self.queue_page(result, &mut step) {
                         self.queue_listing.clear();
                         self.queue_unlisted(&mut step)?;
@@ -1375,16 +1557,25 @@ impl Codex {
                         )?;
                     }
                 }
+                Pending::Unloaded => self.show_unloaded(result, &mut step)?,
                 Pending::Limits => self.finish_setup(&mut step),
                 Pending::PermissionMode {
                     mode,
                     beyond_limits,
                 } => {
                     self.chose_permissions = beyond_limits;
+                    // An earlier change's reply says nothing of a later one.
+                    if !self
+                        .pending
+                        .values()
+                        .any(|pending| matches!(pending, Pending::PermissionMode { .. }))
+                    {
+                        self.confirmed_policy.accepted();
+                        self.settle_answered();
+                    }
                     // The report may have come first. With another choice
                     // still unreported, the mode shown may not be the last.
-                    if self.mode_unreported.is_some()
-                        || self.permission_mode.as_deref() != Some(mode.as_str())
+                    if self.mode_unreported.is_some() || self.reported_mode() != Some(mode.as_str())
                     {
                         self.mode_unreported = Some((mode, std::time::Instant::now()));
                     }
@@ -1398,7 +1589,8 @@ impl Codex {
                 Pending::CourierSteer { .. } | Pending::Steer => {
                     self.message_taken(string(&frame, "id")?, None, &mut step)?;
                 }
-                Pending::Interrupt(_) => {}
+                // Codex reports whether it took the profile.
+                Pending::Interrupt(_) | Pending::Profile => {}
                 Pending::TurnModel {
                     turn,
                     model,
@@ -1600,10 +1792,12 @@ impl Codex {
                             }
                         });
                     } else if changed
-                        && let Some(Pending::Attach { renamed, .. }) = self
-                            .pending
-                            .values_mut()
-                            .find(|pending| matches!(pending, Pending::Attach { .. }))
+                        && let Some(renamed) =
+                            self.pending.values_mut().find_map(|pending| match pending {
+                                Pending::Attach { renamed, .. }
+                                | Pending::BeforeResume { renamed, .. } => Some(renamed),
+                                _ => None,
+                            })
                     {
                         *renamed = Some(title);
                     }
@@ -1620,6 +1814,7 @@ impl Codex {
             }
             "thread/settings/updated" => {
                 let settings = &params["threadSettings"];
+                self.confirmed_policy.updated(settings);
                 if self.idle_retirement.policy_confirmed() {
                     self.idle_retirement.observe_settings(settings);
                 }
@@ -1641,13 +1836,19 @@ impl Codex {
                     step.events.push(Event::Capabilities(self.capabilities()));
                 }
                 // An update of other settings leaves the mode as it was.
-                if settings.get("approvalPolicy").is_some()
-                    || settings.get("sandboxPolicy").is_some()
+                let tells = self.switch_reported(settings, &mut step);
+                if tells
+                    && (settings.get("approvalPolicy").is_some()
+                        || settings.get("sandboxPolicy").is_some())
                 {
-                    self.report_permission_mode(
-                        permission_mode(&settings["approvalPolicy"], &settings["sandboxPolicy"]),
-                        &mut step,
-                    );
+                    let mode = (!self.confirmed_policy.on_the_way())
+                        .then(|| {
+                            permission_mode(&settings["approvalPolicy"], &settings["sandboxPolicy"])
+                        })
+                        .flatten();
+                    if self.unconfirmed.is_none() || self.switches_to(mode.as_deref()) {
+                        self.mode_reported(mode, &mut step);
+                    }
                 }
                 if !self.selection_dirty {
                     self.selected = params["threadSettings"]["model"]
@@ -1666,15 +1867,25 @@ impl Codex {
                 };
                 let turn = &params["turn"];
                 let turn_id = string(turn, "id")?;
+                let named = self
+                    .named_turn
+                    .take_if(|(named, _)| named.as_str() == turn_id)
+                    .is_some()
+                    // While another turn is current it can't take over.
+                    && self.turn_boundary.current().is_none();
                 if method == "turn/started" {
                     self.live_turns.insert(turn_id.to_owned());
                     self.idle_retirement.refresh_goal();
                     let same_model_turn = self.model_turn.as_deref() == Some(turn_id);
-                    if (self.recent_model_turns.iter().any(|id| id == turn_id) && !same_model_turn)
-                        || (same_model_turn
-                            && (self.model_turn_settled
-                                || (!self.activity.is_busy()
-                                    && self.turn_boundary.current() != Some(turn_id))))
+                    // One that Codex named for a message can start only after
+                    // another it began by itself.
+                    if !named
+                        && ((self.recent_model_turns.iter().any(|id| id == turn_id)
+                            && !same_model_turn)
+                            || (same_model_turn
+                                && (self.model_turn_settled
+                                    || (!self.activity.is_busy()
+                                        && self.turn_boundary.current() != Some(turn_id)))))
                     {
                         step.suppress_current_notification = true;
                         return Ok(step);
@@ -1700,17 +1911,21 @@ impl Codex {
                             .then(|| self.effective_reasoning.clone())
                             .flatten();
                         self.bind_model_turn(turn_id);
-                        if awaiting_ack {
+                        if awaiting_ack || named {
                             self.goals.turn_prompted();
                         } else {
-                            self.goals.turn_began();
+                            self.turn_began_by_itself(turn_id);
                         }
+                        self.settle_turn_began(&mut step);
                         // Without it, a refusal asks again.
-                        if self.submissions.turn_started()
+                        if self.submissions.turn_started(turn_id)
                             && let Err(error) = self.read_queue(&mut step)
                         {
                             tracing::debug!(%error, "Could not read the queue a turn may have used");
                         }
+                    } else if named {
+                        self.goals.turn_prompted();
+                        self.settle_turn_began(&mut step);
                     }
                 }
                 // A completed ID is current only when a start, active attach,
@@ -1863,6 +2078,10 @@ impl Codex {
                     self.lifecycle_revision = self.lifecycle_revision.saturating_add(1);
                     if method == "turn/completed" {
                         self.activity.end_turn();
+                        if let Some((_, since)) = &mut self.named_turn {
+                            *since = std::time::Instant::now();
+                        }
+                        self.settle_mode(&mut step);
                     }
                     self.subagent_waiting = false;
                     self.subagent_detail = turn_detail(&turn["status"]);
@@ -2350,7 +2569,72 @@ impl Codex {
     }
 
     /// Starts this conversation's thread, or resumes the one it has.
-    fn attach(&mut self, renamed: Option<Option<String>>, step: &mut Step) -> Result<(), String> {
+    pub(super) fn attach(
+        &mut self,
+        renamed: Option<Option<String>>,
+        step: &mut Step,
+    ) -> Result<(), String> {
+        // Codex starts a turn of its own right after its answer, before
+        // anything can hold the thread to the limits of a project that is off.
+        // Only reading needs no look: it goes with the resume. Nor does a mode
+        // that the person just chose for a chat that isn't loaded.
+        let held_after = self.thread.is_some()
+            && !self.unloaded
+            && self.trust.as_ref().is_some_and(|trust| {
+                trust.saved.is_some() && !trust.resumed.contains_key("sandbox")
+            });
+        if held_after {
+            if self.goals.unread {
+                return self.open_thread(renamed, true, step);
+            }
+            let pending = Pending::BeforeResume {
+                queue: false,
+                renamed,
+            };
+            let params = json!({"threadId":self.thread});
+            return self.call(step, "thread/goal/get", params, pending);
+        }
+        self.open_thread(renamed, false, step)
+    }
+
+    /// Takes the answer whether something sets the thread going by itself. Such
+    /// a one is resumed only reading, since that is the one sandbox sure not to
+    /// allow more than it may have.
+    fn looked_before_resume(
+        &mut self,
+        queue: bool,
+        renamed: Option<Option<String>>,
+        frame: &Value,
+        step: &mut Step,
+    ) -> Result<(), String> {
+        let result = &frame["result"];
+        let waits = match frame.get("error") {
+            // This Codex, or this thread, has none.
+            Some(error) => !matches!(error["code"].as_i64(), Some(-32600 | -32601)),
+            None if queue => result["data"]
+                .as_array()
+                .is_none_or(|waiting| !waiting.is_empty()),
+            None => result["goal"]["status"] == "active",
+        };
+        if waits || queue {
+            return self.open_thread(renamed, waits, step);
+        }
+        let pending = Pending::BeforeResume {
+            queue: true,
+            renamed,
+        };
+        let params = json!({"threadId":self.thread,"limit":1});
+        self.call(step, "thread/queue/list", params, pending)
+    }
+
+    /// Starts or resumes it, where it can go on by itself with nothing but
+    /// reading.
+    fn open_thread(
+        &mut self,
+        renamed: Option<Option<String>>,
+        only_reads: bool,
+        step: &mut Step,
+    ) -> Result<(), String> {
         let (method, mut params) = if self.thread.is_some() {
             (
                 "thread/resume",
@@ -2359,7 +2643,46 @@ impl Codex {
         } else {
             ("thread/start", self.start.clone())
         };
-        self.settle_project(&mut params, self.thread.is_some());
+        if let (Some(restore), Some(trust)) = (&mut self.restore, &self.trust) {
+            restore.keep_within(trust);
+        }
+        // The project may have been settled anew since they were found.
+        let opening = self.opening.take();
+        self.opening = opening.map(|settings| self.within_limits(settings));
+        // What a permission profile denies would be lost with it, and its mode
+        // is within the limits, or nothing goes on before that is set.
+        let asked = self.restore.as_ref().map(|restore| &restore.settings);
+        let under_profile = asked
+            .or(self.opening.as_ref())
+            .is_some_and(resume_settings::ResumeSettings::names_profile);
+        let only_reads = only_reads && !under_profile;
+        if only_reads {
+            self.project_notices
+                .push(crate::project_trust::reads_until_chosen());
+            if let Some(restore) = &mut self.restore {
+                restore.only_read();
+            }
+            self.opening = self
+                .opening
+                .take()
+                .map(resume_settings::ResumeSettings::only_reading);
+        }
+        let named = match (&self.restore, &self.opening) {
+            (Some(restore), _) => {
+                restore.request(&mut params);
+                true
+            }
+            (None, Some(settings)) => {
+                settings.name_in(&mut params);
+                true
+            }
+            (None, None) => false,
+        };
+        // What is named is within the project's limits already.
+        self.settle_project(&mut params, self.thread.is_some() && !named);
+        if only_reads {
+            params["sandbox"] = SANDBOXES[0].0.into();
+        }
         let pending = Pending::Attach {
             renamed,
             source_order: self.next_id.saturating_add(1),
@@ -2367,13 +2690,25 @@ impl Codex {
         self.call(step, method, params, pending)
     }
 
-    /// Tells the thread `params` starts or resumes what is settled about its
-    /// project, and `limited` one the strictest modes with it.
+    /// Tells the thread `params` starts, resumes or branches off what is settled
+    /// about its project, and `limited` one the strictest modes with it.
     pub(super) fn settle_project(&self, params: &mut Value, limited: bool) {
         let Some(trust) = &self.trust else {
             return;
         };
         for (setting, value) in trust.configuration() {
+            if setting == super::WORKSPACE_WRITE {
+                // Folders and network access are named beside those limits.
+                let named = params["config"].get_mut(super::WORKSPACE_WRITE);
+                if let (Some(Value::Object(named)), Value::Object(limits)) = (named, &value) {
+                    named.extend(limits.clone());
+                    continue;
+                }
+                // With any of these, Codex doesn't restore the thread's sandbox.
+                if params.get("threadId").is_some() {
+                    continue;
+                }
+            }
             params["config"][setting] = value;
         }
         if limited {
@@ -2384,12 +2719,18 @@ impl Codex {
     }
 
     /// The limits of a project that is off that the thread does more than, by
-    /// `reply`, as Codex's settings.
-    fn looser_than_limits(&self, reply: &Value) -> serde_json::Map<String, Value> {
-        self.trust
-            .as_ref()
-            .map(|trust| beyond_limits(trust, &reply["approvalPolicy"], &reply["sandbox"]["type"]))
-            .unwrap_or_default()
+    /// `reply`, as Codex's settings. One that is `resumed` can have more of its
+    /// sandbox from the project than the kind.
+    fn looser_than_limits(&self, reply: &Value, resumed: bool) -> serde_json::Map<String, Value> {
+        let Some(trust) = &self.trust else {
+            return Default::default();
+        };
+        let sandbox = &reply["sandbox"];
+        let mut limits = beyond_limits(trust, &reply["approvalPolicy"], &sandbox["type"]);
+        if resumed && let Some(held) = held_sandbox(trust, reply) {
+            limits.insert("sandboxPolicy".into(), held);
+        }
+        limits
     }
 
     /// Holds the resumed `thread` to `limits`, the conversation's own before
@@ -2401,6 +2742,18 @@ impl Codex {
         step: &mut Step,
     ) -> Result<(), String> {
         let own = self.thread.as_deref() == Some(thread);
+        if own {
+            // What it goes on with is what a parked chat is compared by.
+            let held = &mut self.idle_retirement;
+            for (setting, kept) in [
+                ("approvalPolicy", &mut held.launch_approval),
+                ("sandboxPolicy", &mut held.launch_sandbox),
+            ] {
+                if let Some(limit) = limits.get(setting) {
+                    kept.clone_from(limit);
+                }
+            }
+        }
         let mut params = Value::Object(limits);
         params["threadId"] = thread.into();
         // A subagent that can't be held to them says so, and leaves the

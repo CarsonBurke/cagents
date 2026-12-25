@@ -216,6 +216,7 @@ impl SidebarProjectsProps {
             primary: false,
             known_pull_request: false,
             unborn: false,
+            default_remote: None,
             steward: self.steward_queue,
         }
     }
@@ -3914,6 +3915,16 @@ pub fn attention_indicator<Message: Clone + 'static>(
     attention_status(summary, StatusTooltip::Mark, FailureWord::Hidden).map(|status| status.element)
 }
 
+/// Like [`attention_indicator`], for a single pane (such as a workspace tab or
+/// add-to-workspace row): uses concise pane wording (`"Unread"`, `"Working"`)
+/// instead of counted aggregate wording (`"1 unread chat"`).
+pub fn pane_attention_indicator<Message: Clone + 'static>(
+    summary: AttentionSummary,
+) -> Option<Element<'static, Message>> {
+    attention_status(summary, StatusTooltip::PaneMark, FailureWord::Hidden)
+        .map(|status| status.element)
+}
+
 /// A folded project header's state at its end: as [`attention_indicator`],
 /// but with unread news standing for work in progress beside it; see
 /// [`AttentionSummary::folded_header_state`].
@@ -3927,6 +3938,7 @@ fn folded_project_indicator(summary: AttentionSummary) -> Option<Element<'static
 pub(super) enum StatusTooltip {
     Row,
     Mark,
+    PaneMark,
 }
 
 /// Whether a failure's mark has its word, such as "crashed", before it. A
@@ -4028,6 +4040,10 @@ fn status_of<Message: Clone + 'static>(
                     Some(failure) => Cow::Borrowed(failure.label()),
                     None => Cow::Borrowed(summary.label(state)),
                 };
+                crate::interaction::tooltip(indicator, tip)
+            }
+            StatusTooltip::PaneMark => {
+                let tip = Cow::Owned(summary.pane_description());
                 crate::interaction::tooltip(indicator, tip)
             }
         },
@@ -5392,6 +5408,7 @@ pub(super) fn worktree_view(
                 primary,
                 known_pull_request: worktree.pull_request().is_some(),
                 unborn: worktree.unborn,
+                default_remote: project.default_remote.as_deref(),
                 ..menus
             },
             selection_count,

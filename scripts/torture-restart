@@ -13,6 +13,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import json
 import math
@@ -68,6 +69,9 @@ KNOWN_TRANSIENT_HELPER_FLAGS = (
     "--cagents-upgrade-inspect",
     "--cagents-automation-precheck",
 )
+
+# Fewer than a terminal shows at once, for the time a line stays in view.
+VIEW_ROWS = 20
 
 PROFILES = {
     "smoke": {"terminals": 2, "chats": 2, "term_interval": 0.6, "full_features": False},
@@ -311,6 +315,33 @@ def check_fifo_sequence(session_prompt_starts, expected_tokens):
         if idx_b <= idx_a:
             issues.append(f"fifo_out_of_order:{tok_a}@{idx_a}->{tok_b}@{idx_b}")
     return issues
+
+
+def find_matching_approval_request(requests, req_prefix, token):
+    """Find a pending approval/question request for `token`.
+
+    Older builds expose the provider's raw `request_id` (matching `req_prefix`);
+    newer builds (#10651) bind each pending request to an opaque holder-generated
+    ID, in which case `token` appears in the request's question/command payload.
+    """
+    for req in requests or []:
+        if not isinstance(req, dict):
+            continue
+        rid = str(req.get("id") or "")
+        if not rid:
+            continue
+        if req_prefix and rid.startswith(req_prefix):
+            return req
+    if token:
+        for req in requests or []:
+            if not isinstance(req, dict):
+                continue
+            rid = str(req.get("id") or "")
+            if not rid:
+                continue
+            if token in json.dumps(req, sort_keys=True):
+                return req
+    return None
 
 
 def is_prompt_gone_error(rc, stderr_text):
@@ -582,6 +613,7 @@ def run_provider_work(history, turn_str, step_str):
     spawn_child_name = opts.get("spawn-child")
     child_token = opts.get("child-token")
     cron_create_token = opts.get("cron-create")
+    chosen_mode = opts.get("mode")
 
     if step == 1:
         if kind == "mail":
@@ -612,8 +644,13 @@ def run_provider_work(history, turn_str, step_str):
                 pid=os.getpid(),
                 ppid=os.getppid(),
                 has_auth="CAGENTS_AGENT_AUTHORITY" in os.environ,
+                mode=os.environ.get("FIXTURE_MODE"),
                 prompt=prompt[:240],
             )
+        if chosen_mode:
+            # What Claude Code reports when its session goes over to another permission mode.
+            print(json.dumps({"type": "system", "subtype": "status", "status": None,
+                              "permissionMode": chosen_mode, "session_id": session}))
 
     if approve_kind in ("question", "bash"):
         answer_raw = os.environ.get("FIXTURE_ANSWER", "").strip()
@@ -1161,27 +1198,30 @@ def kill_pidfd(pid, pidfd, *, timeout=15.0):
 
 
 def signal_owned_process(proc, sig, root):
-    """Pin a discovered root process via pidfd, re-verify start_ticks + environ, then signal."""
+    """Pin a discovered root process via pidfd, re-verify start_ticks + environ, then signal.
+
+    Returns whether the signal was sent."""
     pid = proc["pid"]
     try:
         fd = os.pidfd_open(pid)
     except OSError:
-        return
+        return False
     try:
         stat_info = read_proc_stat(pid)
         if stat_info is None or stat_info[2] != proc["start_ticks"]:
-            return
+            return False
         try:
             env_parts = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
         except OSError:
-            return
+            return False
         home_marker = f"HOME={root}/home".encode()
         rt_marker = f"XDG_RUNTIME_DIR={root}/rt".encode()
         if home_marker not in env_parts and rt_marker not in env_parts:
-            return
+            return False
         signal.pidfd_send_signal(fd, sig)
+        return True
     except (ProcessLookupError, PermissionError, OSError):
-        pass
+        return False
     finally:
         os.close(fd)
 
@@ -1191,7 +1231,19 @@ def signal_owned_process(proc, sig, root):
 # ---------------------------------------------------------------------------
 
 
+# More chats than this may ask again when their start isn't answered in time.
+MANY_CHATS = 20
+
+
+def slow_starts(report):
+    """What a run says of starts that had to be asked for again, if any had to."""
+    return f" chats that had to ask again to start={report['slow_starts']}" if report["slow_starts"] else ""
+
+
 class TortureRun:
+    # Whether something before this run made the root, as an installed release's private user.
+    root_is_prepared = False
+
     def __init__(self, options):
         self.options = options
         self.seed = options.seed if options.seed is not None else secrets.randbits(63)
@@ -1203,7 +1255,7 @@ class TortureRun:
 
         if options.root:
             self.root = validate_root_path(options.root, self.instance)
-            self.root.mkdir(mode=0o700, parents=False, exist_ok=False)
+            self.root.mkdir(mode=0o700, parents=False, exist_ok=self.root_is_prepared)
             self._created_root = True
         else:
             # Pre-validate the 19-byte mkdtemp path budget before creating anything on disk.
@@ -1228,6 +1280,7 @@ class TortureRun:
         self.kill_records = []
         self.first_answer_ms = []
         self.usable_ms = []
+        self.slow_starts = 0  # chats whose start wasn't answered in time
         self.recorded_scopes = set()
 
         self.terminals = {}  # name -> {id, tag, transcript_path, count_file, range, holder_id, root_id}
@@ -1242,6 +1295,7 @@ class TortureRun:
         self.automation = None  # {id, revision, execution_revision, tag, manual_request_id, manual_firing_id}
         self.expected_chat_crons = set()
         self.pending_approvals = {}  # cname -> {request_id, kind, token, field_id, choice_label}
+        self.renamed_approvals = []  # Chats whose request got another id when the service changed.
         self.answered_approvals = []  # [{request_id, kind, token, agent}]
         self.expected_fifo = []  # [{agent, tokens}]
         self.accepted_prompts = {}  # token -> {agent, run_id, idempotency_key, ...}
@@ -1252,13 +1306,21 @@ class TortureRun:
         self.kill_at_receipt = None
         self.token_counter = 0
 
+    def daemon_programs(self):
+        """Every `cagentsd` whose processes belong to this run; a run across versions has several."""
+        return {self.daemon_bin.resolve()}
+
     @property
     def full_features(self):
         return bool(PROFILES[self.options.profile].get("full_features"))
 
     @property
+    def data_home(self):
+        return self.root / "data"
+
+    @property
     def workspace_db_path(self):
-        data_root = self.root / "data"
+        data_root = self.data_home
         candidates = []
         if self.runtime_subdir is not None:
             candidates.append(data_root / self.runtime_subdir.name.lower() / "workspace-model.sqlite3")
@@ -1299,7 +1361,7 @@ class TortureRun:
         paths = {
             "HOME": self.home,
             "XDG_RUNTIME_DIR": self.runtime,
-            "XDG_DATA_HOME": self.root / "data",
+            "XDG_DATA_HOME": self.data_home,
             "XDG_CONFIG_HOME": self.root / "config",
             "XDG_CACHE_HOME": self.root / "cache",
             "XDG_STATE_HOME": self.root / "state",
@@ -1320,6 +1382,8 @@ class TortureRun:
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": "/dev/null",
             "CAGENTS_DEVELOPMENT_INSTANCE": self.instance,
+            # This starts the daemon again itself after each kill.
+            "CAGENTS_DAEMON_SUPERVISOR": "off",
             "PATH": base_path,
         }
         if extra:
@@ -1356,7 +1420,7 @@ class TortureRun:
 
     def setup(self):
         marker = self.root / FIXTURE_ROOT_MARKER
-        marker.touch(mode=0o600, exist_ok=False)
+        marker.touch(mode=0o600, exist_ok=self.root_is_prepared)
         for rel in (
             "rt",
             "data",
@@ -1466,6 +1530,10 @@ class TortureRun:
             if proc["scope"]:
                 self.recorded_scopes.add(proc["scope"])
 
+    def chat_choice(self, index):
+        """The provider, model and permissions of the chat with this number, as arguments."""
+        return ("--provider", "claude", "--model", "haiku", "--permission-mode", "bypassPermissions")
+
     def seed_workload(self):
         self.cli("project", "open", str(self.project))
         rc, ch_data, _, _ = self.cli("channel", "spawn", "--repository", str(self.project), "--title", "Torture main")
@@ -1477,7 +1545,7 @@ class TortureRun:
         defaults = PROFILES[self.options.profile]
         n_terms = self.options.terminals if self.options.terminals is not None else defaults["terminals"]
         n_chats = self.options.chats if self.options.chats is not None else defaults["chats"]
-        term_interval = (
+        self.term_interval = term_interval = (
             self.options.term_interval
             if self.options.term_interval is not None
             else defaults["term_interval"]
@@ -1499,10 +1567,12 @@ class TortureRun:
             )
             term = out["data"]["terminal"]
             tid = term["session"]["id"]
+            # Releases up to 0.2.19 keep no transcript of a plain terminal.
+            transcript = term["session"].get("transcript_path")
             self.terminals[f"term-{idx}"] = {
                 "id": tid,
                 "tag": tag,
-                "transcript_path": Path(term["session"]["transcript_path"]),
+                "transcript_path": Path(transcript) if transcript else None,
                 "count_file": count_file,
                 "range": None,
                 "holder_id": None,
@@ -1535,22 +1605,14 @@ class TortureRun:
                 )
             self.verify_terminal_snapshot(name, kill_index=0)
 
-        for idx in range(1, n_chats + 1):
-            cname = f"chat-{idx}"
-            tok = self.next_token(f"init-{cname}")
-            ikey = f"ik-{tok}"
-            prompt = f"Initial check for {cname} [torture-prompt: {tok} steps=2 sleep=0.35]"
-            _, out, _, _ = self.cli(
+        def spawn(item):
+            idx, cname, ikey, prompt = item
+            command = (
                 "agent",
                 "spawn",
-                "--provider",
-                "claude",
-                "--model",
-                "haiku",
+                *self.chat_choice(idx),
                 "--surface",
                 "chat",
-                "--permission-mode",
-                "bypassPermissions",
                 "--project",
                 str(self.project),
                 "--name",
@@ -1559,17 +1621,35 @@ class TortureRun:
                 ikey,
                 prompt,
             )
-            agent = out["data"]["agent"]
-            run = out["data"]["run"]
+            # So many chats that begin at once can keep the service from answering in time. Asking
+            # again with the same key is what the command itself advises.
+            for _ in range(5 if n_chats > MANY_CHATS else 1):
+                rc, out, _, err = self.cli(*command, check=False)
+                if rc == 0:
+                    return out
+                if '"kind":"timeout"' not in err:
+                    break
+                self.slow_starts += 1
+            raise RuntimeError(f"{cname} did not start (rc={rc}): {err.strip()}")
+
+        work = []
+        for idx in range(1, n_chats + 1):
+            cname = f"chat-{idx}"
+            tok = self.next_token(f"init-{cname}")
+            prompt = f"Initial check for {cname} [torture-prompt: {tok} steps=2 sleep=0.35]"
+            work.append((tok, (idx, cname, f"ik-{tok}", prompt)))
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            spawned = list(pool.map(spawn, [item for _, item in work]))
+        for (tok, (_, cname, ikey, prompt)), out in zip(work, spawned):
             self.chats[cname] = {
-                "id": agent["id"],
+                "id": out["data"]["agent"]["id"],
                 "session_id": None,
                 "holder_id": None,
                 "root_id": None,
             }
             self.accepted_prompts[tok] = {
                 "agent": cname,
-                "run_id": run["id"],
+                "run_id": out["data"]["run"]["id"],
                 "idempotency_key": ikey,
                 "prompt": prompt,
             }
@@ -1683,9 +1763,14 @@ class TortureRun:
             "session_mode": "fresh",
             "visibility": "headless",
         }
-        with atomic_fixture_write("TORTURE_WORK", def_path) as stream:
-            json.dump(definition, stream)
-        rc, created, _, err = self.cli("automation", "create", "--definition", str(def_path), check=False)
+        # Releases up to 0.2.19 write these with a capital.
+        for provider, surface in (("claude", "chat"), ("Claude", "Chat")):
+            definition["agent"].update(provider=provider, surface=surface)
+            with atomic_fixture_write("TORTURE_WORK", def_path) as stream:
+                json.dump(definition, stream)
+            rc, created, _, err = self.cli("automation", "create", "--definition", str(def_path), check=False)
+            if "unknown variant" not in err:
+                break
         if rc != 0 or not created or not created.get("ok"):
             self.record_failure(
                 "automation_create_failed", "schedules", f"rc={rc} err={err.strip()}", kill_index=0
@@ -1770,6 +1855,10 @@ class TortureRun:
         lines = snap["data"]["snapshot"]["lines"]
         new_range, issues = check_snapshot_sequence(info["range"], lines, info["tag"])
         info["range"] = new_range
+        seen_at, info["seen_at"] = info.get("seen_at"), time.monotonic()
+        if seen_at is not None and info["seen_at"] - seen_at > VIEW_ROWS * self.term_interval:
+            # Nobody looked for so long that lines have scrolled out of the view.
+            issues = [issue for issue in issues if not issue.startswith("gap_across_snapshots")]
         for issue in issues:
             self.record_failure(
                 "terminal_lines_invariant",
@@ -1778,6 +1867,9 @@ class TortureRun:
                 kill_index=kill_index,
             )
         return not issues
+
+    def before_snapshots(self, kill_index):
+        """What a run adds to the work in hand just before a kill."""
 
     def drive_steady_work(self, kill_index):
         """Issue steady chat prompts and mail before a kill; returns any in-flight thread."""
@@ -1827,13 +1919,15 @@ class TortureRun:
                 req_prefix = f"req-{approve_kind}-{tok}-"
                 deadline = time.monotonic() + 20.0
                 found_req = None
+                looks = []
                 while time.monotonic() < deadline:
-                    rc_r, req_out, _, _ = self.cli("agent", "requests", target, check=False, timeout=15.0)
+                    rc_r, req_out, _, req_err = self.cli("agent", "requests", target, check=False, timeout=15.0)
+                    looks.append((rc_r, [r.get("id") for r in ((req_out or {}).get("data") or {}).get("requests") or []],
+                                  req_err.strip()[-200:]))
                     if rc_r == 0 and req_out and req_out.get("ok"):
                         reqs = (req_out.get("data") or {}).get("requests") or []
-                        matching = [r for r in reqs if str(r.get("id") or "").startswith(req_prefix)]
-                        if matching:
-                            found_req = matching[0]
+                        found_req = find_matching_approval_request(reqs, req_prefix, tok)
+                        if found_req is not None:
                             break
                     time.sleep(0.2)
                 if found_req is not None:
@@ -1857,7 +1951,8 @@ class TortureRun:
                     self.record_failure(
                         "approval_request_timeout",
                         "approvals",
-                        f"expected request {req_prefix}* on {target} did not appear within 20s",
+                        f"expected request {req_prefix}* on {target} did not appear within 20s "
+                        f"(looked {len(looks)} times, last {looks[-1:]})",
                         kill_index=kill_index,
                     )
             elif not is_earlier_messages_error(out, err):
@@ -2070,6 +2165,8 @@ class TortureRun:
                     kill_index=kill_index,
                 )
 
+        self.before_snapshots(kill_index)
+
         # Take pre-kill terminal snapshots BEFORE launching any concurrent in-flight CLI
         # thread so sequential snapshot RPCs do not let the race thread finish before SIGKILL.
         for name in self.terminals:
@@ -2144,6 +2241,10 @@ class TortureRun:
                 continue
             reqs = (req_out.get("data") or {}).get("requests") or []
             matching = [r for r in reqs if r.get("id") == req_id]
+            if not matching and [r.get("kind") for r in reqs] == [pending.get("kind")]:
+                # A service that makes the ids gives one to a request of an older helper too.
+                matching, req_id = reqs, reqs[0]["id"]
+                self.renamed_approvals.append(cname)
             if not matching:
                 self.record_failure(
                     "pending_approval_lost_across_kill",
@@ -2414,8 +2515,9 @@ class TortureRun:
     def verify_live_processes(self, kill_index, daemon_pid, holder_recs, native_recs):
         procs = discover_root_processes(self.root)
         self.snapshot_scopes()
-        expected_daemon_exe = self.daemon_bin.resolve()
+        daemon_programs = self.daemon_programs()
         daemons = []
+        keepers = []
         term_holders = []
         native_holders = []
         unexpected_helpers = []
@@ -2429,8 +2531,12 @@ class TortureRun:
                     exe_path = Path(proc["exe"]).resolve()
                 except OSError:
                     exe_path = None
-            if exe_path == expected_daemon_exe:
-                if len(argv) >= 2 and argv[1] == "--cagents-terminal-holder":
+            if exe_path in daemon_programs:
+                if len(argv) >= 2 and argv[1] == "--supervise":
+                    keepers.append(proc)
+                elif len(argv) >= 2 and argv[1] in ("--supervised", "--await-update-handoff"):
+                    daemons.append(proc)
+                elif len(argv) >= 2 and argv[1] == "--cagents-terminal-holder":
                     term_holders.append(proc)
                 elif len(argv) >= 2 and argv[1] in ("--cagents-native-actor", "--cagents-native-holder"):
                     native_holders.append(proc)
@@ -2459,6 +2565,14 @@ class TortureRun:
                 kill_index=kill_index,
             )
 
+        if len(keepers) > 1:
+            self.record_failure(
+                "more_than_one_supervisor",
+                "processes",
+                f"found {[(k['pid'], k['argv'][:3]) for k in keepers]}",
+                kill_index=kill_index,
+            )
+
         expected_th = {rec["holder"]["pid"] for rec in holder_recs.values()}
         actual_th = {p["pid"] for p in term_holders}
         if actual_th != expected_th:
@@ -2483,7 +2597,7 @@ class TortureRun:
                 for p in fresh_procs
                 if p["state"] not in ("Z", "X")
                 and p["exe"]
-                and Path(p["exe"]).resolve() == expected_daemon_exe
+                and Path(p["exe"]).resolve() in daemon_programs
                 and len(p["argv"]) >= 2
                 and p["argv"][1] in ("--cagents-native-actor", "--cagents-native-holder")
             }
@@ -2509,13 +2623,9 @@ class TortureRun:
             return
         for msg in (inbox_out.get("data") or {}).get("messages") or []:
             mid = msg.get("id")
+            # `--all` shows recent messages again, also those read before.
             if mid in self.seen_inbox_ids:
-                self.record_failure(
-                    "user_inbox_duplicate_id",
-                    "mailbox",
-                    f"duplicate inbox message id {mid}",
-                    kill_index=kill_index,
-                )
+                continue
             self.seen_inbox_ids.add(mid)
             m = re.search(r"\[torture-reply:\s*([A-Za-z0-9._-]+)\]", msg.get("body", ""))
             if m:
@@ -2882,6 +2992,40 @@ class TortureRun:
             "usable_ms": round(self.usable_ms[-1], 1),
         })
 
+    def replace_service(self, kill_index, pinned_pid, pinned_fd):
+        """Kill the pinned service and start it again. Returns (killed at, first answer at, new pid)."""
+        t_kill = kill_pidfd(pinned_pid, pinned_fd)
+
+        # Restart as app or CLI would.
+        if self.options.restart_via == "cli":
+            rc, st, _, err = self.cli("agent", "list", check=False, timeout=90.0)
+            t_first = time.monotonic()
+            if rc != 0 or not st or not st.get("ok"):
+                self.record_failure(
+                    "cli_autostart_failed",
+                    "startup",
+                    f"cagents agent list failed to auto-start: rc={rc} err={err.strip()}",
+                    kill_index=kill_index,
+                )
+                new_pid = self.start_daemon()
+            else:
+                new_pid, check_fd = verify_owned_daemon(
+                    self.root, self.runtime_subdir, self.daemon_bin
+                )
+                os.close(check_fd)
+        else:
+            new_pid = self.start_daemon()
+            rc, st, _, err = self.cli("daemon", "status", check=False, timeout=30.0)
+            t_first = time.monotonic()
+            if rc != 0 or not st or not st.get("ok") or not st["data"].get("running"):
+                self.record_failure(
+                    "daemon_status_after_start",
+                    "startup",
+                    f"daemon status unhealthy after start: rc={rc} out={st} err={err.strip()}",
+                    kill_index=kill_index,
+                )
+        return t_kill, t_first, new_pid
+
     def run_kills(self):
         daemon_pid = self.start_daemon()
         self.seed_workload()
@@ -2910,36 +3054,7 @@ class TortureRun:
                     inflight[0].join(timeout=35.0)
                 continue
 
-            t_kill = kill_pidfd(pinned_pid, pinned_fd)
-
-            # Restart as app or CLI would.
-            if self.options.restart_via == "cli":
-                rc, st, _, err = self.cli("agent", "list", check=False, timeout=90.0)
-                t_first = time.monotonic()
-                if rc != 0 or not st or not st.get("ok"):
-                    self.record_failure(
-                        "cli_autostart_failed",
-                        "startup",
-                        f"cagents agent list failed to auto-start: rc={rc} err={err.strip()}",
-                        kill_index=kill_index,
-                    )
-                    new_pid = self.start_daemon()
-                else:
-                    new_pid, check_fd = verify_owned_daemon(
-                        self.root, self.runtime_subdir, self.daemon_bin
-                    )
-                    os.close(check_fd)
-            else:
-                new_pid = self.start_daemon()
-                rc, st, _, err = self.cli("daemon", "status", check=False, timeout=30.0)
-                t_first = time.monotonic()
-                if rc != 0 or not st or not st.get("ok") or not st["data"].get("running"):
-                    self.record_failure(
-                        "daemon_status_after_start",
-                        "startup",
-                        f"daemon status unhealthy after start: rc={rc} out={st} err={err.strip()}",
-                        kill_index=kill_index,
-                    )
+            t_kill, t_first, new_pid = self.replace_service(kill_index, pinned_pid, pinned_fd)
 
             first_ms = (t_first - t_kill) * 1000.0
             self.first_answer_ms.append(first_ms)
@@ -3029,6 +3144,14 @@ class TortureRun:
             if line.strip()
         ]
 
+    def run_now(self, run_id):
+        """What the service says of a run, for a failure to name."""
+        try:
+            _, out, _, err = self.cli("agent", "wait", run_id, "--timeout", "1", check=False, timeout=20.0)
+        except subprocess.TimeoutExpired:
+            return "no answer within 20 s"
+        return json.dumps(out)[:900] if out else err.strip()[-300:]
+
     def settle_and_verify_end(self):
         # 1. Stop terminal producers FIRST so chat settling never causes a viewport wrap gap.
         (self.work_dir / "stop-terminals").touch()
@@ -3049,6 +3172,8 @@ class TortureRun:
                         "terminals",
                         f"{name} final snapshot range={info['range']} < producer count={expected_final}",
                     )
+            if info["transcript_path"] is None:
+                continue
             if not info["transcript_path"].exists():
                 self.record_failure(
                     "terminal_transcript_missing",
@@ -3059,6 +3184,7 @@ class TortureRun:
                 metrics = check_transcript_repeats(
                     info["transcript_path"].read_text(encoding="utf-8", errors="replace"), info["tag"]
                 )
+                metrics["printed"] = expected_final
                 self.transcript_metrics[name] = metrics
                 if metrics["repeats"]:
                     self.record_failure(
@@ -3153,7 +3279,8 @@ class TortureRun:
         events = self._read_ledger()
         prompt_eval = evaluate_ledger_counts(self.accepted_prompts.keys(), events, "prompt_start")
         for tok in prompt_eval["missing"]:
-            self.record_failure("prompt_lost", "chats", f"accepted prompt {tok} never ran in provider")
+            now = self.run_now(self.accepted_prompts[tok]["run_id"])
+            self.record_failure("prompt_lost", "chats", f"accepted prompt {tok} never ran in provider, its run is {now}")
         for tok, count in prompt_eval["doubled"]:
             self.record_failure("prompt_doubled", "chats", f"accepted prompt {tok} ran {count} times")
         for tok in prompt_eval["unexpected"]:
@@ -3537,6 +3664,7 @@ class TortureRun:
             "chats": len(self.chats),
             "child_agents": len(self.child_agents),
             "answered_approvals": len(self.answered_approvals),
+            "renamed_approvals": len(self.renamed_approvals),
             "fifo_sequences": len(self.expected_fifo),
             "automation_id": self.automation["id"] if self.automation else None,
             "drafts_scope": "ui_window_store_only",
@@ -3545,6 +3673,7 @@ class TortureRun:
             "accepted_prompts": len(self.accepted_prompts),
             "accepted_chat_mails": len(self.accepted_chat_mails),
             "expected_user_replies": len(self.expected_user_replies),
+            "slow_starts": self.slow_starts,
             "first_answer": summarize_timings(self.first_answer_ms),
             "usable": summarize_timings(self.usable_ms),
             "transcript_metrics": getattr(self, "transcript_metrics", {}),
@@ -3671,6 +3800,7 @@ def main(argv=None):
             f"failures={report['failure_count']} "
             f"first_answer(med/p95/max)={fa['median_ms']}/{fa['p95_ms']}/{fa['worst_ms']}ms "
             f"usable(med/p95/max)={us['median_ms']}/{us['p95_ms']}/{us['worst_ms']}ms"
+            + slow_starts(report)
         )
     return 0 if report["failure_count"] == 0 else 1
 
