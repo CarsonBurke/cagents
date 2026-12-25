@@ -922,17 +922,18 @@ regular without opening it, select it and press **Mark as read**.
 `↑` and `↓` move through the list, `Page Up` and `Page Down` by a screenful, and
 `Enter` opens a row: its pull request, or its worktree when it has none.
 
-A pull request opened from here shows its description with the pictures, then
-the files it changes; press one for its diff. The box beneath has the keyboard.
-Write what should change and press `Enter`: it goes to the agent that made the
-pull request, whose chat is reopened if it had stopped, and the next one opens.
-`Enter` in an empty box only goes on, and `↓` and `↑` there open the next and
-the previous one. `Page Down` and `Page Up` scroll the description, `Alt+S`
-marks the pull request for stewarding, and `Escape` goes back to the list, or
-from a file's diff to the description.
-**Comment on GitHub** posts what you wrote there instead. Where Enter starts a
-new line in chats, it does here once something is written, and `Ctrl+Enter`
-sends.
+A pull request opened from here shows its description with the pictures, then the
+files it changes; press one for its diff. The box beneath has the keyboard. Write
+what should change and press `Enter`: it goes to the agent that made the pull
+request, whose chat is reopened if it had stopped, and the next one opens. If
+cagents doesn't know which agent made it, or you closed that agent, a new chat in
+its worktree starts with what you wrote, and gets what you write there next.
+`Enter` in an empty box only goes on, and `↓` and `↑` there open the next and the
+previous one. `Page Down` and `Page Up` scroll the description, `Alt+S` marks the
+pull request for stewarding, and `Escape` goes back to the list, or from a file's
+diff to the description. **Comment on GitHub** posts what you wrote there instead.
+Where Enter starts a new line in chats, it does here once something is written,
+and `Ctrl+Enter` sends.
 
 Until your comment has reached its agent, the row says how it stands. One that
 wasn't sent is back in the box when you open the pull request again. One that
@@ -1091,18 +1092,19 @@ turn:
   who can push to the repository.
 
 An agent hears of a problem once at each commit. After two tries at the same
-problem, or six messages about one pull request within 24 hours, it needs you. Your
-own waiting message goes first, and so does a question it asked you. An agent at its
-usage limit is told once the limit is over. One you closed is left as it
-is until you write to it. One you stopped is left until it works again, and so are the
-agents it started. One that runs in a terminal is never told. When cagents
-can't tell for certain which agent a pull request belongs to, it tells nobody. Two
-computers with agents on the same pull request each count their own messages.
+problem, or six messages about one pull request within 24 hours, it needs you.
+Your own waiting message goes first, and so does a question it asked you. An agent
+at its usage limit is told once the limit is over. One you closed is told nothing.
+One you stopped is left until it works again, and so are the agents it started.
+One that runs in a terminal is never told. When cagents can't tell for certain
+which agent a pull request belongs to, it tells nobody. Two computers with agents
+on the same pull request each count their own messages.
 
 `cagents work` and the pull request's row in [Candidates](#candidates) say how it
 stands, such as "Its agent was told what to fix" or "Needs you: `test` still fails
 after two tries". Where you closed the agent, open the pull request and write what
-should change in the box beneath its description.
+should change in the box beneath its description: that starts a new chat in its
+worktree.
 
 To stop all of it, turn off **Settings → Projects → Pull requests → Send problems back to the agent**.
 
