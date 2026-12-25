@@ -16,16 +16,12 @@ use cagents::repository::{
 use std::{os::fd::BorrowedFd, path::PathBuf};
 
 pub fn execute(request: String) -> Result<Reply, String> {
-    execute_for_peer(request, None)
+    execute_request_for_peer(read_request(&request)?, None)
 }
 
-pub fn execute_for_peer(
-    request: String,
-    output_peer: Option<BorrowedFd<'_>>,
-) -> Result<Reply, String> {
-    serde_json::from_str(&request)
-        .map_err(|error| format!("{UNREADABLE_REQUEST}: {error}"))
-        .and_then(|request| execute_request_for_peer(request, output_peer))
+/// The request a window sent as JSON text.
+pub fn read_request(request: &str) -> Result<RepositoryRequest, String> {
+    serde_json::from_str(request).map_err(|error| format!("{UNREADABLE_REQUEST}: {error}"))
 }
 
 pub fn execute_request_for_peer(

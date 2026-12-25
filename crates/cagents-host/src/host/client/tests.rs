@@ -959,6 +959,12 @@ fn a_device_mention_stops_its_blocked_git_read_when_the_peer_disconnects() {
             Err(error) => panic!("the admitted read never opened its Git config: {error}"),
         }
     };
+    // A terminal can close meanwhile, which takes the gate this way.
+    let gate = control_gate(&host);
+    let closing = gate.exclusive_when_free_until(Instant::now() + Duration::from_secs(5));
+    assert!(closing.is_some(), "a blocked read holds the gate");
+    drop(closing);
+
     // Git cannot finish reading this included file while the writer remains
     // open. Closing the client must release its server before that happens.
     drop(stream);
