@@ -76,20 +76,9 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 &output.stdout[..output.stdout.len() - graphql_body(&output.stdout).len()];
             let response =
                 serde_json::from_slice::<serde_json::Value>(graphql_body(&output.stdout)).ok();
-            let message = response
-                .as_ref()
-                .and_then(|body| body.get("message"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
-            if let Some(limit) = polling::classify(
-                &format!(
-                    "{}\n{}\n{}",
-                    String::from_utf8_lossy(headers),
-                    message,
-                    String::from_utf8_lossy(&output.stderr)
-                ),
-                polling::now(),
-            ) {
+            if let Some(limit) =
+                classify_failure(&output.stdout, &output.stderr, &polling::resource())
+            {
                 polling::failed(
                     &key.repository.authority(),
                     &GitHubError::RateLimited { limit },
@@ -234,20 +223,9 @@ impl<E: ProcessExecutor> GitHubService<E> {
             };
             let body =
                 serde_json::from_slice::<serde_json::Value>(graphql_body(&output.stdout)).ok();
-            if let Some(limit) = polling::classify(
-                &format!(
-                    "{}\n{}\n{}",
-                    String::from_utf8_lossy(
-                        &output.stdout[..output.stdout.len() - graphql_body(&output.stdout).len()]
-                    ),
-                    body.as_ref()
-                        .and_then(|body| body.get("errors"))
-                        .map(ToString::to_string)
-                        .unwrap_or_default(),
-                    String::from_utf8_lossy(&output.stderr)
-                ),
-                polling::now(),
-            ) {
+            if let Some(limit) =
+                classify_failure(&output.stdout, &output.stderr, &polling::resource())
+            {
                 polling::failed(&repository.authority(), &GitHubError::RateLimited { limit });
             }
             paths

@@ -16,9 +16,12 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 use url::Url;
 
-use crate::process::{
-    CancellationToken, CommandSpec, ProcessExecutor, ProcessFailure, ProcessFailureKind,
-    ProcessOutput, SystemProcessExecutor,
+use crate::{
+    github_status::classify_failure,
+    process::{
+        CancellationToken, CommandSpec, ProcessExecutor, ProcessFailure, ProcessFailureKind,
+        ProcessOutput, SystemProcessExecutor,
+    },
 };
 
 mod authored;
@@ -1583,24 +1586,12 @@ impl GitHubError {
         match self {
             Self::RateLimited { limit } => Some(limit.clone()),
             Self::InvalidResponse { source, process } => source.rate_limit().or_else(|| {
-                polling::classify(
-                    &format!(
-                        "{}\n{}",
-                        String::from_utf8_lossy(&process.stdout),
-                        String::from_utf8_lossy(&process.stderr)
-                    ),
-                    polling::now(),
-                )
+                classify_failure(&process.stdout, &process.stderr, &polling::resource())
             }),
-            Self::Process(failure) => polling::classify(
-                &format!(
-                    "{}\n{}\n{}",
-                    failure.message,
-                    String::from_utf8_lossy(&failure.stdout),
-                    String::from_utf8_lossy(&failure.stderr)
-                ),
-                polling::now(),
-            ),
+            Self::Process(failure) => {
+                classify_failure(&failure.stdout, &failure.stderr, &polling::resource())
+                    .or_else(|| polling::classify(&failure.message, polling::now()))
+            }
             _ => polling::classify(&self.to_string(), polling::now()),
         }
     }
@@ -2652,14 +2643,8 @@ impl<E: ProcessExecutor> GitHubService<E> {
         repository: &GitHubRepoKey,
     ) -> Result<ProcessOutput, GitHubError> {
         if !output.success
-            && let Some(limit) = polling::classify(
-                &format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                ),
-                polling::now(),
-            )
+            && let Some(limit) =
+                classify_failure(&output.stdout, &output.stderr, &polling::resource())
         {
             return Err(GitHubError::RateLimited { limit });
         }
@@ -2794,20 +2779,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 serde_json::from_slice(graphql_body(&output.stdout)).ok();
             let headers =
                 &output.stdout[..output.stdout.len() - graphql_body(&output.stdout).len()];
-            let error_text = body
-                .as_ref()
-                .and_then(|body| body.get("errors").or_else(|| body.get("message")))
-                .map(ToString::to_string)
-                .unwrap_or_default();
-            let limit = polling::classify(
-                &format!(
-                    "{}\n{}\n{}",
-                    String::from_utf8_lossy(headers),
-                    error_text,
-                    String::from_utf8_lossy(&output.stderr)
-                ),
-                polling::now(),
-            );
+            let limit = classify_failure(&output.stdout, &output.stderr, &polling::resource());
             if let Some(limit) = limit.clone() {
                 polling::failed(&repository.authority(), &GitHubError::RateLimited { limit });
             }

@@ -1139,4 +1139,52 @@ Retry-After: 120
             .unwrap();
         assert!(ready(&repository.host, false));
     }
+
+    /// What a pull request says of a rate limit isn't GitHub refusing a read:
+    /// the error beside it is, and nobody else has to wait.
+    #[test]
+    fn a_title_beside_an_error_is_not_a_rate_limit() {
+        struct Partial;
+        impl ProcessExecutor for Partial {
+            fn execute(
+                &self,
+                _: &CommandSpec,
+                _: &CancellationToken,
+            ) -> Result<ProcessOutput, ProcessFailure> {
+                Ok(ProcessOutput {
+                    success: false,
+                    exit_code: Some(1),
+                    signal: None,
+                    stdout: b"HTTP/2.0 200 OK\r\nX-RateLimit-Remaining: 4000\r\n\r\n{\"data\":{\"repository\":{\"title\":\"Wait out a secondary rate limit\"}},\"errors\":[{\"type\":\"FORBIDDEN\",\"message\":\"Resource not accessible\"}]}".to_vec(),
+                    stderr: b"gh: Resource not accessible\n".to_vec(),
+                })
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let shared = root.path().join("github-status");
+        TEST_SHARED.with(|root| *root.borrow_mut() = Some(shared.clone()));
+        let credentials = "titled-limit-account";
+        let host = "titled-limit.invalid";
+        let repository = GitHubRepoKey::new(host, None, "owner", "repo").unwrap();
+        with_scope(credentials, || {
+            let error = GitHubService::new("gh", Arc::new(Partial))
+                .graphql(
+                    &repository,
+                    "query{viewer{login}}",
+                    Vec::new(),
+                    &CancellationToken::new(),
+                )
+                .unwrap_err();
+            assert!(matches!(error, GitHubError::Process(_)), "{error:?}");
+            assert!(error.rate_limit().is_none());
+            for resource in ["graphql", "core"] {
+                assert!(rate_limit_for(host, resource).is_none());
+                assert!(
+                    crate::github_status::peek_cooldown(&shared, credentials, host, resource)
+                        .is_none()
+                );
+            }
+        });
+        TEST_SHARED.with(|root| *root.borrow_mut() = None);
+    }
 }
