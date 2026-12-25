@@ -2259,7 +2259,7 @@ fn conversation_runs(host: &SharedHost, source: &Session) -> bool {
         record.session().launch.provider == provider
             && record.handle().session_id().as_deref() == Some(conversation)
             && (record.handle().owns_work() || record.provider_running())
-    }) || state.chat_spawning.values().any(|pending| {
+    }) || state.chat_spawning.owners().any(|pending| {
         pending.launch.provider == provider
             && pending.launch.session_id.as_deref() == Some(conversation)
     })
