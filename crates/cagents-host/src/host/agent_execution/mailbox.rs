@@ -371,11 +371,12 @@ fn hand_left(
         .recipient
         .as_ref()
         .is_some_and(|member| member.limit.is_some());
+    let pending = delivery.sent.message.state == State::Pending;
     let handoff = (|| {
         // The RPC already holds control admission. Leave the posted message
         // pending just as the courier would, including when it could reopen
         // an agent whose provider exited.
-        if defers_for_update(host) {
+        if pending && defers_for_update(host) {
             return Err(UPDATE_HOLDS.into());
         }
         let registry = registry(host)?;
@@ -384,7 +385,7 @@ fn hand_left(
             .mailbox_seal()
             .ok_or("The mailbox key is unavailable")?;
         let message = &delivery.sent.message;
-        let route = if message.state == State::Pending {
+        let route = if pending {
             to_agent(host, &registry, &seal, message, limited, false)?
         } else {
             // Sent before; what is left is to say what became of it.
@@ -437,7 +438,7 @@ fn hand_left(
     // one takes it, so the sender is told it arrived rather than that it
     // waits.
     if delivery.sent.reach == Reach::Conversation
-        && delivery.sent.message.state == State::Pending
+        && pending
         && !limited
         && plain
         && let Some(courier) = courier_handle(host)

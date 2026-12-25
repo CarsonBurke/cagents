@@ -2490,6 +2490,13 @@ fn a_sender_learns_how_its_message_reached_the_conversation() {
         crate::control::transcript_output::receipt_recipient_label(&unlisted.sent, None),
         unlisted.sent.message.to.label()
     );
+    // Asked about again once it was read, or once its conversation closed.
+    let mut later = steered;
+    later.taken = None;
+    later.sent.reach = Reach::Offline;
+    assert_eq!(said(&later), Arrival::Prompted);
+    later.sent.message.state = State::Read;
+    assert_eq!(said(&later), Arrival::Read);
 }
 
 /// What `cagents send` tells the sender of `message` when `hand_now`

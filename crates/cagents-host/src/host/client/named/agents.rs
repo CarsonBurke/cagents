@@ -275,6 +275,15 @@ pub(super) fn send_once(
         id,
         outgoing,
     } = payload::<SendOnce>(frame)?;
+    // Messages of cagents' own have IDs made from what they tell, which a
+    // sender could otherwise take first to keep one from being left.
+    if id.as_uuid().get_version_num() != 4 {
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::InvalidRequest,
+            "A message's ID must be a random UUID",
+            false,
+        ));
+    }
     // Tells the person typing in a shell from the agent whose terminal it
     // is, who send as different senders.
     if let Some(presenter) = host.client_standing().presenter(client_id) {
