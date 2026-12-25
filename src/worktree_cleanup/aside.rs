@@ -143,12 +143,31 @@ impl Lock {
         if path.extension() != Some(OsStr::new("lock")) {
             return Ok(());
         }
-        let removed = fs::symlink_metadata(path).and_then(|metadata| {
-            let ours = metadata.is_file()
+        let ours = |metadata: &fs::Metadata| {
+            metadata.is_file()
                 && metadata.ino() == self.inode
-                && (metadata.ctime(), metadata.ctime_nsec()) == self.changed;
-            if ours { fs::remove_file(path) } else { Ok(()) }
-        });
+                && (metadata.ctime(), metadata.ctime_nsec()) == self.changed
+        };
+        let removed = (|| -> io::Result<()> {
+            if !ours(&fs::symlink_metadata(path)?) {
+                return Ok(());
+            }
+            // Over a network, only a file that can be written can be locked.
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)?;
+            // Held until the name is gone. Whoever else clears abandoned locks
+            // takes it too, so this never removes one that Git makes next.
+            if !try_lock(&file)? {
+                return Err(io::Error::other("something holds it"));
+            }
+            if ours(&file.metadata()?) && ours(&fs::symlink_metadata(path)?) {
+                fs::remove_file(path)?;
+            }
+            Ok(())
+        })();
         match removed {
             Err(error) if !is_absent(&error) => {
                 tracing::warn!(path = %path.display(), %error, "the lock of an interrupted worktree removal was kept");

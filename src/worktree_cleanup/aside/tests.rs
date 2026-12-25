@@ -253,6 +253,25 @@ fn an_interrupted_removal_is_undone_until_it_was_decided() {
     fixture.assert_gone();
 }
 
+/// Whoever clears abandoned locks holds one for as long as it takes to remove
+/// it, and Git can make the next one right afterwards.
+#[test]
+fn a_lock_that_something_holds_is_not_released() {
+    isolated!("a_lock_that_something_holds_is_not_released");
+    let fixture = Fixture::new();
+    fixture.interrupted(|_| {});
+    let lock = fixture.common.join("worktrees/linked/HEAD.lock");
+    let other = File::open(&lock).unwrap();
+    assert!(try_lock(&other).unwrap());
+    recover_now(&fixture.common);
+    assert!(lock.exists() && !fixture.settled());
+
+    drop(other);
+    recover_now(&fixture.common);
+    assert!(!lock.exists());
+    fixture.assert_whole();
+}
+
 #[test]
 fn a_decided_removal_never_takes_what_came_after_it() {
     isolated!("a_decided_removal_never_takes_what_came_after_it");
