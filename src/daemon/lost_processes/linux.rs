@@ -1,4 +1,4 @@
-use super::{PinnedProcess, Process, Survivor, command_for_display};
+use super::{PinnedProcess, Process, Provider, Survivor, command_for_display};
 use std::{io, path::Path};
 
 /// What `/proc/<pid>/stat` says of one process.
@@ -106,22 +106,17 @@ pub fn listener_census(named: &[Process]) -> Result<Vec<Survivor>, String> {
     })
 }
 
-/// Whether the provider that a daemon started with `authority` still runs.
+/// Whether the `provider` that a daemon started with `authority` still runs.
 ///
 /// A daemon starts each provider at the head of a process group in its own
-/// session, and only this one and what it started have its `authority`. Tools
-/// that outlive their provider are in its group or in a session of their own.
-pub fn provider_given(authority: &str) -> Result<bool, String> {
-    provider_given_in(Path::new("/proc"), authority)
-}
-
-fn provider_given_in(proc: &Path, authority: &str) -> Result<bool, String> {
+/// session. So does the provider with some of its tools, which can outlive it
+/// but are told apart by their environment.
+pub fn provider_given(provider: Provider, authority: &str) -> Result<bool, String> {
     let uid = crate::daemon::current_uid();
-    let given = super::environment_entry(authority);
     let gone = |error: &io::Error| {
         error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
     };
-    let providers = scan(proc, |process, pid, stat| {
+    let providers = scan(Path::new("/proc"), |process, pid, stat| {
         if stat.zombie || stat.group != pid || stat.session == pid || !owned_by(process, uid)? {
             return Ok(None);
         }
@@ -136,16 +131,19 @@ fn provider_given_in(proc: &Path, authority: &str) -> Result<bool, String> {
                 process.display()
             )),
         };
-        let Some(environment) = read("environ")? else {
-            return Ok(None);
-        };
-        // While a process execs it shows neither of them.
-        if environment.is_empty() && read("cmdline")?.is_some_and(|command| command.is_empty()) {
-            return Err(format!("Process {pid} is still starting"));
+        let mut environment = read("environ")?;
+        if environment.as_ref().is_some_and(Vec::is_empty) {
+            // While a process execs it shows neither of them, and it may have
+            // finished in between.
+            if read("cmdline")?.is_some_and(|command| command.is_empty()) {
+                return Err(format!("Process {pid} is still starting"));
+            }
+            environment = read("environ")?;
         }
         Ok(environment
-            .split(|byte| *byte == 0)
-            .any(|entry| entry == given.as_bytes())
+            .is_some_and(|environment| {
+                super::is_provider_given(environment.split(|byte| *byte == 0), provider, authority)
+            })
             .then(|| survivor(process, pid, stat, true)))
     })?;
     Ok(!providers.is_empty())
@@ -350,16 +348,31 @@ mod tests {
     /// A tool the provider left behind has its authority too, and says nothing
     /// of the provider.
     #[test]
-    fn a_provider_is_known_by_its_authority_and_its_group() {
+    fn a_provider_is_known_apart_from_the_tools_it_left() {
         use std::{os::unix::process::CommandExt, process::Command};
 
         let authority = uuid::Uuid::new_v4().to_string();
-        let runs = || super::super::provider_given(&authority).unwrap();
-        let sleep = |group: Option<i32>| {
+        // Any process of this computer may be starting while it is read.
+        let given = |authority: &str| {
+            (0..200)
+                .find_map(|_| {
+                    let runs = super::super::provider_given(Provider::Muse, authority);
+                    if runs.is_err() {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    runs.ok()
+                })
+                .unwrap()
+        };
+        let runs = || given(&authority);
+        let sleep = |group: Option<i32>, tool: bool| {
             let mut command = Command::new("/bin/sleep");
             command
                 .arg("1000")
                 .env(crate::agent_execution::AUTHORITY_ENV, &authority);
+            if tool {
+                command.env("MUSE_PARENT_SESSION_ID", "one");
+            }
             match group {
                 Some(group) => {
                     command.process_group(group);
@@ -374,11 +387,13 @@ mod tests {
             }
             command.spawn().unwrap()
         };
-        let mut provider = sleep(Some(0));
-        let mut in_its_group = sleep(Some(provider.id() as i32));
-        let mut detached = sleep(None);
+        let mut provider = sleep(Some(0), false);
+        let mut in_its_group = sleep(Some(provider.id() as i32), false);
+        let mut detached = sleep(None, false);
+        // As `timeout` does with itself.
+        let mut in_its_own_group = sleep(Some(0), true);
         assert!(runs());
-        assert!(!super::super::provider_given(&uuid::Uuid::new_v4().to_string()).unwrap());
+        assert!(!given(&uuid::Uuid::new_v4().to_string()));
 
         provider.kill().unwrap();
         while !read_stat(&Path::new("/proc").join(provider.id().to_string()))
@@ -390,7 +405,7 @@ mod tests {
         assert!(!runs(), "one that ended can't write");
         provider.wait().unwrap();
         assert!(!runs());
-        for tool in [&mut in_its_group, &mut detached] {
+        for tool in [&mut in_its_group, &mut detached, &mut in_its_own_group] {
             tool.kill().unwrap();
             tool.wait().unwrap();
         }
