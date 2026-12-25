@@ -1306,10 +1306,18 @@ impl State {
     }
 
     /// Whether any channel deletion still has something to do here. One that
-    /// only waits for the registry's answer loses nothing if the window goes
-    /// first, and an unreachable registry would keep it waiting.
+    /// only waits for the registry's answer holds nothing up, since an
+    /// unreachable registry would keep it waiting; closing the window says
+    /// that it would be lost.
     pub(super) fn deletion_running(&self) -> bool {
         self.deleting.values().any(|deletion| !deletion.asked)
+    }
+
+    /// Whether the person is deleting `id` in this window.
+    pub(super) fn deletion_requested_here(&self, id: ChannelId) -> bool {
+        self.deleting
+            .get(&id)
+            .is_some_and(|deletion| deletion.requested_here)
     }
 
     /// Whether the registry has yet to answer this window's deletion of `id`.

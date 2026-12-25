@@ -50,7 +50,8 @@ pub enum Action {
     Reanchored {
         generation: u64,
         composer_revision: u64,
-        context: ReviewContext,
+        /// Boxed: this is the review's largest message.
+        context: Box<ReviewContext>,
         result: Result<Anchor, String>,
         /// Whether the person has gone to a file that isn't the review's by
         /// now, or to none; [`State::apply_action`] knows.
@@ -361,6 +362,9 @@ pub(super) struct DiscussionState {
     /// Why GitHub refused the last submission, shown inside the popover.
     submit_error: Option<String>,
     summary: text_editor::Content<cosmic::Renderer>,
+    /// The account the summary was begun as, which alone submits it. Means
+    /// nothing while the summary is blank.
+    summary_by: Option<String>,
     /// The comment box beneath the description.
     comment: text_editor::Content<cosmic::Renderer>,
     /// What was typed there before the pull request had loaded, and with it
@@ -368,6 +372,10 @@ pub(super) struct DiscussionState {
     early: text_editor::Content<cosmic::Renderer>,
     /// `early` went on from that text, so it replaces it instead.
     early_replaces: bool,
+    /// The same of the comment.
+    comment_by: Option<String>,
+    /// Either was found out since the drafts were saved.
+    drafts_claimed: bool,
     /// Why the comment box's last comment wasn't posted.
     comment_error: Option<String>,
     /// What is in the comment box is on its way to a chat.
@@ -427,9 +435,12 @@ impl Default for DiscussionState {
             discard_confirmation: None,
             submit_error: None,
             summary: text_editor::Content::new(),
+            summary_by: None,
             comment: text_editor::Content::new(),
             early: text_editor::Content::new(),
             early_replaces: false,
+            comment_by: None,
+            drafts_claimed: false,
             comment_error: None,
             asking: false,
             event: ReviewEvent::Comment,
@@ -461,9 +472,12 @@ impl DiscussionState {
         Self {
             composer: self.composer.take(),
             summary: std::mem::take(&mut self.summary),
+            summary_by: self.summary_by.take(),
             comment: std::mem::take(&mut self.comment),
             early: std::mem::take(&mut self.early),
             early_replaces: self.early_replaces,
+            comment_by: self.comment_by.take(),
+            drafts_claimed: self.drafts_claimed,
             event: self.event,
             review_open: self.review_open,
             drafts_saved: self.drafts_saved,
@@ -489,6 +503,20 @@ impl DiscussionState {
 
     pub(super) fn has_conversation(&self) -> bool {
         self.conversation.is_some()
+    }
+
+    /// Whether the conversation is what `viewer` sees of it.
+    pub(super) fn is_read_as(&self, viewer: &str) -> bool {
+        self.read_as.as_deref() == Some(viewer)
+    }
+
+    /// Has the drafts saved again if whose they are isn't saved with them.
+    /// Only once they can be: a draft that waits to be saved holds the review
+    /// open.
+    pub(super) fn save_claimed(&mut self) {
+        if std::mem::take(&mut self.drafts_claimed) {
+            self.drafts_saved = false;
+        }
     }
 
     #[cfg(test)]
@@ -673,6 +701,10 @@ impl State {
             unknown: self.discussion.unknown.clone(),
             sent: self.discussion.unknown.as_ref().and(self.discussion.sent),
             comment: self.discussion.comment.text(),
+            summary_by: written_by(&self.discussion.summary, &self.discussion.summary_by)
+                .map(str::to_owned),
+            comment_by: written_by(&self.discussion.comment, &self.discussion.comment_by)
+                .map(str::to_owned),
         })
     }
     pub(super) fn restore_drafts(
@@ -689,6 +721,8 @@ impl State {
         };
         self.discussion.summary = text_editor::Content::with_text(&drafts.summary);
         self.discussion.comment = text_editor::Content::with_text(&drafts.comment);
+        self.discussion.summary_by = drafts.summary_by;
+        self.discussion.comment_by = drafts.comment_by;
         // What is written next goes on from it.
         for draft in [&mut self.discussion.summary, &mut self.discussion.comment] {
             draft.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
@@ -711,6 +745,23 @@ impl State {
             markdown: Arc::default(),
             fences: crate::code_fence::Fences::default(),
         });
+    }
+
+    /// Takes a summary or comment without an account for `viewer`'s, and has
+    /// that saved with it. Drafts saved before their account was kept come
+    /// without one.
+    pub(super) fn claim_drafts(&mut self, viewer: &str) {
+        let discussion = &mut self.discussion;
+        for (text, by) in [
+            (&discussion.summary, &mut discussion.summary_by),
+            (&discussion.comment, &mut discussion.comment_by),
+        ] {
+            if by.is_none() && !is_blank(text) {
+                *by = Some(viewer.to_owned());
+                discussion.drafts_claimed = true;
+            }
+        }
+        self.cache_dirty |= discussion.drafts_claimed;
     }
 
     /// Local review input and write receipts must survive until explicitly resolved.
@@ -1174,9 +1225,10 @@ impl State {
                         self.discussion
                             .fences
                             .sync(self.syntax_theme, self.discussion.markdown.values());
+                        self.discussion.read_as = (conversation.viewer.clone()).or_else(|| {
+                            (self.context.as_ref()).map(|context| context.viewer.clone())
+                        });
                         self.discussion.conversation = Some(conversation);
-                        self.discussion.read_as =
-                            (self.context.as_ref()).map(|context| context.viewer.clone());
                         let edited = (self.discussion.composer.as_ref())
                             .and_then(|composer| match &composer.destination {
                                 Destination::Edit(id) => self.comment(id),
@@ -1381,9 +1433,25 @@ impl State {
                 }
             }
             Action::Summary(action) if !self.holds(cache::Sent::Summary) => {
-                self.discussion.summary.perform(action)
+                let viewer = self.shown_viewer().map(str::to_owned);
+                let discussion = &mut self.discussion;
+                write_as(
+                    viewer,
+                    &mut discussion.summary,
+                    &mut discussion.summary_by,
+                    action,
+                );
             }
-            Action::CommentBox(action) => self.discussion.comment.perform(action),
+            Action::CommentBox(action) => {
+                let viewer = self.shown_viewer().map(str::to_owned);
+                let discussion = &mut self.discussion;
+                write_as(
+                    viewer,
+                    &mut discussion.comment,
+                    &mut discussion.comment_by,
+                    action,
+                );
+            }
             Action::AskAgent => {
                 if !self.discussion.asking
                     && !self.holds(cache::Sent::Comment)
@@ -1507,7 +1575,7 @@ impl State {
                     Ok(anchor) => {
                         if let Some(composer) = &mut self.discussion.composer {
                             composer.destination = Destination::Line(anchor);
-                            composer.authority.context = context;
+                            composer.authority.context = *context;
                             composer.authority.merge_base =
                                 self.range.as_ref().map(|range| range.merge_base.clone());
                             composer.range = self.range.clone();
@@ -1628,7 +1696,7 @@ impl State {
             | Action::Cancel => {}
             Action::PostComment => {
                 let body = self.discussion.comment.text();
-                if body.trim().is_empty() {
+                if body.trim().is_empty() || self.comment_of_another().is_some() {
                     return ActionTask::none();
                 }
                 if let Some(authority) = self.authority() {
@@ -1758,7 +1826,7 @@ impl State {
                 let worktree = authority.target.worktree.clone();
                 let composer_revision = self.discussion.composer_revision;
                 let generation = self.generation;
-                let context = authority.context;
+                let context = Box::new(authority.context);
                 return ActionTask::perform(
                     async move {
                         let result = tokio::task::spawn_blocking(move || {
@@ -1800,7 +1868,7 @@ impl State {
                 }
             }
             Action::PrepareSubmit => {
-                if self.reading_pending() {
+                if self.reading_pending() || self.summary_of_another().is_some() {
                     return ActionTask::none();
                 }
                 self.discussion.submit_error = None;
@@ -1994,6 +2062,10 @@ impl State {
     }
 
     fn set_comment(&mut self, comment: text_editor::Content<cosmic::Renderer>) {
+        // As in [`write_as`]: what goes on from a text stays its account's.
+        if is_blank(&self.discussion.comment) {
+            self.discussion.comment_by = self.shown_viewer().map(str::to_owned);
+        }
         self.discussion.comment = comment;
         self.discussion.comment_error = None;
         self.cache_dirty = true;
@@ -2015,6 +2087,48 @@ impl State {
     /// have been, posted, nor before the text kept from last time is back in it.
     pub(super) fn can_write_comment(&self) -> bool {
         self.load == LoadState::Ready && !self.holds(cache::Sent::Comment)
+    }
+
+    /// The account whose pull request is on screen.
+    fn shown_viewer(&self) -> Option<&str> {
+        (self.context.as_ref().map(|context| &context.viewer))
+            .or(self.cached_viewer.as_ref())
+            .map(String::as_str)
+    }
+
+    /// The account the review summary was written as, when that isn't the one
+    /// signed in, which can't submit it then.
+    fn summary_of_another(&self) -> Option<&str> {
+        self.another(written_by(
+            &self.discussion.summary,
+            &self.discussion.summary_by,
+        ))
+    }
+
+    /// The same of what is in the comment box.
+    fn comment_of_another(&self) -> Option<&str> {
+        self.another(written_by(
+            &self.discussion.comment,
+            &self.discussion.comment_by,
+        ))
+    }
+
+    /// What to do with a summary or comment written as `account`, which isn't
+    /// the one signed in. Emptying the box ends that account's claim to it.
+    fn another_wrote(&self, account: &str) -> String {
+        match &self.context {
+            Some(context) => format!(
+                "You wrote this as {account}. Switch back to that account to send it, or cut the text and paste it back to send it as {}.",
+                context.viewer
+            ),
+            None => written_as(account),
+        }
+    }
+
+    /// `account`, unless it is the one signed in as far as is known.
+    fn another<'a>(&self, account: Option<&'a str>) -> Option<&'a str> {
+        let context = self.context.as_ref()?;
+        account.filter(|account| *account != context.viewer)
     }
 
     /// One place to answer the pull request from, whether GitHub or an agent
@@ -2056,16 +2170,19 @@ impl State {
                 editor.into()
             }
         };
-        let written = !self.discussion.comment.text().trim().is_empty();
+        let another = self.comment_of_another();
+        let written = !is_blank(&self.discussion.comment);
         let post = crate::ui_controls::button::secondary("Comment on GitHub")
             .instead(
                 "Posting…",
                 self.discussion.busy && self.discussion.sent == Some(cache::Sent::Comment),
             )
             .on_press_maybe(
-                (written && self.can_mutate_discussion()).then_some(Action::PostComment),
+                (written && another.is_none() && self.can_mutate_discussion())
+                    .then_some(Action::PostComment),
             );
-        let post = match &self.context {
+        let post: Element<'_, Action> = match &self.context {
+            Some(_) if another.is_some() => post.into(),
             Some(context) if self.can_mutate_discussion() => crate::interaction::tooltip(
                 post,
                 format!(
@@ -2090,16 +2207,15 @@ impl State {
             );
             popup_actions(ask, post)
         };
-        let mut rows = widget::column::with_capacity(4)
+        let mut rows = widget::column::with_capacity(5)
             .push_maybe(answering.kept.and_then(|kept| self.kept_comment(kept)))
             .push(editor)
             .spacing(space::S);
+        if let Some(another) = another {
+            rows = rows.push(warning(self.another_wrote(another)));
+        }
         if let Some(error) = &self.discussion.comment_error {
-            rows = rows.push(
-                design::caption(error.as_str())
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .wrapping(iced::widget::text::Wrapping::Word),
-            );
+            rows = rows.push(warning(error.as_str()));
         }
         let element: Element<'_, Action> = rows.push(actions).into();
         Some(element.map(|action| self.review_action(action)))
@@ -2338,7 +2454,8 @@ impl State {
                 && pending == 0
                 && !reading
                 && !unread;
-            let submit = (enabled && !drafting && !empty_comment && !reading)
+            let another = self.summary_of_another();
+            let submit = (enabled && !drafting && !empty_comment && !reading && another.is_none())
                 .then_some(Action::PrepareSubmit);
             if own {
                 rows.push(design::caption("GitHub allows comments on your own pull request, but not approval or requests for changes.").into());
@@ -2353,6 +2470,9 @@ impl State {
                 editor = editor.on_action(Action::Summary);
             }
             rows.push(editor.into());
+            if let Some(another) = another {
+                rows.push(warning(self.another_wrote(another)));
+            }
             let mut choices: Vec<Element<'_, Action>> = [
                 (
                     ReviewEvent::Comment,
@@ -2597,6 +2717,13 @@ impl State {
         &mut self,
         runtime: &crate::repository_widget::RepositoryRuntime,
     ) -> ActionTask {
+        // What kept the open file may be over, or be something else by now.
+        if matches!(
+            self.notice.as_deref(),
+            Some(super::UNSAVED_EDITS | super::EDITS_SAVING | super::SAVE_UNCONFIRMED)
+        ) {
+            self.notice = super::kept_open(runtime).map(Into::into);
+        }
         if self.opening_waits || runtime.shows_earlier_rows() {
             return ActionTask::none();
         }
@@ -2836,6 +2963,47 @@ fn first_line(body: &str) -> Option<String> {
         cut.push('…');
     }
     Some(cut)
+}
+
+fn is_blank(text: &text_editor::Content<cosmic::Renderer>) -> bool {
+    text.text().trim().is_empty()
+}
+
+/// Who wrote `text`, which was begun as `by`.
+fn written_by<'a>(
+    text: &text_editor::Content<cosmic::Renderer>,
+    by: &'a Option<String>,
+) -> Option<&'a str> {
+    by.as_deref().filter(|_| !is_blank(text))
+}
+
+/// Edits `text`, which is `viewer`'s from its first word until it is blank
+/// again.
+fn write_as(
+    viewer: Option<String>,
+    text: &mut text_editor::Content<cosmic::Renderer>,
+    by: &mut Option<String>,
+    action: text_editor::Action,
+) {
+    let begins = is_blank(text);
+    text.perform(action);
+    if begins {
+        *by = viewer;
+    }
+}
+
+/// Why a comment on the code that was written as `account` can't be sent while
+/// another is signed in. It stays that account's, whatever its text.
+fn written_as(account: &str) -> String {
+    format!("You wrote this as {account}. Switch back to that account to send it.")
+}
+
+/// What stands in the way of sending what is written above it.
+fn warning<'a>(why: impl Into<Cow<'a, str>>) -> Element<'a, Action> {
+    design::caption(why.into())
+        .class(cosmic::theme::Text::Custom(design::warning_text))
+        .wrapping(iced::widget::text::Wrapping::Word)
+        .into()
 }
 
 /// Why a cached review's thread controls are disabled, in the words of its
@@ -3195,10 +3363,7 @@ impl State {
             (Lost::Gone, false) => {
                 "The discussion this answers is gone from GitHub, so it can’t be sent. Copy it before you cancel it.".into()
             }
-            (Lost::OtherAccount, _) => format!(
-                "You wrote this as {}. Switch back to that account to send it.",
-                composer.authority.context.viewer
-            ),
+            (Lost::OtherAccount, _) => written_as(&composer.authority.context.viewer),
         }
     }
 

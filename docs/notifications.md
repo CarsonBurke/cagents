@@ -109,8 +109,9 @@ cagents mobile notify status
 
 The daemon sends fresh, unacknowledged agent requests and failures. Use
 `cagents mobile notify set --finished true` to receive successful completion
-alerts too. A burst produces one alert. If the relay is unavailable, the daemon
-retries briefly and then drops the alert. The original notice stays in the
+alerts too. A burst produces one alert. Without a network, the daemon keeps
+trying for an hour and sends one alert for what is still unread. If the relay
+is busy or doesn't answer, it tries three times. The original notice stays in the
 daemon's attention list until it is acknowledged or resolved. Turning alerts
 off with `cagents mobile notify set --enabled false` discards pending relay
 work once the daemon observes the setting. A request already sent can still
