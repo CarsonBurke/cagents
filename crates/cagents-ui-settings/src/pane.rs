@@ -1124,7 +1124,7 @@ fn settings_category_controls<'a>(
             fields.push(
                 toggle(
                     SettingsField::CheckForUpdates,
-                    "When cagents starts, every six hours, and when you open this page.",
+                    "cagents looks in the background. A new version starts only when you ask for it, here or on a linked computer.",
                     draft.check_for_updates,
                 )
                 .keywords("automatic checks check_for_updates"),
