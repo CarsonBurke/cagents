@@ -1523,8 +1523,24 @@ fn missing_agent_attach_fallback_preserves_other_pane_focus_and_active_channel()
             .channels
             .iter()
             .find(|channel| channel.id != hidden)
-            .unwrap()
-            .id;
+            .unwrap();
+        let project = active.project_id;
+        let active = active.id;
+        // A channel opens in its project's folder, which the sidebar knows.
+        app.sidebar_model
+            .projects
+            .push(crate::sidebar::SidebarProject::new(
+                project,
+                crate::repository::RepositoryId::new(),
+                "Fixture".into(),
+                "/fixture-project".into(),
+                vec![crate::sidebar::SidebarWorktree::from_durable(
+                    crate::model::WorktreeId::new(),
+                    "/fixture-project".into(),
+                    None,
+                )],
+                vec![],
+            ));
         drop(app.navigate_to_channel(active));
         assert_eq!(app.durable.active_channel, Some(active));
         assert!(!app.workspace.order().any(|id| id == attached));
