@@ -24,9 +24,10 @@
 //! steer, rather than one each.
 //!
 //! A conversation a usage limit stops is idle yet takes nothing, so the
-//! courier also judges which ones a limit stops. It holds their messages, and
-//! tells every surface showing such a conversation that it is limited and
-//! until when, so the daemon gives one account of a limit everywhere.
+//! courier also judges which ones a limit stops. It holds their messages, but
+//! for those of an agent that can go on under another account, and tells every
+//! surface showing such a conversation that it is limited and until when, so
+//! the daemon gives one account of a limit everywhere.
 
 mod account_watch;
 mod compact;
@@ -1087,8 +1088,8 @@ fn leave_as(
     let now = super::now();
     // The linked computers that take their sessions' mail now.
     let relayed_peers = host.peers().relayed_peers();
-    let (message, reach, recipient, wrote) = {
-        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let (from, to, to_title, reply_to, reach, recipient) = {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let model = registry.model()?;
         let lineages = routing_lineages(&registry, &live, session)?;
         let lineage_of = |id: TerminalId| lineages.get(&id).copied().unwrap_or(Lineage(id));
@@ -1148,14 +1149,22 @@ fn leave_as(
             }
         };
         let recipient = to.and_then(|to| recipient(&listing, to));
-        let limited = recipient
-            .as_ref()
-            .is_some_and(|member| member.limit.is_some());
         let to_title = to.and_then(|to| {
             live.iter()
                 .find(|entry| lineage_of(entry.id) == to)
                 .and_then(|entry| title_of(entry.id))
         });
+        (from, to, to_title, reply_to, reach, recipient)
+    };
+    // No one can answer before a session of it starts, or before its usage
+    // limit resets, so the asker does not wait and a later reply is not held
+    // for it.
+    let waits = match outgoing.wait_ms.filter(|_| reach != Reach::Offline) {
+        Some(wait) if can_answer(host, &registry, recipient.as_ref())? => Some(wait),
+        _ => None,
+    };
+    let (message, wrote) = {
+        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let message = Message {
             id: relayed.unwrap_or_else(MessageId::new),
             from,
@@ -1167,13 +1176,7 @@ fn leave_as(
             },
             reply_to,
             body: outgoing.body,
-            // No one can answer before a session of it starts, or before
-            // its usage limit resets, so the asker does not wait and a later
-            // reply is not held for it.
-            wait_until_ms: outgoing
-                .wait_ms
-                .filter(|_| reach != Reach::Offline && !limited)
-                .map(|wait| now.saturating_add(wait)),
+            wait_until_ms: waits.map(|wait| now.saturating_add(wait)),
             state: State::Pending,
             created_ms: now,
         };
@@ -1186,7 +1189,7 @@ fn leave_as(
             Some(to) => writes(&registry, &origin, &message.from, to)?,
             None => None,
         };
-        (message, reach, recipient, wrote)
+        (message, wrote)
     };
     if let Some((chat, who)) = wrote {
         crate::host::unfinished::wrote(host, chat, who, stops);
@@ -1206,6 +1209,23 @@ fn leave_as(
         },
         members,
     ))
+}
+
+/// Whether no usage limit keeps `recipient` from answering now: none stops it,
+/// or it is an agent that goes on under another account.
+fn can_answer(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    recipient: Option<&Member>,
+) -> Result<bool, String> {
+    let Some(limited) = recipient.filter(|member| member.limit.is_some()) else {
+        return Ok(true);
+    };
+    let agent = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .lineage_agent(limited.session.lineage)?;
+    Ok(agent.is_some_and(|agent| super::continuation::has_room_elsewhere(host, &agent)))
 }
 
 /// The session of `to` whose Stop a message `from` a caller of `origin` can
@@ -1429,8 +1449,9 @@ fn routing_lineages(
     registry.session_lineages(live.iter().map(|entry| entry.id).chain(caller))
 }
 
-/// Resolve a mailbox recipient under the same registry lock that posts the
-/// message. The name and ID forms must agree if both match.
+/// Resolve a mailbox recipient. What it finds is a lineage, which stays the
+/// recipient's until the message is posted. The name and ID forms must agree if
+/// both match.
 fn resolve(
     registry: &super::Registry,
     live: &[directory::Live],

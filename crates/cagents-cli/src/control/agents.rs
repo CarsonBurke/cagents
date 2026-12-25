@@ -1711,7 +1711,7 @@ pub(super) fn execute_with_context(
             .map_err(|error| limited_refusal(error, limit.as_ref(), now))?;
             if let Some(limit) = limit {
                 let notice = format!(
-                    "Its provider last stopped at a usage limit ({}); if it still holds, a Claude or Codex run waits until there is usage again, and any other fails.",
+                    "Its provider last stopped at a usage limit ({}); if it still holds, a Claude or Codex run goes on under another account that has usage, or waits until there is usage again, and any other fails.",
                     super::sessions::limit_phrase(&limit, now)
                 );
                 output.human = format!("{}\n{notice}", output.human);

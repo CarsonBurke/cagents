@@ -370,7 +370,9 @@ fn delivery_lines(handed: &Handed) -> String {
 /// limit; or why the agent cagents hosts for it did not take it as a run, so
 /// it arrives as the sent line says a message to any session does.
 fn notice(handed: &Handed) -> Option<String> {
-    recipient_notice(&handed.delivery).or_else(|| match &handed.agent {
+    // An agent takes one past its limit only to go on under another account.
+    let held = matches!(&handed.agent, None | Some(Handoff::Held { .. }));
+    recipient_notice(&handed.delivery, held).or_else(|| match &handed.agent {
         Some(Handoff::Held { reason, .. }) => Some(format!(
             "cagents did not start a run of that agent with it: {}.",
             reason.trim_end_matches('.')
@@ -380,22 +382,24 @@ fn notice(handed: &Handed) -> Option<String> {
 }
 
 /// Why the recipient cannot act on a message now, when it cannot: its usage
-/// limit holds the message. An account the latest
-/// reading shows out of allowance is a warning, since that reading can be
-/// out of date.
-fn recipient_notice(delivery: &Delivery) -> Option<String> {
+/// limit holds the message, where that is `held`. An account the latest reading
+/// shows out of allowance is a warning, since that reading can be out of date.
+fn recipient_notice(delivery: &Delivery, held: bool) -> Option<String> {
     let member = delivery.recipient.as_ref()?;
     let now = super::sessions::now_ms();
     // As the sent line names it, so the two lines read as one.
     let id = format!("session {}", short(member.session.id));
     if let Some(limit) = &member.limit {
-        let held = if limit.resets_at.is_some() {
+        if !held {
+            return None;
+        }
+        let until = if limit.resets_at.is_some() {
             "so it holds the message until then"
         } else {
             "so it holds the message until the limit resets or that chat continues"
         };
         return Some(format!(
-            "{id} is stopped by a usage limit ({}), {held}; no reply can come before.",
+            "{id} is stopped by a usage limit ({}), {until}; no reply can come before.",
             super::sessions::limit_phrase(limit, now)
         ));
     }
@@ -942,6 +946,13 @@ mod tests {
                 short(id)
             )
         );
+        handed.agent = Some(Handoff::Run {
+            agent: cagents::model::AgentId::new(),
+            run: cagents::model::RunId::new(),
+            start: cagents::agent_execution::Start::Sent { resumed: false },
+        });
+        assert_eq!(notice(&handed), None, "it goes on under another account");
+        handed.agent = None;
         let value = delivery_json(&handed);
         assert_eq!(value["recipient"]["id"], json!(id));
         assert_eq!(value["message"]["to"]["lineage"], json!(lineage));
@@ -1001,7 +1012,7 @@ mod tests {
             observed_at: None,
             ordinary_usage_allowed: None,
         });
-        let notice = recipient_notice(&handed.delivery).unwrap();
+        let notice = recipient_notice(&handed.delivery, true).unwrap();
         assert!(
             notice.starts_with(&format!(
                 "session {}'s account is out of allowance as last read",

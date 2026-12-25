@@ -16,7 +16,7 @@ use crate::{
     agent_execution::{
         Accepted, Authority, Control, Destination, Operation, Reply, Run, Start, State as RunState,
         Submit,
-        mailbox::{Outgoing, To},
+        mailbox::{Handed, Handoff, Outgoing, To},
     },
     host::{
         chat::{
@@ -4395,6 +4395,69 @@ fn a_prompt_interrupted_before_it_is_refused_stays_stopped() {
     let courier = chat.continuations();
     let state = courier.continuations().state();
     assert!(state.ended[&chat.chat.id].finished.is_some());
+}
+
+/// Asks the agent's conversation a question and waits a minute for the answer.
+fn ask(agent: &LimitedAgent) -> Handed {
+    let reply = process(
+        &agent.chat.host,
+        Authority::default(),
+        Operation::Deliver(Outgoing {
+            to: To::Session(agent.chat.chat.id.to_string()),
+            body: "Which test fails?".into(),
+            wait_ms: Some(60_000),
+        }),
+    )
+    .unwrap();
+    let Reply::Handed(handed) = reply else {
+        panic!("the message was not handed over: {reply:?}");
+    };
+    let recipient = handed.delivery.recipient.as_ref().unwrap();
+    assert!(recipient.limit.is_some(), "a limit stops it");
+    handed
+}
+
+/// Its answer can come, so whoever asks waits for it.
+#[test]
+fn a_question_to_a_limited_agent_is_waited_on_where_another_account_has_room() {
+    if isolated("host::agent_execution::continuation::tests::a_question_to_a_limited_agent_is_waited_on_where_another_account_has_room").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    agent.stopped_and_undecided();
+    agent.interrupt();
+    agent.chat.hold(false);
+    agent.chat.settled();
+    let handed = ask(&agent);
+    assert!(
+        matches!(handed.agent, Some(Handoff::Run { .. })),
+        "{handed:?}"
+    );
+    assert!(handed.delivery.sent.message.wait_until_ms.is_some());
+}
+
+/// Nobody can answer before the reset, and the message waits for that.
+#[test]
+fn a_question_to_a_limited_agent_is_not_waited_on_where_no_account_has_room() {
+    if isolated("host::agent_execution::continuation::tests::a_question_to_a_limited_agent_is_not_waited_on_where_no_account_has_room").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|accounts, request| {
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.account = Some(accounts.default.id());
+    });
+    agent.stopped_and_undecided();
+    agent.interrupt();
+    agent.chat.hold(false);
+    agent.chat.settled();
+    let handed = ask(&agent);
+    assert!(
+        matches!(handed.agent, Some(Handoff::Held { .. })),
+        "{handed:?}"
+    );
+    assert_eq!(handed.delivery.sent.message.wait_until_ms, None);
 }
 
 /// It would be refused there at once, so its owner is told now.
