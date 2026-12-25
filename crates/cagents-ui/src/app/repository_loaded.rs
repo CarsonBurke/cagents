@@ -334,7 +334,7 @@ impl Cagents {
                 let pr_request = if let GitHubAvailability::Ready {
                     repository_key,
                     pull_requests,
-                    ..
+                    read,
                 } = &loaded.github
                 {
                     let key = repository_key.clone();
@@ -347,7 +347,13 @@ impl Cagents {
                         .iter()
                         .map(|(pr, _)| pr.clone())
                         .collect::<Vec<_>>();
-                    Some((key, worktrees, recent, loaded.head_repositories.clone()))
+                    Some((
+                        key,
+                        worktrees,
+                        recent,
+                        *read,
+                        loaded.head_repositories.clone(),
+                    ))
                 } else {
                     None
                 };
@@ -637,7 +643,7 @@ impl Cagents {
                 self.seed_loaded_worktree_paths(&loaded.canonical_paths);
                 self.sidebar_model.data_state = SidebarDataState::Ready;
                 let pr_enrichment =
-                    if let Some((key, worktrees, recent, head_repositories)) = pr_request {
+                    if let Some((key, worktrees, recent, read, head_repositories)) = pr_request {
                         let expected = self
                             .sidebar_model
                             .projects
@@ -660,7 +666,7 @@ impl Cagents {
                         let request_worktrees = worktrees.clone();
                         let request_recent = recent.clone();
                         cosmic::task::future(async move {
-                            let archived = tokio::task::spawn_blocking(move || {
+                            let mut archived = tokio::task::spawn_blocking(move || {
                                 attached_worktree_pull_requests(
                                     &GitHubService::system("gh"),
                                     &key,
@@ -672,6 +678,7 @@ impl Cagents {
                             })
                             .await
                             .unwrap_or_default();
+                            show_as_listed(&mut archived.associations, recent.iter(), read);
                             Message::AttachedWorktreePrsResolved {
                                 project_id,
                                 generation,
