@@ -119,13 +119,13 @@ pub enum Capability {
     ChatReopens,
     LinkedPrompts,
     DeviceSessions,
+    ChatOwnWindow,
     StartUpdate,
     UpdateStatus,
     TerminalTyping,
     /// Reads [`super::named::Leaving`], which the daemon says to no other client.
     /// It is no operation of its own.
     DaemonLeaving,
-    ChatOwnWindow,
 }
 
 impl Capability {
@@ -218,11 +218,11 @@ impl Capability {
         Self::ChatReopens,
         Self::LinkedPrompts,
         Self::DeviceSessions,
+        Self::ChatOwnWindow,
         Self::StartUpdate,
         Self::UpdateStatus,
         Self::TerminalTyping,
         Self::DaemonLeaving,
-        Self::ChatOwnWindow,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -319,11 +319,11 @@ impl Capability {
             // session gives an agent as that session's, or refuses it.
             Self::LinkedPrompts => "agent.linked_prompts.v1",
             Self::DeviceSessions => "device.sessions.v1",
+            Self::ChatOwnWindow => "chat.own_window.v1",
             Self::StartUpdate => "update.start.v1",
             Self::UpdateStatus => "update.status.v1",
             Self::TerminalTyping => "terminal.typing.v1",
             Self::DaemonLeaving => "daemon.leaving.v1",
-            Self::ChatOwnWindow => "chat.own_window.v1",
         }
     }
 

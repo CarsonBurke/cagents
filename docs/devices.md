@@ -391,7 +391,21 @@ They appear on the computer you are at, starting with the device's name; see
 
 ## Updating a device
 
-The desktop and the device's daemon speak an internal protocol that changes
+From 0.2.20 on, a device is updated together with this computer. Every computer
+gets a new release ready by itself. When you update one, it switches first, and
+once the new version works there, it tells the devices linked to it, which then
+switch too. A device that is off, asleep or not ready yet follows when it can. A
+device you update by itself also brings along the computers that link to it.
+Nothing is sent to a device for this: it fetches and checks the release on its
+own. A release that isn't offered to everybody yet stays on the computer where
+somebody asked for it, and an agent's update reaches only the
+[devices that agents may use](#agents-on-a-device).
+
+To keep a device on a version of its own, such as a server you share, add
+`"update_together": false` to its entry in `devices.json`.
+
+The rest of this section is for a device with an older cagents, or none. The
+desktop and the device's daemon speak an internal protocol that changes
 between versions, so after you update cagents on your desktop, a device is
 updated to match it:
 
@@ -593,10 +607,14 @@ computer's own sessions do: in a chat as its next prompt, or in a
 terminal through its hook or `cagents inbox`. A chat sees each marked
 `sent from build-host`, and `cagents inbox` names the device before the
 sender's title. The session answers with `cagents reply`, as it would
-anything else, and its reply goes to the device at once. `cagents reply
---wait` waits for the answer as it does between sessions here, and an agent on
-the device can wait for this session's answer while this computer is
-connected. A reply whose answer was lost on the way is sent again, and the
+anything else, and its reply goes to the device at once. `cagents reply --wait` waits for the answer as it does between sessions here,
+and an agent on the device can wait for this session's answer while this
+computer is connected. If the link to the device drops or goes silent during a
+wait (`agent wait`, `terminal wait`, `reply --wait`, `command run --wait`), the
+command retries reconnecting until `--timeout` and re-reads the real state if
+the device answers again; if the device stays unreachable at `--timeout`, it
+fails with a connection error (exit **1**) rather than a stale exit-**3**
+timeout. A reply whose answer was lost on the way is sent again, and the
 device keeps it once. When the device cannot be reached, the reply fails with
 the reason; send it again once the device is back.
 

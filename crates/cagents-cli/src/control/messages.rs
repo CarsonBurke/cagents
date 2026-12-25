@@ -656,7 +656,7 @@ impl Mailbox {
                 client.agent_before(
                     self.authority.clone(),
                     Operation::Inbox(query.clone()),
-                    Some(deadline),
+                    Some(super::patience::poll_deadline(deadline)),
                 )
             });
             let reply = match asked {

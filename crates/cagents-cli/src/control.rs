@@ -757,6 +757,7 @@ where
                 | TopCommand::SelectInstall { .. }
                 | TopCommand::SettleEditorInstall { .. }
                 | TopCommand::RestartWindows { .. }
+                | TopCommand::Network
         )
     {
         emit_error(
@@ -767,6 +768,18 @@ where
             ),
         );
         return ExitCode::FAILURE;
+    }
+
+    // Answers from what is installed here, also while the service is off, being
+    // replaced or of another version, so it starts and selects none.
+    if matches!(cli.command, TopCommand::Network) {
+        return match cagents::device::serve_network() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("cagents network: {error}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     // Page removal shares the artifact store's lock and needs no daemon.
@@ -1344,6 +1357,7 @@ fn execute_with_model_context(
 ) -> Result<CommandOutput, AppError> {
     match command {
         TopCommand::Completions { shell } => Ok(completions::execute(shell)),
+        TopCommand::Network => unreachable!("answered before a service is looked for"),
         TopCommand::Diagnostics => {
             let report = cagents::diagnostics::inspect().map_err(|_| {
                 AppError::new(

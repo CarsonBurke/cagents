@@ -169,11 +169,18 @@ impl Route {
 
 /// How a connection beside the window's sessions reaches `host`: through the
 /// shared master where one listens, or on its own. It never starts one.
-#[cfg(feature = "ui")]
+#[cfg(any(feature = "ui", feature = "host"))]
 pub(super) fn joining(host: &str) -> Route {
     Destination::of(host)
         .and_then(|destination| destination.listening())
         .map_or(Route::Alone, Route::Join)
+}
+
+/// When a session last reached `host`, or `None` if none did since this
+/// computer started.
+#[cfg(feature = "host")]
+pub(super) fn reached(host: &str) -> Option<SystemTime> {
+    Destination::of(host)?.read_reached()
 }
 
 /// One generation of a destination's shared master.

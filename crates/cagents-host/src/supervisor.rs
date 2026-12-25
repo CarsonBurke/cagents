@@ -50,7 +50,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, ExitCode, ExitStatus, Stdio},
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex, OnceLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -1253,6 +1253,8 @@ impl Supervision {
                 Some(successor.channel)
             }
         };
+        let line = Arc::clone(&duties.line);
+        line.keep(true);
         let begun = (|| {
             let kept = Kept {
                 listener: listener.try_clone()?,
@@ -1272,6 +1274,7 @@ impl Supervision {
         begun
             .inspect_err(|error| {
                 SERVICE.end();
+                line.keep(false);
                 tracing::warn!(%error, "this daemon has no supervisor; if it ends unasked, it won't come back by itself");
             })
             .ok()
@@ -1415,10 +1418,16 @@ pub(crate) struct Duties {
 
 /// What the daemon says to its supervisor while it serves.
 #[derive(Default)]
-pub(crate) struct Line(Mutex<LineState>);
+pub(crate) struct Line {
+    state: Mutex<LineState>,
+    /// Hears that something here is different.
+    changed: OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
 
 #[derive(Default)]
 struct LineState {
+    /// Whether this daemon has a supervisor, or gets the next one in a moment.
+    kept: bool,
     /// `None` while there is no supervisor.
     channel: Option<Channel>,
     /// The program that is to take this daemon's place, until the supervisor
@@ -1483,6 +1492,14 @@ impl Trial {
 /// Why no other program takes the place of a daemon that is on its own.
 const ALONE: &str = "what starts it ended again and again";
 
+/// What another version left to the one on trial in its place.
+pub(crate) struct OnTrial {
+    /// The program that comes back if this one doesn't do.
+    pub before: PathBuf,
+    /// Everything that one had in hand goes on here.
+    pub healthy: bool,
+}
+
 /// Why another program can't be asked for just now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CantReplace {
@@ -1539,7 +1556,25 @@ impl LineState {
 
 impl Line {
     fn lock(&self) -> std::sync::MutexGuard<'_, LineState> {
-        self.0.lock().unwrap_or_else(|error| error.into_inner())
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Has `changed` called whenever one of the answers below may be another.
+    /// It must not ask for them itself.
+    pub(crate) fn tell(&self, changed: impl Fn() + Send + Sync + 'static) {
+        let _ = self.changed.set(Box::new(changed));
+    }
+
+    fn change<T>(&self, change: impl FnOnce(&mut LineState) -> T) -> T {
+        let before = change(&mut self.lock());
+        self.say_so();
+        before
+    }
+
+    fn say_so(&self) {
+        if let Some(changed) = self.changed.get() {
+            changed();
+        }
     }
 
     /// Has `program` take this daemon's place, which goes on serving until
@@ -1551,6 +1586,8 @@ impl Line {
         }
         if state.trial.as_ref().is_some_and(|own| !own.is_healthy()) {
             state.after_trial = Some(program);
+            drop(state);
+            self.say_so();
             return Ok(());
         }
         if let Some(underway) = state.underway() {
@@ -1560,15 +1597,27 @@ impl Line {
                 Err(CantReplace::Underway)
             };
         }
-        if state.channel.is_none() {
+        if !state.kept {
             return Err(CantReplace::Unsupervised);
         }
         state.unfit = None;
+        // Between two supervisors, the next one is told.
         state.want(Replace {
             program,
             again: false,
         });
+        drop(state);
+        self.say_so();
         Ok(())
+    }
+
+    /// Whether another daemon can take this one's place.
+    pub(crate) fn is_kept(&self) -> bool {
+        self.lock().kept
+    }
+
+    fn keep(&self, kept: bool) {
+        self.change(|state| state.kept = kept);
     }
 
     /// The program that is to take this daemon's place.
@@ -1600,77 +1649,90 @@ impl Line {
         ))
     }
 
+    /// How this daemon does while it is on trial.
+    pub(crate) fn trial(&self) -> Option<OnTrial> {
+        let state = self.lock();
+        let trial = state.trial.as_ref()?;
+        Some(OnTrial {
+            before: trial.before.program.clone(),
+            healthy: trial.is_healthy(),
+        })
+    }
+
     /// Goes on with what the start of this daemon says about others.
     fn follow(&self, go: &Go) {
-        let mut state = self.lock();
-        state.deaths = (go.deaths >= TOLD_FROM).then(|| Dying {
-            times: go.deaths,
-            until: Instant::now() + SOON,
-        });
-        if let Some(back) = &go.back {
-            let place = if back.in_doubt() {
-                &mut state.doubted
-            } else {
-                &mut state.unfit
-            };
-            *place = Some(back.unfit.clone());
-        }
-        state.instead = go.instead.clone();
-        state.trial = go.trial.clone().map(|before| Trial {
-            before,
-            found: None,
+        self.change(|state| {
+            state.deaths = (go.deaths >= TOLD_FROM).then(|| Dying {
+                times: go.deaths,
+                until: Instant::now() + SOON,
+            });
+            if let Some(back) = &go.back {
+                let place = if back.in_doubt() {
+                    &mut state.doubted
+                } else {
+                    &mut state.unfit
+                };
+                *place = Some(back.unfit.clone());
+            }
+            state.instead = go.instead.clone();
+            state.trial = go.trial.clone().map(|before| Trial {
+                before,
+                found: None,
+            });
         });
     }
 
     /// Everything the daemon before this one had in hand goes on.
     pub(crate) fn healthy(&self) {
-        let mut state = self.lock();
-        state.find(Found::Healthy);
-        if state.trial.as_ref().is_some_and(Trial::is_healthy)
-            && let Some(program) = state.after_trial.take()
-        {
-            state.want(Replace {
-                program,
-                again: false,
-            });
-        }
+        self.change(|state| {
+            state.find(Found::Healthy);
+            if state.trial.as_ref().is_some_and(Trial::is_healthy)
+                && let Some(program) = state.after_trial.take()
+            {
+                state.want(Replace {
+                    program,
+                    again: false,
+                });
+            }
+        });
     }
 
     /// Something doesn't go on, so the version from before is to come back,
     /// whatever is found later. Returns whether this one is on trial.
     pub(crate) fn unwell(&self, unwell: Unwell) -> bool {
-        self.lock().find(Found::Unwell(unwell))
+        self.change(|state| state.find(Found::Unwell(unwell)))
     }
 
     /// What the other version waited for in vain goes on here.
     pub(crate) fn blame(&self) {
-        let mut state = self.lock();
-        state.unfit = state.doubted.take();
+        self.change(|state| state.unfit = state.doubted.take());
     }
 
     /// What the other version waited for in vain doesn't go on here either. It
     /// gets another chance, and won't be asked for that again.
     pub(crate) fn excuse(&self) {
-        let mut state = self.lock();
-        let Some(Unfit { program, reason }) = state.doubted.take() else {
-            return;
-        };
-        tracing::warn!(
-            program = %program.display(),
-            %reason,
-            "the other version wasn't at fault, so it is tried again"
-        );
-        state.want(Replace {
-            program,
-            again: true,
+        self.change(|state| {
+            let Some(Unfit { program, reason }) = state.doubted.take() else {
+                return;
+            };
+            tracing::warn!(
+                program = %program.display(),
+                %reason,
+                "the other version wasn't at fault, so it is tried again"
+            );
+            state.want(Replace {
+                program,
+                again: true,
+            });
         });
     }
 
     /// This version stays. Returns whether it was on trial and is healthy.
     fn kept(&self) -> bool {
-        let mut state = self.lock();
-        state.instead = None;
-        state.trial.take().is_some_and(|trial| trial.is_healthy())
+        self.change(|state| {
+            state.instead = None;
+            state.trial.take().is_some_and(|trial| trial.is_healthy())
+        })
     }
 
     /// Whether it isn't clear yet how this daemon's trial goes.
@@ -1682,15 +1744,17 @@ impl Line {
     /// No supervisor is started any more, so no other program takes this
     /// daemon's place either.
     fn stay_alone(&self) {
-        let mut state = self.lock();
-        state.alone = true;
-        let wanted = state.wanted.take().map(|replace| replace.program);
-        if let Some(program) = state.after_trial.take().or(wanted) {
-            state.unfit = Some(Unfit {
-                program,
-                reason: ALONE.into(),
-            });
-        }
+        self.change(|state| {
+            state.alone = true;
+            state.kept = false;
+            let wanted = state.wanted.take().map(|replace| replace.program);
+            if let Some(program) = state.after_trial.take().or(wanted) {
+                state.unfit = Some(Unfit {
+                    program,
+                    reason: ALONE.into(),
+                });
+            }
+        });
     }
 
     /// What the next supervisor needs to know.
@@ -1724,11 +1788,35 @@ impl Line {
     }
 
     fn answer(&self, reason: String) {
-        let mut state = self.lock();
-        if let Some(Replace { program, .. }) = state.wanted.take() {
-            tracing::warn!(program = %program.display(), %reason, "another version doesn't take this daemon's place");
-            state.unfit = Some(Unfit { program, reason });
-        }
+        self.change(|state| {
+            if let Some(Replace { program, .. }) = state.wanted.take() {
+                tracing::warn!(program = %program.display(), %reason, "another version doesn't take this daemon's place");
+                state.unfit = Some(Unfit { program, reason });
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+impl Line {
+    /// Has a supervisor, and is on trial in the place of `before`, if any.
+    pub(crate) fn is_after(&self, before: Option<PathBuf>) {
+        self.keep(true);
+        self.change(|state| {
+            state.trial = before.map(|program| Trial {
+                before: Before {
+                    program,
+                    arguments: Vec::new(),
+                    again: false,
+                },
+                found: None,
+            });
+        });
+    }
+
+    /// What was to take this one's place doesn't.
+    pub(crate) fn fails(&self, reason: &str) {
+        self.answer(reason.to_owned());
     }
 }
 
@@ -1788,6 +1876,7 @@ fn keep_supervised(duties: &Duties, kept: &Kept, mut channel: Option<Channel>) {
             }
             if duties.line.kept() || stays {
                 (duties.kept)();
+                duties.line.say_so();
             }
             return;
         }
@@ -1835,6 +1924,7 @@ fn stay_supervised(
         // daemon again. It still comes before the next version's turn.
         if std::mem::take(stays) {
             (duties.kept)();
+            duties.line.say_so();
         }
         while let Ok((word, _)) = channel.receive() {
             if word.let_go {
@@ -1985,6 +2075,7 @@ mod tests {
             line.replace(program("three")),
             Err(CantReplace::Unsupervised)
         );
+        line.keep(true);
         line.follow(&on_trial());
         let (daemon, supervisor) = UnixStream::pair().unwrap();
         line.begin(&Channel(daemon)).unwrap();
@@ -2023,6 +2114,36 @@ mod tests {
         let supervisor = Channel(supervisor);
         assert!(supervisor.receive().unwrap().0.unwell.is_some());
         assert!(supervisor.receive().is_err());
+    }
+
+    #[test]
+    fn what_is_asked_between_two_supervisors_is_heard_by_the_next() {
+        let line = Line::default();
+        line.keep(true);
+        assert!(heard_first(&line).is_none());
+        assert!(line.is_kept());
+        assert_eq!(line.replace("/versions/two/bin/cagentsd".into()), Ok(()));
+        assert!(heard_first(&line).unwrap().replace.is_some());
+        line.keep(false);
+        assert!(!line.is_kept());
+    }
+
+    #[test]
+    fn whoever_goes_by_the_line_hears_of_each_change_and_of_no_refusal() {
+        let line = Line::default();
+        let (heard, changes) = mpsc::channel();
+        line.tell(move || heard.send(()).unwrap());
+        let news = || changes.try_iter().count();
+        line.keep(true);
+        line.follow(&on_trial());
+        assert_eq!(news(), 2);
+        let program = || PathBuf::from("/versions/next/bin/cagentsd");
+        assert_eq!(line.replace(program()), Err(CantReplace::Underway));
+        assert_eq!(news(), 0);
+        line.healthy();
+        assert_eq!(line.replace(program()), Ok(()));
+        line.answer("it doesn't start".into());
+        assert_eq!(news(), 3);
     }
 
     /// A daemon that came back because another version waited in vain for

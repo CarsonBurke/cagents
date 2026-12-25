@@ -714,6 +714,9 @@ fn wait_for_run(
                 messages: Vec::new(),
             });
         }
+        if Instant::now() >= deadline {
+            return Ok(Waited::default());
+        }
         if read_mail {
             match transport.read_wait_mail(deadline) {
                 Ok(messages) if !messages.is_empty() => {
@@ -731,6 +734,9 @@ fn wait_for_run(
                         error = %error.message,
                         "timed out reading messages while waiting; continuing"
                     );
+                }
+                Err(error) if error.kind == "connection" && Instant::now() >= deadline => {
+                    return Err(error);
                 }
                 Err(error) => {
                     tracing::debug!(error = %error.message, "cannot read messages while waiting");
