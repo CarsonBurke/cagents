@@ -1,7 +1,8 @@
 //! Going through the candidates on their pull requests' pages: what is written
 //! there is sent to the agent that made the pull request while the next one
 //! opens, and comes back to where it was written if it didn't arrive. Where
-//! nobody is known to have made it, or its agent was closed, a new chat in its worktree takes it up.
+//! nobody is known to have made it, or its agent was closed, a new chat in its
+//! worktree takes it up.
 use super::request_failure::{self, Activity};
 use super::work_ui::transport::{Context, Purpose};
 use super::*;
@@ -244,8 +245,8 @@ struct NewChat {
 
 /// Hands `body` to the session that has the work `asked` about, reopening its
 /// conversation if it stopped. Where nobody is known to have it, or everyone
-/// who had it was closed, that is the agent `started` for an earlier comment, or else `new_chat` in the work's
-/// worktree. Under `key` the background service takes `body` at most once.
+/// who had it was closed, that is the agent `started` for an earlier comment,
+/// or else `new_chat` in the work's worktree. Under `key` the background service takes `body` at most once.
 fn deliver(
     context: &Context,
     asked: crate::work::show::Asked,
