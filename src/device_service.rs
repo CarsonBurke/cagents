@@ -1722,7 +1722,7 @@ impl PreparedWorktreeRemoval {
         check_occupancy: impl FnOnce() -> Result<(), String>,
         service: &crate::repository::RepositoryService<impl crate::process::ProcessExecutor>,
     ) -> Result<Reply, String> {
-        use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
+        use crate::process::CancellationToken;
         let path = self.checkout.path();
         // Worktree creation and deletion address the main checkout. Source
         // control writes, including detached commits, address the linked one.
@@ -1745,7 +1745,10 @@ impl PreparedWorktreeRemoval {
         let time_left = || deadline.saturating_duration_since(std::time::Instant::now());
         let too_late = "The worktree removal took too long to start. Retry to remove it.";
         let run = |command: crate::process::CommandSpec| {
-            SystemProcessExecutor
+            // Deleting a large worktree's files can take most of the request.
+            let command = command.timeout(time_left());
+            service
+                .executor()
                 .execute(&command, &cancellation)
                 .and_then(|output| output.require_success(&command.program))
                 .map_err(|error| error.reported_detail())

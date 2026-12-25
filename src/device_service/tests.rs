@@ -1701,6 +1701,73 @@ fn final_device_worktree_removal_rechecks_checkout_after_registration_read() {
 }
 
 #[test]
+fn final_device_worktree_removal_may_take_what_is_left_of_the_request() {
+    use crate::process::{
+        CancellationToken, CommandSpec, ProcessExecutor, ProcessFailure, ProcessOutput,
+        SystemProcessExecutor,
+    };
+    use crate::repository::RepositoryService;
+    use std::{
+        sync::{Arc, Mutex},
+        time::{Duration, Instant},
+    };
+
+    /// Keeps how long each `git worktree remove` may take.
+    struct RemovalTimeouts(Arc<Mutex<Vec<Option<Duration>>>>);
+
+    impl ProcessExecutor for RemovalTimeouts {
+        fn execute(
+            &self,
+            command: &CommandSpec,
+            token: &CancellationToken,
+        ) -> Result<ProcessOutput, ProcessFailure> {
+            if command
+                .arguments
+                .windows(2)
+                .any(|pair| pair[0] == "worktree" && pair[1] == "remove")
+            {
+                self.0.lock().unwrap().push(command.timeout);
+            }
+            SystemProcessExecutor.execute(command, token)
+        }
+    }
+
+    let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+        module_path!(),
+        "::final_device_worktree_removal_may_take_what_is_left_of_the_request"
+    )) else {
+        return;
+    };
+    let directory = crate::repository::retained_managed_fixture_directory();
+    let root = directory.path();
+    git_output(root, &["init", "-q", "-b", "main"]);
+    git_output(root, &["config", "user.name", "Test"]);
+    git_output(root, &["config", "user.email", "test@example.invalid"]);
+    git_output(root, &["commit", "--allow-empty", "-m", "initial"]);
+    git_output(
+        root,
+        &["worktree", "add", "-b", "feature", ".worktrees/feature"],
+    );
+    let timeouts = Arc::new(Mutex::new(Vec::new()));
+    let service = RepositoryService::new("git", Arc::new(RemovalTimeouts(timeouts.clone())));
+    let request = Duration::from_secs(100);
+    PreparedWorktreeRemoval::prepare(root.to_owned(), "feature")
+        .unwrap()
+        .remove_with(Instant::now() + request, || Ok(()), &service)
+        .unwrap();
+
+    assert!(!root.join(".worktrees/feature").exists());
+    let timeouts = timeouts.lock().unwrap();
+    let [Some(timeout)] = timeouts[..] else {
+        panic!("one bounded removal, not {timeouts:?}");
+    };
+    assert!(
+        timeout > DEVICE_GIT_TIMEOUT && timeout <= request,
+        "{timeout:?}"
+    );
+}
+
+#[test]
 fn final_device_worktree_removal_fences_detached_head() {
     use std::time::{Duration, Instant};
 
