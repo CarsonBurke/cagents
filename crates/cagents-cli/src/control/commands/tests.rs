@@ -862,3 +862,33 @@ fn listings_name_their_enumerations_as_other_listings_do() {
     assert_eq!(data["proposals"][0]["change"], "create");
     assert_eq!(data["proposals"][0]["state"], "pending");
 }
+
+/// A refusal of the daemon that took over doesn't hide that the first may
+/// have accepted the run: its key is told, and what refused it.
+#[test]
+fn a_refusal_after_a_lost_answer_still_tells_the_key() {
+    let key = Uuid::new_v4();
+    let refused = || AppError {
+        kind: "protocol",
+        message: "The session isn't running".into(),
+        details: Some(json!({ "retryable": false })),
+    };
+    let told = |error| {
+        retry_error(
+            error,
+            "Retry with this key",
+            json!({ "idempotency_key": key }),
+        )
+    };
+
+    let lost = told(perhaps_done(refused()));
+    assert_eq!(lost.kind, "connection");
+    assert!(lost.message.contains("may have been done"));
+    assert!(lost.message.contains("The session isn't running"));
+    assert!(lost.message.ends_with("Retry with this key"));
+    assert_eq!(lost.details.unwrap()["idempotency_key"], json!(key));
+
+    let plain = told(refused());
+    assert_eq!(plain.message, "The session isn't running");
+    assert_eq!(plain.kind, "protocol");
+}

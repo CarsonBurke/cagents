@@ -16,7 +16,7 @@ const ABSENCE: Duration = Duration::from_secs(5 * 60);
 #[cfg(not(test))]
 const CHANGE: Duration = Duration::from_secs(90);
 #[cfg(test)]
-const CHANGE: Duration = Duration::from_secs(1);
+const CHANGE: Duration = Duration::from_secs(3);
 /// The pause before each attempt to reach the daemon that takes over.
 const RETRY: Duration = Duration::from_millis(500);
 

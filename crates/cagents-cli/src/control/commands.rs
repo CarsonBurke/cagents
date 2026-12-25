@@ -43,10 +43,16 @@ impl Transport for Connection<'_> {
         // A session's command starts no daemon, so what a key keeps from
         // happening twice is asked again of the one that takes over.
         if self.context.scoped() && deadline.is_none() && has_key(&request) {
+            let mut lost = false;
             return super::patience::repeating(client, |client| {
-                client.command_before(authority.clone(), request.clone(), None)
+                let sent = client.command_before(authority.clone(), request.clone(), None);
+                lost |= sent.as_ref().is_err_and(super::messages::answer_lost);
+                sent
             })
-            .map_err(request_error);
+            .map_err(|error| {
+                let error = request_error(error);
+                if lost { perhaps_done(error) } else { error }
+            });
         }
         client
             .command_before(authority, request, deadline)
@@ -67,6 +73,23 @@ fn has_key(request: &Request) -> bool {
         request,
         Request::Create { .. } | Request::Edit { .. } | Request::Run(_)
     )
+}
+
+/// What became of a request whose first answer was lost, when asking again
+/// failed as `error`: whatever refused it then, it may have been done before.
+/// It fails as a lost connection does, which is told with its key.
+fn perhaps_done(error: AppError) -> AppError {
+    if matches!(error.kind, "connection" | "timeout") {
+        return error;
+    }
+    AppError {
+        kind: "connection",
+        message: format!(
+            "The background service went away before it answered, so this may have been done. ({})",
+            error.message
+        ),
+        details: error.details,
+    }
 }
 
 fn request_error(error: ControlError) -> AppError {

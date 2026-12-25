@@ -25,7 +25,7 @@ fn read(message: MessageArgs) -> Result<String, AppError> {
     )
 }
 
-fn answer_lost(error: &ControlError) -> bool {
+pub(super) fn answer_lost(error: &ControlError) -> bool {
     error.is_connection_closed() || is_timeout_error(error)
 }
 
