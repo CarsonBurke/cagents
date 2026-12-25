@@ -1,15 +1,21 @@
 use super::*;
+use iced::runtime::clipboard::WriteResult;
 
 /// Result of asking the daemon's `chat.account_route.v1` which account a new
-/// local draft should start on.
+/// draft should start on.
 #[derive(Clone, Debug)]
 pub enum CapacityRouteOutcome {
     /// The daemon selected and reserved an account for the draft.
     Routed(crate::terminal_ipc::named::ChatAccountRouteReply),
-    /// The daemon could not answer (offline, busy, or predates the route), so
-    /// the window may fall back to the draft's shown account when it is not
-    /// blocked.
+    /// The daemon could not answer (offline or busy), so the window may fall
+    /// back to the draft's shown account when it is not blocked.
     Fallback,
+    /// The daemon predates the route. A device can keep an older one, so
+    /// there the window moves the draft off a blocked account by itself.
+    Unsupported,
+    /// The daemon selected another account, which doesn't have every skill
+    /// the draft names as the shown account has it.
+    LacksSkill,
     /// The daemon explicitly refused the send (for example, all accounts are
     /// blocked after refreshing stale alternates, or daemon shutdown
     /// committed).
@@ -449,7 +455,7 @@ pub enum Action {
     RecheckPagePreview(Target, uuid::Uuid, bool),
     /// A click or context menu entry acting on a Markdown image.
     Figure(Target, u64, images::figure::Command),
-    ThumbnailLoaded(Target, Arc<PathBuf>, images::Loaded),
+    ThumbnailLoaded(Target, Arc<PathBuf>, images::Viewed),
     /// Keyboard to the pane's image viewer, as sending from its composer
     /// hands it back.
     FocusImage(Target),
@@ -478,6 +484,10 @@ pub enum Action {
         text_copy::Intent,
         Result<Option<images::clipboard::Png>, String>,
     ),
+    /// The clipboard took a copied image, or didn't.
+    ImageWritten(text_copy::Intent, WriteResult),
+    /// The clipboard took text copied from the named control, or didn't.
+    TextWritten(text_copy::Intent, Target, text_copy::CopyKey, WriteResult),
     CopyLiteral(String),
     CopySharedCode(Target, Arc<str>),
     CopyQueued(Target, QueueCopy),
@@ -1165,6 +1175,8 @@ impl Action {
             Self::ImageExternal(..) => "ImageExternal",
             Self::Image(..) => "Image",
             Self::ImageCopied(..) => "ImageCopied",
+            Self::ImageWritten(..) => "ImageWritten",
+            Self::TextWritten(..) => "TextWritten",
             Self::CopyLiteral(..) => "CopyLiteral",
             Self::CopySharedCode(..) => "CopySharedCode",
             Self::CopyQueued(..) => "CopyQueued",
@@ -1461,6 +1473,8 @@ impl Action {
                 | Self::ImageZoomed(..)
                 | Self::ImageKeyboard(..)
                 | Self::ImageCopied(..)
+                | Self::ImageWritten(..)
+                | Self::TextWritten(..)
         )
     }
 
