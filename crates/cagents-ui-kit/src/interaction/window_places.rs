@@ -31,6 +31,9 @@ const LOOK_AGAIN_AFTER: Duration = Duration::from_secs(1);
 /// control and still be given the keyboard: what is in it may have to be read,
 /// or asked for over the network.
 const APPEARS_WITHIN: Duration = Duration::from_secs(30);
+/// How long the window may take to open again all that was open, each of which
+/// takes the keyboard for itself.
+const OPENS_WITHIN: Duration = Duration::from_secs(2);
 
 /// How far down each list is, by its name. One at its top isn't among them.
 pub type Scrolled = BTreeMap<String, f32>;
@@ -51,8 +54,10 @@ pub struct OwedPlaces(Rc<RefCell<Owed>>);
 #[derive(Debug, Default)]
 struct Owed {
     lists: HashMap<String, OwedList>,
-    /// Given the keyboard once, when it appears.
+    /// Given the keyboard when it appears, and again whenever the window moves
+    /// it while it opens.
     focused: Option<String>,
+    given: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -79,6 +84,7 @@ impl OwedPlaces {
                 .map(|(name, offset)| (name, owed(offset)))
                 .collect(),
             focused: places.focused,
+            given: false,
         })))
     }
 
@@ -242,14 +248,25 @@ impl<Message> WindowPlaces<'_, Message> {
 
     /// Scrolls the lists that have appeared to where they are owed to be, and
     /// gives the keyboard to the control that is owed it.
-    fn put_back(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer) {
+    fn put_back(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        opening: bool,
+    ) {
         let owed = self.owed.clone();
         let mut owed = owed.0.borrow_mut();
         let owed = &mut *owed;
-        let mut appeared = false;
+        if owed.given && !opening {
+            owed.focused = None;
+        }
+        let mut wants_keyboard = None;
         self.visit(tree, layout, renderer, |seen| match seen {
-            Seen::Focusable { name, .. } => {
-                appeared |= name.is_some() && name == owed.focused.as_deref();
+            Seen::Focusable { name, state } => {
+                if name.is_some() && name == owed.focused.as_deref() {
+                    wants_keyboard = Some(!state.is_focused());
+                }
             }
             Seen::Scrollable {
                 name,
@@ -271,13 +288,20 @@ impl<Message> WindowPlaces<'_, Message> {
                 }
             }
         });
-        if appeared && let Some(name) = owed.focused.take() {
+        let Some(wants_keyboard) = wants_keyboard else {
+            return;
+        };
+        owed.given = true;
+        if wants_keyboard && let Some(name) = owed.focused.clone() {
             self.content.as_widget_mut().operate(
                 &mut tree.children[0],
                 layout,
                 renderer,
                 &mut operation::focusable::focus::<()>(Id::new(name)),
             );
+        }
+        if !opening {
+            owed.focused = None;
         }
     }
 
@@ -428,7 +452,7 @@ impl<Message> Widget<Message, Theme, Renderer> for WindowPlaces<'_, Message> {
             state.looked_at.get_or_insert(now);
             if std::mem::take(&mut state.places_due) && self.owed.owes() {
                 if now < opened + APPEARS_WITHIN {
-                    self.put_back(tree, layout, renderer);
+                    self.put_back(tree, layout, renderer, now < opened + OPENS_WITHIN);
                 } else {
                     self.owed.give_up();
                 }
@@ -759,10 +783,23 @@ mod tests {
         assert_eq!(window.told_focus().as_deref(), Some("field"));
         window.frames(1, None, &[]);
         assert_eq!(window.told_focus().as_deref(), Some("field"));
-        // From then on the keyboard goes where the window sends it.
+        // Once it has opened, the keyboard goes where the window sends it.
+        window.now += OPENS_WITHIN;
         window.focus("other");
         window.frames(1, None, &[]);
         assert_eq!(window.told_focus().as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn what_opens_with_the_window_leaves_the_keyboard_where_it_was() {
+        let mut window = Window::open(Places {
+            scrolled: Scrolled::new(),
+            focused: Some("field".to_owned()),
+        });
+        window.frames(1, None, &[]);
+        window.focus("other");
+        window.frames(1, None, &[]);
+        assert_eq!(window.told_focus().as_deref(), Some("field"));
     }
 
     #[test]

@@ -66,6 +66,14 @@ pub(in crate::app) struct State {
     sent: Option<CardId>,
 }
 
+/// The open box, as the window's next process opens it again.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(in crate::app) struct KeptQuickChat {
+    /// The chat an empty message in it is for.
+    empty: Option<chat::Session>,
+}
+
 impl State {
     pub(in crate::app) fn is_shown(&self) -> bool {
         self.shown
@@ -313,6 +321,12 @@ impl Cagents {
             Ok(draft) => draft,
             Err(answered) => return answered,
         };
+        let shown = self.show_quick_chat(target, opened);
+        Task::batch([shown, self.read_clipboard_picture()])
+    }
+
+    /// Shows the box over the window, on the draft it has.
+    fn show_quick_chat(&mut self, target: Target, opened: Task<Message>) -> Task<Message> {
         self.quick_chat.shown = true;
         if let Some(runtime) = self.cards.get_mut(&target.card) {
             let _ = runtime.set_visible(true);
@@ -327,7 +341,7 @@ impl Cagents {
                 .map(|control| message(BoxAction::CameFrom(control)))
         };
         // The keyboard first: the rest arrives in the open box.
-        Task::batch([ask, opened, self.read_clipboard_picture()])
+        Task::batch([ask, opened])
     }
 
     /// Closes the box. What is in it stays for the next time.
@@ -990,6 +1004,39 @@ impl Cagents {
 
     pub(super) fn quick_chat_height(&self) -> f32 {
         (self.window_geometry.height - 2.0 * MARGIN).max(0.0)
+    }
+
+    /// The open box, for the window's next process. A message with something
+    /// in it is kept by [`Self::unsent_quick_chat`].
+    pub(in crate::app) fn kept_quick_chat(&self) -> Option<KeptQuickChat> {
+        let card = self.quick_chat.shown_card()?;
+        let empty = self.chat_draft_is_empty(card);
+        let runtime = self.chat_runtime(self.quick_chat_target()?)?;
+        Some(KeptQuickChat {
+            empty: empty.then(|| runtime.session.clone()),
+        })
+    }
+
+    /// Opens the box as the window's last process left it. It has what it is
+    /// to have of the clipboard.
+    pub(in crate::app) fn reopen_quick_chat(&mut self, kept: KeptQuickChat) -> Task<Message> {
+        if self.quick_chat.shown || self.inputs_blocked_over_quick_chat() {
+            return Task::none();
+        }
+        if self.quick_chat.kept.is_none() {
+            self.quick_chat.kept = kept.empty.map(|session| UnsentChat {
+                session,
+                text: String::new(),
+                attachments: Vec::new(),
+            });
+        }
+        if self.quick_chat.kept.is_none() {
+            return Task::none();
+        }
+        match self.quick_chat_draft() {
+            Ok((target, opened)) => self.show_quick_chat(target, opened),
+            Err(answered) => answered,
+        }
     }
 
     /// What the box keeps for the next window.

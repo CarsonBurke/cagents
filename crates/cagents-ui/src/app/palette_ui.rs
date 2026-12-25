@@ -1,5 +1,6 @@
 use super::*;
 use crate::interaction::{Ends, ListStep};
+pub(super) use kept::KeptPalette;
 use sidebar::{
     SelectionRow,
     navigation::{Activation, Current},
@@ -7,6 +8,7 @@ use sidebar::{
 use workspace_widget::GlobalShortcut as Command;
 
 pub(super) mod command_run;
+mod kept;
 mod ranking;
 mod row;
 
@@ -23,7 +25,7 @@ pub(super) struct State {
     query: Option<String>,
     selected: Option<EntryIdentity>,
     /// The result that was highlighted in the window's last process, by its
-    /// [`RecentKey`], until it is listed again. Nothing is highlighted
+    /// [`kept::name`], until it is listed again. Nothing is highlighted
     /// meanwhile, for Enter to run something else.
     returning: Option<String>,
     move_pane: Option<CardId>,
@@ -64,19 +66,6 @@ pub(super) struct State {
     /// slot, shown at the palette's foot while that result stays
     /// highlighted, rather than in a banner the palette's reader would miss.
     refusal: Option<(EntryIdentity, TransientNotice)>,
-}
-
-/// See [`Cagents::kept_palette`].
-#[derive(Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-pub(super) struct KeptPalette {
-    query: String,
-    /// The result highlighted, by its [`RecentKey`].
-    selected: Option<String>,
-    /// The pane being moved to another channel, and whether to another
-    /// project's.
-    moves: Option<CardId>,
-    moves_elsewhere: bool,
 }
 
 /// The palette's page as the keys held on it see it: a page the palette
@@ -1943,65 +1932,6 @@ impl Cagents {
         self.follow_selected_workspace();
         self.filter_palette();
         self.highlight_returning_entry();
-    }
-
-    /// Highlights the result that was as the window's last process ended, once
-    /// it is listed.
-    fn highlight_returning_entry(&mut self) {
-        let Some(returning) = self.palette.returning.as_deref() else {
-            return;
-        };
-        let highlighted = (self.palette.results())
-            .find(|entry| entry_key(&entry.message).as_deref() == Some(returning))
-            .and_then(|entry| entry.identity.clone());
-        if highlighted.is_some() {
-            self.palette.returning = None;
-            self.palette.selected = highlighted;
-        }
-    }
-
-    /// The open palette, for the window's next process. A shortcut being
-    /// recorded isn't among it: that process would take the first key pressed
-    /// in it. Nor is the picker of a slot's pane, which is about a layout that
-    /// may be another by then.
-    pub(super) fn kept_palette(&self) -> Option<KeptPalette> {
-        let palette = &self.palette;
-        if palette.slot_pick.is_some() {
-            return None;
-        }
-        let selected = match (&palette.command_run, &palette.returning) {
-            // What was typed for it is kept apart, and found with it.
-            (Some(run), _) => Some(RecentKey::SavedCommand(run.command_id()).to_key()),
-            (None, Some(returning)) => Some(returning.clone()),
-            (None, None) => (self.selected_palette_index())
-                .and_then(|index| palette.results().nth(index))
-                .and_then(|entry| entry_key(&entry.message)),
-        };
-        Some(KeptPalette {
-            query: palette.query.clone()?,
-            selected,
-            moves: palette.move_pane,
-            moves_elsewhere: palette.move_elsewhere,
-        })
-    }
-
-    pub(super) fn reopen_palette(&mut self, kept: KeptPalette) -> Task<Message> {
-        if self.workspace_inputs_blocked()
-            || (kept.moves).is_some_and(|card| self.card_state(card).is_none())
-        {
-            return Task::none();
-        }
-        let shown = self.show_palette_page_with_mode(kept.query, |palette| {
-            palette.move_pane = kept.moves;
-            palette.move_elsewhere = kept.moves_elsewhere;
-        });
-        if kept.selected.is_none() {
-            return shown;
-        }
-        self.palette.selected = None;
-        self.palette.returning = kept.selected;
-        self.highlight_returning_entry();
-        shown.chain(self.reveal_palette_selection())
     }
 
     /// Keeps the highlight on its workspace when a repository read has since

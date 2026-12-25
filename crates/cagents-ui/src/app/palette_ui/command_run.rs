@@ -190,6 +190,10 @@ impl Flow {
         (self.command.id, std::mem::discriminant(&self.stage))
     }
 
+    pub(super) fn command_id(&self) -> uuid::Uuid {
+        self.command.id
+    }
+
     /// What the subject starts as: the context's, for a command that takes
     /// one of its kind.
     fn first_subject(command: &Chosen, context: &Context) -> String {
