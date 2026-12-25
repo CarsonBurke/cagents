@@ -9,7 +9,15 @@ set -eu
 input=$(/bin/cat)
 if [ "$1" = prepared ]; then "$CAGENTS_DELETE_REGISTRATION_GUARD"; fi
 if [ -n "$CAGENTS_DELETE_PREVIOUS_HOOK" ] && [ -x "$CAGENTS_DELETE_PREVIOUS_HOOK" ]; then
-    printf '%s\n' "$input" | GIT_CONFIG_PARAMETERS="$CAGENTS_DELETE_PREVIOUS_CONFIG" "$CAGENTS_DELETE_PREVIOUS_HOOK" "$@"
+    printf '%s\n' "$input" | (
+        export GIT_CONFIG_PARAMETERS="$CAGENTS_DELETE_PREVIOUS_CONFIG"
+        export GIT_COMMON_DIR="$CAGENTS_DELETE_PREVIOUS_COMMON_DIR"
+        export GIT_DIR="$CAGENTS_DELETE_PREVIOUS_GIT_DIR"
+        if [ -n "${CAGENTS_DELETE_PREVIOUS_WORK_TREE-}" ]; then
+            export GIT_WORK_TREE="$CAGENTS_DELETE_PREVIOUS_WORK_TREE"
+        fi
+        exec "$CAGENTS_DELETE_PREVIOUS_HOOK" "$@"
+    )
 fi
 if [ "$1" = prepared ]; then
     "$CAGENTS_DELETE_REGISTRATION_GUARD"
@@ -75,7 +83,7 @@ pub(super) fn delete(
     // and this probe deliberately does not invoke repository policy hooks.
     let input = format!("start\nverify {full_ref} {oid}\nprepare\nabort\n");
     run(
-        guards.scope(
+        guards.hand_over(
             git_command(repository)
                 .args([
                     std::ffi::OsString::from("-c"),
@@ -106,7 +114,7 @@ pub(super) fn delete(
         previous_config.push(" ");
     }
     previous_config.push("'core.fsmonitor=false'");
-    let command = guards.scope(
+    let command = guards.hand_over(
         git_command(repository)
             .args([
                 std::ffi::OsString::from("-c"),

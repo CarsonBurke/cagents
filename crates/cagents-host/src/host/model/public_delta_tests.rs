@@ -203,9 +203,16 @@ fn a_delta_commit_and_scope_read_do_not_parse_an_unrelated_scope() {
         )
         .unwrap();
     assert!(
-        registry.model().is_err(),
+        super::views::all(&registry.db).is_err(),
         "control proves a whole read reaches the bad descriptor"
     );
+    let seen = registry.model().unwrap();
+    let held = seen
+        .views
+        .iter()
+        .find(|view| view.scope == Scope::Channel(other))
+        .expect("the channel's view");
+    assert!(held.panes.is_empty(), "windows go on without the pane");
     use crate::workspace_model::metadata::{Query, Reply};
     let expected_identity = registry.metadata(Query::Identity).unwrap();
     let Reply::Identity(identity) = expected_identity else {

@@ -2,8 +2,11 @@
 //! pull request exists, however the dialog or the window went.
 
 use super::*;
+use crate::github::PullRequest;
 use crate::model::UnsentPullRequest;
 use cosmic::app::Task;
+
+mod kept;
 
 impl PullRequestDialog {
     /// Whether `unsent` was written for this dialog's checkout and branch.
@@ -26,6 +29,17 @@ impl PullRequestDialog {
             candidate: self.candidate,
             sent,
         }
+    }
+
+    /// Whether `existing` says all that is written here, so nothing is lost
+    /// without it. GitHub may end lines and the text itself differently.
+    pub(super) fn is_said_by(&self, existing: &PullRequest) -> bool {
+        let same = |ours: &str, theirs: &str| {
+            let (ours, theirs) = (ours.trim_end(), theirs.trim_end());
+            ours.lines().eq(theirs.lines())
+        };
+        existing.title.trim() == self.title.trim()
+            && (existing.body.as_deref()).is_some_and(|body| same(&self.body.0.text(), body))
     }
 
     fn put_back(&mut self, unsent: UnsentPullRequest) {
@@ -93,7 +107,7 @@ impl Cagents {
     }
 
     /// Settles what is kept of `dialog` once its creation answers. Its text
-    /// goes once the pull request exists, also from a dialog that was opened
+    /// goes once a pull request says it, also from a dialog that was opened
     /// again meanwhile, unless more is being dictated into it. What the person
     /// has written since stays, and asks to check GitHub first only while the
     /// outcome is unknown.
@@ -103,7 +117,15 @@ impl Cagents {
         result: &Result<PullRequestCreationOutcome, PullRequestNotSent>,
     ) -> Task<Message> {
         let mut closed = Task::none();
-        if let Ok(PullRequestCreationOutcome::Created { .. }) = result {
+        let said = match result {
+            Ok(PullRequestCreationOutcome::Created { .. }) => true,
+            Ok(PullRequestCreationOutcome::NotCreated {
+                existing: Some(existing),
+                ..
+            }) => dialog.is_said_by(existing),
+            _ => false,
+        };
+        if said {
             let created = dialog.unsent(true);
             self.dialogs
                 .unsent_pull_requests
@@ -137,6 +159,56 @@ impl Cagents {
             open.retry_confirmation = unknown.then(|| open.retry_confirmation.unwrap_or(false));
         }
         Task::batch([closed, self.save_unsent_text_soon()])
+    }
+
+    /// Opens the page of the pull request a dialog became, and shows it in
+    /// `project` as `read`, where it was.
+    pub(super) fn show_pull_request(
+        &mut self,
+        project: ProjectId,
+        url: Url,
+        read: Option<&PullRequest>,
+    ) -> Task<Message> {
+        let reread = self.show_created_pull_request(project, read);
+        // Only the page waits for an open dialog: the form this answers may
+        // itself be open again.
+        let open = cosmic::task::message(Message::OpenCreatedPullRequest(url));
+        Task::batch([open, reread])
+    }
+
+    /// Records that the candidate `dialog` was opened from is `existing`, if
+    /// that is from the candidate's own branch, whatever it says.
+    pub(super) fn promote_to_existing(
+        &mut self,
+        dialog: &PullRequestDialog,
+        existing: &PullRequest,
+    ) -> Task<Message> {
+        match dialog.candidate {
+            Some(candidate) if self.is_from_checkout(dialog, existing) => self.promote_candidate(
+                candidate,
+                existing.url.to_string(),
+                Some(existing.head_ref_name.clone()),
+            ),
+            _ => Task::none(),
+        }
+    }
+
+    /// Whether `existing` is from the branch of `dialog`'s checkout, in the
+    /// repository that is pushed to.
+    pub(super) fn is_from_checkout(
+        &self,
+        dialog: &PullRequestDialog,
+        existing: &PullRequest,
+    ) -> bool {
+        let existing = SidebarPullRequest::from_github(dialog.project_id, existing);
+        self.sidebar_model
+            .project(dialog.project_id)
+            .into_iter()
+            .flat_map(|project| &project.worktrees)
+            .any(|worktree| {
+                dialog.worktree.as_ref() == Some(&worktree.path)
+                    && existing.matches_worktree(worktree)
+            })
     }
 
     fn forget_pull_request(&mut self, dialog: &PullRequestDialog) {

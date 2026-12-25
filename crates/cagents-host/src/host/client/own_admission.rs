@@ -3,41 +3,20 @@
 
 use super::*;
 
-/// The GitHub read must not monopolize the exclusive admission fence. All
-/// authorizing local state is checked again only after that fence is held.
-pub(super) fn remove_merged_worktree(
+/// An older window may still ask for a merged worktree to be removed by
+/// itself. It is admitted like any request, and the worktree stays.
+pub(super) fn keep_merged_worktree(
     host: &SharedHost,
     client_id: ClientId,
     gate: &ControlGate,
     request: &ClientRequest,
-    removal_request: &crate::worktree_cleanup::RemovalRequest,
 ) -> Result<RequestOutcome<Answer>, WireFailure> {
-    let prepared = {
-        let _shared = gate.shared();
-        ensure_control_open(host)?;
-        crate::host::agent_execution::terminals::admit(host, client_id, request)?;
-        crate::worktree_cleanup::PreparedRemoval::prepare(removal_request.clone())
-    };
-    let removed = match prepared {
-        Ok(prepared) => {
-            let _exclusive = gate
-                .exclusive_when_free_until(Instant::now() + MERGED_WORKTREE_REMOVAL_PATIENCE)
-                .ok_or_else(control_gate::busy)?;
-            ensure_control_open(host)?;
-            crate::host::account_lifecycle::ensure_idle(host)?;
-            prepared
-                .remove(|windows| {
-                    host.lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .allow_automatic_worktree_cleanup(client_id, windows)
-                })
-                .ok()
-        }
-        Err(_) => None,
-    };
+    let _shared = gate.shared();
+    ensure_control_open(host)?;
+    crate::host::agent_execution::terminals::admit(host, client_id, request)?;
     Ok((
         ServerResponse::DeviceOperation {
-            reply: crate::device_service::Reply::MergedWorktreeRemoved(removed),
+            reply: crate::device_service::Reply::MergedWorktreeRemoved(None),
         }
         .into(),
         Vec::new(),
@@ -201,20 +180,27 @@ pub(super) fn ask_shell(
         }
         // Shell startup can take seconds. The normal admission below
         // checks again before reading and sweeping the on-disk registry.
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| {
-                ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), false)
-            })?;
-        runtime.block_on(async {
-            if refresh {
-                crate::account::probe::refresh_search_path().await;
-            } else {
-                crate::account::probe::search_path().await;
-            }
-        });
+        read_shell(refresh)?;
     }
+    Ok(())
+}
+
+/// Asks the shell for its search path, again with `refresh`. That can take
+/// seconds, so nothing holds admission meanwhile.
+fn read_shell(refresh: bool) -> Result<(), ProtocolError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| {
+            ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), false)
+        })?;
+    runtime.block_on(async {
+        if refresh {
+            crate::account::probe::refresh_search_path().await;
+        } else {
+            crate::account::probe::search_path().await;
+        }
+    });
     Ok(())
 }
 
@@ -249,6 +235,45 @@ pub(super) fn start_agent<'gate>(
     ))
 }
 
+/// Refuses a new agent of `provider` where its CLI isn't installed, before
+/// there is an agent, or a channel for one, that could only fail. The launch
+/// reads the shell's startup afresh, so one that looks missing is looked for
+/// there first: it may have been installed since the daemon last asked.
+fn require_cli<'gate>(
+    host: &SharedHost,
+    client_id: ClientId,
+    gate: &'gate ControlGate,
+    shared: &mut Option<Shared<'gate>>,
+    request: &ClientRequest,
+    authority: &crate::agent_execution::Authority,
+    submit: &crate::agent_execution::Submit,
+    provider: crate::agent::Provider,
+    stream: Option<&UnixStream>,
+) -> Result<(), WireFailure> {
+    use crate::account::{install, probe};
+    if probe::finds_cli(provider)
+        || crate::host::agent_execution::already_spawned(host, authority, submit)?
+    {
+        return Ok(());
+    }
+    drop(shared.take());
+    read_shell(true)?;
+    *shared = Some(gate.shared());
+    if stream.is_some_and(|stream| request_abandoned(stream, false)) {
+        return Err(WireFailure::Abandoned);
+    }
+    admit_shared_request(host, client_id, request)?;
+    if probe::finds_cli(provider) {
+        return Ok(());
+    }
+    Err(ProtocolError::new(
+        ProtocolErrorCode::InvalidRequest,
+        install::refusal(provider),
+        false,
+    )
+    .into())
+}
+
 /// Starts the agent `submit` asks for, admitted as `request`. Account probes
 /// hold their own account-home lock and launch admission. Let shutdown and
 /// updates take the control gate while a provider answers, then admit the
@@ -266,6 +291,17 @@ pub(super) fn spawn_agent<'gate>(
     unnamed: crate::host::agent_execution::Unnamed,
     stream: Option<&UnixStream>,
 ) -> Result<crate::host::agent_execution::Started, WireFailure> {
+    require_cli(
+        host,
+        client_id,
+        gate,
+        shared,
+        request,
+        authority,
+        submit,
+        spec.provider,
+        stream,
+    )?;
     let started = crate::host::agent_execution::spawn(
         host,
         authority,
