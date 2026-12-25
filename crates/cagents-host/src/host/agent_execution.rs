@@ -721,6 +721,7 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
                 // The courier starts what waited, and knows nothing of a
                 // sandbox its parent keeps.
                 waits_for_slot: !inherit_sandbox,
+                title: None,
             },
             None,
             now(),

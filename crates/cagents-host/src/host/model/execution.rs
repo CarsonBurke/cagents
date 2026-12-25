@@ -3029,8 +3029,8 @@ impl Registry {
         rows.map(|row| {
             let (agent, request, command) = row.map_err(|error| error.to_string())?;
             let agent: Agent = decode(&agent)?;
-            if let Some(command) = command {
-                return Ok((agent.id, super::command_runs::run_title(&command)?));
+            if let Some(title) = command.as_deref().and_then(super::command_runs::run_title) {
+                return Ok((agent.id, title));
             }
             let request: Option<Submit> = request.as_deref().map(decode).transpose()?;
             Ok((

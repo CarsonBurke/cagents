@@ -814,7 +814,7 @@ fn an_agent_a_command_started_is_named_by_the_command() {
     let named = |registry: &Registry| registry.agent_labels().unwrap();
     assert_eq!(
         named(&fixture.registry),
-        [(agent.id, "Read PR · PR #12".into())]
+        [(agent.id, "Read PR · PR #12 · correctness".into())]
     );
     // So is the channel made for it.
     let Placement::Channel(channel) = agent.placement else {
@@ -829,7 +829,7 @@ fn an_agent_a_command_started_is_named_by_the_command() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(title, "Read PR · PR #12");
+    assert_eq!(title, "Read PR · PR #12 · correctness");
     // Every listing and notification agrees with the tab.
     let session = HostedSession::Chat(crate::chat::Session {
         native_continuity: Default::default(),
@@ -868,7 +868,7 @@ fn an_agent_a_command_started_is_named_by_the_command() {
             .saved_names(session.id())
             .unwrap()
             .name(Some("A provider's title")),
-        Some("Read PR · PR #12".into())
+        Some("Read PR · PR #12 · correctness".into())
     );
 
     // The command's later name is not what this one was started as.
@@ -884,7 +884,7 @@ fn an_agent_a_command_started_is_named_by_the_command() {
         .unwrap();
     assert_eq!(
         named(&fixture.registry),
-        [(agent.id, "Read PR · PR #12".into())]
+        [(agent.id, "Read PR · PR #12 · correctness".into())]
     );
 }
 
@@ -895,10 +895,7 @@ fn a_command_on_no_item_is_told_apart_by_what_was_typed() {
         repository: None,
         number: 7,
     };
-    assert_eq!(
-        title("Triage", Some(&issue), Some("flaky")),
-        "Triage · Issue #7"
-    );
+    assert_eq!(title("Triage", Some(&issue), None), "Triage · Issue #7");
     assert_eq!(
         title("Ask the codebase", None, Some("Explain the tile cache")),
         "Ask the codebase · Explain the tile cache"

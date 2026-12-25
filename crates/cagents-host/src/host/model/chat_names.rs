@@ -125,14 +125,15 @@ impl Registry {
             })
             .optional()
             .map_err(error)?;
-        names.started_as = match started {
-            Some((_, _, Some(command))) => Some(command_runs::run_title(&command)?),
-            Some((None, None, None)) | None => None,
-            Some((name, task, None)) => Some(agent_label(
-                name.as_deref().unwrap_or_default(),
-                task.as_deref(),
-            )),
-        };
+        names.started_as = started.and_then(|(name, task, command)| {
+            command
+                .as_deref()
+                .and_then(command_runs::run_title)
+                .or_else(|| {
+                    (name.is_some() || task.is_some())
+                        .then(|| agent_label(name.as_deref().unwrap_or_default(), task.as_deref()))
+                })
+        });
         Ok(names)
     }
 }

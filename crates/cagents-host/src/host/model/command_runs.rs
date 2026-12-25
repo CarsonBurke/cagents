@@ -20,6 +20,7 @@ use crate::{
     },
     github_identity::GitHubRepoKey,
     model::RunId,
+    workspace_model::request_title,
 };
 
 /// The daemon owns these submission keys. The command receipt retains the
@@ -85,20 +86,21 @@ pub(super) fn run_title_column(version: u32) -> &'static str {
 }
 
 /// What an agent started by a saved command is called, from what
-/// [`run_title_column`] read.
-pub(super) fn run_title(read: &str) -> Result<String, String> {
+/// [`run_title_column`] read. One that can't be read goes by its task, as
+/// any agent does, rather than leaving every agent without a name.
+pub(super) fn run_title(read: &str) -> Option<String> {
     #[derive(Deserialize)]
     struct Ran {
         name: String,
         subject: Option<Subject>,
         input: Option<String>,
     }
-    let ran: Ran = decode(read).map_err(|error| error.to_string())?;
-    Ok(title(&ran.name, ran.subject.as_ref(), ran.input.as_deref()))
+    let ran: Ran = serde_json::from_str(read).ok()?;
+    Some(title(&ran.name, ran.subject.as_ref(), ran.input.as_deref()))
 }
 
 /// The command's name, as it was when the run began, with the pull request or
-/// issue it runs on or else what was typed for it. The prompt made from those
+/// issue it runs on and what was typed for it. The prompt made from those
 /// opens the same way in every run.
 fn title(name: &str, subject: Option<&Subject>, input: Option<&str>) -> String {
     let Some(subject) = subject else {
@@ -108,7 +110,11 @@ fn title(name: &str, subject: Option<&Subject>, input: Option<&str>) -> String {
         SubjectKind::PullRequest => "PR",
         SubjectKind::Issue => "Issue",
     };
-    format!("{} · {kind} #{}", agent_label(name, None), subject.number)
+    let on = format!("{} · {kind} #{}", agent_label(name, None), subject.number);
+    match input.and_then(request_title) {
+        Some(input) => format!("{on} · {input}"),
+        None => on,
+    }
 }
 
 /// [`title`] of a run about to be accepted, to name what is made for it.
