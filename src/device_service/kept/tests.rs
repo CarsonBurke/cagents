@@ -271,6 +271,19 @@ fn a_change_is_sent_once_on_a_connection_made_for_it() {
 }
 
 #[test]
+fn a_change_after_an_answered_read_has_a_connection_of_its_own() {
+    let device = Device::new(|_, _| Does::Answer);
+    let kept = Arc::<Kept>::default();
+    let mut reader = device.open(&kept);
+    for operation in [list("/one"), write(), write(), list("/two")] {
+        device.ask(&mut reader, operation, WAIT).unwrap();
+    }
+    drop(reader);
+    assert_eq!(device.went_on(), [0, 1, 2, 2]);
+    assert_eq!(kept.held(), 0, "a change's connection isn't kept");
+}
+
+#[test]
 fn a_read_on_a_dead_kept_connection_is_made_again_once() {
     for dies in [
         (|connection: usize, nth: usize| match (connection, nth) {

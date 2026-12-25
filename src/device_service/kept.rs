@@ -212,15 +212,14 @@ impl Kept {
 
     /// The bridge is gone: closes what is kept, and keeps nothing more.
     pub(crate) fn close(&self) {
-        self.state().closed = true;
-        self.empty();
+        self.empty(|state| state.closed = true);
     }
 
-    /// The device has a new link beside one that stopped answering: closes
-    /// what was kept over the old one, which would leave a read waiting.
+    /// The link takes no more connections, as when it stopped answering:
+    /// closes what was kept over it, which would leave a read waiting. A
+    /// connection made before this isn't kept after it.
     pub(crate) fn renew(&self) {
-        self.state().link += 1;
-        self.empty();
+        self.empty(|state| state.link += 1);
     }
 
     /// How many connections wait for a read.
@@ -241,8 +240,14 @@ impl Kept {
         .keep(client);
     }
 
-    fn empty(&self) {
-        let dropped = std::mem::take(&mut self.state().idle);
+    /// Closes what is kept. `ends` sets what may be kept from now on under the
+    /// same lock, so no read is lent, or returns, one of the old in between.
+    fn empty(&self, ends: impl FnOnce(&mut State)) {
+        let dropped = {
+            let mut state = self.state();
+            ends(&mut state);
+            std::mem::take(&mut state.idle)
+        };
         self.emptied.notify_all();
         drop(dropped);
     }
@@ -364,6 +369,8 @@ pub(super) struct Reader {
     place: Option<Place>,
     /// It was kept, and nothing has been answered on it since.
     unproven: bool,
+    /// Its connection was made to be kept, or was kept: only reads go on it.
+    reads_only: bool,
 }
 
 impl Reader {
@@ -372,6 +379,7 @@ impl Reader {
             client: Some(client),
             place,
             unproven: false,
+            reads_only: false,
         }
     }
 
@@ -384,15 +392,21 @@ impl Reader {
         let Some(kept) = kept else {
             return connect().map(|client| Self::new(client, None));
         };
-        match kept.lend() {
-            (place, Some(mut client)) => {
+        let (place, lent) = kept.lend();
+        let unproven = lent.is_some();
+        let (client, place) = match lent {
+            Some(mut client) => {
                 client.expect_loss(true);
-                let mut reader = Self::new(client, Some(place));
-                reader.unproven = true;
-                Ok(reader)
+                (client, place)
             }
-            (place, None) => connect().map(|client| Self::new(client, Some(place.answered_now()))),
-        }
+            None => (connect()?, place.answered_now()),
+        };
+        Ok(Self {
+            client: Some(client),
+            place: Some(place),
+            unproven,
+            reads_only: true,
+        })
     }
 
     pub(super) fn protocol(&self) -> u16 {
@@ -409,8 +423,9 @@ impl Reader {
 
     /// The answer to `operation`, by `deadline` if there is one. A kept
     /// connection found dead is replaced once by the one `connect` makes,
-    /// for a [`Read`] while there is time left. Anything else is sent only on
-    /// a connection made for it.
+    /// for a [`Read`] while there is time left. Where connections are kept,
+    /// anything else is sent only on one that `connect` makes for it, even
+    /// after a read was answered here.
     pub(super) fn request<E>(
         &mut self,
         operation: Operation,
@@ -425,8 +440,9 @@ impl Reader {
         };
         let place = self.place.take();
         let Some(Read(read)) = Read::of(&operation) else {
-            if std::mem::take(&mut self.unproven) {
+            if self.reads_only {
                 self.client = Some(connect()?);
+                self.unproven = false;
             }
             return match deadline {
                 Some(deadline) => self.client_mut().device_read_until(operation, deadline),

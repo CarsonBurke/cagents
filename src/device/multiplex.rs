@@ -799,6 +799,10 @@ struct Session {
     /// stayed silent.
     outlived: Option<Instant>,
     output_done: bool,
+    /// The connections kept for reads, which were made over this session
+    /// while it is the newest.
+    #[cfg(feature = "ui")]
+    kept: Option<Arc<crate::device_service::kept::Kept>>,
 }
 
 /// Why a session's waiting connections go elsewhere when it ends.
@@ -811,11 +815,14 @@ enum Ended {
 
 impl Session {
     fn start(transport: &Transport, plan: Plan) -> Result<Self, StartFailure> {
-        Self::with_link(
-            transport
-                .carrier
-                .connect(&transport.device, transport.no_start, plan)?,
-        )
+        let link = transport
+            .carrier
+            .connect(&transport.device, transport.no_start, plan)?;
+        Ok(Self {
+            #[cfg(feature = "ui")]
+            kept: Some(transport.kept.clone()),
+            ..Self::with_link(link)?
+        })
     }
 
     fn with_link(mut link: Link) -> Result<Self, StartFailure> {
@@ -846,7 +853,22 @@ impl Session {
             heard: Instant::now(),
             outlived: None,
             output_done: false,
+            #[cfg(feature = "ui")]
+            kept: None,
         })
+    }
+
+    /// Takes no more connections. Another session starts only for one that
+    /// needs it, so what was kept for reads over this one goes now: the next
+    /// read then connects anew, or learns at once why it can't.
+    fn retire(&mut self) {
+        #[cfg(feature = "ui")]
+        if !self.retiring
+            && let Some(kept) = &self.kept
+        {
+            kept.renew();
+        }
+        self.retiring = true;
     }
 
     fn open(&mut self, id: u32, waiting: Waiting) {
@@ -916,7 +938,7 @@ impl Session {
                         .remove(&id)
                         .ok_or_else(|| protocol("an unknown stream refused"))?;
                     if refusal == Refusal::Stale && !waiting.retried {
-                        self.retiring = true;
+                        self.retire();
                         again.push(Waiting {
                             retried: true,
                             ..waiting
@@ -963,7 +985,7 @@ impl Session {
                         self.ping = None;
                     }
                 }
-                Kind::GoAway => self.retiring = true,
+                Kind::GoAway => self.retire(),
                 _ => return Err(protocol("an unexpected frame from the device")),
             }
         }
@@ -1034,7 +1056,7 @@ impl Session {
     /// connections it had yet to open. Those already open stay, in case the
     /// link recovers, until [`Self::lets_go_at`].
     fn abandon(&mut self) -> Vec<Waiting> {
-        self.retiring = true;
+        self.retire();
         self.link.lifecycle.unanswered();
         self.waiting
             .drain()
@@ -1350,14 +1372,7 @@ pub(super) fn run(
                 replace = false;
                 replace_after = Some(now + REPLACE_RETRY);
                 match Session::start(&transport, plan) {
-                    Ok(session) => {
-                        // Reads go over this one from now on.
-                        #[cfg(feature = "ui")]
-                        if !sessions.is_empty() {
-                            transport.kept.renew();
-                        }
-                        sessions.push(session);
-                    }
+                    Ok(session) => sessions.push(session),
                     Err(start) => {
                         tracing::warn!(device = transport.device.name, error = %start.error, "could not start a session with the device");
                         let failure = start.failure(&transport.device);
