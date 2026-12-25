@@ -139,20 +139,92 @@ fn a_start_cut_short_keeps_nobody_waiting() {
 #[test]
 fn silent_helpers_share_one_wait() {
     let taking_up = TakingUp::default();
-    let longest = Duration::from_secs(20);
-    let left = |by: Instant| by.saturating_duration_since(Instant::now());
+    let given = |longest| {
+        let answer = taking_up.ask(longest, |by| Ok::<_, ()>(by - Instant::now()));
+        answer.unwrap()
+    };
+    let assert_given = |longest, most: Duration| {
+        let given = given(longest);
+        assert!(given <= most && given > most / 2, "{given:?} of {most:?}");
+    };
+    let longest = FOR_SILENT * 3;
     // Nobody waits for a daemon that took everything up already.
-    taking_up.expect(1);
-    assert!(left(taking_up.answer_by(longest)) > FOR_SILENT);
+    assert_given(longest, longest);
     taking_up.begin();
-    assert!(left(taking_up.answer_by(longest)) <= FOR_SILENT);
+    assert_given(longest, FOR_SILENT);
     let short = Duration::from_millis(500);
-    assert!(left(taking_up.answer_by(short)) <= short);
-    // One that is asked late gets a moment even so.
-    let long_ago = Instant::now().checked_sub(FOR_SILENT * 2).unwrap();
-    taking_up.lock().began = Some(long_ago);
-    let late = left(taking_up.answer_by(longest));
-    assert!(late <= FOR_SILENT_AT_LEAST && late > FOR_SILENT_AT_LEAST / 2);
+    assert_given(short, short);
+
+    // What helpers that were asked together share counts once.
+    let began = Instant::now();
+    let second = Duration::from_secs(1);
+    let silent = |from: u32, until: u32| {
+        let mut progress = taking_up.lock();
+        progress
+            .silence
+            .add(began + second * from, began + second * until);
+    };
+    silent(0, 2);
+    silent(0, 2);
+    silent(1, 3);
+    assert_eq!(taking_up.lock().silence.spent, second * 3);
+    assert_eq!(taking_up.lock().silence.leaves(longest), second * 7);
+    // A slow one that is asked after the silent ones gets enough even so.
+    silent(100, 200);
+    assert_given(longest, FOR_SILENT_AT_LEAST);
+}
+
+#[test]
+fn only_a_helper_that_uses_up_its_time_was_silent() {
+    let taking_up = TakingUp::default();
+    taking_up.begin();
+    taking_up.ask(FOR_SILENT, |_| Err::<(), _>(())).unwrap_err();
+    taking_up.ask(Duration::ZERO, |_| Ok::<_, ()>(())).unwrap();
+    assert_eq!(taking_up.lock().silence.until, None);
+    taking_up
+        .ask(Duration::ZERO, |_| Err::<(), _>(()))
+        .unwrap_err();
+    assert!(taking_up.lock().silence.until.is_some());
+}
+
+/// A window can ask for a session at any time after it was left.
+#[test]
+fn a_session_that_was_left_is_waited_for_until_it_is_back() {
+    let (taking_up, left, refused) = starting();
+    let terminal = |id| Needs::Session(Kind::Terminal, id);
+    taking_up.became(Kind::Terminal, left, Some(Left::Returning));
+    taking_up.became(Kind::Terminal, refused, Some(Left::Refused));
+    for _ in 0..2 {
+        // First while the others are taken up, and then once all is open.
+        assert_ask_again(at_once(&taking_up, terminal(left)));
+        taking_up.all_settled();
+        taking_up.open();
+    }
+    assert!(taking_up.may_return(Kind::Terminal, left));
+    // Asking for this one again would get the same refusal.
+    at_once(&taking_up, terminal(refused)).unwrap();
+    at_once(&taking_up, terminal(TerminalId::new())).unwrap();
+    at_once(&taking_up, Needs::Everything).unwrap();
+    taking_up.became(Kind::Terminal, left, None);
+    at_once(&taking_up, terminal(left)).unwrap();
+}
+
+/// One whose helper has ended is known to be gone.
+#[test]
+fn a_session_without_a_helper_is_not_waited_for() {
+    let host = super::super::service::test_host();
+    let taking_up = host.lifecycle().taking_up();
+    let id = TerminalId::new();
+    taking_up.settled(&host, Kind::Terminal, id, Left::Returning);
+    assert!(taking_up.may_return(Kind::Terminal, id));
+    let began = Instant::now();
+    taking_up.admit(&host, &attach(id)).unwrap();
+    let close = ClientRequest::CloseTerminalChecked {
+        terminal_id: id,
+        allow_active: false,
+    };
+    taking_up.admit(&host, &close).unwrap();
+    assert!(began.elapsed() < FOR_ONE);
 }
 
 #[test]
@@ -167,8 +239,8 @@ fn a_start_is_restoring_until_every_session_is_settled() {
         StartupState::Restoring { awaiting: 2 }
     );
     let missing = TerminalId::new();
-    taking_up.settled(&host, Kind::Terminal, missing);
-    taking_up.settled(&host, Kind::Native, missing);
+    taking_up.settled(&host, Kind::Terminal, missing, Left::Returning);
+    taking_up.settled(&host, Kind::Native, missing, Left::Refused);
     assert_eq!(
         host.startup_state(),
         StartupState::Restoring { awaiting: 0 }

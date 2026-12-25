@@ -101,8 +101,8 @@ use crate::{
     },
 };
 
-use self::state::HostState;
 pub(crate) use self::state::SharedHost;
+use self::{state::HostState, taking_up::Reception};
 
 // A card, a chat and every CLI or tray invocation each hold their own
 // connection for its lifetime, so this must never be the limit that binds
@@ -847,7 +847,7 @@ fn start_runtime_collection(
     let mut closed_session_attention = notifications::orphaned::Scan::default();
     let mut ended_actors = chat::retained_actor::EndedActorCollection::default();
     let mut model = None;
-    runtime_collector(host, RUNTIME_COLLECT_INTERVAL, move |host, first| {
+    runtime_collector(host, RUNTIME_COLLECT_INTERVAL, move |host, _| {
         if model.is_none() {
             let writer = host.services().workspace_registry();
             if let Some(writer) = writer {
@@ -914,7 +914,6 @@ fn start_runtime_collection(
             model.as_ref(),
             &mut closed_session_attention,
             &mut ended_actors,
-            first,
         )
     })
     .map(drop)
@@ -945,11 +944,8 @@ fn collect_runtime_directory(
     model: Option<&model::Registry>,
     closed_session_attention: &mut notifications::orphaned::Scan,
     ended_actors: &mut chat::retained_actor::EndedActorCollection,
-    first: bool,
 ) {
-    if !first {
-        collect_transcript_caches(root);
-    }
+    collect_transcript_caches(root);
     match service::attempt("retired actor receipt compaction", || {
         chat::retained_actor::compact_retired_receipts(&host)
     }) {
@@ -1714,7 +1710,6 @@ fn initialize_serving_host(
         }
     };
     steps::done("unfinished chats");
-    collect_transcript_caches(&paths.directory);
     if let Err(error) = crate::terminal::sweep_stale_report_sockets(&paths.directory) {
         tracing::warn!(%error, "stale terminal report sockets could not be swept");
     }
@@ -2389,7 +2384,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             runtime_root,
             recovered_archives.as_ref().map(|scope| scope.0.clone()),
         ) {
-            tracing::warn!(%error, "runtime directory caches will be reclaimed only at startup");
+            tracing::warn!(%error, "runtime directory caches will not be reclaimed automatically");
         }
     }
     #[cfg(all(test, target_os = "linux"))]
@@ -2559,6 +2554,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             .request_shutdown();
     }
     host.lifecycle().taking_up().open();
+    taking_up::again::start(&host);
 
     let mut runtime_error = None;
     let mut ordinary_exit_drain: Option<crate::daemon::child_reaper::ExitDrain> = None;

@@ -17,7 +17,6 @@ pub(super) use spawn::{
     spawn_terminal_view_owned, validate_launch, validate_spawn_options,
 };
 pub(crate) use spawn::{send_error, spawn_terminal};
-pub(in crate::host) use upgrade::adopt_prepared_terminal;
 #[cfg(target_os = "linux")]
 pub(super) use upgrade::reconcile_reopened_terminal_authority;
 #[cfg(all(test, target_os = "linux"))]
@@ -31,6 +30,7 @@ pub(super) use upgrade::{
     retire_recovered_upgrade_chat, retire_stopped_upgrade_chat, retire_unattached_upgrade_chat,
     stopped_upgrade_reason, terminal_checkpoint, terminal_input_busy, unresolved_checkpoint,
 };
+pub(in crate::host) use upgrade::{adopt_orphaned_holder, adopt_prepared_terminal};
 #[cfg(target_os = "macos")]
 pub(super) use upgrade::{
     finish_installed_carried_terminals, parked_native_roster_matches,
@@ -2193,6 +2193,9 @@ pub(crate) struct HostState {
     pub(super) chat_handoffs: BTreeMap<TerminalId, super::chat::TerminalHandoff>,
     /// The exact source a handoff stopped and the execution that may resume it.
     pub(super) direct_chat_resumes: BTreeMap<TerminalId, super::chat::DirectResume>,
+    /// The execution of each chat that goes on for one its provider refused
+    /// before naming it, under the tool rules that one had.
+    pub(super) unnamed_chat_resumes: BTreeMap<TerminalId, uuid::Uuid>,
     /// Chats being started, closed, moved, released or opened to read.
     pub(super) chat_spawning: super::chat::capacity::Reservations,
     /// The session taking over each conversation that is changing accounts.
@@ -2515,6 +2518,7 @@ impl HostState {
             held_followups: SharedHeldFollowups::new(Arc::clone(&leaf_watch)),
             chat_handoffs: BTreeMap::new(),
             direct_chat_resumes: BTreeMap::new(),
+            unnamed_chat_resumes: BTreeMap::new(),
             chat_spawning: Default::default(),
             account_moves: BTreeMap::new(),
             transcript_handoffs: 0,
@@ -2792,6 +2796,7 @@ impl HostState {
         self.chat_presentation
             .set_has_unconfirmed_deliberate_closes(!self.unconfirmed_deliberate_closes.is_empty());
         self.direct_chat_resumes.remove(&id);
+        self.unnamed_chat_resumes.remove(&id);
         self.exited_queue_archive
             .get()
             .forget_resident(record.execution_instance());

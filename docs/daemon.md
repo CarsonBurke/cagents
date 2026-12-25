@@ -351,12 +351,12 @@ protocol. Locally installed builds use the same flow with a verified matched
 set of executables.
 
 Before replacing a daemon, the confirmation names each affected session and
-whether it continues, resumes, waits for idle, or is blocked. Supported held
-Codex servers keep their process, active turn, and approvals. By default the
-update interrupts other native providers' active turns and resumes their saved
-conversations on the new daemon. The update first records the exact agent run
-it stops, then interrupts it without withdrawing anything queued behind it.
-Whichever daemon serves next carries that run on as the same run once the
+whether it continues, resumes, waits for idle, or is blocked. Chats under a
+[helper](#helpers-of-other-versions) keep their process, active turn, and
+approvals, and so do Codex chats whose server has stated its version. By default the update interrupts the turns of the
+others and resumes their saved conversations on the new daemon. The update first
+records the exact agent run it stops, then interrupts it without withdrawing
+anything queued behind it. Whichever daemon serves next carries that run on as the same run once the
 update ends: it asks the conversation to check what it had done and continue
 from where the update stopped it, and the run's result is the continuation's.
 This needs no acknowledgment, even when the old daemon exits before the
@@ -525,33 +525,33 @@ Close to finish after daemon restart. A terminal receipt proves its root and PTY
 owner were released (active close also stops the inspected terminal family); it
 makes no claim about previously disowned processes outside that family. Native
 provider holders separately reap all owned provider/tool descendants before
-confirming their release. While they run, native holders and retained Claude
-actors also reap tool processes that their provider left behind and that have
-exited, without signalling any process that is still running. They reap when a
-child exits, read from a signalfd, rather than on a timer, so an idle actor
-does not wake.
+confirming their release. While they run, native holders and chat helpers also
+reap tool processes that their provider left behind and that have exited,
+without signalling any process that is still running. They reap when a child
+exits, read from a signalfd, rather than on a timer, so an idle helper does not
+wake.
 On Linux, a registered terminal holder keeps a shared 1 MiB ring of PTY
-output and a baseline: the emulator's screen and up to 128 KiB of its newest
+output and a baseline: the emulator's screens and up to 128 KiB of its newest
 scrollback, formatted at a point in that output, plus a bounded list of the
 emulator resizes and scrollback clears since. After each 512 KiB of output,
-once the parser has caught up and is between escape sequences on the primary
-screen, the daemon formats a new baseline, so the ring only has to hold the
-output since the last one. A planned handover makes the carried screen the
-baseline. The replacement daemon draws the baseline and replays the ring
-without repeating replies or bells, then processes the bytes the holder read
-while detached and resumes reading the same PTY. The shared history lives
-only as long as the holder. If the daemon dies after parsing a terminal query
-but before writing its reply, recovery does not resend that reply, since the
-child may already have received it.
+once the parser has caught up and is between escape sequences, the daemon
+formats a new baseline, so the ring only has to hold the output since the last
+one. It formats a copy of the emulator, because reading the screen a
+full-screen program covers means leaving that program's own. A planned handover
+makes the carried screen the baseline. The replacement daemon draws the
+baseline and replays the ring without repeating replies or bells, then
+processes the bytes the holder read while detached and resumes reading the same
+PTY. The shared history lives only as long as the holder. If the daemon dies
+after parsing a terminal query but before writing its reply, recovery does not
+resend that reply, since the child may already have received it.
 
-A baseline keeps what a planned handover carries; images drawn with an
-image protocol and palette colours a program set are not kept. While a
-program holds the alternate screen, or a long escape sequence such as an
-image is arriving, no baseline is taken; once 1 MiB of output has gone by
-since the last one, the history cannot be replayed until the next. The pane
-then marks the missing output after reattachment. The same fallback covers
-an interrupted PTY read and holders without shared history. A changed
-terminal theme takes a new baseline at once. The UI also warns once for that
+A baseline keeps what a planned handover carries; images drawn with an image
+protocol are not kept. While a long escape sequence such as an image is
+arriving, no baseline is taken, and none is kept of screens that take more than
+1 MiB to draw; once 1 MiB of output has gone by since the last one, the history
+cannot be replayed until the next. The pane then marks the missing output after
+reattachment. The same fallback covers an interrupted PTY read and holders
+without shared history. The UI also warns once for that
 pane and requests a redraw from foreground programs. The redraw temporarily toggles one pixel-size
 bit and restores the exact rows, columns, and pixel dimensions.
 
@@ -685,8 +685,9 @@ serializes on one internal lock; if a single hold keeps another thread waiting
 for two minutes, the daemon aborts immediately, leaving
 a core dump (`coredumpctl info cagentsd`) that names the thread holding it. The
 application then starts a replacement, which recovers as described here. Native
-conversations survive this only with [durable continuity](#native-provider-continuity);
-the others lose their running turn and resume from disk. A
+conversations go on through this under their [helpers](#native-provider-continuity).
+Only a Codex one without durable continuity loses its running turn and resumes
+from disk. A
 thread that tries to take that lock twice panics on its own instead, which is
 recorded as a payload-free typed panic in [private diagnostics](diagnostics.md)
 and ends that thread's work rather than the daemon's. Raw tracing and backtraces
@@ -842,6 +843,11 @@ they do not need to be opened for every release.
 
 ## Native provider continuity
 
+What a chat's provider does doesn't depend on the daemon. Claude, Antigravity,
+Muse and Oh My Pi each run under a [helper](#helpers-of-other-versions) that
+also holds the turn, its approvals and the messages waiting in it. Codex keeps
+those in its own server.
+
 A newly owned native Codex server runs under a small dedicated holder. Once
 durable continuity is confirmed for it, as described below, the holder remains
 alive when its daemon connection disappears; a holder without that confirmation
@@ -883,8 +889,17 @@ A server that doesn't say its version can't be recognized later, so its holder
 ends its process tree when the daemon crashes, is killed, or aborts itself; the
 conversation then returns by resuming from disk. With explicit local debug
 capture enabled, the daemon emits a foreground warning naming such a
-conversation, once. Other providers retain their existing reconnect/resume
-behavior.
+conversation, once.
+
+Releases up to 0.2.19 ran Antigravity, Muse and Oh My Pi in the daemon itself,
+and their turns ended with it. A chat that such a daemon left behind resumes
+from disk. A prompt to its agent first makes sure that the provider's own
+process has ended: the one that leads its own group and carries the authority
+that this chat was given. A command it left running doesn't count. It is told
+apart by the session it runs in, and Antigravity's also by a variable that
+Antigravity sets for them. One of Muse or Oh My Pi that leads its own group, as
+`timeout` does, and has outlived its session's leader can't be told apart. It
+holds the chat back until it ends too.
 
 Codex **0.157.1**, **0.160.1**, **0.161.0**, **0.162.0**, **0.172.0**, and
 **0.177.1** have passed the qualification below. Run it against the native
@@ -937,6 +952,49 @@ interrupted and are never resent. A scheduler's held working-directory file
 descriptor reaches the provider launch through the holder. After recovery,
 read-only attachment and cancellation remain available if that path changed,
 while new work and approvals still require the saved directory identity.
+
+### Helpers of other versions
+
+The provider of a Claude, Antigravity, Muse or Oh My Pi chat runs under a helper
+process, `cagents-native --cagents-native-actor`, which holds the turn, its
+approvals and the outcomes the daemon hasn't stored yet. The helper outlives the
+daemon, and an update doesn't replace it: it keeps the version it started with
+until its chat closes or is put to rest. Any daemon can therefore meet a helper
+of any other version, older or, after going back to an earlier release, newer.
+The same goes for a terminal's holder and a Codex server's.
+
+If you change what a helper answers or is asked:
+
+- Leave the protocol numbers alone: 2 for chat helpers, 3 for Codex holders and
+  5 for terminal holders. A daemon refuses a number it doesn't know, and with
+  it everything running behind it.
+- A terminal whose `HISTORY_VERSION` differs is still taken over, and a planned
+  handover keeps its screen and scrollback. After a daemon crash its output
+  can't be replayed: the pane marks it as missing and asks the program to
+  redraw.
+- Add a new method, or an optional field whose absence means what helpers did
+  before. Ask for it only when the helper names the capability. A helper refuses
+  a request it can't read instead of doing part of it.
+- A new word in an existing answer, such as another kind of item, state or
+  request, costs an older daemon only the part that says it. `reading.rs` in
+  `retained_actor` leaves that part out or shows that something is there; read
+  new kinds of answers through it too.
+- Who a helper is and what it owns has no such leeway. Those fields are
+  compared exactly, and a new `NativeContinuity` value makes earlier versions
+  treat the chat as one they can't keep.
+
+The answers of released helpers are kept in `released/VERSION.json` beside
+`reading.rs`, and `every_released_helper_is_read_whole` reads each of them. Add
+a release that changed them, from a shell outside cagents:
+
+```sh
+scripts/record-helper-answers BIN_DIR OUTPUT.json
+```
+
+`BIN_DIR` holds that release's `cagents` and `cagentsd`. Name the file in
+`RELEASED` in `reading_tests.rs`. When the test fails, the code has stopped
+reading a helper that people still have running; recording it again would only
+hide that.
 
 ### Switching between terminal and chat
 
