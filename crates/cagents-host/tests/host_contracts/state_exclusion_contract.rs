@@ -57,6 +57,7 @@ impl Instance {
         command
             .env_clear()
             .env(cagents::account::probe::login_path::ADOPTED_ENV, "1")
+            .env(cagents::daemon::supervision::SUPERVISOR_ENV, "off")
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", self.path("home"))
             .env("XDG_DATA_HOME", self.path("data"))

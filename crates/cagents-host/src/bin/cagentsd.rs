@@ -1,3 +1,5 @@
+use cagents_host::supervisor;
+
 fn command() -> clap::Command {
     clap::Command::new("cagentsd")
         .version(cagents::version())
@@ -6,6 +8,13 @@ fn command() -> clap::Command {
             clap::Arg::new("await-update-handoff")
                 .long("await-update-handoff")
                 .hide(true)
+                .action(clap::ArgAction::SetTrue),
+        )
+        .arg(
+            clap::Arg::new("supervised")
+                .long(supervisor::SUPERVISED.trim_start_matches("--"))
+                .hide(true)
+                .conflicts_with("await-update-handoff")
                 .action(clap::ArgAction::SetTrue),
         )
         .arg(
@@ -63,6 +72,9 @@ fn main() -> std::process::ExitCode {
                 std::process::ExitCode::FAILURE
             }
         };
+    }
+    if let Some(code) = supervisor::run_if_requested() {
+        return code;
     }
     // SAFETY: helper mode returned above; no thread exists. Every
     // terminal and conversation this daemon starts inherits its environment.
@@ -159,6 +171,17 @@ fn main() -> std::process::ExitCode {
     } else {
         None
     };
+    let supervision = if matches.get_flag("supervised") {
+        match supervisor::Supervision::from_supervisor() {
+            Ok(supervision) => supervision,
+            Err(error) => {
+                eprintln!("cagentsd: go on after the daemon that ended: {error}");
+                return std::process::ExitCode::FAILURE;
+            }
+        }
+    } else {
+        supervisor::Supervision::from_environment()
+    };
     // SAFETY: entry is still single-threaded. After the maintenance flags,
     // whose answers and refusals belong on the caller's stderr, and before
     // admission, so a refused start is in the development log too.
@@ -174,6 +197,7 @@ fn main() -> std::process::ExitCode {
         cagents_host::host::prepare_daemon_admission(
             #[cfg(target_os = "macos")]
             standby.as_ref(),
+            supervision,
         )
     } {
         Ok(admission) => admission,

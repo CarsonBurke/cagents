@@ -4873,3 +4873,160 @@ fn next_refresh_at_schedules_exact_cadence_cooldown_and_abandons_stuck_reads() {
         "in-flight file-page read does not schedule a redundant wake"
     );
 }
+
+#[test]
+fn escape_clears_pull_request_browser_search_when_non_empty_and_propagates_when_empty() {
+    use cosmic::iced::advanced::{
+        clipboard,
+        widget::{Operation, operation},
+    };
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Rectangle, Size, keyboard, mouse};
+
+    #[derive(Debug, Clone)]
+    enum Out {
+        Review(Action),
+        Outer,
+    }
+
+    #[derive(Default)]
+    struct SearchId(Option<widget::Id>);
+    impl Operation for SearchId {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn text_input(
+            &mut self,
+            id: Option<&widget::Id>,
+            _: Rectangle,
+            _: &mut dyn operation::TextInput,
+        ) {
+            if self.0.is_none() {
+                self.0 = id.cloned();
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct Focused(Option<widget::Id>);
+    impl Operation for Focused {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _: Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if state.is_focused() {
+                self.0 = id.cloned();
+            }
+        }
+    }
+
+    let escape = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Named(keyboard::key::Named::Escape),
+        modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+
+    let (mut state, _) = state();
+    drop(state.set_source(Some(ReviewSource {
+        repository: target(1).repository,
+        worktree: "/repo".into(),
+    })));
+    drop(state.update(Action::ListLoaded {
+        generation: state.list_request.generation,
+        reader: None,
+        result: Ok(PullRequestPage {
+            pull_requests: vec![pull_request(1)],
+            next_cursor: None,
+        }),
+    }));
+    drop(state.update(Action::BrowserQuery("fix".into())));
+
+    fn wrap(state: &State, modal_open: bool) -> Element<'_, Out> {
+        crate::interaction::focused_unclaimed_key(
+            state.browser(modal_open).map(Out::Review),
+            |event| crate::ui_controls::is_escape(event).then_some(Out::Outer),
+        )
+    }
+    let size = Size::new(420.0, 600.0);
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+
+    let cache = {
+        let mut ui = UserInterface::build(wrap(&state, false), size, Cache::new(), &mut renderer);
+        let mut search = SearchId::default();
+        ui.operate(&renderer, &mut search);
+        let search_id = search.0.expect("pull request search input");
+        ui.operate(
+            &renderer,
+            &mut operation::focusable::focus::<()>(search_id.clone()),
+        );
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            std::slice::from_ref(&escape),
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Out::Review(Action::BrowserQuery(value))] if value.is_empty()
+            ),
+            "{messages:?}"
+        );
+        let mut focused = Focused::default();
+        ui.operate(&renderer, &mut focused);
+        assert_eq!(focused.0, Some(search_id));
+        ui.into_cache()
+    };
+
+    drop(state.update(Action::BrowserQuery(String::new())));
+    {
+        let mut ui = UserInterface::build(wrap(&state, false), size, cache, &mut renderer);
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            std::slice::from_ref(&escape),
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(
+            matches!(messages.as_slice(), [Out::Outer]),
+            "empty Escape should propagate: {messages:?}"
+        );
+    }
+
+    // While a modal is open, Escape must not clear the search field beneath it.
+    drop(state.update(Action::BrowserQuery("fix".into())));
+    {
+        let mut ui = UserInterface::build(wrap(&state, true), size, Cache::new(), &mut renderer);
+        let mut search = SearchId::default();
+        ui.operate(&renderer, &mut search);
+        let search_id = search.0.expect("pull request search input");
+        ui.operate(&renderer, &mut operation::focusable::focus::<()>(search_id));
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            std::slice::from_ref(&escape),
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(
+            matches!(messages.as_slice(), [Out::Outer]),
+            "modal_open Escape should propagate: {messages:?}"
+        );
+    }
+}

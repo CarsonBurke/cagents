@@ -1235,6 +1235,9 @@ impl CarrierDiagnostics {
 #[derive(Clone, Default)]
 struct StreamFailure {
     unreachable: Option<UnreachableReason>,
+    /// When a shared `.down` record that held this stream back without
+    /// dialling expires, if that is why it failed.
+    down_until: Option<std::time::SystemTime>,
     /// The remote bridge explicitly reported that its daemon was absent.
     daemon_missing: bool,
     /// Daemon presence reported by a bridge that found a held lease.
@@ -1365,6 +1368,15 @@ impl DeviceEndpoint {
             .and_then(|context| context_transport(context, true))
             .and_then(|transport| transport.newest_stream())
             .is_some_and(|stream| stream.failure().daemon_missing)
+    }
+
+    /// If the newest stream to this device's existing daemon was held back by
+    /// a shared `.down` record without dialling, when that record expires.
+    pub fn existing_down_until(self) -> Option<std::time::SystemTime> {
+        self.0
+            .and_then(|context| context_transport(context, true))
+            .and_then(|transport| transport.newest_stream())
+            .and_then(|stream| stream.failure().down_until)
     }
 }
 
@@ -2693,6 +2705,7 @@ impl Forwarding {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = StreamFailure {
                 unreachable,
+                down_until: None,
                 daemon_missing: status.code() == Some(i32::from(BRIDGE_ABSENT_EXIT))
                     && detail.daemon_absent,
                 held_lease_daemon_present: (status.code()
