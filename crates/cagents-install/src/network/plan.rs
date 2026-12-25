@@ -7,6 +7,8 @@ use std::time::Duration;
 
 /// How far a linked computer is, in the words that windows are given.
 pub mod computer {
+    /// It wasn't asked yet, or there was nothing to ask.
+    pub const UNKNOWN: &str = "unknown";
     pub const READY: &str = "ready";
     pub const PREPARING: &str = "preparing";
     pub const UPDATED: &str = "updated";
@@ -111,7 +113,7 @@ pub fn aims(state: &State, running: &str, proven: bool, coming: Option<&str>) ->
     let pressed = state
         .target
         .as_ref()
-        .filter(|it| !is_stale(it, state, running));
+        .filter(|it| !is_ahead(state, &it.version) && !is_stale(it, state, running));
     let pressed = pressed.map(|target| Target {
         // One that doesn't work here must never reach the others.
         press: (proven && reaches(running, &target.version))
@@ -120,7 +122,9 @@ pub fn aims(state: &State, running: &str, proven: bool, coming: Option<&str>) ->
         ..target.clone()
     });
     let newest = pressed.as_ref().map_or(running, |it| it.version.as_str());
-    let coming = coming.filter(|it| is_release(it) && later(it, newest) && later(it, running));
+    let coming = coming.filter(|it| {
+        is_release(it) && !is_ahead(state, it) && later(it, newest) && later(it, running)
+    });
     let coming = coming.map(|version| Target {
         version: version.to_owned(),
         press: None,
@@ -129,22 +133,30 @@ pub fn aims(state: &State, running: &str, proven: bool, coming: Option<&str>) ->
     pressed.into_iter().chain(coming).collect()
 }
 
-/// Whether nothing comes of `target` any more: it did not work here, or
-/// somebody went back.
-fn is_stale(target: &Target, state: &State, running: &str) -> bool {
-    let wanted = state.wanted.as_ref();
-    let wanted = wanted.is_some_and(|it| reaches(&it.version, &target.version));
-    !wanted && !reaches(running, &target.version)
+/// Whether `version` is later than what everybody is offered. Whoever named it
+/// or takes versions early wants it on that computer alone, and one that was
+/// taken back must not get around.
+fn is_ahead(state: &State, version: &str) -> bool {
+    let offered = state.checked.as_ref();
+    let offered = offered.and_then(|it| it.version.as_deref());
+    offered.is_some_and(|offered| later(version, offered))
 }
 
-/// Forgets a press for the linked computers that did not work out here, so
-/// that a later version doesn't bring it back.
-pub fn forget_stale(install: &Install, lock: &Lock, running: &Tree) -> Result<State> {
+/// Whether nothing comes of `target` for the linked computers any more: it did
+/// not work here, somebody went back, or it is not offered to them. It is best
+/// forgotten, so that a later version doesn't bring it back.
+pub fn is_stale(target: &Target, state: &State, running: &str) -> bool {
+    if reaches(running, &target.version) {
+        return is_ahead(state, &target.version);
+    }
+    let wanted = state.wanted.as_ref();
+    !wanted.is_some_and(|it| reaches(&it.version, &target.version))
+}
+
+/// Forgets a press for the linked computers, unless there was another since.
+pub fn forget(install: &Install, lock: &Lock, target: &Target) -> Result<State> {
     install.update_state(lock, |state| {
-        let stale = |it: &Target| is_stale(it, state, running.version());
-        if state.target.as_ref().is_some_and(stale) {
-            state.target = None;
-        }
+        state.target.take_if(|it| it == target);
     })
 }
 

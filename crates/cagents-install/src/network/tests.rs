@@ -135,7 +135,7 @@ impl Asked {
         self.install().update_state(&lock, change).unwrap();
     }
 
-    fn wants(&self, version: &str) {
+    pub(super) fn wants(&self, version: &str) {
         let wanted = Wanted {
             version: version.into(),
             ..Wanted::default()
@@ -145,7 +145,7 @@ impl Asked {
         });
     }
 
-    fn is_ready(&self, tree: usize) {
+    pub(super) fn is_ready(&self, tree: usize) {
         let next = Some(&self.trees[tree]);
         self.install().set_next(&self.fixture.lock(), next).unwrap();
     }

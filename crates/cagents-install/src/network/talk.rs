@@ -1,9 +1,7 @@
 //! One conversation with a linked computer, apart from the connection that
 //! carries it.
 
-use super::{
-    Answer, Ask, GO, HELLO, PREPARE, Refused, Status, Step, WATCH, computer, reaches, stands,
-};
+use super::{Answer, Ask, GO, HELLO, PREPARE, Refused, Status, Step, WATCH, computer, stands};
 use crate::Target;
 
 /// What comes next.
@@ -135,9 +133,8 @@ impl Talk {
     }
 
     /// How far it is with the first aim it hasn't reached. Nothing before it
-    /// said anything. `running` is what this computer runs, for one that has
-    /// nothing to do.
-    pub fn standing(&self, running: &str) -> Option<Standing> {
+    /// said anything.
+    pub fn standing(&self) -> Option<Standing> {
         if let Some(refused) = &self.refused {
             return Some(refused.clone());
         }
@@ -150,10 +147,6 @@ impl Talk {
                 break;
             }
         }
-        standing.or_else(|| {
-            let has = |it: &Option<String>| it.as_deref().is_some_and(|it| reaches(it, running));
-            (has(&there.running) || there.running.is_none() && has(&there.selected))
-                .then(|| Standing::new(computer::UPDATED, None))
-        })
+        standing
     }
 }

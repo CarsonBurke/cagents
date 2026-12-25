@@ -27,7 +27,7 @@ pub struct Call {
 }
 
 pub enum Heard {
-    Answer(Answer),
+    Answer(Box<Answer>),
     /// Always the last thing heard, unless this side ended it.
     Ended(Ended),
 }
@@ -78,7 +78,7 @@ impl Call {
             .name("cagents-call".into())
             .spawn(move || {
                 read_answers(answers, |answer| {
-                    hear(Heard::Answer(answer));
+                    hear(Heard::Answer(Box::new(answer)));
                     true
                 });
                 // Both are closed once it ends.

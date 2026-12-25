@@ -40,6 +40,7 @@ mod kept;
 mod lifecycle;
 mod lock;
 mod model;
+mod network;
 pub mod next_version;
 mod notifications;
 mod parting;
@@ -2324,6 +2325,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                 host.services()
                     .set_next_version(keeper.as_ref().map(next_version::Keeper::handle));
                 next_version = keeper;
+                if let Err(error) = network::start(&host) {
+                    tracing::warn!(%error, "this computer won't go on to new versions by itself");
+                }
             }
             Err(error) => tracing::warn!(%error, "new versions will not be prepared"),
         }

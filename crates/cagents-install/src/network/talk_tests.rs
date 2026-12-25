@@ -1,5 +1,5 @@
 use super::{tests::Asked, *};
-use crate::Target;
+use crate::{Checked, State, Target, Tree};
 
 fn target(version: &str, press: Option<&str>) -> Target {
     Target {
@@ -47,7 +47,7 @@ fn word(turn: Turn) -> String {
 fn a_linked_computer_is_brought_along_in_one_conversation() {
     let mut talk = Talk::new("laptop", vec![target("0.2.21", None)]);
     assert_eq!(talk.begin().ask, HELLO);
-    assert_eq!(talk.standing("0.2.20"), None);
+    assert_eq!(talk.standing(), None);
     let hello = Answer {
         hello: Some(Hello::default()),
         ..Answer::default()
@@ -65,7 +65,7 @@ fn a_linked_computer_is_brought_along_in_one_conversation() {
         ..old()
     };
     assert_eq!(word(talk.hear(says(fetching.clone()))), "listen");
-    assert!(talk.standing("0.2.20").unwrap().may_be_ready_soon());
+    assert!(talk.standing().unwrap().may_be_ready_soon());
 
     // Pressed here, before it is ready there.
     let pressed = target("0.2.21", Some("one"));
@@ -89,7 +89,7 @@ fn a_linked_computer_is_brought_along_in_one_conversation() {
         ..told
     };
     assert_eq!(word(talk.hear(says(first_minute.clone()))), "listen");
-    assert_eq!(talk.standing("0.2.21").unwrap().state, computer::UPDATED);
+    assert_eq!(talk.standing().unwrap().state, computer::UPDATED);
     let done = Status {
         selected: Some("0.2.21".into()),
         ..first_minute
@@ -111,7 +111,7 @@ fn nothing_is_said_twice_in_one_conversation() {
         ..old()
     };
     assert_eq!(word(talk.hear(says(full))), "again later");
-    let standing = talk.standing("0.2.20").unwrap();
+    let standing = talk.standing().unwrap();
     assert!(standing.says.is_some());
     assert!(!standing.may_be_ready_soon());
 }
@@ -129,7 +129,7 @@ fn one_that_was_off_catches_up_and_then_gets_ready() {
         ..old()
     };
     assert_eq!(word(talk.hear(says(done))), PREPARE);
-    assert_eq!(talk.standing("0.2.21").unwrap().state, computer::PREPARING);
+    assert_eq!(talk.standing().unwrap().state, computer::PREPARING);
 }
 
 #[test]
@@ -145,7 +145,7 @@ fn a_refusal_is_told_and_only_some_are_worth_another_try() {
             }),
             ..Answer::default()
         });
-        let standing = talk.standing("0.2.21").unwrap();
+        let standing = talk.standing().unwrap();
         assert_eq!(standing.says.as_deref(), Some("why"));
         assert!(!standing.may_be_ready_soon());
         (word(turn), standing.state)
@@ -168,8 +168,7 @@ fn a_refusal_is_told_and_only_some_are_worth_another_try() {
 fn one_with_nothing_to_do_is_only_asked_how_it_is() {
     let mut talk = Talk::new("laptop", Vec::new());
     assert_eq!(word(talk.hear(says(old()))), "done");
-    assert_eq!(talk.standing("0.2.20").unwrap().state, computer::UPDATED);
-    assert_eq!(talk.standing("0.2.21"), None);
+    assert_eq!(talk.standing(), None);
     assert!(talk.there().is_some());
 }
 
@@ -212,12 +211,59 @@ fn a_press_reaches_the_others_once_the_version_works_here() {
     assert_eq!(persons.target, Some(target("0.2.22", Some("four"))));
 
     // It doesn't work here.
-    assert!(forget_stale(install, &lock, new).unwrap().target.is_some());
+    let target = persons.target.unwrap();
+    let stale = || is_stale(&target, &install.state(), new.version());
+    assert!(!stale());
     install
         .refuse(&lock, newer, "It did not open", None)
         .unwrap();
+    assert!(stale());
     assert_eq!(aims(new, true, None), []);
-    assert_eq!(forget_stale(install, &lock, new).unwrap().target, None);
+
+    // Another press since is another one.
+    let again = press(install, &lock, new, newer.version(), "five", false).unwrap();
+    let kept = forget(install, &lock, &target).unwrap();
+    assert_eq!(kept.target, again.target);
+    let forgotten = forget(install, &lock, &again.target.unwrap()).unwrap();
+    assert_eq!(forgotten.target, None);
+}
+
+/// Somebody named it here, or takes versions early. The others neither get it
+/// ready nor go on to it, also once it runs here.
+#[test]
+fn a_version_that_is_not_offered_to_everybody_stays_here() {
+    let asked = Asked::new();
+    let install = asked.install();
+    let lock = asked.fixture.lock();
+    let offered = |version: &str| {
+        let change = |state: &mut State| {
+            state.checked = Some(Checked {
+                at: 1,
+                version: Some(version.into()),
+                error: None,
+            });
+        };
+        install.update_state(&lock, change).unwrap()
+    };
+    let [old, new, _] = &asked.trees[..] else {
+        unreachable!()
+    };
+    press(install, &lock, old, "0.2.21", "one", false).unwrap();
+    let state = offered("0.2.20");
+    let target = state.target.clone().unwrap();
+    for (running, coming) in [(old, Some("0.2.21")), (new, None), (new, Some("0.2.22"))] {
+        assert_eq!(super::aims(&state, running.version(), true, coming), []);
+    }
+    // It is still to run here.
+    assert!(!is_stale(&target, &state, old.version()));
+    assert!(is_stale(&target, &state, new.version()));
+
+    let state = offered("0.2.21");
+    assert!(!is_stale(&target, &state, new.version()));
+    assert_eq!(
+        super::aims(&state, new.version(), true, Some("0.2.22")),
+        [target]
+    );
 }
 
 #[test]

@@ -22,7 +22,7 @@ mod plan;
 mod talk;
 
 pub use answer::{Here, Running, Service, answer_to, serve};
-pub use plan::{Own, Step, aims, computer, follows, forget_stale, own, pause, press, stands};
+pub use plan::{Own, Step, aims, computer, follows, forget, is_stale, own, pause, press, stands};
 pub use talk::{Standing, Talk, Turn};
 
 use semver::Version;

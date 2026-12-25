@@ -175,7 +175,7 @@ fn tree() -> Option<PathBuf> {
 }
 
 /// The folder of the version that `program` belongs to.
-fn tree_of(program: PathBuf) -> Option<PathBuf> {
+pub(in crate::host) fn tree_of(program: PathBuf) -> Option<PathBuf> {
     let bin = program.parent()?;
     if bin.file_name()? != "bin" {
         return None;

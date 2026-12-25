@@ -222,7 +222,6 @@ impl Handle {
 
     /// Wakes whenever [`Handle::next`] or [`Handle::preparing`] may answer
     /// something else, and stops with the service.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the other computers"))]
     pub(in crate::host) fn changed(&self) -> &Wake {
         &self.0.changed
     }

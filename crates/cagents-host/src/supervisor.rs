@@ -1356,6 +1356,14 @@ impl Trial {
     }
 }
 
+/// What another version left to the one on trial in its place.
+pub(crate) struct OnTrial {
+    /// The program that comes back if this one doesn't do.
+    pub before: PathBuf,
+    /// Everything that one had in hand goes on here.
+    pub healthy: bool,
+}
+
 /// Why another program can't be asked for just now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CantReplace {
@@ -1419,6 +1427,16 @@ impl Line {
     /// another is asked for.
     pub(crate) fn unfit(&self) -> Option<Unfit> {
         self.lock().unfit.clone()
+    }
+
+    /// How this daemon does while it is on trial.
+    pub(crate) fn trial(&self) -> Option<OnTrial> {
+        let state = self.lock();
+        let trial = state.trial.as_ref()?;
+        Some(OnTrial {
+            before: trial.before.program.clone(),
+            healthy: trial.is_healthy(),
+        })
     }
 
     /// Goes on with what the start of this daemon says about others.

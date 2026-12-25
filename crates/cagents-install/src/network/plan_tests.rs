@@ -1,4 +1,5 @@
 use super::{tests::Asked, *};
+use crate::{Checked, Failed, State, Target};
 
 #[test]
 fn a_computer_is_told_only_what_it_doesnt_know_yet() {
@@ -149,7 +150,7 @@ fn what_is_ready_here_is_followed_once_it_has_proven_itself_there() {
         ..Status::default()
     };
     let offered = |version: &str| State {
-        checked: Some(crate::state::Checked {
+        checked: Some(Checked {
             at: 1,
             version: Some(version.into()),
             error: None,
@@ -173,7 +174,7 @@ fn what_is_ready_here_is_followed_once_it_has_proven_itself_there() {
     };
     assert!(!follows(&state, "0.2.21", &taken_back));
     let went_back = State {
-        failed: vec![crate::state::Failed {
+        failed: vec![Failed {
             tree: "0.2.21-1".into(),
             version: "0.2.21".into(),
             reason: "you went back".into(),
