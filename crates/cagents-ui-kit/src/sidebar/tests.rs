@@ -18948,7 +18948,7 @@ fn a_change_row_stages_unstages_and_discards_exactly_its_own_path() {
             .and_then(|action| resolve_group_command(&SidebarState::default(), &source, &action)),
         Some(SidebarAction::Stage {
             key,
-            selection: unstaged.visible_selection(),
+            selection: unstaged.rows().iter().map(ChangeRow::selection).collect(),
         })
     );
 }
@@ -20464,13 +20464,8 @@ fn a_history_page_is_asked_for_once_and_a_short_page_ends_the_walk() {
         "expanding History twice must not queue a second walk"
     );
 
-    assert_eq!(source.history_count(), None, "nobody has asked yet");
     source.append_history(&[]);
-    assert_eq!(
-        source.history_count(),
-        Some(0),
-        "an empty page is an answer; \"nobody asked\" is not"
-    );
+    assert!(!source.wants_history(), "an empty page is an answer");
     assert!(!source.can_load_history(), "a short page ends the walk");
 }
 #[test]

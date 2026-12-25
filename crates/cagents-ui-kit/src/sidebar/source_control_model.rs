@@ -313,22 +313,8 @@ impl ChangeGroup {
             .filter_map(|row| self.visible_path(&row.path))
     }
 
-    /// Complete group rows; the view mounts a bounded page of this model.
-    pub fn visible(&self) -> &[ChangeRow] {
-        &self.rows
-    }
-
-    pub fn hidden(&self) -> usize {
-        0
-    }
-
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
-    }
-
-    /// The path selection covering the entire group, rename halves included.
-    pub fn visible_selection(&self) -> Vec<PathSelection> {
-        self.visible().iter().map(ChangeRow::selection).collect()
     }
 }
 

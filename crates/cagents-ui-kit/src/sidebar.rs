@@ -51,10 +51,7 @@ pub use crate::agent::standing::{Evidence, Failure, Standing};
 pub use attention::{
     Concern as UpdateConcern, State as AttentionState, Summary as AttentionSummary,
 };
-pub use digest::{
-    ChangesDigest, ChatShare, NextStep, SummaryActions, changes_digest, changes_digest_for,
-    changes_summary,
-};
+pub use digest::{ChangesDigest, ChatShare, SummaryActions, changes_digest_for, changes_summary};
 
 mod attention_inputs;
 

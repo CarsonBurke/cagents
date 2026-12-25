@@ -411,16 +411,6 @@ impl SourceControlModel {
         self.history_requested
     }
 
-    /// The count the `History` header shows, or `None` while no page has been
-    /// asked for.
-    ///
-    /// `History (0)` beside a repository full of commits is a false claim. An
-    /// unborn `HEAD` really does have zero commits, so there the count is the
-    /// truth.
-    pub fn history_count(&self) -> Option<usize> {
-        (self.history_loaded || self.unborn).then_some(self.history.len())
-    }
-
     /// True when the application should ask for the first history page.
     pub fn wants_history(&self) -> bool {
         matches!(self.data_state, SidebarDataState::Ready)
@@ -690,11 +680,6 @@ impl SourceControlModel {
             0 => name,
             more => format!("{name} and {more} more"),
         })
-    }
-
-    /// Whether this panel is bound to a Git worktree, so Changes can load.
-    pub fn offers_changes(&self) -> bool {
-        self.branch.is_some() || self.unborn || self.detached || self.head_oid.is_some()
     }
 
     pub fn group(&self, area: ChangeArea) -> Option<&ChangeGroup> {
