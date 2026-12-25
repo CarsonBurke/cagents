@@ -446,7 +446,7 @@ impl Continuations {
                         Look::Over(None)
                     });
                 }
-                if gone(host, &wait)? {
+                if gone(host, &wait)? || self.wrote_to(&sessions(host, &wait)?, wait.stopped_ms) {
                     return Ok(Look::Over(None));
                 }
                 adopt_shown(host, &mut wait)?;
@@ -943,12 +943,9 @@ impl Continuations {
         stopped_ms: u64,
         now: u64,
     ) -> Option<u64> {
-        let written = self
-            .state()
-            .written
-            .get(&chat)
-            .is_some_and(|written| written.iter().any(|(_, at)| *at >= stopped_ms));
-        if written && host.held_followups().lined_up(chat) == LinedUp::Held {
+        if self.wrote_to(&[chat], stopped_ms)
+            && host.held_followups().lined_up(chat) == LinedUp::Held
+        {
             return Some(u64::MAX);
         }
         person_first(host, chat, stopped_ms, now)

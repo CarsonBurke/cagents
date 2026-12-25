@@ -1466,6 +1466,31 @@ fn a_wait_outlives_a_reboot_and_is_asked_once() {
     assert_eq!(handle.permission_mode().as_deref(), Some("plan"));
 }
 
+/// What the person sent just before its process ended came instead of what the
+/// limit stopped, also where the provider never saved it.
+#[test]
+fn a_message_sent_before_its_process_ended_ends_the_wait() {
+    if isolated("host::agent_execution::continuation::tests::a_message_sent_before_its_process_ended_ends_the_wait").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    let turn = Turn::new(uuid::Uuid::new_v4(), 2);
+    chat.continuations()
+        .continuations()
+        .state()
+        .written
+        .entry(chat.chat.id)
+        .or_default()
+        .push((turn, now()));
+    chat.account_is_back();
+    eventually("the wait ending", || {
+        chat.scan();
+        chat.wait().is_none()
+    });
+    assert_eq!(chat.running(), []);
+    assert_eq!(chat.prompts().len(), 1);
+}
+
 #[test]
 fn a_conversation_carried_on_elsewhere_is_not_asked_after_a_reboot() {
     if isolated("host::agent_execution::continuation::tests::a_conversation_carried_on_elsewhere_is_not_asked_after_a_reboot").is_some() {

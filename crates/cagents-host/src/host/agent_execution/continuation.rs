@@ -529,6 +529,17 @@ impl Continuations {
             .is_some()
     }
 
+    /// Whether the person wrote to any of `chats` since `since`, in Unix
+    /// milliseconds, in whichever turn.
+    fn wrote_to(&self, chats: &[TerminalId], since: u64) -> bool {
+        let state = self.state();
+        chats
+            .iter()
+            .filter_map(|chat| state.written.get(chat))
+            .flatten()
+            .any(|(_, at)| *at >= since)
+    }
+
     /// Whether the person wrote to `chat` since `stop`. That message comes
     /// instead of what was stopped, even while their window can't send it yet.
     /// One lined up before the stop goes first too, but only for so long; see
@@ -806,9 +817,11 @@ impl Continuations {
         state
             .ended
             .retain(|id, _| presentation.handle(*id).is_some());
-        state
-            .written
-            .retain(|id, _| presentation.handle(*id).is_some());
+        // A wait can outlive the process they wrote to.
+        state.written.retain(|id, written| {
+            presentation.handle(*id).is_some()
+                || written.iter().any(|(_, at)| now <= after(*at, RECENT))
+        });
         state.gone.retain(|_, at| now < after(*at, 2 * CLOSE_WAIT));
         let State { arrived, gone, .. } = &mut *state;
         arrived.retain(|_, id| gone.contains_key(id) || presentation.handle(*id).is_some());
