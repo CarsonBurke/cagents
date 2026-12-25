@@ -94,6 +94,8 @@ pub use discard_checkout::DiscardCheckout;
 #[cfg(feature = "host")]
 pub use discard_checkout::check_checkout_location;
 mod base_refresh;
+mod publishing;
+pub use publishing::{NoPushPlace, PushPlace, push_place, remote_branch, split_remote};
 mod push_preview;
 pub use push_preview::{PushPreview, RemoteBranch, submodules_unpushed};
 mod mention_files;

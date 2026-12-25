@@ -28,10 +28,11 @@ use cagents::{
     },
     repository::{
         ChangeArea, ChangeKind, ChangedPath, CommitOutcome, CommitRequest, MutationFailure,
-        MutationOutcome, Oid, PathSelection, PushOutcome, PushRequest, PushTarget, RemoteBranch,
-        RemoteRecord, RepoPath, RepositoryReply, RepositoryRequest, RepositorySnapshot,
-        ShownCheckout, StageRequest, UNREADABLE_REQUEST, UnstageRequest, ValidatedBranchName,
-        ValidatedRefName, WorkRange, git_remedy, submodules_unpushed,
+        MutationOutcome, NoPushPlace, Oid, PathSelection, PushOutcome, PushPlace, PushRequest,
+        PushTarget, RemoteBranch, RemoteRecord, RepoPath, RepositoryReply, RepositoryRequest,
+        RepositorySnapshot, ShownCheckout, StageRequest, UNREADABLE_REQUEST, UnstageRequest,
+        ValidatedBranchName, WorkRange, git_remedy, push_place, remote_branch, split_remote,
+        submodules_unpushed,
     },
     work::{Forge, PullRequestState},
 };
@@ -250,14 +251,7 @@ struct Push {
     head: Oid,
 }
 
-/// The branch of a remote that a branch is pushed to.
-struct Place {
-    target: PushTarget,
-    remote: String,
-    branch: String,
-}
-
-/// A [`Place`], and what a push there would meet.
+/// A [`PushPlace`], and what a push there would meet.
 #[derive(Clone)]
 struct Destination {
     target: PushTarget,
@@ -516,11 +510,11 @@ impl<R: Repository + Change> Steps<'_, R> {
             })?
             .into_push_remote()
             .map_err(unexpected)?;
-        let place = match place(standing, configured.as_deref()) {
+        let place = match push_place(&standing.snapshot, &standing.branch, configured.as_deref()) {
             Ok(place) => place,
-            Err(blocked) => return Ok(Err(blocked)),
+            Err(why) => return Ok(Err(no_place(why))),
         };
-        let Place {
+        let PushPlace {
             target,
             remote,
             branch,
@@ -699,7 +693,7 @@ impl<R: Repository + Change> Steps<'_, R> {
                 "The computer doesn't know which branch the project's work lands on.".into(),
             ));
         };
-        let (title, body) = described(&range);
+        let (title, body) = range.described();
         let mut offer = api::PullRequestOffer {
             seen: String::new(),
             repository: repository.gh_selector(),
@@ -1123,80 +1117,27 @@ impl<R: Repository + Change> Steps<'_, R> {
     }
 }
 
-fn several_addresses(remote: &str) -> String {
-    format!("{remote} doesn't push to one address. Push this branch from the computer.")
+/// Why the branch is pushed nowhere from the phone.
+fn no_place(why: NoPushPlace) -> String {
+    match why {
+        NoPushPlace::NoRemote => "The project has no remote to push to.",
+        NoPushPlace::NotARemote => {
+            "This branch is set to be pushed to something that isn't one of the project's \
+             remotes. Push it from the computer."
+        }
+        NoPushPlace::UnusableName => {
+            "The branch's name can't be used from the phone. Go on at the computer."
+        }
+        NoPushPlace::SeveralRemotes => {
+            "The project has several remotes. Push this branch once from the computer to choose \
+             one."
+        }
+    }
+    .into()
 }
 
-/// Where the branch goes: to the remote the configuration has it pushed to
-/// (`configured`), as in a fork, else to its upstream, else to its own name on
-/// the remote there is or `origin`. A branch started from `origin/develop`, or
-/// from someone else's, follows that without being meant for it, so an
-/// upstream of another name isn't pushed to, as Git's own default has it.
-fn place(standing: &Standing, configured: Option<&str>) -> Result<Place, String> {
-    let snapshot = &standing.snapshot;
-    let own = standing.branch.as_str();
-    let reference = standing.branch.full_ref();
-    let upstream = snapshot
-        .local_refs
-        .iter()
-        .find(|local| local.name.as_str() == reference)
-        .and_then(|local| local.upstream.clone())
-        .and_then(|upstream| {
-            let (remote, branch) = remote_branch(&snapshot.remotes, &upstream)?;
-            Some((upstream, remote, branch))
-        })
-        .filter(|(_, _, branch)| branch == own)
-        .filter(|(_, remote, _)| configured.is_none_or(|configured| configured == remote));
-    if let Some((upstream, remote, branch)) = upstream {
-        return Ok(Place {
-            target: PushTarget::Upstream {
-                remote: remote.clone(),
-                remote_ref: upstream,
-            },
-            remote,
-            branch,
-        });
-    }
-    if let Some(configured) = configured {
-        // It may be an address, which isn't said, as it may hold a password.
-        let remote = snapshot
-            .remotes
-            .iter()
-            .find(|remote| remote.name == configured)
-            .ok_or(
-                "This branch is set to be pushed to something that isn't one of the project's \
-                 remotes. Push it from the computer.",
-            )?;
-        // The branch goes on following what it does, as with Git's own push.
-        let remote_ref = ValidatedRefName::parse(format!("refs/remotes/{configured}/{own}"))
-            .map_err(
-                |_| "The branch's name can't be used from the phone. Go on at the computer.",
-            )?;
-        return Ok(Place {
-            target: PushTarget::Upstream {
-                remote: remote.name.clone(),
-                remote_ref,
-            },
-            remote: remote.name.clone(),
-            branch: own.to_owned(),
-        });
-    }
-    let remote = match snapshot.remotes.as_slice() {
-        [] => return Err("The project has no remote to push to.".into()),
-        [only] => only,
-        several => several
-            .iter()
-            .find(|remote| remote.name == "origin")
-            .ok_or("The project has several remotes. Push this branch once from the computer to choose one.")?,
-    };
-    Ok(Place {
-        target: PushTarget::SetUpstream {
-            remote: remote.name.clone(),
-            remote_branch: standing.branch.clone(),
-        },
-        remote: remote.name.clone(),
-        branch: own.to_owned(),
-    })
+fn several_addresses(remote: &str) -> String {
+    format!("{remote} doesn't push to one address. Push this branch from the computer.")
 }
 
 /// The commit of everything changed in the checkout.
@@ -1281,25 +1222,6 @@ fn digest(of: &impl Serialize) -> String {
     hex(&Sha256::digest(bytes)[..16])
 }
 
-/// The remote and its branch that a remote-tracking `reference` stands for. A
-/// remote's name may hold a slash, so the longest that fits is meant.
-fn remote_branch(
-    remotes: &[RemoteRecord],
-    reference: &ValidatedRefName,
-) -> Option<(String, String)> {
-    split_remote(remotes, reference.as_str().strip_prefix("refs/remotes/")?)
-}
-
-fn split_remote(remotes: &[RemoteRecord], name: &str) -> Option<(String, String)> {
-    remotes
-        .iter()
-        .filter_map(|remote| {
-            let branch = name.strip_prefix(&remote.name)?.strip_prefix('/')?;
-            Some((remote.name.clone(), branch.to_owned()))
-        })
-        .max_by_key(|(remote, _)| remote.len())
-}
-
 /// The project's base as its repository names it: `main` for `origin/main`.
 fn base_branch(remotes: &[RemoteRecord], base: &str) -> String {
     split_remote(remotes, base).map_or_else(|| base.to_owned(), |(_, branch)| branch)
@@ -1327,27 +1249,6 @@ fn shown_address(address: &str) -> String {
             format!("{host}:{path}")
         }
         _ => address.to_owned(),
-    }
-}
-
-/// A title and description to begin with, from what the commits say.
-fn described(range: &WorkRange) -> (String, String) {
-    match range.commits.as_slice() {
-        [] => Default::default(),
-        [only] if !range.more_commits => (only.subject.clone(), only.body.trim().to_owned()),
-        // The first commit is what the branch was made for.
-        [.., first] => {
-            let subjects = range.commits.iter().rev();
-            let list: Vec<_> = subjects
-                .map(|commit| format!("- {}", commit.subject))
-                .collect();
-            let title = if range.more_commits {
-                String::new()
-            } else {
-                first.subject.clone()
-            };
-            (title, list.join("\n"))
-        }
     }
 }
 
