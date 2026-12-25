@@ -714,8 +714,7 @@ impl Cagents {
                 self.device_github_read(project_id, result)
             }
             Message::DeviceStatusesRead { project_id, result } => {
-                self.device_statuses_read(project_id, result);
-                Task::none()
+                self.device_statuses_read(project_id, result)
             }
             Message::RepositoryIdentified {
                 project_id,
