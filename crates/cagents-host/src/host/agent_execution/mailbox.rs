@@ -2017,6 +2017,9 @@ impl Handle {
             let observed = {
                 let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
                 if state.stopped {
+                    drop(state);
+                    // The next courier hands over again what is not settled.
+                    self.retry_claim_settlements(u64::MAX);
                     return;
                 }
                 // An edge from here on ends the wait after this pass.

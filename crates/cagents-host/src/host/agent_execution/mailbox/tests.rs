@@ -1932,6 +1932,41 @@ fn an_accepted_handover_does_not_wait_for_the_registry_lock() {
 }
 
 #[test]
+fn a_courier_that_stops_settles_what_a_conversation_took() {
+    let fixture = Delivering::new(&["Accepted"]);
+    let now = super::super::now();
+    let claim = fixture
+        .registry
+        .lock()
+        .unwrap()
+        .deliver_messages(
+            &[fixture.messages[0].id],
+            fixture.session,
+            now,
+            fixture.courier.0.claim_epoch,
+        )
+        .unwrap();
+    let settlement = ClaimSettlement {
+        claim,
+        outcome: ClaimOutcome::KeepDelivered,
+    };
+    fixture
+        .courier
+        .queue_claim_retries([settlement], true, now + 60_000);
+    fixture.courier.0.state.lock().unwrap().stopped = true;
+    fixture
+        .courier
+        .run_with(|| Ok(()), |_| panic!("a stopped courier delivers nothing"));
+    fixture
+        .registry
+        .lock()
+        .unwrap()
+        .recover_conversation_claims(uuid::Uuid::new_v4())
+        .unwrap();
+    assert_eq!(fixture.states(), fixture.all(State::Delivered));
+}
+
+#[test]
 fn a_restarted_courier_replays_failed_releases_and_preserves_settled_mail() {
     let mut fixture = Delivering::new(&["Confirmed", "Refused", "Read", "Legacy"]);
     let hand_over = |messages: &[Message]| {
