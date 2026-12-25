@@ -9,6 +9,14 @@ cagents::refuse_filtered_test_run!();
 // daemon install both (see `instance::install_panic_hook`) because their
 // spawners redirect those descriptors to /dev/null.
 fn main() -> std::process::ExitCode {
+    // The process a window belongs to, in its program's environment.
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|mode| mode == "keep-window")
+    {
+        return keep_window();
+    }
     #[cfg(target_os = "linux")]
     restore_terminal_runtime();
     // A provider's hook waits on this; it neither starts nor routes anything.
@@ -26,6 +34,27 @@ fn main() -> std::process::ExitCode {
         cagents::agent::detach_session_environment();
     }
     cagents_cli::run_from(std::env::args_os())
+}
+
+/// `cagents keep-window PROGRAM ARGUMENTS…`: what `cagents-ui` turns into, so that its window
+/// outlives it. Where that can't be, the program goes on by itself.
+#[cfg(target_os = "linux")]
+fn keep_window() -> std::process::ExitCode {
+    let mut arguments = std::env::args_os().skip(2);
+    let Some(program) = arguments.next() else {
+        eprintln!("keep-window is for cagents-ui to use");
+        return std::process::ExitCode::from(2);
+    };
+    let arguments: Vec<_> = arguments.collect();
+    match cagents_window_keeper::run(program.clone(), arguments.clone()) {
+        Ok(status) => std::process::ExitCode::from(status as u8),
+        Err(error) => {
+            eprintln!("cagents window keeper: {error}");
+            let error = cagents_window_keeper::step_aside(program, arguments);
+            eprintln!("cagents window keeper: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
 }
 
 /// Provider tool shells can drop XDG variables while keeping the terminal's

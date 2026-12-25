@@ -1,0 +1,434 @@
+//! Keeps a window while the program behind it is replaced, or has crashed.
+//!
+//! The keeper is the process the desktop started. It holds the connection to the compositor
+//! and the window; the program that draws is its child, connected to the keeper instead. A
+//! new version is started beside the old one, draws where nobody sees it, and gets the
+//! window with its picture ready. To the compositor nothing has happened: same window, same
+//! place, same focus.
+//!
+//! - `protocol`: what Wayland's messages look like (generated).
+//! - `wire`: messages as bytes and descriptors.
+//! - `proxy`: whose object is whose, and how the window changes hands.
+//! - `devices`, `clipboard`: what a new owner has to be told, and what is answered for an
+//!   old one.
+//! - `course`: which program has the window and what happens next.
+//! - `words`: what keeper and programs say to each other.
+//! - `process`: programs as processes.
+#![cfg(target_os = "linux")]
+
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, VecDeque},
+    env,
+    ffi::OsString,
+    io,
+    os::unix::net::UnixStream,
+    path::PathBuf,
+    sync::Mutex,
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde_json::{Value, json};
+
+mod clipboard;
+mod course;
+mod devices;
+mod process;
+#[rustfmt::skip]
+mod protocol;
+mod proxy;
+mod sync;
+#[cfg(test)]
+mod tests;
+mod wire;
+mod words;
+
+use course::{Course, Do, Id, Sight, Start};
+use process::{Program, Signals};
+use proxy::{Proxy, log};
+
+/// Names the two descriptors a program behind a keeper gets: the display's and the words'.
+pub const KEEPER: &str = "CAGENTS_WINDOW_KEEPER";
+/// Set for a program that is to connect to the display by itself.
+pub const NO_KEEPER: &str = "CAGENTS_NO_KEEPER";
+
+/// A program that was told to end has this long.
+const TO_END: Duration = Duration::from_secs(2);
+/// One that is told to by a signal may first ask someone something.
+const TO_END_ASKED: Duration = Duration::from_secs(20);
+/// How long a compositor that went away is looked for.
+const TO_RECONNECT: Duration = Duration::from_secs(5);
+
+/// Runs a program with a window that outlives it. Returns the status to end with, or an error
+/// when there never was a window; the program can then run without a keeper.
+pub fn run(program: OsString, arguments: Vec<OsString>) -> io::Result<i32> {
+    let start = Start { program, arguments };
+    let display = connect()?;
+    let signals = Signals::new()?;
+    step_aside_on_panic(start.clone());
+    let mut keeper = Keeper {
+        proxy: Proxy::new(display)?,
+        course: Course::default(),
+        programs: BTreeMap::new(),
+        signals,
+        left: Vec::new(),
+        started: 0,
+        asked_to_end: false,
+    };
+    let todo = keeper.course.begin(start);
+    let mut end = keeper.carry_out(todo);
+    while end.is_none() {
+        end = keeper.turn();
+    }
+    keeper.finish();
+    Ok(match end {
+        Some(End::Status(status)) => status,
+        Some(End::StepAside(start)) => {
+            let error = process::become_program(&start);
+            log(format_args!("the program can't be started: {error}"));
+            1
+        }
+        None => 0,
+    })
+}
+
+/// Becomes the program itself, connected to the display directly.
+pub fn step_aside(program: OsString, arguments: Vec<OsString>) -> io::Error {
+    process::become_program(&Start { program, arguments })
+}
+
+/// The compositor, found the way every program does.
+fn connect() -> io::Result<UnixStream> {
+    let name = env::var_os("WAYLAND_DISPLAY")
+        .filter(|name| !name.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no Wayland display"))?;
+    let path = if name.is_absolute() {
+        name
+    } else {
+        PathBuf::from(env::var_os("XDG_RUNTIME_DIR").unwrap_or_default()).join(name)
+    };
+    UnixStream::connect(path)
+}
+
+enum End {
+    Status(i32),
+    StepAside(Start),
+}
+
+struct Running {
+    program: Program,
+    client: Option<u32>,
+    /// It's killed if it's still there then.
+    until: Option<Instant>,
+}
+
+struct Keeper {
+    proxy: Proxy,
+    course: Course,
+    programs: BTreeMap<Id, Running>,
+    signals: Signals,
+    /// Descriptors the old program left for the new one.
+    left: Vec<std::os::fd::OwnedFd>,
+    started: Id,
+    asked_to_end: bool,
+}
+
+/// The compositor's side as the decisions see it.
+struct Seen<'a>(&'a Proxy, &'a BTreeMap<Id, Running>);
+
+impl Sight for Seen<'_> {
+    fn quiet(&self) -> bool {
+        self.0.quiet()
+    }
+
+    fn pictures(&self, id: Id) -> u32 {
+        let client = self.1.get(&id).and_then(|running| running.client);
+        client.map_or(0, |client| self.0.pictures(client))
+    }
+
+    fn stands(&self) -> bool {
+        self.0.stands()
+    }
+}
+
+impl Keeper {
+    fn turn(&mut self) -> Option<End> {
+        self.wait();
+        while let Some(signal) = self.signals.next() {
+            if signal != libc::SIGINT {
+                self.asked_to_end = true;
+                let until = Instant::now() + TO_END_ASKED;
+                for running in self.programs.values_mut() {
+                    running.program.signal(signal);
+                    running.until.get_or_insert(until);
+                }
+            }
+        }
+        // First the display: how it stands decides what a program's end means.
+        let left = match self.proxy.turn() {
+            Ok(left) => left,
+            Err(error) => {
+                log(format_args!("{error}"));
+                return self.reconnect();
+            }
+        };
+        for running in self.programs.values_mut() {
+            if running.client.is_some_and(|client| left.contains(&client)) {
+                running.client = None;
+            }
+        }
+        for id in self.programs.keys().copied().collect::<Vec<_>>() {
+            loop {
+                let Some(running) = self.programs.get_mut(&id) else {
+                    break;
+                };
+                running.program.words.flush();
+                let Some((word, fds)) = running.program.words.hear() else {
+                    break;
+                };
+                if word.contains_key("gone") {
+                    self.left = fds;
+                }
+                let todo = self.course.said(id, &word, Instant::now());
+                if word.contains_key("window") {
+                    self.remember();
+                }
+                if let Some(end) = self.carry_out(todo) {
+                    return Some(end);
+                }
+            }
+            let now = Instant::now();
+            let running = self.programs.get_mut(&id)?;
+            if let Some(how) = running.program.ended() {
+                // Its last messages may have come after the look at the display above.
+                if let Some(client) = running.client.take() {
+                    self.proxy.leave(client);
+                }
+                self.programs.remove(&id);
+                let seen = Seen(&self.proxy, &self.programs);
+                let todo = self.course.ended(id, how, &seen, now);
+                if self.asked_to_end && self.programs.is_empty() {
+                    return Some(End::Status(how.status));
+                }
+                if let Some(end) = self.carry_out(todo) {
+                    return Some(end);
+                }
+            } else if running.until.is_some_and(|until| now >= until) {
+                running.program.kill();
+                running.until = Some(now + TO_END);
+            }
+        }
+        let seen = Seen(&self.proxy, &self.programs);
+        let todo = self.course.turn(&seen, Instant::now());
+        self.carry_out(todo)
+    }
+
+    fn wait(&self) {
+        let mut on = vec![(self.signals.as_raw_fd(), true, false)];
+        self.proxy.waits_for(&mut on);
+        for running in self.programs.values() {
+            let words = &running.program.words;
+            // The end of the words is no news twice; the process says when it's over.
+            if !words.ended() {
+                on.push((words.as_raw_fd(), true, words.has_more_to_say()));
+            }
+            on.push((running.program.end_fd(), true, false));
+        }
+        let now = Instant::now();
+        let times = [
+            self.course.next_turn(),
+            self.proxy.paces().then(|| now + proxy::PACE),
+        ];
+        let ends = self.programs.values().filter_map(|running| running.until);
+        let next = times.into_iter().flatten().chain(ends).min();
+        process::wait(&on, next.map(|next| next.saturating_duration_since(now)));
+    }
+
+    fn carry_out(&mut self, todo: Vec<Do>) -> Option<End> {
+        let mut todo = VecDeque::from(todo);
+        while let Some(next) = todo.pop_front() {
+            match next {
+                Do::Start(start) => {
+                    todo.extend(match self.start(&start) {
+                        Ok(id) => self.course.started(id, Instant::now()),
+                        Err(error) => {
+                            log(format_args!("{}: {error}", start.program.display()));
+                            self.course.not_started(&error.to_string())
+                        }
+                    });
+                }
+                Do::Say(id, word) => self.say(id, &word, false),
+                Do::Pass(id, word) => self.say(id, &word, true),
+                Do::Kill(id) => {
+                    if let Some(running) = self.programs.get_mut(&id) {
+                        running.program.kill();
+                    }
+                }
+                Do::Hold => self.proxy.hold(),
+                Do::LetThrough => {
+                    if let Err(error) = self.proxy.let_through() {
+                        log(format_args!("{error}"));
+                    }
+                }
+                Do::Show(id) => {
+                    let client = self.programs.get(&id).and_then(|running| running.client);
+                    match client.map(|client| self.proxy.show(client)) {
+                        Some(Ok(shown)) => {
+                            let took = shown.took.as_micros() as u64;
+                            let word = json!({ "shown": { "same": shown.same, "us": took } });
+                            self.say(id, &word, false);
+                            self.remember();
+                        }
+                        Some(Err(error)) => {
+                            log(format_args!("{error}"));
+                            return self.reconnect();
+                        }
+                        // It ends just now, and is started again then.
+                        None => {}
+                    }
+                }
+                Do::End(status) => return Some(End::Status(status)),
+                Do::StepAside(start) => return Some(End::StepAside(start)),
+            }
+        }
+        None
+    }
+
+    fn start(&mut self, start: &Start) -> io::Result<Id> {
+        let (program, display) = Program::start(start, self.started == 0)?;
+        self.started += 1;
+        if let Ok(mut pids) = LAST_RESORT.pids.try_lock() {
+            pids.push(program.pid());
+        }
+        let client = self.proxy.add(display)?;
+        self.programs.insert(
+            self.started,
+            Running {
+                program,
+                client: Some(client),
+                until: None,
+            },
+        );
+        Ok(self.started)
+    }
+
+    fn say(&mut self, id: Id, word: &Value, with_left: bool) {
+        let fds = if with_left {
+            std::mem::take(&mut self.left)
+        } else {
+            Vec::new()
+        };
+        if let Some(running) = self.programs.get_mut(&id) {
+            if word.get("end").is_some() {
+                running.until = Some(Instant::now() + TO_END);
+            }
+            running.program.words.say(word, fds);
+        }
+    }
+
+    fn remember(&self) {
+        if let (Some(start), Ok(mut last)) = (self.course.again(), LAST_RESORT.start.try_lock()) {
+            *last = Some(start.clone());
+        }
+    }
+
+    /// The compositor is gone or has refused something: every window of this connection is
+    /// gone too. A new connection and a new window, if there is still someone to connect to.
+    fn reconnect(&mut self) -> Option<End> {
+        // They see the end of their connection and save what they owe.
+        for running in self.programs.values_mut() {
+            if let Some(client) = running.client.take() {
+                self.proxy.leave(client);
+            }
+        }
+        let begun = Instant::now();
+        let display = loop {
+            match connect() {
+                Ok(display) => break display,
+                Err(_) if begun.elapsed() < TO_RECONNECT && !self.asked_to_end => {
+                    thread::sleep(Duration::from_millis(100));
+                }
+                Err(error) => {
+                    log(format_args!("no display any more: {error}"));
+                    return Some(End::Status(1));
+                }
+            }
+        };
+        self.proxy = match Proxy::new(display) {
+            Ok(proxy) => proxy,
+            Err(_) => return Some(End::Status(1)),
+        };
+        // Nobody opens the same window before that is done.
+        self.finish();
+        let todo = self.course.lost(Instant::now());
+        self.carry_out(todo)
+    }
+
+    /// Waits until every program has ended, and kills those that take too long.
+    fn wait_for_all(&mut self) {
+        loop {
+            let now = Instant::now();
+            self.programs
+                .retain(|_, running| running.program.ended().is_none());
+            let Some(next) = self.programs.values().filter_map(|r| r.until).min() else {
+                return;
+            };
+            for running in self.programs.values_mut() {
+                if running.until.is_some_and(|until| now >= until) {
+                    running.program.kill();
+                    running.until = Some(now + TO_END);
+                }
+            }
+            let on: Vec<_> = self
+                .programs
+                .values()
+                .map(|running| (running.program.end_fd(), true, false))
+                .collect();
+            process::wait(&on, Some(next.saturating_duration_since(now)));
+        }
+    }
+
+    /// Nobody is left behind.
+    fn finish(&mut self) {
+        let until = Instant::now() + TO_END;
+        for running in self.programs.values_mut() {
+            running.until.get_or_insert(until);
+        }
+        self.wait_for_all();
+    }
+}
+
+/// What is known when the keeper itself fails.
+struct LastResort {
+    start: Mutex<Option<Start>>,
+    pids: Mutex<Vec<u32>>,
+}
+
+static LAST_RESORT: LastResort = LastResort {
+    start: Mutex::new(None),
+    pids: Mutex::new(Vec::new()),
+};
+
+/// A mistake in here must not cost anybody a window: the program goes on without a keeper.
+fn step_aside_on_panic(start: Start) {
+    thread_local!(static AGAIN: Cell<bool> = const { Cell::new(false) });
+    *LAST_RESORT.start.lock().expect("nobody else is here yet") = Some(start);
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        report(panic);
+        if AGAIN.replace(true) {
+            return;
+        }
+        if let Ok(mut pids) = LAST_RESORT.pids.try_lock() {
+            pids.drain(..).for_each(process::end_now);
+        }
+        if let Ok(start) = LAST_RESORT.start.try_lock()
+            && let Some(start) = start.as_ref()
+        {
+            let error = process::become_program(start);
+            log(format_args!("the program can't be started: {error}"));
+        }
+    }));
+}
