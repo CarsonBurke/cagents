@@ -77,6 +77,7 @@ pub(super) fn search(
 ) -> Result<String, ProtocolError> {
     let request = file_search::Request::decode(request).map_err(refused)?;
     admit(host, client_id, request.root())?;
+    parting::owes_nothing();
     let _slot = SearchSlot::take().ok_or_else(|| {
         refused("This computer is already searching as much as it can. Try again shortly.".into())
     })?;
@@ -95,6 +96,7 @@ pub(super) fn watch(
     for Watched { target, .. } in &request.targets {
         admit(host, client_id, target.path())?;
     }
+    parting::owes_nothing();
     let observed = abandonment::while_connected(stream, |cancel| {
         wait(
             host,

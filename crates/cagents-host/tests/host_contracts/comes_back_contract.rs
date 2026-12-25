@@ -1,11 +1,13 @@
-#![cfg(target_os = "linux")]
 //! A daemon that ends unasked comes back by itself, on the socket it had. One
 //! that was told to stop stays away.
 
 use crate::{host_fixture::PrivateHostFixture, private_cli_capture::DEFAULT_CLI_ENVIRONMENT};
 use cagents::{
     control::{ControlClient, connect_control_socket},
-    daemon::{HostLease, peer_credentials, supervision::SUPERVISOR_ENV},
+    daemon::{
+        HostLease, RuntimePaths, for_good::kill_for_good, peer_credentials,
+        supervision::SUPERVISOR_ENV,
+    },
     pinned_process::PinnedProcess,
 };
 use std::{
@@ -18,16 +20,88 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SOON: Duration = Duration::from_secs(30);
+pub(crate) const SOON: Duration = Duration::from_secs(30);
+const SUPERVISOR: &str = "cagents-keeper";
+
+/// What the system knows about running processes.
+#[cfg(target_os = "linux")]
+mod processes {
+    use std::{fs, path::Path};
+
+    /// The number and name of each process that was started with `variable`.
+    pub(super) fn with_variable(variable: &str) -> Vec<(u32, String)> {
+        fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| {
+                let pid = entry.file_name().to_str()?.parse().ok()?;
+                let environment = fs::read(entry.path().join("environ")).ok()?;
+                environment
+                    .split(|byte| *byte == 0)
+                    .any(|own| own == variable.as_bytes())
+                    .then_some(())?;
+                let name = fs::read_to_string(entry.path().join("comm")).ok()?;
+                Some((pid, name.trim().to_owned()))
+            })
+            .collect()
+    }
+
+    /// Whether process `pid` has `file` open.
+    pub(super) fn holds(pid: u32, file: &Path) -> bool {
+        fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|held| {
+            held.flatten()
+                .any(|held| fs::read_link(held.path()).is_ok_and(|held| held == file))
+        })
+    }
+}
+
+/// Darwin tells the same through its own tools. It doesn't name a process, so
+/// what it was started as is its name.
+#[cfg(target_os = "macos")]
+mod processes {
+    use std::{path::Path, process::Command};
+
+    fn output(program: &str, arguments: &[&str]) -> String {
+        let output = Command::new(program).args(arguments).output().unwrap();
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    pub(super) fn with_variable(variable: &str) -> Vec<(u32, String)> {
+        output("/bin/ps", &["-axwwE", "-o", "pid=,command="])
+            .lines()
+            .filter_map(|line| {
+                let mut words = line.split_whitespace();
+                let pid = words.next()?.parse().ok()?;
+                let name = words.next()?;
+                words
+                    .any(|word| word == variable)
+                    .then(|| (pid, name.to_owned()))
+            })
+            .collect()
+    }
+
+    pub(super) fn holds(pid: u32, file: &Path) -> bool {
+        let Ok(file) = file.canonicalize() else {
+            return false;
+        };
+        output("/usr/sbin/lsof", &["-a", "-p", &pid.to_string(), "-Fn"])
+            .lines()
+            .any(|line| line.strip_prefix('n').map(Path::new) == Some(&*file))
+    }
+}
 
 /// A daemon with its supervisor, and whatever takes the place of either.
-struct Service {
-    fixture: PrivateHostFixture,
-    first: Child,
+pub(crate) struct Service {
+    pub fixture: PrivateHostFixture,
+    pub first: Child,
 }
 
 impl Service {
-    fn start() -> Self {
+    pub fn start() -> Self {
+        Self::start_with(|_| {})
+    }
+
+    pub fn start_with(configure: impl FnOnce(&mut Command)) -> Self {
         let fixture = PrivateHostFixture::new_unstarted(crate::host_fixture::Options {
             daemon_environment: DEFAULT_CLI_ENVIRONMENT,
             cli_environment: DEFAULT_CLI_ENVIRONMENT,
@@ -35,7 +109,9 @@ impl Service {
             command_timeout: SOON,
             close_timeout: SOON,
         });
-        let first = Self::daemon(&fixture).spawn().unwrap();
+        let mut daemon = Self::daemon(&fixture);
+        configure(&mut daemon);
+        let first = daemon.spawn().unwrap();
         let service = Self { fixture, first };
         service.served_by_another_than(0);
         service.supervisor();
@@ -57,12 +133,12 @@ impl Service {
         command
     }
 
-    fn socket(&self) -> PathBuf {
+    pub fn socket(&self) -> PathBuf {
         self.fixture.socket_path()
     }
 
     /// The daemon that answers at the socket, once it isn't `earlier`.
-    fn served_by_another_than(&self, earlier: u32) -> u32 {
+    pub fn served_by_another_than(&self, earlier: u32) -> u32 {
         let deadline = Instant::now() + SOON;
         loop {
             if ControlClient::connect(&self.socket()).is_ok()
@@ -82,39 +158,20 @@ impl Service {
     }
 
     /// Every process of this service, by its environment.
-    fn processes(&self) -> Vec<(u32, String)> {
+    pub fn processes(&self) -> Vec<(u32, String)> {
         let home = format!("HOME={}", self.fixture.root.path().join("home").display());
-        fs::read_dir("/proc")
-            .unwrap()
-            .flatten()
-            .filter_map(|entry| {
-                let pid = entry.file_name().to_str()?.parse().ok()?;
-                let environment = fs::read(entry.path().join("environ")).ok()?;
-                environment
-                    .split(|byte| *byte == 0)
-                    .any(|variable| variable == home.as_bytes())
-                    .then_some(())?;
-                let name = fs::read_to_string(entry.path().join("comm")).ok()?;
-                Some((pid, name.trim().to_owned()))
-            })
-            .collect()
+        processes::with_variable(&home)
     }
 
     /// The supervisor, once it holds what the next daemon needs.
-    fn supervisor(&self) -> u32 {
+    pub fn supervisor(&self) -> u32 {
         let lease = self.socket().with_file_name("cagentsd.lock");
-        let holds_lease = |pid: u32| {
-            fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|held| {
-                held.flatten()
-                    .any(|held| fs::read_link(held.path()).is_ok_and(|held| held == lease))
-            })
-        };
         let deadline = Instant::now() + SOON;
         loop {
             if let Some((pid, _)) = self
                 .processes()
                 .into_iter()
-                .find(|(pid, name)| name == "cagents-keeper" && holds_lease(*pid))
+                .find(|(pid, name)| name == SUPERVISOR && processes::holds(*pid, &lease))
             {
                 return pid;
             }
@@ -130,11 +187,31 @@ impl Service {
         record["pid"].as_u64()?.try_into().ok()
     }
 
-    fn log(&self) -> String {
+    /// Ends `daemon` as an update does that doesn't ask it.
+    fn kill_for_good(&mut self, daemon: u32) {
+        let socket = self.socket();
+        let paths = RuntimePaths {
+            lock: socket.with_file_name("cagentsd.lock"),
+            directory: socket.parent().unwrap().to_owned(),
+            socket,
+        };
+        let daemon = PinnedProcess::open(daemon).unwrap();
+        assert!(kill_for_good(&paths, &daemon, SOON).unwrap());
+        self.wait_until_none_is_left();
+        assert!(!HostLease::is_held_at(&paths.socket).unwrap());
+    }
+
+    pub fn log(&self) -> String {
         fs::read_to_string(self.fixture.root.path().join("daemon.log")).unwrap_or_default()
     }
 
-    fn assert_stays_away(&mut self) {
+    pub fn assert_stays_away(&mut self) {
+        self.wait_until_none_is_left();
+        assert!(!self.socket().exists());
+        assert!(!HostLease::is_held_at(&self.socket()).unwrap());
+    }
+
+    fn wait_until_none_is_left(&mut self) {
         let deadline = Instant::now() + SOON;
         loop {
             // The first daemon is this process's child, which has to reap it.
@@ -150,8 +227,6 @@ impl Service {
             );
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(!self.socket().exists());
-        assert!(!HostLease::is_held_at(&self.socket()).unwrap());
     }
 }
 
@@ -172,13 +247,13 @@ impl Drop for Service {
 }
 
 /// Signals a process of this test's own service.
-fn send(pid: u32, signal: libc::c_int) {
+pub(crate) fn send(pid: u32, signal: libc::c_int) {
     // SAFETY: kill takes scalar arguments, and the caller found the process by
     // this fixture's private home.
     unsafe { libc::kill(pid as libc::pid_t, signal) };
 }
 
-fn kill_and_see_it_gone(pid: u32) {
+pub(crate) fn kill_and_see_it_gone(pid: u32) {
     let process = PinnedProcess::open_unreaped(pid).unwrap();
     send(pid, libc::SIGKILL);
     assert!(
@@ -191,7 +266,7 @@ fn kill_and_see_it_gone(pid: u32) {
     );
 }
 
-fn identity(path: &Path) -> (u64, u64) {
+pub(crate) fn identity(path: &Path) -> (u64, u64) {
     let metadata = fs::symlink_metadata(path).unwrap();
     (metadata.dev(), metadata.ino())
 }
@@ -272,13 +347,37 @@ fn a_daemon_that_is_killed_right_after_it_was_asked_to_stop_stays_away() {
     let _ = connection.read(&mut [0]);
     kill_and_see_it_gone(first);
 
+    // The kill can leave the socket's file behind, but nobody is there.
     let deadline = Instant::now() + SOON;
-    while HostLease::is_held_at(&service.socket()).unwrap() {
-        assert!(Instant::now() < deadline, "{}", service.log());
+    loop {
+        let _ = service.first.try_wait();
+        let left = service.processes();
+        if left.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "still there: {left:?}: {}",
+            service.log()
+        );
         thread::sleep(Duration::from_millis(10));
     }
-    let _ = service.first.wait();
-    assert_eq!(service.processes(), []);
+    assert!(!HostLease::is_held_at(&service.socket()).unwrap());
+}
+
+#[test]
+fn an_update_can_end_a_daemon_that_would_come_back() {
+    let mut service = Service::start();
+    service.kill_for_good(service.first.id());
+
+    // Its place is free. The next one ends the same way once its supervisor
+    // has started it, instead of the other way round.
+    service.first = Service::daemon(&service.fixture).spawn().unwrap();
+    let next = service.served_by_another_than(0);
+    service.supervisor();
+    kill_and_see_it_gone(next);
+    let again = service.served_by_another_than(next);
+    service.kill_for_good(again);
 }
 
 #[test]
