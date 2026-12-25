@@ -9,6 +9,7 @@ mod ignored_worktree_files;
 #[cfg(any(test, feature = "test-support"))]
 #[path = "../tests/support/isolated_git.rs"]
 mod isolated_git;
+pub mod kept_discards;
 mod managed_worktrees;
 mod missing_worktree;
 pub use ignored_worktree_files::{default_disposable_ignored_directories, ignored_beyond};
@@ -19,7 +20,7 @@ pub use isolated_git::IsolatedGitChild;
 #[doc(hidden)]
 pub use managed_worktrees::{isolated_git_test, retained_managed_fixture_directory};
 pub use missing_worktree::{
-    MissingWorktree, RecordedWork, commits_beside, left_of, may_be_disconnected,
+    MissingWorktree, RecordedWork, left_of, may_be_disconnected, will_go_too,
 };
 mod operation_store;
 mod parse;
@@ -3001,7 +3002,9 @@ fn argv_summary(command: &CommandSpec) -> String {
 /// `git diff`: a refresh loop that spins Git processes for as long as the
 /// window is open.
 /// The comparison itself is unaffected, because a diff reads content rather
-/// than trusting the stat cache.
+/// than trusting the stat cache. Only `--name-only`, `--name-status` and
+/// `--raw` don't: against the working tree they also name files that were
+/// written again with the same content.
 ///
 /// [`git_read`] says what the rest is for.
 #[doc(hidden)]

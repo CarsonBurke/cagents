@@ -1022,7 +1022,7 @@ fn a_plan_says_what_speaks_for_the_branch() {
     );
     let judgement = Judgement {
         stash: Some("it has changes stashed on its branch".into()),
-        discarded: Some("2 discarded files kept for Undo are lost with it".into()),
+        discarded: Some("it keeps 2 discarded files for Undo, which would be lost with it".into()),
         elsewhere: Some("it landed in origin/part-1, not in the default branch".into()),
         base_of: Some(13),
         unread: Some("its pull requests haven't been read".into()),
@@ -1035,7 +1035,7 @@ fn a_plan_says_what_speaks_for_the_branch() {
             "It landed in origin/part-1, not in the default branch.",
             "Open pull request #13 merges into its branch.",
             "Its pull requests haven't been read.",
-            "2 discarded files kept for Undo are lost with it.",
+            "It keeps 2 discarded files for Undo, which would be lost with it.",
         ]
     );
     assert_eq!(said(&plan, None), [UNJUDGED]);
@@ -1052,7 +1052,7 @@ fn a_plan_says_what_speaks_for_the_branch() {
 fn a_removal_repeats_what_spoke_for_the_branch() {
     let judgement = Judgement {
         stash: Some("it has changes stashed on its branch".into()),
-        discarded: Some("1 discarded file kept for Undo is lost with it".into()),
+        discarded: Some("it keeps 1 discarded file for Undo, which would be lost with it".into()),
         unread: Some("its pull requests haven't been read".into()),
         ..Judgement::default()
     };
@@ -1068,7 +1068,7 @@ fn a_removal_repeats_what_spoke_for_the_branch() {
         human.lines().skip(1).map(str::to_owned).collect::<Vec<_>>()
     };
     const STASHED: &str = "It has changes stashed on its branch.";
-    const UNDO: &str = "1 discarded file kept for Undo is lost with it.";
+    const UNDO: &str = "It keeps 1 discarded file for Undo, which would be lost with it.";
     const DELETED: &str = "Deleted branch fix/login";
     assert_eq!(said(None, Some(&judgement)), [STASHED, UNDO]);
     assert_eq!(

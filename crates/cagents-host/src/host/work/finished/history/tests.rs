@@ -180,6 +180,58 @@ fn a_file_nobody_knows_in_its_git_directory_keeps_the_worktree() {
     fixture.stays("MERGE_MSG in Git's directory for it");
 }
 
+/// Its folder stays once the discards in it are settled, and would otherwise
+/// keep the worktree for good.
+#[test]
+fn only_a_discard_folder_without_use_keeps_no_worktree() {
+    use std::time::{Duration, SystemTime};
+    let fixture = Fixture::new();
+    let store = discards::leave(&fixture.private, &fixture.worktree, "one");
+    let batch = store.join("discard-one");
+    fixture.stays("it keeps 1 discarded file for Undo");
+    let dismissed = batch.join("dismissed");
+    fs::write(&dismissed, "").unwrap();
+    assert_eq!(fixture.held(), Ok(()));
+    fs::remove_file(&dismissed).unwrap();
+    fixture.stays("it keeps 1 discarded file for Undo");
+
+    let expire = || {
+        let ago = SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60);
+        let folder = fs::File::open(&batch).unwrap();
+        folder.set_modified(ago).unwrap();
+    };
+    expire();
+    assert_eq!(fixture.held(), Ok(()));
+
+    let name = store.file_name().unwrap().to_str().unwrap();
+    let unknown = format!("{name} in Git's directory for it");
+    // An undo set it aside, and may have the only copy.
+    fs::write(batch.join("replaced-0"), "newer").unwrap();
+    expire();
+    fixture.stays(&unknown);
+    fs::remove_file(batch.join("replaced-0")).unwrap();
+    let paths = batch.join("original-paths");
+    let whole = fs::read(&paths).unwrap();
+    fs::write(&paths, "cut").unwrap();
+    fixture.stays("can't be read");
+    // Of a checkout that was elsewhere.
+    fs::write(&paths, "cagents-discard-v1 0 0\0/elsewhere\0draft\0").unwrap();
+    fixture.stays(&unknown);
+    fs::write(&paths, whole).unwrap();
+    expire();
+    assert_eq!(fixture.held(), Ok(()));
+
+    fs::remove_dir_all(&batch).unwrap();
+    assert!(store.join("lock").exists());
+    assert_eq!(fixture.held(), Ok(()));
+    fs::write(store.join("notes.md"), "").unwrap();
+    fixture.stays(&unknown);
+    fs::remove_file(store.join("notes.md")).unwrap();
+    // Another user's.
+    fs::rename(&store, fixture.private.join(".cagents-discard-4000000000")).unwrap();
+    fixture.stays(".cagents-discard-4000000000 in Git's directory for it");
+}
+
 #[test]
 fn a_split_index_and_a_file_monitor_keep_no_worktree_but_what_looks_like_them_does() {
     let fixture = Fixture::new();

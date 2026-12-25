@@ -8,7 +8,10 @@
 
 use cagents::{
     fs_safety::{self, FileRevision, Root},
-    repository::{RepoPath, SavedDiscard},
+    repository::{
+        RepoPath, SavedDiscard,
+        kept_discards::{BATCH, DISMISSED, LEFT, MANIFEST, PENDING, STORE},
+    },
 };
 use std::{
     collections::{BTreeSet, HashMap},
@@ -26,15 +29,12 @@ const MAX_FILES: usize = 32_768;
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_MANIFEST: u64 = 8 * 1024 * 1024;
 const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-const MANIFEST: &str = "original-paths";
-const PENDING: &str = "pending";
 /// Begins a [`FolderStamp`] that says when the folder was made, and one that
 /// doesn't.
 const STAMP_WITH_BIRTH: &str = "cagents-discard-v2";
 const STAMP: &str = "cagents-discard-v1";
-const LEFT: &str = "left-by-git";
-/// Marks a batch whose undo the person no longer wants offered.
-const DISMISSED: &str = "dismissed";
+/// What a store holds besides batches, for whoever has it open.
+const LOCK: &str = "lock";
 /// Prefixes a checkout of what Git is about to write, only ever read back.
 const EXPORT: &str = "export-";
 /// Prefixes the file an undo took away from a slot's path to make room.
@@ -68,9 +68,9 @@ impl Store {
         Ok(stores)
     }
 
-    fn name() -> String {
+    pub(super) fn name() -> String {
         // SAFETY: geteuid has no arguments or memory preconditions.
-        format!(".cagents-discard-{}", unsafe { libc::geteuid() })
+        format!("{STORE}{}", unsafe { libc::geteuid() })
     }
 
     /// The store inside the checkout's own Git directory, for a checkout with
@@ -117,7 +117,7 @@ impl Store {
         }
         fs_safety::verify_recovery_directory_private(&directory, &directory.metadata()?)?;
         fs_safety::DirectoryNamespace::acquire(&directory)?;
-        let lock = fs_safety::open_or_create_within(&directory, OsStr::new("lock"), 0o600)
+        let lock = fs_safety::open_or_create_within(&directory, OsStr::new(LOCK), 0o600)
             .map_err(io::Error::other)?;
         // Listing opens every store up the ancestor chain, and an ancestor's
         // store (in a shared folder such as /tmp) can be held by another
@@ -219,7 +219,7 @@ impl Store {
         // The temporary directory owns setup cleanup until the receipt is durable.
         // Once a source can move, only expiry or restore may retire its record.
         let staging = tempfile::Builder::new()
-            .prefix("discard-")
+            .prefix(BATCH)
             .rand_bytes(16)
             .tempdir_in(self.directory.path())?;
         let directory = Root::open_local(staging.path())?;
@@ -254,6 +254,14 @@ impl Store {
             }
         }
         Ok(listed)
+    }
+
+    /// [`Self::list`], or an error if one of them can't be read.
+    pub(super) fn list_all(&self, checkout: &Root) -> io::Result<Vec<Listed>> {
+        self.batches()?
+            .iter()
+            .filter_map(|id| self.look_at(id, checkout).transpose())
+            .collect()
     }
 
     fn look_at(&self, id: &OsStr, checkout: &Root) -> io::Result<Option<Listed>> {
@@ -298,6 +306,46 @@ impl Store {
             .map_err(io::Error::other)?;
         // The date says when the batch expires and which one goes first.
         File::open(batch.path())?.set_modified(changed)?;
+        Ok(true)
+    }
+
+    /// Whether everything in it is from discards that Undo has settled, that the
+    /// person dismissed or that expired. What this doesn't know, such as another checkout's discard or a
+    /// newer file that an undo set aside, isn't.
+    pub(super) fn is_spent(&self, checkout: &Root) -> io::Result<bool> {
+        for name in
+            fs_safety::directory_entries_beneath(&self.directory, Path::new(""), MAX_BATCHES + 32)
+                .map_err(io::Error::other)?
+        {
+            if name == LOCK {
+                continue;
+            }
+            if !is_batch_id(&name) {
+                return Ok(false);
+            }
+            let batch = self.batch(&name)?;
+            let Some(Retained { here: true, paths }) = Retained::read(&batch, checkout)? else {
+                return Ok(false);
+            };
+            let entries =
+                fs_safety::directory_entries_beneath(&batch, Path::new(""), MAX_FILES + RECORDS)
+                    .map_err(io::Error::other)?;
+            let dismissed = entries.iter().any(|name| name == DISMISSED);
+            if !paths.is_empty() && !dismissed && !expired(batch.metadata()?.modified()?) {
+                return Ok(false);
+            }
+            let known = |name: &OsString| {
+                [MANIFEST, PENDING, LEFT, DISMISSED]
+                    .iter()
+                    .any(|record| name == record)
+                    || paths
+                        .iter()
+                        .any(|(slot, _)| name == slot || *name == absence(slot))
+            };
+            if !entries.iter().all(known) {
+                return Ok(false);
+            }
+        }
         Ok(true)
     }
 
@@ -1240,7 +1288,7 @@ fn identity(metadata: &Metadata) -> (u64, u64) {
 
 fn is_batch_id(name: &OsStr) -> bool {
     name.as_bytes()
-        .strip_prefix(b"discard-")
+        .strip_prefix(BATCH.as_bytes())
         .is_some_and(|suffix| !suffix.is_empty() && suffix.iter().all(u8::is_ascii_alphanumeric))
 }
 

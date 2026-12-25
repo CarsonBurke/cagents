@@ -6,6 +6,7 @@ mod analysis;
 mod branch;
 mod clearing;
 pub(in crate::host) mod deletion;
+pub(in crate::host) mod discards;
 mod generated;
 mod judgement;
 mod landing;
@@ -99,11 +100,12 @@ impl Handle {
         fetch: bool,
     ) -> Result<(RemovalPlan, Judgement), String> {
         let plan = self.removal_plan(host, scope, name, fetch)?;
-        let judgement = judgement::judge(
+        let mut judgement = judgement::judge(
             &self.forge_snapshot(&plan.project),
             &plan.inspection,
             &self.0.cancellation,
         );
+        judgement.discarded = discards::ensure_none(&plan.inspection.path).err();
         Ok((plan, judgement))
     }
 
@@ -188,6 +190,16 @@ impl Handle {
                         return Err(WRITTEN_MEANWHILE.into());
                     }
                     checked = Ok(found);
+                    if removal.keep != Keep::Discard {
+                        discards::ensure_none(&request.path).map_err(|reason| match care {
+                            Care::Accepted => format!(
+                                "Removal is refused: {reason}. To keep such files, put them back \
+                                 with Undo first. `--discard` removes the worktree without them \
+                                 and without anything unsaved in it."
+                            ),
+                            Care::Unattended { .. } => reason,
+                        })?;
+                    }
                     confirm_content(
                         request,
                         &removal.token,

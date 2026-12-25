@@ -124,7 +124,9 @@ fn remove_record(
                 crate::repository::ON_ANOTHER_DEVICE
             ));
         }
-        Content::Inspected(_) => return Err("Its folder is there again.".into()),
+        Content::Inspected(_) | Content::WithDiscards { .. } => {
+            return Err("Its folder is there again.".into());
+        }
     }
     if !review.sessions.is_empty() {
         return Err("Chats or terminals are still open in it. Close them, then try again.".into());
@@ -744,7 +746,9 @@ fn delete_reviewed(
         delete_branch,
     }));
     let branch = match &review.content {
-        Content::Inspected(inspection) => &inspection.branch,
+        Content::Inspected(inspection) | Content::WithDiscards { inspection, .. } => {
+            &inspection.branch
+        }
         Content::Missing { branch, .. } | Content::Disconnected { branch, .. } => branch,
     };
     let not_deleted = if branch.is_some() {
@@ -838,9 +842,9 @@ pub(super) fn landed_branch(review: &Review) -> Option<&str> {
 
 /// Whether `answer` has nothing for the person to read or choose before the
 /// worktree goes: no work that isn't on a branch, no ignored files that may be
-/// theirs, nothing stashed, no agent at work, no terminal, no refusal, and no
-/// branch that could go too. This names all that is fine, so whatever else a
-/// review may come to say has to be shown first.
+/// theirs, nothing stashed, no discard to undo, no agent at work, no terminal,
+/// no refusal, and no branch that could go too. This names all that is fine, so
+/// whatever else a review may come to say has to be shown first.
 pub(super) fn nothing_to_show(answer: &Answer) -> bool {
     let Answer::Reviewed(review) = answer else {
         return false;
@@ -939,7 +943,7 @@ pub(super) enum Telling {
 pub(super) fn consequences(review: &Review, telling: Telling) -> Consequences {
     let mut said = Consequences::default();
     let inspection = match &review.content {
-        Content::Inspected(inspection) => inspection,
+        Content::Inspected(inspection) | Content::WithDiscards { inspection, .. } => inspection,
         Content::Missing { branch, .. } | Content::Disconnected { branch, .. } => {
             said.kept.push(match branch {
                 Some(branch) => format!(
@@ -1069,8 +1073,9 @@ pub(super) fn consequences(review: &Review, telling: Telling) -> Consequences {
     if let Some(ignored) = notable_ignored(inspection, disposable(review)) {
         said.lost.push(ignored);
     }
-    said.lost
-        .extend(review.judgement.as_ref().and_then(Judgement::undo_lost));
+    if let Content::WithDiscards { discarded, .. } = &review.content {
+        said.lost.push(discarded.clone());
+    }
     said
 }
 
@@ -1151,9 +1156,9 @@ pub(super) fn group_consequences<'a>(
                 && review.unpushed.is_some_and(|commits| commits > 0),
         );
         ignored += usize::from(notable_ignored(inspection, disposable(review)).is_some());
+        discarded += usize::from(matches!(review.content, Content::WithDiscards { .. }));
         if let Some(judgement) = &review.judgement {
             stashed += usize::from(judgement.stash.is_some());
-            discarded += usize::from(judgement.discarded.is_some());
         }
     }
     let has = |n: usize, what: &str| {
@@ -1181,7 +1186,7 @@ pub(super) fn group_consequences<'a>(
     }
     if discarded > 0 {
         said.lost.push(format!(
-            "{} that can't be undone afterwards, named above.",
+            "{} that Undo can't put back afterwards, named above.",
             has(discarded, "discarded files")
         ));
     }

@@ -14,7 +14,7 @@
 //! The setting is read again before each deletion, so turning it off stops
 //! the next one.
 mod history;
-mod journal;
+pub(super) mod journal;
 
 use std::{
     collections::HashMap,

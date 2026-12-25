@@ -176,7 +176,8 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   [`cagents work restore`](#restore-what-a-removal-kept). Unsaved editor changes
   are lost, and so is what a snapshot can't hold, such as an ignored `.env` or a
   nested repository; the dialog names the first few and counts the rest. It leaves
-  out [unchanged copies](#removing-a-worktree) of the main checkout's files. A linked
+  out [unchanged copies](#removing-a-worktree) of the main checkout's files, and
+  says so if files you discarded there could no longer be put back. A linked
   device with an older cagents takes no snapshot, and keeps a worktree that has
   uncommitted changes or a checked-out commit on no branch. The branch stays unless
   **Delete the branch … too** is ticked. Deleting one worktree offers that when
@@ -737,8 +738,8 @@ moment while it creates, deletes or restores them, and says so instead.
 A new worktree can take the place of one whose folder is gone. Commits that only
 the old one still knew are saved in a snapshot first. If Git still keeps changes
 you staged there or a merge set aside, an unfinished merge or rebase, settings
-you gave that worktree alone, or a checked-out commit on no branch, nothing is
-made. The message has the commands that bring the old worktree back or let it
+you gave that worktree alone, files you discarded there, or a checked-out commit
+on no branch, nothing is made. The message has the commands that bring the old worktree back or let it
 go; or give the new one another name. Which folders a sparse checkout showed
 isn't kept; choose them again. Nor is anything made while the old worktree is
 locked, or may be on a disk that isn't connected: the folder that held it is
@@ -1264,11 +1265,6 @@ the branch or pull requests haven't been read. None of these stops the removal o
 worktree you name; [`--landed`](#remove-every-landed-worktree) keeps the worktree
 for the first two.
 
-Files you discarded in the app are usually kept for **Undo** in a folder above the
-worktree. Where none is suitable, they are in Git's directory for the worktree and
-are lost with it, and no snapshot holds them. The plan and the app's **Delete
-worktree…** then say how many there are, and `--landed` keeps the worktree.
-
 Ignored files, such as `node_modules` and `.env`, are always deleted with the
 worktree; the plan lists them. It leaves out unchanged copies: files that are
 exactly the same at the same place in the project's main checkout, such as a
@@ -1298,6 +1294,12 @@ If those commits can't be read, the worktree stays. `--discard` removes it
 without them and without anything unsaved in it, so commit what you want to keep
 on a branch first.
 
+Files you discarded in the app can be put back with **Undo** for 7 days. They are
+kept in a folder above the worktree or, where none is suitable, in Git's directory
+for it. From there they would go with the worktree, and no snapshot holds them, so
+the plan says how many there are, or that this can't be read, and the removal stops.
+`--discard` also removes the worktree without those.
+
 ```sh
 cagents work rm fix/login --dry-run          # the plan; removes nothing
 cagents work rm fix/login --yes              # remove when nothing would be lost
@@ -1317,8 +1319,9 @@ A cagents window that shows [another computer](devices.md) holds up removals on
 this one, both these and the daemon's own, only while it needs a file from here,
 such as an attachment that hasn't been sent, and until it has connected. If a
 removal is refused for that, the message names the computer: send or discard the
-attachment, or close that window, and run the command again. A window on a device
-whose cagents is too old to report its ID always holds them up.
+attachment, or close that window, and run the command again. If you closed the
+chat it was in, reopen the chat to find it. A window on a device whose cagents is
+too old to report its ID always holds them up.
 
 ### Remove every landed worktree
 
@@ -1347,7 +1350,7 @@ It never discards unsaved work. A worktree stays if:
   but you would no longer have the worktree to restore it in. A stash whose
   branch no worktree has checked out, or that names none, counts too if the
   worktree was once at the commit it was made at
-- discarded files kept for **Undo** would be lost with it
+- it keeps discarded files that **Undo** could still put back
 - it was worked in within the last 3 hours, since an agent may still be using
   it from another directory. Such an agent shows only through its last commit
   and its uncommitted files, not through what it reads
@@ -1380,8 +1383,8 @@ A worktree goes only if all of this holds:
   window was open then, it does until a window has shown that they finished
 - `cagents work rm --landed` would remove it: there are no uncommitted changes,
   untracked files or ignored files outside folders that tools recreate, other
-  than unchanged copies of the main checkout's files, and nothing was stashed on
-  its branch
+  than unchanged copies of the main checkout's files, nothing was stashed on its
+  branch, and **Undo** has no discarded files to put back that would go with it
 - something in each ignored folder named `build`, `coverage`, `dist` or `target`
   shows that a tool made it, such as `CACHEDIR.TAG`, compiled files, source maps
   or a coverage report, and no file directly in it is of a kind people write,
@@ -1419,7 +1422,8 @@ they differ from its own.
 
 Before a worktree goes, the daemon writes the time, its path, its branch and its
 last commit in `${XDG_STATE_HOME:-$HOME/.local/state}/cagents/deleted-worktrees.log`.
-If it can't write there, the worktree stays.
+If it can't write there, the worktree stays. A worktree that stays after all gets
+a line that says why, also when the daemon stopped halfway.
 
 Everything is checked again right before the deletion, and once more after the
 folder has been taken away: if anything was written in it meanwhile, the worktree

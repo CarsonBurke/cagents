@@ -9,6 +9,7 @@ use std::{collections::HashSet, io::ErrorKind, path::Path, time::SystemTime};
 
 use super::{Handle, SharedHost, branch, restore};
 use crate::{
+    host::work::finished::journal,
     process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
     project_location::{git_directories, worktree_identity},
     repository::RepositoryService,
@@ -82,9 +83,10 @@ fn parse(line: &str) -> Option<Record> {
 }
 
 /// Makes ordinary snapshots of the records of deletions that were cut short,
-/// so that none is told of once a person deletes the worktree. What they hold
-/// is kept. One that can't be made one stays as it is, and stops no other.
-fn settle(repository: &Path, cancellation: &CancellationToken) -> Result<(), String> {
+/// so that none is told of once a person deletes the worktree, and has the log
+/// say that those stayed. What they hold is
+/// kept. One that can't be made one stays as it is, and stops no other.
+fn settle(repository: &Path, log: &Path, cancellation: &CancellationToken) -> Result<(), String> {
     let update = |changes: String| {
         let command = branch::git_command(repository)
             .args(["update-ref", "--stdin"])
@@ -98,6 +100,12 @@ fn settle(repository: &Path, cancellation: &CancellationToken) -> Result<(), Str
         // In this order. Another daemon that is still at it holds the lock
         // from before it wrote the record until the worktree is gone or back.
         if !is_unlocked(&record.origin.path) || !record.was_cut_short() {
+            continue;
+        }
+        let origin = &record.origin;
+        if let Err(error) = journal::stayed(log, &origin.path, &origin.head) {
+            // It is tried again as long as the record is there.
+            tracing::warn!(path = %origin.path.display(), %error, "could not write that a finished worktree stays");
             continue;
         }
         let Record { name, oid, .. } = &record;
@@ -161,12 +169,13 @@ impl Handle {
         host: &SharedHost,
         cancellation: &CancellationToken,
     ) -> Result<(), String> {
+        let log = journal::path().map_err(|error| error.to_string())?;
         for project in self.resolve(host, &Scope::All)? {
             // One on a disk that isn't there says nothing each time.
             if !project.repository.exists() {
                 continue;
             }
-            if let Err(error) = settle(&project.repository, cancellation) {
+            if let Err(error) = settle(&project.repository, &log, cancellation) {
                 // Every look would say it again.
                 tracing::debug!(
                     project = %project.repository.display(),

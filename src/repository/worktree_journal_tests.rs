@@ -962,6 +962,80 @@ fn a_missing_worktree_locked_since_the_request_is_not_replaced() {
     assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
 }
 
+/// Stops the creation while it fetches, by a cancellation or a failure.
+struct StopAtFetch {
+    cancels: bool,
+}
+
+impl ProcessExecutor for StopAtFetch {
+    fn execute(
+        &self,
+        command: &CommandSpec,
+        token: &CancellationToken,
+    ) -> Result<ProcessOutput, ProcessFailure> {
+        if !command.arguments.iter().any(|argument| argument == "fetch") {
+            return SystemProcessExecutor.execute(command, token);
+        }
+        if self.cancels {
+            token.cancel();
+        }
+        SystemProcessExecutor.execute(&CommandSpec::new("false"), token)
+    }
+}
+
+/// By then the creation is in the journal, while Git's record is still the
+/// missing worktree's own.
+#[test]
+fn a_replacement_stopped_while_it_fetches_leaves_the_name_and_the_folder_free() {
+    // The missing worktree's own branch, and one that isn't there yet.
+    for (branch, cancels) in [
+        ("foo", true),
+        ("foo", false),
+        ("topic", true),
+        ("topic", false),
+    ] {
+        let mut fixture = Fixture::new();
+        let (destination, admin) = missing_worktree(&mut fixture, |_, _| {});
+        let remote = fixture.directory.path().join("remote.git");
+        let remote = remote.to_str().unwrap();
+        fixture.git(&["clone", "--bare", ".", remote]);
+        fixture.git(&["--git-dir", remote, "branch", "topic", "main"]);
+        fixture.git(&["remote", "add", "origin", remote]);
+        fixture.resolve(input_at(
+            &fixture,
+            &format!("origin/{branch}"),
+            &destination,
+        ));
+        assert!(fixture.request.replaces_missing);
+        assert_eq!(fixture.request.branch.as_str(), branch);
+
+        let service = RepositoryService::new("git", Arc::new(StopAtFetch { cancels }));
+        let cancellation = CancellationToken::new();
+        let (progress, _) = async_channel::bounded(8);
+        let report = service.create_worktree_journaled(
+            &fixture.store,
+            &fixture.request,
+            7,
+            &cancellation,
+            &progress,
+        );
+        assert_eq!(
+            report.state,
+            WorktreeOperationState::NotCreated,
+            "{report:?}"
+        );
+        assert_eq!(cancellation.is_cancelled(), cancels);
+        let journal = fixture.journal(fixture.request.operation_id);
+        assert!(journal.effects_started && journal.base_oid.is_none());
+        assert!(admin.exists() && !destination.exists());
+
+        fixture.request.operation_id = OperationId::new();
+        let report = fixture.run(&CancellationToken::new());
+        assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+        assert!(destination.join("tracked.txt").is_file());
+    }
+}
+
 /// The project can ask Git to leave a submodule out of what it compares.
 #[test]
 fn a_creation_replaces_no_missing_worktree_with_a_staged_submodule_commit() {
@@ -1532,6 +1606,45 @@ fn changes_a_merge_set_aside_in_a_missing_worktree_can_go_to_the_stash() {
     assert_eq!(fixture.git(&["show", "stash@{0}:tracked.txt"]), "only here");
     fixture.resolve(input_at(&fixture, "foo", &destination));
     assert!(fixture.request.replaces_missing);
+}
+
+/// Undo would have found them in Git's directory for the worktree, which goes.
+#[test]
+fn files_discarded_in_a_missing_worktree_are_named_before_they_go() {
+    let mut fixture = Fixture::new();
+    let (destination, admin) = missing_worktree(&mut fixture, |_, _| {});
+    let store = admin.join(".cagents-discard-1000");
+    let batch = store.join("discard-0123abcd");
+    fs::create_dir_all(&batch).unwrap();
+    // As one that was stopped before it took anything leaves it.
+    fs::write(store.join("lock"), "").unwrap();
+    fs::write(batch.join("original-paths"), "").unwrap();
+    fs::write(batch.join("pending"), "").unwrap();
+    let work = || {
+        fixture
+            .service
+            .recorded_work(&admin, &CancellationToken::new())
+            .unwrap()
+    };
+    assert_eq!(work(), None);
+    fs::write(batch.join("0"), "unsaved").unwrap();
+    assert_eq!(work(), Some(RecordedWork::Discarded(store.clone())));
+
+    let named = store.to_str().unwrap();
+    let refusal = fixture.refusal("foo", &destination);
+    assert!(
+        refusal.contains("still keeps discarded files kept for Undo"),
+        "{refusal}"
+    );
+    assert!(refusal.contains(named), "{refusal}");
+    // Nor do they go unnamed with other work.
+    let git_dir = format!("--git-dir={}", admin.display());
+    fixture.git(&[git_dir.as_str(), "read-tree", "--empty"]);
+    let refusal = fixture.refusal("foo", &destination);
+    assert!(refusal.contains("still keeps staged changes"), "{refusal}");
+    assert!(refusal.contains("would go too"), "{refusal}");
+    assert!(refusal.contains(named), "{refusal}");
+    assert_eq!(fs::read_to_string(batch.join("0")).unwrap(), "unsaved");
 }
 
 #[test]

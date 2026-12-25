@@ -483,8 +483,8 @@ sync_checkout() {
             git -C "$checkout" checkout --quiet --detach --force "$commit"
             git -C "$checkout" clean -fdq
         else
-            git -C "$repository" worktree prune
-            git -C "$repository" worktree add --quiet --detach "$checkout" "$commit"
+            # Forced, in case it was deleted without telling Git.
+            git -C "$repository" worktree add --quiet --force --detach "$checkout" "$commit"
         fi
         # Its Zig pin applies only once mise trusts it; the files are this commit.
         if [ -e "$checkout/mise.toml" ] && command -v mise >/dev/null 2>&1; then
@@ -908,9 +908,14 @@ cmd_clean() {
         fi
         for role in before after tool; do
             checkout=$repository/.worktrees/cev-$name-$role
-            [ ! -e "$checkout" ] || git -C "$repository" worktree remove --force "$checkout"
+            if [ -e "$checkout" ]; then
+                git -C "$repository" worktree remove --force "$checkout"
+            else
+                # Only the record of this one. "worktree prune" drops those of
+                # all missing worktrees, and with them what was staged there.
+                git -C "$repository" worktree remove --force "$checkout" 2>/dev/null || :
+            fi
         done
-        git -C "$repository" worktree prune
         git -C "$repository" for-each-ref --format="%(refname)" "refs/native-evidence/$name/" |
             while IFS= read -r ref; do git -C "$repository" update-ref -d "$ref"; done
         rm -rf -- "$task"

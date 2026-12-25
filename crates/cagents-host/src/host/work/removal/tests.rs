@@ -100,13 +100,18 @@ impl Fixture {
     #[cfg(target_os = "linux")]
     fn refresh(&self) {
         let handle = self.service.handle();
+        // Under another ordinal the next board would take it for a project
+        // closed since, and forget all that is known of it.
+        let ordinal = handle.resolve(&self.host, &Scope::All).unwrap()[0].ordinal;
         let sequence = {
             let mut shared = handle.shared();
-            let tracked = shared.track(&self.repository, "repo", 0, None);
+            let tracked = shared.track(&self.repository, "repo", ordinal, None);
             tracked
                 .pending
                 .get_or_insert_with(Default::default)
                 .merge(super::super::full_change());
+            // The watcher may not have told of the test's last change yet.
+            tracked.full = true;
             tracked.urgent = true;
             tracked.scans_started + 1
         };
@@ -362,6 +367,18 @@ fn a_clearing_plan_leaves_what_a_person_might_miss() {
     fixture.refresh();
     assert_eq!(stays("landed"), None);
 
+    let admin = fixture.repository.join(".git/worktrees/landed");
+    let store = discards::leave(&admin, &landed, "one");
+    assert_eq!(
+        stays("landed").as_deref(),
+        Some("it keeps 1 discarded file for Undo, which would be lost with it")
+    );
+    std::fs::write(store.join("discard-one/original-paths"), "cut").unwrap();
+    let unread = stays("landed").unwrap();
+    assert!(unread.contains("can't be read"), "{unread}");
+    std::fs::remove_dir_all(store).unwrap();
+    assert_eq!(stays("landed"), None);
+
     let mut resident = Command::new("sleep")
         .arg("30")
         .current_dir(&landed)
@@ -415,38 +432,12 @@ fn one_judgement_covers_a_plan_and_a_clearing() {
     assert_eq!(judgement.stash, stays());
     git(&landed, &["stash", "drop", "-q"]);
 
-    // As a discard leaves it where nothing above the checkout can keep it.
-    {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-        // SAFETY: geteuid has no preconditions.
-        let user = unsafe { libc::geteuid() };
-        let admin = repository.join(".git/worktrees/landed");
-        let store = admin.join(format!(".cagents-discard-{user}"));
-        let batch = store.join("discard-0123abcd");
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&batch)
-            .unwrap();
-        let checkout = landed.metadata().unwrap();
-        let paths = format!(
-            "cagents-discard-v1 {} {}\0{}\0draft\0",
-            checkout.dev(),
-            checkout.ino(),
-            landed.display()
-        );
-        std::fs::write(batch.join("original-paths"), paths).unwrap();
-        std::fs::write(batch.join("pending"), "").unwrap();
-        std::fs::write(batch.join("0"), "unsaved").unwrap();
-        let (_, judgement) = judged();
-        assert_eq!(
-            judgement.discarded.as_deref(),
-            Some("1 discarded file kept for Undo is lost with it")
-        );
-        assert_eq!(judgement.discarded, stays());
-        assert_eq!(judgement.reasons(), Vec::<String>::new());
-        std::fs::remove_dir_all(&store).unwrap();
-    }
+    let store = discards::leave(&repository.join(".git/worktrees/landed"), &landed, "one");
+    let (_, judgement) = judged();
+    assert!(judgement.discarded.is_some());
+    assert_eq!(judgement.discarded, stays());
+    assert_eq!(judgement.reasons(), Vec::<String>::new());
+    std::fs::remove_dir_all(store).unwrap();
 
     // It merged into part-1, which main doesn't have yet, and another pull
     // request merges into it.
@@ -832,6 +823,15 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
     assert!(matches!(error, Stays::Lasting(_)));
     git(&fixture.repository, &["branch", "idea", &idea]);
 
+    // Nor does anything go that Undo could still put back.
+    let admin = fixture.repository.join(".git/worktrees/landed");
+    let store = discards::leave(&admin, &landed, "one");
+    let error = stays(3, "it keeps 1 discarded file for Undo");
+    assert!(matches!(error, Stays::Lasting(_)));
+    std::fs::write(store.join("discard-one/original-paths"), "cut").unwrap();
+    stays(3, "can't be read");
+    std::fs::remove_dir_all(store).unwrap();
+
     let saved = || {
         let refs = ["for-each-ref", SNAPSHOT_REFS, FINISHED_REFS];
         git(&fixture.repository, &refs)
@@ -979,7 +979,47 @@ fn a_write_in_an_ignored_folder_after_the_check_stops_it() {
     let refusal = remove(&|| std::fs::write(&output, "two\n").unwrap()).unwrap_err();
     assert_eq!(refusal, WRITTEN_MEANWHILE);
     assert_eq!(std::fs::read_to_string(&output).unwrap(), "two\n");
+    // Nor does a discard made since go with it.
+    let admin = fixture.repository.join(".git/worktrees/landed");
+    let refusal = remove(&|| drop(discards::leave(&admin, &landed, "late"))).unwrap_err();
+    assert!(refusal.contains("1 discarded file for Undo"), "{refusal}");
+    assert!(landed.exists());
+    std::fs::remove_dir_all(discards::leave(&admin, &landed, "late")).unwrap();
     remove(&|| ()).unwrap();
+    assert!(!landed.exists());
+}
+
+/// The plan has no place for them, so the refusal names them and the way out.
+#[cfg(target_os = "linux")] // Success requires the live checkout-process census.
+#[test]
+fn discarded_files_undo_can_put_back_go_only_with_a_discard() {
+    let Some(root) = isolated("discarded_files_undo_can_put_back_go_only_with_a_discard") else {
+        return;
+    };
+    let fixture = Fixture::new(&root);
+    let landed = fixture.repository.join(".worktrees/landed");
+    let admin = fixture.repository.join(".git/worktrees/landed");
+    let token = fixture.plan("landed").inspection.token.unwrap();
+    discards::leave(&admin, &landed, "one");
+    let store = discards::leave(&admin, &landed, "two");
+    let refused = |keep| {
+        let error = fixture.remove("landed", &token, keep, false).unwrap_err();
+        assert!(error.contains("`--discard` removes"), "{error}");
+        assert!(landed.join("readme").exists());
+        error
+    };
+    for keep in [Keep::Nothing, Keep::Snapshot] {
+        let error = refused(keep);
+        assert!(error.contains("it keeps 2 discarded files"), "{error}");
+    }
+    let paths = store.join("discard-one/original-paths");
+    std::fs::write(paths, "cut").unwrap();
+    let error = refused(Keep::Nothing);
+    assert!(error.contains("can't be read"), "{error}");
+
+    fixture
+        .remove("landed", &token, Keep::Discard, false)
+        .unwrap();
     assert!(!landed.exists());
 }
 

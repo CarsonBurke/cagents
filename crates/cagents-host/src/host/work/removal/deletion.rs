@@ -9,8 +9,8 @@ use std::{
 };
 
 use super::{
-    CancellationToken, ContentError, DISCARDING, UNREAD, abandoned_in, analysis, branch, forget_in,
-    judgement, restore,
+    CancellationToken, ContentError, DISCARDING, UNREAD, abandoned_in, analysis, branch,
+    discards::Discards, forget_in, judgement, restore,
 };
 use crate::{
     host::{
@@ -19,11 +19,11 @@ use crate::{
         worktree_removal::{Reservation, ensure_left},
     },
     repository::{
-        CREATION_LOCK, ON_ANOTHER_DEVICE, RepositoryService, WorktreeRecord, commits_beside,
-        may_be_disconnected, refuse_nested_worktrees,
+        CREATION_LOCK, ON_ANOTHER_DEVICE, RepositoryService, WorktreeRecord, may_be_disconnected,
+        refuse_nested_worktrees, will_go_too,
     },
     worktree_cleanup::{
-        FencedTarget, WORKTREE_CHANGED, WRITTEN_MEANWHILE, forget_missing, recover_now,
+        FencedTarget, MissingRecord, WORKTREE_CHANGED, WRITTEN_MEANWHILE, recover_now,
         remove_confirmed, running_windows, survey, underway,
     },
     worktree_content::{self, Verdict},
@@ -46,8 +46,9 @@ const HALF_REMOVED: &str = "Git no longer tracks this folder, so cagents can't t
      be lost. Move anything you need out of it and delete the folder, then delete the worktree \
      again.";
 
-/// Why a worktree stays whose abandoned commits can't be kept, and the way out.
-fn unkept(error: ContentError) -> String {
+/// Why a worktree stays whose abandoned commits can't be kept, or whose discards
+/// can't be read, and the way out.
+fn unkept(error: impl std::fmt::Display) -> String {
     format!("{error}. In a terminal, `cagents work rm --discard` {DISCARDING}")
 }
 
@@ -224,12 +225,12 @@ fn judged_against(
 }
 
 /// Refuses to retire the record of a missing worktree while the record holds
-/// work of its own. Returns the repository's Git directory and the worktree's.
+/// work of its own. Returns the record as it was before that was looked at.
 fn refuse_losing_record(
     repository: &Path,
     path: &Path,
     cancellation: &CancellationToken,
-) -> Result<(PathBuf, PathBuf), String> {
+) -> Result<MissingRecord, String> {
     use crate::process::ProcessExecutor;
     let command = branch::git_read_command(repository)
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
@@ -239,30 +240,32 @@ fn refuse_losing_record(
         .and_then(|output| output.require_success(&command.program))
         .map_err(|error| error.reported_detail())?;
     let common = Path::new(std::ffi::OsStr::from_bytes(output.stdout.trim_ascii_end()));
-    let admin = crate::workspace_model::registered_linked_worktree(common, path)
+    let found = MissingRecord::find(common, path)
         .ok_or("Git's record of this worktree could not be read. Nothing was deleted.")?;
+    let admin = found.admin();
     match service()
-        .recorded_work(&admin, cancellation)
+        .recorded_work(admin, cancellation)
         .map_err(|error| error.to_string())?
     {
-        None => Ok((common.to_owned(), admin)),
+        None => Ok(found),
         Some(work) => {
             let keep = work
-                .keeping_command(&admin)
+                .keeping_command(admin)
                 .map(|command| {
                     format!(
                         "To move them to the stash, run `{command}` in the project, then try \
                          again. "
                     )
                 })
+                .or_else(|| work.copying_advice().map(|advice| format!("{advice} ")))
                 .unwrap_or_default();
             let ways_out = ways_out(
                 repository,
                 path,
                 common,
-                &admin,
+                admin,
                 &work.to_string(),
-                &commits_beside(repository, common, &admin, cancellation),
+                &will_go_too(repository, common, admin, &work, cancellation),
                 cancellation,
             );
             Err(format!(
@@ -307,23 +310,35 @@ pub(in crate::host) fn review(
     let (content, merged_pull_request) = match &folder {
         Some(folder) => {
             let (request, merged) = judged_against(host, repository, folder, &record)?;
-            let inspection =
+            let mut inspection =
                 analysis::inspect(&request, cancellation).map_err(|error| error.to_string())?;
-            // Better said now than once its sessions are closed.
-            if inspection.token.is_some() {
+            let mut lost = None;
+            if let Some(token) = &mut inspection.token {
+                // Better said now than once its sessions are closed.
                 abandoned_in(folder, true, cancellation).map_err(unkept)?;
+                let discards = Discards::in_worktree(folder).map_err(unkept)?;
+                *token = discards.bind(token);
+                lost = discards.lost();
             }
-            (Content::Inspected(inspection), merged)
+            let content = match lost {
+                Some(lost) => Content::WithDiscards {
+                    inspection,
+                    discarded: format!("It {lost}."),
+                },
+                None => Content::Inspected(inspection),
+            };
+            (content, merged)
         }
         None => {
             service().refuse_losing_detached_commits(repository, &record, cancellation)?;
-            let (common, admin) = refuse_losing_record(repository, path, cancellation)?;
-            analysis::abandoned(repository, &common, &admin, true, cancellation).map_err(
-                |error| unkept_missing(repository, path, &common, &admin, &error, cancellation),
+            let found = refuse_losing_record(repository, path, cancellation)?;
+            let (common, admin) = (found.common(), found.admin());
+            analysis::abandoned(repository, common, admin, true, cancellation).map_err(
+                |error| unkept_missing(repository, path, common, admin, &error, cancellation),
             )?;
             let branch = short_branch(&record).map(str::to_owned);
             let token = missing_token(&record);
-            let content = if may_be_disconnected(path, &common, &admin) {
+            let content = if may_be_disconnected(path, common, admin) {
                 Content::Disconnected { branch, token }
             } else {
                 Content::Missing { branch, token }
@@ -332,7 +347,7 @@ pub(in crate::host) fn review(
         }
     };
     let judgement = match &content {
-        Content::Inspected(inspection) => {
+        Content::Inspected(inspection) | Content::WithDiscards { inspection, .. } => {
             let pull_requests = host
                 .services()
                 .work()
@@ -447,7 +462,11 @@ pub(in crate::host) fn delete(
             return Ok(changed(CONTENT_CHANGED));
         }
         let working = sessions.iter().any(|session| session.working);
-        let same = inspection.token.as_deref() == Some(confirmed.token.as_str());
+        let discards = Discards::in_worktree(&folder).map_err(unkept)?;
+        let same = inspection
+            .token
+            .as_deref()
+            .is_some_and(|token| discards.bind(token) == confirmed.token);
         if !working && !same {
             return Ok(changed(CONTENT_CHANGING));
         }
@@ -534,10 +553,15 @@ pub(in crate::host) fn delete(
                     analysis::inspect_to_store(&request, cancellation)
                 }
                 .map_err(|error| error.to_string())?;
-                if inspection.token.as_deref() != Some(confirmed.token.as_str()) {
+                let discards = Discards::in_worktree(&folder).map_err(unkept)?;
+                let Some(token) = inspection
+                    .token
+                    .as_deref()
+                    .filter(|token| discards.bind(token) == confirmed.token)
+                else {
                     content_changed = true;
                     return Err(CONTENT_CHANGED.into());
-                }
+                };
                 if loses_unconfirmed(&inspection, confirmed) {
                     return Err(UNCONFIRMED_LOSS.into());
                 }
@@ -548,7 +572,7 @@ pub(in crate::host) fn delete(
                         Some(content.store(inspection.branch.as_deref(), &abandoned, false))
                     }
                     None => (snapshot.is_none() && keeps_work)
-                        .then(|| analysis::snapshot(&request, &confirmed.token, &[], cancellation)),
+                        .then(|| analysis::snapshot(&request, token, &[], cancellation)),
                 };
                 if let Some(saved) = saved {
                     snapshot = Some(saved.map_err(|error| {
@@ -662,22 +686,24 @@ fn delete_missing(
         };
     }
     // The sessions had until now to stage something in Git's record.
-    let (common, admin) = refuse_losing_record(repository, path, cancellation)?;
+    let found = refuse_losing_record(repository, path, cancellation)?;
+    let (common, admin) = (found.common(), found.admin());
     if !still_missing() {
         return Ok(changed(WORKTREE_CHANGED));
     }
-    let snapshot = keep_abandoned(repository, &common, &admin, record, cancellation)
-        .map_err(|error| unkept_missing(repository, path, &common, &admin, &error, cancellation))?;
-    if let Err(error) = forget_missing(&common, path) {
+    let snapshot = keep_abandoned(repository, common, admin, record, cancellation)
+        .map_err(|error| unkept_missing(repository, path, common, admin, &error, cancellation))?;
+    if let Err(error) = found.forget() {
         let snapshot = snapshot
-            .filter(|snapshot| !analysis::forget(repository, &admin, snapshot, cancellation));
+            .filter(|snapshot| !analysis::forget(repository, admin, snapshot, cancellation));
         return match snapshot {
             Some(snapshot) => Err(format!(
                 "{}. Commits it had moved away from are also saved in {}",
                 error.trim_end_matches('.'),
                 snapshot.refname
             )),
-            None if !still_missing() => Ok(changed(WORKTREE_CHANGED)),
+            // Otherwise the error says where Git's record is now.
+            None if !still_missing() && found.is_there() => Ok(changed(WORKTREE_CHANGED)),
             None => Err(error),
         };
     }

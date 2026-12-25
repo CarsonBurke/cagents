@@ -1304,6 +1304,15 @@ fn a_removal_refuses_edits_git_was_told_to_ignore() {
     std::fs::remove_file(checkout.join("skipped")).unwrap();
     check_removable_worktree(root, &checkout).unwrap();
 
+    // Files discarded there may be kept with what Git has of it.
+    let store = root.join(".git/worktrees/feature/.cagents-discard-1000");
+    std::fs::create_dir_all(store.join("discard-0123abcd")).unwrap();
+    std::fs::write(store.join("discard-0123abcd/0"), "only here\n").unwrap();
+    let error = check_removable_worktree(root, &checkout).unwrap_err();
+    assert!(error.contains(store.to_str().unwrap()), "{error}");
+    std::fs::remove_dir_all(&store).unwrap();
+    check_removable_worktree(root, &checkout).unwrap();
+
     // A folder in its place goes with what is in it.
     std::fs::create_dir_all(root.join(".git/info")).unwrap();
     std::fs::write(root.join(".git/info/exclude"), "mine\n").unwrap();
