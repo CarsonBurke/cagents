@@ -1855,12 +1855,9 @@ impl Cagents {
             stopped::Press::Reconnect => self.handle_chat_ui(Action::Reconnect(target)),
             stopped::Press::ResumeSaved => self.handle_chat_ui(Action::ResumeSaved(target)),
             stopped::Press::Reopen => self.reopen_stopped(target.card),
-            stopped::Press::StartFresh
-            | stopped::Press::SendAgain
-            | stopped::Press::TryDraftAgain
-            | stopped::Press::Install(_)
-            | stopped::Press::OpenAccounts
-            | stopped::Press::Close => Task::none(),
+            stopped::Press::StartFresh | stopped::Press::SendAgain | stopped::Press::Close => {
+                Task::none()
+            }
         }
     }
 
