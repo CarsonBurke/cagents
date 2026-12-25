@@ -10,7 +10,7 @@ use std::{
 use cagents::{
     instance::{OwnedLock, owned_lock, runtime_directory},
     pinned_process::PinnedProcess,
-    terminal_ipc::any_version::{self, Hello},
+    terminal_ipc::any_version::{self, Ask, Hello},
 };
 
 const ANSWER: Duration = Duration::from_secs(2);
@@ -27,6 +27,13 @@ pub(super) struct Wanted {
     /// The run of the service, by its process number.
     pub(super) run: u32,
     pub(super) program: PathBuf,
+}
+
+impl Wanted {
+    /// The folder of the version it belongs to.
+    pub(super) fn tree(&self) -> Option<&Path> {
+        self.program.ancestors().nth(2)
+    }
 }
 
 /// Decides which program a window belongs to.
@@ -102,6 +109,17 @@ impl Following {
         Some(wanted)
     }
 
+    /// The version whose program crashed before this one was started for the
+    /// window: that of the run it tried, or else its own. Nothing if another
+    /// service than that runs by now.
+    pub(super) fn crashed_before(&self, service: &Hello) -> Option<PathBuf> {
+        match self.tried {
+            Some(run) if run == service.pid => service.tree.clone(),
+            Some(_) => None,
+            None => self.own.clone(),
+        }
+    }
+
     /// What was asked for is called off here, with nothing wrong with it.
     pub(super) fn calls_off(&mut self) {
         if let Some(asked) = self.asked.take() {
@@ -155,6 +173,43 @@ pub(super) fn watch(
             }
         })
         .map(drop)
+}
+
+/// Tells the service behind `socket` that a window's program of the version in
+/// `tree` crashed, and `how`. While that version is on trial, the one before
+/// it takes its place again.
+pub(super) fn tell_of_crash(socket: PathBuf, tree: PathBuf, how: &str) -> std::io::Result<()> {
+    let ask = Ask {
+        to: Some(tree),
+        why: Some(clause(how)),
+        ..Ask::new(any_version::WINDOW_FAILED)
+    };
+    std::thread::Builder::new()
+        .name("window-crash-told".into())
+        .spawn(
+            move || match any_version::ask(&socket, &ask, Instant::now() + ANSWER) {
+                Ok(answer) => {
+                    let on_trial = answer.window_failed.is_some_and(|it| it.accepted);
+                    tracing::info!(on_trial, "the background service knows of the crash");
+                }
+                Err(error) => tracing::warn!(%error, "nobody was told of a window's crash"),
+            },
+        )
+        .map(drop)
+}
+
+/// `how` as the service puts it into a sentence of its own. A program that
+/// can't start says why in a whole one.
+fn clause(how: &str) -> String {
+    let how = how.trim().trim_end_matches('.');
+    let mut letters = how.chars();
+    match (letters.next(), letters.next()) {
+        // Not a name in capitals.
+        (Some(first), Some(second)) if !second.is_uppercase() => {
+            first.to_lowercase().chain(how.chars().skip(1)).collect()
+        }
+        _ => how.to_owned(),
+    }
 }
 
 fn pause(missing: Duration) -> Duration {
@@ -416,6 +471,49 @@ mod tests {
         assert!(met.try_recv().is_err());
         serves.lock().unwrap().serving = true;
         assert_eq!(next(), second.0.id());
+    }
+
+    #[test]
+    fn the_service_hears_which_versions_window_crashed_and_how() {
+        let versions = Versions::of(&["2"]);
+        let socket = versions.tree("cagentsd.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        tell_of_crash(socket, versions.tree("2"), "The settings can't be read.").unwrap();
+        let (mut client, _) = listener.accept().unwrap();
+        let mut length = [0; 4];
+        client.read_exact(&mut length).unwrap();
+        let mut asked = vec![0; u32::from_be_bytes(length) as usize];
+        client.read_exact(&mut asked).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&asked).unwrap(),
+            serde_json::json!({
+                "ask": "window_failed",
+                "to": versions.tree("2"),
+                "why": "the settings can't be read",
+            })
+        );
+        assert_eq!(
+            clause("its window crashed (signal 11)"),
+            "its window crashed (signal 11)"
+        );
+        assert_eq!(clause("GPU lost"), "GPU lost");
+    }
+
+    /// Only the service whose version it was may give way for it.
+    #[test]
+    fn a_crash_before_this_program_is_the_version_that_was_tried_or_its_own() {
+        let versions = Versions::of(&["1", "2"]);
+        let back = Following::new(Some(versions.tree("1")), Some(10));
+        let crashed = |service: &str, run| back.crashed_before(&versions.service(service, run));
+        assert_eq!(crashed("2", 10), Some(versions.tree("2")));
+        assert_eq!(crashed("1", 11), None);
+
+        let again = Following::new(Some(versions.tree("2")), None);
+        assert_eq!(
+            again.crashed_before(&versions.service("2", 10)),
+            Some(versions.tree("2"))
+        );
+        assert_eq!(versions.wanted("2", 10).tree(), Some(&*versions.tree("2")));
     }
 
     #[test]
