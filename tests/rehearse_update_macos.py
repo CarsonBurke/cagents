@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -160,9 +161,6 @@ class Programs(unittest.TestCase):
         (builds / "versions.json").write_text('{"old": "1.2.3", "new": "1.2.4"}')
         self.run = rehearsal.Rehearsal(self.root, builds, self.root)
         (self.root / "count.py").write_text(rehearsal.PROGRAM)
-        # A shell of this root stands in for a terminal's holder.
-        self.holder = self.root / "holder"
-        shutil.copy2(shutil.which("dash") or shutil.which("bash"), self.holder)
         self.directory = self.root / "1"
         self.directory.mkdir()
         self.process = self.open()
@@ -172,19 +170,25 @@ class Programs(unittest.TestCase):
         rehearsal.wait_for((self.directory / "count").exists, 10, "never counted")
         running = rehearsal.processes()
         self.program = {"name": "terminal 1", "directory": self.directory, "pid": pid,
-                        "started": running[pid]["started"], "owner": self.run.owner(pid, running)}
+                        "started": running[pid]["started"], "owner": self.process.pid}
         self.run.programs, self.run.listening = [self.program], []
+        self.run.holding = self.run.owners()
 
-    def open(self):
-        process = subprocess.Popen([self.holder, "-c", '"$@"; :', "sh", sys.executable, "-I",
-                                    self.root / "count.py", self.directory], stdin=subprocess.PIPE,
-                                   stdout=subprocess.DEVNULL, text=True)
+    def hold(self, name, *command):
+        """A shell that stands in for the process holding a terminal or chat."""
+        process = subprocess.Popen([name, "-c", *command], executable=shutil.which("sh"),
+                                   env={"PATH": os.environ["PATH"], "HOME": str(self.root / "home")},
+                                   stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True)
         self.addCleanup(process.wait)
         self.addCleanup(process.stdin.close)
         return process
 
+    def open(self):
+        return self.hold("cagents-holder", '"$@"; :', "sh", sys.executable, "-I", self.root / "count.py",
+                         self.directory)
+
     def test_a_program_left_alone_passes_and_answers_once(self):
-        self.assertEqual(self.program["owner"], self.process.pid)
+        self.assertEqual(list(self.run.holding), [self.process.pid])
         self.run.check_untouched()
         self.process.stdin.write("token\n")
         self.process.stdin.flush()
@@ -210,8 +214,83 @@ class Programs(unittest.TestCase):
         with self.assertRaisesRegex(Failure, "from owner"):
             self.run.check_untouched()
 
+    def test_a_second_owner_without_a_program_is_noticed(self):
+        # Only its environment says that it belongs to this rehearsal.
+        extra = self.hold("cagents-native", "read -r line")
+        self.assertEqual(sorted(self.run.settled_owners()), sorted([self.process.pid, extra.pid]))
+        with unittest.mock.patch.object(rehearsal, "FORK_SECONDS", 0.5), \
+                self.assertRaisesRegex(Failure, rf"\[\] ended and \{{{extra.pid}: .* were added"):
+            self.run.check_owners()
+
+    def test_an_owner_that_ended_is_noticed(self):
+        self.run.holding = {**self.run.holding, 1: "Thu Jan 1 00:00:00 1970"}
+        with unittest.mock.patch.object(rehearsal, "FORK_SECONDS", 0.5), \
+                self.assertRaisesRegex(Failure, r"\[1\] ended"):
+            self.run.check_owners()
+
     def test_everything_started_here_is_found_to_be_stopped(self):
         self.assertEqual(sorted(self.run.ours()), sorted([self.process.pid, self.program["pid"]]))
+
+
+class Afterwards(unittest.TestCase):
+    """Reading a refused start, and what a rehearsal leaves."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="cagents-rehearse-macos-")
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        (self.root / "versions.json").write_text('{"old": "1.2.3", "new": "1.2.4"}')
+        (self.root / "logs").mkdir()
+        self.run = rehearsal.Rehearsal(self.root, self.root, self.root)
+
+    def service(self, script):
+        daemon = self.run.prefix / "versions/1.2.4/bin/cagentsd"
+        daemon.parent.mkdir(parents=True, exist_ok=True)
+        daemon.write_text(f"#!/bin/sh\n{script}\n")
+        daemon.chmod(0o755)
+        if not (self.run.prefix / "current").is_symlink():
+            (self.run.prefix / "current").symlink_to("versions/1.2.4")
+
+    def test_each_refusal_is_read_from_its_own_start(self):
+        self.service(f"echo 'cagentsd: the successor {rehearsal.UNFINISHED}' >&2; exit 1")
+        self.assertIn(rehearsal.UNFINISHED, self.run.refusal("first"))
+        self.service("echo 'cagentsd: something else' >&2; exit 1")
+        self.assertEqual(self.run.refusal("second"), "cagentsd: something else")
+
+    def test_a_start_that_is_not_refused_fails(self):
+        self.service("exit 0")
+        with self.assertRaisesRegex(Failure, "without a refusal"):
+            self.run.refusal("first")
+        self.service("exec sleep 5")
+        with unittest.mock.patch.object(rehearsal, "REFUSAL_SECONDS", 0.2):
+            with self.assertRaisesRegex(Failure, "was not refused"):
+                self.run.refusal("second")
+        self.assertEqual(self.run.ours(), {})
+
+    def test_only_the_chats_own_socket_directories_are_removed(self):
+        temporary = self.root / "temporary"
+        name = "cagents-codex-01234567-89ab-cdef-0123-456789abcdef"
+        kept = [temporary / "cagents-codex-other", self.root / name, temporary / "other" / name]
+        for directory in (temporary / name, *kept):
+            directory.mkdir(parents=True)
+            (directory / "control.sock").touch()
+        linked = temporary / name.replace("0123", "4567", 1)
+        linked.symlink_to(kept[0])
+        events = [{"event": "listening", "pid": 1, "socket": str(directory / "control.sock")}
+                  for directory in (temporary / name, *kept, linked, temporary / name.replace("0", "f"))]
+        text = "".join(json.dumps(event) + "\n" for event in events)
+        self.run.provider_log.write_text(text + '{"event": "liste')
+        self.run.remove_listeners([temporary])
+        self.assertFalse((temporary / name).exists())
+        self.assertTrue(linked.is_symlink())
+        for directory in kept:
+            self.assertTrue((directory / "control.sock").exists(), directory)
+
+    def test_a_log_removed_while_it_is_kept_is_passed_over(self):
+        (self.root / "logs/daemon.log").touch()
+        with unittest.mock.patch.object(shutil, "copyfile", side_effect=FileNotFoundError):
+            self.run.keep_logs()
+        self.assertTrue((self.root / "processes.txt").exists())
 
 
 class Runner(unittest.TestCase):

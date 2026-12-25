@@ -4853,8 +4853,8 @@ hold it without a hook in the product. EXPECT is what the next starts must do:
 may be touched.
 
 `scripts/rehearse-update-macos` refuses to run outside GitHub Actions unless
-given `--on-this-mac`. Even then an install or update of your own waits for it,
-because an account has one publication lock. `cagents-ui` and `cagents-dictate`
-are stand-ins that only state their version, so this doesn't show that windows
-return after an update.
+given `--on-this-mac`. An account has one publication lock, so an install or
+update of your own is refused while the rehearsal holds it. `cagents-ui` and
+`cagents-dictate` are stand-ins that only state their version, so this doesn't
+show that windows return after an update.
 
