@@ -3739,7 +3739,9 @@ fn a_wait_marked_for_a_newer_version_is_left_to_it() {
     if isolated("host::agent_execution::continuation::tests::a_wait_marked_for_a_newer_version_is_left_to_it").is_some() {
         return;
     }
-    let agent = LimitedAgent::new(|_, _| {});
+    let agent = LimitedAgent::new(|accounts, _| {
+        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+    });
     agent.waiting_run();
     let chat = &agent.chat;
     let waiting = chat.wait().unwrap();
