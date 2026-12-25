@@ -150,6 +150,43 @@ def types(text, name):
             if item.owner[0] == "module" and item.space == "type" and item.name == name}
 
 
+@functools.lru_cache(maxsize=None)
+def imports(text):
+    """The paths that the file's own `use` lines import types from: {name: [path]}.
+    One below an attribute is left out, since a cfg may leave it out too."""
+    found = collections.defaultdict(list)
+    for use in re.finditer(rf"(?<!\]\n)^{VISIBILITY}use ([^;]+);", blanked(text), re.M):
+        around, path = [], ""  # The paths before each open brace, and the one being read.
+        for token in re.findall(r"\w+ as \w+|\w+|::|[{},]", use[1] + ","):
+            if token == "{":
+                around.append(path)
+            elif token in ("}", ","):
+                if name := re.search(r"(?:^|::)(?:\w+ as )?([A-Z]\w*)$", path):
+                    found[name[1]].append(path.partition(" as ")[0])
+                if token == "}":
+                    around.pop()
+                    path = ""
+                else:
+                    path = around[-1] if around else ""
+            else:
+                path += token
+    return found
+
+
+def imported(path, text, inner, name):
+    """The type that an impl for NAME is for in the file at PATH or its module INNER:
+    the module its `use` line names, or None, and what the type is called there."""
+    paths = imports(text).get(name, ()) if not inner else ()
+    if len(paths) != 1:
+        return None, name
+    here, steps = [*filter(None, module(path).split("::"))], paths[0].split("::")
+    if steps[0] == "crate":
+        here = []
+    while steps[0] in ("crate", "self", "super"):
+        here = here[:-1] if steps.pop(0) == "super" else here
+    return "::".join([*here, *steps[:-1]]), steps[-1]
+
+
 def module(path, inner=""):
     """The module that the file at PATH is, or its module INNER, by its place in the crate."""
     parts = path.rpartition("src/")[2].removesuffix(".rs").split("/")

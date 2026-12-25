@@ -136,6 +136,17 @@ class RustItems(unittest.TestCase):
         self.assertIsNone(rust_items.home("a::b", {"c", "d"}))
         self.assertEqual(rust_items.types("struct Row;\n\nmod a {\n    #[cfg(unix)]\n    enum Row {}\n}\n", "Row"), {"", "a"})
 
+    def test_an_import_says_which_type_an_impl_is_for(self):
+        text = ("use crate::{\n    model::{self, KeptSettings as Kept, Wait},\n    Registry,\n};\n"
+                "pub(crate) use super::super::limits::Limits;\nuse self::own::Own;\n"
+                "#[cfg(unix)]\nuse unix::Handle;\nuse a::Twice;\nuse b::Twice;\n\nfn f() {\n    use c::Local;\n}\n")
+        for name, found in {"Kept": ("model", "KeptSettings"), "Wait": ("model", "Wait"), "Registry": ("", "Registry"),
+                            "Limits": ("host::limits", "Limits"), "Own": ("host::run::go::own", "Own"),
+                            "Handle": (None, "Handle"), "Twice": (None, "Twice"), "Local": (None, "Local")}.items():
+            with self.subTest(name=name):
+                self.assertEqual(rust_items.imported("src/host/run/go.rs", text, "", name), found)
+        self.assertEqual(rust_items.imported("src/host/run/go.rs", text, "tests", "Kept"), (None, "Kept"))
+
     def test_a_file_is_left_out_with_a_module_it_is_in(self):
         files = {"src/lib.rs": "#[cfg(unix)]\nmod a;\n#[cfg(test)]\nmod tests;\n", "src/a.rs": "mod b;\n"}
         read = lambda path: files.get(path, "")

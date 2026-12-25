@@ -1422,6 +1422,40 @@ unittest.main()
         self.adds_a_method(chat, chat, types="mod ask;\nmod open;\n")
         self.assertEqual(self.run_land(), 0, self.output)
 
+    LIMITS = "{}struct Limits;\n\nimpl Limits {{\n    fn new() {{}}\n}}\n"
+
+    def test_a_method_of_a_type_imported_under_that_name_lands(self):
+        for line in ("use crate::RunLimits as Limits;\n", "use crate::{\n    Other,\n    RunLimits as Limits,\n};\n"):
+            with self.subTest(line=line):
+                self.adds_a_method(self.LIMITS.format(""), line + "\nimpl Limits {\n    fn new() {}\n}\n",
+                                   types="mod ask;\nmod open;\npub struct RunLimits;\n")
+                self.assertEqual(self.run_land(), 0, self.output)
+
+    def test_a_method_is_for_the_type_its_file_imports_rather_than_the_nearest(self):
+        near, method = "pub struct Limits;\n\n", "impl Limits {\n    fn new() {}\n}\n"
+        self.adds_a_method(near + method, "use super::open::Limits;\n\n" + method,
+                           types="mod ask;\nmod open;\npub struct Limits;\n\n" + method)
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("`Limits::new` at crates/ui/src/ask.rs:4 and crates/ui/src/open.rs:4", self.output)
+        self.assertNotIn("lib.rs", self.output)
+
+    def test_a_method_added_under_another_name_of_the_type_refuses_the_landing(self):
+        method = "impl {0} {{\n    fn new() {{}}\n}}\n"
+        renamed = "use crate::RunLimits as {0};\n\n" + method
+        for main_adds, line in ((method.format("super::RunLimits"), 2), (renamed.format("Most"), 4)):
+            with self.subTest(main_adds=main_adds):
+                self.adds_a_method(main_adds, renamed.format("Limits"), types="mod ask;\nmod open;\nstruct RunLimits;\n")
+                self.assertEqual(self.run_land(), land.REFUSED, self.output)
+                self.assertIn(f"`RunLimits::new` at crates/ui/src/ask.rs:4 and crates/ui/src/open.rs:{line}", self.output)
+
+    def test_a_type_of_the_library_and_one_of_its_program_land(self):
+        self.adds_a_method("// Main's.\n", "// The PR's.\n", types=self.LIMITS.format(""))
+        program = self.repo / "crates/ui/src/main.rs"
+        program.write_text(self.LIMITS.format(""))
+        self.commit("feat: a program")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        self.assertEqual(self.run_land(), 0, self.output)
+
     def test_a_method_for_another_system_lands(self):
         method = "impl Chat {\n    fn open_chat(&self) {}\n}\n"
         self.adds_a_method(method, method, types="#[cfg(unix)]\nmod ask;\n#[cfg(windows)]\nmod open;\nstruct Chat;\n")
@@ -1878,6 +1912,13 @@ unittest.main()
         boxes = land.landing_checks.missing_account("", 12, "Two", "- a cause\n- b\n\n- [ ] One.\n- [x] Two")
         self.assertTrue(boxes.endswith("asked for\n\n- a cause:\n- b:\n- One:\n- Two:\n"), boxes)
         self.assertIsNone(land.landing_checks.missing_account(boxes.replace(":\n", ": done, x\n"), 12, "Two", "- a\n- b"))
+        # What a command printed is something to see, but not in a block that isn't the item's.
+        printed = "```\n3 passed\n```"
+        self.assertIsNone(problem("- One: done:", *("  " + line for line in printed.splitlines()), "- Two: done, x"))
+        self.assertIn("- One: done:", problem("- Two: done, x", "- One: done:", printed))
+        for heading in ("## [The issue](https://github.com/o/r/issues/12)", "## What GH-12 asked for"):
+            self.assertIsNone(problem("- One: done, x", heading=heading))
+        self.assertIn("has a list", problem("- One: done, x", heading="## https://github.com/o/r/issues/123"))
         # The lines it gives have to be completed.
         self.assertIn("No line under its heading", problem("- one:", "- two:"))
         self.assertNotIn("No line under", problem("- One: done, x", heading="## Tests"))

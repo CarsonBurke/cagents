@@ -84,9 +84,11 @@ def accounts(description, issue):
     """The items under each heading of DESCRIPTION that names ISSUE, down to
     the next heading of its level."""
     found, level, indent = [], 0, 0
-    for line in prose(description).splitlines():
+    # A block indented into an item, such as a command's output, is part of what it says.
+    text = re.sub(CODE, lambda code: "    (code)" if code["fence"] and code[0][0] == " " else code[0], description)
+    for line in prose(text).splitlines():
         if heading := HEADING.match(line):
-            if re.search(rf"#{issue}(?!\d)", line):
+            if re.search(rf"(?:#|\bGH-|/issues/){issue}(?!\d)", line, re.IGNORECASE):
                 found.append([])
                 level = len(heading["level"])
             elif len(heading["level"]) <= level:
