@@ -36,6 +36,22 @@ fn shown_name(name: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Joins the first `named` of `names` and counts the others. Says too whether
+/// there is only one.
+fn listed(names: impl ExactSizeIterator<Item = String>, named: usize) -> Option<(String, bool)> {
+    let count = names.len();
+    let mut names: Vec<_> = names.take(named).collect();
+    if count > named {
+        names.push(format!("{} more", count - named));
+    }
+    let last = names.pop()?;
+    Some(if names.is_empty() {
+        (last, true)
+    } else {
+        (format!("{} and {last}", names.join(", ")), false)
+    })
+}
+
 /// A change the person made that only its request holds: the request carries
 /// this wherever it waits, and drops it once the registry took or refused it.
 #[derive(Debug)]
@@ -132,17 +148,7 @@ impl Change {
         changes: impl ExactSizeIterator<Item = &'a Self>,
         named: usize,
     ) -> Option<(String, bool)> {
-        let count = changes.len();
-        let mut names: Vec<_> = changes.take(named).map(Self::describe).collect();
-        if count > named {
-            names.push(format!("{} more", count - named));
-        }
-        let last = names.pop()?;
-        Some(if names.is_empty() {
-            (last, true)
-        } else {
-            (format!("{} and {last}", names.join(", ")), false)
-        })
+        listed(changes.map(Self::describe), named)
     }
 
     fn describe(&self) -> String {
@@ -463,13 +469,8 @@ impl Cagents {
             contents,
         } = std::mem::take(&mut self.workspace_model_tx.unsent.kept);
         let registry = self.workspace_model.identity;
-        let mut replaced: Vec<_> = std::mem::take(&mut self.workspace_model_tx.unsent.moved_again)
-            .into_iter()
-            .map(|repository| Change::SidebarReordered {
-                project: self.project_name(&repository),
-                repository,
-            })
-            .collect();
+        let moved_again = std::mem::take(&mut self.workspace_model_tx.unsent.moved_again);
+        let mut replaced = Vec::new();
         for kept in names {
             let held = self
                 .workspace_model
@@ -541,19 +542,30 @@ impl Cagents {
                 }),
             }
         }
+        let mut said = Vec::new();
+        let projects = moved_again
+            .iter()
+            .map(|repository| format!("“{}”", shown_name(&self.project_name(repository))));
+        if let Some((projects, one)) = listed(projects, NAMED) {
+            said.push(if one {
+                format!("Your newer order of {projects} was sent instead of the earlier one.")
+            } else {
+                format!("Your newer orders of {projects} were sent instead of the earlier ones.")
+            });
+        }
         if let Some((named, one)) = Change::list(replaced.iter(), NAMED) {
             let these = if one {
                 "this change wasn't"
             } else {
                 "these changes weren't"
             };
-            self.status = Some(TransientNotice::warning(
-                Raised::Background,
-                format!(
-                    "The sidebar changed since this window was last open, so {these} sent \
-                     again: {named}."
-                ),
+            said.push(format!(
+                "The sidebar changed since this window was last open, so {these} sent again: \
+                 {named}."
             ));
+        }
+        if !said.is_empty() {
+            self.status = Some(TransientNotice::warning(Raised::Background, said.join(" ")));
         }
         self.save_unsent_text_soon()
     }
@@ -592,11 +604,18 @@ impl Cagents {
         let keeps = reopens && self.session.is_some();
         for unsent in self.workspace_model_tx.unsent.lost_by(leaving.bit()) {
             held_up |= now.saturating_duration_since(unsent.queued) >= ANSWERED_WITHIN;
-            if keeps && unsent.kept.is_some() {
-                continue;
+            let kept = unsent.kept.as_ref().filter(|_| keeps);
+            // A kept name replaces one the window could not keep. A kept move
+            // doesn't carry an earlier one that it couldn't, which is lost.
+            if !matches!(
+                kept,
+                Some(KeptChange::Projects(_) | KeptChange::Contents(_))
+            ) {
+                lost.retain(|earlier| !unsent.change.replaces(&earlier.change));
             }
-            lost.retain(|earlier| !unsent.change.replaces(&earlier.change));
-            lost.push(unsent);
+            if kept.is_none() {
+                lost.push(unsent);
+            }
         }
         if held_up { lost } else { Vec::new() }
     }
@@ -1015,6 +1034,33 @@ mod tests {
         );
     }
 
+    /// What was done before the first read can't be kept. A name kept since
+    /// replaces it; a move kept since doesn't.
+    #[test]
+    fn a_name_that_a_kept_one_replaced_is_not_asked_about() {
+        let (mut app, channel, _requests, _directory) = connected();
+        app.daemon_health_ui.health = DAEMON_OUTAGE;
+        app.workspace_model.identity = NO_REGISTRY;
+        rename(&mut app, channel, "Lexer");
+        assert!(app.unsent_changes_at_close().is_some());
+        app.workspace_model.identity = uuid::Uuid::from_u128(1);
+        rename(&mut app, channel, "Tokens");
+        assert_eq!(app.unsent_changes_at_close(), None);
+
+        let reset = || ModelEdit::ResetNavigation {
+            repository: "/repo/project".into(),
+        };
+        app.workspace_model.identity = NO_REGISTRY;
+        assert!(app.publish_model_edit(reset()));
+        app.workspace_model.identity = uuid::Uuid::from_u128(1);
+        assert!(app.publish_model_edit(reset()));
+        assert!(
+            app.unsent_changes_at_close()
+                .unwrap()
+                .ends_with("close now: reordering the contents of “project”.")
+        );
+    }
+
     /// The window goes with a rename unanswered, and opens again on a registry
     /// that holds `held` for the channel.
     fn reopened(
@@ -1163,12 +1209,9 @@ mod tests {
             1,
             "the older ones aren't sent after it"
         );
-        assert!(
-            app.status
-                .take()
-                .unwrap()
-                .message
-                .ends_with("wasn't sent again: reordering the contents of “project”.")
+        assert_eq!(
+            app.status.take().unwrap().message,
+            "Your newer order of “project” was sent instead of the earlier one."
         );
         drop(app.settle_kept_changes());
         assert!(app.status.is_none(), "said once");
