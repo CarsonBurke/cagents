@@ -72,7 +72,17 @@ pub(in crate::app::chat_ui) struct RequestCard<'a> {
 }
 
 /// What Shift+Tab does, from where a message is written.
-const KEYS_FROM_COMPOSER: &str = "in the message box to answer with keys";
+const KEYS_FROM_COMPOSER: &str = "to answer with keys";
+
+/// Longest dynamic approval label printed verbatim inside the key-hint bar
+/// before falling back to its leading verb (`"Always allow"`, `"Always deny"`),
+/// preventing 2–3 lines of dead bottom padding on cards with long dynamic
+/// options.
+const SHORT_HINT_LABEL: usize = 24;
+
+/// Narrow-pane threshold below which approval detail rows stack their label
+/// above their value instead of reserving a fixed horizontal label column.
+const DETAIL_STACK_WIDTH: f32 = 360.0;
 
 /// What Enter does on a control that isn't an answer, which it must not seem
 /// to give, and on a link.
@@ -127,9 +137,10 @@ impl<'a> RequestCard<'a> {
                         .into(),
                     );
                 }
-                top.push(match &card.plan {
-                    Some(plan) => self.plan(plan),
-                    None => self.asked(card),
+                top.push(match (&card.plan, &card.subject) {
+                    (Some(plan), _) => self.plan(plan),
+                    (None, Some(_)) => self.asked(card),
+                    (None, None) => self.question_fields(),
                 });
                 crate::interaction::footed(
                     widget::column::with_children(top)
@@ -248,13 +259,20 @@ impl<'a> RequestCard<'a> {
             RequestSurface::Transcript | RequestSurface::TranscriptOverSubagent => Live::Polite,
             RequestSurface::Permissions => Live::Off,
         };
-        let title = self
+        let raw_title = self
             .card
             .and_then(|card| card.subject.as_ref())
             .map(|subject| subject.heading.as_str())
             .filter(|heading| !heading.is_empty())
             .or(self.card.map(|card| card.title.as_str()))
             .unwrap_or(&self.request.title);
+        // Codex's question prompt sends a fixed plural title even for a single
+        // question; match Claude's singular/plural phrasing.
+        let title = if raw_title == "Codex questions" && self.request.fields.len() == 1 {
+            "Codex question"
+        } else {
+            raw_title
+        };
         let mut rows: Vec<Element<'a, Message>> = Vec::new();
         if self.surface == RequestSurface::TranscriptOverSubagent {
             rows.push(
@@ -290,7 +308,11 @@ impl<'a> RequestCard<'a> {
                 .map_or(&self.request.description, |card| &card.description),
         );
         let mut rows = Vec::new();
-        if !question.is_empty() {
+        let redundant_waiting = self.request.kind == chat::RequestKind::Question
+            && !self.request.fields.is_empty()
+            && chat::QUESTION_WAITING.contains(&question)
+            && question != chat::CODEX_OPTIONAL_QUESTION;
+        if !question.is_empty() && !redundant_waiting {
             rows.push(
                 widget::container(body(question))
                     .max_width(design::READABLE_MEASURE)
@@ -333,19 +355,31 @@ impl<'a> RequestCard<'a> {
         }
         rows.extend(self.changes(card));
         if let Some(subject) = subject {
+            let stacked = self.width < DETAIL_STACK_WIDTH;
             rows.extend(subject.details.iter().map(|detail| {
-                widget::row::with_children(vec![
-                    design::caption(detail.label.as_str())
+                if stacked {
+                    let label = design::caption(detail.label.as_str())
+                        .class(cosmic::theme::Text::Custom(design::muted_text));
+                    widget::column::with_children(vec![
+                        label.into(),
+                        copied_body(detail.value.as_str()),
+                    ])
+                    .spacing(space::XXS)
+                    .width(Length::Fill)
+                    .into()
+                } else {
+                    let label = design::caption(detail.label.as_str())
                         .class(cosmic::theme::Text::Custom(design::muted_text))
                         .line_height(iced::widget::text::LineHeight::Absolute(
                             design::LINE_BODY.into(),
-                        ))
-                        .width(DETAIL_LABEL)
-                        .into(),
-                    copied_body(detail.value.as_str()),
-                ])
-                .spacing(step::GAP_S)
-                .into()
+                        ));
+                    widget::row::with_children(vec![
+                        label.width(DETAIL_LABEL).into(),
+                        copied_body(detail.value.as_str()),
+                    ])
+                    .spacing(step::GAP_S)
+                    .into()
+                }
             }));
         }
         let files = card.files().len();
@@ -564,10 +598,63 @@ impl<'a> RequestCard<'a> {
             .then(|| action(Action::RequestEndSeen(self.target, card.serial)))
     }
 
+    /// A question request's fields in their own scroll area above pinned
+    /// Submit/Skip controls so multi-question prompts never push Submit off
+    /// the bottom of the card.
+    fn question_fields(&self) -> Element<'a, Message> {
+        let mut rows = self.described();
+        for (index, field) in self.request.fields.iter().enumerate() {
+            if field.id != chat::DENIAL_NOTE {
+                rows.push(field_view(
+                    self.target,
+                    &self.context,
+                    self.request,
+                    index,
+                    self.answers,
+                    self.available,
+                    self.asks_with_keys(),
+                ));
+            }
+        }
+        let scroll = crate::interaction::overflow_fade_y(
+            widget::scrollable(
+                widget::column::with_children(rows)
+                    .spacing(step::GAP_M)
+                    .padding(design::with_vertical_rail(iced::Padding::new(
+                        FOCUS_RING_ROOM,
+                    )))
+                    .width(Length::Fill),
+            )
+            .direction(iced::widget::scrollable::Direction::Vertical(
+                design::scrollbar(),
+            ))
+            .height(Length::Shrink),
+            design::raised,
+        );
+        let total = self.request.fields.len();
+        let has_choices = self
+            .request
+            .fields
+            .iter()
+            .any(|field| !field.choices.is_empty());
+        crate::interaction::more_below(scroll, move |_| {
+            if total > 1 {
+                "Scroll to see all questions.".into()
+            } else if has_choices {
+                "Scroll to see all options.".into()
+            } else {
+                "Scroll to see the rest.".into()
+            }
+        })
+    }
+
     /// Everything that stays in view under what the request is about.
     fn foot(&self) -> Vec<Element<'a, Message>> {
         let mut rows = Vec::new();
         rows.extend(self.card.and_then(|card| self.unshown(card)));
+        let fields_scrolled_above = self.card.is_some_and(|card| {
+            card.keeps_answers_in_view() && card.plan.is_none() && card.subject.is_none()
+        });
         // A plan's changes are written in the composer. The box for a
         // refusal's note shows only once the reader asks for it, so an
         // approval stays as short as its question.
@@ -576,7 +663,7 @@ impl<'a> RequestCard<'a> {
                 if self.noting {
                     rows.push(self.denial_note(field));
                 }
-            } else if self.request.kind != chat::RequestKind::Plan {
+            } else if self.request.kind != chat::RequestKind::Plan && !fields_scrolled_above {
                 rows.push(field_view(
                     self.target,
                     &self.context,
@@ -694,25 +781,13 @@ impl<'a> RequestCard<'a> {
                 move |_: String| refuse.clone()
             });
         let note: Element<'a, Message> = widget::column::with_children(vec![
-            design::caption(field.label.as_str())
-                .class(cosmic::theme::Text::Custom(design::muted_text))
-                .into(),
             widget::row::with_children(vec![
-                crate::ui_controls::field::text(field.description.as_str(), typed)
-                    .id(denial_note_id(target, &request.id))
-                    .name(field.label.as_str())
+                design::caption(field.label.as_str())
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
                     .width(Length::Fill)
-                    .on_input_maybe(self.available.then_some(move |value| {
-                        action(Action::Field(
-                            target,
-                            request_id.clone(),
-                            field_id.clone(),
-                            value,
-                        ))
-                    }))
-                    .on_submit_maybe(refuse)
                     .into(),
                 crate::ui_controls::button::quiet("Remove note")
+                    .compact()
                     .on_press_maybe(
                         self.available
                             .then(|| action(Action::DenialNote(target, request.id.clone(), false))),
@@ -722,6 +797,20 @@ impl<'a> RequestCard<'a> {
             .spacing(step::GAP_S)
             .align_y(Alignment::Center)
             .into(),
+            crate::ui_controls::field::text(field.description.as_str(), typed)
+                .id(denial_note_id(target, &request.id))
+                .name(field.label.as_str())
+                .width(Length::Fill)
+                .on_input_maybe(self.available.then_some(move |value| {
+                    action(Action::Field(
+                        target,
+                        request_id.clone(),
+                        field_id.clone(),
+                        value,
+                    ))
+                }))
+                .on_submit_maybe(refuse)
+                .into(),
         ])
         .spacing(step::GAP_XS)
         .width(Length::Fill)
@@ -854,6 +943,25 @@ impl<'a> RequestCard<'a> {
                 None => opener.into(),
             });
         }
+        if requires_answers && !submittable && request.fields.len() > 1 {
+            let answered = request
+                .fields
+                .iter()
+                .filter(|field| {
+                    self.answers
+                        .get(&(request.id.clone(), field.id.clone()))
+                        .is_some_and(|value| {
+                            let sent = value.sent(field);
+                            !sent.is_empty() && sent.iter().all(|entry| !entry.trim().is_empty())
+                        })
+                })
+                .count();
+            controls.push(
+                design::caption(format!("{answered} of {} answered", request.fields.len()))
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .into(),
+            );
+        }
         let answers: Element<'a, Message> = widget::row::with_children(controls)
             .spacing(step::GAP_S)
             .align_y(Alignment::Center)
@@ -877,8 +985,9 @@ impl<'a> RequestCard<'a> {
             );
         }
         if with_keys.is_some() || self.asks_with_keys() {
-            // Its room is there with or without keys to name, so the answers
-            // don't move under a press that brings the keyboard to them.
+            // Its room is kept before the keyboard reaches the card, so the
+            // answers do not jump from under the pointer the moment a click
+            // lands on one.
             rows.push(
                 widget::container(
                     self.key_hints()
@@ -979,7 +1088,7 @@ impl<'a> RequestCard<'a> {
                 .max(from_composer)
                 .max(design::LINE_CAPTION);
         }
-        let label = |choice: &chat::Choice| self.answer_label(&choice.id);
+        let label = |choice: &chat::Choice| self.answer_label(&choice.id).map(short_hint_label);
         let refuses = refusal(self.request).and_then(label);
         self.request
             .actions
@@ -1016,7 +1125,7 @@ impl<'a> RequestCard<'a> {
             )])),
             CardKeys::On(focus) => {
                 let hint = |key: &'static [&'static str], does: Option<&'a str>| {
-                    does.map(|does| (key, does))
+                    does.map(|does| (key, short_hint_label(does)))
                 };
                 let enter = hint(&["Enter"], self.enter_does(focus));
                 let escape = hint(&["Escape"], self.escape_does(focus));
@@ -1026,6 +1135,25 @@ impl<'a> RequestCard<'a> {
             }
         }
     }
+}
+
+/// Shortens long dynamic approval labels with quoted targets (such as
+/// `"Always allow “npm install …”"` or `"Always deny “example.com”"`) to their
+/// leading verb inside the key-hint footer so the hint stays on one line
+/// without collapsing distinct actions like `"Approve"` vs auto-accept edits.
+fn short_hint_label(label: &str) -> &str {
+    if label.chars().count() <= SHORT_HINT_LABEL {
+        return label;
+    }
+    for prefix in [chat::ALLOW_AND_REMEMBER, chat::DENY_AND_REMEMBER] {
+        if label
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with(' '))
+        {
+            return prefix;
+        }
+    }
+    label
 }
 
 /// What Escape does where `does` says, or nothing while it is held down: the
@@ -2282,5 +2410,142 @@ mod tests {
             wide.size().height,
             narrow.size().height
         );
+    }
+
+    #[test]
+    fn question_card_pins_answers_omits_boilerplate_and_shows_progress() {
+        let choice = |id: &str, label: &str| chat::Choice {
+            id: id.into(),
+            label: label.into(),
+            description: String::new(),
+        };
+        let field = |id: &str, label: &str| chat::Field {
+            id: id.into(),
+            label: label.into(),
+            description: format!("Choose {label}?"),
+            choices: vec![choice("a", "Option A"), choice("b", "Option B")],
+            multiple: false,
+            secret: false,
+            initial: String::new(),
+            choices_only: false,
+        };
+        let request = chat::Request {
+            kind: chat::RequestKind::Question,
+            id: "ask".into(),
+            title: "Claude questions".into(),
+            description: chat::CLAUDE_QUESTION_WAITING.into(),
+            fields: vec![field("q1", "First"), field("q2", "Second")],
+            actions: vec![
+                choice("allow", "Submit answers"),
+                choice("deny", "Skip questions"),
+            ],
+            subject: None,
+        };
+        let held = cards(&request);
+        let card = held.get("ask").unwrap();
+        assert!(card.keeps_answers_in_view());
+
+        let mut partial = Answers::new();
+        partial.insert(
+            ("ask".into(), "q1".into()),
+            FieldValue {
+                chosen: vec!["a".into()],
+                typed: String::new(),
+            },
+        );
+        let (shown, buttons) = read(RequestCard {
+            card: Some(card),
+            ceiling: 260.0,
+            ..RequestCard::new(
+                Target {
+                    card: CardId::new(),
+                    generation: 1,
+                },
+                AnswerContext::fixture(TerminalId::new()),
+                &request,
+                &partial,
+            )
+        });
+        let renderer = crate::app::tests::headless_renderer();
+        let mut pinned_element = RequestCard {
+            card: Some(card),
+            ceiling: 260.0,
+            ..RequestCard::new(
+                Target {
+                    card: CardId::new(),
+                    generation: 1,
+                },
+                AnswerContext::fixture(TerminalId::new()),
+                &request,
+                &partial,
+            )
+        }
+        .view();
+        let (tree, node) = laid_out(&mut pinned_element, &renderer, PANE);
+        assert!(
+            node.size().height <= 260.0,
+            "question card must stay within its ceiling: {:?}",
+            node.size()
+        );
+        let a11y = pinned_element.as_widget().a11y_nodes(
+            Layout::new(&node),
+            &tree,
+            mouse::Cursor::Unavailable,
+        );
+        let submit = button_bounds(&a11y, "Submit answers").expect("Submit answers button");
+        assert!(
+            submit.y1 <= f64::from(node.size().height),
+            "Submit answers must stay pinned inside the ceiling: {submit:?} vs {:?}",
+            node.size()
+        );
+        drop(pinned_element);
+        assert!(
+            !shown
+                .iter()
+                .any(|text| text == chat::CLAUDE_QUESTION_WAITING),
+            "redundant waiting boilerplate should be omitted: {shown:?}"
+        );
+        assert!(
+            shown.iter().any(|text| text == "1 of 2 answered"),
+            "multi-question card should show answered progress: {shown:?}"
+        );
+        assert!(
+            buttons.iter().any(|text| text == "Submit answers"),
+            "Submit answers must stay pinned inside the ceiling: {buttons:?}"
+        );
+
+        let single_codex = chat::Request {
+            title: "Codex questions".into(),
+            description: chat::CODEX_QUESTION_WAITING.into(),
+            fields: vec![field("q1", "First")],
+            ..request
+        };
+        let (codex_texts, _) = read(RequestCard::new(
+            Target {
+                card: CardId::new(),
+                generation: 1,
+            },
+            AnswerContext::fixture(TerminalId::new()),
+            &single_codex,
+            &Answers::new(),
+        ));
+        assert!(
+            codex_texts.iter().any(|text| text == "Codex question"),
+            "single Codex question must use singular title: {codex_texts:?}"
+        );
+
+        assert_eq!(
+            short_hint_label("Always allow “npm install --save-dev”"),
+            "Always allow"
+        );
+        assert_eq!(
+            short_hint_label("Always deny “registry.npmjs.org”"),
+            "Always deny"
+        );
+        assert_eq!(
+            short_hint_label("Approve and accept edits automatically"),
+            "Approve and accept edits automatically"
+        );
+        assert_eq!(short_hint_label("Allow once"), "Allow once");
     }
 }
