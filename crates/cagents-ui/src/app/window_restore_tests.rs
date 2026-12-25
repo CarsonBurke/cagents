@@ -369,9 +369,6 @@ fn a_window_that_kept_stopping_opens_on_home_with_every_pane_kept() {
     durable.cards = vec![pane.clone()].into();
     durable.focused = Some(pane.id);
     durable.active_channel = Some(id);
-    durable
-        .chat_drafts
-        .insert(pane.id, "half a sentence".into());
     durable.channels.push(ProjectChannel {
         id,
         project_id: project,
@@ -383,6 +380,7 @@ fn a_window_that_kept_stopping_opens_on_home_with_every_pane_kept() {
         focused: Some(pane.id),
         checkout: None,
     });
+    app.chat_ui.drafts.insert(pane.id, "half a sentence".into());
     drop(app.restore_worktree_scope());
     let database = directory.path().join("window.sqlite3");
     let mut restored = restart_with(app, &database, false, None, true);
