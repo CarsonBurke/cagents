@@ -251,3 +251,19 @@ fn an_agent_neither_makes_such_a_change_nor_cancels_one() {
         server.join().unwrap();
     });
 }
+
+/// As for a change that can't be cancelled: a slow link may have held it.
+#[test]
+fn a_cancellable_change_is_dated_from_what_its_window_heard_last() {
+    use crate::process::clock::BootInstant;
+
+    isolated(|window| {
+        let heard = BootInstant::now();
+        std::thread::sleep(Duration::from_millis(20));
+        let request = Request::Cancel {
+            operation: Uuid::new_v4(),
+        };
+        ask(&mut window.client, &request, SOON).unwrap();
+        assert!(window.host.client_standing().asked(3) <= heard);
+    });
+}

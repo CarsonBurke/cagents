@@ -183,3 +183,25 @@ fn a_lost_answer_offers_only_what_that_discard_saved() {
     assert_eq!(undo, Ok(None));
     assert_eq!(asked, 2);
 }
+
+/// It may have run on the device all the same.
+#[test]
+fn a_discard_with_an_unknown_outcome_is_looked_for() {
+    let unknown = MutationOutcome::OutcomeUnknown {
+        failure: crate::repository::MutationFailure::Rejected {
+            reason: "the connection closed".into(),
+        },
+    };
+    let (outcome, undo, _) = discard(vec![
+        listed(&[]),
+        Ok(RepositoryReply::Discarded(Discarded::nothing_saved(
+            unknown.clone(),
+        ))),
+    ]);
+    assert_eq!(outcome, Ok(unknown));
+    let this = saved("1", &["a.rs", "new.rs"]);
+    assert_eq!(
+        undo.unwrap_err().find(std::slice::from_ref(&this)),
+        Some(this)
+    );
+}

@@ -1342,23 +1342,29 @@ where
         .chain(&request.untracked)
         .cloned()
         .collect();
-    match ask(RepositoryRequest::DiscardUndoably(request))
+    let (outcome, undo) = match ask(RepositoryRequest::DiscardUndoably(request))
         .await
         .and_then(RepositoryReply::into_discarded)
     {
         Ok(discarded) => {
             let undo = discarded.saved();
-            (Ok(discarded.outcome), Ok(undo))
+            (Ok(discarded.outcome), undo)
         }
-        Err(error) => {
-            let lost = before.map(|before| LostDiscard {
-                before: before.into_iter().map(|saved| saved.recovery).collect(),
-                selected,
-                problem: None,
-            });
-            (Err(error), lost.map_or(Ok(None), Err))
-        }
+        Err(error) => (Err(error), None),
+    };
+    let answered = !matches!(
+        outcome,
+        Err(_) | Ok(crate::repository::MutationOutcome::OutcomeUnknown { .. })
+    );
+    if answered || undo.is_some() {
+        return (outcome, Ok(undo));
     }
+    let lost = before.map(|before| LostDiscard {
+        before: before.into_iter().map(|saved| saved.recovery).collect(),
+        selected,
+        problem: None,
+    });
+    (outcome, lost.map_or(Ok(None), Err))
 }
 
 /// A discard whose answer never came: it may have run, and what it saved can

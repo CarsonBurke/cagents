@@ -37,6 +37,23 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
         Self { repository }
     }
 
+    /// Refuses to touch another file once `change` is cancelled, or once
+    /// whoever asked for it no longer waits. `before` names what comes next.
+    fn may_go_on(
+        &self,
+        change: &str,
+        before: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<(), String> {
+        if cancellation.is_cancelled() {
+            Err(format!("{change} cancelled before {before}"))
+        } else if self.repository.executor().out_of_time() {
+            Err(format!("the {change} ran out of time before {before}"))
+        } else {
+            Ok(())
+        }
+    }
+
     fn git_pathspec_mutation<'a>(
         &self,
         worktree: &Path,
@@ -869,14 +886,10 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
             // remaining batch, whose paths are still known untouched.
             let mut failures = Vec::new();
             for (position, path) in untracked.iter().enumerate() {
-                let protected = if cancellation.is_cancelled() {
-                    Err("discard cancelled before moving the file".to_owned())
-                } else {
-                    checkout
-                        .check_locators()
-                        .map_err(|error| error.to_string())
-                        .and_then(|()| index_lock.check())
-                };
+                let protected = self
+                    .may_go_on("discard", "moving the file", cancellation)
+                    .and_then(|()| checkout.check_locators().map_err(|error| error.to_string()))
+                    .and_then(|()| index_lock.check());
                 if let Err(reason) = protected {
                     failures.extend(discard_failures(&untracked[position..], reason));
                     break;
@@ -912,9 +925,7 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
                     .map_err(|error| error.to_string())
                     .and_then(|()| index_lock.check())
                     .and_then(|()| {
-                        if cancellation.is_cancelled() {
-                            return Err("discard cancelled before moving the file".to_owned());
-                        }
+                        self.may_go_on("discard", "moving the file", cancellation)?;
                         batch
                             .preserve(&parent, &name, tracked.len() + position, &metadata)
                             .map_err(|error| {
@@ -982,9 +993,7 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
         // for once, however long the selection.
         let mut unprepared = None;
         for (position, path) in tracked.iter().enumerate() {
-            if cancellation.is_cancelled() {
-                return Err("discard cancelled before restoring any file".into());
-            }
+            self.may_go_on("discard", "restoring any file", cancellation)?;
             let kept = TrackedEntry::read(checkout.root(), path)
                 .map_err(|error| error.to_string())
                 .and_then(|entry| {
@@ -1198,24 +1207,24 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
         let mut restored = Vec::new();
         let mut failures = Vec::new();
         for (slot, path) in paths {
-            let outcome = if cancellation.is_cancelled() {
-                Err("restore cancelled before moving the file".to_owned())
-            } else {
-                checkout
-                    .check_locations()
-                    .map_err(|error| error.to_string())
-                    .and_then(|()| index_lock.check())
-                    .and_then(|()| {
-                        discard_recovery::restore_path(
-                            &batch,
-                            &slot,
-                            left.get(&slot).map(String::as_str),
-                            checkout.root(),
-                            &path,
-                        )
+            let outcome = self
+                .may_go_on("restore", "moving the file", cancellation)
+                .and_then(|()| {
+                    checkout
+                        .check_locations()
                         .map_err(|error| error.to_string())
-                    })
-            };
+                })
+                .and_then(|()| index_lock.check())
+                .and_then(|()| {
+                    discard_recovery::restore_path(
+                        &batch,
+                        &slot,
+                        left.get(&slot).map(String::as_str),
+                        checkout.root(),
+                        &path,
+                    )
+                    .map_err(|error| error.to_string())
+                });
             match outcome {
                 Ok(()) => restored.push(path),
                 Err(reason) => failures.push(MutationFailure::Path { path, reason }),

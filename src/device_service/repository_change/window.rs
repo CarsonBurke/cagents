@@ -111,11 +111,7 @@ impl Change for Command {
     }
 
     fn ask_older(self, client: &mut ControlClient) -> Result<String, Failure> {
-        match client.device_operation(Operation::Repository(self.0)) {
-            Ok(device_service::Reply::Repository(reply)) => Ok(reply),
-            Ok(_) => Err(unreadable()),
-            Err(error) => Err(failure(error)),
-        }
+        whole_through(client, self.0)
     }
 }
 
@@ -192,15 +188,7 @@ fn change_on_device<C: Change>(
     change_through(
         change,
         cancel,
-        || {
-            device_service::connect_described(
-                Authority::from_environment(),
-                crate::control::daemon_autostart_disabled(),
-                selected_socket,
-                device_service::ready_client,
-                device_service::reader_message,
-            )
-        },
+        connect,
         Arc::new(|| {
             device_service::connect_to_cancel(
                 Authority::from_environment(),
@@ -210,6 +198,36 @@ fn change_on_device<C: Change>(
                 device_service::reader_message,
             )
         }),
+    )
+}
+
+/// Has the selected device carry out `request`, a
+/// [`RepositoryRequest`](crate::repository::RepositoryRequest) as JSON that
+/// nothing may stop half way, and returns its reply as JSON.
+///
+/// This gives up after two minutes. A device that is up to date hasn't begun
+/// it by then, or is done with it; an older one may make the change yet.
+pub fn change_whole(request: String) -> Result<String, Failure> {
+    whole_through(&mut connect().map_err(Failure::Failed)?, request)
+}
+
+fn whole_through(client: &mut ControlClient, request: String) -> Result<String, Failure> {
+    match client.device_operation(Operation::Repository(request)) {
+        Ok(device_service::Reply::Repository(reply)) => Ok(reply),
+        Ok(_) => Err(unreadable()),
+        Err(error) => Err(failure(error)),
+    }
+}
+
+/// A connection of its own for each change. The device counts how long a
+/// change has been waited for from when it last answered on that connection.
+fn connect() -> Result<ControlClient, String> {
+    device_service::connect_described(
+        Authority::from_environment(),
+        crate::control::daemon_autostart_disabled(),
+        selected_socket,
+        device_service::ready_client,
+        device_service::reader_message,
     )
 }
 

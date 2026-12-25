@@ -343,6 +343,33 @@ fn a_change_cancelled_first_is_never_sent() {
     assert!(peers.try_recv().is_err());
 }
 
+/// Sends a change that can't be stopped, and returns the device's end of it.
+fn begin_whole() -> (Changing, Peer, u64) {
+    let (connect, peers) = device(false);
+    let changing = thread::spawn(move || whole_through(&mut connect().unwrap(), "discard".into()));
+    let mut peer = peers.recv_timeout(SOON).unwrap();
+    let Frame::Baseline(envelope) = peer.frame() else {
+        panic!("every device knows this request");
+    };
+    assert!(matches!(
+        &envelope.request,
+        ClientRequest::DeviceOperation { operation: Operation::Repository(request) }
+            if request == "discard"
+    ));
+    (changing, peer, envelope.request_id)
+}
+
+#[test]
+fn only_a_devices_refusal_says_that_a_whole_change_was_not_made() {
+    let (changing, peer, _) = begin_whole();
+    drop(peer);
+    assert!(matches!(changing.join().unwrap(), Err(Failure::Unknown(_))));
+
+    let (changing, mut peer, id) = begin_whole();
+    peer.refuse(id, ProtocolErrorCode::InvalidRequest);
+    assert!(matches!(changing.join().unwrap(), Err(Failure::Failed(_))));
+}
+
 type CheckingOut = thread::JoinHandle<Result<VerifiedPrCheckout, Failure>>;
 
 fn begin_checkout(

@@ -185,6 +185,7 @@ fn execute(
                 Operation::Repository(request) => cagents_source_control::device::execute_for_peer(
                     request,
                     stream.map(AsFd::as_fd),
+                    host.client_standing().asked(client_id),
                 ),
                 Operation::RepositorySave(part) => {
                     device_service::editor_save::receive(client_id, part, |write| {
@@ -198,7 +199,10 @@ fn execute(
                 Operation::ConversationHistory(request) => {
                     conversation_history(host, shared, request)
                 }
-                operation => device_service::execute(operation),
+                operation => device_service::execute_asked(
+                    operation,
+                    host.client_standing().asked(client_id),
+                ),
             };
             reply.map_err(|message| {
                 ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)

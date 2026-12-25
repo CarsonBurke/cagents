@@ -64,6 +64,7 @@ use subscriptions::Subscriptions;
 pub(super) use transcript::before_metadata_read;
 pub(super) use transcript::{DescriptorProjection, resolve_current_transcript};
 
+use crate::process::clock::BootInstant;
 #[cfg(test)]
 use crate::terminal_ipc::MobileBridgeEndpoints;
 #[cfg(test)]
@@ -1702,6 +1703,8 @@ pub(in crate::host) struct ClientPeer {
     unconfined: bool,
     /// What the daemon saw of the peer's process inside a terminal.
     presenter: Option<std::sync::Arc<crate::agent_execution::Presenter>>,
+    /// See [`SharedClientStanding::asked`].
+    asked: Option<BootInstant>,
 }
 
 #[derive(Default)]
@@ -1759,8 +1762,30 @@ impl SharedClientStanding {
                 requires_session_authority,
                 unconfined,
                 presenter,
+                asked: None,
             },
         );
+    }
+
+    /// Keeps the earliest moment at which `client` can have asked for the
+    /// change being answered: when it was last told anything, as it asks for
+    /// one only after hearing that.
+    pub(in crate::host) fn record_asked(&self, client: ClientId, asked: BootInstant) {
+        if let Some(peer) = self.lock().peers.get_mut(&client) {
+            peer.asked = Some(asked);
+        }
+    }
+
+    /// The earliest moment at which `client` can have asked for the change
+    /// being answered. A stalled link may have held it since, so its arrival
+    /// says nothing of how long its window has waited, and the clocks of the
+    /// two computers can't be compared.
+    pub(in crate::host) fn asked(&self, client: ClientId) -> BootInstant {
+        self.lock()
+            .peers
+            .get(&client)
+            .and_then(|peer| peer.asked)
+            .unwrap_or_else(BootInstant::now)
     }
 
     pub(in crate::host) fn disconnect(&self, client: ClientId) {
@@ -1820,6 +1845,7 @@ impl SharedClientStanding {
                     requires_session_authority: false,
                     unconfined,
                     presenter: None,
+                    asked: None,
                 },
             );
         }

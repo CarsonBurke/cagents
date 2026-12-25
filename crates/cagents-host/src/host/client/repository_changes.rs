@@ -100,8 +100,8 @@ fn run(
     // the daemon doesn't close under Git.
     let _shared = enter(&gate, arrived, running.cancellation())?;
     admit_shared_request(host, client_id, &baseline)?;
-    cagents_source_control::device::change(request, arrived, running.cancellation())
-        .map_err(refused)
+    let asked = host.client_standing().asked(client_id);
+    cagents_source_control::device::change(request, asked, running.cancellation()).map_err(refused)
 }
 
 /// Unlike [`run`], leaves the gate while Git works: a fetch can take minutes,

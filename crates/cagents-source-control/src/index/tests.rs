@@ -1994,3 +1994,127 @@ fn undoing_a_discard_twice_says_nothing_is_kept() {
         "{failure}"
     );
 }
+
+/// Runs Git for real, for someone who stops waiting once `F` says so.
+struct WaitedForUntil<F>(F);
+
+impl<F: Fn() -> bool + Send + Sync> ProcessExecutor for WaitedForUntil<F> {
+    fn execute(
+        &self,
+        command: &CommandSpec,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, ProcessFailure> {
+        cagents::process::SystemProcessExecutor.execute(command, cancellation)
+    }
+
+    fn out_of_time(&self) -> bool {
+        (self.0)()
+    }
+}
+
+/// A checkout with two untracked files selected for a discard, and how many of
+/// them are there.
+fn two_drafts(
+    worktree: &Path,
+) -> (
+    DiscardRequest,
+    impl Fn() -> usize + Clone + Send + Sync + use<>,
+) {
+    let mut request = mixed_changes(worktree);
+    fs::write(worktree.join("new/other"), "untracked\n").unwrap();
+    request.tracked.clear();
+    request.untracked = ["new/file", "new/other"].map(path).to_vec();
+    let files = ["new/file", "new/other"].map(|name| worktree.join(name));
+    let there = move || files.iter().filter(|file| file.exists()).count();
+    (request, there)
+}
+
+/// Whoever asked may write to the files that are left from then on.
+#[test]
+fn a_discard_takes_no_file_once_its_time_is_up() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    let (request, there) = two_drafts(&worktree);
+    let cancel = CancellationToken::new();
+    let counted = there.clone();
+    let service = RepositoryService::new("git", Arc::new(WaitedForUntil(move || counted() < 2)));
+    let discarded = Index::new(&service)
+        .discard_undoably(&request, &cancel)
+        .unwrap();
+    let MutationOutcome::PartiallyApplied { paths, failures } = &discarded.outcome else {
+        panic!("{discarded:?}");
+    };
+    assert_eq!((paths.len(), failures.len()), (1, 1), "{discarded:?}");
+    assert!(
+        failures[0].to_string().contains("ran out of time"),
+        "{failures:?}"
+    );
+    assert_eq!(there(), 1);
+
+    // What it took can be put back.
+    let service = self::service();
+    let restored = Index::new(&service)
+        .restore_discarded(&worktree, None, &discarded.recovery.unwrap(), &cancel)
+        .unwrap();
+    assert_eq!(restored.recovery, None, "{restored:?}");
+    assert_eq!(there(), 2);
+}
+
+#[test]
+fn a_discard_replaces_no_tracked_file_once_its_time_is_up() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    let request = mixed_changes(&worktree);
+    let service = RepositoryService::new("git", Arc::new(WaitedForUntil(|| true)));
+    let index = Index::new(&service);
+    let discarded = index
+        .discard_undoably(&request, &CancellationToken::new())
+        .unwrap();
+    assert!(
+        matches!(&discarded.outcome, MutationOutcome::NotApplied { failure }
+            if failure.to_string().contains("ran out of time")),
+        "{discarded:?}"
+    );
+    assert_eq!(discarded.recovery, None);
+    assert_eq!(
+        fs::read(worktree.join("modified")).unwrap(),
+        b"an hour of work\n"
+    );
+    assert!(worktree.join("new/file").exists());
+    assert!(!worktree.join(".git/index.lock").exists());
+    assert!(index.saved_discards(&worktree).unwrap().is_empty());
+}
+
+#[test]
+fn an_undo_that_ran_out_of_time_can_be_finished_later() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    let (request, there) = two_drafts(&worktree);
+    let cancel = CancellationToken::new();
+    let service = self::service();
+    let index = Index::new(&service);
+    let recovery = undoable(index.discard_undoably(&request, &cancel).unwrap());
+    assert_eq!(there(), 0);
+
+    let counted = there.clone();
+    let hurried = RepositoryService::new("git", Arc::new(WaitedForUntil(move || counted() > 0)));
+    let restored = Index::new(&hurried)
+        .restore_discarded(&worktree, None, &recovery, &cancel)
+        .unwrap();
+    let MutationOutcome::PartiallyApplied { paths, failures } = &restored.outcome else {
+        panic!("{restored:?}");
+    };
+    assert_eq!((paths.len(), failures.len()), (1, 1), "{restored:?}");
+    assert!(
+        failures[0].to_string().contains("ran out of time"),
+        "{failures:?}"
+    );
+    assert_eq!(there(), 1);
+
+    let saved = index.saved_discards(&worktree).unwrap().remove(0);
+    let restored = index
+        .restore_discarded(&worktree, None, &saved.recovery, &cancel)
+        .unwrap();
+    assert_eq!(restored.recovery, None, "{restored:?}");
+    assert_eq!(there(), 2);
+}

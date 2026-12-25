@@ -7743,3 +7743,44 @@ fn handshake_records_linux_peer_confinement_from_socket() {
     drop(control);
     server_thread.join().unwrap();
 }
+
+/// A request's own arrival says nothing of how long a slow link held it, so a
+/// change's limits count from when its window was last told something.
+#[test]
+fn a_change_is_dated_from_what_its_window_heard_last() {
+    use crate::{control::ControlClient, device_service::Operation, process::clock::BootInstant};
+
+    let (_, host) = panic_test_host("asked");
+    let (client, server) = UnixStream::pair().unwrap();
+    let (dated, dates) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        serve_connection(
+            server,
+            7,
+            host,
+            |host, client, request, stream, transcript| {
+                if matches!(request, ClientRequest::DeviceOperation { .. }) {
+                    dated.send(host.client_standing().asked(client)).unwrap();
+                }
+                process_wire_request(host, client, request, Some(stream), transcript)
+            },
+        );
+    });
+    let mut client = ControlClient::from_stream(client).unwrap();
+    let mut heard = BootInstant::now();
+    let mut earliest = None;
+    for _ in 0..2 {
+        // The link holds the request back.
+        thread::sleep(Duration::from_millis(20));
+        let sent = BootInstant::now();
+        let refused = client.device_operation(Operation::Repository(String::new()));
+        assert!(refused.is_err());
+        let asked = dates.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(asked <= heard, "it was dated after its window last heard");
+        assert!(earliest.is_none_or(|earliest| asked >= earliest));
+        heard = BootInstant::now();
+        earliest = Some(sent);
+    }
+    drop(client);
+    server.join().unwrap();
+}
