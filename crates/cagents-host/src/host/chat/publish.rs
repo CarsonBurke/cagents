@@ -606,6 +606,13 @@ fn start_publishing_inner(
         } else {
             None
         };
+    // What a window may still ask for it by. After a restart of the computer,
+    // chats come back as that finds them.
+    let held_since_boot = held_from_lost_daemon.as_ref().filter(|held| {
+        held.proof
+            .as_ref()
+            .is_some_and(|proof| proof.boot_id == allocator.boot_id)
+    });
     let owned = source.is_none() && listeners.claim(&mut session, &allocator);
     let owned_socket = owned.then(|| {
         session
@@ -745,18 +752,26 @@ fn start_publishing_inner(
         None
     };
     #[cfg(target_os = "macos")]
-    if source.is_none()
+    let ambient_path = if source.is_none()
         && restart_launch.is_none()
         && !saved_history_only
         && session.launch.session_id.is_none()
         && let Some(login_path) = crate::account::probe::current_search_path()
         && let Some(path) = combined_login_search_path(&process_launch.recipe, &login_path)
     {
-        process_launch
-            .recipe
-            .environment
-            .insert("PATH".into(), path);
-    }
+        if process_launch.recipe.environment.get("PATH") == Some(&path) {
+            None
+        } else {
+            Some(
+                process_launch
+                    .recipe
+                    .environment
+                    .insert("PATH".into(), path),
+            )
+        }
+    } else {
+        None
+    };
     // A begun thread's bare remote joins the account's shared daemon, which
     // owns the thread while it runs. With nothing serving that daemon, the
     // thread is reopened from its history on a listener of its own instead of
@@ -1430,10 +1445,8 @@ fn start_publishing_inner(
                 .map_err(setup_error)?;
         }
         spec.withhold_environment();
-        let recovery_environment = spec.environment.clone();
-        #[cfg(target_os = "linux")]
         let recovery_environment = {
-            let mut environment = recovery_environment;
+            let mut environment = spec.environment.clone();
             // A successor resolves its own ambient shell PATH. Continue to
             // compare exact recorded/client selections and account settings.
             if let Some(before_resolution) = ambient_path {
@@ -1750,6 +1763,20 @@ fn start_publishing_inner(
             let _ = handle.close();
             return Err(retryable_unavailable(failure));
         }
+        // The agent and its pane keep what they held from the lost daemon until
+        // the conversation is open in its helper. If it can't be opened, they
+        // still show a chat that can be reopened, and its helper ends: it would
+        // pass for the conversation's owner, and keep the next start out.
+        if remote
+            && held_since_boot.is_some()
+            && let Err(failure) = confirm_reopened_conversation(host, &handle, &session)
+        {
+            let _ = handle.close();
+            if let Some(context) = &execution {
+                retained_actor::end_uninstalled_startup(host, &startup_source, context);
+            }
+            return Err(failure);
+        }
         if let Some((source, mut frozen)) = pending_fresh {
             let committed = confirm_fresh_session(
                 &handle,
@@ -1880,12 +1907,11 @@ fn start_publishing_inner(
                     .unwrap_or_else(|p| p.into_inner())
                     .stop_agent_process(&ended, super::super::agent_execution::now())
                     .map_err(retryable_unavailable)?;
-                aliases.push(ended);
-                // As its pane saved it, with the conversation's name.
-                aliases.push(crate::agent_execution::HostedSession::Chat(Session {
-                    proof: held.proof.clone(),
-                    ..requested_source.clone()
-                }));
+                aliases.extend(
+                    native_recovery::lost_daemon_sources(held, &requested_source)
+                        .into_iter()
+                        .map(crate::agent_execution::HostedSession::Chat),
+                );
             }
             session = retained_actor::publish_authenticated_source_for_start(
                 host,
@@ -2200,11 +2226,18 @@ fn start_publishing_inner(
             record.carry_subscribers(previous, installed_handle.observe_next_update());
         }
         let retired = state.chats.insert(id, record);
-        // The agent holds it already, before the provider has opened the
-        // conversation. If that fails, the agent stays, to be resumed.
+        // The agent holds it already. If the start still fails, the agent stays,
+        // to be resumed.
         if remote && held_from_lost_daemon.is_some() {
             let work = state.chat_work(id, execution_instance);
             state.idle_adoptions.insert(id, work);
+        }
+        if remote && let Some(held) = held_since_boot {
+            let sources = native_recovery::retained_upgrade_sources(
+                native_recovery::lost_daemon_sources(held, &requested_source),
+                &session,
+            );
+            state.upgrade_chats.insert(id, sources);
         }
         if let Some(previous) = &retired {
             host.exited_queue_archive()

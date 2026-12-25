@@ -1086,6 +1086,89 @@ fn wait_on_agent_rechecks_a_live_turn_after_its_standing_run_settled() {
     server.join().unwrap();
 }
 
+/// A Codex agent whose run succeeded, waited for while its listings say
+/// `listed`, one after the other.
+fn wait_for_codex(listed: Vec<State>, timeout: Duration) -> Waited {
+    let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+    let (_, reply) = running();
+    let ObservedStatus {
+        mut agent, mut run, ..
+    } = status_reply(reply).unwrap();
+    agent.spec.provider = Provider::Codex;
+    run.state = State::Succeeded;
+    run.finished_ms = Some(2);
+    let run_id = run.id;
+    let target = WaitTarget::Agent {
+        agent: agent.id,
+        run: run_id,
+    };
+    let server = thread::spawn(move || {
+        answer(&mut server_stream, |_| true, connected());
+        answer(
+            &mut server_stream,
+            |request| matches!(request, ClientRequest::Agent { operation: Operation::Run(id), .. } if *id == run_id),
+            ServerResponse::Agent(Reply::Status {
+                agent: agent.clone(),
+                run,
+            }),
+        );
+        for state in listed {
+            answer(
+                &mut server_stream,
+                |request| {
+                    matches!(
+                        request,
+                        ClientRequest::Agent {
+                            operation: Operation::List,
+                            ..
+                        }
+                    )
+                },
+                ServerResponse::Agent(Reply::Listed(vec![Summary {
+                    agent: agent.clone(),
+                    run: run_id,
+                    state,
+                }])),
+            );
+        }
+        assert!(
+            read_frame::<ClientEnvelope>(&mut server_stream)
+                .unwrap()
+                .is_none(),
+            "nothing more is asked"
+        );
+    });
+    let mut client = ControlClient::from_stream(client_stream).unwrap();
+    let waited = client
+        .wait_agents(Authority::default(), &[target], false, false, timeout)
+        .unwrap();
+    drop(client);
+    server.join().unwrap();
+    waited
+}
+
+#[test]
+fn agent_wait_outlasts_the_moment_between_two_turns_of_a_goal() {
+    let waited = wait_for_codex(
+        vec![
+            State::Succeeded,
+            State::Running,
+            State::Succeeded,
+            State::Succeeded,
+        ],
+        Duration::from_secs(10),
+    );
+    assert_eq!(waited.ended_by(), "runs");
+    assert_eq!(waited.statuses[0].state, State::Succeeded);
+}
+
+#[test]
+fn agent_wait_that_ends_at_an_idle_codex_agent_has_not_timed_out() {
+    let waited = wait_for_codex(vec![State::Succeeded], Duration::from_millis(400));
+    assert!(!waited.timed_out);
+    assert_eq!(waited.ended_by(), "runs");
+}
+
 #[test]
 fn agent_wait_reports_input_needed_ahead_of_an_unsent_prompt() {
     // Whether another prompt was queued behind it since the wait began.
@@ -1426,7 +1509,7 @@ fn requests_say_what_each_action_does() {
         ),
         "{text}"
     );
-    let text = requests_lines(agent, &[claude], Handles::default());
+    let text = requests_lines(agent, std::slice::from_ref(&claude), Handles::default());
     assert!(
         text.contains("  --field Report=…  Which crash report?\n"),
         "{text}"
@@ -1465,6 +1548,25 @@ fn requests_say_what_each_action_does() {
         ),
         "{text}"
     );
+
+    // One the caller has no answer to give offers none, and still says what
+    // is asked.
+    let unanswerable = Request {
+        id: "theirs".into(),
+        description: "Ask the person to answer it.".into(),
+        actions: vec![],
+        ..claude
+    };
+    assert_eq!(
+        requests_lines(
+            agent,
+            std::slice::from_ref(&unanswerable),
+            Handles::default()
+        ),
+        "request theirs: Claude questions\n  Ask the person to answer it.\n  actions: (none accepted here)\n  asks:  Report: Which crash report?"
+    );
+    let text = requests_lines(agent, &[unanswerable, request.clone()], Handles::default());
+    assert!(text.contains(" plan-1 ACTION"), "{text}");
 
     // A patch keeps its tabs and shows what would act on the terminal.
     let patch = Request {
@@ -4883,9 +4985,8 @@ fn never_started_cancelled_agent_omits_transcript_hint() {
 }
 
 #[test]
-fn requests_command_distinguishes_active_and_settled_decline_only_runs() {
-    use cagents::chat::{Choice, Request, RequestKind};
-    use cagents::terminal::ipc::ProtocolError;
+fn requests_and_answer_commands_render_daemon_filtered_requests_without_extra_rpcs() {
+    use cagents::chat::{Choice, Field, Request, RequestKind};
 
     let entry = summary(
         "11111111-0000-4000-8000-000000000001",
@@ -4897,30 +4998,21 @@ fn requests_command_distinguishes_active_and_settled_decline_only_runs() {
         label: label.into(),
         description: String::new(),
     };
-    let capacity_ok = || ServerResponse::ChatCapacity {
-        capacity: cagents::terminal::ipc::ChatCapacity {
-            used: 0,
-            resident: 0,
-            spawning: 0,
-            limit: 1,
-            residents: Vec::new(),
-            omitted_residents: 0,
-        },
-        persistence_warning: None,
-    };
-    let active_request = Request {
+    let filtered_request = Request {
         kind: RequestKind::Approval,
-        id: "req-active".into(),
+        id: "req-1".into(),
         title: "Allow Bash?".into(),
-        description: "cargo test".into(),
+        description: "cargo test\n\nThe child's run has ended (Succeeded), so you can only refuse this request. Refuse it, then send the child a new message with `cagents agent send`, or ask the person or an agent with Full approvals to answer it in cagents.".into(),
         fields: Vec::new(),
-        actions: vec![choice("allow", "Allow"), choice("deny", "Deny")],
+        actions: vec![choice("deny", "Deny")],
         subject: None,
     };
 
-    // Active run: offers both allow and deny with the normal answer hint and no Status probe.
+    // `agent requests` makes a single `Operation::Requests` call, emits no
+    // `decline_only` JSON fields, and shows the daemon's explanation from
+    // `request.description`.
     let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
-    let active_reply = active_request.clone();
+    let reply = filtered_request.clone();
     let server = thread::spawn(move || {
         answer(&mut server_stream, |_| true, connected());
         answer(
@@ -4934,7 +5026,7 @@ fn requests_command_distinguishes_active_and_settled_decline_only_runs() {
                     } if *id == agent_id
                 )
             },
-            ServerResponse::Agent(Reply::Requests(vec![active_reply])),
+            ServerResponse::Agent(Reply::Requests(vec![reply])),
         );
         assert!(
             read_frame::<ClientEnvelope>(&mut server_stream)
@@ -4948,195 +5040,51 @@ fn requests_command_distinguishes_active_and_settled_decline_only_runs() {
     });
     session.summaries = Some(vec![entry.clone()]);
     session.connection = Some(ControlClient::from_stream(client_stream).unwrap());
-    let output = requests_command(&mut session, &agent_id.to_string()).unwrap();
-    assert!(output.human.contains("\n    allow\n"), "{}", output.human);
-    assert!(output.human.contains("\n    deny\n"), "{}", output.human);
-    assert!(!output.human.contains("already ended"), "{}", output.human);
-    assert!(output.data["decline_only"].is_null(), "{}", output.data);
-    drop(session);
-    server.join().unwrap();
-
-    // Settled run (Succeeded) for a limited hosted agent with only a declining
-    // action: explains why and how to continue without ever authenticating
-    // `Session`'s command socket.
-    let decline_only_request = Request {
-        actions: vec![choice("deny", "Deny")],
-        ..active_request.clone()
-    };
-    let settled_agent = entry.agent.clone();
-    let settled_run = Run {
-        id: entry.run,
-        agent: agent_id,
-        state: State::Succeeded,
-        revision: 1,
-        accepted_ms: 0,
-        started_ms: Some(1),
-        finished_ms: Some(2),
-        provider_key: None,
-        result: Default::default(),
-    };
-    let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
-    let settled_agent_reply = settled_agent.clone();
-    let settled_run_reply = settled_run.clone();
-    let decline_only_reply = decline_only_request.clone();
-    let server = thread::spawn(move || {
-        answer(&mut server_stream, |_| true, connected());
-        answer(
-            &mut server_stream,
-            |request| {
-                matches!(
-                    request,
-                    ClientRequest::Agent {
-                        operation: Operation::Requests(id),
-                        ..
-                    } if *id == agent_id
-                )
-            },
-            ServerResponse::Agent(Reply::Requests(vec![decline_only_reply])),
-        );
-        answer(
-            &mut server_stream,
-            |request| {
-                matches!(
-                    request,
-                    ClientRequest::Agent {
-                        operation: Operation::Status(id),
-                        ..
-                    } if *id == agent_id
-                )
-            },
-            ServerResponse::Agent(Reply::Status {
-                agent: settled_agent_reply,
-                run: settled_run_reply,
-            }),
-        );
-        assert!(
-            read_frame::<ClientEnvelope>(&mut server_stream)
-                .unwrap()
-                .is_none()
-        );
-    });
-    let mut session = Session::new(&ServiceRequestContext {
-        authority: Authority::session("limited-agent".into()),
-        person_in_shell: Some(false),
-    });
-    session.summaries = Some(vec![entry.clone()]);
-    session.connection = Some(ControlClient::from_stream(client_stream).unwrap());
-    session.reaches_any = Some(false);
     let output = requests_command(&mut session, &agent_id.to_string()).unwrap();
     assert!(!output.human.contains("\n    allow"), "{}", output.human);
     assert!(output.human.contains("\n    deny\n"), "{}", output.human);
     assert!(
         output
             .human
-            .contains("already ended (Succeeded), so only declining is accepted here"),
+            .contains("The child's run has ended (Succeeded)"),
         "{}",
         output.human
     );
     assert!(
-        output
-            .human
-            .contains("agent answer 11111111 req-active deny` declines it"),
+        output.human.contains("agent answer 11111111 req-1 ACTION"),
         "{}",
         output.human
     );
+    assert!(output.data.get("decline_only").is_none(), "{}", output.data);
     assert!(
-        output
-            .human
-            .contains("agent send 11111111 PROMPT` starts a new run afterwards"),
-        "{}",
-        output.human
-    );
-    assert_eq!(output.data["decline_only"], json!(true));
-    assert!(
-        output.data["decline_only_reason"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("Succeeded") && reason.contains("Decline it")),
+        output.data.get("decline_only_reason").is_none(),
         "{}",
         output.data
     );
     drop(session);
     server.join().unwrap();
 
-    // Settled run with an ACP `reject_once` option carrying a custom label:
-    // recognized via `ACP_REJECT_ONCE_DESCRIPTION`.
-    let acp_custom_decline = Request {
-        actions: vec![Choice {
-            id: "opt-refuse".into(),
-            label: "Don't allow".into(),
-            description: cagents::chat::ACP_REJECT_ONCE_DESCRIPTION.into(),
+    // A request with no accepted actions prints `asks:` instead of `--field`
+    // flags and omits the `agent answer` hint, still with a single RPC.
+    let unanswerable = Request {
+        kind: RequestKind::Question,
+        id: "req-2".into(),
+        title: "Codex questions".into(),
+        description: "The child's run has ended (Interrupted), so you could only refuse this request, and cagents knows none of its answers to do that. Ask the person or an agent with Full approvals to answer it in cagents.".into(),
+        fields: vec![Field {
+            id: "target".into(),
+            label: "Target".into(),
+            description: "Which branch?".into(),
+            choices: Vec::new(),
+            multiple: false,
+            secret: false,
+            initial: String::new(),
+            choices_only: false,
         }],
-        ..active_request.clone()
-    };
-    let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
-    let settled_agent_reply = settled_agent.clone();
-    let settled_run_reply = settled_run.clone();
-    let server = thread::spawn(move || {
-        answer(&mut server_stream, |_| true, connected());
-        answer(
-            &mut server_stream,
-            |request| {
-                matches!(
-                    request,
-                    ClientRequest::Agent {
-                        operation: Operation::Requests(id),
-                        ..
-                    } if *id == agent_id
-                )
-            },
-            ServerResponse::Agent(Reply::Requests(vec![acp_custom_decline])),
-        );
-        answer(
-            &mut server_stream,
-            |request| {
-                matches!(
-                    request,
-                    ClientRequest::Agent {
-                        operation: Operation::Status(id),
-                        ..
-                    } if *id == agent_id
-                )
-            },
-            ServerResponse::Agent(Reply::Status {
-                agent: settled_agent_reply,
-                run: settled_run_reply,
-            }),
-        );
-        assert!(
-            read_frame::<ClientEnvelope>(&mut server_stream)
-                .unwrap()
-                .is_none()
-        );
-    });
-    let mut session = Session::new(&ServiceRequestContext {
-        authority: Authority::session("limited-agent".into()),
-        person_in_shell: Some(false),
-    });
-    session.summaries = Some(vec![entry.clone()]);
-    session.connection = Some(ControlClient::from_stream(client_stream).unwrap());
-    session.reaches_any = Some(false);
-    let output = requests_command(&mut session, &agent_id.to_string()).unwrap();
-    assert_eq!(output.data["decline_only"], json!(true));
-    assert!(
-        output
-            .human
-            .contains("agent answer 11111111 req-active opt-refuse` declines it"),
-        "{}",
-        output.human
-    );
-    drop(session);
-    server.join().unwrap();
-
-    // Settled run with no declining actions available for a limited hosted agent:
-    // omits the answer hint.
-    let no_actions_request = Request {
         actions: Vec::new(),
-        ..active_request
+        subject: None,
     };
     let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
-    let settled_agent_reply = settled_agent;
-    let settled_run_reply = settled_run;
-    let no_actions_reply = no_actions_request.clone();
     let server = thread::spawn(move || {
         answer(&mut server_stream, |_| true, connected());
         answer(
@@ -5150,23 +5098,7 @@ fn requests_command_distinguishes_active_and_settled_decline_only_runs() {
                     } if *id == agent_id
                 )
             },
-            ServerResponse::Agent(Reply::Requests(vec![no_actions_reply])),
-        );
-        answer(
-            &mut server_stream,
-            |request| {
-                matches!(
-                    request,
-                    ClientRequest::Agent {
-                        operation: Operation::Status(id),
-                        ..
-                    } if *id == agent_id
-                )
-            },
-            ServerResponse::Agent(Reply::Status {
-                agent: settled_agent_reply,
-                run: settled_run_reply,
-            }),
+            ServerResponse::Agent(Reply::Requests(vec![unanswerable])),
         );
         assert!(
             read_frame::<ClientEnvelope>(&mut server_stream)
@@ -5180,7 +5112,6 @@ fn requests_command_distinguishes_active_and_settled_decline_only_runs() {
     });
     session.summaries = Some(vec![entry.clone()]);
     session.connection = Some(ControlClient::from_stream(client_stream).unwrap());
-    session.reaches_any = Some(false);
     let output = requests_command(&mut session, &agent_id.to_string()).unwrap();
     assert!(
         output.human.contains("actions: (none accepted here)"),
@@ -5188,145 +5119,20 @@ fn requests_command_distinguishes_active_and_settled_decline_only_runs() {
         output.human
     );
     assert!(
-        output
-            .human
-            .contains("already ended (Succeeded), and no declining action is available"),
+        output.human.contains("  asks:  Target: Which branch?"),
         "{}",
         output.human
     );
+    assert!(!output.human.contains("--field"), "{}", output.human);
     assert!(!output.human.contains("agent answer"), "{}", output.human);
+    assert!(output.data.get("decline_only").is_none(), "{}", output.data);
     drop(session);
     server.join().unwrap();
 
-    // The person (`Authority::default()`) reaches any agent and is never flagged
-    // `decline_only: true` or told to ask the person, even with empty/decline actions.
-    for person_request in [decline_only_request.clone(), no_actions_request] {
-        let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
-        let server = thread::spawn(move || {
-            answer(&mut server_stream, |_| true, connected());
-            answer(
-                &mut server_stream,
-                |request| {
-                    matches!(
-                        request,
-                        ClientRequest::Agent {
-                            operation: Operation::Requests(id),
-                            ..
-                        } if *id == agent_id
-                    )
-                },
-                ServerResponse::Agent(Reply::Requests(vec![person_request])),
-            );
-            assert!(
-                read_frame::<ClientEnvelope>(&mut server_stream)
-                    .unwrap()
-                    .is_none()
-            );
-        });
-        let mut session = Session::new(&ServiceRequestContext {
-            authority: Authority::default(),
-            person_in_shell: Some(false),
-        });
-        session.summaries = Some(vec![entry.clone()]);
-        session.connection = Some(ControlClient::from_stream(client_stream).unwrap());
-        let output = requests_command(&mut session, &agent_id.to_string()).unwrap();
-        assert!(output.data["decline_only"].is_null(), "{}", output.data);
-        assert!(!output.human.contains("already ended"), "{}", output.human);
-        assert!(!output.human.contains("ask the person"), "{}", output.human);
-        drop(session);
-        server.join().unwrap();
-    }
-
-    // A local Full-approvals agent reaches any agent (probed on its own
-    // disposable connection via `has_full_approvals`) and is not flagged
-    // `decline_only: true` either.
-    for allows in [true, false] {
-        let (probe_client, mut probe_server) = UnixStream::pair().unwrap();
-        let capacity_reply = capacity_ok();
-        let probe = thread::spawn(move || {
-            answer(&mut probe_server, |_| true, connected());
-            answer(
-                &mut probe_server,
-                |request| matches!(request, ClientRequest::Authenticate { .. }),
-                ServerResponse::Accepted,
-            );
-            if allows {
-                answer(
-                    &mut probe_server,
-                    |request| matches!(request, ClientRequest::ChatCapacityInspect),
-                    capacity_reply,
-                );
-            } else {
-                let req: ClientEnvelope = read_frame(&mut probe_server).unwrap().unwrap();
-                assert!(matches!(req.request, ClientRequest::ChatCapacityInspect));
-                write_frame(
-                    &mut probe_server,
-                    &ServerEnvelope {
-                        version: PROTOCOL_VERSION,
-                        request_id: Some(req.request_id),
-                        proof: proof(),
-                        message: ServerMessage::Error(ProtocolError::new(
-                            ProtocolErrorCode::PermissionDenied,
-                            "limited agent",
-                            false,
-                        )),
-                    },
-                )
-                .unwrap();
-            }
-            assert!(
-                read_frame::<ClientEnvelope>(&mut probe_server)
-                    .unwrap()
-                    .is_none()
-            );
-        });
-        assert_eq!(
-            super::super::has_full_approvals(
-                ControlClient::from_stream(probe_client).unwrap(),
-                Authority::session("probe-agent".into()),
-            ),
-            allows
-        );
-        probe.join().unwrap();
-    }
-
+    // `agent answer` renders remaining daemon-filtered requests directly with
+    // no extra `Operation::Status` probe and no `decline_only` JSON keys.
     let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
-    let server = thread::spawn(move || {
-        answer(&mut server_stream, |_| true, connected());
-        answer(
-            &mut server_stream,
-            |request| {
-                matches!(
-                    request,
-                    ClientRequest::Agent {
-                        operation: Operation::Requests(id),
-                        ..
-                    } if *id == agent_id
-                )
-            },
-            ServerResponse::Agent(Reply::Requests(vec![decline_only_request])),
-        );
-        assert!(
-            read_frame::<ClientEnvelope>(&mut server_stream)
-                .unwrap()
-                .is_none()
-        );
-    });
-    let mut session = Session::new(&ServiceRequestContext {
-        authority: Authority::session("full-agent".into()),
-        person_in_shell: Some(false),
-    });
-    session.summaries = Some(vec![entry.clone()]);
-    session.connection = Some(ControlClient::from_stream(client_stream).unwrap());
-    session.reaches_any = Some(true);
-    let output = requests_command(&mut session, &agent_id.to_string()).unwrap();
-    assert!(output.data["decline_only"].is_null(), "{}", output.data);
-    assert!(!output.human.contains("already ended"), "{}", output.human);
-    drop(session);
-    server.join().unwrap();
-
-    // Settled-run refusal on `agent answer … allow` adds actionable decline + send hints.
-    let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+    let remaining = filtered_request;
     let server = thread::spawn(move || {
         answer(&mut server_stream, |_| true, connected());
         loop {
@@ -5359,21 +5165,16 @@ fn requests_command_distinguishes_active_and_settled_decline_only_runs() {
                                 },
                         },
                     ..
-                } if agent == agent_id && request_id == "req-active" && action == "allow" => {
+                } if agent == agent_id && request_id == "req-0" && action == "deny" => {
                     write_frame(
                         &mut server_stream,
                         &ServerEnvelope {
                             version: PROTOCOL_VERSION,
                             request_id: Some(req.request_id),
                             proof: proof(),
-                            message: ServerMessage::Error(ProtocolError::new(
-                                ProtocolErrorCode::InvalidRequest,
-                                format!(
-                                    "{} (latest run is Succeeded). Decline it, then start the agent again with `cagents agent send`, or ask the person or an agent with Full approvals to answer it.",
-                                    cagents::chat::SETTLED_RUN_DECLINE_ONLY
-                                ),
-                                false,
-                            )),
+                            message: ServerMessage::Response {
+                                response: ServerResponse::Agent(Reply::Requests(vec![remaining])),
+                            },
                         },
                     )
                     .unwrap();
@@ -5389,28 +5190,31 @@ fn requests_command_distinguishes_active_and_settled_decline_only_runs() {
         );
     });
     let mut session = Session::new(&ServiceRequestContext {
-        authority: Authority::default(),
+        authority: Authority::session("limited-agent".into()),
         person_in_shell: Some(false),
     });
     session.summaries = Some(vec![entry]);
     session.connection = Some(ControlClient::from_stream(client_stream).unwrap());
-    let Err(refused) = answer_command(
+    let output = answer_command(
         &mut session,
         &agent_id.to_string(),
-        "req-active".into(),
-        "allow".into(),
+        "req-0".into(),
+        "deny".into(),
         &[],
-    ) else {
-        panic!("expected settled-run refusal");
-    };
+    )
+    .unwrap();
     assert!(
-        refused
-            .message
-            .contains(cagents::chat::SETTLED_RUN_DECLINE_ONLY)
-            && refused.message.contains("agent requests 11111111")
-            && refused.message.contains("agent send 11111111 PROMPT"),
+        output
+            .human
+            .contains("The child's run has ended (Succeeded)"),
         "{}",
-        refused.message
+        output.human
+    );
+    assert!(output.data.get("decline_only").is_none(), "{}", output.data);
+    assert!(
+        output.data.get("decline_only_reason").is_none(),
+        "{}",
+        output.data
     );
     drop(session);
     server.join().unwrap();

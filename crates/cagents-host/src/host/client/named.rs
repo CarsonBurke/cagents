@@ -268,6 +268,9 @@ fn dispatch(
         Some(ChatFind::CAPABILITY) => chats::find(host, client_id, frame, proof),
         Some(ChatOwnWindow::CAPABILITY) => chats::own_window(host, client_id, frame, proof),
         Some(HostedChat::CAPABILITY) => chats::hosted(host, client_id, frame, proof),
+        Some(terminals::EndCodexForChat::CAPABILITY) => {
+            terminals::end_codex_for_chat(host, client_id, frame, proof)
+        }
         Some(ChatStop::CAPABILITY) => chats::stop(host, client_id, frame, proof),
         Some(ChatAccountRoute::CAPABILITY) => {
             accounts::route_chat(host, client_id, stream, frame, proof)

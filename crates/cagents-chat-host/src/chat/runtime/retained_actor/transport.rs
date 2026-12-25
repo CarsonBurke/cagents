@@ -305,11 +305,6 @@ pub struct Resident {
     /// reports none, so its requests offer nothing in one tap.
     #[serde(default)]
     pub request_readings: BTreeMap<String, chat::RequestReading>,
-    /// Action IDs the provider reads as declining each pending request; see
-    /// [`chat::Snapshot::request_declines`]. A helper that predates it omits
-    /// the field.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub request_declines: BTreeMap<String, Vec<String>>,
     /// Whether the helper shows and takes its requests under ids cagents
     /// makes. One that predates them reports false and uses its provider's
     /// own, which the attachment replaces before anyone reads them.
@@ -1116,7 +1111,6 @@ impl RemoteActor {
             native_continuity: Default::default(),
             requests: Vec::new(),
             request_readings: Default::default(),
-            request_declines: Default::default(),
             binds_requests: true,
             raw_requests: BTreeMap::new(),
             notification_content: Vec::new(),
@@ -1528,6 +1522,19 @@ impl RemoteActor {
     pub fn identity(&self) -> ActorIdentity {
         self.0.identity.clone()
     }
+    pub fn attached_source(&self) -> &chat::Session {
+        &self.0.source
+    }
+    pub fn live_state(&self) -> super::super::RetainedLiveState {
+        let state = self.state();
+        super::super::RetainedLiveState {
+            installed: state.installed,
+            owns_work: state.owns_work,
+            completed: state.completed,
+            closing: state.close.closing,
+            exited: state.close.exited,
+        }
+    }
     pub fn same_attachment(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
@@ -1782,7 +1789,6 @@ impl RemoteActor {
             usage: state.usage.clone(),
             requests: state.requests.clone(),
             request_readings: state.request_readings.clone(),
-            request_declines: state.request_declines.clone(),
             native_continuity: state.native_continuity.clone(),
             error: state.failure.clone(),
             exited: state.completed,
@@ -2242,6 +2248,12 @@ impl RemoteActor {
                 // Since when the helper has not answered for its state, and
                 // whether the reader was asked to read in that time.
                 let mut unanswered: Option<(Instant, bool)> = None;
+                // `watch()` writes one readiness byte on subscribe so events
+                // between `attach` and `watch` cannot be missed. Drain that
+                // initial byte right before the first `read_state` so startup
+                // performs one state RPC instead of two while still catching
+                // any change emitted before or after the drain.
+                let mut drain_initial_watch = true;
                 loop {
                     let Some(inner) = weak.upgrade() else {
                         break;
@@ -2270,6 +2282,11 @@ impl RemoteActor {
                         && actor.call::<()>("observe", Value::Null).is_err()
                     {
                         actor.0.desired_observe.store(true, Ordering::Release);
+                    }
+                    if std::mem::take(&mut drain_initial_watch)
+                        && let Some(watch) = &watch
+                    {
+                        push::drain(watch);
                     }
                     let resolves_retirement = actor.retirement_unconfirmed();
                     let old = actor.state();

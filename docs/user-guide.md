@@ -2925,8 +2925,8 @@ OMP, Claude and, except on macOS, Muse, resume the chat by name or ID in that
 terminal and try again.
 
 - **OMP and Claude**: switching stops what the agent is doing, closes that side and
-  goes on with the chat on the other. It asks first when work would stop, whether a
-  turn is running, waiting for your answer, or has left something running in the
+  goes on with the chat on the other. It asks first when cagents sees that work would stop: a
+  turn that is running or waiting for your answer, or something left running in the
   background. Unsent drafts, attachments and waiting commands block going back to the
   terminal, so they aren't lost.
 - **Antigravity** switches the same way. A terminal offers **Switch to chat** only
@@ -2936,9 +2936,18 @@ terminal and try again.
 - **Muse** switches the same way, except that on macOS its terminal can't. Before
   opening one in a terminal, choose a permission mode in chat that Muse's terminal
   also has.
-- **Codex** can switch while it answers, and keeps drafts and attachments. Only a
-  chat you opened in a terminal, or an agent run in one, can switch to chat. If
-  you typed `codex` in a shell, quit Codex and open the chat from **Resume chat**.
+- **Codex** can switch while it answers, and keeps drafts and attachments, in a
+  terminal you opened from a chat or that an agent runs in. If you typed `codex` in a
+  shell, switching ends that Codex and its chat goes on in the chat view. It asks
+  first when a turn is running or waiting for your answer. Commands Codex left running
+  in the background end with it, and so does text you haven't sent. The chat keeps
+  the permissions Codex had, also ones you chose while it ran, but not web search or
+  folders you added when starting it. It can't switch before the first message, while
+  the terminal runs something else, when you started Codex with its own workspace
+  sandbox, a profile or other configuration options, or with credentials or a proxy
+  the chat wouldn't have, or when Codex has full access under a permission profile. If
+  you chose another profile in Codex than your account's, the chat asks for a
+  permission mode before it goes on.
 
 The switch keeps the account and environment the terminal had. While Claude still
 runs there, it also keeps a stricter permission mode you chose: the chat starts in
@@ -2984,6 +2993,8 @@ A model you pick while Codex works on a goal counts from the goal's next turn.
 Stopping Codex pauses its goal too, as does **Deny and stop the turn** on a
 request, an update that interrupts it or a message that does, until you send
 `/goal resume`. Closing the chat doesn't.
+A chat joined to a shared Codex daemon can leave its goal working there after it
+is closed.
 Choosing a permission mode that allows less pauses an active goal for a moment,
 until the chat has that mode. If another program pauses the same goal in that
 moment, cagents can't tell the two pauses apart and sets the goal going again.

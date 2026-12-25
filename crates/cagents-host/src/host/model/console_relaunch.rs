@@ -187,12 +187,16 @@ impl Registry {
         before: &ConsoleRelaunch,
         after: &ConsoleRelaunch,
     ) -> Result<(), String> {
-        let body = encoded(after)?;
+        after.validate()?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
         require_current(&tx, before)?;
+        let body = super::records::over_stored(&tx, BY_ACTOR, before.actor, after)?;
+        if body.len() > LIMIT {
+            return Err("Console replacement exceeds its metadata bound".into());
+        }
         tx.execute(
             "UPDATE console_relaunches SET record=?2 WHERE actor=?1",
             params![before.actor.to_string(), body],
@@ -349,4 +353,180 @@ pub(super) fn agent_console_relaunch_in(
         return Err("Console replacement key changed its agent".into());
     }
     Ok(intent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        agent::Provider,
+        daemon::holder_registry::Process,
+        model::{
+            BootId, HostIncarnation, HostSessionId, HostSessionProof, LaunchRecipe,
+            TerminalContinuity, TerminalId,
+        },
+    };
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        path::PathBuf,
+    };
+
+    fn sample_intent() -> ConsoleRelaunch {
+        let actor = Uuid::new_v4();
+        let agent = AgentId::new();
+        let session = TerminalId::new();
+        let boot = BootId::new("boot-1");
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new("host-1"),
+            boot_id: boot.clone(),
+            host_incarnation: HostIncarnation::new("inc-1"),
+        };
+        let owner = Record {
+            version: 1,
+            build: None,
+            kind: Kind::Native,
+            application: "cagents".into(),
+            boot: boot.clone(),
+            terminal: session,
+            holder: Process { pid: 100, start: 1 },
+            root: Process { pid: 101, start: 2 },
+        };
+        let closed_holder = Record {
+            kind: Kind::Terminal,
+            holder: Process { pid: 102, start: 3 },
+            root: Process { pid: 103, start: 4 },
+            ..owner.clone()
+        };
+        let launch = LaunchRecipe {
+            program: "/usr/bin/cagents".into(),
+            arguments: vec!["agent".into(), "console".into(), agent.to_string()],
+            working_directory: PathBuf::from("/tmp"),
+            environment: BTreeMap::new(),
+            unset_environment: BTreeSet::new(),
+        };
+        let console = TerminalSession {
+            id: session,
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            launch: launch.clone(),
+            transcript_path: None,
+            resume_hint: None,
+            continuity: TerminalContinuity::DetachedSameBoot {
+                host_session_id: proof.host_session_id.clone(),
+                boot_id: proof.boot_id.clone(),
+                host_incarnation: proof.host_incarnation.clone(),
+            },
+        };
+        let source = chat::Session {
+            id: session,
+            launch: chat::Launch {
+                provider: Provider::Claude,
+                recipe: launch,
+                session_id: None,
+                draft_model: None,
+            },
+            proof: Some(proof),
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: chat::NativeContinuity::RetainedClaudeActor {
+                protocol: chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+            },
+        };
+        ConsoleRelaunch {
+            actor,
+            owner,
+            agent,
+            source,
+            console: console.clone(),
+            closed_holder,
+            target: console,
+            options: TerminalSpawnOptions::default(),
+            aliases: Vec::new(),
+            replacement_holder: None,
+            closed_replacement: None,
+        }
+    }
+
+    #[test]
+    fn replace_console_relaunch_keeps_unknown_fields_and_enforces_invariants() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workspace-model.sqlite3");
+        let mut registry = Registry::at(&path).unwrap();
+        registry
+            .db
+            .execute_batch("PRAGMA foreign_keys = OFF;")
+            .unwrap();
+
+        let before = sample_intent();
+        let mut stored_value = serde_json::to_value(&before).unwrap();
+        stored_value
+            .as_object_mut()
+            .unwrap()
+            .insert("future_field".into(), serde_json::json!("from-0.2.21"));
+        registry
+            .db
+            .execute(
+                "INSERT INTO console_relaunches(actor, agent, record) VALUES(?1, ?2, ?3)",
+                params![
+                    before.actor.to_string(),
+                    before.agent.to_string(),
+                    stored_value.to_string(),
+                ],
+            )
+            .unwrap();
+
+        let mut after = before.clone();
+        after.target.launch.program = "/usr/bin/cagents-v2".into();
+        registry.replace_console_relaunch(&before, &after).unwrap();
+
+        let raw: String = registry
+            .db
+            .query_row(BY_ACTOR, [before.actor.to_string()], |row| row.get(0))
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["target"]["launch"]["program"], "/usr/bin/cagents-v2");
+        assert_eq!(parsed["future_field"], "from-0.2.21");
+
+        // Invalid `after` (non-absolute target program) is rejected before writing.
+        let mut invalid = after.clone();
+        invalid.target.launch.program = "relative/cagents".into();
+        assert!(registry.replace_console_relaunch(&after, &invalid).is_err());
+        assert_eq!(
+            registry.console_relaunch(before.actor).unwrap(),
+            Some(after.clone())
+        );
+
+        // An oversized merged record (> LIMIT) is rejected so stored() never fails later.
+        let mut near_limit = serde_json::to_value(&after).unwrap();
+        let overhead = near_limit.to_string().len() + r#","future_blob":"""#.len();
+        let filler = "x".repeat(LIMIT - overhead - 10);
+        near_limit
+            .as_object_mut()
+            .unwrap()
+            .insert("future_blob".into(), serde_json::json!(filler));
+        let near_limit_raw = near_limit.to_string();
+        assert!(near_limit_raw.len() <= LIMIT);
+        registry
+            .db
+            .execute(
+                "UPDATE console_relaunches SET record=?2 WHERE actor=?1",
+                params![before.actor.to_string(), near_limit_raw],
+            )
+            .unwrap();
+
+        let mut longer = after.clone();
+        longer.target.launch.program = format!("/usr/bin/{}", "a".repeat(64));
+        let error = registry
+            .replace_console_relaunch(&after, &longer)
+            .unwrap_err();
+        assert!(
+            error.contains("metadata bound"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            registry.console_relaunch(before.actor).unwrap(),
+            Some(after)
+        );
+    }
 }

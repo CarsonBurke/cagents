@@ -84,9 +84,9 @@ pub(in crate::host) mod network;
 mod waits;
 pub(in crate::host) use automation::{Routed, may_bill, route};
 use waits::{After, Begin, Followed};
+pub(super) use waits::{chats_out_of_usage, out_of_usage};
 pub(in crate::host) use waits::{
-    choosing_mode, folders_waited_in, plan, saved_limit, settings_chosen, waits_for_usage,
-    waits_for_usage_until,
+    choosing_mode, folders_waited_in, plan, settings_chosen, waits_for_usage, waits_for_usage_until,
 };
 
 /// What a run says that was to go on under an account the person archived.
@@ -6208,7 +6208,7 @@ pub(in crate::host) fn owe_ended_modes(
 
 /// Owes each conversation of a service that an update killed the permission
 /// mode it `had` there. Nothing opened any of them yet.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(in crate::host) fn owe_modes_had(
     host: &SharedHost,
     had: &[crate::update::EndedMode],

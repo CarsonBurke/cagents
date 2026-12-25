@@ -30,6 +30,8 @@ pub(super) mod account_workload;
 pub(super) mod candidates;
 pub(super) mod usage;
 pub(super) use account_selection::selected_account;
+mod answers;
+use answers::{Allowed, Answers};
 mod commands;
 pub(in crate::host) mod console_operator;
 use console_operator::Operator;
@@ -57,7 +59,8 @@ mod saved_conversation;
 pub(in crate::host) mod settings;
 mod starting;
 pub(super) use resume::{
-    reopen_ended, resume_after_boot, send_refused_prompt_once_signed_in, stage_stopped_login_prompt,
+    reopen_ended, reopen_for_window, resume_after_boot, send_refused_prompt_once_signed_in,
+    stage_stopped_login_prompt,
 };
 pub(super) use starting::Unnamed;
 pub(super) mod terminals;
@@ -853,11 +856,13 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
             ));
         }
     }
-    ensure_spawn_open(host)?;
+    // A repeated request is answered even while an update installs. Whoever
+    // lost the first answer would otherwise start another agent later.
     let mut execution_registry = registry(host).map_err(invalid)?;
     if let Some(previous) = previous_spawn(&execution_registry, &owner, request)? {
         return Ok(previous.into());
     }
+    ensure_spawn_open(host)?;
 
     let SpawnSpec {
         spec: mut selected,
@@ -909,11 +914,11 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
                 "The issuing agent changed during the usage check".into(),
             ));
         }
-        ensure_spawn_open(host)?;
         execution_registry = registry(host).map_err(invalid)?;
         if let Some(previous) = previous_spawn(&execution_registry, &owner, request)? {
             return Ok(previous.into());
         }
+        ensure_spawn_open(host)?;
         let current = spawn_spec(
             host,
             &execution_registry,
@@ -1105,10 +1110,10 @@ fn accept_with_acknowledgment(
     let stops = super::unfinished::stops(host);
     request.idempotency_key = follow_up_key(asker, login_retry.is_some(), request.idempotency_key);
     // While a confirmed update holds new turns, a prompt for an existing
-    // agent waits for it like any queued prompt. Once it installs, refuse it.
-    if mailbox::refuses_for_update(host) {
-        return Err(AcceptanceError::UpdateInProgress);
-    }
+    // agent waits for it like any queued prompt. Once it installs, refuse it,
+    // but not one accepted before: whoever lost the first answer would
+    // otherwise send it again as a new one.
+    let refuses_new = mailbox::refuses_for_update(host);
     let registry = registry(host)?;
     // A sign-in retry repeats the agent's first task, which no interrupted run
     // comes before.
@@ -1119,6 +1124,9 @@ fn accept_with_acknowledgment(
             Some(run) => store.previous_agent_continuation(&origin, &request, run)?,
             None => store.previous_agent_acceptance(&origin, &request)?,
         };
+        if refuses_new && previous.is_none() {
+            return Err(AcceptanceError::UpdateInProgress);
+        }
         let acknowledge_interrupted = if goes_on && previous.is_none() {
             store.unacknowledged_interruption(agent)?
         } else {
@@ -2526,6 +2534,7 @@ fn await_provider_ready_until(
 }
 
 const NOT_IDLE: &str = "The hosted provider is not idle; no additional prompt was submitted";
+const PRIOR_RETAINED_HELPER_LOST: &str = "The surviving retained helper that held an unconfirmed prior send attempt is no longer available; inspect the conversation before sending more work.";
 
 /// An unavailable remote snapshot proves neither provider exit nor safe retry.
 fn provider_launch_snapshot(
@@ -2683,11 +2692,26 @@ fn dispatch_with_claim(
         created: accepted.created,
     };
     let accepted = &current;
-    let resumes = registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .agent_run_resumes_after_update(accepted.run.id)
-        .map_err(before)?;
+    let (resumes, prior_attempt) = {
+        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let run = accepted.run.id;
+        let resumes = store.agent_run_resumes_after_update(run).map_err(before)?;
+        let prior_attempt = if resumes {
+            None
+        } else {
+            store
+                .retained_send_attempt(run)
+                .map_err(|error| (State::Interrupted, error))?
+        };
+        (resumes, prior_attempt)
+    };
+    let before_or_interrupted = |message| {
+        if prior_attempt.is_some() {
+            (State::Interrupted, message)
+        } else {
+            before(message)
+        }
+    };
     // What asks the conversation to carry on, where the run does.
     let mut carry_on = if resumes {
         continues_after_update(&registry, accepted)?;
@@ -2710,13 +2734,15 @@ fn dispatch_with_claim(
     } else {
         None
     };
-    let directory =
-        working_directory::for_dispatch(&registry, &accepted.agent, directory).map_err(before)?;
+    let directory = working_directory::for_dispatch(&registry, &accepted.agent, directory)
+        .map_err(before_or_interrupted)?;
     let context = Arc::new(chat::protocol::ExecutionContext::new(
         directory.as_ref().map(|opened| opened.directory.clone()),
     ));
-    if !automatic_dispatch_is_authorized(host, &registry, accepted).map_err(before)? {
-        return Err(before(
+    if !automatic_dispatch_is_authorized(host, &registry, accepted)
+        .map_err(before_or_interrupted)?
+    {
+        return Err(before_or_interrupted(
             "Interactive work took ownership of this agent; automatic dispatch was cancelled"
                 .into(),
         ));
@@ -2725,8 +2751,10 @@ fn dispatch_with_claim(
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let run = accepted.run.id;
         (
-            store.agent_request(run).map_err(before)?,
-            store.agent_request_attachments(run).map_err(before)?,
+            store.agent_request(run).map_err(before_or_interrupted)?,
+            store
+                .agent_request_attachments(run)
+                .map_err(before_or_interrupted)?,
         )
     };
     let (mut session, handle) = if let Some(HostedSession::Chat(current_session)) =
@@ -2736,7 +2764,7 @@ fn dispatch_with_claim(
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .agent_process_ended(accepted.agent.id)
-            .map_err(before)?;
+            .map_err(before_or_interrupted)?;
         let running = if ended {
             Err(if resumes {
                 "its conversation's process has stopped"
@@ -2752,6 +2780,11 @@ fn dispatch_with_claim(
         };
         match running {
             Ok((mut running_session, handle)) => {
+                if let Some(attempt) = &prior_attempt
+                    && handle.surviving_once_actor() != Some(attempt.actor_instance)
+                {
+                    return Err((State::Interrupted, PRIOR_RETAINED_HELPER_LOST.into()));
+                }
                 // The presentation stream can keep the unnamed launch alias
                 // after the agent row learned its confirmed identity; carry
                 // the current session forward for downstream dispatch work.
@@ -2760,22 +2793,29 @@ fn dispatch_with_claim(
             }
             // A provider can end as soon as it is opened again.
             Err(error)
-                if waits_to_reopen(
-                    host,
-                    &registry,
-                    accepted,
-                    resumes,
-                    error,
-                    staged_claim.as_ref(),
-                )? =>
+                if prior_attempt.is_none()
+                    && waits_to_reopen(
+                        host,
+                        &registry,
+                        accepted,
+                        resumes,
+                        error,
+                        staged_claim.as_ref(),
+                    )? =>
             {
                 drop(dispatch);
                 mailbox::wake(host);
                 return Ok(());
             }
+            Err(_) if prior_attempt.is_some() => {
+                return Err((State::Interrupted, PRIOR_RETAINED_HELPER_LOST.into()));
+            }
             Err(error) => return Err(before(error.into())),
         }
     } else {
+        if prior_attempt.is_some() {
+            return Err((State::Interrupted, PRIOR_RETAINED_HELPER_LOST.into()));
+        }
         if accepted.agent.session.is_some() {
             return Err(before("Agent already has a hosted session".into()));
         }
@@ -3086,13 +3126,17 @@ fn dispatch_with_claim(
     // that turn to end.
     if let Err((_, error)) = &ready
         && error == NOT_IDLE
-        && requeue_busy(&registry, accepted, resumes, staged_claim.as_ref()).map_err(before)?
+        && requeue_busy(&registry, accepted, resumes, staged_claim.as_ref())
+            .map_err(before_or_interrupted)?
     {
         drop(dispatch);
         wake_if_idle_after_requeue(host, &handle);
         return Ok(());
     }
     if let Err((state, error)) = ready {
+        if prior_attempt.is_some() {
+            return Err((State::Interrupted, error));
+        }
         if waits_to_reopen(
             host,
             &registry,
@@ -3114,16 +3158,21 @@ fn dispatch_with_claim(
         return Err((state, error));
     }
     save_identity();
-    let automatic_dispatch_permitted =
-        automatic_dispatch_is_authorized(host, &registry, accepted).map_err(before)?;
+    let automatic_dispatch_permitted = automatic_dispatch_is_authorized(host, &registry, accepted)
+        .map_err(before_or_interrupted)?;
     let current_agent = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        let current_agent = registry.agent(accepted.agent.id).map_err(before)?;
+        let current_agent = registry
+            .agent(accepted.agent.id)
+            .map_err(before_or_interrupted)?;
         if current_agent.closed
-            || registry.agent_run(accepted.run.id).map_err(before)? != accepted.run
+            || registry
+                .agent_run(accepted.run.id)
+                .map_err(before_or_interrupted)?
+                != accepted.run
             || !automatic_dispatch_permitted
         {
-            return Err(before(
+            return Err(before_or_interrupted(
                 "Execution ownership changed while the provider initialized".into(),
             ));
         }
@@ -3167,7 +3216,7 @@ fn dispatch_with_claim(
         .get(&session.id)
         .is_some_and(|record| record.handle().same_actor(&handle))
     {
-        return Err(before(
+        return Err(before_or_interrupted(
             "The exact provider changed before prompt dispatch".into(),
         ));
     }
@@ -3179,13 +3228,13 @@ fn dispatch_with_claim(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .validate_pre_send_claim(accepted.run.id, active)
-                .map_err(before)?
+                .map_err(before_or_interrupted)?
                 == ClaimCas::Superseded
         {
             return Ok(());
         }
-        let preserve_output =
-            consoles::keeps_output(&registry, &accepted.agent, accepted.run.id).map_err(before)?;
+        let preserve_output = consoles::keeps_output(&registry, &accepted.agent, accepted.run.id)
+            .map_err(before_or_interrupted)?;
         create_console(
             host,
             &registry,
@@ -3194,17 +3243,20 @@ fn dispatch_with_claim(
             &handle,
             preserve_output,
         )
-        .map_err(ConsoleError::run_failure)?;
+        .map_err(|error| match error.run_failure() {
+            (_, message) if prior_attempt.is_some() => (State::Interrupted, message),
+            other => other,
+        })?;
     }
     // The provider reads paths as well as its own directory, so the path must
     // still name the directory when the prompt goes.
     context
         .verify_directory(&accepted.agent.spec.target.directory)
-        .map_err(before)?;
+        .map_err(before_or_interrupted)?;
     if matches!(accepted.agent.origin, Origin::Automation { .. }) {
         // Live interactive work may survive removal; each scheduled prompt
         // still requires its explicitly selected account to be registered.
-        selected_account(&accepted.agent.spec).map_err(before)?;
+        selected_account(&accepted.agent.spec).map_err(before_or_interrupted)?;
         if let Err(error) =
             publish_automation_pane(host, &registry, accepted.agent.id, accepted.run.id)
         {
@@ -3220,25 +3272,26 @@ fn dispatch_with_claim(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .command_existing_ceilings(accepted.run.id)
-            .map_err(before)?;
+            .map_err(before_or_interrupted)?;
         if let Some(ceilings) = ceilings {
             super::commands::check_recipient_mode(
                 &ceilings,
                 accepted.agent.spec.provider,
                 handle.permission_mode().as_deref(),
             )
-            .map_err(before)?;
+            .map_err(before_or_interrupted)?;
         }
     }
     if carry_on.is_none()
-        && mailbox::run_stays_unsaid(host, &registry, &request, session.id).map_err(before)?
+        && mailbox::run_stays_unsaid(host, &registry, &request, session.id)
+            .map_err(before_or_interrupted)?
     {
         return Err((State::Cancelled, UNDELIVERED_CANCELLATION.into()));
     }
     let asks_again =
         carry_on.is_some() && lost_its_prompt(host, &registry, accepted.run.id, &session)?;
     let owner_prompt = if carry_on.is_none() || asks_again {
-        owner_run_prompt(host, accepted, &request, &handle).map_err(before)?
+        owner_run_prompt(host, accepted, &request, &handle).map_err(before_or_interrupted)?
     } else {
         None
     };
@@ -3248,42 +3301,84 @@ fn dispatch_with_claim(
     tests::before_dispatch_input();
     super::client::ensure_control_open(host)
         .map_err(|error| (State::Interrupted, error.message))?;
-    if let Some(active) = staged_claim.as_ref() {
+    let run = accepted.run.id;
+    let surviving_actor = handle.surviving_once_actor();
+    let arm_actor = surviving_actor.filter(|_| {
+        accepted.run.started_ms.is_none()
+            && accepted.run.provider_key.is_none()
+            && !resumes
+            && !asks_again
+    });
+    let once_name = if let Some(actor_uuid) = arm_actor
+        && let Some(active) = staged_claim.as_mut()
+    {
+        let once_name = match &prior_attempt {
+            Some(attempt) if attempt.actor_instance == actor_uuid => attempt.once_name.clone(),
+            Some(_) => {
+                return Err((State::Interrupted, PRIOR_RETAINED_HELPER_LOST.into()));
+            }
+            None => super::chat::retained_actor::run_claim_name(run, active.claim_id),
+        };
         if registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .commit_agent_send(accepted.run.id, active)
-            .map_err(before)?
+            .arm_retained_send(run, active, actor_uuid, once_name.clone())
+            .map_err(before_or_interrupted)?
             == ClaimCas::Superseded
         {
             return Ok(());
         }
-        *staged_claim = None;
-    }
-    let run = accepted.run.id;
+        torture_fault::hit(torture_fault::AGENT_DISPATCH_AFTER_ARM_BEFORE_INPUT);
+        Some(once_name)
+    } else {
+        if !asks_again && prior_attempt.is_some() {
+            return Err((State::Interrupted, PRIOR_RETAINED_HELPER_LOST.into()));
+        }
+        let fresh_name = surviving_actor.map(|_| {
+            let attempt_id = staged_claim
+                .as_ref()
+                .map_or_else(uuid::Uuid::new_v4, |active| active.claim_id);
+            super::chat::retained_actor::run_claim_name(run, attempt_id)
+        });
+        if let Some(active) = staged_claim.as_ref() {
+            if registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .commit_agent_send(run, active)
+                .map_err(before_or_interrupted)?
+                == ClaimCas::Superseded
+            {
+                return Ok(());
+            }
+            *staged_claim = None;
+        }
+        fresh_name
+    };
     // What a message is given with; a prompt says it in its own words below.
     let again = if asks_again {
         registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .ask_agent_run_again(run)
-            .map_err(before)?;
+            .map_err(before_or_interrupted)?;
         chat::GIVEN_AGAIN
     } else {
         ""
     };
+    let has_once_name = once_name.is_some();
     // A run carrying on a stopped turn asks its conversation to go on: the
     // provider already has its prompt, or its message, unless the computer
     // went down before that was written out.
     let submission = if let Some(text) = carry_on.take_if(|_| !asks_again) {
         submit_work(Some(host), session.id, &handle, || {
-            handle.command_for_run(
+            handle.command_for_run_once(
                 run,
                 Command::Prompt {
                     text,
                     attachments: Vec::new(),
                     mode: PromptMode::Send,
                 },
+                once_name,
             )
         })
     } else if request
@@ -3291,9 +3386,17 @@ fn dispatch_with_claim(
         .starts_with(crate::agent_execution::MESSAGE_RUN_KEY)
     {
         let late = mailbox::given_late(&registry, &request, now()) + again;
-        mailbox::deliver_run(host, session.id, run, &handle, request.prompt, &late)
+        mailbox::deliver_run_once(
+            host,
+            session.id,
+            run,
+            &handle,
+            request.prompt,
+            &late,
+            once_name,
+        )
     } else if let Some(prompt) = owner_prompt {
-        mailbox::deliver_run(host, session.id, run, &handle, prompt, again)
+        mailbox::deliver_run_once(host, session.id, run, &handle, prompt, again, once_name)
     } else {
         if asks_again {
             // One that was only in memory went with the power. The provider
@@ -3308,29 +3411,64 @@ fn dispatch_with_claim(
             None => prompt,
         };
         submit_work(Some(host), session.id, &handle, || {
-            handle.command_for_run(
+            handle.command_for_run_once(
                 run,
                 Command::Prompt {
                     text,
                     attachments,
                     mode: PromptMode::Send,
                 },
+                once_name,
             )
         })
     };
+    if has_once_name
+        && matches!(
+            &submission,
+            Err(Rejection::Refused(reason)) if reason == chat::runtime::ALREADY_TAKEN
+        )
+    {
+        if let Some(active) = staged_claim.take()
+            && let Err(error) = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .commit_agent_send(run, &active)
+        {
+            tracing::warn!(
+                %run,
+                %error,
+                "cannot clear sending_retained claim after helper reported already_taken"
+            );
+        }
+        super::chat::retained_actor::wake(host, session.id);
+        return Ok(());
+    }
     if submission
         .as_ref()
         .is_err_and(|rejection| rejection.run_busy())
-        && requeue_busy(&registry, accepted, resumes, staged_claim.as_ref()).map_err(before)?
+        && requeue_busy(&registry, accepted, resumes, staged_claim.as_ref())
+            .map_err(before_or_interrupted)?
     {
         drop(dispatch);
         wake_if_idle_after_requeue(host, &handle);
         return Ok(());
     }
     submission.map_err(|rejection| match rejection {
-        Rejection::Refused(error) => before(error),
+        Rejection::Refused(error) => before_or_interrupted(error),
         Rejection::Unacknowledged(error) => (State::Interrupted, error),
     })?;
+    if let Some(active) = staged_claim.take()
+        && let Err(error) = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .commit_agent_send(run, &active)
+    {
+        tracing::warn!(
+            %run,
+            %error,
+            "cannot clear sending_retained claim after prompt submission"
+        );
+    }
     Ok(())
 }
 
@@ -4328,6 +4466,8 @@ const ANSWER_RIGHTS_CHANGED: &str =
     "Not sent. This session's permissions changed while the answer waited. Answer again.";
 /// Why a conversation between two accounts takes no message yet.
 const CHANGING_ACCOUNTS: &str = "The conversation is changing accounts. Send again once it has.";
+/// Why a conversation that is pausing takes no message yet.
+const STILL_PAUSING: &str = "The chat is still pausing. Send again when it settles.";
 
 /// Admit new interactive work and exclude an idle close under the same
 /// host lock. A previously admitted delivery never goes through here again.
@@ -4406,12 +4546,10 @@ fn admit_input(
         }
         if !moving && let Some(completion) = state.retiring_providers.get(&chat).cloned() {
             drop(state);
-            if completion.wait(until) {
+            if completion.wait(until, || parting::is_last_moment(host)) {
                 continue;
             }
-            return Err(Rejection::Refused(
-                "The chat is still pausing. Send again when it settles.".into(),
-            ));
+            return Err(Rejection::Refused(STILL_PAUSING.into()));
         }
         if handle.provider_parked() {
             return Err(Rejection::Refused(
@@ -4518,7 +4656,10 @@ fn submit_begun(
     submit: impl FnOnce() -> Result<(), Rejection>,
 ) -> Result<(), Rejection> {
     let result = submit();
-    work.finish(!matches!(result, Err(Rejection::Refused(_))));
+    work.finish(!matches!(
+        &result,
+        Err(Rejection::Refused(reason)) if reason != chat::runtime::ALREADY_TAKEN
+    ));
     result
 }
 
@@ -5532,22 +5673,16 @@ pub(super) fn process(
             account_info::read(host, &authority, query, false).map(Reply::AccountInfo)
         }
         Operation::Requests(id) => {
-            let (handle, decline_only) = match plain_chat(host, &authority, id)? {
-                Some((_, handle)) => (handle, None),
+            let (target, handle) = match plain_chat(host, &authority, id)? {
+                Some((session, handle)) => (Target::Chat(session), handle),
                 None => {
                     let (agent, run, handle) = answerable_provider(host, &authority, id)?;
-                    let answerer = Answerer::of(host, &authority)?;
-                    let decline_only = (run.state.is_terminal() && !answerer.reaches_any())
-                        .then_some(agent.spec.provider);
-                    (handle, decline_only)
+                    (Target::Agent(agent, run), handle)
                 }
             };
             refresh_retained_requests(&handle);
-            let requests = match decline_only {
-                Some(provider) => displayed_decline_only_requests(&handle, provider),
-                None => displayed_requests(&handle),
-            };
-            Ok(Reply::Requests(requests))
+            let answers = Answers::of(host, &authority, &target)?;
+            Ok(Reply::Requests(offered_requests(&handle, &answers)))
         }
         Operation::Control { agent, command } => {
             control(host, &authority, agent, command).map(|(requests, _)| Reply::Requests(requests))
@@ -5882,71 +6017,21 @@ fn refresh_retained_requests(handle: &chat::runtime::Handle) {
 }
 
 /// Pending requests as a caller may see them: a secret field's prefilled
-/// value is never sent back out of the provider.
+/// value is never sent back out of the provider. [`Answers::offer`] then
+/// leaves the answers the caller may give.
 fn displayed_requests(handle: &chat::runtime::Handle) -> Vec<chat::Request> {
     let mut requests = handle.requests();
     hide_secrets(&mut requests);
     requests
 }
 
-/// Pending requests for a caller that may only decline them (because the
-/// agent's standing run has already settled): keeps only actions the provider
-/// reads as declining and that do not outlast the chat.
-fn displayed_decline_only_requests(
-    handle: &chat::runtime::Handle,
-    provider: crate::agent::Provider,
-) -> Vec<chat::Request> {
+/// Pending requests filtered to the answers `answers` permits.
+fn offered_requests(handle: &chat::runtime::Handle, answers: &Answers) -> Vec<chat::Request> {
     let mut requests = displayed_requests(handle);
     for request in &mut requests {
-        let request_id = &request.id;
-        let kind = request.kind;
-        request.actions.retain(|choice| {
-            action_declines(handle, provider, request_id, kind, choice)
-                && !crate::automations::prompts::outlasts_chat(choice)
-        });
+        answers.offer(request);
     }
     requests
-}
-
-/// Whether `choice` is an action the provider reads as declining `request_id`.
-/// Uses the provider adapter's exact `answer_declines` reading when recorded;
-/// falls back only when a retained helper predates recording it.
-fn action_declines(
-    handle: &chat::runtime::Handle,
-    provider: crate::agent::Provider,
-    request_id: &str,
-    kind: chat::RequestKind,
-    choice: &chat::Choice,
-) -> bool {
-    if let Some(declines) = handle.answer_declines(request_id, &choice.id) {
-        return declines;
-    }
-    match handle.plain_answer(request_id, &choice.id) {
-        Some(chat::PlainAnswer::Refuse) => true,
-        Some(chat::PlainAnswer::Allow) => false,
-        None => {
-            if provider == crate::agent::Provider::Codex && kind == chat::RequestKind::Question {
-                false
-            } else if provider.speaks_acp() && kind == chat::RequestKind::Approval {
-                choice.id == "cancel"
-            } else {
-                chat::declines(&choice.id)
-            }
-        }
-    }
-}
-
-/// Why a non-declining answer to a settled run's pending request was refused,
-/// and how the caller can proceed.
-fn settled_run_refusal(target: &Target) -> String {
-    let state = match target {
-        Target::Agent(_, run) => format!(" (latest run is {:?})", run.state),
-        Target::Chat(_) => String::new(),
-    };
-    format!(
-        "{}{state}. Decline it, then start the agent again with `cagents agent send`, or ask the person or an agent with Full approvals to answer it.",
-        chat::runtime::NOT_A_DECLINE
-    )
 }
 
 fn hide_secrets(requests: &mut [chat::Request]) {
@@ -6086,7 +6171,7 @@ fn control(
             .unwrap_or_else(|p| p.into_inner())
             .agent_is_interactive(id)?;
     if taken_over && !answerer.reaches_any() {
-        return Err("A person took this agent over; its controls are theirs".into());
+        return Err(settings::TAKEN_OVER.into());
     }
     // A turn the owner stops stays stopped, even one a confirmed update stops
     // too, and a run waiting to carry on such a turn ends with it, whether or
@@ -6142,7 +6227,9 @@ fn control(
                 (Target::Agent(agent, run), _) => (agent, run),
                 (Target::Chat(session), Some(handle)) => {
                     interrupt_chat(host, session, handle, who, including_subagents)?;
-                    return Ok((displayed_requests(handle), interrupted));
+                    let answers = Answers::of(host, authority, &target)
+                        .unwrap_or_else(|_| Answers::least(target.provider()));
+                    return Ok((offered_requests(handle, &answers), interrupted));
                 }
                 (Target::Chat(_), None) => return Err(NO_LIVE_PROVIDER.into()),
             };
@@ -6359,72 +6446,13 @@ fn control(
                 .find(|request| request.id == request_id)
                 .ok_or(chat::PROMPT_GONE)?;
             let choice = offered(request, &action)?;
-            let provider = target.provider();
-            let caller = caller_ceiling(host, authority)?;
-            let rights = AnswerRights {
-                ceiling: caller.clone(),
-                reaches_any: answerer.reaches_any(),
-            };
             let answers = resolve_answer_fields(request, answers)?;
-            // An agent that runs with nothing asking gives any answer the
-            // request offers: it may do what each of them allows by itself.
-            // What the child's provider marks for a person, no agent allows.
-            let limited = match &caller {
-                Some(ceiling) => !ceiling.may_approve(),
-                None => !answerer.person,
-            };
-            // The conversation checks most of this as well; here the agent is
-            // told what to do instead, and a helper from before that check is
-            // sent nothing but a refusal.
-            let withheld = (caller.is_some() || limited)
-                .then(|| withheld_from_agent(request, choice, &answers, provider, limited))
-                .flatten();
-            // One that is kept for later chats here, even if it refuses, isn't
-            // for a session of another computer either.
-            if caller.is_some()
-                && crate::automations::prompts::outlasts_chat(choice)
-                && !terminals::full_agent(host, authority)?
-            {
-                return Err(withheld.unwrap_or_else(|| {
-                    format!(
-                        "A session of another computer can't give the answer {action}, which is kept for later chats here. Choose one that ends with this chat, or ask the person to answer it in cagents; the child stays yours."
-                    )
-                }));
+            let policy = Answers::of(host, authority, &target)?;
+            let rights = policy.rights();
+            let allowed = policy.allowed(request, choice, &answers);
+            if let Allowed::No(why) = allowed {
+                return Err(why);
             }
-            // Only an agent that runs with nothing asking may grant what its
-            // child asked for. Any agent may refuse it, as the provider's
-            // adapter reads the action. A plan approved into a mode the agent
-            // could start its child in grants no more than that start would.
-            let plan_mode = (request.kind == chat::RequestKind::Plan)
-                .then(|| chat::plan_approval_mode(&action).map(str::to_owned))
-                .flatten();
-            let ceiling = if answer_grants(provider, request.kind) {
-                caller.filter(|ceiling| {
-                    !ceiling.may_approve()
-                        && !plan_mode
-                            .as_deref()
-                            .is_some_and(|mode| ceiling.may_approve_plan(provider, mode))
-                })
-            } else {
-                None
-            };
-            let refusal = |ceiling: &crate::agent_execution::permission::Ceiling| match plan_mode
-                .as_deref()
-            {
-                Some(mode) => {
-                    let within: Vec<_> = request
-                        .actions
-                        .iter()
-                        .map(|choice| choice.id.as_str())
-                        .filter(|id| {
-                            chat::plan_approval_mode(id)
-                                .is_some_and(|mode| ceiling.may_approve_plan(provider, mode))
-                        })
-                        .collect();
-                    ceiling.plan_approval_refusal(mode, &within)
-                }
-                None => ceiling.approval_refusal(),
-            };
             let widens = answer_widens(request, &action);
             let command = Command::Answer {
                 request_id: request_id.clone(),
@@ -6432,17 +6460,12 @@ fn control(
                 answers,
             };
             let synchronization = super::chat::retained_actor::AnswerSync::capture(host, handle)?;
-            if (target.is_settled() && !answerer.reaches_any())
-                || ceiling.is_some()
-                || withheld.is_some()
-            {
+            if let Allowed::IfRefusing(why) = allowed {
                 handle.decline_answer(command).map_err(|error| {
                     if error != chat::runtime::NOT_A_DECLINE {
                         return error;
                     }
-                    withheld
-                        .or_else(|| ceiling.as_ref().map(refusal))
-                        .unwrap_or_else(|| settled_run_refusal(&target))
+                    why
                 })?;
             } else {
                 let chat = target.session().ok_or(NO_LIVE_PROVIDER)?;
@@ -6450,7 +6473,7 @@ fn control(
                     if widens {
                         rights.still_hold(host, authority)?;
                     }
-                    if limited {
+                    if policy.is_limited() {
                         handle.answer_by_agent(command)
                     } else {
                         handle.try_command(command)
@@ -6468,16 +6491,24 @@ fn control(
     };
     // An answered request is no longer the caller's to answer, even before the
     // provider has dropped it.
-    let mut requests = handle
-        .as_ref()
-        .map(|handle| {
-            if target.is_settled() && !answerer.reaches_any() {
-                displayed_decline_only_requests(handle, target.provider())
-            } else {
-                displayed_requests(handle)
+    let mut requests = match handle.as_ref() {
+        Some(handle) => {
+            // The control is done, so failing to read what the caller may
+            // answer next is no failure of it. It may have ended the run.
+            let provider = target.provider();
+            let answers = match &target {
+                Target::Chat(_) => Answers::of(host, authority, &target),
+                Target::Agent(_, _) => {
+                    answerable_status(host, authority, id).and_then(|(agent, run)| {
+                        Answers::of(host, authority, &Target::Agent(agent, run))
+                    })
+                }
             }
-        })
-        .unwrap_or_default();
+            .unwrap_or_else(|_| Answers::least(provider));
+            offered_requests(handle, &answers)
+        }
+        None => Vec::new(),
+    };
     requests.retain(|request| Some(&request.id) != answered.as_ref());
     Ok((requests, interrupted))
 }
@@ -6504,12 +6535,6 @@ impl Target {
             Self::Agent(agent, _) => agent.session.as_ref().map(HostedSession::id),
             Self::Chat(session) => Some(session.id),
         }
-    }
-
-    /// Whether the agent's run ended, so that what still waits is its
-    /// background work's.
-    fn is_settled(&self) -> bool {
-        matches!(self, Self::Agent(_, run) if run.state.is_terminal())
     }
 }
 
@@ -6650,8 +6675,9 @@ fn withheld_from_agent(
     } else {
         crate::automations::prompts::lasting_choice(request, answers)?
     };
+    let label = answers::choice_label(lasting);
     Some(format!(
-        "The answer {} lasts past this request, which this agent can't give as it doesn't run with full access. Choose one that answers only this request, or ask the person to answer it in cagents; the child stays yours.",
+        "The answer {}{label} lasts past this request, which this agent can't give as it doesn't run with full access. Choose one that answers only this request, or ask the person to answer it in cagents; the child stays yours.",
         lasting.id
     ))
 }

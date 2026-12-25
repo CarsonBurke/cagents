@@ -657,7 +657,7 @@ impl Client {
 
     /// The conversations that a pane or an open agent shows and that ran in this
     /// source, also those it no longer [lists](Self::list_chats).
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn saved_chats(&mut self) -> Result<Vec<crate::chat::Session>, UpdateError> {
         if self.protocol() < SAVED_CHATS_PROTOCOL {
             return Ok(Vec::new());
@@ -709,7 +709,7 @@ impl Client {
     /// As [`Self::capture_chat_snapshot`], or nothing where the source refuses.
     /// After an error its answer can still come, and would pass for the next
     /// one's.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn shown_chat(
         &mut self,
         session: crate::chat::Session,
@@ -849,7 +849,7 @@ impl InstalledIdentity {
 
 /// The conversations in `model` that ran in the service of `proof`, each once.
 /// A pane and an agent can disagree on one, and the service knows which is right.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn chats_run_by(
     proof: &HostSessionProof,
     model: crate::workspace_model::WorkspaceModel,
@@ -973,7 +973,12 @@ pub const UNSOLICITED_SINCE: &[(&str, &str, u16)] = &[
 ];
 
 /// The release from which a source is asked for its saved workspace.
-#[cfg(any(target_os = "linux", test, feature = "test-support"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    test,
+    feature = "test-support"
+))]
 const SAVED_CHATS_PROTOCOL: u16 = 318;
 
 /// Lifecycle requests and their replies that the source clients use only with
@@ -2034,7 +2039,7 @@ mod prepare_receipt_tests {
     }
 
     /// 0.2.19 lists none whose idle provider it stopped, though it has its mode.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn saved_chats_are_the_ones_this_service_ran() {
         use crate::{
