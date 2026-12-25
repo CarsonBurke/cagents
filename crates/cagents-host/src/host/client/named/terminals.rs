@@ -60,8 +60,7 @@ pub(super) fn attach_checked(
     )
 }
 
-/// Admitted as closing the terminal is, and only the person's, as every
-/// switch of a terminal to chat is.
+/// Admitted as closing the terminal is.
 pub(super) fn end_codex_for_chat(
     host: &SharedHost,
     client_id: ClientId,
@@ -73,11 +72,6 @@ pub(super) fn end_codex_for_chat(
     let _shared = gate.shared();
     // A daemon that is stopping still closes terminals, but starts no chat.
     ensure_open(host, None)?;
-    crate::host::agent_execution::terminals::admit_person_only(
-        host,
-        client_id,
-        crate::host::agent_execution::terminals::Guardrail::WindowSessions,
-    )?;
     admit_shared_request(
         host,
         client_id,

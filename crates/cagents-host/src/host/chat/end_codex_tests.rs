@@ -33,7 +33,7 @@ while read -r rollout; do
     eval \"exec $fd>>\\\"\\$rollout\\\"\"
     fd=$((fd + 1))
 done < \"$HOME/holds\"
-exec -a \"$0\" /bin/cat \"$@\"
+exec -a \"$0\" \"${runs:-/bin/cat}\" \"$@\"
 ",
         )
         .unwrap();
@@ -188,8 +188,8 @@ fn a_codex_run_by_hand_ends_for_chat_only_at_rest_on_one_conversation() {
 }
 
 /// What the person gave Codex to run with is theirs to change: a chat that
-/// would run its conversation with other permissions or another account
-/// leaves it where it is.
+/// would run its conversation with another setup or account leaves it where
+/// it is. Its permissions are the conversation's own, which its chat has too.
 #[test]
 fn a_codex_whose_chat_would_run_otherwise_stays_a_terminal() {
     const NAME: &str =
@@ -204,17 +204,23 @@ fn a_codex_whose_chat_would_run_otherwise_stays_a_terminal() {
     host.lock().unwrap().register_client(CLIENT);
     let thread = uuid::Uuid::new_v4().to_string();
     home.record(&thread, COMPLETE);
-    for (arguments, environment, named) in [
-        // A value the stand-in reads its terminal from.
-        (&["-s", "/dev/stdin"][..], &[][..], "-s"),
-        (&[][..], &[("OPENAI_API_KEY", "key")][..], "OPENAI_API_KEY"),
+    // Takes the option as Codex does, and goes on reading its terminal.
+    home.export("runs=/usr/bin/tee");
+    let (id, handle) = home.run_with(&host, &[&thread], &["-p", "/dev/null"], &[]);
+    let refusal = end_codex(&host, id, false).unwrap_err();
+    assert!(refusal.message.contains("-p"), "{}", refusal.message);
+    assert!(!refusal.retryable);
+    assert!(!handle.is_completed(), "a refusal leaves Codex running");
+    home.export("");
+
+    for (environment, named) in [
+        (&[("OPENAI_API_KEY", "key")][..], "OPENAI_API_KEY"),
         (
-            &[][..],
             &[("HTTPS_PROXY", "http://user:password@proxy.test:8080")][..],
             "HTTPS_PROXY",
         ),
     ] {
-        let (id, handle) = home.run_with(&host, &[&thread], arguments, environment);
+        let (id, handle) = home.run_with(&host, &[&thread], &[], environment);
         let refusal = end_codex(&host, id, false).unwrap_err();
         assert!(refusal.message.contains(named), "{}", refusal.message);
         assert!(!refusal.message.contains("password"));
@@ -254,36 +260,52 @@ fn a_codex_whose_chat_would_run_otherwise_stays_a_terminal() {
     crate::host::finish_chat_shutdown(&host).unwrap();
 }
 
+/// A sandbox and approvals chosen at Codex's start, or in it, are saved with
+/// its conversation, which goes on with them when nothing names others.
 #[test]
-fn an_option_is_read_in_either_spelling() {
-    let own = |arguments: &[&str]| {
-        let arguments: Vec<String> = arguments.iter().map(|&argument| argument.into()).collect();
-        own_permission(&arguments).map(str::to_owned)
-    };
-    assert_eq!(own(&["--sandbox=read-only"]).as_deref(), Some("--sandbox"));
-    assert_eq!(
-        own(&["--model", "gpt-5", "-a", "never"]).as_deref(),
-        Some("-a")
-    );
-    assert_eq!(own(&["--dangerously-bypass-approvals-and-sandbox"]), None);
-    assert_eq!(own(&["resume", "--search"]), None);
+fn a_codex_with_its_own_permissions_ends_for_chat_and_names_none() {
+    const NAME: &str = "host::chat::end_codex::tests::a_codex_with_its_own_permissions_ends_for_chat_and_names_none";
+    if isolated(NAME).is_some() {
+        return;
+    }
+    let (host, _, path) = fixture();
+    let home = Home::new(path.parent().unwrap());
+    host.lock().unwrap().register_client(CLIENT);
+    let thread = uuid::Uuid::new_v4().to_string();
+    home.record(&thread, COMPLETE);
+    // A value the stand-in reads its terminal from.
+    let (id, handle) = home.run_with(&host, &[&thread], &["-s", "/dev/stdin"], &[]);
+    let hint = end_codex(&host, id, false).unwrap();
+    assert!(handle.is_completed());
+    let recipe = crate::model::agent_recovery::recipe_from_hint(&hint).unwrap();
+    assert_eq!(recipe.arguments, ["resume", &thread]);
+
+    crate::host::finish_chat_shutdown(&host).unwrap();
 }
 
-/// Neither the chat nor a terminal it returns to later runs without
-/// approvals because this Codex did.
 #[test]
-fn a_codex_that_never_asked_is_resumed_as_one_that_does() {
-    let thread = uuid::Uuid::new_v4().to_string();
-    for unasked in ["--yolo", "--dangerously-bypass-approvals-and-sandbox"] {
-        let recipe = LaunchRecipe {
-            program: "codex".into(),
-            arguments: vec![unasked.into(), "--search".into()],
-            working_directory: "/project".into(),
-            environment: Default::default(),
-            unset_environment: Default::default(),
-        };
-        let resumed = bind_session(&asking(&recipe), &thread).unwrap();
-        assert!(resumed.arguments.contains(&thread));
-        assert!(!resumed.arguments.iter().any(|argument| argument == unasked));
+fn only_options_a_conversation_does_not_save_keep_it_a_terminal() {
+    let own = |arguments: &[&str]| {
+        let arguments: Vec<String> = arguments.iter().map(|&argument| argument.into()).collect();
+        own_setup(&arguments)
+    };
+    for saved in [
+        &["--sandbox=read-only"][..],
+        &["--model", "gpt-5", "-a", "never"],
+        &["--yolo"],
+        &["--dangerously-bypass-approvals-and-sandbox"],
+        &["-c", "approval_policy=never"],
+        &["--config", "model_reasoning_effort=high"],
+        &["resume", "--search"],
+    ] {
+        assert_eq!(own(saved), None, "{saved:?}");
+    }
+    for (named, option) in [
+        (&["--profile=work"][..], "--profile"),
+        (&["--yolo", "-p", "work"], "-p"),
+        (&["-c", "model_provider=other"], "-c"),
+        (&["--config=model_provider=other"], "--config"),
+    ] {
+        assert_eq!(own(named).as_deref(), Some(option), "{named:?}");
     }
 }

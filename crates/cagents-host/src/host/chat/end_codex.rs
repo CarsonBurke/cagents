@@ -22,26 +22,10 @@ use crate::{
 mod tests;
 
 const WORKING: &str = "Codex is working in this terminal. Switch again to end its turn, or wait until it has finished.";
-const OPTIONS: &str = "This Codex was started with options chat can't use, so it stays a terminal.";
-/// Options that decide what Codex may do or how it is set up. Chat resumes a
-/// conversation under the account's own configuration, which can allow more.
-/// [`UNASKED`] isn't among them: chat asks where that Codex didn't.
-const OWN_PERMISSIONS: [&str; 8] = [
-    "--sandbox",
-    "-s",
-    "--ask-for-approval",
-    "-a",
-    "--config",
-    "-c",
-    "--profile",
-    "-p",
-];
-/// Both spellings of running without approvals. They go no further than the
-/// Codex they were given to, so that neither its chat nor a terminal that chat
-/// returns to runs unasked.
-const UNASKED: [&str; 2] = ["--dangerously-bypass-approvals-and-sandbox", "--yolo"];
-const SHELL: &str = "This Codex's shell has other settings than its chat would, such as an account key, so it stays a terminal.";
-const NOT_CODEX: &str = "Codex isn't running in the foreground of this terminal.";
+const OPTIONS: &str = "This Codex was started with options its chat can't use. To go on without them, quit Codex and open the chat from Resume chat.";
+const SHELL: &str = "This Codex's shell has other settings than its chat would, such as an account key. To go on without them, quit Codex and open the chat from Resume chat.";
+const NOT_CODEX: &str =
+    "Codex isn't running in the foreground of this terminal. Bring it back, then switch.";
 
 /// Ends the Codex of `terminal` and answers with what resumes its
 /// conversation. A refusal leaves it running, as one that works is unless
@@ -120,12 +104,12 @@ impl Conversation {
             |argument: &String| argument == "--remote" || argument.starts_with("--remote=");
         if process.launch.arguments.iter().any(remote) {
             return Err(error(
-                "This Codex keeps its conversation on another server, so chat can't take it over.",
+                "This Codex keeps its conversation on another server, where chat can't open it. Go on with it in this terminal.",
             ));
         }
-        if let Some(option) = own_permission(&process.launch.arguments) {
+        if let Some(option) = own_setup(&process.launch.arguments) {
             return Err(error(format!(
-                "This Codex was started with {option}, which its chat wouldn't keep, so it stays a terminal."
+                "This Codex was started with {option}, which its chat wouldn't keep. To go on without it, quit Codex and open the chat from Resume chat."
             )));
         }
         let id = codex_live_conversation(&process).map_err(|refusal| {
@@ -159,8 +143,11 @@ impl Conversation {
                 ));
             }
         }
-        let mut recipe =
-            bind_session(&asking(&process.recovery), &id).ok_or_else(|| unavailable(OPTIONS))?;
+        // The conversation has its own permissions, among them any chosen since
+        // Codex started, and goes on with those when its launch names none.
+        let mut launch = process.recovery.clone();
+        crate::agent::codex::clear_permission_mode(&mut launch.arguments);
+        let mut recipe = bind_session(&launch, &id).ok_or_else(|| unavailable(OPTIONS))?;
         // What the daemon has too, such as a key exported at login, its chat
         // has without being given it.
         let mut known = settings_shared_with(&process);
@@ -176,7 +163,7 @@ impl Conversation {
         let recipe = recipe_from_hint(&hint).ok_or_else(|| unavailable(OPTIONS))?;
         if let Some(name) = unkept_setting(Provider::Codex, &execution, &recipe.environment) {
             return Err(error(format!(
-                "This Codex uses {name} from its shell, which its chat wouldn't have, so it stays a terminal."
+                "This Codex uses {name} from its shell, which its chat wouldn't have. To go on without it, quit Codex and open the chat from Resume chat."
             )));
         }
         Ok(Self {
@@ -212,25 +199,29 @@ impl Conversation {
     }
 }
 
-/// `recipe` without what let it run [`UNASKED`].
-fn asking(recipe: &crate::model::LaunchRecipe) -> crate::model::LaunchRecipe {
-    let mut recipe = recipe.clone();
-    recipe
-        .arguments
-        .retain(|argument| !UNASKED.contains(&argument.as_str()));
-    recipe
-}
-
-/// The first of [`OWN_PERMISSIONS`] in `arguments`.
-fn own_permission(arguments: &[String]) -> Option<&str> {
-    arguments
-        .iter()
-        .map(|argument| {
-            argument
-                .split_once('=')
-                .map_or(argument.as_str(), |(flag, _)| flag)
-        })
-        .find(|flag| OWN_PERMISSIONS.contains(flag))
+/// The first option in `arguments` that sets Codex up in a way its saved
+/// conversation doesn't keep. It does keep its permissions, model and effort.
+fn own_setup(arguments: &[String]) -> Option<String> {
+    let mut arguments = arguments.to_vec();
+    crate::agent::codex::clear_permission_mode(&mut arguments);
+    let mut arguments = arguments.into_iter();
+    while let Some(argument) = arguments.next() {
+        let (flag, inline) = match argument.split_once('=') {
+            Some((flag, value)) => (flag, Some(value.to_owned())),
+            None => (argument.as_str(), None),
+        };
+        match flag {
+            "--profile" | "-p" => return Some(flag.into()),
+            "--config" | "-c" => {
+                let value = inline.or_else(|| arguments.next()).unwrap_or_default();
+                if crate::chat::fresh::codex_config_effort(&value).is_none() {
+                    return Some(flag.into());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Keeps the conversation with the terminal, so that it is still at hand if

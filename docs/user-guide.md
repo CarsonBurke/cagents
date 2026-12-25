@@ -2496,11 +2496,11 @@ terminal and try again.
   terminal you opened from a chat or that an agent runs in. If you typed `codex` in a
   shell, switching ends that Codex and its chat goes on in the chat view. It asks
   first when a turn is running or waiting for your answer. Commands Codex left running
-  in the background end with it, and so does text you haven't sent. It can't switch
+  in the background end with it, and so does text you haven't sent. The chat keeps
+  the permissions Codex had, also ones you chose while it ran. It can't switch
   before the first message, while the terminal runs something else, or when you gave
-  Codex its own sandbox, approval, profile or configuration options, or credentials or
-  a proxy the chat wouldn't have. If it ran without approvals, the chat asks for them;
-  choose again there any permissions or model you chose inside Codex.
+  Codex a profile, other configuration options, or credentials or a proxy the chat
+  wouldn't have.
 
 The switch keeps the account and environment the terminal had. If cagents can't
 carry credentials or settings over safely, it refuses before it stops the
