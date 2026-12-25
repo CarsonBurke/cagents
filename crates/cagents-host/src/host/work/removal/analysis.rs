@@ -248,7 +248,7 @@ impl Git<'_> {
             .output_limits(MAX_FILE_INVENTORY_OUTPUT_BYTES, DEFAULT_STDERR_LIMIT)
             .args([
                 "-c",
-                git_read::NO_FOUND_BARE_REPOSITORY,
+                git_read::bare_repositories(self.worktree),
                 "-c",
                 "core.splitIndex=false",
                 "-c",
