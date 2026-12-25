@@ -816,8 +816,8 @@ const NARROW_FOOTER_LABEL: usize = 20;
 /// a caption, enough to tell one account or model from another.
 const FOOTER_NAME_LEAST: f32 = 28.0;
 /// What the tightest footer keeps for the group at its start: the glyphs of
-/// the account, a blocked permission and the schedule, or the start of the
-/// name of the project a pane works in.
+/// the account, a blocked permission and the schedule, and what they leave of
+/// the name of the project a pane works in.
 const TIGHT_LEADING_LEAST: f32 = 120.0;
 /// What it keeps for the model: the provider's icon and the chevron.
 const TIGHT_MODEL_LEAST: f32 =
@@ -1504,8 +1504,10 @@ impl FooterFit {
     /// The most characters a footer name shows before it is cut.
     fn label_limit(self) -> usize {
         match self {
-            Self::Wide => FOOTER_LABEL,
-            Self::Narrow | Self::Tight => NARROW_FOOTER_LABEL,
+            // The tightest footer names only the model, which is held to the
+            // room the rest leave it rather than to a count.
+            Self::Wide | Self::Tight => FOOTER_LABEL,
+            Self::Narrow => NARROW_FOOTER_LABEL,
         }
     }
 }

@@ -7376,6 +7376,20 @@ fn lay_out_with_status_bar(
     accounts: Option<ChatAccounts>,
     roles: &[&str],
 ) -> Laid {
+    lay_out_in_transition(runtime, false, width, place, status_bar, accounts, roles)
+}
+
+/// [`lay_out_with_status_bar`], while the session connects or switches where
+/// `transitioning`.
+fn lay_out_in_transition(
+    runtime: &Runtime,
+    transitioning: bool,
+    width: f32,
+    place: Place,
+    status_bar: crate::settings::ComposerStatusBar,
+    accounts: Option<ChatAccounts>,
+    roles: &[&str],
+) -> Laid {
     use iced::advanced::{
         Layout,
         widget::{Operation, operation::Focusable},
@@ -7414,7 +7428,7 @@ fn lay_out_with_status_bar(
     let shortcuts = crate::settings::KeyboardShortcuts::default();
     let mut element = runtime.view_with_resets(
         None,
-        false,
+        transitioning,
         true,
         crate::settings::default_context_usage_display(),
         status_bar,
@@ -8102,6 +8116,94 @@ fn the_tightest_footer_names_the_model_where_it_has_room() {
             "{:?}",
             laid.footer_names
         );
+    }
+}
+
+/// A pane that works in another project says so in the tightest footer too,
+/// where that name gives way before the account's ring and chevron do.
+#[test]
+fn a_projects_name_never_takes_the_accounts_room() {
+    let roles = [
+        "chat-account-picker",
+        "chat-model-picker",
+        "chat-permission-picker",
+    ];
+    let lay = |width: f32, works_in: Option<&str>| {
+        let (mut runtime, _handle) = furnished_runtime();
+        runtime.connection = Connection::Draft;
+        lay_out_with_status_bar(
+            &runtime,
+            width,
+            Place {
+                works_in: works_in.map(Into::into),
+                ..Place::default()
+            },
+            crate::settings::ComposerStatusBar::default(),
+            Some(fixture_accounts()),
+            &roles,
+        )
+    };
+    for width in [439.0_f32, 380.0, 320.0, 280.0] {
+        let alone = lay(width, None).controls["chat-account-picker"];
+        for project in ["web-dashboard", "a-project-with-quite-a-long-name"] {
+            let laid = lay(width, Some(project));
+            let [account, model, permissions] = roles.map(|role| laid.controls[role]);
+            assert!(
+                (account.width - alone.width).abs() <= 0.5,
+                "the account keeps its width beside {project} at {width}: {account:?}"
+            );
+            assert!(
+                account.x + account.width <= model.x + 0.5
+                    && model.x + model.width <= permissions.x + 0.5
+                    && permissions.x + permissions.width <= laid.footer.x + laid.footer.width,
+                "nothing overlaps at {width}: {account:?} {model:?} {permissions:?}"
+            );
+            let place = laid
+                .placed_text
+                .iter()
+                .find(|(bounds, text)| text == project && laid.footer.contains(bounds.center()))
+                .map(|(bounds, _)| *bounds)
+                .expect("the footer names the project");
+            assert!(place.x + place.width <= account.x + 0.5, "{place:?}");
+        }
+    }
+}
+
+/// While a session connects or changes account, the footer's names stay as
+/// they were, on the one line they were on.
+#[test]
+fn a_transition_leaves_the_tightest_footer_as_it_was() {
+    for width in [439.0_f32, 320.0, 280.0] {
+        let lay = |transitioning: bool| {
+            let (mut runtime, _handle) = furnished_runtime();
+            let snapshot = Arc::make_mut(&mut runtime.snapshot);
+            snapshot.models[0].id = "default".into();
+            snapshot.models[0].label = "Default (Opus 5.5)".into();
+            snapshot.selected_model = Some("default".into());
+            snapshot.active_model = None;
+            snapshot.reasoning = None;
+            lay_out_in_transition(
+                &runtime,
+                transitioning,
+                width,
+                Place::default(),
+                crate::settings::ComposerStatusBar::default(),
+                Some(fixture_accounts()),
+                &[],
+            )
+        };
+        let (idle, moving) = (lay(false), lay(true));
+        assert_eq!(
+            moving.footer.height, idle.footer.height,
+            "the footer keeps its height at {width}"
+        );
+        for name in ["Opus 5.5", "Auto-accept edits"] {
+            assert!(
+                moving.footer_text.iter().any(|text| text == name),
+                "{name} at {width}: {:?}",
+                moving.footer_text
+            );
+        }
     }
 }
 

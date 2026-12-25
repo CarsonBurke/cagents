@@ -3979,7 +3979,12 @@ impl Runtime {
                 fit,
                 status_bar,
             );
-            status.extend(controls.account.take());
+            // The tightest footer sets the account with what the reader acts
+            // on, whose glyphs keep their width while a project's name gives
+            // way beside them.
+            if fit != FooterFit::Tight {
+                status.extend(controls.account.take());
+            }
         }
         let notice = permissions::notice(snapshot).map(|notice| {
             // A narrow footer shows the mark alone, so the tooltip says what
@@ -4079,15 +4084,21 @@ impl Runtime {
             } else if usage.input_tokens + usage.output_tokens > 0 {
                 // Without a context window there is no proportion to draw, so the
                 // figures the provider does report stay legible as text.
-                spend.push(
-                    design::caption(format!(
-                        "{} tokens in · {} out",
-                        token_count(usage.input_tokens),
-                        token_count(usage.output_tokens)
-                    ))
-                    .wrapping(iced::widget::text::Wrapping::None)
-                    .into(),
+                let counts = format!(
+                    "{} tokens in · {} out",
+                    token_count(usage.input_tokens),
+                    token_count(usage.output_tokens)
                 );
+                let caption = |text: String| {
+                    design::caption(text).wrapping(iced::widget::text::Wrapping::None)
+                };
+                spend.push(if fit == FooterFit::Tight {
+                    // Their sum, which leaves the model's name its room.
+                    let sum = token_count(usage.input_tokens + usage.output_tokens);
+                    crate::interaction::tooltip_above(caption(format!("{sum} tokens")), counts)
+                } else {
+                    caption(counts).into()
+                });
             }
         }
         if !cost_shown && let Some((label, tooltip)) = cost {
@@ -4109,7 +4120,8 @@ impl Runtime {
             )
         });
         // What the reader acts on: a blocked permission and the schedule.
-        let mut actions: Vec<Element<'_, Message>> = notice.into_iter().collect();
+        let mut actions: Vec<Element<'_, Message>> =
+            controls.account.into_iter().chain(notice).collect();
         actions.extend(self.schedule_controls(fit, status_bar.schedule));
         // Every item carries `CONTROL_PADDING` on each side, so the items
         // themselves sit only `GAP_XS` apart, as the composer's controls do.
@@ -4172,7 +4184,6 @@ impl Runtime {
             // The filling container holds the trailing group at the far
             // edge, as in a wide pane, while the shrinkable inside it keeps
             // the leading group at its natural width.
-            let bare = status.is_empty() && actions.is_empty();
             let status = widget::row::with_children(status)
                 .spacing(step::GAP_XS)
                 .align_y(Alignment::Center);
@@ -4189,22 +4200,14 @@ impl Runtime {
             };
             if fit == FooterFit::Tight {
                 // The leading group is little more than glyphs here, so it
-                // keeps its room and the trailing one takes all the rest.
-                let trailing = widget::container(trailing)
-                    .width(Length::Fill)
-                    .align_x(Alignment::End);
-                if bare {
-                    trailing.into()
-                } else {
-                    widget::container(crate::ui_controls::trailing_keeping(
-                        leading,
-                        trailing,
-                        step::GAP_S,
-                        TIGHT_LEADING_LEAST,
-                    ))
-                    .width(Length::Fill)
-                    .into()
-                }
+                // is sure of their room while the trailing one, its model's
+                // name first, is cut to the rest.
+                crate::ui_controls::trailing_apart(
+                    leading,
+                    trailing,
+                    step::GAP_S,
+                    TIGHT_LEADING_LEAST,
+                )
             } else {
                 widget::row::with_children(vec![
                     widget::container(crate::ui_controls::shrinkable(leading))

@@ -1057,12 +1057,23 @@ impl Runtime {
                 default_effort,
             );
             controls.model = Some(if transitioning {
-                let cell = footer_cell(
-                    crate::ui_controls::FadeText::caption(label.clone()).limit(fit.label_limit()),
-                );
+                // Drawn as the picker draws it, so nothing is renamed or
+                // moves for the moment this takes.
                 if fit == FooterFit::Tight {
-                    crate::interaction::tooltip_above(cell, format!("Model: {label}"))
+                    let tip = format!("Model: {label}");
+                    crate::interaction::tooltip_above(
+                        footer_cell(
+                            crate::ui_controls::FadeText::caption(without_default(label))
+                                .limit(fit.label_limit())
+                                .least(FOOTER_NAME_LEAST),
+                        ),
+                        tip,
+                    )
                 } else {
+                    let cell = footer_cell(
+                        crate::ui_controls::FadeText::caption(label.clone())
+                            .limit(fit.label_limit()),
+                    );
                     bounded(cell, &label, "Model", fit.label_limit())
                 }
             } else {
@@ -1100,7 +1111,7 @@ impl Runtime {
                 format!("Choose permissions, now {label}")
             };
             controls.permissions = Some(if transitioning {
-                footer_cell(design::caption(label))
+                footer_cell(crate::ui_controls::FadeText::caption(label))
             } else {
                 let open = self.permission_picker;
                 let anchor = widget::button::custom(

@@ -59,7 +59,7 @@ mod split_line;
 pub use split_line::{SplitLine, split_line};
 mod tabs;
 mod trailing;
-pub use trailing::{trailing, trailing_keeping};
+pub use trailing::{trailing, trailing_apart, trailing_keeping};
 mod usage_chart;
 pub use usage_chart::{UsageChartData, usage_chart};
 mod yielding;
