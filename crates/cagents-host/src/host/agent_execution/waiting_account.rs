@@ -7,9 +7,12 @@
 //! Every start of an agent without a conversation asks, rather than only the
 //! one that takes the slot, so a daemon that ends in between changes nothing.
 //!
-//! The agent never gets more permission than it was accepted with. The mode it
-//! was accepted in is kept as it is, and where the account's own settings
-//! choose the mode, the agent doesn't start on one whose settings allow more.
+//! The agent never gets a looser permission mode. The mode it was accepted in is
+//! kept as it is, and where the account's own settings choose the mode, the
+//! agent doesn't start on one whose settings choose a mode that allows more.
+//! Nor does it leave an Antigravity account whose settings restrict every mode
+//! for one that restricts it less. The rules a mode is applied with, such as
+//! the commands an account's settings allow unasked, are the account's own.
 
 use super::{
     SharedRegistry,
@@ -18,11 +21,14 @@ use super::{
 };
 use crate::{
     account::Account,
-    agent::Provider,
-    agent_execution::{Accepted, Spec, permission},
+    agent::{Provider, antigravity},
+    agent_execution::{
+        Accepted, Spec,
+        permission::{self, Restriction},
+    },
     chat::{self, draft_permission, managed_permission, permission_mode},
     host::state::SharedHost,
-    model::{RunId, TerminalId},
+    model::{LaunchRecipe, RunId, TerminalId},
     new_agents,
 };
 use std::{io, sync::Arc};
@@ -119,6 +125,13 @@ fn keep_permission(
     name: &str,
 ) -> Result<(), String> {
     let provider = spec.provider;
+    if let Some(before) = before
+        && !keeps_restrictions(spec, before, account)?
+    {
+        return Err(format!(
+            "it would now run on {name}, whose settings may restrict it less than those it was accepted with. Start it again if that is meant"
+        ));
+    }
     if let Some(mode) = &spec.permission_mode {
         // What forbids one of Codex's modes is the same for every account, so
         // its launch's own names for them need no translation here.
@@ -143,7 +156,7 @@ fn keep_permission(
                     )
             }
             // What the removed account allowed can't be told any more, so only a
-            // mode in which nothing is done unasked is sure to be within it.
+            // mode that asks before it edits or runs anything will do.
             None => mode
                 .as_deref()
                 .is_some_and(|mode| permission::acts_unasked(provider, mode) == Some(false)),
@@ -160,18 +173,53 @@ fn keep_permission(
     ))
 }
 
+/// Whether Antigravity's settings for `account` restrict an agent started with
+/// `spec` in every way that those for `before` do, whatever its mode: with
+/// strict review, a sandbox or rules that ask or deny. Settings that can't be
+/// read may do any of these.
+fn keeps_restrictions(spec: &Spec, before: &Account, account: &Account) -> Result<bool, String> {
+    if spec.provider != Provider::Antigravity {
+        return Ok(true);
+    }
+    let settings = |account: &Account| {
+        let recipe = new_recipe(spec, account)?;
+        Ok::<_, String>(
+            chat::antigravity_account_settings(&recipe)
+                .ok()
+                .map(Option::unwrap_or_default),
+        )
+    };
+    let (Some(before), Some(after)) = (settings(before)?, settings(account)?) else {
+        return Ok(false);
+    };
+    let reviewed = spec.permission_mode.as_deref() != Some(chat::ANTIGRAVITY_BYPASS);
+    let kept = antigravity::restrictions(&[], &after, reviewed);
+    Ok(antigravity::restrictions(&[], &before, reviewed)
+        .into_iter()
+        .all(|restriction| {
+            kept.contains(&restriction)
+                && (restriction != Restriction::PermissionRules
+                    || before.get("permissions") == after.get("permissions"))
+        }))
+}
+
+/// How a new conversation of `spec`'s provider launches on `account`, before
+/// the agent's own settings are added.
+fn new_recipe(spec: &Spec, account: &Account) -> Result<LaunchRecipe, String> {
+    chat::fresh_session(
+        spec.provider,
+        TerminalId::new(),
+        spec.target.directory.clone(),
+        account,
+    )
+    .map(|session| session.launch.recipe)
+}
+
 /// The mode an agent started with `spec`, which names none, begins in on
 /// `account`. `None` where that can't be told before its provider says.
 fn starts_in(spec: &Spec, account: &Account) -> Result<Option<String>, String> {
     let provider = spec.provider;
-    let recipe = chat::fresh_session(
-        provider,
-        TerminalId::new(),
-        spec.target.directory.clone(),
-        account,
-    )?
-    .launch
-    .recipe;
+    let recipe = new_recipe(spec, account)?;
     Ok(if provider != Provider::Antigravity {
         draft_permission::draft(&recipe, provider)
     } else if chat::antigravity_configured_bypass(&recipe) {
@@ -196,4 +244,55 @@ fn same_settings(one: &Account, other: &Account) -> bool {
     one.provider == Provider::Codex
         && other.provider == Provider::Codex
         && settings(one).is_some_and(|found| settings(other) == Some(found))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_execution::{Surface, Target};
+
+    /// Strict review asks whatever the mode, so an agent whose mode stays the
+    /// same would still be asked less without it.
+    #[test]
+    fn an_antigravity_agent_keeps_what_its_accounts_settings_restrict() {
+        let directory = crate::fixture_tempdir().unwrap();
+        let account = |key: u128, settings: &str| {
+            let home = directory.path().join(key.to_string());
+            std::fs::create_dir_all(home.join("antigravity-cli")).unwrap();
+            std::fs::write(home.join("antigravity-cli/settings.json"), settings).unwrap();
+            Account::managed(Provider::Antigravity, uuid::Uuid::from_u128(key), home)
+        };
+        let strict = account(1, r#"{"toolPermission":"strict"}"#);
+        let also_strict = account(2, r#"{"toolPermission":"strict"}"#);
+        let plain = account(3, "{}");
+        let denies = account(4, r#"{"permissions":{"deny":["command(rm)"]}}"#);
+        let denies_less = account(5, r#"{"permissions":{"deny":["command(ls)"]}}"#);
+        for mode in [None, Some("default")] {
+            let spec = Spec {
+                provider: Provider::Antigravity,
+                account: None,
+                target: Target {
+                    repository: directory.path().to_owned(),
+                    directory: directory.path().to_owned(),
+                    placement: None,
+                },
+                surface: Surface::Chat,
+                model: None,
+                permission_mode: mode.map(str::to_owned),
+                reasoning_effort: None,
+            };
+            let moves = |before, after| keep_permission(&spec, Some(before), after, "Work");
+            assert_eq!(moves(&strict, &also_strict), Ok(()));
+            assert_eq!(moves(&plain, &strict), Ok(()));
+            assert_eq!(moves(&plain, &denies), Ok(()));
+            for (before, after) in [
+                (&strict, &plain),
+                (&denies, &plain),
+                (&denies, &denies_less),
+            ] {
+                let why = moves(before, after).unwrap_err();
+                assert!(why.contains("restrict it less"), "{why}");
+            }
+        }
+    }
 }
