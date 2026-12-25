@@ -2,9 +2,9 @@
 //! turned away meanwhile, what runs goes on, and a version that doesn't do
 //! leaves the one from before in its place.
 
-#[cfg(target_os = "linux")]
-use crate::comes_back_contract::send;
 use crate::comes_back_contract::{SOON, Service, identity, kill_and_see_it_gone};
+#[cfg(target_os = "linux")]
+use crate::comes_back_contract::{SUPERVISOR, send};
 use cagents::{
     control::ControlClient,
     daemon::supervision::TRIAL_ENV,
@@ -540,38 +540,187 @@ fn a_version_is_not_at_fault_for_projects_that_the_one_before_cannot_open_either
     assert!(log.contains("the other version wasn't at fault"), "{log}");
 }
 
-/// Only on Linux does a service that is ready show it by its name.
+/// Has the service and its supervisor go on when somebody hangs up on them.
+#[cfg(target_os = "linux")]
+fn outlives_its_terminal(daemon: &mut Command) {
+    use std::{io, os::unix::process::CommandExt};
+
+    // SAFETY: the hook only calls signal, which is async-signal-safe.
+    unsafe {
+        daemon.pre_exec(|| match libc::signal(libc::SIGHUP, libc::SIG_IGN) {
+            libc::SIG_ERR => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+}
+
+/// An update in the moment in which another version stands by. The service was
+/// asked to let go, and hears it once it is
+/// [`continued`](Self::continue_service). The supervisor hears nothing until
+/// the service has ended. Then the kernel may have it go on, but hangs up on it
+/// first, which ends it unless it [`outlives_its_terminal`].
+#[cfg(target_os = "linux")]
+struct Between {
+    service: Service,
+    version: Version,
+    first: u32,
+    second: u32,
+    supervisor: u32,
+}
+
+#[cfg(target_os = "linux")]
+impl Between {
+    fn of(service: Service) -> Self {
+        let first = service.first.id();
+        let supervisor = service.supervisor();
+        let hold = service.fixture.root.path().join("hold");
+        fs::write(&hold, "").unwrap();
+        let version = Version::that_waits_for(&hold);
+        service.wait_until_ready();
+        service.update(version.tree());
+
+        send(first, libc::SIGSTOP);
+        fs::remove_file(&hold).unwrap();
+        let second = service.eventually("version that stands by", || {
+            // Until it runs its own program it is a copy of the supervisor,
+            // with that one's name and all that it holds.
+            let others = service
+                .processes()
+                .into_iter()
+                .filter(|(pid, name)| ![first, supervisor].contains(pid) && name != SUPERVISOR);
+            others
+                .map(|(pid, _)| pid)
+                .find(|pid| service.is_held_by(*pid))
+        });
+        // The service is asked right after that.
+        thread::sleep(Duration::from_secs(1));
+        send(supervisor, libc::SIGSTOP);
+        Self {
+            service,
+            version,
+            first,
+            second,
+            supervisor,
+        }
+    }
+
+    fn continue_service(&self) {
+        send(self.first, libc::SIGCONT);
+    }
+
+    /// Waits until the service has let go and ended.
+    fn wait_until_nobody_serves(&self) {
+        self.service.eventually("end of the service", || {
+            let processes = self.service.processes();
+            let left = processes.iter().any(|(pid, _)| *pid == self.first);
+            (!left).then_some(())
+        });
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
-fn a_service_comes_back_when_its_supervisor_is_killed_while_it_lets_go() {
+fn a_version_takes_the_place_when_the_supervisor_is_killed_between_the_two() {
     let service = Service::start();
-    let first = service.first.id();
-    let supervisor = service.supervisor();
-    let hold = service.fixture.root.path().join("hold");
-    fs::write(&hold, "").unwrap();
-    let version = Version::that_waits_for(&hold);
-    service.update(version.tree());
+    let echo = Echo::start(&service);
+    echo.says_back(&service, "before");
+    let between = Between::of(service);
+    between.continue_service();
+    between.wait_until_nobody_serves();
+    // It may have ended with the service.
+    send(between.supervisor, libc::SIGKILL);
 
-    // It is asked to let go, and hears it only once the supervisor is gone.
-    send(first, libc::SIGSTOP);
-    fs::remove_file(&hold).unwrap();
-    service.eventually("version that is ready", || {
-        service
-            .processes()
-            .iter()
-            .any(|(pid, name)| {
-                // The script has the name too.
-                let itself = fs::read_link(format!("/proc/{pid}/exe"))
-                    .is_ok_and(|program| program.ends_with("cagentsd-itself"));
-                name == "cagentsd" && itself
-            })
-            .then_some(())
+    let service = &between.service;
+    assert_eq!(
+        service.served_by_another_than(between.first),
+        between.second,
+        "{}",
+        service.log()
+    );
+    assert_eq!(
+        service.hello().tree.as_deref(),
+        Some(between.version.tree())
+    );
+    echo.says_back(service, "after");
+    // It has a supervisor again, and is still on trial.
+    assert_ne!(service.supervisor(), between.supervisor);
+    service.wait_until_ready();
+    kill_and_see_it_gone(between.second);
+    service.served_by_another_than(between.second);
+    assert_eq!(service.hello().tree, None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_service_that_is_told_to_stop_between_two_versions_stays_away() {
+    // Otherwise the supervisor ends before it hears anything else.
+    let mut between = Between::of(Service::start_with(outlives_its_terminal));
+
+    // Whoever stops the service then stops its supervisor, which hears that
+    // once the service has ended.
+    send(between.supervisor, libc::SIGTERM);
+    between.continue_service();
+    between.wait_until_nobody_serves();
+    send(between.supervisor, libc::SIGCONT);
+    between.service.assert_nobody_has_its_place();
+    let log = between.service.log();
+    assert!(
+        log.contains("told to stop before it had the place"),
+        "{log}"
+    );
+}
+
+/// Whoever stops the service stops the process that the lease names.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_version_that_goes_on_alone_can_be_stopped_before_it_serves() {
+    let mut between = Between::of(Service::start());
+    // As a window does that starts.
+    let window = fs::File::open(between.service.launch_fence()).unwrap();
+    window.lock_shared().unwrap();
+    kill_and_see_it_gone(between.supervisor);
+    between.service.first.kill().unwrap();
+
+    between.service.eventually("version that goes on", || {
+        (between.service.recorded() == Some(between.second)).then_some(())
     });
-    thread::sleep(Duration::from_secs(1));
-    kill_and_see_it_gone(supervisor);
-    send(first, libc::SIGCONT);
+    send(between.second, libc::SIGTERM);
+    let told = Instant::now();
+    between.service.assert_nobody_has_its_place();
+    // By itself it gives up only after twice as long.
+    assert!(
+        told.elapsed() < Duration::from_secs(5),
+        "{}",
+        between.service.log()
+    );
+}
 
-    service.served_by_another_than(first);
+#[cfg(target_os = "linux")]
+#[test]
+fn an_update_that_ends_the_service_and_its_supervisor_gets_the_place_at_once() {
+    let mut between = Between::of(Service::start());
+    let update = fs::File::open(between.service.launch_fence()).unwrap();
+    update.lock().unwrap();
+    let begun = Instant::now();
+    between.service.kill_for_good(between.first);
+    // Otherwise it waits this long for the update to be over.
+    assert!(
+        begun.elapsed() < Duration::from_secs(10),
+        "{}",
+        between.service.log()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_service_comes_back_when_nobody_is_left_to_take_its_place() {
+    let between = Between::of(Service::start());
+    kill_and_see_it_gone(between.second);
+    kill_and_see_it_gone(between.supervisor);
+    between.continue_service();
+
+    let service = &between.service;
+    service.served_by_another_than(between.first);
     assert_eq!(service.hello().tree, None);
     let log = service.log();
     assert!(log.contains("starting this one again"), "{log}");

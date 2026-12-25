@@ -165,7 +165,33 @@ impl ControlClient {
                 retryable: false,
             });
         }
-        let mut reply = self.automation_until(authority, operation, deadline)?;
+        let resolved = match &operation {
+            Request::ResolveProposal { id, approved, .. }
+                if self.supports(Capability::AutomationVisibility) =>
+            {
+                Some((*id, *approved))
+            }
+            _ => None,
+        };
+        let mut reply = self.automation_until(authority.clone(), operation, deadline)?;
+        if let Some((id, approved)) = resolved {
+            // A request answered before keeps its first answer.
+            let saved = matches!(
+                &reply,
+                Response::Proposal(receipt) if !receipt.state.is_pending()
+                    && receipt.state.approved().is_some() == approved
+            );
+            // Its receipt leaves out the visibility a read of it carries.
+            return self
+                .automation_with_visibility_until(authority, Request::Proposal { id }, deadline)
+                .map_err(|error| {
+                    if saved {
+                        ControlError::ReceiptUnread(Box::new(error))
+                    } else {
+                        error
+                    }
+                });
+        }
         // A daemon that did not negotiate visibility only supports the
         // historical background behavior.
         match &mut reply {
@@ -379,6 +405,166 @@ mod tests {
             assert_eq!(received, expected);
             peer.join().unwrap();
         }
+    }
+
+    /// Declines a request over a daemon that carries visibility only in some
+    /// replies, and closes unless it `answers` the read of the receipt.
+    /// Returns the receipt beside what the client made of it.
+    fn decline_over_visibility_only(
+        answers: bool,
+    ) -> (crate::automations::Proposal, Result<Response, ControlError>) {
+        use crate::{
+            automations::{Proposal, ProposalState, builtin},
+            terminal_ipc::{
+                FrameCodec, MAX_FRAME_BYTES,
+                capabilities::{Capabilities, Capability},
+                named::{
+                    AutomationWithVisibility, AutomationWithVisibilityReply, Frame, NamedEnvelope,
+                },
+            },
+        };
+
+        let mut definition = builtin::default_at(
+            builtin::PERMISSION_REVIEWER,
+            1,
+            crate::agent_execution::Target {
+                repository: "/repo".into(),
+                directory: "/repo".into(),
+                placement: None,
+            },
+        )
+        .unwrap();
+        definition.builtin = None;
+        definition.when = crate::automations::When::Schedule(crate::automations::Schedule {
+            timezone: "UTC".into(),
+            pattern: crate::automations::SchedulePattern::Daily { hour: 9, minute: 0 },
+        });
+        definition.visibility = Some(Visibility::Headfull);
+        let id = uuid::Uuid::from_u128(1);
+        let receipt = Proposal {
+            id,
+            revision: 1,
+            owner: crate::agent_execution::Origin::User,
+            requested: definition.clone(),
+            definition,
+            target_identity: crate::automations::DirectoryIdentity {
+                device: 1,
+                inode: 2,
+            },
+            channel_title: None,
+            created_ms: 1,
+            state: ProposalState::Declined,
+        };
+        let (stream, mut daemon) = UnixStream::pair().unwrap();
+        daemon
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let decided = receipt.clone();
+        let peer = thread::spawn(move || {
+            let connect: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
+            let proof = HostSessionProof {
+                host_session_id: "session".into(),
+                boot_id: "boot".into(),
+                host_incarnation: "incarnation".into(),
+            };
+            let reply = |request_id, response| ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(request_id),
+                proof: proof.clone(),
+                message: ServerMessage::Response { response },
+            };
+            let welcome = reply(
+                connect.request_id,
+                ServerResponse::Connected {
+                    proof: proof.clone(),
+                    resumed: Vec::new(),
+                },
+            );
+            let feature = Capability::AutomationVisibility;
+            write_frame(
+                &mut daemon,
+                &Capabilities::only(feature).with_frame(welcome),
+            )
+            .unwrap();
+            let mut codec = FrameCodec::new(MAX_FRAME_BYTES);
+            let Some(Frame::Baseline(request)) = codec
+                .read_decoding(&mut daemon, Frame::<ClientEnvelope>::decode)
+                .unwrap()
+            else {
+                panic!("a decision has no named form here");
+            };
+            assert!(matches!(
+                request.request,
+                ClientRequest::Automation {
+                    operation: Request::ResolveProposal {
+                        approved: false,
+                        ..
+                    },
+                    ..
+                }
+            ));
+            let response = Response::Proposal(Box::new(decided));
+            write_frame(
+                &mut daemon,
+                &reply(
+                    request.request_id,
+                    ServerResponse::Automation(response.clone()),
+                ),
+            )
+            .unwrap();
+            let Some(Frame::Named(request)) = codec
+                .read_decoding(&mut daemon, Frame::<ClientEnvelope>::decode)
+                .unwrap()
+            else {
+                panic!("the receipt is read with its visibility");
+            };
+            let read: AutomationWithVisibility = request.decode_payload().unwrap();
+            assert_eq!(read.operation, Request::Proposal { id });
+            if !answers {
+                return;
+            }
+            let reply = NamedEnvelope::new(
+                PROTOCOL_VERSION,
+                request.request_id,
+                proof.clone(),
+                feature,
+                AutomationWithVisibilityReply(response),
+            )
+            .unwrap();
+            write_frame(&mut daemon, &reply.wire()).unwrap();
+        });
+        let result = ControlClient::from_stream(stream)
+            .unwrap()
+            .automation_with_visibility(
+                Authority::default(),
+                Request::ResolveProposal {
+                    id,
+                    revision: 1,
+                    approved: false,
+                },
+            );
+        peer.join().unwrap();
+        (receipt, result)
+    }
+
+    #[test]
+    fn a_decided_proposal_keeps_the_visibility_it_was_read_with() {
+        let (receipt, result) = decline_over_visibility_only(true);
+        assert_eq!(result.unwrap(), Response::Proposal(Box::new(receipt)));
+    }
+
+    #[test]
+    fn a_decision_whose_receipt_is_unread_is_said_to_be_saved() {
+        let (_, result) = decline_over_visibility_only(false);
+        let error = result.unwrap_err();
+        assert!(
+            matches!(&error, ControlError::ReceiptUnread(cause) if cause.is_connection_closed()),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "Your decision was saved, but its receipt couldn't be read."
+        );
     }
 
     #[test]

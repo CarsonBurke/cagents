@@ -919,6 +919,10 @@ impl Handle {
     }
 
     fn write_loop(&self, mut store: store::Store) {
+        // The next start does it if this one can't.
+        if let Err(error) = store.forget_old(now()) {
+            tracing::warn!(%error, "could not forget what old chats were doing");
+        }
         // The last write failed, and what it held is still to be written.
         let mut failing = false;
         loop {

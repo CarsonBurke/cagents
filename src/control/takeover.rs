@@ -170,16 +170,11 @@ pub(crate) fn daemon_is_coming(socket: &Path) -> bool {
 pub fn daemon_returns(socket: &Path) -> bool {
     /// How the supervisor names its process while it stands in for a daemon.
     const SUPERVISOR: &[u8] = b"cagents-keeper";
-    #[derive(serde::Deserialize)]
-    struct Holder {
-        pid: u32,
-    }
-    crate::daemon::HostLease::is_held_at(socket).unwrap_or(false)
-        && fs::read(socket.with_file_name("cagentsd.lock"))
-            .ok()
-            .and_then(|record| serde_json::from_slice::<Holder>(&record).ok())
-            .and_then(|holder| fs::read(format!("/proc/{}/comm", holder.pid)).ok())
-            .is_some_and(|name| name.trim_ascii_end() == SUPERVISOR)
+    crate::daemon::locked_owner_pid_at(socket)
+        .ok()
+        .flatten()
+        .and_then(|pid| fs::read(format!("/proc/{pid}/comm")).ok())
+        .is_some_and(|name| name.trim_ascii_end() == SUPERVISOR)
 }
 
 impl ControlClient {

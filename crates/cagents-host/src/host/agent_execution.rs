@@ -1592,11 +1592,16 @@ fn start_with_interrupt(
         created: true,
     };
     // Ends a run that can't go on with the turn it was cut off in.
+    let agent_id = agent.id;
     let give_up = |chat: Option<&chat::Session>, error: String| {
         if cut_off
             && let Some(chat) = chat
-            && settle_cut_turn(host, &registry, id, chat, CutTurn::Over)
+            && matches!(
+                settle_cut_turn(host, &registry, id, chat, CutTurn::Over),
+                Ok(true)
+            )
         {
+            host.execution().reopening_ended(agent_id);
             return Ok((Start::Sent { resumed: false }, None));
         }
         Err(fail(error))
@@ -1622,8 +1627,20 @@ fn start_with_interrupt(
         }
         Some(Provider::Gone(source)) => {
             // Its turn was completed after all: nothing to open it for.
-            if cut_off && settle_cut_turn(host, &registry, id, &source, CutTurn::MayGoOn) {
-                return Ok((Start::Sent { resumed: false }, None));
+            if cut_off {
+                match settle_cut_turn(host, &registry, id, &source, CutTurn::MayGoOn) {
+                    Ok(true) => {
+                        host.execution().reopening_ended(agent.id);
+                        return Ok((Start::Sent { resumed: false }, None));
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        if resumes && reopens_later(host, agent.id, id, &error) {
+                            return Ok((Start::Queued { behind: None }, None));
+                        }
+                        return Err(fail(error));
+                    }
+                }
             }
             // Nothing was ever sent to it, so there is nothing to reopen.
             let unused = registry
@@ -2397,9 +2414,26 @@ pub(super) fn remove_waiting(
     let claim = dispatch
         .as_mut()
         .filter(|claim| claim.run == run && claim.admission.is_some());
+    let agent_label = agent
+        .name
+        .clone()
+        .unwrap_or_else(|| crate::agent_execution::mailbox::short(agent.id));
+    let agent_session = agent
+        .session
+        .as_ref()
+        .map(crate::agent_execution::HostedSession::id);
     let removed = {
         let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        match registry.drop_waiting_run(agent.id, run, claim.is_some(), REMOVED, now())? {
+        match registry.drop_waiting_run(
+            agent.id,
+            run,
+            claim.is_some(),
+            REMOVED,
+            &agent_label,
+            agent.name.as_deref(),
+            agent_session,
+            now(),
+        )? {
             Some(removed) => removed,
             None => {
                 let sent = registry.agent_run(run).is_ok_and(|run| {
@@ -2420,13 +2454,8 @@ pub(super) fn remove_waiting(
     }
     drop(dispatch);
     announce(host, &registry);
-    if let Some(message) = removed
-        .key
-        .strip_prefix(crate::agent_execution::MESSAGE_RUN_KEY)
-        .and_then(|id| id.parse().ok())
-        && let Err(error) = mailbox::tell_removed(&registry, agent, message)
-    {
-        tracing::warn!(%error, %run, "the sender of a removed message could not be told");
+    if let Some(device) = removed.cross_device_reply {
+        mailbox::wake_device_reply(host, &device);
     }
     // Something may have waited behind it.
     mailbox::wake(host);
@@ -2543,7 +2572,10 @@ fn waits_to_reopen(
         {
             return Err((State::Cancelled, "its owner interrupted it".into()));
         }
-        // What settles a lost helper can have put it back already.
+        // What settles a lost helper can have put it back already, or ended it.
+        if registry.agent_run(run).map_err(before)?.state.is_terminal() {
+            return Ok(false);
+        }
         if registry.agent_run_is_queued(run).map_err(before)? {
             return Ok(true);
         }
@@ -3072,7 +3104,6 @@ fn dispatch_with_claim(
         };
         return Err((state, error));
     }
-    host.execution().reopening_ended(accepted.agent.id);
     save_identity();
     let automatic_dispatch_permitted =
         automatic_dispatch_is_authorized(host, &registry, accepted).map_err(before)?;
@@ -3095,11 +3126,31 @@ fn dispatch_with_claim(
     if resumes {
         // No turn is under way, so the one it was cut off in is over, and
         // may have been completed by a process that outlived the daemon.
-        if settle_cut_turn(host, &registry, accepted.run.id, &session, CutTurn::Over) {
-            return Ok(());
+        match settle_cut_turn(host, &registry, accepted.run.id, &session, CutTurn::Over) {
+            Ok(true) => {
+                host.execution().reopening_ended(accepted.agent.id);
+                return Ok(());
+            }
+            Ok(false) => {}
+            Err(error) => {
+                if waits_to_reopen(
+                    host,
+                    &registry,
+                    accepted,
+                    resumes,
+                    &error,
+                    staged_claim.as_ref(),
+                )? {
+                    drop(dispatch);
+                    mailbox::wake(host);
+                    return Ok(());
+                }
+                return Err(before(error));
+            }
         }
         continues_after_update(&registry, accepted)?;
     }
+    host.execution().reopening_ended(accepted.agent.id);
     if !host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -3325,7 +3376,10 @@ fn fail_dispatch(
     };
     if let Some(session) = hosted_chat(&accepted.agent)
         && let Ok(store) = &store
-        && settle_cut_turn(host, store, accepted.run.id, session, turn)
+        && matches!(
+            settle_cut_turn(host, store, accepted.run.id, session, turn),
+            Ok(true)
+        )
     {
         return;
     }
@@ -3351,7 +3405,7 @@ fn keep_cut_turn(host: &SharedHost, registry: &SharedRegistry, run: RunId) {
     if let Ok(agent) = agent
         && let Some(session) = hosted_chat(&agent)
     {
-        settle_cut_turn(host, registry, run, session, CutTurn::Stopped);
+        let _ = settle_cut_turn(host, registry, run, session, CutTurn::Stopped);
     }
 }
 
@@ -3439,33 +3493,39 @@ pub(super) fn said_after(
 
 /// Reads the turn `run` was cut off in from the conversation its provider
 /// saved, unless it was read before or the run wasn't cut off. Where the
-/// provider completed it, as when its process outlived the daemon, the run
-/// ends with its answer, which this returns, instead of asking the agent to
-/// look at finished work again. Otherwise what the turn said and used is
+/// provider ended it, as when its process outlived the daemon, the run ends
+/// with its answer, or stopped, which this returns, instead of asking the agent
+/// to look at finished work again. Otherwise what the turn said and used is
 /// added to the run's result once it is over: no process is left to report it,
 /// and the run's owner hears nothing more of it.
 ///
-/// Where it can't be read, the run goes on without it.
+/// Where a Codex rollout can't be read, returns an error without marking the
+/// turn counted, so callers retry once the rollout is readable instead of
+/// duplicating a turn that may already have completed. Other providers'
+/// transcripts never record turn completion, so a read error leaves the run to
+/// go on without it.
 fn settle_cut_turn(
     host: &SharedHost,
     registry: &SharedRegistry,
     run: RunId,
     chat: &chat::Session,
     turn: CutTurn,
-) -> bool {
+) -> Result<bool, String> {
     let locked = || registry.lock().unwrap_or_else(|p| p.into_inner());
+    let mut codex = chat.launch.provider == crate::agent::Provider::Codex;
     let settled = (|| {
         let uncounted = locked().uncounted_cut_turn(run)?;
         let Some(key) = uncounted else {
             return Ok(None);
         };
+        codex |= key.starts_with("codex:");
         let chat = named_chat(registry, chat)?;
         // Read outside the registry: a long conversation takes a while.
         let Some(saved) = transcript::turn(host, &chat, &key)? else {
             return Ok(None);
         };
-        if saved.answered && turn != CutTurn::Stopped {
-            let ended = locked().finish_cut_turn(run, &key, saved.did, now())?;
+        if let Some(state) = saved.ended.filter(|_| turn != CutTurn::Stopped) {
+            let ended = locked().finish_cut_turn(run, &key, state, saved.did, now())?;
             return Ok(ended.then(|| chat.into_owned()));
         }
         if turn != CutTurn::MayGoOn {
@@ -3481,11 +3541,15 @@ fn settle_cut_turn(
                 }
                 announce(host, registry);
             }
-            ended.is_some()
+            Ok(ended.is_some())
+        }
+        Err(error) if codex => {
+            tracing::warn!(%run, %error, "cannot read what a run did before it was cut off");
+            Err(error)
         }
         Err(error) => {
             tracing::warn!(%run, %error, "cannot read what a run did before it was cut off");
-            false
+            Ok(false)
         }
     }
 }
@@ -4250,6 +4314,9 @@ pub(super) fn begin_work(
 /// How long new work waits for a conversation that is pausing or changing
 /// accounts.
 const SETTLING: Duration = Duration::from_secs(6);
+/// Why an answer that waited isn't sent.
+const ANSWER_RIGHTS_CHANGED: &str =
+    "Not sent. This session's permissions changed while the answer waited. Answer again.";
 /// Why a conversation between two accounts takes no message yet.
 const CHANGING_ACCOUNTS: &str = "The conversation is changing accounts. Send again once it has.";
 
@@ -4409,6 +4476,32 @@ pub(super) fn submit_answer(
         continuation::restored(host, chat, handle, until, until, true)?;
     }
     submit_begun(begin_work(host, chat, handle), submit)
+}
+
+/// Whether `action` allows more than `request` asks. An approved plan sets the
+/// mode its turn goes on in, and an answer that lasts covers later requests.
+/// Both wait for the mode chosen last, whoever gives them.
+fn answer_widens(request: &chat::Request, action: &str) -> bool {
+    !chat::declines(action)
+        && (chat::plan_approval_mode(action).is_some() || !request.answers_alone(action))
+}
+
+/// What a caller's answer was checked against. An answer can wait for its
+/// chat's mode after that, while the caller's own permissions change.
+struct AnswerRights {
+    ceiling: Option<crate::agent_execution::permission::Ceiling>,
+    reaches_any: bool,
+}
+
+impl AnswerRights {
+    fn still_hold(&self, host: &SharedHost, authority: &Authority) -> Result<(), Rejection> {
+        let ceiling = caller_ceiling(host, authority).map_err(Rejection::Refused)?;
+        let answerer = Answerer::of(host, authority).map_err(Rejection::Refused)?;
+        if ceiling == self.ceiling && answerer.reaches_any() == self.reaches_any {
+            return Ok(());
+        }
+        Err(Rejection::Refused(ANSWER_RIGHTS_CHANGED.into()))
+    }
 }
 
 fn submit_begun(
@@ -5236,8 +5329,15 @@ pub(super) fn process_request_from_peer(
 ) -> Result<crate::agent_execution::Reply, crate::agent_execution::AcceptanceError> {
     match operation {
         crate::agent_execution::Operation::Hook(hook) => {
-            mailbox::take_for_hook(host, &authority, hook, peer, None)
-                .map(crate::agent_execution::Reply::Hook)
+            let delivery = mailbox::take_for_hook(host, &authority, hook, peer, None)?;
+            if let Some(claim) = delivery.claim {
+                mailbox::settle_hook_claim(
+                    host,
+                    claim,
+                    crate::host::model::ClaimOutcome::KeepDelivered,
+                );
+            }
+            Ok(crate::agent_execution::Reply::Hook(delivery.text))
         }
         operation => process_request(host, authority, operation),
     }
@@ -5447,9 +5547,18 @@ pub(super) fn process(
             suspend_for_update(host, &authority, chat).map(|()| Reply::Requests(Vec::new()))
         }
         // Only a connection says which process asked; see `process_request_from_peer`.
-        Operation::Hook(hook) => mailbox::take_for_hook(host, &authority, hook, None, None)
-            .map(Reply::Hook)
-            .map_err(|error| error.to_string()),
+        Operation::Hook(hook) => {
+            let delivery = mailbox::take_for_hook(host, &authority, hook, None, None)
+                .map_err(|error| error.to_string())?;
+            if let Some(claim) = delivery.claim {
+                mailbox::settle_hook_claim(
+                    host,
+                    claim,
+                    crate::host::model::ClaimOutcome::KeepDelivered,
+                );
+            }
+            Ok(Reply::Hook(delivery.text))
+        }
         Operation::SendMessage(outgoing) => mailbox::send(host, &authority, outgoing)
             .map(Reply::Sent)
             .map_err(|error| error.to_string()),
@@ -6243,6 +6352,10 @@ fn control(
             let choice = offered(request, &action)?;
             let provider = target.provider();
             let caller = caller_ceiling(host, authority)?;
+            let rights = AnswerRights {
+                ceiling: caller.clone(),
+                reaches_any: answerer.reaches_any(),
+            };
             let answers = resolve_answer_fields(request, answers)?;
             // An agent that runs with nothing asking gives any answer the
             // request offers: it may do what each of them allows by itself.
@@ -6303,6 +6416,7 @@ fn control(
                 }
                 None => ceiling.approval_refusal(),
             };
+            let widens = answer_widens(request, &action);
             let command = Command::Answer {
                 request_id: request_id.clone(),
                 action,
@@ -6321,10 +6435,18 @@ fn control(
                         .or_else(|| ceiling.as_ref().map(refusal))
                         .unwrap_or_else(|| settled_run_refusal(&target))
                 })?;
-            } else if limited {
-                handle.answer_by_agent(command)?;
             } else {
-                handle.command(command)?;
+                let chat = target.session().ok_or(NO_LIVE_PROVIDER)?;
+                submit_answer(host, chat, handle, widens, || {
+                    if widens {
+                        rights.still_hold(host, authority)?;
+                    }
+                    if limited {
+                        handle.answer_by_agent(command)
+                    } else {
+                        handle.try_command(command)
+                    }
+                })?;
             }
             if let Some(synchronization) = synchronization {
                 torture_fault::hit(torture_fault::APPROVAL_AFTER_PROVIDER_BEFORE_SYNC);
@@ -6807,11 +6929,12 @@ pub(super) fn console(
     }
     let reads = matches!(command, crate::agent_execution::ConsoleCommand::Read { .. });
     let operator = Operator::of(host, authority, terminal.id, peer, reads);
-    operate_console(host, &registry, &agent, command, operator)
+    operate_console(host, authority, &registry, &agent, command, operator)
 }
 
 fn operate_console(
     host: &SharedHost,
+    authority: &Authority,
     registry: &SharedRegistry,
     agent: &Agent,
     command: crate::agent_execution::ConsoleCommand,
@@ -6953,6 +7076,7 @@ fn operate_console(
             }
             let gate = agent_gate(host, id);
             let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
+            let mut widens = false;
             if let Command::Answer {
                 request_id, action, ..
             } = &command
@@ -6965,6 +7089,7 @@ fn operate_console(
                     .find(|request| request.id == *request_id)
                     .ok_or(chat::PROMPT_GONE)?;
                 let choice = offered(request, action)?;
+                widens = answer_widens(request, action);
                 if let Some(withheld) = operator.withheld(id, agent.spec.provider, request, choice)
                 {
                     if !withheld.may_decline {
@@ -7010,6 +7135,16 @@ fn operate_console(
             // Asking for another plan begins a turn, as a message does.
             let told = if matches!(command, Command::RevisePlan { .. }) {
                 submit_work(Some(host), terminal.id, &handle, || {
+                    handle.try_command(command)
+                })
+            } else if widens {
+                submit_answer(host, terminal.id, &handle, true, || {
+                    // The mode that arrived can be the agent's own.
+                    if let Operator::Caller(rights) = operator
+                        && rights != console_operator::Rights::of(host, authority)
+                    {
+                        return Err(Rejection::Refused(ANSWER_RIGHTS_CHANGED.into()));
+                    }
                     handle.try_command(command)
                 })
             } else {
