@@ -11,6 +11,7 @@ use crate::clone_recipe::{self, Source};
 
 mod kept;
 
+const OPEN_ID: &str = "start.clone-open";
 const ADDRESS_ID: &str = "start.clone-address";
 
 #[derive(Debug, Clone)]
@@ -124,7 +125,7 @@ impl Cagents {
             }
             Action::Cancel => {
                 self.start_ui.clone = None;
-                Task::none()
+                crate::ui_controls::return_focus(widget::Id::new(OPEN_ID)).map(cosmic::Action::App)
             }
             Action::Address(address) => {
                 if let Some(form) = &mut self.start_ui.clone {
@@ -281,6 +282,7 @@ impl Cagents {
             open_folder,
             button::secondary("Clone a repository…")
                 .icon(Icon::Download)
+                .id(widget::Id::new(OPEN_ID))
                 .on_press(send(Action::Open))
                 .into(),
         ])
@@ -319,7 +321,20 @@ fn form(form: &Form) -> Element<'_, Message> {
     };
     widget::column::with_children(vec![
         widget::row::with_children(vec![
-            field.into(),
+            crate::interaction::focused_key(field, |event| {
+                matches!(
+                    event,
+                    iced::keyboard::Event::KeyPressed {
+                        key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                        modifiers,
+                        repeat: false,
+                        ..
+                    } if modifiers
+                        .difference(iced::keyboard::Modifiers::CAPS_LOCK)
+                        .is_empty()
+                )
+                .then(|| send(Action::Cancel))
+            }),
             button::primary("Clone")
                 .on_press_maybe((!address.trim().is_empty()).then(|| send(Action::Submit)))
                 .into(),

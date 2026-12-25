@@ -1679,8 +1679,11 @@ impl State {
             // A write whose outcome was lost does: the draft is what the
             // reader compares with GitHub.
             Action::Cancel if self.can_discard_draft() => {
-                self.effects
-                    .push(Effect::ReturnKeyboard(self.writing_opener()));
+                let in_review_popover = self.discussion.review_open;
+                if !in_review_popover {
+                    self.effects
+                        .push(Effect::ReturnKeyboard(self.writing_opener()));
+                }
                 if let Some(composer) = self.discussion.composer.take() {
                     self.mark_draft_cache_dirty();
                     if self.is_written(&composer) {
@@ -1698,6 +1701,9 @@ impl State {
                             ..Cancelled::new(what, composer, place)
                         });
                     }
+                }
+                if in_review_popover {
+                    return crate::ui_controls::return_focus(self.question_ids.summary.clone());
                 }
             }
             // An answer still to come is about the comment that is open.
@@ -2448,11 +2454,26 @@ impl State {
             );
             if !request.body.trim().is_empty() {
                 rows.push(
-                    widget::container(
-                        design::body(request.body.as_str())
-                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-                    )
-                    .padding([space::S, space::M])
+                    widget::container(crate::interaction::overflow_fade_y(
+                        widget::scrollable(
+                            widget::container(
+                                design::body(request.body.as_str())
+                                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                            )
+                            .padding(design::with_vertical_rail(Padding::from([
+                                space::S,
+                                space::M,
+                            ])))
+                            .width(Length::Fill),
+                        )
+                        .direction(iced::widget::scrollable::Direction::Vertical(
+                            design::scrollbar(),
+                        ))
+                        .class(cosmic::style::iced::Scrollable::Minimal)
+                        .width(Length::Fill)
+                        .height(Length::Shrink),
+                        design::sunken,
+                    ))
                     .width(Length::Fill)
                     .max_height(160)
                     .class(cosmic::theme::Container::custom(|theme| {

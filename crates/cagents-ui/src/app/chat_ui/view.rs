@@ -22,8 +22,9 @@ mod turn_view;
 use composer_view::{SessionControls, send_changes_control};
 use model_picker::*;
 pub(super) use model_picker::{
-    MODEL_LIST, advertised_default, default_display_parts, effort_label, model_choice_label,
+    MODEL_LIST, advertised_default, default_display_parts, model_choice_label,
 };
+pub(in crate::app) use model_picker::{ModelCatalogs, effort_label, resolve_model_label};
 use request_plan::*;
 pub(super) use request_view::{RequestCard, RequestSurface, highlighted_answer};
 pub(super) use schedule::{ScheduleStop, stop_prompt};
@@ -3940,7 +3941,11 @@ impl Cagents {
     /// way while the line above the composer says the account is out.
     pub(super) fn composer_accounts(&self, runtime: &Runtime) -> Option<ChatAccounts<'_>> {
         let launch = &runtime.session.launch;
-        let mut accounts = self.chat_accounts(launch.provider, &launch.recipe)?;
+        let model = runtime
+            .shown_model()
+            .id
+            .or_else(|| crate::chat::fresh::claude_option(&launch.recipe.arguments, "--model"));
+        let mut accounts = self.chat_accounts_for_model(launch.provider, &launch.recipe, model)?;
         if runtime.said_out_of_usage().is_some() {
             accounts.gauge = accounts.gauge.filter(|gauge| !gauge.out);
         }
@@ -4029,6 +4034,9 @@ impl Cagents {
                     }]
                 };
                 runtime.show_agents_beside(self.inspector_lists_agents(card));
+                runtime
+                    .model_catalogs
+                    .replace(self.account_ui.model_catalogs());
                 runtime.limit_ways.replace(self.limit_ways(runtime));
                 runtime
                     .continuing

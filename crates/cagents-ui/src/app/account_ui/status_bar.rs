@@ -1,10 +1,11 @@
 //! The bar along the bottom of the window, and its accounts popup.
 //!
-//! The bar speaks up when an agent may soon not keep going. It names the
-//! account the agent in front runs on once that is nearly out, with what is
-//! left of the limit that will stop it first and when that resets, then any
-//! other account in use that is. What a chat in view says already it leaves
-//! out. Every other account, and every other figure, is in the popup.
+//! The bar speaks up when an agent's main weekly allowance runs low (or an
+//! account needs sign-in). It names the account the agent in front runs on
+//! when its main week is low or the reader chose rows for its provider, then
+//! any other account in use whose main week is low. What a chat in view says
+//! already it leaves out. Every other account, and every other figure, is in
+//! the popup.
 
 use super::*;
 use crate::app::chat_ui::limit_wait::SaidOut;
@@ -143,17 +144,47 @@ fn one_line<'a>(
     design::caption(text).wrapping(cosmic::iced::widget::text::Wrapping::None)
 }
 
-/// How soon an account that warns stops work: one that is out before one
-/// that is running low, and of those, the one with the least left.
-fn urgency(account: &AccountState, chip: &Chip, now: Millis) -> (u8, f32) {
-    let used = account.headline(now).map_or(1.0, |window| window.used);
-    let group = match chip.tone {
+/// Whether `account` belongs in "Running low" (its main week runs low or is
+/// spent, its provider refuses work beyond what the meters explain, or it
+/// needs signing in) and its sort key within that group. The shorter limit
+/// never moves an account or puts it in "Running low".
+fn account_attention(account: &AccountState, now: Millis) -> (bool, bool, (u8, f32)) {
+    let Some(snapshot) = &account.usage().snapshot else {
+        return (false, false, (3, 0.0));
+    };
+    if snapshot.status == UsageStatus::NeedsLogin {
+        return (true, false, (0, -1.0));
+    }
+    if snapshot.status == UsageStatus::Unavailable || account.usage().failure.is_some() {
+        return (false, false, (3, 0.0));
+    }
+    let summary = snapshot.summary(now);
+    if !summary.needs_attention {
+        return (false, false, (3, 0.0));
+    }
+    let lead_tone = if summary.limited_beyond {
+        if is_stale(snapshot, now) {
+            ChipTone::Stale
+        } else if summary.lead.is_some() {
+            ChipTone::Exhausted
+        } else {
+            ChipTone::Attention
+        }
+    } else {
+        summary
+            .lead
+            .map_or(ChipTone::Stale, |window| account.usage_tone(window, now))
+    };
+    let warns = lead_tone.warns();
+    let exhausted = lead_tone == ChipTone::Exhausted;
+    let lead_used = summary.lead.map_or(1.0, |window| window.used);
+    let lead_group = match lead_tone {
         ChipTone::Attention => 0,
         ChipTone::Exhausted => 1,
         ChipTone::Low => 2,
         ChipTone::Current | ChipTone::Stale => 3,
     };
-    (group, -used)
+    (warns, exhausted, (lead_group, -lead_used))
 }
 
 impl Cagents {
@@ -327,7 +358,7 @@ impl Cagents {
         accounts
             .into_iter()
             .filter(|account| {
-                self.lead_chip(account, now).tone != ChipTone::Exhausted
+                !self.account_exhausted(account, now)
                     || !said.iter().any(|(out, provider, own)| match out {
                         SaidOut::Every => *provider == account.account.provider,
                         SaidOut::Own => {
@@ -359,6 +390,18 @@ impl Cagents {
         named
     }
 
+    /// Whether `account` belongs in "Running low": its main week is low or
+    /// spent, its provider refuses work beyond its meters, or it needs sign-in.
+    /// Never because a shorter limit or special allowance ran out.
+    fn account_warns(&self, account: &AccountState, now: Millis) -> bool {
+        account_attention(account, now).0
+    }
+
+    /// Whether `account`'s main week is spent (or limited beyond its meters).
+    fn account_exhausted(&self, account: &AccountState, now: Millis) -> bool {
+        account_attention(account, now).1
+    }
+
     /// The accounts in use that can't, or soon can't, take work, the most
     /// urgent first and each login once. One nothing runs or starts on is no
     /// concern of the reader's: the popup still shows it.
@@ -367,10 +410,8 @@ impl Cagents {
         let mut low: Vec<_> = self
             .popup_accounts()
             .filter_map(|account| {
-                let chip = self.lead_chip(account, now);
-                chip.tone
-                    .warns()
-                    .then(|| (urgency(account, &chip, now), account))
+                let (warns, _, order) = account_attention(account, now);
+                warns.then_some((order, account))
             })
             .collect();
         if low.is_empty() {
@@ -413,7 +454,7 @@ impl Cagents {
         let now = self.account_ui.now_ms;
         let current = current.filter(|account| {
             self.figures_chosen(account.account.provider)
-                || (self.lead_chip(account, now).tone.warns()
+                || (self.account_warns(account, now)
                     && !self.not_said_out(vec![*account]).is_empty())
         });
         BarAccounts {
@@ -430,7 +471,7 @@ impl Cagents {
             .is_some_and(|rows| !rows.is_empty())
     }
 
-    /// `account` by its tightest limit.
+    /// `account` by its leading limit (the week of its main models).
     fn lead_chip(&self, account: &AccountState, now: Millis) -> Chip {
         chip(
             account,
@@ -440,28 +481,47 @@ impl Cagents {
         )
     }
 
-    /// `account` as the bar draws it. `chosen` limits its figures to those
-    /// the reader chose for the bar; one that is nearly out is shown
-    /// whatever they chose.
+    /// `account` as the bar draws it. Without a choice of its own: the week,
+    /// plus the shorter limit only while it warns. With a choice: what was
+    /// chosen, plus any warning.
     fn segment(&self, account: &AccountState, chosen: bool, now: Millis) -> Segment {
         let mode = self.settings.account_usage_display;
         let provider = account.account.provider;
         let lead = self.lead_chip(account, now);
+        let lead_window = account.headline(now);
+        let shorter = shorter_summary(account, now, mode).filter(|shorter| shorter.warns);
         let out = account
             .usage()
             .snapshot
             .as_ref()
-            .is_some_and(|snapshot| is_out(snapshot, account.headline(now), now));
-        let mut figures = if chosen && !out {
-            let selected = self.settings.usage_preview_rows.get(provider.executable());
+            .is_some_and(|snapshot| is_out(snapshot, lead_window, now));
+        let selected = (chosen && !out)
+            .then(|| self.settings.usage_preview_rows.get(provider.executable()))
+            .flatten();
+        let mut figures = if selected.is_some() {
             let mut figures = preview_chips(account, account.name(), now, selected, mode);
-            if lead.tone.warns() && !figures.iter().any(|figure| figure.tone.warns()) {
+            let lead_selected = lead_window.is_some_and(|window| {
+                preview_row_included(selected, &preview_window_key(provider, window))
+            });
+            if lead.tone.warns() && !lead_selected {
                 figures.insert(0, choice_chip(account, now, mode));
             }
             figures
         } else {
             vec![lead]
         };
+        if let Some(shorter) = shorter
+            && !preview_row_included(selected, &shorter.preview_key)
+        {
+            figures.push(Chip {
+                text: shorter.text,
+                when: None,
+                usage_fraction: None,
+                tone: shorter.tone,
+                known: true,
+                tooltip: RichTip::new(account.name().to_owned()),
+            });
+        }
         figures.retain(|figure| figure.known);
         let (agent, name) = self.bar_name(account);
         Segment {
@@ -575,8 +635,15 @@ impl Cagents {
             };
             tip = tip.rows(low.iter().map(|account| {
                 let chip = self.lead_chip(account, now);
+                let shorter = shorter_summary(account, now, self.settings.account_usage_display)
+                    .filter(|shorter| shorter.warns);
+                let detail = match (chip.when, shorter) {
+                    (Some(when), Some(shorter)) => Some(format!("{when} · {}", shorter.text)),
+                    (None, Some(shorter)) => Some(shorter.text),
+                    (when, None) => when,
+                };
                 TipRow::new(self.agent_and_name(account), chip.text)
-                    .detail_maybe(chip.when)
+                    .detail_maybe(detail)
                     .warning()
             }));
         }
@@ -808,6 +875,9 @@ impl Cagents {
         let provider = account.account.provider;
         let (window, summary) = choice_figure(account, now, mode);
         let conflict = state.login_conflict(account);
+        let shorter = (conflict.is_none() && account.usage().present)
+            .then(|| shorter_summary(account, now, mode))
+            .flatten();
         let ring: Element<'a, Message> = match summary
             .usage_fraction
             .filter(|_| conflict.is_none() && account.usage().present)
@@ -831,6 +901,9 @@ impl Cagents {
                 None => figure.clone(),
             },
         ];
+        if let Some(shorter) = &shorter {
+            spoken.push(shorter.text.clone());
+        }
         let mut line: Vec<Element<'a, Message>> = Vec::new();
         if names_agent && !name.starts_with(provider.label()) {
             spoken.insert(0, provider.label().to_owned());
@@ -849,16 +922,17 @@ impl Cagents {
                 .width(Length::Fill)
                 .into(),
         );
+        let mut tags: Vec<Element<'a, Message>> = Vec::new();
         if current == Some(&account.id) {
             spoken.push("this chat".to_owned());
-            line.push(one_line("This chat").into());
+            tags.push(one_line("This chat").into());
         }
         if let Some((tag, why)) = self
             .starts_new_work(provider)
             .and_then(|starts| starts.tag(&account.id))
         {
             spoken.push(tag.to_owned());
-            line.push(crate::interaction::tooltip(one_line(tag), why));
+            tags.push(crate::interaction::tooltip(one_line(tag), why));
         }
         // Why, as the pane's caption says it, so the tag does not sit
         // unexplained above a forecast that runs the account out.
@@ -867,30 +941,77 @@ impl Cagents {
             .filter(|next| next.account == account.id)
         {
             spoken.push("most to spare".to_owned());
-            line.push(crate::interaction::tooltip(
+            tags.push(crate::interaction::tooltip(
                 one_line("Most to spare"),
                 next.caption(state.forecasts.accounts.get(&account.id)),
             ));
         }
         let caption =
             |text: String| crate::ui_controls::FadeText::caption(text).class(tone.alert_class());
-        let mut under: Vec<Element<'a, Message>> = vec![match window {
+        let lead_caption: Element<'a, Message> = match (window, &shorter) {
+            (Some(window), Some(_)) => caption(format!("{window}: {figure}")).into(),
             // A limit's long name gives way before what is left of it and
             // when it resets.
-            Some(window) => crate::ui_controls::split_line(
+            (Some(window), None) => crate::ui_controls::split_line(
                 caption(format!("{window}:")),
                 caption(format!(" {figure}")),
             )
             .whole_qualifier()
             .into(),
-            None => caption(figure).width(Length::Fill).into(),
+            (None, Some(_)) => caption(figure).into(),
+            (None, None) => caption(figure).width(Length::Fill).into(),
+        };
+        let has_shorter = shorter.is_some();
+        let mut under: Vec<Element<'a, Message>> = vec![match shorter {
+            Some(shorter) => {
+                let secondary = widget::container(
+                    crate::ui_controls::FadeText::caption(shorter.text)
+                        .class(shorter.tone.alert_class()),
+                )
+                .padding(Padding {
+                    left: space::M,
+                    ..Padding::ZERO
+                });
+                let split = crate::ui_controls::split_line(lead_caption, secondary);
+                if shorter.warns {
+                    split.whole_qualifier().into()
+                } else {
+                    split.into()
+                }
+            }
+            None => lead_caption,
         }];
-        // An account named for where it lives is not told so twice.
+        // An account named for where it lives is not told so twice. When the
+        // caption carries both the week and the shorter limit, put the origin
+        // on the top line beside any tags so the usage figures keep the width.
         if let Some(origin) = state
             .account_origin(account)
             .filter(|origin| *origin != name)
         {
-            under.push(one_line(origin).into());
+            if has_shorter {
+                tags.push(one_line(origin).into());
+            } else {
+                under.push(one_line(origin).into());
+            }
+        }
+        if !tags.is_empty() {
+            let mut separated: Vec<Element<'a, Message>> = Vec::with_capacity(tags.len() * 2 - 1);
+            for (index, tag) in tags.into_iter().enumerate() {
+                if index > 0 {
+                    separated.push(
+                        one_line("·")
+                            .class(cosmic::theme::Text::Custom(design::muted_text))
+                            .into(),
+                    );
+                }
+                separated.push(tag);
+            }
+            line.push(
+                widget::row::with_children(separated)
+                    .spacing(space::XS)
+                    .align_y(Alignment::Center)
+                    .into(),
+            );
         }
         let columns = |items: Vec<Element<'a, Message>>| {
             widget::row::with_children(items)

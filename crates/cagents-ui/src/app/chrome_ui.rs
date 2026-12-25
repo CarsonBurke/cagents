@@ -3116,25 +3116,31 @@ impl Cagents {
         ))
     }
 
+    /// The agent provider running in `id`, whether native chat or recognized
+    /// terminal agent.
+    pub(super) fn card_provider(&self, id: CardId) -> Option<crate::agent::Provider> {
+        match self.card_state(id).map(|card| &card.kind)? {
+            CardKind::Chat(session) => Some(session.launch.provider),
+            CardKind::Terminal(session) => self
+                .sidebar_state
+                .card_activity(id)
+                .map(|activity| activity.provider)
+                .or_else(|| crate::agent::Provider::recognize_launch(&session.launch)),
+            _ => None,
+        }
+    }
+
     /// The mark that names a card wherever the card itself is shown: its tab
     /// and the inspector heading. Agents wear their provider's mark, whether
     /// they run in a native chat or a terminal.
     pub(super) fn card_icon(&self, id: CardId) -> widget::icon::Handle {
         let kind = self.card_state(id).map(|card| &card.kind);
         let generic = || self.card_labels(kind).icon.handle();
-        match kind {
-            Some(CardKind::Repository(_)) => crate::ui_controls::ceditor_icon(),
-            Some(CardKind::Chat(session)) => {
-                crate::ui_controls::provider_icon(session.launch.provider)
-            }
-            Some(CardKind::Terminal(session)) => self
-                .sidebar_state
-                .card_activity(id)
-                .map(|activity| activity.provider)
-                .or_else(|| crate::agent::Provider::recognize_launch(&session.launch))
-                .map_or_else(generic, crate::ui_controls::provider_icon),
-            _ => generic(),
+        if matches!(kind, Some(CardKind::Repository(_))) {
+            return crate::ui_controls::ceditor_icon();
         }
+        self.card_provider(id)
+            .map_or_else(generic, crate::ui_controls::provider_icon)
     }
 
     /// What a tab says about its pane besides its title, if anything: the
@@ -3314,7 +3320,11 @@ impl Cagents {
                     .into(),
             );
         }
-        let name = chrome.map_or_else(
+        let provider_label = self
+            .card_provider(id)
+            .map(crate::agent::Provider::label)
+            .filter(|provider| !visible_title.eq_ignore_ascii_case(provider));
+        let mut name = chrome.map_or_else(
             || {
                 Cow::Owned(card_accessible_name(
                     labels.type_label,
@@ -3325,6 +3335,14 @@ impl Cagents {
             },
             |chrome| Cow::Borrowed(chrome.accessible_name(focused)),
         );
+        if let Some(provider) = provider_label
+            && !name.contains(provider)
+        {
+            name = Cow::Owned(format!("{name}, {provider}"));
+        }
+        if marked.state().is_some() {
+            name = Cow::Owned(format!("{name}, {}", marked.pane_description()));
+        }
         let title_control = widget::button::custom(
             widget::row::with_children(title_children)
                 .spacing(if compact { space::XS } else { space::S })
@@ -3333,11 +3351,7 @@ impl Cagents {
         )
         .id(focus_id.clone())
         // No mark has a name of its own.
-        .name(if marked.state().is_some() {
-            Cow::Owned(format!("{name}, {}", marked.pane_description()))
-        } else {
-            name
-        })
+        .name(name)
         .class(crate::tab_strip::title_style())
         // A compact tab relies on the outer container's horizontal inset so
         // its title does not pay double padding beside the close target.
@@ -3366,6 +3380,9 @@ impl Cagents {
             tip.push('\n');
             tip.push_str(line);
         };
+        if let Some(provider) = provider_label {
+            add(provider);
+        }
         if attention != sidebar::AttentionSummary::default() {
             add(&attention.pane_description());
             // The one mark a tab leaves out, for being in sight elsewhere.

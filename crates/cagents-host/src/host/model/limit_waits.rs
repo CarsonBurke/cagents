@@ -146,6 +146,17 @@ pub(in crate::host) struct LimitWait {
     /// this, and asks it to go on without.
     #[serde(default)]
     pub unsaid: Option<Unsaid>,
+    /// The surviving `takes_once` helper being asked to carry this
+    /// conversation on while `phase == WaitPhase::Asking`. Omitted when absent
+    /// so older daemons ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asking_actor: Option<uuid::Uuid>,
+    /// The row revision at which `asking_actor` was recorded. If an older
+    /// daemon edits the row (bumping `revision` while preserving unknown JSON
+    /// fields via `over_stored`), `asking_revision != Some(revision)` fails
+    /// closed instead of acting on a stale `asking_actor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asking_revision: Option<u64>,
 }
 
 /// What the prompt says of where a conversation went on and why, until it is
@@ -213,7 +224,34 @@ impl LimitWait {
             waits_for: None,
             automation: None,
             unsaid: None,
+            asking_actor: None,
+            asking_revision: None,
         }
+    }
+
+    /// Marks the wait as `WaitPhase::Asking` for `actor` on the next
+    /// [`Registry::change_limit_wait`] save, pinning `asking_actor` to the
+    /// revision that save will write.
+    pub(in crate::host) fn begin_asking(&mut self, actor: Option<uuid::Uuid>) {
+        self.phase = WaitPhase::Asking;
+        self.asking_actor = actor;
+        self.asking_revision = actor.map(|_| self.revision.saturating_add(1));
+    }
+
+    /// Clears any surviving-helper metadata when leaving `WaitPhase::Asking`
+    /// or entering `Asking` without a surviving `takes_once` helper.
+    pub(in crate::host) fn clear_asking(&mut self) {
+        self.asking_actor = None;
+        self.asking_revision = None;
+    }
+
+    /// The surviving `takes_once` helper recorded at this exact row revision,
+    /// or `None` if absent or if another writer (such as an older daemon
+    /// preserving unknown fields) modified the row since.
+    pub(in crate::host) fn current_asking_actor(&self) -> Option<uuid::Uuid> {
+        self.asking_actor.filter(|_| {
+            self.phase == WaitPhase::Asking && self.asking_revision == Some(self.revision)
+        })
     }
 
     /// What it is still to be told of its move to `account`, if it just moved
@@ -358,12 +396,31 @@ impl Registry {
         &mut self,
         wait: &mut LimitWait,
     ) -> Result<bool, String> {
-        let record = over_stored(
+        let next_revision = wait.revision.saturating_add(1);
+        let saved_asking = (wait.asking_actor, wait.asking_revision);
+        if wait.phase != WaitPhase::Asking || wait.asking_actor.is_none() {
+            wait.clear_asking();
+        } else if wait.asking_revision == Some(wait.revision) {
+            // Preserve a valid `asking_actor` across metadata-only updates
+            // made by this daemon (such as settings changes or `After::Unsure`).
+            wait.asking_revision = Some(next_revision);
+        } else if wait.asking_revision != Some(next_revision) {
+            // Scrub stale or missing `asking_revision` (e.g. after an older
+            // daemon edited the row while preserving unknown JSON fields).
+            wait.clear_asking();
+        }
+        let record = match over_stored(
             &self.db,
             "SELECT record FROM chat_limit_waits WHERE lineage = ?1",
             wait.lineage,
             wait,
-        )?;
+        ) {
+            Ok(record) => record,
+            Err(error) => {
+                (wait.asking_actor, wait.asking_revision) = saved_asking;
+                return Err(error);
+            }
+        };
         let changed = self
             .db
             .execute(
@@ -371,12 +428,21 @@ impl Registry {
                  WHERE lineage = ?1 AND revision = ?2",
                 params![wait.lineage.to_string(), wait.revision, record],
             )
-            .map_err(sql)?
-            > 0;
-        if changed {
-            wait.revision += 1;
+            .map_err(sql);
+        match changed {
+            Ok(rows) if rows > 0 => {
+                wait.revision = next_revision;
+                Ok(true)
+            }
+            Ok(_) => {
+                (wait.asking_actor, wait.asking_revision) = saved_asking;
+                Ok(false)
+            }
+            Err(error) => {
+                (wait.asking_actor, wait.asking_revision) = saved_asking;
+                Err(error)
+            }
         }
-        Ok(changed)
     }
 
     /// The permission mode each conversation is still to get back, by the ID it
