@@ -393,7 +393,7 @@ Detail requests return one page in the request's `ok` reply.
 | `terminal.history` | `session`, `above` | Reads the watched terminal's newest rows or, with `above`, those above a page read before. See [What is above the screen](#what-is-above-the-screen). |
 | `conversation.read_checkpoint` | `session` | Captures attention for the current watch and sends a fresh `conversation` reset with its checkpoint. Commands on the watch can continue. |
 | `conversation.read` | `session`, `checkpoint` | Acknowledges attention after the phone displays the conversation. The checkpoint comes from its reset or a refresh on that watch. Older presentations and background watches leave attention unread. |
-| `conversation.load_earlier` | `session` | Extends the window to older items. |
+| `conversation.load_earlier` | `session` | Extends the window to older items, still up to the newest one, whatever the computer's own windows show. A window that is full moves back instead: it drops its newest items and ends with a `system` text item that says so, until a message is sent or the conversation is watched again. A chat between two processes, and one whose provider process an older cagents started, has one window that all its readers share. |
 | `conversation.send` | `session`, `text`, `mode` | Sends a message. `mode` is `send` (default), `steer` (into the running turn) or `queue` (after it). |
 | `conversation.output` | `session`, `item`, `cursor` | Reads saved command or tool output. |
 | `conversation.diff` | `session`, `item`, `path`, `cursor` | Reads the conversation's saved patches for a file listed in that edit item. |

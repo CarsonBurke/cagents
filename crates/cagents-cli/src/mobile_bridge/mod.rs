@@ -30,6 +30,7 @@ mod files;
 mod history;
 mod merge;
 mod overview;
+mod own_window;
 mod partials;
 mod pictures;
 mod presence;
