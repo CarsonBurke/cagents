@@ -646,21 +646,48 @@ fn message_clipboard_write(
         };
         let intent = request.intent;
         let key = CopyKey::Row(row, request.part.unwrap_or(CopyPart::Text));
-        intent.write_reported(text).map(move |result| {
-            cosmic::Action::App(Message::ChatUi(Action::TextWritten(
-                intent.clone(),
-                target,
-                key.clone(),
-                result,
-            )))
-        })
+        write_told(intent, target, key, text)
+    })
+}
+
+/// Writes `text` for `intent`, and says at the control `key` that it copied
+/// once the clipboard has it.
+pub(super) fn write_told(
+    intent: Intent,
+    target: Target,
+    key: CopyKey,
+    text: String,
+) -> Task<Message> {
+    intent.write_reported(text).map(move |result| {
+        cosmic::Action::App(Message::ChatUi(Action::TextWritten(
+            intent.clone(),
+            target,
+            key.clone(),
+            result,
+        )))
+    })
+}
+
+/// Copies `text` for a person whose control can't itself show that it copied,
+/// as in a menu that closes. Once the clipboard answers, a notice says
+/// `copied`, or that it wasn't. It supersedes a chat copy still being read.
+pub(in crate::app) fn copy_saying(text: String, copied: impl Into<String>) -> Task<Message> {
+    let intent = Intent::begin();
+    let copied = copied.into();
+    intent.write_reported(text).map(move |result| {
+        cosmic::Action::App(Message::ChatUi(Action::CopySaid(
+            intent.clone(),
+            copied.clone(),
+            result,
+        )))
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        assert_chat_copy_task_has_no_effects, clipboard_text, copy_refusal, shows_copied,
+        answer_text_write, assert_chat_copy_task_has_no_effects, clipboard_text, copy_refusal,
+        shows_copied,
     };
     use super::*;
 
@@ -1142,6 +1169,80 @@ mod tests {
         let task = app.update(Message::Sidebar(SidebarAction::CopyGitOutput { key }));
         assert!(!reading.is_current());
         assert_eq!(written(task).as_deref(), Some("everything Git printed"));
+    }
+
+    fn last_notice(app: &Cagents) -> (NoticeSeverity, &str) {
+        let notice = app
+            .status
+            .as_ref()
+            .or_else(|| app.notices.entries.back().map(|entry| &entry.notice))
+            .expect("the copy is answered");
+        (notice.severity, notice.message.as_str())
+    }
+
+    /// A copy says that it worked only once the clipboard has it, and that it
+    /// didn't otherwise. One that a newer copy superseded says nothing.
+    #[test]
+    fn a_copy_says_what_the_clipboard_answers() {
+        use iced::runtime::clipboard::WriteError;
+        let _context = isolated_context();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let task = copy_saying("/repo".into(), "Copied path");
+        let unfocused = Err(WriteError::Unfocused);
+        assert_eq!(answer_text_write(&mut app, task, unfocused), "/repo");
+        assert_eq!(
+            last_notice(&app),
+            (
+                NoticeSeverity::Error,
+                "The text wasn't copied because this window lost focus first. Copy it again."
+            )
+        );
+        let task = copy_saying("/repo".into(), "Copied path");
+        assert_eq!(answer_text_write(&mut app, task, Ok(())), "/repo");
+        assert_eq!(last_notice(&app), (NoticeSeverity::Success, "Copied path"));
+        assert!(
+            app.notices
+                .entries
+                .iter()
+                .all(|entry| entry.notice.severity != NoticeSeverity::Error),
+            "copying again withdraws the refusal"
+        );
+
+        let older = copy_saying("older".into(), "Copied older");
+        let newer = copy_saying("newer".into(), "Copied newer");
+        assert_eq!(written(older), None);
+        assert_eq!(answer_text_write(&mut app, newer, Ok(())), "newer");
+        assert_eq!(last_notice(&app).1, "Copied newer");
+    }
+
+    /// A row's menu closes as it copies, and a command's button looks the same
+    /// afterwards.
+    #[test]
+    fn menus_and_plain_buttons_say_what_they_copied() {
+        let _context = isolated_context();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        crate::app::tests::install_panel(&mut app);
+        let project = &app.sidebar_model.projects[0];
+        let (project_id, row) = (project.id, project.worktrees[0].clone());
+        let menu = |command| crate::app::project_ui::Action::Command {
+            project_id,
+            worktree_id: Some(row.id),
+            command,
+        };
+        let path = row.path.display().to_string();
+        let branch = row.branch.clone().unwrap();
+
+        let task = app.handle_project_action(menu(sidebar::ProjectCommand::CopyPath));
+        assert_eq!(answer_text_write(&mut app, task, Ok(())), path);
+        assert_eq!(last_notice(&app).1, "Copied path");
+        let task = app.handle_project_action(menu(sidebar::ProjectCommand::CopyBranch));
+        assert_eq!(answer_text_write(&mut app, task, Ok(())), branch);
+        assert_eq!(last_notice(&app).1, format!("Copied branch {branch}"));
+
+        let command = crate::app::chrome_ui::Action::CopyCommand("cagents doctor".into());
+        let task = app.update_chrome(command);
+        assert_eq!(answer_text_write(&mut app, task, Ok(())), "cagents doctor");
+        assert_eq!(last_notice(&app).1, "Copied command");
     }
 
     #[test]

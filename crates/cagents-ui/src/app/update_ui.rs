@@ -2294,11 +2294,10 @@ impl Cagents {
                     .confirmation
                     .as_ref()
                     .map_or_else(Task::none, |confirmation| {
-                        chat_ui::invalidate_copy_intent();
-                        iced::clipboard::write(confirmation_details(
-                            confirmation,
-                            self.update_ui.job.as_ref(),
-                        ))
+                        chat_ui::copy_saying(
+                            confirmation_details(confirmation, self.update_ui.job.as_ref()),
+                            "Copied update details",
+                        )
                     })
             }
             Action::ToggleNoticeDetails(job_id) => {

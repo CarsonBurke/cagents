@@ -881,8 +881,7 @@ impl Cagents {
                         "State: {state}\nTerminal: {}\nSaved directory: {path}\nThe saved command was not restarted.",
                         source.id
                     );
-                    chat_ui::invalidate_copy_intent();
-                    iced::clipboard::write(text).map(cosmic::Action::App)
+                    chat_ui::copy_saying(text, "Copied details")
                 }
                 Command::Folder => self.dispatch(Message::OpenRepository),
                 Command::NewTerminal if !self.refuse_workspace_write() => {

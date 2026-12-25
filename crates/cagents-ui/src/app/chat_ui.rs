@@ -272,6 +272,7 @@ mod tool_text;
 mod turn;
 mod unanswered;
 pub(super) use request_keys::SECOND_PRESS;
+pub(super) use text_copy::copy_saying;
 pub(super) use unanswered::{AfterSignIn, send_again_id};
 mod update_held;
 mod update_recovery;
