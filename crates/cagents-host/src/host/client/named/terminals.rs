@@ -3,7 +3,7 @@
 use super::*;
 use crate::terminal::{
     InputNumber,
-    typing::{TypedInput, Typing, TypingReply},
+    typing::{TypedInput, TypingReply},
 };
 
 pub(super) fn recover(

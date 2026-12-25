@@ -139,7 +139,11 @@ pub fn spawn_ui_process(command: &mut Command) -> io::Result<Option<String>> {
     // budget is not stored on the client, whose repository filesystem is gated.
     // What the child opens decides, not what this process selected: a device
     // window opened from this computer reaches its device all the same.
-    let timeout = ui_launch_timeout(opens_device_window(command))?;
+    let mut timeout = ui_launch_timeout(opens_device_window(command))?;
+    // The window finishes that first, and says so.
+    if crate::update::package_upgrade_waits() {
+        timeout += crate::update::PACKAGE_UPGRADE_LIMIT;
+    }
     command
         .env_remove(instance::UI_LAUNCH_FROM_APP_ENV)
         .env(UI_LAUNCH_HANDSHAKE_ENV, "1")
