@@ -7184,6 +7184,33 @@ fn renaming_a_dirty_file_carries_its_unsaved_edits_to_the_new_name() {
     assert!(app.tab(id).unwrap().runtime.is_dirty());
 }
 
+#[test]
+fn renaming_a_file_or_its_folder_keeps_the_language_chosen_for_it() {
+    let (_directory, root) = plain_folder();
+    // Markdown by its content, but the reader said plain text.
+    std::fs::write(root.join("sub/plan"), "## Plan\n\n- **ship** it\n").unwrap();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, Some("sub/plan"));
+    choose_language(&mut app, id, Some(DocumentLanguage::PlainText));
+    assert_eq!(shown_language(&app, id), Some(DocumentLanguage::PlainText));
+
+    for (from, to, opened) in [
+        ("sub/plan", "notes", "sub/notes"),
+        ("sub", "moved", "moved/notes"),
+    ] {
+        file_command(&mut app, id, from, FileCommand::Rename);
+        submit_file_dialog(&mut app, Some(to));
+        let runtime = &app.tab(id).unwrap().runtime;
+        assert_eq!(runtime.selected_path(), Some(Path::new(opened)));
+        assert!(runtime.editor_text().is_some());
+        assert_eq!(
+            shown_language(&app, id),
+            Some(DocumentLanguage::PlainText),
+            "renaming {from} forgot the language"
+        );
+    }
+}
+
 /// Unsaved edits must not be saved over what an agent wrote meanwhile just
 /// because the file was renamed in between.
 #[test]
