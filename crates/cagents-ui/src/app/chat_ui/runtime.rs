@@ -1965,7 +1965,13 @@ impl Runtime {
             return false;
         }
         self.dismiss_suggestion();
-        self.replace_edited_draft(text_editor::Content::with_text(&expected.text));
+        // What is still loading into the empty draft follows it.
+        self.insert_in_draft(
+            text_editor::Content::with_text(&expected.text),
+            0,
+            attachment_draft::Side::After,
+        );
+        self.end_history_walk();
         true
     }
 
@@ -2030,6 +2036,21 @@ impl Runtime {
             None => draft_input::Mutation::Attachments,
         });
         self.set_draft(composer);
+    }
+
+    /// Adds `text` after what the composer shows, with `apart` between them.
+    /// What is still loading keeps its place.
+    pub(super) fn append_to_draft(&mut self, text: &str, apart: &str) {
+        // A recalled message is the draft from here on, so what loads into
+        // it stays too.
+        self.adopt_recalled_prompt();
+        let written = self.composer.text();
+        let apart = if written.trim().is_empty() { "" } else { apart };
+        self.insert_in_draft(
+            text_editor::Content::with_text(&format!("{written}{apart}{text}")),
+            written.len(),
+            attachment_draft::Side::Before,
+        );
     }
 
     fn set_draft(&mut self, composer: quotes::Composer) {
@@ -2699,7 +2720,7 @@ impl Runtime {
                         field.id != chat::DENIAL_NOTE
                             || (action == chat::DENY && self.denial_notes.contains(&request.id))
                     })
-                    .cloned()
+                    .map(|value| value.sent(field))
                     .unwrap_or_default(),
             })
             .collect()
@@ -3283,6 +3304,17 @@ impl Runtime {
         self.account_picker = false;
         self.account_query = None;
     }
+
+    /// Closes the lists of where and how a chat starts, which are not drawn
+    /// once it has: one left open would go on taking the composer's keys.
+    pub(in crate::app) fn close_start_pickers(&mut self) {
+        self.model_picker = None;
+        self.close_account_picker();
+        self.close_scope_picker();
+        // The permissions stay open, with the keyboard if they have it.
+        self.picker_keyboard &= self.permission_picker;
+    }
+
     /// Whether this draft's provider, model and account can still change: it
     /// has not started, and its first message is not on its way.
     pub(in crate::app) fn choosing(&self) -> bool {
