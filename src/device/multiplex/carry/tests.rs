@@ -146,7 +146,7 @@ fn a_half_closed_stream_goes_on_with_its_other_half() {
     window.ping();
     window.ping();
 
-    assert_eq!(asked.read(&mut [0; 1]).unwrap(), 0);
+    assert_eq!(asked.read_to_end(&mut Vec::new()).unwrap(), 0);
     asked.write_all(b"late answer").unwrap();
     let answer = window.frame().unwrap();
     assert_eq!((answer.kind, answer.stream), (Kind::Data, 1));

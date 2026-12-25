@@ -3177,7 +3177,7 @@ mod tests {
                 };
                 if !negotiated {
                     write_frame(&mut daemon, &welcome).unwrap();
-                    assert_eq!(daemon.read(&mut [0]).unwrap(), 0);
+                    assert_eq!(daemon.read_to_end(&mut Vec::new()).unwrap(), 0);
                     return;
                 }
                 write_frame(
