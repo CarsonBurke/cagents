@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.automirrored.outlined.NoteAdd
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Block
@@ -75,10 +76,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.currentStateAsState
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import dev.cagents.mobile.client.Ask
 import dev.cagents.mobile.client.MergeQuestion
 import dev.cagents.mobile.client.RequestFailed
 import dev.cagents.mobile.client.WorkFile
@@ -254,6 +259,12 @@ fun WorkItemScreen(
     onBack: (() -> Unit)?,
     onOpenSession: (session: String) -> Unit,
     onSettings: () -> Unit,
+    /** Whether it is the page that shows, rather than one beside it as while swiping. */
+    shown: Boolean = true,
+    /** Goes to the next item of the list it was opened from; null when it was opened by itself. */
+    onNext: (() -> Unit)? = null,
+    /** Whether there is a next one. */
+    more: Boolean = false,
 ) {
     FollowWork(vm)
     val link by vm.link.collectAsStateWithLifecycle()
@@ -264,6 +275,12 @@ fun WorkItemScreen(
     val listed = remember(work, id) { work.work?.items?.firstOrNull { it.id == id } }
     val item = listed ?: model.item
     LaunchedEffect(listed, link.live) { if (link.live && listed != null) model.follow(listed) }
+    // Read here, what an agent finished on it is no longer news, here or on the computer.
+    val inbox by vm.inbox.collectAsStateWithLifecycle()
+    val finished = remember(inbox, listed) { inbox.finished.filter { it.ask == Ask.Finished && it.session?.id in listed?.sessions.orEmpty() } }
+    val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val seen = shown && link.live && lifecycle == Lifecycle.State.RESUMED
+    LaunchedEffect(seen, finished) { if (seen && finished.isNotEmpty()) vm.clear(finished) }
     val steps by model.steps.collectAsStateWithLifecycle()
     val question by model.merge.question.collectAsStateWithLifecycle()
     val mergeButton = when {
@@ -300,7 +317,7 @@ fun WorkItemScreen(
     CompositionLocalProvider(LocalLive provides link.live, LocalClockAhead provides link.clockAhead) {
         Scaffold(
             modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
-            snackbarHost = { SnackbarHost(snackbar) },
+            snackbarHost = { if (shown) SnackbarHost(snackbar) },
             bottomBar = {
                 val next = steps.next.takeIf { publishes && listed != null }
                 val merges = mergeButton.takeIf { link.merge } ?: MergeButton.None
@@ -332,6 +349,7 @@ fun WorkItemScreen(
                             if (url != null && isWebAddress(url)) {
                                 IconButton(onClick = { uris.open(url, vm) }) { Icon(Icons.AutoMirrored.Outlined.OpenInNew, "Open on GitHub") }
                             }
+                            onNext?.let { IconButton(onClick = it, enabled = more) { Icon(Icons.AutoMirrored.Outlined.ArrowForward, "Next") } }
                         },
                         scrollBehavior = scroll,
                     )
@@ -421,7 +439,10 @@ private fun Page(
     val uris = LocalUriHandler.current
     val page = reading.pullRequest
     val changes = reading.changes
-    val body = page?.body ?: changes?.takeIf { item.pullRequest == null }?.commits?.singleOrNull()?.body
+    // One that only says its title again says nothing.
+    val body = (page?.body ?: changes?.takeIf { item.pullRequest == null }?.commits?.singleOrNull()?.body)
+        ?.let { if (it.trim() == (page?.title ?: item.title).trim()) "" else it }
+    val summary = item.summary?.takeIf { it.isNotBlank() && it != item.title }
     val description = remember(body) { body?.let(Description::of) }
     val allOpen by vm.sectionsOpen.collectAsStateWithLifecycle()
     // Those opened or folded by hand, against how they all start.
@@ -455,23 +476,23 @@ private fun Page(
         note?.let { item(key = "note") { Quiet(it) } }
         reading.pullRequestFailure?.let { failure -> item(key = "pull request failure") { Failure(failure, onRetry) } }
 
-        if (sessions.isNotEmpty()) {
+        fun agents() {
             items(sessions, key = { "session/${it.id}" }, contentType = { "session" }) { session ->
                 SessionRow(session, session.worktree, channel = null, selected = false, now = now, onOpen = onOpenSession, showProvider = true)
             }
         }
 
-        // What it says it does.
+        // What it says it does, then who is on it, before the detail.
         when {
             description == null -> when {
                 item.pullRequest != null && reading.pullRequestFailure == null -> item(key = "description") {
                     Column(Modifier.fillMaxWidth().clearOfSides().padding(horizontal = 16.dp, vertical = 12.dp)) {
-                        item.summary?.let { Text(it, style = MaterialTheme.typography.bodyLarge) }
+                        summary?.let { Text(it, style = MaterialTheme.typography.bodyLarge) }
                         LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 16.dp).semantics { contentDescription = "Reading the description" })
                     }
                 }
-                item.summary != null -> item(key = "description") {
-                    Text(item.summary.orEmpty(), style = MaterialTheme.typography.bodyLarge, modifier = Modifier.clearOfSides().padding(horizontal = 16.dp, vertical = 12.dp))
+                summary != null -> item(key = "description") {
+                    Text(summary, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.clearOfSides().padding(horizontal = 16.dp, vertical = 12.dp))
                 }
             }
             description.isBlank -> if (item.pullRequest != null) item(key = "description") { Quiet("No description") }
@@ -481,6 +502,7 @@ private fun Page(
                         MarkdownBlocks(description.opening, Modifier.fillMaxWidth().clearOfSides().padding(horizontal = 16.dp, vertical = 12.dp))
                     }
                 }
+                agents()
                 itemsIndexed(description.sections, key = { index, _ -> "section/$index" }, contentType = { _, _ -> "section" }) { index, section ->
                     // By its place too: two may have one name.
                     val key = "$index/${section.title}"
@@ -497,6 +519,8 @@ private fun Page(
                 }
             }
         }
+
+        if (description == null || description.isBlank) agents()
 
         page?.checks?.takeIf { it.isNotEmpty() }?.let { checks ->
             item(key = "checks", contentType = "part") {
@@ -562,33 +586,35 @@ private fun PageHeading(item: WorkItem, page: PullRequestPage?, changes: WorkCha
     }
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     val size = remember(item, changes) { sizeOf(changes) ?: item.size }
+    val tint = if (gone && pullRequest?.state == PullRequestState.Open) quiet else workTint(pullRequest)
+    // A branch no pull request names is known by its name, and one that doesn't go into the usual branch by where it goes.
+    val branch = item.branch?.takeIf { pullRequest == null && it != item.title }
+    val into = page?.base?.takeIf { it.isNotBlank() && it != "main" && it != "master" }?.let { "into $it" }
+    val facts = listOfNotNull(
+        branch ?: into,
+        spokenAge(item.touchedAt, now),
+        size?.files?.takeIf { it > 0 }?.let { count(it, "file") },
+        size?.let(::lineCounts),
+    ) + pullRequest?.takeUnless { gone }?.let { checkFacts(it, ready = item.nextStep?.group == NextStepGroup.ReadyToMerge) }.orEmpty() +
+        listOfNotNull(page?.author?.let { "by $it" })
     Column(Modifier.fillMaxWidth().clearOfSides().padding(horizontal = 16.dp, vertical = 8.dp)) {
-        Text(page?.title?.ifBlank { null } ?: item.title, style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() })
-        Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            val tint = if (gone && pullRequest?.state == PullRequestState.Open) quiet else workTint(pullRequest)
-            Icon(workMark(pullRequest), null, Modifier.size(18.dp), tint = tint)
+        Row {
+            Icon(workMark(pullRequest), null, Modifier.padding(top = 1.dp).size(18.dp), tint = tint)
             Spacer(Modifier.width(6.dp))
             Text(
-                stateLabel(pullRequest, gone),
-                style = MaterialTheme.typography.labelLarge,
-                color = tint,
+                buildAnnotatedString {
+                    withStyle(SpanStyle(color = tint)) { append(stateLabel(pullRequest, gone)) }
+                    facts.forEach { append(" · $it") }
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = quiet,
             )
-            // A branch no pull request names is known by its name.
-            val branch = item.branch?.takeIf { pullRequest == null && it != item.title }
-            val into = page?.base?.takeIf { it.isNotBlank() }?.let { "into $it" }
-            (branch ?: into)?.let {
-                Text(" · $it", style = MaterialTheme.typography.labelLarge, color = quiet, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
         }
-        val facts = listOfNotNull(
-            spokenAge(item.touchedAt, now),
-            size?.let(::lineCounts),
-            size?.files?.takeIf { it > 0 }?.let { count(it, "file") },
-            page?.author?.let { "by $it" },
+        Text(
+            page?.title?.ifBlank { null } ?: item.title,
+            style = MaterialTheme.typography.headlineSmall,
+            modifier = Modifier.padding(top = 6.dp).semantics { heading() },
         )
-        if (facts.isNotEmpty()) {
-            Text(facts.joinToString(" · "), style = MaterialTheme.typography.bodyMedium, color = quiet, modifier = Modifier.padding(top = 4.dp))
-        }
     }
 }
 

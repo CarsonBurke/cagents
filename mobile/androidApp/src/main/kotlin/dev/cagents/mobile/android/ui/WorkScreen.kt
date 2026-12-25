@@ -17,11 +17,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ArrowUpward
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.FilterList
+import androidx.compose.material.icons.outlined.Warning
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -52,16 +54,16 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.cagents.mobile.client.Ask
 import dev.cagents.mobile.client.RowMark
 import dev.cagents.mobile.client.RowState
-import dev.cagents.mobile.client.byNextStep
 import dev.cagents.mobile.client.workHint
 import dev.cagents.mobile.protocol.NextStepGroup
 import dev.cagents.mobile.protocol.PullRequestState
@@ -72,11 +74,11 @@ import dev.cagents.mobile.protocol.WorkPullRequest
 import dev.cagents.mobile.protocol.WorkSize
 
 /**
- * Work in progress in every computer's projects, last touched first, each by
- * what it does and its facts: the pull requests, by what comes next for them,
- * or one press away the branches without one, which are many and seldom say
- * whether they are finished. What nothing has touched for a while folds into
- * the last row.
+ * What every computer's agents made, by project and last touched first, each
+ * by what it does for people, and what holds it up only when something does:
+ * the pull requests, or one press away the branches without one, which are
+ * many and seldom say whether they are finished. What nothing has touched for
+ * a while folds into the last row.
  */
 @Composable
 fun WorkScreen(
@@ -84,7 +86,8 @@ fun WorkScreen(
     snackbar: SnackbarHostState,
     /** The item open beside the list. */
     selected: WorkItemRoute?,
-    onOpenWork: (computer: String, item: String) -> Unit,
+    /** Opens one of the items listed, the others a swipe away. */
+    onOpenWork: (WorkPlace, listed: List<WorkPlace>) -> Unit,
     /** Opens a session on its tab. */
     onOpenSession: (MainViewModel, session: String) -> Unit,
     /** Shows what to know or change of a computer. */
@@ -92,20 +95,7 @@ fun WorkScreen(
 ) {
     val all = everyComputer(app)
     var project by rememberSaveable { mutableStateOf<String?>(null) }
-    val listed = all.map { on ->
-        key(on.id) {
-            if (on.link.work) FollowWork(on.vm)
-            val work by on.vm.work.collectAsStateWithLifecycle()
-            val agents by on.vm.agents.collectAsStateWithLifecycle()
-            val states = remember(agents) { agents?.let { states(it) }.orEmpty() }
-            val outdated = on.link.loaded && !on.link.work
-            remember(on.name, work, on.link.live, states, outdated, agents?.tree) {
-                // What an older computer's agents work on, short of what it can't list.
-                val listed = if (outdated) agents?.tree?.let(::branchesOf) else work.work
-                ListedWork(on.id, on.name, listed, outdated, work.failure.takeIf { !outdated }, on.link.live, states)
-            }
-        }
-    }
+    val listed = listedWork(all)
     val merged = remember(listed) { MergedWork.of(listed) }
     val outdated = all.filter { it.link.loaded && !it.link.work }.map { it.name }
     // Only older computers: they have no pull requests to list.
@@ -135,11 +125,12 @@ fun WorkScreen(
                     withPullRequest.counted() to without.counted()
                 },
                 shown = remember(ofKind, only) { if (only == null) ofKind else ofKind.filter { projectKey(it.project) == projectKey(only) } },
-                named = only == null && busy.size > 1, only, { project = null },
+                only, { project = null },
                 branches, app::showBranches.takeIf { !onlyBranches }, selected,
-                onOpen = { placed ->
+                onOpen = { placed, order ->
                     val vm = all.firstOrNull { it.id == placed.computer }?.vm
-                    if (placed.session != null && vm != null) onOpenSession(vm, placed.session) else onOpenWork(placed.computer, placed.item.id)
+                    if (placed.session != null && vm != null) onOpenSession(vm, placed.session)
+                    else onOpenWork(placed.place, order.filter { it.session == null }.map { it.place })
                 },
                 all, padding,
             ) {
@@ -181,6 +172,25 @@ internal fun FollowWork(vm: MainViewModel) = DisposableEffect(vm) {
     onDispose { vm.unwatchWork() }
 }
 
+/** What each computer in [all] lists as its agents' work, followed while it is on screen. */
+@Composable
+internal fun listedWork(all: List<OnComputer>): List<ListedWork> = all.map { on ->
+    key(on.id) {
+        if (on.link.work) FollowWork(on.vm)
+        val work by on.vm.work.collectAsStateWithLifecycle()
+        val agents by on.vm.agents.collectAsStateWithLifecycle()
+        val inbox by on.vm.inbox.collectAsStateWithLifecycle()
+        val states = remember(agents) { agents?.let { states(it) }.orEmpty() }
+        val finished = remember(inbox) { inbox.finished.filter { it.ask == Ask.Finished }.mapNotNullTo(HashSet()) { it.session?.id } }
+        val outdated = on.link.loaded && !on.link.work
+        remember(on.name, work, on.link.live, states, finished, outdated, agents?.tree) {
+            // What an older computer's agents work on, short of what it can't list.
+            val listed = if (outdated) agents?.tree?.let(::branchesOf) else work.work
+            ListedWork(on.id, on.name, listed, outdated, work.failure.takeIf { !outdated }, on.link.live, states, finished)
+        }
+    }
+}
+
 /** What each session's row would mark, by its ID. */
 private fun states(agents: MainViewModel.Agents): Map<String, RowState> = buildMap {
     agents.tree.sessions.forEach { session -> RowMark.stateOf(session, agents.dismissed)?.let { put(session.id, it) } }
@@ -192,15 +202,14 @@ private fun WorkList(
     /** How many pull requests there are, and how many branches without one. */
     counts: Pair<Int, Int>,
     shown: List<PlacedWork>,
-    /** Whether rows say their project. */
-    named: Boolean,
     only: String?,
     onEveryProject: () -> Unit,
     branches: Boolean,
     /** Null where there are only branches. */
     onShowBranches: ((Boolean) -> Unit)?,
     selected: WorkItemRoute?,
-    onOpen: (PlacedWork) -> Unit,
+    /** Opens one, given all of them as listed. */
+    onOpen: (PlacedWork, List<PlacedWork>) -> Unit,
     all: List<OnComputer>,
     padding: PaddingValues,
     /** What follows the work. */
@@ -209,19 +218,21 @@ private fun WorkList(
     val now = rememberNow()
     var older by rememberSaveable { mutableStateOf(false) }
     val (stale, fresh) = remember(shown) { shown.partition { it.item.stale } }
-    val steps = remember(fresh) { byNextStep(fresh) { it.item } }
+    val projects = remember(fresh) { byProject(fresh) }
+    val order = remember(projects, stale) { projects.flatMap { it.second } + stale }
     fun LazyListScope.rows(items: List<PlacedWork>) = items(items, key = { it.key }, contentType = { "work" }) { placed ->
         val on = all.firstOrNull { it.id == placed.computer } ?: return@items
+        // A pull request is the same one on every computer; whose a branch is, its project leaves open.
         val computer = on.vm.tellingApart(placed.project).takeIf { placed.item.pullRequest == null }
         Of(on) {
             WorkRow(
                 placed.item,
-                // Said only where the list mixes projects, and whose only where a branch leaves it open.
-                projectName = listOfNotNull(placed.project.takeIf { named }, computer).joinToString(" on ").ifEmpty { null },
+                computer,
                 state = placed.state,
+                unread = placed.unread,
                 selected = selected?.computer == placed.computer && selected.item == placed.item.id,
                 now = now,
-                onOpen = { onOpen(placed) },
+                onOpen = { onOpen(placed, order) },
                 modifier = Modifier.animateItem().then(returnFocusTo(placed.session ?: placed.item.id, placed.computer)),
             )
         }
@@ -287,14 +298,11 @@ private fun WorkList(
                     )
                 }
             }
-            // One group of what the computer says nothing of tells nothing apart.
-            if (branches || steps.keys.singleOrNull() == NextStepGroup.Unknown) {
-                rows(fresh)
-            } else {
-                steps.forEach { (group, items) ->
-                    item(key = "group/$group", contentType = "group") { GroupHeading(groupLabel(group), items.size, Modifier.animateItem()) }
-                    rows(items)
+            projects.forEach { (project, items) ->
+                if (project.isNotBlank() && only == null) {
+                    item(key = "project/${projectKey(project)}", contentType = "project") { ProjectHeading(project, items.size, Modifier.animateItem()) }
                 }
+                rows(items)
             }
             if (stale.isNotEmpty()) {
                 item(key = "older", contentType = "older") {
@@ -307,18 +315,14 @@ private fun WorkList(
     }
 }
 
-/** The desktop's words for each. */
-internal fun groupLabel(group: NextStepGroup): String = when (group) {
-    NextStepGroup.NeedsYou -> "Needs you"
-    NextStepGroup.ReadyToMerge -> "Ready to merge"
-    NextStepGroup.UnderWay -> "Under way"
-    NextStepGroup.Unknown -> "Everything else"
-}
+/** [items] by project, by name, each project's in the order they came. */
+internal fun byProject(items: List<PlacedWork>): List<Pair<String, List<PlacedWork>>> =
+    items.groupBy { projectKey(it.project) }.toSortedMap().values.map { its -> its.first().project to its }
 
 @Composable
-private fun GroupHeading(label: String, count: Int, modifier: Modifier = Modifier) {
-    Row(modifier.fillMaxWidth().clearOfSides().padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 4.dp).semantics(mergeDescendants = true) { heading() }) {
-        Text(label, style = MaterialTheme.typography.titleSmall)
+private fun ProjectHeading(name: String, count: Int, modifier: Modifier = Modifier) {
+    Row(modifier.fillMaxWidth().clearOfSides().padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 4.dp).padding(start = 32.dp).semantics(mergeDescendants = true) { heading() }) {
+        Text(name, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.width(8.dp))
         Text("$count", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
@@ -361,29 +365,95 @@ private fun OlderRow(count: Int, all: Boolean, open: Boolean, onToggle: () -> Un
     }
 }
 
-/** A branch or pull request by what it does: its title, the first sentence about it, and its facts. */
+/** What holds [WorkItem] up, in a short sentence, and how it is coloured and marked. */
+internal data class HeldUp(val text: String, val problem: Boolean, val mark: Mark) {
+    enum class Mark { Agent, Conflicts, Failed, Review, Unpushed, Other }
+}
+
+/**
+ * Why [item] doesn't go on without the person, or null when nothing keeps it:
+ * what an agent on it, in [state], asks comes first, since nothing else moves
+ * until that is answered. What an agent is putting right isn't held up.
+ */
+internal fun heldUp(item: WorkItem, state: RowState?): HeldUp? {
+    val pullRequest = item.pullRequest
+    if (pullRequest != null && pullRequest.state != PullRequestState.Open) return null
+    if (state?.needsYou == true || state == RowState.Limited) {
+        val text = when (state) {
+            RowState.Failed -> "Its agent stopped on an error."
+            RowState.Limited -> "Its agent is out of usage."
+            else -> "${rowStateLabel(state)}."
+        }
+        return HeldUp(text, problem = state == RowState.Failed, HeldUp.Mark.Agent)
+    }
+    if (state == RowState.Working || item.nextStep?.group == NextStepGroup.UnderWay) return null
+    // Said in full by the computer where it tried to put it right and couldn't.
+    val said = item.stepText()?.takeIf { item.stepNeedsYou }?.let { if (it.last() in ".!?…") it else "$it." }
+    if (pullRequest != null) {
+        if (pullRequest.conflicts) return HeldUp(said ?: "Has merge conflicts.", problem = true, HeldUp.Mark.Conflicts)
+        val failed = pullRequest.checks?.failed ?: 0
+        if (failed > 0) return HeldUp(said ?: if (failed == 1) "1 check fails." else "$failed checks fail.", problem = true, HeldUp.Mark.Failed)
+        if (pullRequest.review == ReviewState.ChangesRequested) return HeldUp(said ?: "A reviewer asked for changes.", problem = true, HeldUp.Mark.Review)
+    }
+    if (item.unpushed) return HeldUp(said ?: "Has commits that aren’t pushed.", problem = false, HeldUp.Mark.Unpushed)
+    if (said != null) return HeldUp(said, problem = false, HeldUp.Mark.Other)
+    val cancelled = pullRequest?.checks?.takeIf { it.pending == 0 }?.cancelled ?: 0
+    if (cancelled > 0) return HeldUp(if (cancelled == 1) "1 check was cancelled." else "$cancelled checks were cancelled.", problem = false, HeldUp.Mark.Other)
+    if (item.uncommitted > 0) return HeldUp("Has changes that aren’t committed.", problem = false, HeldUp.Mark.Other)
+    return null
+}
+
+/** What stands before an item: what holds it up, that an agent is on it, that its checks passed, or what it is. */
+@Composable
+private fun WorkRowMark(item: WorkItem, held: HeldUp?, state: RowState?, modifier: Modifier) {
+    val status = LocalStatusColors.current
+    if (state != null && (held == null || held.mark == HeldUp.Mark.Agent)) return RowStateMark(state, modifier)
+    val pullRequest = item.pullRequest
+    val glyph = when (held?.mark) {
+        HeldUp.Mark.Conflicts -> Icons.Outlined.Warning
+        HeldUp.Mark.Failed -> Icons.Outlined.Close
+        HeldUp.Mark.Review -> DesktopMark.Question
+        HeldUp.Mark.Unpushed -> Icons.Outlined.ArrowUpward
+        else -> null
+    }
+    val passed = held == null && pullRequest?.state == PullRequestState.Open && !pullRequest.draft &&
+        pullRequest.checks?.let { it.passed > 0 && it.failed == 0 && it.pending == 0 && it.cancelled == 0 } == true
+    when {
+        held != null -> Icon(glyph ?: workMark(pullRequest), null, modifier, tint = if (held.problem) MaterialTheme.colorScheme.error else status.attention)
+        passed -> Icon(Icons.Outlined.Check, null, modifier, tint = status.success)
+        // Green says that its checks passed.
+        pullRequest?.state == PullRequestState.Open -> Icon(workMark(pullRequest), null, modifier, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        else -> Icon(workMark(pullRequest), null, modifier, tint = workTint(pullRequest))
+    }
+}
+
+/** A branch or pull request by its title, then in a few lines what holds it up, if anything does, and what it does. */
 @Composable
 private fun WorkRow(
     item: WorkItem,
-    /** Whose it is, as far as that isn't plain. */
-    projectName: String?,
+    /** The computer it is on, where that isn't plain. */
+    computer: String?,
     /** The most pressing state of the agents on it. */
     state: RowState?,
+    /** Whether an agent finished on it since the person last read it. */
+    unread: Boolean,
     selected: Boolean,
     now: Long,
     onOpen: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
-    val facts = remember(item, projectName) { workFacts(item, projectName) }
-    val spoken = remember(item, projectName, state, now) {
+    val held = remember(item, state) { heldUp(item, state) }
+    val summary = item.summary?.takeIf { it.isNotBlank() && it != item.title }
+    val spoken = remember(item, computer, state, held, unread, now) {
         listOfNotNull(
             item.title,
+            "Unread".takeIf { unread },
             workKind(item.pullRequest),
-            state?.let { "agent: ${rowStateLabel(it)}" },
-            item.stepText(),
-            item.summary?.takeIf { it != item.title },
-            facts.joinToString(", ") { it.spoken },
+            computer?.let { "on $it" },
+            held?.text?.removeSuffix("."),
+            state?.takeIf { held?.mark != HeldUp.Mark.Agent }?.let { "agent: ${rowStateLabel(it)}" },
+            summary?.removeSuffix("."),
             spokenAge(item.touchedAt, now)?.let { "last changed $it" },
         ).joinToString(". ")
     }
@@ -399,104 +469,55 @@ private fun WorkRow(
             .clearOfSides()
             .padding(horizontal = 16.dp, vertical = 10.dp),
     ) {
-        Icon(workMark(item.pullRequest), null, Modifier.padding(top = 2.dp).size(20.dp), tint = workTint(item.pullRequest))
+        WorkRowMark(item, held, state, Modifier.padding(top = 2.dp).size(20.dp))
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Row {
                 Text(
                     item.title,
                     style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = if (unread) FontWeight.SemiBold else null,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
                 Spacer(Modifier.width(8.dp))
-                Row(Modifier.padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                    state?.let {
-                        RowStateMark(it, size = 16.dp)
-                        Spacer(Modifier.width(6.dp))
-                    }
-                    Text(relativeAge(item.touchedAt, now).orEmpty(), style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
-                }
+                Text(relativeAge(item.touchedAt, now).orEmpty(), style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
             }
-            // Work of one commit is often named by it.
-            item.summary?.takeIf { it != item.title }?.let {
-                Text(it, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            item.stepText()?.let {
+            if (held != null || summary != null) {
+                val tint = if (held?.problem == true) colors.error else LocalStatusColors.current.attention
                 Text(
-                    it,
+                    buildAnnotatedString {
+                        held?.let { withStyle(SpanStyle(color = tint)) { append(it.text) } }
+                        if (held != null && summary != null) append(' ')
+                        summary?.let(::append)
+                    },
                     style = MaterialTheme.typography.bodyMedium,
-                    color = if (item.stepNeedsYou) LocalStatusColors.current.attention else colors.onSurfaceVariant,
-                    maxLines = 2,
+                    color = colors.onSurfaceVariant,
+                    maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(top = 2.dp),
                 )
             }
-            if (facts.isNotEmpty()) {
-                Text(
-                    factsText(facts),
-                    style = MaterialTheme.typography.labelMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = 2.dp),
-                )
+            computer?.let {
+                Text(it, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 2.dp))
             }
         }
     }
 }
 
-/** One thing a row says of its work, and how it is coloured. */
-internal data class WorkFact(val text: String, val tone: Tone = Tone.Quiet, val spoken: String = text) {
-    enum class Tone { Quiet, Problem, Attention, Success }
-}
-
-/**
- * What a row says beneath its words, what is wrong first: then what GitHub
- * waits for, what is on the computer alone, [project], and how much it
- * changes. A narrow phone cuts off the end, so the least comes last.
- */
-internal fun workFacts(item: WorkItem, project: String?): List<WorkFact> = buildList {
-    val pullRequest = item.pullRequest
-    if (pullRequest != null) addAll(pullRequestFacts(pullRequest, item.nextStep?.group == NextStepGroup.ReadyToMerge))
-    if (item.uncommitted > 0) add(WorkFact("${item.uncommitted} not committed", spoken = "${count(item.uncommitted.toLong(), "file")} not committed"))
-    if (item.unpushed && !item.stepSaysUnpushed) add(WorkFact("Not all pushed"))
-    project?.takeIf { it.isNotBlank() }?.let { add(WorkFact(it)) }
-    item.size?.let { size ->
-        val lines = lineCounts(size)
-        if (lines != null) add(WorkFact(lines, spoken = "${size.addedLines} lines added, ${size.removedLines} removed"))
-        // A mode or a picture changes no line.
-        else if (size.files > 0) add(WorkFact(count(size.files, "file")))
-    }
-}
-
-/** [ready] to merge, it also says which assurances it lacks: neither holds it back. */
-private fun pullRequestFacts(pullRequest: WorkPullRequest, ready: Boolean): List<WorkFact> = buildList {
-    when (pullRequest.state) {
-        PullRequestState.Merged -> {
-            add(WorkFact("Merged"))
-            return@buildList
-        }
-        PullRequestState.Closed -> {
-            add(WorkFact("Closed", WorkFact.Tone.Problem))
-            return@buildList
-        }
-        else -> Unit
-    }
-    if (pullRequest.conflicts) add(WorkFact("Conflicts", WorkFact.Tone.Problem))
+/** What a page says of [pullRequest] in passing, once nothing holds it up: its checks, and [ready] to merge, which assurances it lacks. */
+internal fun checkFacts(pullRequest: WorkPullRequest, ready: Boolean): List<String> = buildList {
+    if (pullRequest.state != PullRequestState.Open) return@buildList
     val checks = pullRequest.checks
-    if (checks != null && checks.failed > 0) add(WorkFact("${count(checks.failed.toLong(), "check")} failed", WorkFact.Tone.Problem))
-    if (pullRequest.review == ReviewState.ChangesRequested) add(WorkFact("Changes requested", WorkFact.Tone.Problem))
-    if (pullRequest.draft) add(WorkFact("Draft"))
     if (checks != null && checks.failed == 0) {
-        if (checks.pending > 0) add(WorkFact("${count(checks.pending.toLong(), "check")} running", WorkFact.Tone.Attention))
-        else if (checks.cancelled > 0) add(WorkFact("${count(checks.cancelled.toLong(), "check")} cancelled", WorkFact.Tone.Attention))
-        else if (checks.passed > 0) add(WorkFact("Checks passed", WorkFact.Tone.Success))
+        if (checks.pending > 0) add("${count(checks.pending.toLong(), "check")} running")
+        else if (checks.cancelled > 0) add("${count(checks.cancelled.toLong(), "check")} cancelled")
+        else if (checks.passed > 0) add("checks passed")
     }
-    if (pullRequest.review == ReviewState.Approved) add(WorkFact("Approved", WorkFact.Tone.Success))
     if (ready) {
-        if (pullRequest.review == null) add(WorkFact("Not reviewed"))
-        if (checks == null) add(WorkFact("No checks")) else if (checks.passed == 0) add(WorkFact("Checks skipped"))
+        if (pullRequest.review == null) add("not reviewed")
+        if (checks == null) add("no checks") else if (checks.passed == 0) add("checks skipped")
     }
 }
 
@@ -507,25 +528,6 @@ internal fun lineCounts(size: WorkSize): String? = listOfNotNull(
 ).joinToString(" ").ifEmpty { null }
 
 internal fun count(n: Long, what: String) = "$n $what${if (n == 1L) "" else "s"}"
-
-@Composable
-internal fun factsText(facts: List<WorkFact>): AnnotatedString {
-    val quiet = MaterialTheme.colorScheme.onSurfaceVariant
-    val problem = MaterialTheme.colorScheme.error
-    val status = LocalStatusColors.current
-    return buildAnnotatedString {
-        facts.forEachIndexed { index, fact ->
-            if (index > 0) withStyle(SpanStyle(color = quiet)) { append(" · ") }
-            val color = when (fact.tone) {
-                WorkFact.Tone.Quiet -> quiet
-                WorkFact.Tone.Problem -> problem
-                WorkFact.Tone.Attention -> status.attention
-                WorkFact.Tone.Success -> status.success
-            }
-            withStyle(SpanStyle(color = color)) { append(fact.text) }
-        }
-    }
-}
 
 /** What an item is, by the desktop's mark for it. */
 @Composable

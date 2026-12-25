@@ -154,6 +154,12 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
         if (navigator.top != UsageRoute(computer)) navigator.push(UsageRoute(computer))
     }
 
+    /** Opens [place], one of those [listed], with the others beside it. */
+    fun readWork(place: WorkPlace, listed: List<WorkPlace>) {
+        app.read(navigator.destination, listed)
+        navigator.openWork(place.computer, place.item, listed = true)
+    }
+
     /** What to know or change of [computer]; the list of them is a step back. */
     fun openComputer(computer: String) {
         navigator.show(Destination.Settings)
@@ -201,6 +207,7 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
                         ((top as? ChannelRoute)?.marked ?: (top as? ConversationRoute)?.session)?.let { Selected((top as ComputerKey).computer, it) }
                     },
                     onOpen = ::openSession,
+                    onRead = ::readWork,
                     onComputer = ::openComputer,
                 )
             }
@@ -214,7 +221,7 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
                     snackbar = snackbar,
                     // An agent opened from an item's page leaves the item marked.
                     selected = navigator.stacks.getValue(Destination.Work).firstNotNullOfOrNull { it as? WorkItemRoute },
-                    onOpenWork = navigator::openWork,
+                    onOpenWork = ::readWork,
                     onOpenSession = ::openSession,
                     onComputer = ::openComputer,
                 )
@@ -283,24 +290,37 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
             }
         }
         entry<WorkItemRoute>(
-            clazzContentKey = { "work/${it.from}/${it.computer}/${it.item}" },
+            // Those of a list are pages of one screen.
+            clazzContentKey = { if (it.listed) "work/${it.from}" else "work/${it.from}/${it.computer}/${it.item}" },
             metadata = { ListDetailSceneStrategy.detailPane(it.from) },
         ) { route ->
-            val vm = app.byId(route.computer) ?: return@entry
             val besideList = LocalListDetailSceneScope.current
                 ?.scaffoldTransitionScope?.scaffoldStateTransition?.targetState
                 ?.get(ListDetailPaneScaffoldRole.List) == PaneAdaptedValue.Expanded
             // Opened over a conversation, it needs a way back to it even beside the list.
             val overAnother = navigator.stacks.getValue(route.from).indexOf(route) > 1
+            val reading by app.reading.collectAsStateWithLifecycle()
+            val alone = remember(route.place) { listOf(route.place) }
             PaneSides(ListDetailPaneScaffoldRole.Detail) {
-                WorkItemScreen(
-                    vm = vm,
-                    id = route.item,
-                    snackbar = snackbar,
-                    onBack = if (besideList && !overAnother) null else navigator::back,
-                    onOpenSession = { openSession(vm, it) },
-                    onSettings = { openComputer(vm.id) },
-                )
+                WorkPages(
+                    // The list it was opened from is forgotten with the app's process.
+                    reading[route.from]?.takeIf { route.listed && route.place in it } ?: alone,
+                    route.place,
+                    onShown = { if (route.listed) navigator.showWork(route.from, it) },
+                ) { page ->
+                    val vm = app.byId(page.place.computer) ?: return@WorkPages
+                    WorkItemScreen(
+                        vm = vm,
+                        id = page.place.item,
+                        snackbar = snackbar,
+                        onBack = if (besideList && !overAnother) null else navigator::back,
+                        onOpenSession = { openSession(vm, it) },
+                        onSettings = { openComputer(vm.id) },
+                        shown = page.shown,
+                        onNext = page.onNext,
+                        more = page.more,
+                    )
+                }
             }
         }
         entry<SettingsRoute> {

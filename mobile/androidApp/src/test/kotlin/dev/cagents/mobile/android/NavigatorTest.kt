@@ -14,6 +14,7 @@ import dev.cagents.mobile.android.ui.PairingRoute
 import dev.cagents.mobile.android.ui.ReturnFocus
 import dev.cagents.mobile.android.ui.SettingsRoute
 import dev.cagents.mobile.android.ui.WorkItemRoute
+import dev.cagents.mobile.android.ui.WorkPlace
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -218,6 +219,25 @@ class NavigatorTest {
         nav.openChannel(DESK, "channel/c", "s1")
         nav.back()
         assertEquals(WorkItemRoute(DESK, "b"), nav.top)
+    }
+
+    @Test
+    fun swipingThroughAListMovesItsPageAndNoOther() {
+        val nav = navigator()
+        nav.select(Destination.Work)
+        nav.openWork(DESK, "a", listed = true)
+        nav.showWork(Destination.Work, WorkPlace(LAPTOP, "b"))
+        assertEquals(WorkItemRoute(LAPTOP, "b", listed = true), nav.top)
+        // An agent on it, and back from there to what it was opened from.
+        nav.openChannel(LAPTOP, "channel/c", "s1")
+        nav.openWork(LAPTOP, "b")
+        assertEquals(WorkItemRoute(LAPTOP, "b", listed = true), nav.top)
+        assertEquals(2, nav.stacks.getValue(Destination.Work).size)
+
+        nav.select(Destination.Projects)
+        nav.openWork(DESK, "a")
+        nav.showWork(Destination.Projects, WorkPlace(DESK, "b"))
+        assertEquals("a", (nav.top as WorkItemRoute).item, "it was opened by itself")
     }
 
     @Test
