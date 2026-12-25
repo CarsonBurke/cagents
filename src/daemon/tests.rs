@@ -2325,7 +2325,11 @@ fn trailing_spaces_from_interrupted_padded_write_parse_cleanly_while_garbage_is_
         Err(PlatformError::LockMetadata(error)) if error.is_syntax()
     ));
     assert!(matches!(
-        read_lock_metadata_while_held_with(&mut reader, std::time::Duration::ZERO, |_| {}),
+        read_lock_metadata_while_held_with::<StoredLockMetadata>(
+            &mut reader,
+            std::time::Duration::ZERO,
+            |_| {}
+        ),
         Err(PlatformError::LockMetadata(error)) if error.is_syntax()
     ));
     drop(held);
