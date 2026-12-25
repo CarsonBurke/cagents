@@ -1421,7 +1421,7 @@ impl Cagents {
                 }
             }
             BrowserEvent::DocumentStarted(arrival) => {
-                self.browser_document_replaced(id);
+                self.browser_document_replaced(id, arrival);
                 // The page that asked is gone.
                 self.refuse_browser_clipboard_read(id);
                 tasks.push(self.browser_menu_document_started(id));

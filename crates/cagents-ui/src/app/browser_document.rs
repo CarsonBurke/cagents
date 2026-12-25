@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 use crate::browser::{
-    PdfFetchUpdate, Placement, ReceivedFile, Reserved, UnrenderableDocument, save_into,
+    DocumentArrival, PdfFetchUpdate, Placement, ReceivedFile, Reserved, UnrenderableDocument,
+    save_into,
 };
 use crate::pdf_viewer::{PdfAction, PdfDocument};
 
@@ -230,11 +231,15 @@ impl Cagents {
     /// The browser began a new document, even at the same address, as a reload
     /// does: what the last one showed is put away, and the browser reports the
     /// new one if it can't show it either. A page opened again after its pane
-    /// hibernated keeps its document, and the reader their place in it.
-    pub(super) fn browser_document_replaced(&mut self, card: CardId) {
+    /// hibernated keeps its document, and the reader their place in it; one
+    /// that failed to load then starts nothing, and is reloaded.
+    pub(super) fn browser_document_replaced(&mut self, card: CardId, arrival: DocumentArrival) {
         if self
             .browser_document_mut(card, None)
-            .is_some_and(|document| !std::mem::take(&mut document.slept))
+            .is_some_and(|document| {
+                let slept = std::mem::take(&mut document.slept);
+                !slept || arrival == DocumentArrival::Reload
+            })
         {
             self.put_browser_document_away(card);
         }
@@ -1151,7 +1156,7 @@ mod tests {
     #[tokio::test]
     async fn a_reload_puts_a_pdf_away_and_waking_the_pane_keeps_it() {
         use super::super::tests::app_showing_a_page;
-        use crate::browser::{BrowserEvent, DocumentArrival};
+        use crate::browser::BrowserEvent;
         let (mut app, card) = app_showing_a_page();
         let page = Url::parse("https://example.test/report.pdf").unwrap();
         let found = || {
@@ -1169,13 +1174,16 @@ mod tests {
         let first = shown(&mut app).unwrap();
 
         // Its pane hibernates and is shown again, at the same page.
-        for lifecycle in [
-            BrowserLifecycle::Hibernated,
-            BrowserLifecycle::Restoring,
-            BrowserLifecycle::Visible,
-        ] {
-            drop(app.handle_browser_event(card, BrowserEvent::LifecycleChanged(lifecycle)));
-        }
+        let sleep_and_wake = |app: &mut Cagents| {
+            for lifecycle in [
+                BrowserLifecycle::Hibernated,
+                BrowserLifecycle::Restoring,
+                BrowserLifecycle::Visible,
+            ] {
+                drop(app.handle_browser_event(card, BrowserEvent::LifecycleChanged(lifecycle)));
+            }
+        };
+        sleep_and_wake(&mut app);
         drop(app.handle_browser_event(card, BrowserEvent::DocumentStarted(DocumentArrival::Other)));
         drop(app.handle_browser_event(card, found()));
         assert_eq!(shown(&mut app), Some(first));
@@ -1190,6 +1198,17 @@ mod tests {
         };
         assert_eq!(browser.handle.sent_pdf_fetches(), [(first, None)]);
         drop(app.handle_browser_event(card, found()));
-        assert!(shown(&mut app).is_some_and(|again| again != first));
+        let second = shown(&mut app).unwrap();
+        assert_ne!(second, first);
+
+        // Woken while its server was away, it started no document until then.
+        sleep_and_wake(&mut app);
+        assert_eq!(shown(&mut app), Some(second));
+        drop(
+            app.handle_browser_event(card, BrowserEvent::DocumentStarted(DocumentArrival::Reload)),
+        );
+        assert_eq!(shown(&mut app), None);
+        drop(app.handle_browser_event(card, found()));
+        assert!(shown(&mut app).is_some_and(|again| again != second));
     }
 }
