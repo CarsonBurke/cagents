@@ -19,7 +19,7 @@ impl Cagents {
             && ready.connects()
             && self.page_waits_for_attachments(*target)
         {
-            self.chat_ui.held_ready.push((*target, ready.clone()));
+            self.hold_ready(*target, ready.clone());
             return Task::none();
         }
         if self.workspace_write_held() {
@@ -685,7 +685,9 @@ impl Cagents {
             && (self.chat_awaiting_admission(target.card)
                 || (self.chat_start_pending(target.card)
                     && !self.page_takes_while_connecting(target.card, &action)
-                    && !(action.only_writes() && self.chat_rejoins_quietly(target.card)))
+                    && !(action.only_writes()
+                        && self.chat_rejoins_quietly(target.card)
+                        && (!action.writes_draft() || !self.chat_composer_read_only(target.card))))
                 || self.waits_for_chat_return(target.card)
                 || self
                     .card_state(target.card)
