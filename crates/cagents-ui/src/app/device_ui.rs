@@ -2186,6 +2186,11 @@ impl Cagents {
     }
 
     fn device_switch_blocker(&self) -> Option<&'static str> {
+        // Whether to close it all the same is asked first: a switch would
+        // close it without an answer.
+        if self.dialogs.close_save_error.is_some() {
+            return Some("The window you are leaving couldn't be saved.");
+        }
         self.window_close_transient_blocker().or_else(|| {
             self.cards
                 .values()
