@@ -422,20 +422,35 @@ fn toggle<'a>(
     })
 }
 
-/// Whether chats trust projects, and the projects answered for one by one.
+/// `setting` as a window that works with `device` shows it, when it is one the
+/// daemon goes by: a device's daemon reads its own settings file, so the value
+/// chosen on this computer changes nothing there.
+fn decided_there<'a>(setting: Setting<'a, Action>, device: Option<&str>) -> Setting<'a, Action> {
+    match device {
+        Some(device) => setting.instead(
+            design::body(format!("Set on {device}")).wrapping(iced::widget::text::Wrapping::Word),
+        ),
+        None => setting,
+    }
+}
+
+/// Whether chats trust projects, and the projects answered for one by one,
+/// which on a device are its own settings' to say.
 fn trust_settings<'a>(
     draft: &SettingsDraft,
     answers: &[ProjectAnswer],
+    device: Option<&str>,
 ) -> Vec<Setting<'a, Action>> {
-    let mut settings = vec![
+    let mut settings = vec![decided_there(
         toggle(
             SettingsField::TrustProjectsInChats,
             "Uses the permission rules, tools and settings a project brings. When off, a chat asks first. In a terminal, the provider asks you itself.",
             draft.trust_projects_in_chats,
         )
         .keywords("trust folder workspace MCP hooks security trust_projects_in_chats"),
-    ];
-    if !answers.is_empty() {
+        device,
+    )];
+    if device.is_none() && !answers.is_empty() {
         let switches = answers.iter().map(|answer| {
             let project = answer.project.clone();
             ui_controls::field::toggle(answer.trusted)
@@ -693,12 +708,15 @@ fn settings_category_controls<'a>(
                             draft.notifications.get(Field::MessagePreviews),
                         )
                         .keywords("show message previews message_previews"),
-                        toggle(
-                            SettingsField::NotifyMergedWorktrees,
-                            "Such as uncommitted changes or an ignored .env file. Nothing is deleted.",
-                            draft.notify_merged_worktrees,
-                        )
-                        .keywords("notify about merged worktrees merged_worktrees notify_merged_worktrees delete"),
+                        decided_there(
+                            toggle(
+                                SettingsField::NotifyMergedWorktrees,
+                                "Such as uncommitted changes or an ignored .env file. Nothing is deleted.",
+                                draft.notify_merged_worktrees,
+                            )
+                            .keywords("notify about merged worktrees merged_worktrees notify_merged_worktrees delete"),
+                            context.device,
+                        ),
                     ],
                 ),
                 settings_group(
@@ -957,13 +975,16 @@ vec![settings_group("", "", fields),            settings_group(
                             draft.default_worktree_pane,
                         )
                         .keywords("default worktree pane native chat default_worktree_pane"),
-                        setting_input(
-                            "A folder inside the project, or a full path. Each worktree gets its own folder there.",
-                            &draft.managed_worktree_directory,
-                            SettingsField::ManagedWorktreeDirectory,
-                            invalid,
-                        )
-                        .keywords("managed worktree directory location managed_worktree_directory"),
+                        decided_there(
+                            setting_input(
+                                "A folder inside the project, or a full path. Each worktree gets its own folder there.",
+                                &draft.managed_worktree_directory,
+                                SettingsField::ManagedWorktreeDirectory,
+                                invalid,
+                            )
+                            .keywords("managed worktree directory location managed_worktree_directory"),
+                            context.device,
+                        ),
                         settings_choice(
                             "",
                             SettingsField::WorktreeSort,
@@ -989,19 +1010,26 @@ vec![settings_group("", "", fields),            settings_group(
                     )
                     .collect(),
                 ),
-                settings_group("Trust", "", trust_settings(draft, &context.project_trust)),
+                settings_group(
+                    "Trust",
+                    "",
+                    trust_settings(draft, &context.project_trust, context.device),
+                ),
                 settings_group(
                     "Work",
                     "",
                     vec![
-                        setting_amount(
-                            "Without a commit, a changed file or an agent working on it.",
-                            &draft.work_stale_after_days,
-                            "days",
-                            SettingsField::WorkStaleAfterDays,
-                            invalid,
-                        )
-                        .keywords("stale after (days) work_stale_after_days"),
+                        decided_there(
+                            setting_amount(
+                                "Without a commit, a changed file or an agent working on it.",
+                                &draft.work_stale_after_days,
+                                "days",
+                                SettingsField::WorkStaleAfterDays,
+                                invalid,
+                            )
+                            .keywords("stale after (days) work_stale_after_days"),
+                            context.device,
+                        ),
                         toggle(
                             SettingsField::CandidatesEnabled,
                             "Work that agents hand you to review before it becomes a pull request.",
@@ -1012,12 +1040,15 @@ vec![settings_group("", "", fields),            settings_group(
                     .into_iter()
                     // Only Linux can say that no other program uses a folder.
                     .chain(cfg!(target_os = "linux").then(|| {
-                        toggle(
-                            SettingsField::DeleteFinishedWorktrees,
-                            "A day after its pull request merged, if it holds no unsaved work and nothing in cagents uses it. Its branch stays.",
-                            draft.delete_finished_worktrees,
+                        decided_there(
+                            toggle(
+                                SettingsField::DeleteFinishedWorktrees,
+                                "A day after its pull request merged, if it holds no unsaved work and nothing in cagents uses it. Its branch stays.",
+                                draft.delete_finished_worktrees,
+                            )
+                            .keywords("clean up cleanup merged landed remove disk space automatic delete_finished_worktrees"),
+                            context.device,
                         )
-                        .keywords("clean up cleanup merged landed remove disk space automatic delete_finished_worktrees")
                     }))
                     .collect(),
                 ),
@@ -1025,24 +1056,30 @@ vec![settings_group("", "", fields),            settings_group(
                     "Commits",
                     "",
                     vec![
-                        toggle(
-                            SettingsField::CreditCagentsInCommits,
-                            "Adds a Co-authored-by line, from an agent’s next start. Your own commits don’t change. Needs Git 2.54.",
-                            draft.credit_cagents_in_commits,
-                        )
-                        .keywords("co-author coauthor attribution trailer git commit credit_cagents_in_commits"),
+                        decided_there(
+                            toggle(
+                                SettingsField::CreditCagentsInCommits,
+                                "Adds a Co-authored-by line, from an agent’s next start. Your own commits don’t change. Needs Git 2.54.",
+                                draft.credit_cagents_in_commits,
+                            )
+                            .keywords("co-author coauthor attribution trailer git commit credit_cagents_in_commits"),
+                            context.device,
+                        ),
                     ],
                 ),
                 settings_group(
                     "Pull requests",
                     "",
                     vec![
-                        toggle(
-                            SettingsField::SendProblemsBack,
-                            "When it conflicts, fails a check or is refused by a reviewer. Counts against your usage limit. Only for work started from the command line or your phone.",
-                            draft.send_problems_back,
-                        )
-                        .keywords("PR merge conflict failed check CI review changes requested send_problems_back"),
+                        decided_there(
+                            toggle(
+                                SettingsField::SendProblemsBack,
+                                "When it conflicts, fails a check or is refused by a reviewer. Counts against your usage limit. Only for work started from the command line or your phone.",
+                                draft.send_problems_back,
+                            )
+                            .keywords("PR merge conflict failed check CI review changes requested send_problems_back"),
+                            context.device,
+                        ),
                     ],
                 ),
             ]
@@ -1974,6 +2011,13 @@ fn settings_layout<'a>(
         let scope = if searching || category == SettingsCategory::Accounts {
             format!(
                 "Preferences are saved on this computer. Default accounts and sign-ins are on {device}."
+            )
+        } else if matches!(
+            category,
+            SettingsCategory::Projects | SettingsCategory::Notifications
+        ) {
+            format!(
+                "Settings are saved on this computer. Those that say \u{201c}Set on {device}\u{201d} are changed in cagents on {device}."
             )
         } else {
             "Settings are saved on this computer.".into()
@@ -3494,6 +3538,58 @@ mod keyboard_table_tests {
                 assert!(!scope_is_visible(None), "{category:?} at {width}");
             }
         }
+    }
+
+    /// The device's daemon goes by its own file for these, so a device window
+    /// says so and offers nothing to press. A window on this computer has
+    /// every control.
+    #[test]
+    fn a_device_window_leaves_the_devices_own_settings_to_it() {
+        let own = [
+            SettingsField::TrustProjectsInChats,
+            SettingsField::ManagedWorktreeDirectory,
+            SettingsField::WorkStaleAfterDays,
+            SettingsField::CreditCagentsInCommits,
+            SettingsField::SendProblemsBack,
+            SettingsField::NotifyMergedWorktrees,
+            #[cfg(target_os = "linux")]
+            SettingsField::DeleteFinishedWorktrees,
+        ];
+        for field in own {
+            let page = |device| laid_out_with(field.category(), 900.0, None, field.label(), device);
+            let says = |page: &Focusables| page.1.iter().any(|(text, _)| text == "Set on amd");
+            let (here, there) = (page(None), page(Some("amd")));
+            assert!(!says(&here), "{}", field.label());
+            assert!(says(&there), "{}", field.label());
+            assert!(
+                there.0.len() < here.0.len(),
+                "{} still takes a press",
+                field.label()
+            );
+        }
+
+        // What the window itself goes by stays its own.
+        let shown = laid_out_with(
+            SettingsCategory::Projects,
+            900.0,
+            None,
+            SettingsField::DefaultChannelPane.label(),
+            Some("amd"),
+        );
+        assert!(shown.1.iter().all(|(text, _)| text != "Set on amd"));
+
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        let answers = [ProjectAnswer {
+            project: "/work/app".into(),
+            name: "app".into(),
+            trusted: true,
+        }];
+        assert_eq!(trust_settings(&draft, &answers, None).len(), 2);
+        assert_eq!(
+            trust_settings(&draft, &answers, Some("amd")).len(),
+            1,
+            "this computer's answers aren't the device's"
+        );
     }
 
     /// Reporting that a change was saved adds no row: the controls stay where

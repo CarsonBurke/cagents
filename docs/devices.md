@@ -93,6 +93,12 @@ changes.
 Named windows are scoped to their device; the internal `device-` namespace is reserved.
 
 Settings such as Appearance, Editor, and Keyboard are saved on this computer.
+A few are the device's own, because its background service goes by them: whether
+chats trust your projects, where worktrees go, when work counts as stale,
+deleting finished worktrees and the notice about merged ones, crediting cagents
+in commits, and sending pull request problems back to the agent. The window says
+"Set on" and the device's name beside those. Change them in cagents on that
+computer, or in its `settings.toml`.
 Under **Settings → Accounts**, provider switches and usage display are also
 local preferences. Provider availability, default accounts, and sign-ins
 belong to the device named in the window. **Open Accounts** shows that device's

@@ -46,6 +46,17 @@ impl<'a, Message: Clone + 'a> Setting<'a, Message> {
         self
     }
 
+    /// Shows `said` where the control was, for a value that isn't chosen
+    /// here.
+    pub fn instead(mut self, said: impl Into<Element<'a, Message>>) -> Self {
+        self.control = said.into();
+        self.label_in_control = false;
+        self.stacked = false;
+        self.switch = false;
+        self.error = None;
+        self
+    }
+
     /// Reports why the value last entered was not saved, directly under the
     /// control that holds it.
     pub fn error(mut self, error: Option<&'a str>) -> Self {
