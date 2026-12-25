@@ -45,6 +45,9 @@ const UNTRACKED_BACKOFF_MEMORY: Duration = Duration::from_secs(30);
 #[derive(Debug, Default)]
 pub(super) struct SourceReload {
     due: Option<Instant>,
+    /// The bound worktree is owed the read, not only the other worktrees
+    /// and panes on screen.
+    bound: bool,
     /// A change since the last read began touched what the index or `HEAD`
     /// describes, not only untracked paths.
     tracked: bool,
@@ -57,10 +60,18 @@ pub(super) struct SourceReload {
 }
 
 impl SourceReload {
-    /// The watcher saw a change. The first change of a burst sets the
-    /// deadline and the rest join it, so a stream of writes still reads at
-    /// most once per [`SOURCE_RELOAD_DELAY`] plus the read itself.
+    /// The watcher saw the bound worktree change. The first change of a
+    /// burst sets the deadline and the rest join it, so a stream of writes
+    /// still reads at most once per [`SOURCE_RELOAD_DELAY`] plus the read
+    /// itself.
     pub(super) fn owe(&mut self, now: Instant, untracked_only: bool) {
+        self.owe_others(now, untracked_only);
+        self.bound = true;
+    }
+
+    /// As [`Self::owe`], for what else is on screen: the bound worktree is
+    /// not read along.
+    pub(super) fn owe_others(&mut self, now: Instant, untracked_only: bool) {
         if self
             .quiet_at
             .is_some_and(|at| now.saturating_duration_since(at) >= UNTRACKED_BACKOFF_MEMORY)
@@ -82,17 +93,23 @@ impl SourceReload {
         self.due
     }
 
+    pub(super) fn owes_bound(&self) -> bool {
+        self.bound
+    }
+
     /// Owes a read at `at` with no change seen, unless one is owed already:
     /// how a device's checkout is kept current until the device reports its
     /// changes.
     pub(super) fn poll(&mut self, at: Instant) {
         self.due.get_or_insert(at);
+        self.bound = true;
     }
 
     /// Owes a read at `at` in place of any owed sooner, so each change to a
     /// device folder's filter waits out the typing that follows it.
     pub(super) fn settle(&mut self, at: Instant) {
         self.due = Some(at);
+        self.bound = true;
     }
 
     /// Brings a previously scheduled poll forward without starting an
@@ -106,8 +123,7 @@ impl SourceReload {
     /// A read began, after every change reported so far.
     pub(super) fn read_started(&mut self) {
         self.reading_untracked = self.due.is_some() && !self.tracked;
-        self.due = None;
-        self.tracked = false;
+        self.forget();
     }
 
     /// A read finished, and `changed` says whether it found anything the
@@ -129,7 +145,26 @@ impl SourceReload {
     /// The owed read is moot: the panel is hidden or a mutation will read.
     pub(super) fn forget(&mut self) {
         self.due = None;
+        self.bound = false;
         self.tracked = false;
+    }
+}
+
+/// What a watched change says of one checkout's index, `HEAD` and tracked
+/// files: `None` when it did not touch them, otherwise whether it reached
+/// only untracked paths.
+pub(super) fn checkout_change(
+    change: &crate::git_watch::Change,
+    worktree: crate::model::WorktreeId,
+) -> Option<bool> {
+    if change.worktrees.contains(&worktree)
+        || change.references
+        || change.configuration
+        || change.rescan
+    {
+        Some(false)
+    } else {
+        change.untracked.contains(&worktree).then_some(true)
     }
 }
 
@@ -188,6 +223,14 @@ pub(super) struct State {
     /// so one that comes into view catches up then rather than at the
     /// next tick.
     shown_reviews: Vec<CardId>,
+    /// Repository panes whose checkout changed since they last read it. One
+    /// out of view waits here until it is shown.
+    pub(super) changed_panes: HashSet<CardId>,
+    /// Whether the bound worktree changed while nothing on screen showed its
+    /// changes, which are read once something does.
+    pub(super) source_missed: bool,
+    /// The diffs on screen after the last update.
+    shown_diffs: Vec<CardId>,
     /// Whether a Work pane listing candidates was on screen then.
     shown_candidates: bool,
     /// Whether the Accounts pane was on screen then.
@@ -682,30 +725,6 @@ impl Cagents {
         Subscription::batch([source, watched, probe, lapse, refresh])
     }
 
-    /// Whether any mounted repository pane currently shows a diff for `worktree`.
-    pub(super) fn worktree_has_mounted_diff(&self, worktree: &Path) -> bool {
-        self.workspace.mounted_visibility().any(|(card, _)| {
-            matches!(
-                self.cards.get(&card),
-                Some(CardRuntime::Repository(runtime)) if runtime.shows_diff()
-            ) && self.inspected_directory(card) == Some(worktree)
-        })
-    }
-
-    /// Worktree paths currently shown by a mounted diff pane.
-    fn mounted_diff_worktrees(&self) -> HashSet<PathBuf> {
-        self.workspace
-            .mounted_visibility()
-            .filter(|(card, _)| {
-                matches!(
-                    self.cards.get(card),
-                    Some(CardRuntime::Repository(runtime)) if runtime.shows_diff()
-                )
-            })
-            .filter_map(|(card, _)| self.inspected_directory(card).map(Path::to_path_buf))
-            .collect()
-    }
-
     /// What a watched change in `project` owes the Changes panel: `None`
     /// when nothing it shows can have moved, otherwise whether only
     /// untracked paths did. Its own checkout's files, index and `HEAD`, and
@@ -720,63 +739,68 @@ impl Cagents {
             .source_control
             .as_ref()
             .filter(|source| source.key.project_id == project)?;
-        if self.workspace_view_shown().is_none()
-            && !self.worktree_has_mounted_diff(&source.key.canonical_path)
-        {
-            return None;
-        }
-        let worktree = source.key.worktree_id;
-        if change.worktrees.contains(&worktree)
-            || change.references
-            || change.configuration
-            || change.rescan
-        {
-            Some(false)
-        } else {
-            change.untracked.contains(&worktree).then_some(true)
-        }
+        checkout_change(change, source.key.worktree_id)
     }
 
-    /// Marks any open secondary inspector's or mounted diff pane's worktree in
-    /// `project` whose watched state changed so the next reload tick refreshes
-    /// it once.
+    /// Marks any other worktree in `project` that an inspector or a diff
+    /// shows whose watched state changed so the next reload tick refreshes it once.
     pub(super) fn mark_secondary_inspector_watch_changes(
         &mut self,
         project: ProjectId,
         change: &crate::git_watch::Change,
     ) -> Option<bool> {
-        let shown = self.workspace_view_shown().is_some();
-        let diff_worktrees = (!shown).then(|| self.mounted_diff_worktrees());
-        if !shown && diff_worktrees.as_ref().is_none_or(HashSet::is_empty) {
-            return None;
-        }
         let mut untracked_only: Option<bool> = None;
         for (key, entry) in &mut self.inspector_sources.entries {
-            if key.project_id != project
-                || (!shown
-                    && !diff_worktrees
-                        .as_ref()
-                        .is_some_and(|paths| paths.contains(&key.canonical_path)))
-            {
+            if key.project_id != project {
                 continue;
             }
-            let worktree = key.worktree_id;
-            let hit = if change.worktrees.contains(&worktree)
-                || change.references
-                || change.configuration
-                || change.rescan
-            {
-                Some(false)
-            } else {
-                change.untracked.contains(&worktree).then_some(true)
-            };
-            if let Some(only_untracked) = hit {
+            if let Some(only_untracked) = checkout_change(change, key.worktree_id) {
                 entry.dirty = true;
                 untracked_only =
                     Some(untracked_only.map_or(only_untracked, |prev| prev && only_untracked));
             }
         }
         untracked_only
+    }
+
+    /// Owes a read to every repository pane on a checkout that `changed`
+    /// names, and says whether one of them is in view.
+    pub(super) fn mark_changed_panes(
+        &mut self,
+        changed: impl Fn(&sidebar::ActiveWorktreeKey) -> bool,
+    ) -> bool {
+        let mut visible = false;
+        for (&card, runtime) in &self.cards {
+            if let CardRuntime::Repository(runtime) = runtime
+                && self
+                    .sidebar_model
+                    .worktree_at(&runtime.descriptor.worktree)
+                    .is_some_and(|key| changed(&key))
+            {
+                self.refresh_ui.changed_panes.insert(card);
+                visible |= self.workspace.stays_visible(card);
+            }
+        }
+        visible
+    }
+
+    /// Reads the panes in view that [`Self::mark_changed_panes`] marked.
+    pub(super) fn refresh_changed_panes(&mut self) -> Task<Message> {
+        let mut tasks = Vec::new();
+        let cards = &mut self.cards;
+        let workspace = &self.workspace;
+        self.refresh_ui.changed_panes.retain(|&card| {
+            let Some(CardRuntime::Repository(runtime)) = cards.get_mut(&card) else {
+                return false;
+            };
+            // A read under way may have missed the change.
+            if !workspace.stays_visible(card) || runtime.file_list_read_outstanding() {
+                return true;
+            }
+            tasks.push(repository_task(runtime.refresh_changed(card)));
+            false
+        });
+        Task::batch(tasks)
     }
 
     /// Whether the panel's read lists untracked files, and so whether their
@@ -792,53 +816,56 @@ impl Cagents {
         if self.refresh_ui.source_reload.due() != Some(deadline) {
             return Task::none();
         }
+        let panes = self.refresh_changed_panes();
         let remote = crate::device::is_remote();
-        let shown = self.workspace_view_shown().is_some();
-        let secondary = if shown
-            || self
-                .inspector_sources
-                .entries
-                .keys()
-                .any(|key| self.worktree_has_mounted_diff(&key.canonical_path))
-        {
-            self.reload_dirty_secondary_sources()
-        } else {
-            Task::none()
-        };
-        if self.refresh_ui.source_cancel.is_some() {
-            return secondary;
+        if remote {
+            self.refresh_ui.device_source_poll.started();
+            let reports = self.refresh_ui.device_source_watch.reports();
+            for entry in self.inspector_sources.entries.values_mut() {
+                entry.dirty |=
+                    entry.cancel.is_none() && (!reports || entry.model.failure().is_some());
+            }
         }
+        let secondary = self.reload_dirty_secondary_sources();
+        if self.refresh_ui.source_cancel.is_some() {
+            return Task::batch([panes, secondary]);
+        }
+        let shown = self.source_control_on_screen();
+        let owed = self.refresh_ui.source_reload.owes_bound();
+        self.refresh_ui.source_missed |= owed && !shown;
         let key = self
             .sidebar_model
             .source_control
             .as_ref()
             // A mutation reads the worktree again when it finishes.
-            .filter(|source| {
-                !source.busy()
-                    && (shown || self.worktree_has_mounted_diff(&source.key.canonical_path))
-            })
+            .filter(|source| owed && shown && !source.busy())
             .map(|source| source.key.clone());
         let primary = match key {
             // A background read: the rows stay as they are, without the
             // "Refreshing…" state or its stand-down of row actions, which a
             // stream of agent writes would otherwise keep on.
-            Some(key) => {
-                if remote {
-                    self.refresh_ui.device_source_poll.started();
-                }
-                self.source_control_snapshot_task(key)
-            }
+            Some(key) => self.source_control_snapshot_task(key),
             None => {
-                self.refresh_ui.source_reload.forget();
+                self.refresh_ui.source_reload.read_started();
+                if !shown {
+                    // The other worktrees' reads are all there is to catch
+                    // up with what the device watches.
+                    self.refresh_ui.device_source_watch.read_started();
+                }
                 // A filter's search owed when the panel went away is not
                 // under way, so the panel must not say it is.
                 if let Some(source) = self.sidebar_model.source_control.as_mut() {
                     source.set_reloading(false);
                 }
-                Task::none()
+                // No read of it ends to owe its next poll.
+                if remote && shown {
+                    self.schedule_device_source_read()
+                } else {
+                    Task::none()
+                }
             }
         };
-        Task::batch([primary, secondary])
+        Task::batch([panes, primary, secondary])
     }
 
     /// The one next refresh wake.  This is deliberately a deadline instead of
@@ -1288,6 +1315,47 @@ impl Cagents {
             tasks.push(self.accounts_pane_shown_again());
         }
         Some(Task::batch(tasks))
+    }
+
+    /// Owes a read to what is on screen and went without one, because it was
+    /// out of view as its checkout changed or was being read already. Moving
+    /// the workspace projects nothing, so a diff that this brings into view
+    /// has its worktree's changes read here.
+    pub(super) fn catch_up_shown_changes(&mut self) -> Option<Task<Message>> {
+        let visible = |card| self.workspace.stays_visible(card);
+        let pane = self.refresh_ui.changed_panes.iter().any(|&card| {
+            visible(card)
+                && matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime))
+                    if !runtime.file_list_read_outstanding())
+        });
+        let source = self.refresh_ui.source_missed && self.source_control_on_screen();
+        let diffs: Vec<CardId> = (self.cards.iter())
+            .filter(|(card, runtime)| {
+                matches!(runtime, CardRuntime::Repository(runtime) if runtime.shows_diff())
+                    && visible(**card)
+            })
+            .map(|(&card, _)| card)
+            .collect();
+        if source {
+            self.refresh_ui.source_missed = false;
+            self.refresh_ui.source_reload.owe(Instant::now(), false);
+        }
+        if pane {
+            self.refresh_ui
+                .source_reload
+                .owe_others(Instant::now(), false);
+        }
+        let shown = std::mem::replace(&mut self.refresh_ui.shown_diffs, diffs);
+        (self.refresh_ui.shown_diffs.iter())
+            .any(|card| !shown.contains(card))
+            .then(|| {
+                let sources = self.sync_inspector_sources();
+                if crate::device::is_remote() {
+                    Task::batch([sources, self.schedule_device_source_read()])
+                } else {
+                    sources
+                }
+            })
     }
 
     /// Catches up pull request panes after computer sleep or device reconnect:
@@ -2019,6 +2087,29 @@ mod tests {
                 .is_some_and(|due| due >= finished + SOURCE_RELOAD_DELAY)
         );
         assert_ne!(app.refresh_subscription().units(), 0);
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        drop(app.update_refresh(Action::SourceReload(due)));
+        assert!(app.refresh_ui.source_cancel.is_some());
+        finish_read(&mut app, SourceControlRead::Unchanged { digest: None });
+
+        // Another worktree on screen is read without the panel's.
+        let other = ActiveWorktreeKey {
+            worktree_id: WorktreeId::new(),
+            canonical_path: "/repo/elsewhere".into(),
+            ..key.clone()
+        };
+        let mut model = SourceControlModel::loading(other.clone());
+        model.data_state = sidebar::SidebarDataState::Ready;
+        app.inspector_sources
+            .store_demoted(other.clone(), model, false);
+        assert!(!app.inspector_sources.entries[&other].dirty);
+        app.apply_git_changes([(other.project_id, change(other.worktree_id))]);
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        drop(app.update_refresh(Action::SourceReload(due)));
+        assert!(app.inspector_sources.entries[&other].cancel.is_some());
+        assert!(app.refresh_ui.source_cancel.is_none());
+        assert!(!app.refresh_ui.source_missed);
+        assert_eq!(app.refresh_ui.source_reload.due(), None);
     }
 
     #[test]
@@ -2028,14 +2119,22 @@ mod tests {
         assert_eq!(poll.delay(false), Duration::from_secs(15));
         for seconds in [3, 6, 12, 24, 30, 30] {
             poll.started();
-            poll.finished(false);
+            poll.finished(Some(false));
             assert_eq!(poll.delay(true), Duration::from_secs(seconds));
         }
         assert_eq!(poll.delay(false), Duration::from_secs(30));
         poll.started();
-        poll.finished(true);
+        poll.finished(Some(true));
         assert_eq!(poll.delay(true), Duration::from_secs(3));
         assert_eq!(poll.delay(false), Duration::from_secs(15));
+        // One failure is tried again as soon; the next ones wait longer.
+        for seconds in [3, 30, 30] {
+            poll.started();
+            poll.finished(None);
+            assert_eq!(poll.delay(true), Duration::from_secs(seconds));
+        }
+        poll.finished(Some(false));
+        assert_eq!(poll.delay(true), Duration::from_secs(3));
     }
 
     /// Whether this process is `test` in a window of a device, which only a
@@ -2177,6 +2276,15 @@ mod tests {
         assert!(app.refresh_ui.source_cancel.is_some());
         finish(&mut app);
 
+        // A read that failed is tried again without waiting for a change.
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        drop(app.update_refresh(Action::SourceReload(due)));
+        let request = app.refresh_ui.source_generation;
+        drop(app.source_control_loaded(key.clone(), request, Err("unreachable".into())));
+        assert!(app.refresh_ui.device_source_watch.reports());
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        assert!(due <= Instant::now() + Duration::from_secs(30));
+
         drop(app.set_pane_inspector_open(card, false));
         app.settle_pane_inspectors();
         drop(app.load_deferred_files());
@@ -2268,6 +2376,35 @@ mod tests {
         let after_reopen = app.refresh_ui.source_reload.due().unwrap();
         assert!(after_reopen >= start + Duration::from_secs(3));
         assert!(after_reopen <= Instant::now() + Duration::from_secs(3));
+
+        // A diff's worktree that the panel doesn't show is read along.
+        let other = ActiveWorktreeKey {
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: "/repo/elsewhere".into(),
+            ..key.clone()
+        };
+        let unread = SourceControlModel::loading(other.clone());
+        (app.inspector_sources).store_demoted(other.clone(), unread, false);
+        app.inspector_sources.entries.get_mut(&other).unwrap().dirty = false;
+        drop(app.update_refresh(Action::SourceReload(after_reopen)));
+        assert!(app.inspector_sources.entries[&other].cancel.is_some());
+
+        // A change found there restores the pace of an idle panel.
+        for _ in 0..4 {
+            finish_with(&mut app, newer);
+            let due = app.refresh_ui.source_reload.due().unwrap();
+            drop(app.update_refresh(Action::SourceReload(due)));
+        }
+        finish_with(&mut app, newer);
+        let idle = app.refresh_ui.source_reload.due().unwrap();
+        assert!(idle > Instant::now() + Duration::from_secs(10));
+        let request = app.inspector_sources.entries[&other].generation;
+        let read = SourceControlRead::Unchanged {
+            digest: Some(newer),
+        };
+        drop(app.secondary_source_control_loaded(other, request, Ok(read)));
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        assert!(due <= Instant::now() + Duration::from_secs(3));
     }
 
     /// A path written over and over that no read finds anything new in, such
