@@ -3479,6 +3479,47 @@ fn submit_answer(request: &chat::Request) -> Option<&chat::Choice> {
     primary_answer(request)
 }
 
+/// Whether `request` asks questions that its provider rejects with any blank
+/// answer (Claude's `AskUserQuestion` and Codex's `requestUserInput`). Other
+/// question forms, such as ACP elicitations, can have optional fields that are
+/// valid to leave blank.
+fn requires_all_answers(request: &chat::Request) -> bool {
+    request.kind == chat::RequestKind::Question
+        && !request.fields.is_empty()
+        && chat::QUESTION_WAITING.contains(&request.description.as_str())
+}
+
+/// Whether a question's current answers satisfy its provider's required fields
+/// so submitting will not immediately fail with an empty-answer error.
+fn question_submittable(request: &chat::Request, answers: &Answers) -> bool {
+    !requires_all_answers(request)
+        || request.fields.iter().all(|field| {
+            answers
+                .get(&(request.id.clone(), field.id.clone()))
+                .is_some_and(|value| {
+                    let sent = value.sent(field);
+                    !sent.is_empty() && sent.iter().all(|entry| !entry.trim().is_empty())
+                })
+        })
+}
+
+/// Why a question's submit button cannot be pressed before every required
+/// field has an answer.
+fn incomplete_answer_reason(request: &chat::Request) -> &'static str {
+    if request.fields.len() == 1 {
+        let field = &request.fields[0];
+        if field.choices.is_empty() {
+            "Type an answer first"
+        } else if !field_value::takes_typed(field) {
+            "Choose an answer first"
+        } else {
+            "Choose or type an answer first"
+        }
+    } else {
+        "Answer every question first"
+    }
+}
+
 /// The models `query` names, in the order the provider offered them.
 ///
 /// The match is a case-insensitive substring of the whole identifier,
@@ -4634,7 +4675,7 @@ fn field_view<'a>(
         // Claude uses the whole question as the field ID and the label as a
         // short heading. Name its answer box after the question.
         let claude_prompt =
-            request.description == chat::CLAUDE_QUESTION_WAITING && field.description == field.id;
+            chat::is_claude_question_waiting(&request.description) && field.description == field.id;
         let name = if field.label.is_empty() || claude_prompt {
             field.description.as_str()
         } else {
@@ -4663,18 +4704,22 @@ fn field_view<'a>(
                     value,
                 ))
             }))
-            // Enter submits an available question form; permissions and
-            // consent require an explicit choice.
-            .on_submit_maybe(submit_answer(request).filter(|_| available).map(|choice| {
-                let answer = action(Action::Answer(Box::new(AnswerSubmission {
-                    target,
-                    host: context.host.clone(),
-                    session: context.session,
-                    request: Arc::new(request.clone()),
-                    action: choice.id.clone(),
-                })));
-                move |_: String| answer.clone()
-            }))
+            // Enter submits an available question form once required answers
+            // are filled; permissions and consent require an explicit choice.
+            .on_submit_maybe(
+                submit_answer(request)
+                    .filter(|_| available && question_submittable(request, answers))
+                    .map(|choice| {
+                        let answer = action(Action::Answer(Box::new(AnswerSubmission {
+                            target,
+                            host: context.host.clone(),
+                            session: context.session,
+                            request: Arc::new(request.clone()),
+                            action: choice.id.clone(),
+                        })));
+                        move |_: String| answer.clone()
+                    }),
+            )
             .into(),
         );
     }
