@@ -44,6 +44,8 @@ use parse::{
     untracked_line_count,
 };
 mod remedy;
+#[cfg(any(feature = "ui", feature = "host"))]
+pub use remedy::force_push_command;
 pub use remedy::git_remedy;
 mod service;
 pub use service::GitQuery;

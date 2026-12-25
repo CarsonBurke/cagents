@@ -3195,7 +3195,7 @@ fn trim_presentation(state: &mut Snapshot, excess: usize) -> bool {
             let end = message.text.floor_char_boundary(QUEUED_BYTES);
             let before = message.text.len();
             message.text.truncate(end);
-            message.text.push_str("\n[Queue preview truncated]");
+            message.text.push_str(crate::chat::QueuedMessage::CUT);
             dropped += before.saturating_sub(message.text.len());
             message.editable = false;
         }

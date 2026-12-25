@@ -657,8 +657,8 @@ reconciled on refresh. The cache retains up to 32 recent reviews within a
 - **Alt+V** marks the open file viewed and goes to the next one that isn't; **Alt+Down** and
   **Alt+Up** step through files. **Alt+J** and **Alt+K** go to the next and
   previous change, and past a file's last or first change to the file after or
-  before it. If you are writing a comment on the file, they stay there until you
-  send or cancel it.
+  before it. A comment you are still writing stays with its file, and **Go to it**
+  beneath the files leads back.
 - The file toolbar switches between tree and flat lists, hides viewed files,
   and jumps to the next unviewed file. Navigation reveals collapsed ancestors
   and skips hidden viewed files. Each file shows its comment and unresolved

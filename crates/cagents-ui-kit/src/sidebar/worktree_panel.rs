@@ -4135,8 +4135,9 @@ fn pull_choice<'a>(
     if source.operation.is_some() {
         return None;
     }
-    let caption =
-        |text: String| design::caption(text).wrapping(cosmic::iced::widget::text::Wrapping::Word);
+    let caption = |text: String| {
+        design::caption(text).wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+    };
     let Some(target) = source.upstream.as_ref() else {
         // It was being published, to a name the remote already has.
         return refused.then(|| {
@@ -4154,31 +4155,49 @@ fn pull_choice<'a>(
             }
             _ => 0,
         };
-        return refused.then(|| {
-            let advice = if new > 0 {
-                // Still counted once cherry-picked, as copies of them.
-                format!(
-                    "It also has {} from elsewhere. In a terminal, cherry-pick {} onto {} unless you have already, then run “git push --force-with-lease”.",
-                    digest::commits(new),
-                    if new == 1 { "it" } else { "them" },
-                    branch.as_str()
-                )
-            } else {
-                // The lease alone is no protection once a fetch has read
-                // what someone else pushed. Nor do these tell whose commits
-                // they were: a pull that was reset away counts too.
-                format!(
-                    "In a terminal, “git push --force-with-lease --force-if-includes” deletes {} there too, whoever made {}.",
-                    digest::commits(source.upstream_replaced),
-                    if source.upstream_replaced == 1 { "it" } else { "them" },
-                )
+        if !refused {
+            return None;
+        }
+        let command = source
+            .upstream_oid
+            .as_ref()
+            .and_then(|seen| force_push_command(branch, target, seen).ok());
+        let advice = if new > 0 {
+            // Still counted once cherry-picked, as copies of them.
+            let replace = match command {
+                Some(command) => format!("run “{command}”"),
+                None => format!("replace {destination} with {}", branch.as_str()),
             };
+            format!(
+                "It also has {} from elsewhere. In a terminal, cherry-pick {} onto {} unless you have already, then {replace}.",
+                digest::commits(new),
+                if new == 1 { "it" } else { "them" },
+                branch.as_str()
+            )
+        } else {
+            // It doesn't tell whose commits they were: a pull that was reset
+            // away counts too.
+            let replacing = match command {
+                Some(command) => format!("In a terminal, “{command}”"),
+                None => format!("Replacing {destination} in a terminal"),
+            };
+            format!(
+                "{replacing} deletes {} there too, whoever made {}.",
+                digest::commits(source.upstream_replaced),
+                if source.upstream_replaced == 1 {
+                    "it"
+                } else {
+                    "them"
+                },
+            )
+        };
+        return Some(
             caption(format!(
                 "{} dropped commits that {destination} still has, as amending, rebasing or resetting does, and pulling would bring them back. {advice}",
                 branch.as_str()
             ))
-            .into()
-        });
+            .into(),
+        );
     }
     let standing = match source.tracking {
         _ if refused => None,

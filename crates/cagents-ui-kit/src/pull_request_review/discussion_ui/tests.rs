@@ -1507,6 +1507,86 @@ fn a_comment_being_sent_does_not_hold_the_reader() {
     );
 }
 
+/// A comment whose place moved shows above every file until it is put on the
+/// latest changes, and then only on its own, which opens.
+#[test]
+fn putting_a_moved_comment_on_the_latest_changes_goes_to_it() {
+    let push = |state: &mut State, head: &str, names: &[&str]| {
+        let entries = names.iter().map(|name| entry(name, ChangeKind::Modified));
+        let mut next = loaded(entries.collect(), vec![]);
+        next.context.head_oid = head.repeat(40);
+        next.pull_request.head_ref_oid = head.repeat(40);
+        next.range.head = Oid::parse(head.repeat(40)).unwrap();
+        state.adopt(&next);
+        state.selected = Some(RepoPath::parse("other.rs").unwrap());
+        drop(state.take_effects());
+    };
+    let went_to = |state: &mut State| match &state.take_effects()[..] {
+        [Effect::OpenFile { path, .. }, reveal] => {
+            assert_eq!(path.display(), "file.rs");
+            reveal.clone()
+        }
+        effects => panic!("its file opens and then shows it: {effects:?}"),
+    };
+    let both = ["file.rs", "other.rs"];
+
+    let mut state = ready();
+    drop(state.update_discussion(Action::BeginFile("file.rs".into())));
+    write_draft(&mut state, "Rename this");
+    push(&mut state, "d", &both);
+    drop(state.update_discussion(Action::Reanchor));
+    assert_eq!(went_to(&mut state), Effect::RevealFileDiscussion);
+    assert_eq!(state.selected.as_ref().unwrap().display(), "file.rs");
+
+    // Its file can be gone. The comment then stays where it can be read.
+    push(&mut state, "e", &["other.rs"]);
+    drop(state.update_discussion(Action::Reanchor));
+    assert!(state.take_effects().is_empty());
+    assert!(state.composer_stale(state.discussion.composer.as_ref().unwrap()));
+    assert!(state.notice.as_ref().unwrap().contains("file.rs"));
+
+    let mut state = ready();
+    drop(state.update_discussion(Action::Begin(anchor())));
+    write_draft(&mut state, "Rename this");
+    push(&mut state, "d", &both);
+    drop(state.update_discussion(Action::Reanchored {
+        generation: state.generation,
+        composer_revision: state.discussion.composer_revision,
+        context: state.context.clone().unwrap(),
+        result: Ok(anchor()),
+    }));
+    assert_eq!(went_to(&mut state), reveals_line_7());
+
+    // Its lines can be found in a file the pull request changes no more, and
+    // that can come out while they are looked for.
+    push(&mut state, "e", &["other.rs"]);
+    let answer = Action::Reanchored {
+        generation: state.generation,
+        composer_revision: state.discussion.composer_revision,
+        context: state.context.clone().unwrap(),
+        result: Ok(anchor()),
+    };
+    for action in [answer, Action::Reanchor] {
+        state.notice = None;
+        drop(state.update_discussion(action));
+        assert!(state.take_effects().is_empty());
+        assert!(state.composer_stale(state.discussion.composer.as_ref().unwrap()));
+        assert!(state.notice.as_ref().unwrap().contains("file.rs"));
+    }
+    assert_eq!(state.left_draft(), None, "every file shows it");
+    state.selected = None;
+    assert_eq!(state.left_draft(), Some("file.rs"));
+    drop(state.update_discussion(Action::ShowComposer));
+    assert_eq!(state.selected.as_ref().unwrap().display(), "other.rs");
+}
+
+fn reveals_line_7() -> Effect {
+    Effect::RevealLineDiscussion {
+        side: crate::github::ReviewDiffSide::Right,
+        line: 7,
+    }
+}
+
 #[test]
 fn a_cancelled_comment_can_be_taken_up_again() {
     let mut state = ready();
@@ -1640,7 +1720,7 @@ fn a_cancelled_reply_to_a_thread_that_is_gone_comes_back_on_its_line() {
             } else {
                 assert_eq!(destination, open.0);
             }
-            assert_eq!(state.take_effects(), [Effect::RevealLineDiscussion(7)]);
+            assert_eq!(state.take_effects(), [reveals_line_7()]);
         }
     }
 }
