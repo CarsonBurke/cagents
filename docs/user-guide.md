@@ -2085,9 +2085,10 @@ happens once for each time the computer starts, so not again after an update.
 
 The same happens on Linux after a logout that ended your programs while the
 computer stayed on, as systemd does soon after you log out unless lingering is
-on. Claude and Codex chats and agents that this ended are resumed once, when
-cagents' background service next starts. One whose end isn't proved is left for
-you, and so is one paired with its provider's terminal.
+on. Claude and Codex chats and agents are resumed once, when cagents' background
+service next starts, including ones that had already stopped before the logout.
+One whose end isn't proved is left for you, and so is one paired with its
+provider's terminal.
 
 One that cannot resume gets a **Did not resume by itself**
 notification naming the `cagents resume` command for it, and the ones it leaves
