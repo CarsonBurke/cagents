@@ -662,7 +662,7 @@ pub(super) mod tests {
     }
 
     /// Nothing this window saves or says has the secret.
-    pub(in crate::app::chat_ui) fn assert_secret_is_nowhere(app: &Cagents) {
+    pub(in crate::app::chat_ui) fn assert_secret_is_nowhere(app: &mut Cagents) {
         let saved = app.persistent_workspace();
         assert!(!format!("{saved:?}").contains(SECRET));
         assert!(!format!("{:?}", app.chat_ui.unsent_answers).contains(SECRET));
@@ -725,7 +725,7 @@ pub(super) mod tests {
             app.durable.kept_chat_drafts[&origin].text.trim_end(),
             "It has the trace\nThen tidy up"
         );
-        assert_secret_is_nowhere(&app);
+        assert_secret_is_nowhere(&mut app);
     }
 
     /// Switched back instead, the chat still has them as answers, once.
@@ -809,7 +809,7 @@ pub(super) mod tests {
             app.window_close_transient_blocker(),
             Some("Submit or clear the secret answer you started first. Secrets aren't saved.")
         );
-        assert_secret_is_nowhere(&app);
+        assert_secret_is_nowhere(&mut app);
         drop(app.update(Message::CancelTransientWorkClose));
 
         type_token(&mut app, card, "");
@@ -829,7 +829,7 @@ pub(super) mod tests {
                 "Switch the chat back from its terminal, then submit or clear the secret answer you started. Secrets aren't saved."
             )
         );
-        assert_secret_is_nowhere(&app);
+        assert_secret_is_nowhere(&mut app);
 
         let handle = app.chat_ui.parked[&card].handle().unwrap().clone();
         let mut snapshot = (*handle.snapshot()).clone();
@@ -925,7 +925,7 @@ pub(super) mod tests {
         assert!(runtime.answers.is_empty());
         assert_eq!(chat_composer_note_for_test(&app, copy), Some(QUESTION_GONE));
         assert!(app.unsent_text().answers.is_empty());
-        assert_secret_is_nowhere(&app);
+        assert_secret_is_nowhere(&mut app);
 
         let image =
             clipboard_image::Image::try_from((b"image".to_vec(), "image/png".to_owned())).unwrap();
@@ -1071,7 +1071,7 @@ pub(super) mod tests {
         assert_eq!(kept.text.trim_end(), "It has the trace\nThen tidy up");
         assert!(!kept.sending);
         assert!(app.chat_ui.unsent_answers.is_empty());
-        assert_secret_is_nowhere(&app);
+        assert_secret_is_nowhere(&mut app);
     }
 
     /// The question can go while nobody sees the chat, which holds only what
@@ -1138,7 +1138,7 @@ pub(super) mod tests {
                 assert!(answer(&app, card, field).is_empty(), "{field}, {hidden}");
             }
             assert_eq!(app.unsent_text().answers.len(), 2);
-            assert_secret_is_nowhere(&app);
+            assert_secret_is_nowhere(&mut app);
 
             let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
             snapshot.generation += 1;
@@ -1270,7 +1270,7 @@ pub(super) mod tests {
         assert!(answer(&app, card, "token").is_empty());
         assert_eq!(answer(&app, card, "report"), ["second"]);
         assert_eq!(answer(&app, card, "why"), ["It has the trace"]);
-        assert_secret_is_nowhere(&app);
+        assert_secret_is_nowhere(&mut app);
 
         for (offered, picked) in [
             (["second", "third"], vec!["second"]),
@@ -1372,7 +1372,7 @@ pub(super) mod tests {
             chat_composer_note_for_test(&app, card),
             Some(ANSWER_NOT_SENT)
         );
-        assert_secret_is_nowhere(&app);
+        assert_secret_is_nowhere(&mut app);
 
         end_question(&mut app, card);
         assert_eq!(

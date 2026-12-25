@@ -931,7 +931,7 @@ fn a_peers_switch_to_the_terminal_keeps_the_answer_begun_here() {
         "It has the trace"
     );
     assert!(peer.app.chat_ui.unsent_answers.is_empty());
-    assert_secret_is_nowhere(&peer.app);
+    assert_secret_is_nowhere(&mut peer.app);
 
     // Once it is a chat again they are in its message box.
     let mut back = open.clone();

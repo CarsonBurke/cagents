@@ -549,7 +549,7 @@ mod tests {
             app.status.as_ref().unwrap().message,
             "Copied draft without an image, notes.txt. Attach them again in the other chat."
         );
-        assert_secret_is_nowhere(&app);
+        assert_secret_is_nowhere(&mut app);
     }
 
     /// A choice and a secret keep the pane when another window closes it, and
@@ -575,7 +575,7 @@ mod tests {
         let text = visible_text(&app, target.card).join("\n");
         assert!(text.contains("Your chat is kept here."), "{text}");
         assert!(!text.contains("unsent draft are kept"), "{text}");
-        assert_secret_is_nowhere(&app);
+        assert_secret_is_nowhere(&mut app);
     }
 
     #[test]
