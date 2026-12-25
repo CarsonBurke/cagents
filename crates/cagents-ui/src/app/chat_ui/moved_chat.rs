@@ -5,12 +5,17 @@
 //! start it a second time. The pane then takes the chat that runs.
 
 use super::*;
+use crate::chat::client::StillClosing;
+
+const STILL_CLOSING: &str = "This chat is still closing. Try again in a moment.";
 
 /// What a refused start looks for.
 pub(super) struct MovedChat {
     source: chat::Session,
     /// The chats other panes of this window show.
     shown: BTreeSet<TerminalId>,
+    /// The chats this window is still closing.
+    closing: BTreeSet<TerminalId>,
 }
 
 impl Cagents {
@@ -31,17 +36,36 @@ impl Cagents {
             .iter()
             .flat_map(|view| &view.panes)
             .map(|pane| (pane.id, &pane.kind));
+        let mut shown = BTreeSet::new();
+        let mut closing = self.chats_still_closing().collect::<BTreeSet<_>>();
+        for (other, kind) in saved.chain(shared) {
+            let CardKind::Chat(session) = kind else {
+                continue;
+            };
+            if other == card || closing.contains(&session.id) {
+                continue;
+            }
+            // The shared view can list a pane for a while after it closed.
+            if !self.closed_here(other) {
+                shown.insert(session.id);
+            } else if self.gives_up_chat_of(other) {
+                closing.insert(session.id);
+            }
+        }
         Some(MovedChat {
             source: source.clone(),
-            shown: saved
-                .chain(shared)
-                .filter(|(other, _)| *other != card)
-                .filter_map(|(_, kind)| match kind {
-                    CardKind::Chat(session) => Some(session.id),
-                    _ => None,
-                })
-                .collect(),
+            shown,
+            closing,
         })
+    }
+
+    /// Whether what the closed pane `card` leaves running isn't settled yet.
+    fn gives_up_chat_of(&self, card: CardId) -> bool {
+        self.chat_ui
+            .abandoned
+            .keys()
+            .chain(&self.chat_ui.retiring)
+            .any(|target| target.card == card)
     }
 
     /// The account of the chat that `ready` attached, where it ran before the
@@ -65,12 +89,14 @@ impl Cagents {
     /// waited comes back to the composer, also the app's own message to go on
     /// with stopped work, which it offers only once. The pane says so, and
     /// also where it went when that isn't the account of `asked`. `kept_send`
-    /// says whether a message that was being sent already stayed there.
+    /// says whether a message that was being sent already stayed there, and
+    /// `moved` whether the chat runs on another account than the pane's.
     pub(super) fn keep_waiting_from_moved_chat(
         &mut self,
         target: Target,
         asked: &chat::Session,
         kept_send: bool,
+        moved: bool,
     ) {
         if self.chat_card_runtime_mut(target).is_none() {
             return;
@@ -94,6 +120,22 @@ impl Cagents {
         let running = runtime.session.launch.clone();
         if returned {
             self.persist();
+        }
+        if !moved {
+            if doubtful {
+                self.say_in_chat(
+                    target.card,
+                    "This chat was already running. Some of what’s in the message box may have \
+                     been sent before. Check the chat before you send it.",
+                );
+            } else if (returned || kept_send)
+                && let Some(runtime) = self.chat_runtime_mut(target)
+            {
+                runtime.note_attempt(
+                    "Your message wasn’t sent. This chat was already running.".to_owned(),
+                );
+            }
+            return;
         }
         if !doubtful && (returned || kept_send) {
             self.note_cancelled_account_send(target);
@@ -149,7 +191,17 @@ impl MovedChat {
         let Ok(endpoint) = endpoint else {
             return Err(refused);
         };
-        ClientHandle::attach_where_it_runs(endpoint, &self.source, &self.shown, wake).ok_or(refused)
+        match ClientHandle::attach_where_it_runs(
+            endpoint,
+            &self.source,
+            &self.shown,
+            &self.closing,
+            wake,
+        ) {
+            Some(Ok(handle)) => Ok(handle),
+            Some(Err(StillClosing)) => Err(chat::StartFailure::retry(STILL_CLOSING)),
+            None => Err(refused),
+        }
     }
 }
 
@@ -187,8 +239,17 @@ mod tests {
 
     /// A saved chat with something typed.
     fn saved(directory: &std::path::Path) -> (Cagents, CardId, Target, chat::Session) {
+        saved_as(directory, |_| {})
+    }
+
+    fn saved_as(
+        directory: &std::path::Path,
+        change: impl FnOnce(&mut chat::Session),
+    ) -> (Cagents, CardId, Target, chat::Session) {
         let (mut app, card, target) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
-        let source = chat_runtime(&app, card).session.clone();
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        change(&mut runtime.session);
+        let source = runtime.session.clone();
         app.install_chat_session(card, source.clone());
         app.chat_runtime_mut(target)
             .unwrap()
@@ -202,7 +263,14 @@ mod tests {
     /// A saved chat whose person sent something, which is resuming it, with
     /// another message queued behind that.
     fn resuming(directory: &std::path::Path) -> (Cagents, CardId, chat::Session) {
-        let (mut app, card, target, source) = saved(directory);
+        resuming_as(directory, |_| {})
+    }
+
+    fn resuming_as(
+        directory: &std::path::Path,
+        change: impl FnOnce(&mut chat::Session),
+    ) -> (Cagents, CardId, chat::Session) {
+        let (mut app, card, target, source) = saved_as(directory, change);
         app.chat_runtime_mut(target)
             .unwrap()
             .hold_followup("And then this".into());
@@ -356,6 +424,52 @@ mod tests {
         assert!(note.starts_with("Your message wasn’t sent."), "{note}");
     }
 
+    /// The history of a chat that changed accounts is listed on both. The pane
+    /// opened from the account it runs on now shows the chat that runs, with
+    /// that chat's own launch options, and doesn't say it moved.
+    #[test]
+    fn a_resume_on_the_account_the_chat_runs_on_takes_it_over() {
+        use crate::model::{HeldFor, UpdateHeldPrompt};
+        for doubtful in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut proof = None;
+            let (mut app, card, source) = resuming_as(directory.path(), |session| {
+                proof = session.proof.take();
+                let environment = &mut session.launch.recipe.environment;
+                environment.insert("HOME".into(), "/home/fixture".into());
+                environment.insert("CLAUDE_CONFIG_DIR".into(), "/other-account".into());
+            });
+            if doubtful {
+                app.chat_ui.held_for_update.insert(
+                    card,
+                    vec![UpdateHeldPrompt {
+                        text: "Saved by an earlier window".into(),
+                        held_for: HeldFor::Check,
+                        ..Default::default()
+                    }],
+                );
+            }
+            let mut running = source.account_successor();
+            running
+                .launch
+                .recipe
+                .arguments
+                .extend(["--model".into(), "opus".into()]);
+            running.proof = proof;
+            assert!(!chat::is_account_recovery(&source, &running));
+            take_over(&mut app, card, &running);
+
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.session.id, running.id);
+            assert!(runtime.commands.is_idle(), "it was sent by itself");
+            assert!(runtime.composer.text().contains("And then this"));
+            let note = runtime.composer_note().unwrap_or_default();
+            assert!(note.contains("already running"), "{note}");
+            assert!(!note.contains("moved"), "{note}");
+            assert_eq!(note.contains("may have been sent"), doubtful, "{note}");
+        }
+    }
+
     /// Choosing an account can find the chat on yet another. The pane shows it
     /// there and says so, and what waited to go isn't sent there either.
     #[test]
@@ -503,6 +617,34 @@ mod tests {
         let shown = app.moved_chat(card, &source).unwrap().shown;
         assert!(shown.contains(&chat_runtime(&app, other).session.id));
         assert!(!shown.contains(&source.id));
+
+        // It closed here, and only the shared view lists it still.
+        let id = chat_runtime(&app, other).session.id;
+        let pane =
+            crate::workspace_model::views::Pane::from_card(app.card_state(other).unwrap(), None)
+                .unwrap();
+        let mut view = crate::workspace_model::views::View::empty(
+            crate::workspace_model::views::Scope::Worktree {
+                repository: "/repo/.git".into(),
+                path: "/repo".into(),
+            },
+        );
+        view.panes.push(pane);
+        app.workspace_model.views.push(view);
+        app.card_state_mut(other).unwrap().existence = crate::model::Existence::Closed {
+            tombstone: crate::model::Tombstone {
+                operation_id: None,
+                closed_at_unix_ms: 1,
+                reason: None,
+            },
+        };
+        let left = app.moved_chat(card, &source).unwrap();
+        assert!(!left.shown.contains(&id) && !left.closing.contains(&id));
+        // What its pane started or attached isn't settled.
+        let target = app.chat_ui.next_target(other);
+        app.chat_ui.retiring.insert(target);
+        let ending = app.moved_chat(card, &source).unwrap();
+        assert!(!ending.shown.contains(&id) && ending.closing.contains(&id));
 
         let mut unnamed = source;
         unnamed.launch.session_id = None;

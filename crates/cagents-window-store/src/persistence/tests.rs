@@ -5732,6 +5732,46 @@ fn raw_retained_upgrade_rebind_cannot_replace_authenticated_actor_evidence() {
     }
 }
 
+/// A pane placed to resume a history takes the chat that already runs it on
+/// the same account, with that chat's own launch options.
+#[test]
+fn a_pane_that_never_ran_takes_the_chat_running_on_its_account() {
+    let directory = tempdir().unwrap();
+    let store = StateStore::open(directory.path().join("chat.sqlite3"), boot("chat-boot")).unwrap();
+    let (mut workspace, mut source) = agent_workspace(crate::agent::Provider::Codex);
+    let proof = source.terminal.take().unwrap().continuity.live_proof();
+    let environment = &mut source.launch.recipe.environment;
+    environment.insert("HOME".into(), "/home/fixture".into());
+    environment.insert("CODEX_HOME".into(), "/accounts/selected".into());
+    let card = workspace.cards[0].id;
+    workspace.cards[0].kind = CardKind::Chat(source.clone());
+    SaveLane::default().save(&store, &workspace).unwrap();
+    let mut running = source.clone();
+    running.id = TerminalId::new();
+    running.proof = proof;
+    running
+        .launch
+        .recipe
+        .arguments
+        .extend(["--model".into(), "chosen".into()]);
+    let mut elsewhere = running.clone();
+    elsewhere
+        .launch
+        .recipe
+        .environment
+        .insert("CODEX_HOME".into(), "/accounts/another".into());
+    assert!(
+        store
+            .rebind_chat_account(card, &source, &elsewhere)
+            .is_err()
+    );
+    store.rebind_chat_account(card, &source, &running).unwrap();
+    assert_eq!(
+        store.load_card(card, None).unwrap().unwrap().kind,
+        CardKind::Chat(running)
+    );
+}
+
 #[test]
 fn account_recovery_rebinds_only_the_exact_saved_conversation() {
     let directory = tempdir().unwrap();

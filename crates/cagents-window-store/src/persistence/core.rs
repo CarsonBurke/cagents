@@ -1888,13 +1888,15 @@ impl StateStore {
     /// A provider-confirmed account recovery retains the external conversation
     /// and changes only its account and runtime identity. Compare the complete
     /// source descriptor so a stale recovery cannot overwrite newer ownership.
+    /// A pane that never ran may also take the chat that already runs its
+    /// conversation on its own account (`goes_on_as`).
     pub fn rebind_chat_account(
         &self,
         card_id: CardId,
         source: &crate::chat::Session,
         replacement: &crate::chat::Session,
     ) -> Result<()> {
-        if !crate::chat::is_account_recovery(source, replacement)
+        if !crate::chat::goes_on_as(source, replacement)
             || !replacement
                 .proof
                 .as_ref()

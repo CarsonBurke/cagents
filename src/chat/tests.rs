@@ -1058,6 +1058,62 @@ fn moving_between_an_unset_and_a_linked_home_is_an_account_recovery() {
     assert!(!is_account_recovery(&source, &moved(&source, &system)));
 }
 
+/// A history found on an account resumes with that account's defaults. The
+/// chat that runs the conversation there may have been started with others,
+/// and is still the one a pane that never ran it shows.
+#[test]
+#[cfg(any(feature = "host", feature = "ui"))]
+fn a_found_history_goes_on_as_the_chat_that_runs_on_its_account() {
+    for provider in Provider::ALL {
+        let mut found = fresh_draft_session(
+            provider,
+            crate::model::TerminalId::new(),
+            "/work".into(),
+            &crate::account::Account::system(provider),
+        )
+        .unwrap();
+        found.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        // None of what the test itself was started with.
+        found.launch.recipe.environment =
+            std::collections::BTreeMap::from([("HOME".into(), "/home/a".into())]);
+        let mut running = found.account_successor();
+        running
+            .launch
+            .recipe
+            .arguments
+            .extend(["--model".into(), "chosen".into()]);
+        crate::account::routing::Hold::Pinned.record(&mut running.launch.recipe);
+        assert!(!is_account_recovery(&found, &running), "{provider:?}");
+        assert!(goes_on_as(&found, &running), "{provider:?}");
+
+        assert!(!goes_on_as(&found, &found), "{provider:?}: the same chat");
+        let mut other = running.clone();
+        other.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        assert!(!goes_on_as(&found, &other), "{provider:?}: conversation");
+        let mut other = running.clone();
+        other.launch.recipe.working_directory = "/elsewhere".into();
+        assert!(!goes_on_as(&found, &other), "{provider:?}: folder");
+        // Another account's home, with options an account change keeps.
+        let mut other = running.clone();
+        let environment = &mut other.launch.recipe.environment;
+        environment.insert("HOME".into(), "/home/b".into());
+        if let Some(name) = crate::account::home_variable(provider) {
+            environment.insert(name.into(), "/home/b/account".into());
+        }
+        if provider != Provider::Antigravity {
+            assert!(!goes_on_as(&found, &other), "{provider:?}: account");
+        }
+        // A chat this pane ran is only replaced by a change of account.
+        let mut ran = found.clone();
+        ran.proof = Some(crate::model::HostSessionProof {
+            host_session_id: "host".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "owner".into(),
+        });
+        assert!(!goes_on_as(&ran, &running), "{provider:?}: ran");
+    }
+}
+
 #[test]
 #[cfg(any(feature = "host", feature = "ui"))]
 fn antigravity_recovery_changes_only_the_selected_home() {

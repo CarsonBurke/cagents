@@ -1450,7 +1450,7 @@ impl Cagents {
     /// A fenced pane has a close of its own, and so does a chat whose
     /// started conversation is stopping, or that the daemon refused to stop.
     /// A chat a save only left out was not closed.
-    pub(super) fn closed_here(&self, id: CardId) -> bool {
+    pub(in crate::app) fn closed_here(&self, id: CardId) -> bool {
         self.card_state(id).is_some_and(|card| {
             !cagents_window_store::chat_may_return(card)
                 && matches!(&card.existence, Existence::Closed { tombstone }
