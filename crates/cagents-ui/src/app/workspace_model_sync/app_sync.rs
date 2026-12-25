@@ -1306,10 +1306,7 @@ impl Cagents {
             }
             ModelUpdate::ChannelCreationRefused { channel, error } => {
                 self.reject_move_back_channel(channel, error.clone());
-                match self.take_refused_strip_move(channel, None) {
-                    Some(panes) => self.return_strip_panes(panes, error),
-                    None => Task::none(),
-                }
+                self.refuse_strip_move_channel(channel, error)
             }
             ModelUpdate::StripChannelAnswered { request, channel } => {
                 self.note_strip_channel_answer(request, channel);
@@ -1408,10 +1405,18 @@ impl Cagents {
                         return projected;
                     }
                     let Some(card) = closed else {
-                        self.status = Some(TransientNotice::warning(
-                            Raised::Background,
-                            super::shared_views::PANE_CHANGE_NOT_SAVED,
-                        ));
+                        // A refused chat stays, and says so in its pane.
+                        let added = inserted
+                            .filter(|(_, card)| !self.is_chat_card(*card))
+                            .and_then(|(_, card)| self.notice_pane_name(card));
+                        let message = added.map_or_else(
+                            || super::shared_views::PANE_CHANGE_NOT_SAVED.to_owned(),
+                            |pane| {
+                                let channel = self.seed_scope_name(&scope);
+                                format!("{pane} couldn't be added to “{channel}”. Try it again.")
+                            },
+                        );
+                        self.status = Some(TransientNotice::warning(Raised::Background, message));
                         return self.reconcile_shared_views();
                     };
                     let projected = self.reconcile_shared_views();

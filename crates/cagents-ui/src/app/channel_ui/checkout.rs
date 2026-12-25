@@ -2801,6 +2801,17 @@ mod tests {
             );
         }
 
+        /// Leaves the checkout without a channel, so + makes one.
+        fn remove_channel(&mut self) {
+            let app = &mut self.fixture.app;
+            let durable = Arc::make_mut(&mut app.durable);
+            durable.channels.clear();
+            durable.cards.retain(|card| card.id != self.own);
+            app.workspace_model.channels.clear();
+            app.workspace_model.views.clear();
+            app.refresh_sidebar_channels();
+        }
+
         fn open_terminal(&mut self) -> CardId {
             let app = &mut self.fixture.app;
             drop(app.update(Message::NewTerminal));
@@ -2934,13 +2945,8 @@ mod tests {
     fn a_refused_new_channel_puts_the_strips_panes_back() {
         use crate::app::workspace_model_sync::ModelUpdate;
         let mut on_strip = OnStrip::new();
+        on_strip.remove_channel();
         let app = &mut on_strip.fixture.app;
-        let durable = Arc::make_mut(&mut app.durable);
-        durable.channels.clear();
-        durable.cards.retain(|card| card.id != on_strip.own);
-        app.workspace_model.channels.clear();
-        app.workspace_model.views.clear();
-        app.refresh_sidebar_channels();
         drop(app.update(Message::NewTerminal));
         let made = app.durable.active_channel.expect("a channel is made");
         assert_ne!(made, on_strip.channel);
@@ -3078,6 +3084,38 @@ mod tests {
         on_strip.assert_moved("a chat being written");
     }
 
+    /// Panes that stay in a channel the daemon refused are only in this
+    /// window, which says so, and the new terminal doesn't wait for good.
+    #[test]
+    fn a_refused_channel_whose_panes_stay_says_why() {
+        use crate::app::workspace_model_sync::ModelUpdate;
+        let mut on_strip = OnStrip::new();
+        on_strip.remove_channel();
+        let new = on_strip.open_terminal();
+        let app = &mut on_strip.fixture.app;
+        on_strip.channel = app.durable.active_channel.expect("a channel is made");
+        app.window_exit.update_prepared = true;
+        app.status = None;
+
+        drop(
+            app.apply_workspace_model_update(ModelUpdate::ChannelCreationRefused {
+                channel: on_strip.channel,
+                error: "the project was closed".into(),
+            }),
+        );
+
+        on_strip.assert_moved("the channel is refused");
+        let app = &on_strip.fixture.app;
+        assert!(app.shared_views.refused_creations.contains_key(&new));
+        let notice = app.status.as_ref().expect("it says why");
+        assert!(
+            notice.message.contains("only in this window"),
+            "{}",
+            notice.message
+        );
+        assert_eq!(notice.details.as_deref(), Some("the project was closed"));
+    }
+
     /// The pane the person is in stays in front as it goes back.
     #[test]
     fn a_pane_in_use_goes_back_in_front() {
@@ -3112,7 +3150,18 @@ mod tests {
             on_strip.close(pane);
         }
         on_strip.refuse(new);
-        on_strip.assert_moved("all closed");
+        // The save that ends a refusal drops closed panes from the channel.
+        assert_eq!(
+            on_strip.fixture.cards(on_strip.channel),
+            [on_strip.own, new]
+        );
+        let app = &on_strip.fixture.app;
+        assert_eq!(app.durable.active_channel, Some(on_strip.channel));
+        assert!(
+            app.status
+                .as_ref()
+                .is_none_or(|notice| !notice.message.contains("back where they were"))
+        );
     }
 
     /// An editor the daemon refuses has only the window to say so, also when
@@ -3136,14 +3185,11 @@ mod tests {
         on_strip.refuse(editor);
 
         on_strip.assert_moved("not held");
-        assert_eq!(
-            on_strip
-                .fixture
-                .app
-                .status
-                .as_ref()
-                .map(|notice| &*notice.message),
-            Some(crate::app::shared_views::PANE_CHANGE_NOT_SAVED)
+        let notice = on_strip.fixture.app.status.as_ref().expect("it is told of");
+        assert!(
+            notice.message.contains("couldn't be added to"),
+            "{}",
+            notice.message
         );
     }
 

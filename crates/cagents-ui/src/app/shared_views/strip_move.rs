@@ -188,6 +188,49 @@ impl Cagents {
         Some(StripReturn { moved, front })
     }
 
+    /// Ends the last move because the daemon refused to make its `channel`. The
+    /// panes go back, or stay there in this window alone, and the window says
+    /// which, with the reason. Nothing happens if none moved there.
+    pub(in crate::app) fn refuse_strip_move_channel(
+        &mut self,
+        channel: ChannelId,
+        error: String,
+    ) -> Task<Message> {
+        let Some(opened) = self
+            .channel_ui
+            .strip_move
+            .as_ref()
+            .filter(|moved| moved.channel == channel)
+            .map(|moved| moved.opened)
+        else {
+            return Task::none();
+        };
+        if let Some(panes) = self.take_refused_strip_move(channel, None) {
+            return self.return_strip_panes(panes, error);
+        }
+        let scope = Scope::Channel(channel);
+        self.refuse_unsent_pane(&scope, opened, &error);
+        let name = self.seed_scope_name(&scope);
+        self.status = Some(
+            TransientNotice::warning(
+                Raised::Asked,
+                format!("“{name}” couldn't be shared, so its panes are only in this window"),
+            )
+            .with_workspace_error(error),
+        );
+        Task::none()
+    }
+
+    /// Has the new terminal of a refused move say why it didn't open, if it
+    /// still waited to be asked for.
+    fn refuse_unsent_pane(&mut self, scope: &Scope, opened: Option<CardId>, error: &str) {
+        if let Some(card) = opened.filter(|&card| {
+            self.unsent_creation(card) && !self.shared_views.refused_creations.contains_key(&card)
+        }) {
+            self.refuse_terminal_creation(scope, card, error);
+        }
+    }
+
     /// Puts the panes of a refused move back in their strip, and the window
     /// with them if it still shows the channel, saying why. The refused pane
     /// stays in the channel, where it can be retried or closed: the strip
@@ -207,11 +250,7 @@ impl Cagents {
         error: String,
     ) -> Task<Message> {
         let scope = Scope::Channel(channel);
-        if let Some(card) = opened.filter(|&card| {
-            self.unsent_creation(card) && !self.shared_views.refused_creations.contains_key(&card)
-        }) {
-            self.refuse_terminal_creation(&scope, card, &error);
-        }
+        self.refuse_unsent_pane(&scope, opened, &error);
         let returning = cards.iter().copied().collect::<HashSet<_>>();
         self.forget_pending_view_edits(&scope, &returning);
         if let Some(baseline) = self.shared_views.baseline.get_mut(&scope) {
