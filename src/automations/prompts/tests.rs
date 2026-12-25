@@ -370,6 +370,25 @@ fn a_prompt_too_long_to_read_whole_is_only_ever_refused_or_left() {
         resolve(&request, &allow).unwrap().outcome,
         Outcome::Approved
     );
+
+    // Nor is one that was cut before it got here.
+    request.description = format!("{}\n\ncargo test", chat::subject::TOO_LONG);
+    assert_eq!(
+        resolve(&request, &allow).unwrap().outcome,
+        Outcome::Deferred
+    );
+    assert_eq!(resolve(&request, &deny).unwrap().outcome, Outcome::Denied);
+    let text = input(&[PromptContext {
+        reference: "P1".into(),
+        request,
+        provider: Provider::Codex,
+        directory: "/work/tree".into(),
+        permission_mode: None,
+        title: None,
+        task: None,
+        transcript: String::new(),
+    }]);
+    assert!(text.contains("refuse or defer this prompt"));
 }
 
 #[test]

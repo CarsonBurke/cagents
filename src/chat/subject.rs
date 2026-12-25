@@ -69,6 +69,10 @@ pub const FOLDER_OF_SUBAGENT: &str = "A subagent can run this in a folder of its
 /// nobody reads this much in a card.
 pub const MAX_CARRIED_PATCH: usize = 256 * 1024;
 
+/// Said, on the card and at both ends of the description, of a request that
+/// was cut to what the conversation's state can hold.
+pub const TOO_LONG: &str = "This is too long to show in full here.";
+
 /// Why a card can't draw a file's change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Undrawn {
@@ -196,6 +200,16 @@ impl Request {
             (Some(subject), _) => subject.is_whole(),
             (None, kind) => kind != RequestKind::Approval,
         }
+    }
+
+    /// Whether the description, which is all that some read, is only part of
+    /// the request.
+    pub fn is_cut(&self) -> bool {
+        self.description.starts_with(TOO_LONG)
+            || self
+                .subject
+                .as_ref()
+                .is_some_and(|subject| subject.changes.iter().any(|change| change.patch_too_large))
     }
 
     /// The answers in the order a card gives them: the narrowest yes, then

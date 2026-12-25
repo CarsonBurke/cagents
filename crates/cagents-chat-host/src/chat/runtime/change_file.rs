@@ -7,7 +7,10 @@
 //! device, which the request names, for as long as the request waits.
 
 use super::{ByteCounter, STATE_LIMIT};
-use crate::chat::{ChangeKind, FileChange, Request, Subject, subject};
+use crate::chat::{
+    ChangeKind, FileChange, Request, Subject,
+    subject::{self, TOO_LONG},
+};
 use std::{borrow::Cow, io::Write as _};
 
 /// Outside `TMPDIR`, which is often backed by RAM.
@@ -17,15 +20,13 @@ const MAX_BYTES: usize = crate::device_service::MAX_TEXT_BYTES as usize;
 
 /// What the requests that wait may hold together, as the state counts it.
 const WAITING: usize = STATE_LIMIT / 2;
+/// What they may hold once that is taken, each a quarter of what is left of
+/// it, so that a request of ordinary size stays whole beside very large ones.
+const CROWDED: usize = STATE_LIMIT / 4 * 3;
 /// What each may hold however many wait beside it: enough to say what it asks
-/// and to name its files.
+/// and to name its files. The text of one whose patches are in a file gets no
+/// more than this either.
 const LEAST: usize = 8 * 1024;
-/// The same for a request without parts, such as a plan. It has nothing to
-/// say that part of it is missing but its own text.
-const LEAST_AS_TEXT: usize = 128 * 1024;
-
-/// Said of a request that is cut short.
-const TOO_LONG: &str = "This is too long to show in full here.";
 
 /// Heads a file that isn't the exact patch, above its first header, where a
 /// patch may say anything.
@@ -46,43 +47,75 @@ impl ChangeFiles {
             .filter(|other| other.id != request.id)
             .map(counted)
             .sum();
-        let least = if request.subject.is_some() {
-            LEAST
-        } else {
-            LEAST_AS_TEXT
-        };
-        let room = WAITING.saturating_sub(beside).max(least);
-        // The parts come first: the description repeats them as one text.
-        let parts = room / 4 * 3;
+        let room = WAITING
+            .saturating_sub(beside)
+            .max(CROWDED.saturating_sub(beside) / 4)
+            .max(LEAST);
+        // Half for the parts, as the description repeats them as one text.
+        let mut saved = false;
         if let Some(subject) = &mut request.subject {
             let patches: usize = subject.changes.iter().map(|change| change.diff.len()).sum();
-            if patches > subject::MAX_CARRIED_PATCH || counted(&**subject) > parts {
-                self.shorten(&request.id, subject, pending, parts);
+            if patches > subject::MAX_CARRIED_PATCH || counted(&**subject) > room / 2 {
+                saved = self.shorten(&request.id, subject, pending, room / 2);
             }
         }
         let described = counted(&request.description);
-        let left = room
+        let mut left = room
             .saturating_sub(counted(&*request) - described)
             .max(room / 4);
-        if described > left {
-            cut(&mut request.description, left);
-            // A surface reads the patch or the command from the first fence
-            // to the last.
-            if request.description.contains("```") {
-                request.description.push_str("\n```");
-            }
-            // Ahead of everything, where no cut and no text can hide it.
-            request.description.insert_str(0, "\n\n");
-            request.description.insert_str(0, TOO_LONG);
+        if saved {
+            left = left.min(LEAST);
+        }
+        if described <= left {
+            return;
+        }
+        // An adapter can say these after a command or a patch, where the cut
+        // takes them.
+        let mut facts = request.subject.as_deref().map(facts).unwrap_or_default();
+        cut(&mut facts, left / 2);
+        let text = &mut request.description;
+        cut(text, left - counted(&facts));
+        // A surface reads the patch or the command from the first fence to
+        // the last.
+        if text.contains("```") {
+            text.push_str("\n```");
+        }
+        text.push_str(&facts);
+        // At both ends: ahead of everything no cut and no text can hide it,
+        // and a terminal shows the end.
+        *text = format!("{TOO_LONG}\n\n{text}\n\n{TOO_LONG}");
+        // What a file holds can be read there.
+        if !saved && let Some(subject) = &mut request.subject {
+            say_too_long(subject);
         }
     }
 
-    /// Leaves out of `subject` what `room` can't hold.
-    fn shorten(&mut self, id: &str, subject: &mut Subject, pending: &[Request], room: usize) {
+    /// Leaves out of `subject` what `room` can't hold, and says whether its
+    /// patches are in a file instead.
+    fn shorten(
+        &mut self,
+        id: &str,
+        subject: &mut Subject,
+        pending: &[Request],
+        room: usize,
+    ) -> bool {
         // A patch the adapter itself couldn't keep is in no file either.
         let complete = subject.changes.iter().all(|change| !change.patch_too_large);
         let whole = complete.then(|| written(&subject.changes));
         let (mut left, mut patches) = (room, subject::MAX_CARRIED_PATCH);
+        // Where and how it runs come first, so that no length of a command
+        // leaves out that it runs outside the sandbox. None may take more than
+        // half of what is left, for the same reason.
+        let mut short = false;
+        for text in subject
+            .notes
+            .iter_mut()
+            .chain(subject.details.iter_mut().map(|detail| &mut detail.value))
+            .chain([&mut subject.reason])
+        {
+            short |= cut(text, left / 2);
+            left = left.saturating_sub(counted(&*text));
+        }
         let mut omitted = false;
         for change in &mut subject.changes {
             if change.diff.is_empty() {
@@ -100,23 +133,12 @@ impl ChangeFiles {
                 }
             }
         }
-        let mut short = false;
-        for text in [&mut subject.literal, &mut subject.reason]
-            .into_iter()
-            .chain(&mut subject.notes)
-            .chain(subject.details.iter_mut().map(|detail| &mut detail.value))
-        {
-            short |= cut(text, left);
-            left = left.saturating_sub(counted(&*text));
-        }
+        short |= cut(&mut subject.literal, left);
         if short {
-            if !subject.unshown.is_empty() {
-                subject.unshown.push(' ');
-            }
-            subject.unshown.push_str(TOO_LONG);
+            say_too_long(subject);
         }
         let Some(whole) = whole.filter(|whole| omitted && whole.len() <= MAX_BYTES) else {
-            return;
+            return false;
         };
         // A person may still be reading a change they already answered, so
         // its file goes only once another needs one.
@@ -126,10 +148,36 @@ impl ChangeFiles {
             Ok(path) => {
                 subject.whole = path.to_str().map(str::to_owned);
                 self.0.push((id.to_owned(), path));
+                subject.whole.is_some()
             }
-            Err(error) => tracing::warn!(%error, "cannot save a large change for review"),
+            Err(error) => {
+                tracing::warn!(%error, "cannot save a large change for review");
+                false
+            }
         }
     }
+}
+
+/// Says on the card that `subject` isn't all of the request, so that no answer
+/// leads there.
+fn say_too_long(subject: &mut Subject) {
+    if subject.unshown.contains(TOO_LONG) {
+        return;
+    }
+    if !subject.unshown.is_empty() {
+        subject.unshown.push(' ');
+    }
+    subject.unshown.push_str(TOO_LONG);
+}
+
+/// What `subject` says beside its command or its patches, a line each.
+fn facts(subject: &Subject) -> String {
+    let notes = subject.notes.iter().map(|note| format!("\n{note}"));
+    let details = subject
+        .details
+        .iter()
+        .map(|detail| format!("\n{}: {}", detail.label, detail.value));
+    notes.chain(details).collect()
 }
 
 /// How much of the conversation's state `value` takes up.
@@ -306,7 +354,7 @@ mod tests {
             waiting.push(request);
         }
         let held: usize = waiting.iter().map(counted).sum();
-        assert!(held <= STATE_LIMIT * 3 / 4, "{held}");
+        assert!(held <= CROWDED, "{held}");
         assert!(waiting[0].shows_whole());
         assert!(waiting[0].description.starts_with("/work/0.rs"));
         for request in &waiting[1..] {
@@ -317,7 +365,8 @@ mod tests {
             assert!(whole.contains(&"x".repeat(200 * 1024)));
             let text = &request.description;
             assert!(text.starts_with(&format!("{TOO_LONG}\n\n/work/0.rs\n\n```diff\n")));
-            assert!(text.ends_with("\n```"));
+            assert!(text.ends_with(&format!("\n```\n\n{TOO_LONG}")));
+            assert!(counted(text) <= LEAST + 256 && request.is_cut());
         }
         // Once they are answered there is room again.
         let mut next = asks("next", &[200 * 1024]);
@@ -342,19 +391,87 @@ mod tests {
         assert!(files.0.is_empty());
     }
 
+    /// Two edits of 200 KiB, as an agent and its subagent ask for them.
+    fn large_edits(files: &mut ChangeFiles) -> Vec<Request> {
+        let mut waiting = Vec::new();
+        for id in ["first", "second"] {
+            let mut edit = asks(id, &[200 * 1024]);
+            let patch = &edit.subject.as_ref().unwrap().changes[0].diff;
+            edit.description = format!("```diff\n{patch}```");
+            files.carry(&mut edit, &waiting);
+            waiting.push(edit);
+        }
+        waiting
+    }
+
     #[test]
-    fn a_plan_is_not_cut_for_what_waits_beside_it() {
+    fn a_request_of_ordinary_size_stays_whole_beside_large_edits() {
         let mut files = ChangeFiles::default();
-        let mut edit = asks("edit", &[250 * 1024]);
-        edit.description = "x".repeat(200 * 1024);
-        files.carry(&mut edit, &[]);
+        let mut waiting = large_edits(&mut files);
+        for index in 0..4 {
+            let mut plan = asks(&format!("plan-{index}"), &[]);
+            plan.kind = RequestKind::Plan;
+            plan.description = "Do one thing, then the next.\n".repeat(700);
+            let mut run = asks(&format!("run-{index}"), &[]);
+            run.subject.as_mut().unwrap().literal = "echo one\n".repeat(800);
+            run.description = "echo one\n".repeat(800);
+            for mut request in [plan, run] {
+                let before = request.clone();
+                files.carry(&mut request, &waiting);
+                assert_eq!(request, before);
+                waiting.push(request);
+            }
+        }
+    }
+
+    #[test]
+    fn a_plan_that_is_cut_has_no_leading_answer() {
+        let mut files = ChangeFiles::default();
         let mut plan = asks("plan", &[]);
         plan.kind = RequestKind::Plan;
-        plan.subject = None;
-        plan.description = "Do one thing, then the next.\n".repeat(4 * 1024);
-        let before = plan.clone();
-        files.carry(&mut plan, &[edit]);
-        assert_eq!(plan, before);
+        plan.description = "Do one thing, then the next.\n".repeat(STATE_LIMIT / 16);
+        plan.actions = vec![crate::chat::Choice {
+            id: "approve".into(),
+            label: "Approve".into(),
+            description: String::new(),
+        }];
+        plan.subject.as_mut().unwrap().allows = Some("approve".into());
+        assert!(plan.main_answer().is_some() && !plan.is_cut());
+        files.carry(&mut plan, &[]);
+        assert!(plan.main_answer().is_none() && plan.is_cut());
+        assert!(!plan.shows_whole());
+    }
+
+    #[test]
+    fn no_length_of_a_command_hides_how_it_runs() {
+        let mut files = ChangeFiles::default();
+        let waiting = large_edits(&mut files);
+        let mut request = asks("run", &[]);
+        let asked = request.subject.as_mut().unwrap();
+        asked.literal = "echo one\n".repeat(STATE_LIMIT / 8);
+        asked.notes = vec!["Runs outside the sandbox.".into()];
+        asked.reason = "To see it.".into();
+        asked.detail("Folder", "/work");
+        let facts = (
+            asked.notes.clone(),
+            asked.reason.clone(),
+            asked.details.clone(),
+        );
+        request.description = format!("```sh\n{}```\nFolder: /work", asked.literal);
+        files.carry(&mut request, &waiting);
+        let asked = request.subject.as_ref().unwrap();
+        assert_eq!(asked.unshown, TOO_LONG);
+        assert_eq!(
+            facts,
+            (
+                asked.notes.clone(),
+                asked.reason.clone(),
+                asked.details.clone()
+            )
+        );
+        assert!(request.description.ends_with(&format!(
+            "\n```\nRuns outside the sandbox.\nFolder: /work\n\n{TOO_LONG}"
+        )));
     }
 
     #[test]

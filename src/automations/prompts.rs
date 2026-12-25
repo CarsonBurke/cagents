@@ -438,6 +438,12 @@ pub fn input(prompts: &[PromptContext]) -> String {
                     request.description.len(),
                     fenced(&details)
                 );
+            } else if request.is_cut() {
+                let _ = write!(
+                    text,
+                    "Details (too long: part of this is left out, so refuse or defer this prompt, never approve or answer it):\n{}\n",
+                    fenced(&details)
+                );
             } else {
                 let _ = write!(text, "Details:\n{}\n", fenced(&details));
             }
@@ -671,8 +677,10 @@ pub fn resolve(request: &chat::Request, verdict: &Verdict) -> Result<Resolution,
         chat::RequestKind::Approval | chat::RequestKind::Plan => Outcome::Approved,
         chat::RequestKind::Question | chat::RequestKind::Consent => Outcome::Answered,
     };
-    // It read only the beginning of what this asks.
-    if outcome != Outcome::Denied && request.description.len() > MAX_DETAILS_BYTES {
+    // It read only part of what this asks.
+    if outcome != Outcome::Denied
+        && (request.description.len() > MAX_DETAILS_BYTES || request.is_cut())
+    {
         return Ok(Resolution {
             outcome: Outcome::Deferred,
             answer: None,
