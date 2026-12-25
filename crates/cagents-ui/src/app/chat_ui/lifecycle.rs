@@ -3121,7 +3121,7 @@ impl Cagents {
         self.status = Some(
             TransientNotice::error(
                 Raised::Asked,
-                format!("Could not return {pane} to a terminal."),
+                format!("Could not open {pane} in a terminal."),
             )
             .with_details(reason)
             .with_key(NoticeKey::ChatReturn(card)),

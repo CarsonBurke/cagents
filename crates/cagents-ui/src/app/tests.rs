@@ -736,7 +736,7 @@ fn terminal_handoff_completion_retires_only_exact_successes_and_reports_only_fai
 
 #[test]
 fn only_an_unsaved_return_to_terminal_is_reported_as_one() {
-    const UNSAVED: &str = "Open in terminal is not saved";
+    const UNSAVED: &str = "A chat's move to a terminal is not saved";
     let flush_failed = || Message::TerminalHandoffsCommitted {
         result: Err("session flush: refused".into()),
     };
