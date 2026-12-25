@@ -15,6 +15,9 @@ pub(super) struct Outbox {
     /// The pull requests whose last comment arrived, by address, until their
     /// work changes.
     arrived: Vec<String>,
+    /// Those whose text is in the comment box again. They are kept until the
+    /// box is sent or emptied, so that their row goes on saying they failed.
+    put_back: Vec<Uuid>,
 }
 
 /// What a row says of its pull request's last comment.
@@ -36,7 +39,7 @@ impl Outbox {
         }
         Self {
             comments,
-            arrived: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -157,6 +160,35 @@ impl State {
         })
     }
 
+    /// The text of comments on `pull_request` that surely didn't arrive and
+    /// aren't in its comment box again, which now holds `written`: it is to go
+    /// back there. Those that were in it are forgotten once it is empty.
+    pub fn text_to_put_back(&mut self, pull_request: &str, written: &str) -> Option<String> {
+        let Outbox {
+            comments, put_back, ..
+        } = &mut self.outbox;
+        if written.trim().is_empty() {
+            comments.retain(|comment| {
+                comment.pull_request != pull_request || !put_back.contains(&comment.id)
+            });
+        }
+        put_back.retain(|id| comments.iter().any(|comment| comment.id == *id));
+        let mut texts = Vec::new();
+        for comment in comments.iter() {
+            if comment.pull_request == pull_request
+                && matches!(comment.outcome, CommentOutcome::NotSent(_))
+                && !put_back.contains(&comment.id)
+            {
+                put_back.push(comment.id);
+                // A window that closed since has it among its drafts.
+                if !written.contains(comment.text.trim()) {
+                    texts.push(comment.text.as_str());
+                }
+            }
+        }
+        (!texts.is_empty()).then(|| texts.join("\n\n"))
+    }
+
     /// Drops a comment whose text is somewhere else now, or isn't wanted.
     pub fn forget_comment(&mut self, id: Uuid) {
         self.outbox.comments.retain(|comment| comment.id != id);
@@ -249,7 +281,13 @@ mod tests {
         assert!(state.close_blocker().is_none());
         assert!(state.unsent_blocker().is_some());
 
-        state.forget_comment(second);
+        // Its row says so until the box it went back to is sent or emptied.
+        let put_back = state.text_to_put_back(TWO, "");
+        assert_eq!(put_back.as_deref(), Some("Rename it"));
+        assert_eq!(state.text_to_put_back(TWO, "Rename it"), None);
+        assert_eq!(state.text_to_put_back(ONE, ""), None);
+        assert!(state.comment_to_return(TWO).is_some());
+        assert_eq!(state.text_to_put_back(TWO, ""), None);
         assert_eq!(state.outbox.standing(TWO), None);
         assert!(state.unsent_blocker().is_none());
     }

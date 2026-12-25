@@ -405,6 +405,11 @@ pub(super) struct PullRequestPane {
     /// The pull request that was opened from the candidates, whose list a
     /// step from it then goes through, until the pane leaves it.
     pub(super) from_candidates: Option<u64>,
+    /// The comment box is to have the keyboard once it is drawn.
+    pub(super) focus_answer: bool,
+    /// Which way to go on through the candidates once the draft just sent is
+    /// saved as gone.
+    pub(super) goes_on: Option<bool>,
     /// Lines of it on their way to the chat of whoever made it.
     pub(super) asking_about: Vec<AskedLines>,
 }
@@ -417,6 +422,10 @@ impl PullRequestPane {
         self.from_candidates = self
             .from_candidates
             .filter(|number| review.is_on(*number) || review.unfound() == Some(*number));
+        if self.from_candidates.is_none() {
+            self.focus_answer = false;
+            self.goes_on = None;
+        }
     }
 
     pub(super) fn project(&self, model: &sidebar::SidebarModel) -> Option<ProjectId> {
@@ -438,10 +447,14 @@ pub(super) fn narrow_review(width: f32) -> bool {
 /// person's choice, or else whether a narrow card needs the room for the
 /// pull request's description or a file's diff. Until one is chosen the panel
 /// holds the pull requests to choose from, and the rest of the card is empty,
-/// so it is never folded away unasked.
+/// so it is never folded away unasked. One of the candidates is read on a
+/// single page, with its files beneath its description.
 pub(super) fn review_files_collapsed(pane: &PullRequestPane, width: f32) -> bool {
-    pane.file_panel_collapsed
-        .unwrap_or(narrow_review(width) && pane.review.is_open())
+    pane.file_panel_collapsed.unwrap_or(
+        pane.review.is_open()
+            && (narrow_review(width)
+                || (pane.from_candidates.is_some() && pane.review.shows_description())),
+    )
 }
 
 /// What a pull request pane with no review open says in place of one, and

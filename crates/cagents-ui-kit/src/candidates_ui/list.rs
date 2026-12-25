@@ -26,7 +26,7 @@ use super::{
 use crate::{
     candidates::{
         Candidate, CommentOutcome,
-        steward::{Mode, Request, State as Stage},
+        steward::{Mode, State as Stage},
     },
     design::{self, space},
     interaction::{RichTip, context_menu_lazy, focused_unclaimed_key, is_space, tooltip},

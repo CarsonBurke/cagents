@@ -1323,6 +1323,8 @@ impl Cagents {
             read: None,
             attended: false,
             from_candidates: None,
+            focus_answer: false,
+            goes_on: None,
             asking_about: Vec::new(),
         }
     }
@@ -1481,18 +1483,6 @@ impl Cagents {
         number: u64,
         changes: bool,
     ) -> Task<Message> {
-        self.review_pull_request_from(None, project, number, changes)
-    }
-
-    /// [`Self::review_pull_request`], with the keyboard staying in `list`, the
-    /// pane it was opened from, where both panes are in view.
-    pub(super) fn review_pull_request_from(
-        &mut self,
-        list: Option<CardId>,
-        project: ProjectId,
-        number: u64,
-        changes: bool,
-    ) -> Task<Message> {
         // A review runs this computer's gh and Git in the project's checkout.
         if self.refuse_project_elsewhere(project) {
             return Task::none();
@@ -1509,10 +1499,7 @@ impl Cagents {
             Some(card) => (card, Task::none()),
             None => self.add_pull_requests_card(repository),
         };
-        let focus = cosmic::task::message(match list {
-            Some(list) => Message::ShowBeside { card, list },
-            None => Message::FocusCard(card),
-        });
+        let focus = cosmic::task::message(Message::FocusCard(card));
         let source = self.ensure_pull_request_source(card);
         let action = target.map_or(
             pull_request_review::Action::OpenNumber(number),
