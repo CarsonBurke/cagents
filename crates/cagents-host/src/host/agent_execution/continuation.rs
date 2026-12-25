@@ -5549,16 +5549,23 @@ pub(in crate::host) fn narrowed_in_terminal(
     if provider != Provider::Claude {
         return None;
     }
-    let named = match claude_terminal_mode(&process.recovery, (process.pid, process.start)) {
+    let identity = (process.pid, process.start);
+    let known = launch.session_id.as_deref();
+    let named = match claude_terminal_mode(&process.recovery, identity, known) {
         LiveModeOutcome::NoFreshMode => return None,
         LiveModeOutcome::Mode(named) => Some(named),
         LiveModeOutcome::UnreadableNewer => None,
     };
     // Only this reading knows of a plan approved since, which ends planning.
-    // It confirms what the other one named, and never names a mode by itself.
-    let mode = named
-        .and_then(|named| {
-            super::transcript::last_mode(launch).filter(|mode| same_mode(provider, mode, &named))
+    // By itself it counts only where it names a mode that allows less than
+    // asking.
+    let asks = PermissionPreview::Known(Some("manual".to_owned()));
+    let mode = super::transcript::last_mode(launch)
+        .filter(|mode| {
+            named
+                .as_ref()
+                .is_some_and(|named| same_mode(provider, mode, named))
+                || allows_less(provider, mode, &asks)
         })
         .unwrap_or_else(|| "manual".to_owned());
     allows_less(provider, &mode, &starts_in(&launch.recipe, provider)).then_some(mode)
@@ -5722,6 +5729,32 @@ fn agent_mode_to_keep(
     }))
 }
 
+/// Waits, for at most `patience`, until nobody holds the mode of `chat`, as who
+/// notes one that has arrived there does until it is saved. A look at what the
+/// process changed to since notes nothing before. A move isn't waited for: it
+/// goes by what is kept until it ends. The caller holds neither the host nor
+/// the registry.
+fn wait_for_mode(host: &SharedHost, chat: TerminalId, patience: Duration) {
+    let moves = |courier: &mailbox::Handle| {
+        let state = courier.continuations().state();
+        let moving = state.moving.as_ref();
+        moving.is_some_and(|moving| moving.carries(chat))
+    };
+    if host.services().mailbox().as_ref().is_some_and(moves) {
+        return;
+    }
+    if let Some(place) = place(host, chat) {
+        let modes = host.services().owed_modes();
+        modes.wait_for(&place.name, patience);
+    }
+}
+
+/// As a [`last_look`] before the daemon ends, after which nothing looks again.
+pub(in crate::host) fn very_last_look(host: &SharedHost, chat: TerminalId) {
+    wait_for_mode(host, chat, CONFIRM);
+    last_look(host, chat);
+}
+
 /// The process of `chat` is about to go, or has gone. What it changed its
 /// permission mode to since the last look counts for the next one. The caller
 /// holds neither the host nor the registry.
@@ -5740,11 +5773,17 @@ pub(in crate::host) fn last_look(host: &SharedHost, chat: TerminalId) {
     }
 }
 
-/// As a [`last_look`] at each of `chats`, which waits for the disk once for all
-/// of them.
-pub(in crate::host) fn last_looks(host: &SharedHost, chats: &[TerminalId]) -> Result<(), String> {
+/// As a [`very_last_look`] at each of `chats`, which waits for the disk once for
+/// all of them, and at most `patience` for those whose mode somebody holds.
+pub(in crate::host) fn last_looks(
+    host: &SharedHost,
+    chats: &[TerminalId],
+    patience: Duration,
+) -> Result<(), String> {
+    let begun = Instant::now();
     let mut looked = Vec::new();
     for &chat in chats {
+        wait_for_mode(host, chat, patience.saturating_sub(begun.elapsed()));
         let Some(handle) = note_last_mode(host, chat) else {
             continue;
         };

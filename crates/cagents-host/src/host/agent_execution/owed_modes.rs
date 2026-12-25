@@ -680,6 +680,20 @@ impl OwedModes {
         })
     }
 
+    /// Waits until nobody holds the mode of `conversation`, for at most
+    /// `patience`. Not where it [leaves](Held::leaves) its process, as who moves
+    /// it holds that to the end. The caller holds neither the registry nor the
+    /// host.
+    pub(super) fn wait_for(&self, conversation: &str, patience: Duration) {
+        let held = |state: &mut State| {
+            state.held.contains(conversation) && !state.leaves.contains_key(conversation)
+        };
+        drop(
+            self.released
+                .wait_timeout_while(self.state(), patience, held),
+        );
+    }
+
     /// Whether someone holds the mode of `conversation` now.
     pub(super) fn is_held(&self, conversation: &str) -> bool {
         self.state().held.contains(conversation)

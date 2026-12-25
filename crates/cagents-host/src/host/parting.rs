@@ -56,6 +56,9 @@ const POLITE: Duration = Duration::from_secs(1);
 const INSISTING: Duration = Duration::from_millis(1500);
 /// How long input, answers and records on their way may take to arrive.
 const ARRIVING: Duration = Duration::from_millis(300);
+/// How much of that a chat's permission mode that is just being saved may take,
+/// so that what the chat changed to since is saved in the rest.
+const SAVING: Duration = Duration::from_millis(100);
 const LOOK_AGAIN: Duration = Duration::from_millis(2);
 
 /// How often a daemon on trial looks whether everything goes on.
@@ -352,13 +355,15 @@ fn save_modes(host: &SharedHost, chats: Vec<TerminalId>) -> mpsc::Receiver<()> {
     let host = Arc::clone(host);
     let saving = thread::Builder::new()
         .name("last-modes".into())
-        .spawn(move || match continuation::last_looks(&host, &chats) {
-            // Nobody waits for it any more where it took too long.
-            Ok(()) => drop(done.send(())),
-            Err(error) => {
-                tracing::warn!(%error, "cannot save the permission modes chats had last");
-            }
-        });
+        .spawn(
+            move || match continuation::last_looks(&host, &chats, SAVING) {
+                // Nobody waits for it any more where it took too long.
+                Ok(()) => drop(done.send(())),
+                Err(error) => {
+                    tracing::warn!(%error, "cannot save the permission modes chats had last");
+                }
+            },
+        );
     if let Err(error) = saving {
         tracing::warn!(%error, "the permission modes chats had last aren't saved");
     }

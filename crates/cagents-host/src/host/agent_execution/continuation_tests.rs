@@ -11549,6 +11549,38 @@ fn a_mode_changed_just_before_a_process_goes_is_there_in_the_next() {
     assert_eq!(chat.modes_given()[given..], ["acceptEdits"]);
 }
 
+/// So is one it changes to while the one chosen before is still being saved.
+#[test]
+fn a_mode_changed_while_the_one_before_is_saved_is_there_in_the_next() {
+    if isolated("host::agent_execution::continuation::tests::a_mode_changed_while_the_one_before_is_saved_is_there_in_the_next").is_some() {
+        return;
+    }
+    let mut chat = Limited::worked();
+    let id = chat.chat.id;
+    chat.choose_mode(id, "plan");
+    let handle = chat.handle(id);
+    let conversation = place(&chat.host, id).unwrap().name;
+    let modes = chat.host.services().owed_modes();
+    eventually("the mode being noted", || {
+        owed_mode(&chat.host, id, &handle).is_none() && modes.get(&conversation).is_none()
+    });
+    chat.courier = None;
+    let saving = modes.hold(&conversation, CONFIRM).unwrap();
+    chat.takes_mode_unseen("acceptEdits");
+    std::thread::scope(|scope| {
+        let stopping = scope.spawn(|| crate::host::finish_chat_shutdown(&chat.host));
+        std::thread::sleep(POLL);
+        drop(saving);
+        stopping.join().unwrap().unwrap();
+    });
+    let registry = Registry::at(&chat.root.join("registry.sqlite3")).unwrap();
+    let saved = registry.owed_modes().unwrap();
+    assert_eq!(
+        saved.get(&conversation).map(String::as_str),
+        Some("acceptEdits")
+    );
+}
+
 /// So is what is saved of an agent, which its next run starts in.
 #[test]
 fn an_agent_keeps_the_mode_its_process_changed_to_last() {
