@@ -2764,7 +2764,7 @@ impl Cagents {
         let opening = || {
             if self.chat_awaiting_admission(target.card) {
                 Some(SendRefusal::AwaitingAdmission)
-            } else if self.chat_start_pending(target.card) {
+            } else if self.chat_start_refuses_sending(target.card) {
                 Some(SendRefusal::Starting)
             } else {
                 None
@@ -2864,7 +2864,7 @@ impl Cagents {
         let runtime = self.chat_runtime(target)?;
         let opening = self.chat_closed_elsewhere(target.card)
             || self.chat_awaiting_admission(target.card)
-            || self.chat_start_pending(target.card);
+            || self.chat_start_refuses_sending(target.card);
         if !opening && runtime.choosing_attachments() {
             return Some(CHOOSING_REFUSAL.into());
         }

@@ -8816,6 +8816,141 @@ fn a_reviewer_that_was_on_is_on_again_once_its_folder_is_confirmed() {
     assert!(state.folder_press().is_none());
 }
 
+/// Goes on with what `state` is yet to show, as the window does, while the
+/// daemon has `automation`.
+fn go_back(state: &mut State, automation: &Automation) {
+    while let Some((step, left)) = state.take_step() {
+        let request = sent(state.update(step));
+        state.return_to(left);
+        let answered = match request {
+            Some(Request::Show { id }) if id == automation.id => {
+                Response::Automation(Box::new(automation.clone()))
+            }
+            None => continue,
+            Some(request) => panic!("asked for {request:?}"),
+        };
+        assert!(state.take_step().is_none(), "one thing at a time");
+        if answer(state, Ok(answered)).is_some() {
+            answer(state, Err("no runs today".into()));
+        }
+    }
+}
+
+/// The window's next process, which reads what the last one kept.
+fn next_window(written: &State) -> State {
+    let shown = serde_json::to_string(&written.shown()).unwrap();
+    let mut state = State {
+        targets: written.targets.clone(),
+        accounts: written.accounts.clone(),
+        models: written.models.clone(),
+        ..State::default()
+    };
+    state.restore_unsent(written.unsent());
+    state.show_again(serde_json::from_str(&shown).unwrap());
+    state
+}
+
+#[test]
+fn the_form_that_was_open_opens_again_with_what_was_written() {
+    let (mut state, existing) = editing(None, None);
+    state.update(Action::Field(Field::Name, "Morning review".into()));
+    let written = state.draft.as_ref().unwrap().values();
+    // Ended once more before the daemon answered it.
+    let mut state = next_window(&next_window(&state));
+    assert!(
+        state.draft.is_none(),
+        "it copies what it offers as it opens"
+    );
+    go_back(&mut state, &existing);
+    assert!(state.draft.as_ref().unwrap().values() == written);
+    assert_eq!(state.selected.as_ref().unwrap().id, existing.id);
+    assert!(!state.is_returning());
+
+    let mut state = State::default();
+    state.update(Action::New);
+    state.update(Action::Field(Field::Name, "Weekly".into()));
+    let mut state = next_window(&state);
+    go_back(&mut state, &existing);
+    assert_eq!(state.draft.as_ref().unwrap().name, "Weekly");
+}
+
+/// Nobody need be at the window when its process is replaced.
+#[test]
+fn what_shows_again_was_not_opened_by_the_person() {
+    let (state, existing) = editing(None, None);
+    let mut state = next_window(&state);
+    go_back(&mut state, &existing);
+    assert_eq!(state.selected.as_ref().unwrap().id, existing.id);
+    assert_eq!(state.take_opened(), None);
+
+    let mut state = State::default();
+    state.update(Action::AllHistory);
+    let mut state = next_window(&state);
+    let (step, left) = state.take_step().unwrap();
+    assert!(matches!(
+        sent(state.update(step)),
+        Some(Request::History { id: None, .. })
+    ));
+    state.return_to(left);
+    let mut failed = history_firing(60_000, crate::automations::FiringState::Failed);
+    let run = crate::model::RunId::new();
+    failed.run = Some(run);
+    let page = Ok(Response::History(history_page(vec![failed], false)));
+    answer(&mut state, page.clone());
+    assert_eq!(state.history.len(), 1);
+    assert!(state.take_listed_runs().is_empty());
+    assert!(state.take_step().is_none() && !state.is_returning());
+
+    // Listed when the person asks for it.
+    state.update(Action::AllHistory);
+    answer(&mut state, page);
+    assert_eq!(state.take_listed_runs(), [run]);
+}
+
+/// Showing an automation leaves the runs of them all.
+#[test]
+fn the_runs_of_every_automation_show_again_once() {
+    let mut state = State::default();
+    state.show_again(
+        serde_json::from_value(serde_json::json!({
+            "history": true,
+            "automation": Uuid::from_u128(1),
+        }))
+        .unwrap(),
+    );
+    let (step, left) = state.take_step().unwrap();
+    assert!(matches!(step, Action::AllHistory));
+    state.update(step);
+    state.return_to(left);
+    answer(&mut state, Err("no runs today".into()));
+    assert!(state.take_step().is_none() && !state.is_returning());
+}
+
+#[test]
+fn what_the_person_chooses_first_is_shown_instead() {
+    let (state, existing) = editing(None, None);
+    let mut state = next_window(&state);
+    let (step, left) = state.take_step().unwrap();
+    state.update(step);
+    state.return_to(left);
+    state.update(Action::Browse);
+    assert!(!state.is_returning());
+    go_back(&mut state, &existing);
+    assert!(state.draft.is_none() && state.selected.is_none());
+}
+
+#[test]
+fn an_automation_that_is_gone_is_asked_for_once() {
+    let (state, _) = editing(None, None);
+    let mut state = next_window(&state);
+    let (step, left) = state.take_step().unwrap();
+    assert!(state.update(step).is_some());
+    state.return_to(left);
+    answer(&mut state, Err("It was removed.".into()));
+    assert!(state.take_step().is_none());
+    assert!(!state.is_returning() && state.draft.is_none());
+}
+
 #[test]
 fn escape_clears_automation_filter_when_non_empty_and_propagates_when_empty() {
     use cosmic::iced::advanced::{

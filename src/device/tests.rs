@@ -1518,6 +1518,38 @@ fn a_device_is_known_once_it_has_connected_and_can_again() {
     );
 }
 
+/// A name more for the same device is no other computer to update, and one the
+/// person keeps apart says so.
+#[cfg(feature = "host")]
+#[test]
+fn a_device_is_updated_together_with_this_computer_unless_it_says_otherwise() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("devices.json");
+    let id = |number: u128| uuid::Uuid::from_u128(number).to_string();
+    let devices = serde_json::json!([
+        {"name": "desk", "host": "desk.lan", "device_id": id(1)},
+        {"name": "desk-vpn", "host": "10.0.0.2", "device_id": id(1)},
+        {"name": "server", "host": "server.lan", "update_together": false},
+        {"name": "shared", "host": "shared.lan", "device_id": id(2)},
+        {"name": "shared-vpn", "host": "10.0.0.3", "device_id": id(2), "update_together": false},
+        {"name": "mac", "host": "mac.lan", "update_together": true},
+        {"name": "later", "host": "-oProxyCommand=true"},
+    ]);
+    fs::write(&path, serde_json::json!({ "devices": devices }).to_string()).unwrap();
+    let linked = linked_from_path(&path).unwrap();
+    let linked: Vec<_> = linked
+        .iter()
+        .map(|linked| (linked.device.name.as_str(), linked.together))
+        .collect();
+    let expected = [
+        ("desk", true),
+        ("server", false),
+        ("shared", false),
+        ("mac", true),
+    ];
+    assert_eq!(linked, expected);
+}
+
 #[test]
 fn only_another_carrier_can_leave_out_the_host() {
     let directory = tempfile::tempdir().unwrap();
@@ -2901,7 +2933,7 @@ fn ssh_stdio_distinguishes_write_eof_from_an_abandoned_reply_path() {
             // SSH stdin EOF must reach the daemon without closing its
             // ability to reply or ending the bridge.
             drop(ssh_input.take());
-            assert_eq!(daemon.read(&mut [0]).unwrap(), 0);
+            assert_eq!(daemon.read_to_end(&mut Vec::new()).unwrap(), 0);
             daemon.write_all(b"waiting").unwrap();
             assert!(
                 crate::descriptor::wait_for_activity(
@@ -2925,7 +2957,7 @@ fn ssh_stdio_distinguishes_write_eof_from_an_abandoned_reply_path() {
             .unwrap();
         worker.join().unwrap();
         if !half_close {
-            assert_eq!(daemon.read(&mut [0]).unwrap(), 0);
+            assert_eq!(daemon.read_to_end(&mut Vec::new()).unwrap(), 0);
         }
         assert!(daemon.write_all(b"late response").is_err());
     }
@@ -2968,7 +3000,7 @@ fn ssh_forwarding_drop_reaps_child_and_unblocks_pipe_workers() {
     drop(forwarding);
     assert!(start.elapsed() < Duration::from_secs(2));
     use std::io::Read;
-    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    assert_eq!(client.read_to_end(&mut Vec::new()).unwrap(), 0);
     // SAFETY: this exact child PID is queried without waiting or sending a
     // signal. ECHILD proves the guard has already reaped it.
     assert_eq!(

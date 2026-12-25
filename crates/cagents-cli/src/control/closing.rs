@@ -51,19 +51,19 @@ impl Held {
         if !self.hosted {
             return client
                 .close_retained_chat(chat.clone())
-                .map_err(|error| error.reason());
+                .map_err(|error| error.told());
         }
         stop_chat(client, chat.clone())?;
         // A reopened conversation that was given no work leaves its agent open
         // when it closes, for a later reopening to go on with.
         if open_agents(client)
-            .map_err(|error| error.reason())?
+            .map_err(|error| error.told())?
             .iter()
             .any(|agent| runs_as(agent, chat.id))
         {
             client
                 .close_retained_chat(chat.clone())
-                .map_err(|error| error.reason())?;
+                .map_err(|error| error.told())?;
         }
         // The chat's close normally ends this too.
         let Some(source) = self.source else {
@@ -71,7 +71,7 @@ impl Held {
         };
         let remains = client
             .list()
-            .map_err(|error| error.reason())?
+            .map_err(|error| error.told())?
             .iter()
             .any(|terminal| terminal.session.id == source && runs(&terminal.session));
         if remains {
@@ -601,13 +601,13 @@ fn stop_chat(client: &mut ControlClient, chat: chat::Session) -> Result<(), Stri
     let receipt = uuid::Uuid::new_v4();
     client
         .begin_chat_close(receipt, chat)
-        .map_err(|error| error.reason())?;
+        .map_err(|error| error.told())?;
     let deadline = Instant::now() + CHAT_STOP_TIMEOUT;
     loop {
         // The daemon holds each read until the close ends or a short wait passes.
         match client
             .read_chat_close(receipt)
-            .map_err(|error| error.reason())?
+            .map_err(|error| error.told())?
         {
             ChatCloseOutcome::Finished(result) => {
                 if let Err(error) = client.acknowledge_chat_close(receipt) {
@@ -635,7 +635,7 @@ fn stop_terminal(client: &mut ControlClient, terminal: TerminalId) -> Result<(),
         Ok(
             TerminalCloseResult::Unknown(reason) | TerminalCloseResult::Unconfirmed { reason, .. },
         ) => Err(reason),
-        Err(error) => Err(error.reason()),
+        Err(error) => Err(error.told()),
     }
 }
 

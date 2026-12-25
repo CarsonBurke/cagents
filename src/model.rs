@@ -166,11 +166,19 @@ impl LaunchRecipe {
     /// Whether both start one program the same way: everything that decides
     /// what runs, and as whom, as every version writes it.
     pub fn starts_the_same(&self, other: &Self) -> bool {
-        self.program == other.program
-            && self.arguments == other.arguments
-            && self.working_directory == other.working_directory
-            && self.environment == other.environment
-            && self.unset_environment == other.unset_environment
+        // A field added here has to be decided on, too.
+        let Self {
+            program,
+            arguments,
+            working_directory,
+            environment,
+            unset_environment,
+        } = self;
+        *program == other.program
+            && *arguments == other.arguments
+            && *working_directory == other.working_directory
+            && *environment == other.environment
+            && *unset_environment == other.unset_environment
     }
 }
 

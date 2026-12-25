@@ -87,7 +87,8 @@ cagents --device build-host terminal spawn --cwd /home/user/projects/example
 
 `daemon status` and `daemon stop` never start the device's daemon; status
 reports a stopped one as stopped. Other commands start it unless you pass
-`--no-start`.
+`--no-start`. One that is being replaced is [waited for](daemon.md#while-the-daemon-is-away)
+either way.
 
 Choosing a device from the status-bar menu switches the current client after the
 new connection is ready; the control says **Switching to NAME…** meanwhile. Its

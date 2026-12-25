@@ -257,7 +257,7 @@ impl Runtime {
             let heading = self.cut_off_heading(&cut_off);
             return Some((
                 Cause::CutOff,
-                Some(format!("{heading}. It continues by itself.")),
+                Some(format!("{heading}. {}", cut_off.goes_on())),
             ));
         }
         if !self.rested() {

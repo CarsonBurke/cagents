@@ -2163,6 +2163,9 @@ pub(crate) struct HostState {
     pub(super) chat_handoffs: BTreeMap<TerminalId, super::chat::TerminalHandoff>,
     /// The exact source a handoff stopped and the execution that may resume it.
     pub(super) direct_chat_resumes: BTreeMap<TerminalId, super::chat::DirectResume>,
+    /// The execution of each chat that goes on for one its provider refused
+    /// before naming it, under the tool rules that one had.
+    pub(super) unnamed_chat_resumes: BTreeMap<TerminalId, uuid::Uuid>,
     /// Chats being started, closed, moved, released or opened to read.
     pub(super) chat_spawning: super::chat::capacity::Reservations,
     /// The session taking over each conversation that is changing accounts.
@@ -2304,6 +2307,7 @@ impl HostState {
     pub(super) fn chat_added(&mut self, id: TerminalId) {
         self.stopped_automation_chats.remove(&id);
         self.services.sandbox_approvals().remove_chat(id);
+        self.native_actor_outcomes.forget(id);
         self.sync_claude_settings_watch(id);
         if let (Some(work), Some(record)) = (self.services.work(), self.chats.get(&id)) {
             work.chat_added(id, record.session().launch.provider);
@@ -2485,6 +2489,7 @@ impl HostState {
             held_followups: SharedHeldFollowups::new(Arc::clone(&leaf_watch)),
             chat_handoffs: BTreeMap::new(),
             direct_chat_resumes: BTreeMap::new(),
+            unnamed_chat_resumes: BTreeMap::new(),
             chat_spawning: Default::default(),
             account_moves: BTreeMap::new(),
             transcript_handoffs: 0,
@@ -2755,6 +2760,7 @@ impl HostState {
         let record = self.chats.remove(&id)?;
         self.services.sandbox_approvals().remove_chat(id);
         self.claude_settings.unwatch(id);
+        self.native_actor_outcomes.forget(id);
         self.chat_work_instances.remove(&id);
         self.execution.remove_console_run_read(id);
         self.stopped_automation_chats.remove(&id);
@@ -2762,6 +2768,7 @@ impl HostState {
         self.chat_presentation
             .set_has_unconfirmed_deliberate_closes(!self.unconfirmed_deliberate_closes.is_empty());
         self.direct_chat_resumes.remove(&id);
+        self.unnamed_chat_resumes.remove(&id);
         self.exited_queue_archive
             .get()
             .forget_resident(record.execution_instance());
