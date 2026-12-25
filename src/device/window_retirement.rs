@@ -308,7 +308,10 @@ pub(crate) fn reap_stale_device_windows(
             }
             continue;
         }
-        if may_hold_unsent_text(&path.join(WINDOW_DB_FILE)) {
+        // A window starts with the chat drafts of the one it was opened from,
+        // so those can't keep it for good.
+        let chats = !is_older_than(directory.used, now, UNSENT_CHAT_RETENTION);
+        if may_hold_unsent_text(&path.join(WINDOW_DB_FILE), chats) {
             continue;
         }
         let mut removed_all = true;
@@ -328,10 +331,17 @@ pub(crate) fn reap_stale_device_windows(
     Ok(reaped)
 }
 
+/// How long a closed window is kept for what was typed in its chats, the same
+/// as a closed chat's draft is.
+const UNSENT_CHAT_RETENTION: Duration =
+    Duration::from_millis(crate::model::KeptChatDraft::RETENTION_MS.unsigned_abs());
+
 /// A private window directory with nothing in it but a window's database.
 struct WindowDirectory {
     /// Whether it holds any of the database's files.
     saved: bool,
+    /// When its window last wrote to it. Reading a database leaves its `-shm`
+    /// file new, so that one's time says nothing.
     used: Option<SystemTime>,
 }
 
@@ -356,7 +366,9 @@ impl WindowDirectory {
                 return None;
             }
             directory.saved = true;
-            directory.used = directory.used.max(metadata.modified().ok());
+            if name != "sessions.sqlite3-shm" {
+                directory.used = directory.used.max(metadata.modified().ok());
+            }
         }
         Some(directory)
     }
@@ -397,9 +409,10 @@ fn hold_closed_window(runtime: &Path, slot: &str) -> io::Result<[crate::instance
 }
 
 /// Whether the window database at `path` holds something typed and not sent,
-/// or can't be read to tell. One that is no database holds nothing.
+/// in its chats too with `chats`, or can't be read to tell. One that is no
+/// database holds nothing.
 #[cfg(any(feature = "ui", feature = "host"))]
-fn may_hold_unsent_text(path: &Path) -> bool {
+fn may_hold_unsent_text(path: &Path, chats: bool) -> bool {
     use rusqlite::{Connection, OpenFlags};
     use std::io::Read;
 
@@ -414,7 +427,7 @@ fn may_hold_unsent_text(path: &Path) -> bool {
             );
         }
     }
-    let read = || -> rusqlite::Result<Vec<String>> {
+    let read = || -> rusqlite::Result<bool> {
         let connection = Connection::open_with_flags(
             crate::secure_file::sqlite_path(path),
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -422,23 +435,35 @@ fn may_hold_unsent_text(path: &Path) -> bool {
         let mut statement = connection.prepare(
             "SELECT value FROM metadata WHERE key LIKE 'workspace:%:navigation:unsent_text'",
         )?;
-        let values = statement
-            .query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(values)
-    };
-    !read().is_ok_and(|values| {
-        values.iter().all(|value| {
-            serde_json::from_str::<crate::model::UnsentText>(value)
+        let outside_chats = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if outside_chats.iter().any(|value| {
+            !serde_json::from_str::<crate::model::UnsentText>(value)
                 .is_ok_and(|unsent| unsent.is_empty())
-        })
-    })
+        }) {
+            return Ok(true);
+        }
+        if chats {
+            let mut statement = connection.prepare(
+                "SELECT EXISTS(SELECT 1 FROM metadata
+                 WHERE key LIKE 'workspace:%:navigation:' || ?1 AND value NOT IN ('{}', '[]'))",
+            )?;
+            for field in crate::model::UNSENT_CHAT_FIELDS {
+                if statement.query_row([field], |row| row.get(0))? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    };
+    read().unwrap_or(true)
 }
 
 /// Only the UI opens windows; a build that can't read their stores removes
 /// none.
 #[cfg(not(any(feature = "ui", feature = "host")))]
-fn may_hold_unsent_text(_path: &Path) -> bool {
+fn may_hold_unsent_text(_path: &Path, _chats: bool) -> bool {
     true
 }
 
@@ -706,6 +731,54 @@ mod tests {
 
         assert_eq!(reap(&[]), 1);
         assert!(!directory.exists());
+    }
+
+    /// For as long as a closed chat's draft. Its window may have only been
+    /// copied that text, so it isn't kept for good.
+    #[cfg(any(feature = "ui", feature = "host"))]
+    #[test]
+    fn a_window_with_unsent_chat_text_is_kept_for_a_month() {
+        const HOUR: Duration = Duration::from_secs(3600);
+        const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+        let data = private_tempdir();
+        let runtime = private_tempdir();
+        let store = |drafts: &str, closed: Duration| {
+            let directory = data
+                .path()
+                .join("windows")
+                .join(super::super::fresh_window_slot());
+            fs::create_dir_all(&directory).unwrap();
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+            let database = directory.join(WINDOW_DB_FILE);
+            let store = rusqlite::Connection::open(&database).unwrap();
+            store
+                .execute_batch("CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+                .unwrap();
+            store
+                .execute(
+                    "INSERT INTO metadata VALUES('workspace:1:navigation:chat_drafts', ?1)",
+                    [drafts],
+                )
+                .unwrap();
+            drop(store);
+            for path in [&database, &directory] {
+                fs::File::open(path)
+                    .unwrap()
+                    .set_modified(SystemTime::now() - closed)
+                    .unwrap();
+            }
+            directory
+        };
+        let typed = r#"{"chat":"still writing this"}"#;
+        let written = store(typed, 29 * DAY);
+        let forgotten = store(typed, 31 * DAY);
+        let empty = store("{}", DAY);
+        let reaped =
+            reap_stale_device_windows(data.path(), runtime.path(), HOUR, HOUR, &[]).unwrap();
+        assert_eq!(reaped, 2);
+        assert!(written.join(WINDOW_DB_FILE).is_file());
+        assert!(!forgotten.exists());
+        assert!(!empty.exists());
     }
 
     /// It holds no lock until its device has answered, and trying one then
