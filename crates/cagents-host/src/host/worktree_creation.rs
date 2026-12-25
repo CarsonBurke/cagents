@@ -6,6 +6,9 @@
 //! is settled when it opens. A daemon upgrade or shutdown is refused while a
 //! creation runs, as for a removal.
 //!
+//! A worktree made by a device operation, as for a phone, has no journal: its
+//! request makes it and is only counted here while it does.
+//!
 //! Lock order: `journal`, then `creations`, then `unheard`. The journal lock is held while a
 //! creation is admitted and while leftovers are settled, never while one
 //! runs, so settling can't touch a journal entry whose creation is under way.
@@ -26,6 +29,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicUsize, Ordering},
         mpsc::{self, SyncSender},
     },
     time::Instant,
@@ -52,9 +56,20 @@ pub(in crate::host) struct Creations {
     /// one still on its way to here starts nothing. The oldest go first.
     unheard: Mutex<VecDeque<OperationId>>,
     followers: Mutex<BTreeMap<uuid::Uuid, SyncSender<()>>>,
+    /// Creations that run in a device operation, without a journal.
+    unjournaled: AtomicUsize,
     /// The journal's file, or this instance's own.
     #[cfg(test)]
     path: Option<PathBuf>,
+}
+
+/// A creation that runs in a device operation, until dropped.
+pub(in crate::host) struct Creating(Arc<Creations>);
+
+impl Drop for Creating {
+    fn drop(&mut self) {
+        self.0.unjournaled.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 enum Creation {
@@ -127,7 +142,19 @@ impl Creations {
             .ok_or_else(|| "This computer has no data directory for cagents.".into())
     }
 
+    /// Counts a creation that a device operation runs itself. Caller holds
+    /// shared control admission, which orders this before the exclusive
+    /// admission that an upgrade or shutdown takes.
+    pub(in crate::host) fn begin(self: &Arc<Self>) -> Creating {
+        self.unjournaled.fetch_add(1, Ordering::SeqCst);
+        Creating(Arc::clone(self))
+    }
+
     pub(in crate::host) fn running(&self) -> bool {
+        self.unjournaled.load(Ordering::SeqCst) > 0 || self.journaled_running()
+    }
+
+    fn journaled_running(&self) -> bool {
         lock(&self.creations)
             .values()
             .any(|creation| matches!(creation, Creation::Running { .. }))
@@ -359,7 +386,8 @@ impl Creations {
             let store = self.opened(&mut journal)?;
             // Something may have settled since, such as a Git that outlived
             // the daemon that started it.
-            if !self.running() && lock(&self.creations).values().any(Creation::unsettled) {
+            if !self.journaled_running() && lock(&self.creations).values().any(Creation::unsettled)
+            {
                 self.settle(&store)?;
             }
         }

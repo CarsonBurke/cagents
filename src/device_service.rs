@@ -1024,7 +1024,14 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
     // Waiting for another change to the repository counts too.
     let deadline = std::time::Instant::now() + CHECKOUT_BUDGET;
     let root = std::fs::canonicalize(root).map_err(|error| error.to_string())?;
-    let lock = mutation_lock(root.clone());
+    let lock = match &operation {
+        GitOperation::Worktrees
+        | GitOperation::CreateWorktree { .. }
+        | GitOperation::CreateWorktreeFromBranch { .. }
+        | GitOperation::RecreateWorktree { .. }
+        | GitOperation::CheckWorktreeRemoval { .. } => worktrees_lock(&root),
+        _ => mutation_lock(root.clone()),
+    };
     let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
     let mut command = git_command(&root);
     let staging = matches!(&operation, GitOperation::Stage { .. });
@@ -1703,7 +1710,7 @@ impl PreparedWorktreeRemoval {
     ) -> Result<Self, String> {
         let root = root.canonicalize().map_err(worktree_path_error)?;
         let path = managed_worktree_path(&root, name)?;
-        let lock = mutation_lock(root.clone());
+        let lock = worktrees_lock(&root);
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
         Self::prepare_locked(root, &path, expected)
     }
@@ -1786,7 +1793,7 @@ impl PreparedWorktreeRemoval {
     /// Check the content after the daemon reserves the checkout and before
     /// it closes any sessions.
     pub fn ensure_removable(&self) -> Result<(), String> {
-        let lock = mutation_lock(self.root.clone());
+        let lock = worktrees_lock(&self.root);
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
         let result = check_removable_worktree(&self.root, self.checkout.path());
         self.ensure_current()?;
@@ -1854,9 +1861,10 @@ impl PreparedWorktreeRemoval {
     ) -> Result<Reply, String> {
         use crate::process::CancellationToken;
         let path = self.checkout.path();
-        // Worktree creation and deletion address the main checkout. Source
-        // control writes, including detached commits, address the linked one.
-        let root_lock = mutation_lock(self.root.clone());
+        // Creating and deleting worktrees takes the project's lock for them.
+        // Source control writes, including detached commits, take the
+        // checkout's own.
+        let root_lock = worktrees_lock(&self.root);
         let checkout_lock = mutation_lock(path.to_owned());
         let _root_guard = root_lock.lock().unwrap_or_else(|p| p.into_inner());
         let _checkout_guard = checkout_lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -2018,7 +2026,7 @@ pub fn check_worktree_removal(
         Ok(path) => path,
         Err(refusal) => return Ok(worktree_removal::CheckOutcome::Refused(refusal)),
     };
-    let lock = mutation_lock(root.clone());
+    let lock = worktrees_lock(&root);
     let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
     let removal = match PreparedWorktreeRemoval::prepare_locked(root.clone(), &path, None) {
         Ok(removal) => removal,
@@ -3716,6 +3724,14 @@ pub fn mutation_lock(path: PathBuf) -> std::sync::Arc<std::sync::Mutex<()>> {
     let lock = std::sync::Arc::new(std::sync::Mutex::new(()));
     locks.insert(path, std::sync::Arc::downgrade(&lock));
     lock
+}
+
+/// Orders what makes, lists and removes the worktrees of the main checkout
+/// `root`. It is not the lock of that checkout's own files, whose status,
+/// staging and commits must not wait minutes for another worktree's files.
+#[cfg(feature = "host")]
+fn worktrees_lock(root: &std::path::Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    mutation_lock(root.join(".git/worktrees"))
 }
 
 /// Checks a worktree name the device creates or removes under `.worktrees`.
