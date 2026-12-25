@@ -5161,5 +5161,6 @@ impl Runtime {
         self.presentation_revision = self.presentation_revision.wrapping_add(1);
         self.find_navigation.changed_document();
         self.refresh_find();
+        images::sync_answer_viewer(self);
     }
 }
