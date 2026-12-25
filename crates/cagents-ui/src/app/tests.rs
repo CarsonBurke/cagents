@@ -16106,6 +16106,7 @@ impl<'a> Keyboard<'a> {
             .get(&control.to_string())
             .unwrap_or_else(|| panic!("{control} is in the window"))
             .center();
+        let landing = self.app.has_landing();
         let (messages, _) = self.events(
             &[
                 iced::Event::Mouse(mouse::Event::CursorMoved { position: at }),
@@ -16114,7 +16115,9 @@ impl<'a> Keyboard<'a> {
             ],
             mouse::Cursor::Available(at),
         );
-        for message in messages {
+        // The window hears of a press as well while the keyboard waits.
+        let heard = landing.then_some(Message::Landing(keyboard_focus::LandingEvent::Pressed));
+        for message in messages.into_iter().chain(heard) {
             self.update(message);
         }
     }
@@ -19968,6 +19971,7 @@ fn closing_a_chain_of_pages_steps_back_to_where_it_began() {
             drop(app.update(Message::CommitClose(page)));
             assert!(!app.card_state(page).unwrap().existence.is_open());
             assert_eq!(app.workspace.focused(), Some(back));
+            assert!(!app.has_landing(), "the next chord closes the next one");
         }
         assert_eq!(app.workspace.order().collect::<Vec<_>>(), ids);
     }

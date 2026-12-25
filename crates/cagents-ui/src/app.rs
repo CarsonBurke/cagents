@@ -2189,6 +2189,17 @@ impl Application for Cagents {
                 .then_some(Message::NotificationUi(notification_ui::Action::Used))
             }));
         }
+        if self.has_landing() {
+            // Wherever it lands: what is typed next isn't for the lost pane.
+            subscriptions.push(event::listen_with(|event, _, _| {
+                matches!(
+                    event,
+                    iced::Event::Mouse(iced::mouse::Event::ButtonPressed(_))
+                        | iced::Event::Touch(iced::touch::Event::FingerPressed { .. })
+                )
+                .then_some(Message::Landing(keyboard_focus::LandingEvent::Pressed))
+            }));
+        }
         subscriptions.extend(self.device_health_subscription());
         subscriptions.extend(part!("device mirrors", self.device_mirror_subscription()));
         if let Some(session) = &self.session {

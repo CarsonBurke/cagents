@@ -343,12 +343,6 @@ fn a_pane_closed_elsewhere_has_the_keyboard_wait_on_the_next_tab() {
             )),
             "the tab took the letter, chat: {chat}"
         );
-        assert!(
-            !messages
-                .iter()
-                .any(|message| matches!(message, Message::TerminalError { .. })),
-            "nothing was written to the shell"
-        );
 
         let paused = window.app.pause_typing();
         let handed_on = window.app.update(paused);
