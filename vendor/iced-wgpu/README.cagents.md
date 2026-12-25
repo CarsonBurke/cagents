@@ -68,7 +68,10 @@ retained layers still draw. Image layers therefore keep their instances
 through a trim, clearing each one when it is next prepared, and clear the
 layers a frame left unused. Another window may evict glyphs this window's
 layers draw, so any eviction makes this window prepare in full on its next
-frame. The atlas growing does not: every glyph keeps its place. Meshes are
+frame. The atlas growing does not: every glyph keeps its place. A frame with
+text the atlas had no room for is not remembered, so the next one prepares in
+full. Such a group also keeps its own renderer, where upstream gave it to the
+next group and drew the rest one place off. Meshes are
 projected onto the multisampled targets every
 window shares, so a window prepares in full too once another has grown them.
 A finished background raster upload (> 2 MiB) increments the renderer's upload
@@ -79,7 +82,9 @@ prepares again and draws it (#3518).
 `large_raster_upload_notifies_and_renders_on_retained_present` in
 `vendor/iced-wgpu` covers the background upload path.
 `a_window_and_its_dialog_both_present_unchanged_layers_again` covers two
-renderers sharing the atlas. Both are skipped without a graphics adapter:
+renderers sharing the atlas, and
+`a_frame_whose_text_did_not_fit_is_prepared_again` a full atlas. All are
+skipped without a graphics adapter:
 
 ```sh
 scripts/cargo-gate test --manifest-path vendor/iced-wgpu/Cargo.toml --features image image::cache::tests

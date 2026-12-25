@@ -76,6 +76,8 @@ struct Upload {
     transformation: Transformation,
     version: usize,
     group_version: usize,
+    /// Whether the atlas had room for all of it.
+    fits: bool,
     text: sync::Weak<[Text]>,
     _atlas: sync::Weak<()>,
 }
@@ -105,6 +107,7 @@ impl Storage {
             .zip(self.uploads.get(&cache.id))
     }
 
+    /// Returns whether the atlas had room for all of the text.
     fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -116,7 +119,7 @@ impl Storage {
         cache: &Cache,
         new_transformation: Transformation,
         bounds: Rectangle,
-    ) {
+    ) -> bool {
         let group_count = self.groups.len();
 
         let group = self.groups.entry(cache.group).or_insert_with(|| {
@@ -143,9 +146,10 @@ impl Storage {
                 if upload.version != cache.version
                     || upload.group_version != group.version
                     || upload.transformation != new_transformation
+                    || !upload.fits
                 {
-                    if !cache.text.is_empty() {
-                        let _ = prepare(
+                    upload.fits = cache.text.is_empty()
+                        || prepare(
                             device,
                             queue,
                             viewport,
@@ -156,12 +160,13 @@ impl Storage {
                             &cache.text,
                             bounds,
                             new_transformation,
-                        );
-                    }
+                        )
+                        .is_ok();
 
-                    // Only trim if glyphs have changed
-                    group.should_trim =
-                        group.should_trim || upload.version != cache.version;
+                    // Only trim if glyphs have changed, or need the room
+                    group.should_trim = group.should_trim
+                        || upload.version != cache.version
+                        || !upload.fits;
 
                     upload.text = Arc::downgrade(&cache.text);
                     upload.version = cache.version;
@@ -170,6 +175,8 @@ impl Storage {
 
                     upload.buffer_cache.trim();
                 }
+
+                upload.fits
             }
             hash_map::Entry::Vacant(entry) => {
                 let mut renderer = cryoglyph::TextRenderer::new(
@@ -181,8 +188,8 @@ impl Storage {
 
                 let mut buffer_cache = BufferCache::new();
 
-                if !cache.text.is_empty() {
-                    let _ = prepare(
+                let fits = cache.text.is_empty()
+                    || prepare(
                         device,
                         queue,
                         viewport,
@@ -193,8 +200,8 @@ impl Storage {
                         &cache.text,
                         bounds,
                         new_transformation,
-                    );
-                }
+                    )
+                    .is_ok();
 
                 let _ = entry.insert(Upload {
                     renderer,
@@ -202,17 +209,20 @@ impl Storage {
                     transformation: new_transformation,
                     version: 0,
                     group_version: group.version,
+                    fits,
                     text: Arc::downgrade(&cache.text),
                     _atlas: Arc::downgrade(&group.handle),
                 });
 
-                group.should_trim = cache.group.is_singleton();
+                group.should_trim = cache.group.is_singleton() || !fits;
 
                 log::debug!(
                     "New text upload: {} (total: {})",
                     cache.id.0,
                     self.uploads.len()
                 );
+
+                fits
             }
         }
     }
@@ -430,6 +440,8 @@ impl State {
         Self::default()
     }
 
+    /// Returns whether the atlases had room for all of the text. What didn't
+    /// fit isn't drawn as it should be, and has to be prepared again.
     pub fn prepare(
         &mut self,
         pipeline: &Pipeline,
@@ -440,8 +452,9 @@ impl State {
         batch: &Batch,
         layer_bounds: Rectangle,
         layer_transformation: Transformation,
-    ) {
+    ) -> bool {
         let mut atlas = pipeline.atlas.write().expect("Write to text atlas");
+        let mut fits = true;
 
         for item in batch {
             match item {
@@ -484,7 +497,7 @@ impl State {
                         continue;
                     }
 
-                    match prepare(
+                    *prepared = match prepare(
                         device,
                         queue,
                         &viewport.0,
@@ -496,31 +509,30 @@ impl State {
                         bounds,
                         transformation,
                     ) {
-                        Ok(cached) => {
-                            *prepared = Some(Prepared {
-                                text: text.clone(),
-                                bounds,
-                                transformation,
-                                resolution,
-                                cached,
-                            });
-
-                            self.prepare_layer += 1;
-                        }
+                        Ok(cached) => Some(Prepared {
+                            text: text.clone(),
+                            bounds,
+                            transformation,
+                            resolution,
+                            cached,
+                        }),
                         Err(cryoglyph::PrepareError::AtlasFull) => {
-                            *prepared = None;
-
                             // If the atlas cannot grow, then all bets are off.
                             // Instead of panicking, we will just pray that the result
                             // will be somewhat readable...
+                            fits = false;
+                            None
                         }
-                    }
+                    };
+
+                    // `render` counts every group, also one that didn't fit.
+                    self.prepare_layer += 1;
                 }
                 Item::Cached {
                     transformation,
                     cache,
                 } => {
-                    self.storage.prepare(
+                    fits &= self.storage.prepare(
                         device,
                         queue,
                         &viewport.0,
@@ -534,6 +546,8 @@ impl State {
                 }
             }
         }
+
+        fits
     }
 
     pub fn render<'a>(
@@ -843,7 +857,9 @@ mod tests {
 
     /// The renderers of a window and of a dialog over it, which share an
     /// engine, or `None` without an adapter.
-    fn window_and_dialog() -> Option<[Renderer; 2]> {
+    fn window_and_dialog(
+        required_limits: wgpu::Limits,
+    ) -> Option<[Renderer; 2]> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::from_env()
                 .unwrap_or(wgpu::Backends::PRIMARY | wgpu::Backends::GL),
@@ -854,8 +870,11 @@ mod tests {
         )
         .ok()?;
         let (device, queue) =
-            ready(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-                .ok()?;
+            ready(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_limits,
+                ..Default::default()
+            }))
+            .ok()?;
         let engine = Engine::new(
             &adapter,
             device,
@@ -876,6 +895,12 @@ mod tests {
         let bounds = Rectangle::with_size(Size::new(SIZE as f32, SIZE as f32));
 
         renderer.reset(bounds);
+        fill(renderer, content, size);
+    }
+
+    fn fill(renderer: &mut Renderer, content: &str, size: f32) {
+        let bounds = Rectangle::with_size(Size::new(SIZE as f32, SIZE as f32));
+
         renderer.fill_text(
             Text {
                 content: content.to_owned(),
@@ -897,7 +922,9 @@ mod tests {
 
     #[test]
     fn a_window_and_its_dialog_both_present_unchanged_layers_again() {
-        let Some([mut window, mut dialog]) = window_and_dialog() else {
+        let Some([mut window, mut dialog]) =
+            window_and_dialog(wgpu::Limits::default())
+        else {
             eprintln!("skipped: no wgpu adapter to render with");
             return;
         };
@@ -929,5 +956,37 @@ mod tests {
             "the window's text is drawn from glyphs that are gone"
         );
         assert_ne!(window.prepared, prepared[0], "nothing was evicted");
+    }
+
+    #[test]
+    fn a_frame_whose_text_did_not_fit_is_prepared_again() {
+        // The atlas grows no further than a texture may.
+        let Some([mut window, mut dialog]) = window_and_dialog(wgpu::Limits {
+            max_texture_dimension_2d: 2048,
+            ..wgpu::Limits::default()
+        }) else {
+            eprintln!("skipped: no wgpu adapter to render with");
+            return;
+        };
+        let viewport = Viewport::with_physical_size(Size::new(SIZE, SIZE), 1.0);
+
+        write(&mut dialog, "Working", 16.0);
+        let shown = dialog.screenshot(&viewport, Color::BLACK);
+        assert!(dialog.prepared.is_some());
+
+        // More text follows the text that doesn't fit.
+        write(
+            &mut window,
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+            800.0,
+        );
+        let bounds = Rectangle::with_size(Size::new(SIZE as f32, SIZE as f32));
+        window.with_layer(bounds, |window| fill(window, "Working", 16.0));
+        let _ = window.screenshot(&viewport, Color::BLACK);
+        assert_eq!(window.prepared, None, "a frame that didn't fit is kept");
+
+        write(&mut window, "Working", 16.0);
+        assert!(window.screenshot(&viewport, Color::BLACK) == shown);
+        assert!(window.prepared.is_some());
     }
 }
