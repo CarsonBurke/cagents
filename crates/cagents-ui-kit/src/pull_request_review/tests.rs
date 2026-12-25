@@ -1840,6 +1840,28 @@ fn repository_search_adds_to_local_matches_and_clearing_keeps_loaded_depth() {
 }
 
 #[test]
+fn a_pull_request_search_with_text_can_be_cleared_in_its_field() {
+    use crate::ui_controls::accessibility_probe::press_field_end;
+    let (mut state, _) = state();
+    drop(state.set_source(Some(ReviewSource {
+        repository: target(1).repository,
+        worktree: "/repo".into(),
+    })));
+    let press = |state: &State, modal_open: bool| {
+        press_field_end(|| state.browser(modal_open), "Search title, #123, @author")
+    };
+    assert!(press(&state, false).is_empty(), "there is nothing to clear");
+
+    drop(state.update(Action::BrowserQuery("login".into())));
+    assert!(press(&state, true).is_empty());
+    let pressed = press(&state, false);
+    assert!(
+        matches!(pressed.as_slice(), [Action::BrowserQuery(query)] if query.is_empty()),
+        "{pressed:?}"
+    );
+}
+
+#[test]
 fn browser_pages_are_lazy_deduplicated_and_retryable() {
     let (mut state, _) = state();
     drop(state.set_source(Some(ReviewSource {

@@ -139,6 +139,50 @@ pub fn control_bounds<Message>(
         .collect()
 }
 
+/// What a press at the end of the field named `name` in `view` asks for,
+/// where [`clear`](super::field::clear) stands when the field has one.
+///
+/// A field doesn't list the controls inside it among the named ones, so the
+/// press goes by position.
+pub fn press_field_end<'a, Message: 'a>(
+    view: impl Fn() -> Element<'a, Message>,
+    name: &str,
+) -> Vec<Message> {
+    use cosmic::iced::advanced::clipboard;
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Point};
+
+    let bounds = control_bounds(view(), 900.0)
+        .into_iter()
+        .find_map(|(control, bounds)| (control == name).then_some(bounds))
+        .expect("the view has the field");
+    // Within the inset of the edge, and half the control's own width in.
+    let at = Point::new(
+        bounds.x + bounds.width - crate::design::list::INSET - 9.0,
+        bounds.center_y(),
+    );
+    let mut renderer = headless_renderer();
+    let mut ui = UserInterface::build(
+        view(),
+        Size::new(900.0, 2000.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    let mut messages = Vec::new();
+    let _ = ui.update(
+        &[
+            Event::Mouse(mouse::Event::CursorMoved { position: at }),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ],
+        mouse::Cursor::Available(at),
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut messages,
+    );
+    messages
+}
+
 struct NamedControl {
     name: String,
     bounds: Rectangle,

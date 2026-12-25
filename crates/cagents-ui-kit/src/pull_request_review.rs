@@ -4839,10 +4839,16 @@ impl State {
             windowed,
             |offset, height| Action::BrowserViewport { offset, height },
         );
-        let controls = widget::column::with_children(vec![
+        let mut find =
             crate::ui_controls::field::search("Search title, #123, @author", &self.browser_query)
-                .on_input(Action::BrowserQuery)
-                .into(),
+                .on_input(Action::BrowserQuery);
+        if !modal_open && !self.browser_query.is_empty() {
+            find = find.trailing_icon(crate::ui_controls::field::clear(Action::BrowserQuery(
+                String::new(),
+            )));
+        }
+        let controls = widget::column::with_children(vec![
+            find.into(),
             crate::ui_controls::field::select(
                 &BrowserFilter::ALL,
                 Some(self.browser_filter as usize),
