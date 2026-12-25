@@ -1114,15 +1114,25 @@ fn an_update_lets_go_of_the_launch_fence_and_takes_it_back() {
     let fence = daemon_admission::fence_path_in(runtime.path());
     let held = || exclusive_lock_is_held(&open_owned_lock(&fence).unwrap()).unwrap();
 
-    let held_meanwhile = guard.while_free(Duration::ZERO, held).unwrap();
-    assert!(!held_meanwhile);
+    let held_meanwhile = guard.while_free(Duration::ZERO, || io::Result::Ok(held()));
+    assert!(!held_meanwhile.unwrap());
     assert!(held());
 
     // Somebody opened a window and hasn't let go yet.
-    let opening = guard.while_free(Duration::ZERO, || {
-        owned_lock(&fence, libc::LOCK_SH | libc::LOCK_NB).unwrap()
+    let open_window = || owned_lock(&fence, libc::LOCK_SH | libc::LOCK_NB).unwrap();
+    let opening = guard.while_free(Duration::ZERO, || io::Result::Ok(open_window()));
+    let error = opening.err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+
+    // Why the update can't go on is what a person wants to know.
+    let mut window = None;
+    let failed = guard.while_free(Duration::ZERO, || {
+        window = Some(open_window());
+        Err::<(), _>(io::Error::other("the new window didn't open"))
     });
-    assert_eq!(opening.err().unwrap().kind(), io::ErrorKind::WouldBlock);
+    let error = failed.err().unwrap();
+    assert_eq!(error.to_string(), "the new window didn't open");
+    drop(window);
 }
 
 #[cfg(target_os = "linux")]
@@ -2188,6 +2198,32 @@ fn a_window_first_asked_near_the_deadline_has_time_to_answer() {
     for window in windows {
         window.join().unwrap();
     }
+}
+
+/// A window takes its slot some time before it can be asked anything.
+#[test]
+fn a_window_that_is_just_opening_is_asked_once_it_listens() {
+    let runtime = tempdir().unwrap();
+    let path = runtime.path();
+    let lease = owned_lock(&path.join(slot_lock_name(PRIMARY_WINDOW)), libc::LOCK_EX).unwrap();
+    let socket = path.join(slot_socket_name(PRIMARY_WINDOW));
+    let window = std::thread::spawn(move || {
+        let _lease = lease;
+        std::thread::sleep(Duration::from_millis(100));
+        let listener = crate::descriptor::bind(socket).unwrap();
+        for action in ["update-prepare", "update-cancel"] {
+            let (stream, _) = crate::descriptor::accept(&listener).unwrap();
+            assert_eq!(read_capped_line(&stream).unwrap(), action);
+            writeln!(&stream, "ok").unwrap();
+        }
+    });
+    let mut guard = guard_in(path);
+    let slots = guard
+        .prepare_windows_waiting(Duration::from_secs(10), |_| Ok::<_, io::Error>(()))
+        .unwrap();
+    assert_eq!(slots, [PRIMARY_WINDOW]);
+    drop(guard);
+    window.join().unwrap();
 }
 
 #[test]

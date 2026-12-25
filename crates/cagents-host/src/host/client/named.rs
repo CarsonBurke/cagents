@@ -24,8 +24,9 @@ use crate::terminal_ipc::named::{
     ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached,
     StartAttachedReply, StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply,
     TerminalHookActivity, UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport,
-    UsageReportReply, WatchFiles, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply,
-    WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply, WorktreeCreation,
+    UsageReportReply, WatchFiles, WorkFetch, WorkHolders, WorkHoldersReply, WorkSentBack,
+    WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply,
+    WorktreeCreation,
 };
 
 mod accounts;
@@ -88,10 +89,9 @@ pub(super) fn serve(
         )
         .is_ok();
     }
-    if let Err(error) = host
-        .lifecycle()
-        .taking_up()
-        .wait_for(host, needs(&frame, capability))
+    let taking_up = host.lifecycle().taking_up();
+    if !taking_up.has_everything()
+        && let Err(error) = taking_up.wait_for(host, needs(&frame, capability))
     {
         return push_error(delivery, host, frame.request_id, error).is_ok();
     }
@@ -319,6 +319,7 @@ fn dispatch(
         Some(crate::work::PlanClearing::CAPABILITY) => {
             worktrees::plan_clearing(host, client_id, frame, proof)
         }
+        Some(WorkFetch::CAPABILITY) => worktrees::fetch(host, client_id, frame, proof),
         Some(device_service::file_upload::TerminalFilePart::CAPABILITY) => {
             device::receive_terminal_file(host, client_id, frame, proof)
         }

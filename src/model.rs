@@ -692,8 +692,8 @@ pub struct KeptChatDraft {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unconfirmed: Vec<UnconfirmedMessage>,
     /// Whether the window that closed the chat still holds attachments its
-    /// device never received. They last no longer than that window, so
-    /// storage never says so.
+    /// device never received. What carries those to its next process says so,
+    /// and storage never does.
     #[serde(skip)]
     pub unsent_attachments: bool,
     pub closed_at_unix_ms: i64,

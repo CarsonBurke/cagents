@@ -1138,8 +1138,8 @@ pub(in crate::host) fn restore_orphaned_native_preserving(
             taking_up.settled(host, Kind::Native, record.terminal, Left::Returning);
             return true;
         }
-        let otherwise = match reattach_orphan(host, record, &proof, preserved, |source| {
-            begun.first(&source.launch)
+        let otherwise = match reattach_orphan(host, record, &proof, preserved, |orphan| {
+            begun.first(orphan)
         }) {
             // One that is still being reattached can fail and give its room back.
             Err(error) if error.code == ProtocolErrorCode::ChatCapacity => return false,
@@ -1165,22 +1165,39 @@ pub(in crate::host) fn restore_orphaned_native_preserving(
     Ok(())
 }
 
+/// What a helper that an earlier daemon left says it has.
+struct Orphan {
+    source: Session,
+    /// The conversation as its provider names it. The source of a chat that was
+    /// started under the daemon that left doesn't name it yet.
+    confirmed: Option<String>,
+}
+
+impl Orphan {
+    fn names(&self) -> impl Iterator<Item = &str> {
+        let launched = &self.source.launch.session_id;
+        launched.iter().chain(&self.confirmed).map(String::as_str)
+    }
+}
+
 /// The conversations whose reattachment has begun. Two helpers can hold one
 /// conversation, and only one of them can be its writer here. The second waits
 /// for what becomes of the first, which would refuse it while it is still
-/// being reattached. So does one that doesn't say which conversation it holds.
+/// being reattached. One that has no name yet can't be told from another later
+/// either, so it waits for none.
 #[derive(Default)]
-struct Begun(Mutex<Vec<chat::Launch>>);
+struct Begun(Mutex<Vec<(Provider, String)>>);
 
 impl Begun {
-    fn first(&self, launch: &chat::Launch) -> bool {
+    fn first(&self, orphan: &Orphan) -> bool {
+        let provider = orphan.source.launch.provider;
         let mut begun = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        let first = launch.session_id.is_some()
-            && !begun.iter().any(|other| same_conversation(other, launch));
-        if first {
-            begun.push(launch.clone());
+        let mut named = begun.iter().filter(|(other, _)| *other == provider);
+        if named.any(|(_, taken)| orphan.names().any(|name| name == taken)) {
+            return false;
         }
-        first
+        begun.extend(orphan.names().map(|name| (provider, name.to_owned())));
+        true
     }
 }
 
@@ -1209,12 +1226,12 @@ pub(in crate::host) fn reattach_left<A>(
     proof: &HostSessionProof,
     admit: impl FnOnce() -> Option<A>,
 ) -> Option<Left> {
-    let reattached = inspect_orphan(host, record, proof).and_then(|source| {
+    let reattached = inspect_orphan(host, record, proof).and_then(|orphan| {
         let Some(_admitted) = admit() else {
             return Ok(false);
         };
         // The start had already found that no update stopped it.
-        reattach(host, record, &source, true).map(|()| true)
+        reattach(host, record, &orphan.source, true).map(|()| true)
     });
     match reattached {
         Ok(true) => None,
@@ -1225,19 +1242,20 @@ pub(in crate::host) fn reattach_left<A>(
 
 /// Reattaches the conversation of one helper that an earlier daemon left, or
 /// finishes the exit that daemon had begun. Its failure is this conversation's
-/// alone. Returns false, changing nothing, when `begin` refuses its source.
+/// alone. Returns false, changing nothing, when `begin` refuses it.
 fn reattach_orphan(
     host: &SharedHost,
     record: &registry::Record,
     proof: &HostSessionProof,
     preserved: &std::collections::BTreeSet<TerminalId>,
-    begin: impl FnOnce(&Session) -> bool,
+    begin: impl FnOnce(&Orphan) -> bool,
 ) -> Result<bool, ProtocolError> {
-    let source = inspect_orphan(host, record, proof)?;
-    if !begin(&source) {
+    let orphan = inspect_orphan(host, record, proof)?;
+    if !begin(&orphan) {
         return Ok(false);
     }
-    reattach(host, record, &source, preserved.contains(&source.id)).map(|()| true)
+    let source = &orphan.source;
+    reattach(host, record, source, preserved.contains(&source.id)).map(|()| true)
 }
 
 /// Which conversation the helper says it has.
@@ -1245,17 +1263,25 @@ fn inspect_orphan(
     host: &SharedHost,
     record: &registry::Record,
     proof: &HostSessionProof,
-) -> Result<Session, ProtocolError> {
+) -> Result<Orphan, ProtocolError> {
     let taking_up = host.lifecycle().taking_up();
     if Handle::is_remote_record(record) {
         taking_up.ask(ACTOR_INSPECTION, |answer_by| {
-            Handle::inspect_remote_until(record, proof.clone(), answer_by)
-                .map(|inspection| inspection.source)
+            Handle::inspect_remote_until(record, proof.clone(), answer_by).map(|inspection| {
+                Orphan {
+                    source: inspection.source,
+                    confirmed: inspection.state.session_id,
+                }
+            })
         })
     } else {
         taking_up.ask(HOLDER_INSPECTION, |answer_by| {
-            chat::native_holder::inspect_sources_until(record, proof, &[], answer_by)
-                .map(|(recovery, _)| recovery.source)
+            chat::native_holder::inspect_sources_until(record, proof, &[], answer_by).map(
+                |(recovery, _)| Orphan {
+                    source: recovery.source,
+                    confirmed: recovery.confirmed_thread,
+                },
+            )
         })
     }
     .map_err(retryable_unavailable)
@@ -1284,23 +1310,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_conversation_begins_once_and_an_unnamed_one_after_the_others() {
-        let mut launch = crate::chat::fresh_session(
-            Provider::Codex,
-            TerminalId::new(),
-            "/var/tmp".into(),
-            &crate::account::Account::system(Provider::Codex),
-        )
-        .unwrap()
-        .launch;
+    fn a_conversation_begins_once_by_either_of_its_names() {
+        let orphan = |launched: Option<&str>, confirmed: Option<&str>| {
+            let mut source = crate::chat::fresh_session(
+                Provider::Codex,
+                TerminalId::new(),
+                "/var/tmp".into(),
+                &crate::account::Account::system(Provider::Codex),
+            )
+            .unwrap();
+            source.launch.session_id = launched.map(Into::into);
+            Orphan {
+                source,
+                confirmed: confirmed.map(Into::into),
+            }
+        };
         let begun = Begun::default();
-        launch.session_id = None;
-        assert!(!begun.first(&launch));
-        launch.session_id = Some("one".into());
-        assert!(begun.first(&launch));
-        assert!(!begun.first(&launch));
-        launch.session_id = Some("another".into());
-        assert!(begun.first(&launch));
+        // Started under the daemon that left, so only its provider names it.
+        assert!(begun.first(&orphan(None, Some("one"))));
+        assert!(!begun.first(&orphan(Some("one"), Some("one"))));
+        assert!(begun.first(&orphan(Some("another"), Some("cleared since"))));
+        assert!(!begun.first(&orphan(None, Some("another"))));
+        assert!(!begun.first(&orphan(Some("cleared since"), None)));
+        // Nothing would tell these apart after the others either.
+        assert!(begun.first(&orphan(None, None)));
+        assert!(begun.first(&orphan(None, None)));
+        let mut elsewhere = orphan(Some("one"), None);
+        elsewhere.source.launch.provider = Provider::Claude;
+        assert!(begun.first(&elsewhere));
     }
 
     #[test]

@@ -326,6 +326,12 @@ impl TakingUp {
         self.is(Phase::Open)
     }
 
+    /// Whether nothing has to wait, whatever it is about. Takes no lock, so it
+    /// costs a request nothing to ask.
+    pub(super) fn has_everything(&self) -> bool {
+        self.is_open() && self.returning.load(Ordering::Acquire) == 0
+    }
+
     /// How many sessions are still to come, until all are settled.
     pub(super) fn awaiting(&self) -> Option<u64> {
         self.is(Phase::Adopting)
@@ -376,7 +382,7 @@ impl TakingUp {
         host: &SharedHost,
         request: &ClientRequest,
     ) -> Result<(), ProtocolError> {
-        if self.is_open() && self.returning.load(Ordering::Acquire) == 0 {
+        if self.has_everything() {
             return Ok(());
         }
         let needs = Needs::of(request);

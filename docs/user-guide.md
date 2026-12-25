@@ -1045,7 +1045,7 @@ problem, its reason and the projects it affects.
 cagents work                      # this project, the newest 10 cards of each column
 cagents work --all                # every open project
 cagents work --project redact     # one project, by name or path
-cagents work --column in-review   # one column
+cagents work --column in-review   # one column (active, started/in-progress, in-review, landed, stale)
 cagents work --limit 0            # every card
 cagents work --fresh              # rescan and poll GitHub first, up to 30 s
 cagents work --json               # the cards listed, as JSON, with their projects and scope
@@ -1081,7 +1081,8 @@ or an agent's work. A card's column is the first of these that applies:
 | **In review** | An open pull request that is not a draft; the card shows its checks and review |
 | **Started** | Everything else: commits, changes, drafts and closed drafts |
 
-`cagents work pin BRANCH in-review` keeps a card in a column of your choice until
+`cagents work pin BRANCH in-review` keeps a card in a column of your choice
+(`active`, `started` or `in-progress`, `in-review`, `landed` or `stale`) until
 `cagents work unpin BRANCH`; a worktree's path names a card too. A branch's
 pin outlasts its worktree, and goes once the branch is gone or its pull request has
 merged or closed. A worktree's goes with the worktree. Where several pull
@@ -1419,6 +1420,7 @@ too old to report its ID always holds them up.
 
 ```sh
 cagents work rm --landed --dry-run               # what would go, and why the rest stays
+cagents work rm --landed --fetch --dry-run       # fetch remotes and refresh before judging
 cagents work rm --landed --yes                   # remove them, keeping their branches
 cagents work rm --landed --delete-branch --yes   # delete their branches too
 ```
@@ -2457,6 +2459,8 @@ To back up cagents' own list of chats, use SQLite's `.backup` command on the
 primary `sessions.sqlite3`, the `workspace-model.sqlite3` beside it, and each
 named-window `sessions.sqlite3` you use. If a window is open, include the
 `carried.sqlite3` beside its database: it can hold text you typed a moment ago.
+In a device's window, include the `carried` directory too: it holds pasted
+pictures that haven't reached the device.
 Keep `daemon-upgrade/` with the backup
 too: it can hold parts of a stopped chat that exist nowhere else. Don't copy it during
 an update. Account homes also hold credentials: copy only the
