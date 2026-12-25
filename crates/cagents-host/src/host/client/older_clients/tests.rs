@@ -133,6 +133,15 @@ fn a_client_in_the_range_may_do_all_but_prepare_an_update() {
     assert!(!client.admits_request(&ClientRequest::UpgradeImpact {
         policy: crate::update::impact::Policy::WhenIdle,
     }));
+    assert!(!client.admits_request(&ClientRequest::Agent {
+        authority: crate::agent_execution::Authority::default(),
+        operation: Operation::SuspendForUpdate {
+            chat: TerminalId::new(),
+        },
+    }));
+    let named = client.may_name(Capabilities::supported());
+    assert!(!named.contains(Capability::UpdateInterruptionImpact));
+    assert!(named.contains(Capability::AutomationJson));
     assert!(client.admits_message(&ServerMessage::CandidatesChanged));
     // Read by a person at a window as well as at a command.
     assert!(!client.refusal().message.contains("CLI"));

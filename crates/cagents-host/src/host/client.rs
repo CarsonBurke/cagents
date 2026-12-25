@@ -95,7 +95,12 @@ fn read_handshake_frame(
     read_first(
         &mut HandshakeReader { stream, deadline },
         MAX_CLIENT_FRAME_BYTES,
-        Hello::decode,
+        // Read as every later one of the connection is: in the protocol the
+        // frame begins with.
+        |payload| {
+            let (protocol, _) = postcard::take_from_bytes::<u16>(payload)?;
+            crate::terminal_ipc::decoding_from(protocol, || Hello::decode(payload))
+        },
     )
 }
 
@@ -627,7 +632,10 @@ fn serve_connection_inner<R: Into<Answer>>(
                     );
                     break;
                 };
-                offer.map(|offer| Capabilities::supported().intersect(offer))
+                offer.map(|offer| {
+                    let agreed = Capabilities::supported().intersect(offer);
+                    older.map_or(agreed, |client| client.may_name(agreed))
+                })
             } else {
                 offer
                     .ok()

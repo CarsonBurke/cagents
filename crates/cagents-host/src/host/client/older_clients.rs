@@ -32,9 +32,14 @@ use serde::{
     ser::{self, Impossible},
 };
 
-use crate::terminal_ipc::{
-    CANDIDATE_LINE_PROTOCOL, ClientRequest, OLDEST_PROTOCOL, PROTOCOL_VERSION, ProtocolError,
-    ProtocolErrorCode, ServerMessage, ServerResponse, encoding_for,
+use crate::{
+    agent_execution::Operation,
+    terminal_ipc::{
+        CANDIDATE_LINE_PROTOCOL, ClientRequest, OLDEST_PROTOCOL, PROTOCOL_VERSION, ProtocolError,
+        ProtocolErrorCode, ServerMessage, ServerResponse,
+        capabilities::{Capabilities, Capability},
+        encoding_for,
+    },
 };
 
 /// What an older protocol's client can decode, as variant counts of the three
@@ -321,9 +326,19 @@ impl OlderClient {
             ClientRequest::PrepareUpgrade { .. }
             | ClientRequest::UpgradeImpact { .. }
             | ClientRequest::PrepareConfirmedUpgrade { .. }
-            | ClientRequest::ResolveUpgradeChat { .. } => true,
+            | ClientRequest::ResolveUpgradeChat { .. }
+            | ClientRequest::Agent {
+                operation: Operation::SuspendForUpdate { .. },
+                ..
+            } => true,
             _ => false,
         }
+    }
+
+    /// The requests by name this client may make. What an update would
+    /// interrupt is asked by the version that installs it, as above.
+    pub fn may_name(&self, capabilities: Capabilities) -> Capabilities {
+        capabilities.without(Capability::UpdateInterruptionImpact)
     }
 }
 

@@ -366,12 +366,14 @@ fn dispatch(
 }
 
 /// A peer on [`AutomationWithVisibility`] predates automations an event
-/// starts and reads every definition as a schedule. It is refused anything
-/// about one, before it changes it, rather than sent a definition it can't
-/// read; [`AutomationJson`] carries them to newer peers.
-fn refuse_event_automation_to_older_peer(
+/// starts and reads every definition as a schedule, and one on
+/// [`AutomationJson`] may predate one of the events. It is refused anything
+/// about an automation it doesn't know the start of, before it changes it,
+/// rather than sent a definition it can't read.
+fn refuse_unknown_automation(
     host: &SharedHost,
     operation: &crate::automations::Request,
+    known: impl FnOnce(&crate::automations::When) -> bool,
 ) -> Result<(), ProtocolError> {
     use crate::automations::Request;
     let (Request::Show { id } | Request::Edit { id, .. } | Request::SetEnabled { id, .. }) =
@@ -382,12 +384,12 @@ fn refuse_event_automation_to_older_peer(
     let registry = super::super::agent_execution::registry(host)
         .map_err(|error| ProtocolError::new(ProtocolErrorCode::Internal, error, true))?;
     // A missing automation is the request's own refusal to give.
-    let event = registry
+    let unknown = registry
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .automation(*id)
-        .is_ok_and(|automation| automation.definition.when.is_event());
-    if event {
+        .is_ok_and(|automation| !known(&automation.definition.when));
+    if unknown {
         return Err(needs_newer_peer());
     }
     Ok(())

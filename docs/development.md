@@ -3023,8 +3023,9 @@ negotiation. Give an incompatible revision its own name and recording.
 Additive features leave `PROTOCOL_VERSION`, the numeric snapshots,
 `proven_at` and the update-source lists alone.
 
-A daemon serves every client from `OLDEST_PROTOCOL` on, and a client speaks to
-every daemon from there on, each in the older one's number. Between them a
+A daemon serves every client from `OLDEST_PROTOCOL` on in the client's number. A
+client doesn't yet speak an older daemon's, so what connects to one, such as a
+window of a linked computer, still needs its own version there. Between them a
 request, reply or notification is therefore only ever added by name, never as a
 variant of a baseline enum. A field added to a baseline type is left out for an
 older peer and read as absent from one (`OMITTED_FIELDS` and `DECODED_WITHOUT`

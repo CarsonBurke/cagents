@@ -12,9 +12,13 @@ use cagents::{
     automations,
     model::HostSessionProof,
     terminal_ipc::{
-        CANDIDATE_LINE_PROTOCOL, ClientEnvelope, ClientRequest, PROTOCOL_VERSION,
-        ProtocolErrorCode, SHUTDOWN_VERSION, ServerEnvelope, ServerMessage, ServerResponse,
-        ShutdownOperation, decoding_from, read_frame, write_frame,
+        CANDIDATE_LINE_PROTOCOL, ClientEnvelope, ClientRequest, FrameCodec, MAX_FRAME_BYTES,
+        PROTOCOL_VERSION, ProtocolErrorCode, SHUTDOWN_VERSION, ServerEnvelope, ServerMessage,
+        ServerResponse, ShutdownOperation,
+        capabilities::{Capabilities, Capability, read_hello},
+        decoding_from,
+        named::{self, AutomationJson, NamedEnvelope},
+        read_frame, write_frame,
     },
 };
 use std::{
@@ -57,6 +61,10 @@ fn private_environment(root: &Path) -> Vec<(&'static str, PathBuf)> {
     .map(|(name, relative)| (name, root.join(relative)))
     .collect()
 }
+
+/// What 0.2.19 speaks, the last release without a range of protocols. Its
+/// commands ask by name where the daemon can answer.
+const RELEASE_0_2_19: u16 = 318;
 
 /// Names the older client's socket in the child process the main test starts.
 const CHILD_SOCKET: &str = "CAGENTS_TEST_OLDER_CLIENT_SOCKET";
@@ -188,6 +196,63 @@ impl RawClient {
                 response: ServerResponse::Connected { proof, .. },
             } => self.proof = Some(proof),
             other => panic!("unexpected handshake reply: {other:?}"),
+        }
+    }
+
+    /// Connects as a client that asks by name does, and returns what the
+    /// daemon agreed to.
+    fn handshake_offering(&mut self, offer: Capabilities) -> Capabilities {
+        let request_id = self.next_request_id;
+        self.next_request_id += 1;
+        let connect = ClientEnvelope {
+            version: self.protocol,
+            request_id,
+            proof: None,
+            request: Self::connect_request(),
+        };
+        write_frame(&mut self.stream, &offer.with_frame(connect)).unwrap();
+        let hello = decoding_from(self.protocol, || {
+            read_hello::<ServerEnvelope>(&mut self.stream, MAX_FRAME_BYTES)
+        })
+        .unwrap()
+        .expect("the daemon closed the connection before replying");
+        assert_eq!(hello.envelope.version, self.protocol);
+        match hello.envelope.message {
+            ServerMessage::Response {
+                response: ServerResponse::Connected { proof, .. },
+            } => self.proof = Some(proof),
+            other => panic!("unexpected handshake reply: {other:?}"),
+        }
+        hello
+            .capabilities
+            .unwrap()
+            .expect("the daemon answers an offer")
+    }
+
+    fn named<R: named::Operation>(&mut self, request: R) -> R::Reply {
+        let request_id = self.next_request_id;
+        self.next_request_id += 1;
+        let proof = self.proof.clone().unwrap();
+        let frame =
+            NamedEnvelope::new(self.protocol, request_id, proof, R::CAPABILITY, request).unwrap();
+        write_frame(&mut self.stream, &frame.wire()).unwrap();
+        let mut codec = FrameCodec::new(MAX_FRAME_BYTES);
+        loop {
+            let frame = decoding_from(self.protocol, || {
+                codec.read_decoding(&mut self.stream, named::Frame::<ServerEnvelope>::decode)
+            })
+            .unwrap()
+            .expect("the daemon closed the connection before replying");
+            match frame {
+                named::Frame::Named(reply) if reply.request_id == request_id => {
+                    assert_eq!(reply.version, self.protocol);
+                    return reply.decode_payload().unwrap();
+                }
+                named::Frame::Baseline(reply) if reply.request_id == Some(request_id) => {
+                    panic!("refused by name: {:?}", reply.message)
+                }
+                _ => {}
+            }
         }
     }
 
@@ -345,6 +410,38 @@ fn older_cli_session() {
             .map(|frame| frame.is_none())
             .unwrap_or(true)
     );
+
+    released_command(&socket);
+}
+
+/// A command of the last release before the range asks by name, as it did of
+/// its own daemon.
+fn released_command(socket: &Path) {
+    let mut released = RawClient::connect(socket, RELEASE_0_2_19);
+    let agreed = released.handshake_offering(Capabilities::supported());
+    assert!(agreed.contains(Capability::AutomationJson));
+    // An update belongs to the version that installs it.
+    assert!(!agreed.contains(Capability::UpdateInterruptionImpact));
+    assert!(matches!(
+        released.request(ClientRequest::Authenticate {
+            authority: Authority::default(),
+        }),
+        ServerMessage::Response {
+            response: ServerResponse::Accepted
+        }
+    ));
+    let listed = released.named(AutomationJson {
+        authority: Authority::default(),
+        operation: automations::Request::List {
+            after: None,
+            limit: 10,
+        },
+    });
+    assert!(
+        matches!(listed.0, automations::Response::Listed(_)),
+        "{:?}",
+        listed.0
+    );
 }
 
 #[test]
@@ -418,9 +515,13 @@ fn a_candidate_line_cli_is_answered_in_its_own_protocol() {
 
     // The same protocol from any other executable, such as a window an update
     // superseded, is refused at its handshake, as it was before.
-    let window = RawClient::connect(&socket, CANDIDATE_LINE_PROTOCOL).refused_handshake();
-    assert_eq!(window.version, PROTOCOL_VERSION);
-    assert!(unsupported_version(&window.message).contains(&format!("expected {PROTOCOL_VERSION}")));
+    for protocol in [CANDIDATE_LINE_PROTOCOL, RELEASE_0_2_19] {
+        let window = RawClient::connect(&socket, protocol).refused_handshake();
+        assert_eq!(window.version, PROTOCOL_VERSION);
+        assert!(
+            unsupported_version(&window.message).contains(&format!("expected {PROTOCOL_VERSION}"))
+        );
+    }
 
     // So is a protocol the daemon does not list.
     let unserved = RawClient::connect(&socket, CANDIDATE_LINE_PROTOCOL - 1).refused_handshake();

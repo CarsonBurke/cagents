@@ -48,6 +48,12 @@ fn a_steward_queue_trigger_reads_as_run_by_hand_before_its_protocol() {
         postcard::from_bytes::<Trigger>(&older).unwrap(),
         Trigger::Manual { request: attempt }
     );
+    // As JSON text inside a reply by name, too.
+    let text = encoding_for(STEWARD_QUEUE - 1, || serde_json::to_string(&trigger)).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Trigger>(&text).unwrap(),
+        Trigger::Manual { request: attempt }
+    );
     let current = encoding_for(STEWARD_QUEUE, || postcard::to_stdvec(&trigger)).unwrap();
     assert_eq!(postcard::from_bytes::<Trigger>(&current).unwrap(), trigger);
 }
@@ -496,7 +502,17 @@ fn every_protocol_in_the_range_is_read_in_both_directions() {
         "keep the recording of OLDEST_PROTOCOL: its clients are served in full"
     );
     for protocol in recordings {
-        let differences = range_differences(&recorded(protocol), &current, protocol);
+        let older = recorded(protocol);
+        let mut differences = range_differences(&older, &current, protocol);
+        // What the client sends, too: a field this build leaves out for it has
+        // to be read as absent from it.
+        differences.extend(older_client_differences(
+            &older,
+            &current,
+            protocol,
+            Vec::new(),
+            Vec::new(),
+        ));
         assert!(
             differences.is_empty(),
             "protocol {protocol} is in the range this build serves and speaks (OLDEST_PROTOCOL), \
