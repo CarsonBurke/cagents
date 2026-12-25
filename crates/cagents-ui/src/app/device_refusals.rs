@@ -102,6 +102,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::CancelMutation { key }
         | A::ToggleGitOutput { key }
         | A::CopyGitOutput { key }
+        | A::CopyCommand { key, .. }
         | A::OpenPublish { key, .. }
         | A::PublishRemoteChanged { key, .. }
         | A::PublishBranchChanged { key, .. }
@@ -588,9 +589,10 @@ mod tests {
                 ));
         }
         let heading = |app: &Cagents| {
+            let project = app.sidebar_model.project(there).unwrap();
             cagents_ui_kit::sidebar::navigation::Activation::project_heading(
-                app.sidebar_model.project(there).unwrap(),
-                true,
+                project,
+                app.sidebar_state.listed_under(project),
             )
             .unwrap()
         };

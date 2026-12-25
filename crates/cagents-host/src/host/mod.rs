@@ -1131,6 +1131,22 @@ fn open_chat_deliveries(
 #[cfg(target_os = "linux")]
 mod workspace_reopen;
 
+/// Reads all of the registry once, when the start's own work is done: a fault
+/// of the disk can lie for long where nothing reads.
+fn look_for_registry_damage() {
+    let looked = std::thread::Builder::new()
+        .name("cagents-registry-check".into())
+        .spawn(|| {
+            std::thread::sleep(Duration::from_secs(60));
+            if let Err(error) = model::Registry::look_for_damage() {
+                tracing::warn!(%error, "the workspace registry could not be checked for damage");
+            }
+        });
+    if let Err(error) = looked {
+        tracing::warn!(%error, "the workspace registry is not checked for damage");
+    }
+}
+
 fn workspace_reopening(_host: &SharedHost) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -1150,14 +1166,20 @@ fn open_workspace(
     require_durable_workspace: bool,
     managed_candidate: bool,
 ) -> io::Result<(state::WorkspaceConnections, bool)> {
-    let mut registry = model::Registry::open().map_err(|error| {
+    // An update or its way back needs the registry as it was left.
+    let opened = if require_durable_workspace || managed_candidate {
+        model::Registry::open()
+    } else {
+        model::Registry::open_or_repair()
+    };
+    let mut registry = opened.map_err(|error| {
         io::Error::other(format!("Cannot reopen the shared workspace model: {error}"))
     })?;
     match crate::agent_execution::concurrency::Setting::configured() {
         Ok(setting) => registry.use_concurrency(setting),
         Err(error) => tracing::warn!(
             %error,
-            "the agent concurrency limits cannot be configured; the defaults apply"
+            "the agent concurrency limit cannot be configured; the default applies"
         ),
     }
     // A failed best-effort repair leaves the old strips readable. Only the
@@ -1306,7 +1328,7 @@ fn initialize_serving_host(
         }
     }
     let codex_listeners = chat::CodexListenerRoots::in_runtime_directory(&paths.directory);
-    let native_chat_capacity = crate::native_chat_capacity::load()? as usize;
+    let native_chat_capacity = crate::native_chat_capacity::load_or_default() as usize;
     let (chat_deliveries, durable_deliveries) = open_chat_deliveries(require_durable_workspace)?;
     let prompt_cache = Arc::new(agent_execution::prompt_cache::Calibration::installation());
     host.services().set_chat_deliveries(chat_deliveries);
@@ -1367,6 +1389,7 @@ fn initialize_serving_host(
         }
     };
     collect_transcript_caches(&paths.directory);
+    look_for_registry_damage();
     // There can be thousands, and nothing waits for them.
     let swept = std::thread::Builder::new()
         .name("cagents-codex-temp".into())
@@ -1530,9 +1553,15 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut state = HostState::new(proof);
     if saved_state_claim.is_some() {
-        state
-            .device_id
-            .set(Some(crate::device::load_or_create_id(&receipt_root)?));
+        // Only other computers need the ID, and they refuse a daemon that
+        // reports none. Everything on this one opens without it.
+        match crate::device::load_or_create_id(&receipt_root) {
+            Ok(id) => state.device_id.set(Some(id)),
+            Err(error) => tracing::error!(
+                %error,
+                "this computer's device ID cannot be read; computers that saved it cannot connect until the next start that can read it"
+            ),
+        }
     }
     state
         .exited_queue_archive
@@ -2627,6 +2656,7 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
             state.has_committed_upgrade(),
         )
     };
+    agent_execution::continuation::owe_ended_modes(host, &chats);
     if !upgrading && let Some(registry) = host.services().execution_registry() {
         registry
             .lock()

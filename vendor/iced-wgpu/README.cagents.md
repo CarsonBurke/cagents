@@ -1,6 +1,6 @@
 # Crisp SVG sampling patch
 
-Source: `iced/wgpu` from [pop-os/libcosmic](https://github.com/pop-os/libcosmic/tree/caec74c2559924443f12fc6faf97a5bcefe6271d/iced/wgpu), revision `caec74c2559924443f12fc6faf97a5bcefe6271d`. The upstream MIT license is included. The standalone manifest preserves the pinned dependency graph and feature defaults outside the upstream workspace.
+Source: `iced/wgpu` from [pop-os/libcosmic](https://github.com/pop-os/libcosmic/tree/caec74c2559924443f12fc6faf97a5bcefe6271d/iced/wgpu), revision `caec74c2559924443f12fc6faf97a5bcefe6271d`. The upstream MIT license is included. The manifest preserves the pinned dependency graph and feature defaults outside the upstream workspace.
 
 The pinned renderer draws every SVG with the nearest-texel sampler and rounds each quad corner to the pixel grid on its own. An SVG is rasterized at `ceil(logical size × scale)` physical pixels, so:
 
@@ -11,20 +11,18 @@ Upright vectors are now drawn from the physical pixel nearest their origin with 
 
 Raster images are unchanged. `an_upright_vector_covers_exactly_its_raster` covers the alignment; native zoomed crops at fractional scales cover the result. Remove this patch when the pinned upstream renderer samples SVGs equivalently.
 
-Run the regression as a standalone package:
+The package is a member of the parent workspace, so that `mise run test:ui` and the main build run its tests against the application's own renderer crates and lockfile. Its warnings still count as a vendored crate's. Run them alone with the other contract packages:
 
 ```sh
-scripts/cargo-gate test --manifest-path vendor/iced-wgpu/Cargo.toml --features svg an_upright_vector
+mise run test:contracts -- -- an_upright_vector
 ```
-
-Cargo cannot run it with `-p iced_wgpu` from the parent workspace because this vendored package is not a workspace member. Its standalone lockfile and build artifacts are local test output. The standalone manifest patches iced_core, iced_graphics, cryoglyph, cosmic-text and harfrust to their vendored copies, so the tests build against the same renderer crates as the application.
 
 # SVGs keep their whole drawing in the raster
 
 Upstream scaled an SVG to its raster's longer side, or to its height when the raster is square, and truncated the drawing's size to whole units first. A drawing wider than tall in a square icon box, such as the 17x16 `utilities-terminal-symbolic` in the COSMIC theme, came out wider than its raster and lost its right edge, and the truncation could stretch one axis. `vector::fit` now draws the tree at the largest uniform scale that keeps all of it inside the raster, centred on whole pixels so grid-aligned edges stay crisp. A square drawing in a square raster is unchanged. `a_tree_stays_inside_its_raster_at_one_scale` covers it:
 
 ```sh
-scripts/cargo-gate test --manifest-path vendor/iced-wgpu/Cargo.toml --features svg image::
+mise run test:contracts -- -- image::
 ```
 
 iced_tiny_skia is not vendored, so the software fallback keeps upstream's scaling.
@@ -79,7 +77,7 @@ prepares again and draws it (#3518).
 `vendor/iced-wgpu` covers the background upload path:
 
 ```sh
-scripts/cargo-gate test --manifest-path vendor/iced-wgpu/Cargo.toml --features image image::cache::tests
+mise run test:contracts -- -- image::cache::tests
 ```
 
 Native traces of a window with spinners over long transcripts cover the rest.
@@ -128,7 +126,7 @@ size could make them narrower or shorter than another window.
 Two tests render on an OpenGL adapter and are skipped without one:
 
 ```sh
-scripts/cargo-gate test --manifest-path vendor/iced-wgpu/Cargo.toml triangle::tests
+mise run test:contracts -- -- triangle::tests
 ```
 
 To see it in the app, start a native-evidence session with `WGPU_BACKEND=gl`.
@@ -170,3 +168,18 @@ for a display device no driver lists still load them all.
 Upstream scanned the installed fonts before parsing the first SVG.
 `vector::Cache` now does so before the first SVG that could have text.
 `only_an_svg_with_text_reads_the_installed_fonts` covers it.
+
+# A failing graphics device is reported
+
+wgpu ends the application on an error nobody handles, and panics where memory
+it could not map is written to, so a driver reset or a lack of video memory
+closed every window. `window::compositor::Health` notes both, and presenting
+answers `SurfaceError::DeviceLost`. A frame of a lost device is given back with
+its texture destroyed: dropping it panics, as does dropping a surface that
+still holds one. A screenshot of a lost device is transparent.
+
+Only the first compositor picks which Vulkan drivers are loaded. That goes
+through environment variables, which can't be changed safely once other
+threads run. The tests in `window::compositor::tests` need an adapter, and are
+skipped without one. Remove this when the pinned dependency reports a lost
+device.

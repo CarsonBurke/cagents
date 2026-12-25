@@ -23,7 +23,7 @@ pub use cagents_repository::work::{
     MAX_STALE_AFTER_DAYS, PlanClearing, Project, PullRequest, PullRequestState, Read, Relation,
     Removal, RemovalPlan, Removed, Request, Restore, Restored, Review, SavedSnapshot, Scope, Size,
     TicketSource, TranscriptCoverage, WorkSession, Worktree, branch_display, branch_identity,
-    branch_name, checks_may_start, first_sentence, last_activity, ticket_from_branch,
+    branch_name, checks_may_start, last_activity, opening, ticket_from_branch,
 };
 
 pub type Board = cagents_repository::work::Board<Session>;
@@ -91,6 +91,18 @@ impl Session {
             }
             .standing()
         })
+    }
+
+    /// Whether it is at work, as far as anyone can tell. One that a usage limit
+    /// stopped isn't, though subagents of its may go on.
+    pub fn at_work(&self) -> bool {
+        self.state.goes_on() && self.standing != Some(Standing::Limited)
+    }
+
+    /// Whether a usage limit stopped it with work under way, such as subagents
+    /// that go on. It takes the work up again once there is usage.
+    pub fn halted_by_limit(&self) -> bool {
+        self.state.goes_on() && self.standing == Some(Standing::Limited)
     }
 
     /// The same as the command line names it. A terminal where no agent has

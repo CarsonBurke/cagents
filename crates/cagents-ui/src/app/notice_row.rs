@@ -109,7 +109,6 @@ impl<'a> NoticeContent<'a> {
                 .width(Length::Fill)
                 .into(),
             self.dismiss.map(NoticeAction::quiet_view),
-            false,
         )
     }
 }
@@ -460,7 +459,6 @@ impl Cagents {
                 )
                 .quiet_view(),
             ),
-            false,
         )
     }
 
@@ -528,6 +526,10 @@ impl Cagents {
             Some(NoticeKey::PaneMoved) => self.moved_pane_action().into_iter().collect(),
             Some(NoticeKey::WorktreeRestore(offer)) => self
                 .worktree_restore_action(*offer, chrome_ui::notice_restore_id(entry.id))
+                .into_iter()
+                .collect(),
+            Some(key @ (NoticeKey::SignIn(_) | NoticeKey::AccountSignIn(_))) => self
+                .sign_in_notice_action(key, chrome_ui::notice_sign_in_id(entry.id))
                 .into_iter()
                 .collect(),
             Some(NoticeKey::DiskNearlyFull) if self.offers_finished_worktrees() => {

@@ -4,6 +4,7 @@
 //! ([`region_focus_fallback`]). One that is only rebuilt, or drawn elsewhere
 //! in the subtree, under the same [`Id`] gets its focus back instead.
 
+use super::pointer_presses;
 use cosmic::iced::advanced::{
     Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
     widget::{Id, Operation, Tree, operation, tree},
@@ -43,23 +44,31 @@ pub fn region_focus_fallback<'a, Message: 'a>(
         pairs: Vec::new(),
         region: Some((watch, fallback)),
         aside: None,
+        on_handover: None,
     })
 }
 
 /// [`region_focus_fallback`] for all of `content` but the container `aside`,
 /// such as a long list that keeps its own focus. It isn't searched for the
 /// control with focus.
+///
+/// `on_handover` is called as `fallback` is given focus, before it can take a
+/// key, and once more for what it then has to tell the application. It hears
+/// whether the control left by itself: with no press of the pointer since the
+/// one that put the keyboard there, which may have been the last press of all.
 pub fn region_focus_fallback_beside<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     watch: Watch,
     fallback: Id,
     aside: Id,
+    on_handover: impl Fn(bool) -> Option<Message> + 'a,
 ) -> Element<'a, Message> {
     Element::new(FocusFallback {
         content: content.into(),
         pairs: Vec::new(),
         region: Some((watch, fallback)),
         aside: Some(aside),
+        on_handover: Some(Box::new(on_handover)),
     })
 }
 
@@ -80,6 +89,7 @@ pub fn focus_fallbacks<'a, Message: 'a>(
         pairs,
         region: None,
         aside: None,
+        on_handover: None,
     })
 }
 
@@ -90,6 +100,9 @@ struct FocusFallback<'a, Message> {
     region: Option<(Watch, Id)>,
     /// The container inside that isn't watched.
     aside: Option<Id>,
+    /// Called when the region's fallback is given focus, with whether the
+    /// control that had it left by itself.
+    on_handover: Option<Box<dyn Fn(bool) -> Option<Message> + 'a>>,
 }
 
 struct Watched {
@@ -112,6 +125,8 @@ struct Handover {
     /// The control, where it is still drawn.
     same: Option<Id>,
     fallback: Option<Id>,
+    /// The [`pointer_presses`] as the control took the keyboard.
+    since: u64,
 }
 
 #[derive(Default)]
@@ -119,8 +134,15 @@ struct FocusFallbackState {
     watched: Vec<Watched>,
     pending_fallback: Option<Id>,
     held: Option<Held>,
+    /// The control last found in `held`, and the [`pointer_presses`] as it
+    /// took the keyboard. [`Self::forget`] leaves it: the control may have
+    /// focus still, and a press since then is what this tells.
+    taken: Option<(Option<Id>, u64)>,
     /// Set by a diff while a control was in `held`.
     pending_region: Option<Handover>,
+    /// The [`Handover::since`] of the control whose focus the fallback was
+    /// given, while the application isn't told.
+    handed_over: Option<u64>,
 }
 
 impl FocusFallbackState {
@@ -239,6 +261,7 @@ impl<Message> FocusFallback<'_, Message> {
         let watch = self.region.as_ref().map_or(Watch::Off, |(watch, _)| *watch);
         if watch == Watch::Off {
             state.held = None;
+            state.taken = None;
         }
         if watch == Watch::Off && !state.watched.iter().any(|entry| entry.source.is_some()) {
             return;
@@ -255,17 +278,28 @@ impl<Message> FocusFallback<'_, Message> {
             hands_on: watch == Watch::Leaving,
             ..held
         });
+        let taken = state.taken.take();
+        state.taken = state.held.as_ref().map(|held| {
+            taken
+                .filter(|(id, _)| *id == held.id)
+                .unwrap_or_else(|| (held.id.clone(), pointer_presses()))
+        });
     }
 
     /// Where a pending region's focus goes, unless a control inside still
-    /// has it.
+    /// has it, and the [`Handover::since`] if that is on to the fallback from
+    /// another control.
     fn region_target(
         &mut self,
         tree: &mut Tree,
         layout: Layout<'_>,
         renderer: &Renderer,
-    ) -> Option<Id> {
-        let Handover { same, fallback } = tree
+    ) -> Option<(Id, Option<u64>)> {
+        let Handover {
+            same,
+            fallback,
+            since,
+        } = tree
             .state
             .downcast_mut::<FocusFallbackState>()
             .pending_region
@@ -279,8 +313,11 @@ impl<Message> FocusFallback<'_, Message> {
             return None;
         }
         match probe.sought {
-            Some((same, true)) => Some(same),
-            _ => fallback,
+            Some((same, true)) => Some((same, None)),
+            sought => fallback.map(|fallback| {
+                let hands_over = sought.is_none_or(|(gone, _)| gone != fallback);
+                (fallback, hands_over.then_some(since))
+            }),
         }
     }
 
@@ -291,15 +328,23 @@ impl<Message> FocusFallback<'_, Message> {
         renderer: &Renderer,
     ) -> bool {
         let region = self.region_target(tree, layout, renderer);
-        let Some(target) = tree
-            .state
-            .downcast_mut::<FocusFallbackState>()
+        let state = tree.state.downcast_mut::<FocusFallbackState>();
+        let Some((target, hands_over)) = state
             .pending_fallback
             .take()
+            .map(|target| (target, None))
             .or(region)
         else {
             return false;
         };
+        if let Some(since) = hands_over
+            && let Some(on_handover) = &self.on_handover
+        {
+            // An operation has no way to publish what it answers, so the
+            // next event asks again.
+            on_handover(since == pointer_presses());
+            state.handed_over = Some(since);
+        }
         let mut focus = operation::focusable::focus::<()>(target);
         self.content
             .as_widget_mut()
@@ -374,14 +419,15 @@ impl<Message> Widget<Message, Theme, Renderer> for FocusFallback<'_, Message> {
         }
         // Whether the control is gone shows only once the content is laid
         // out, as a list decides then which of its rows it holds.
-        state.pending_region =
-            self.region
-                .as_ref()
-                .zip(state.held.as_ref())
-                .map(|((_, fallback), held)| Handover {
-                    same: held.id.clone(),
-                    fallback: held.hands_on.then(|| fallback.clone()),
-                });
+        state.pending_region = self
+            .region
+            .as_ref()
+            .zip(state.held.as_ref().zip(state.taken.as_ref()))
+            .map(|((_, fallback), (held, (_, since)))| Handover {
+                same: held.id.clone(),
+                fallback: held.hands_on.then(|| fallback.clone()),
+                since: *since,
+            });
         tree.diff_children(std::slice::from_mut(&mut self.content));
     }
 
@@ -448,9 +494,8 @@ impl<Message> Widget<Message, Theme, Renderer> for FocusFallback<'_, Message> {
                 );
                 let point = cursor.position();
                 if already_captured || point.is_none_or(|p| !layout.bounds().contains(p)) {
-                    // An earlier widget captured the press (so libcosmic buttons
-                    // returned early without calling unfocus), or the press
-                    // landed outside this subtree.
+                    // An earlier widget captured the press, or it landed
+                    // outside this subtree.
                     tree.state.downcast_mut::<FocusFallbackState>().forget();
                 } else {
                     self.refresh_source_focus(tree, layout, renderer);
@@ -468,6 +513,15 @@ impl<Message> Widget<Message, Theme, Renderer> for FocusFallback<'_, Message> {
                                 entry.focused = false;
                             }
                         }
+                    }
+                    // A press on the control that has the keyboard puts it
+                    // there again.
+                    let state = tree.state.downcast_mut::<FocusFallbackState>();
+                    if let Some(held) = &state.held
+                        && let Some((_, since)) = &mut state.taken
+                        && point.is_some_and(|p| held.bounds.is_some_and(|b| b.contains(p)))
+                    {
+                        *since = pointer_presses();
                     }
                 }
             }
@@ -530,6 +584,16 @@ impl<Message> Widget<Message, Theme, Renderer> for FocusFallback<'_, Message> {
                     viewport,
                 );
             }
+        }
+        let state = tree.state.downcast_mut::<FocusFallbackState>();
+        if let Some(since) = state.handed_over.take()
+            && let Some(message) = self
+                .on_handover
+                .as_ref()
+                // A press may have come since the fallback was given focus.
+                .and_then(|told| told(since == pointer_presses()))
+        {
+            shell.publish(message);
         }
     }
 
@@ -628,6 +692,7 @@ mod tests {
         Title,
         Grip,
         Chevron,
+        HandedOver,
     }
 
     fn header(show_grip: bool, grip_id: Id, chevron_id: Id, other_id: Id) -> Element<'static, Msg> {
@@ -823,6 +888,11 @@ mod tests {
             &mut Shell::new(&mut messages),
             &viewport,
         );
+        assert_eq!(
+            focused_id(&mut el, &mut tree, &node, &renderer),
+            None,
+            "a press on another control takes the keyboard off the grip"
+        );
         let mut next = header(false, grip.clone(), chevron.clone(), other.clone());
         tree.diff_isolated(next.as_widget_mut());
         let node = next.as_widget_mut().layout(&mut tree, &renderer, &limits);
@@ -842,6 +912,89 @@ mod tests {
             Some(chevron),
             "clicking an earlier sibling must prevent stale grip focus handoff"
         );
+    }
+
+    /// The owner hears that the fallback was given focus before a key can
+    /// reach it, and is asked for its message once an event can carry one. It
+    /// hears whether the pointer has pressed since the control took focus.
+    #[test]
+    fn a_region_tells_its_owner_when_the_fallback_is_given_focus() {
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let viewport = Rectangle::with_size(Size::new(300.0, 40.0));
+        let limits = layout::Limits::new(Size::ZERO, viewport.size());
+        let [grip, chevron, other] = ["grip", "chevron", "other"].map(Id::new);
+        let button = |id: &Id, press: Msg| -> Element<'static, Msg> {
+            widget::button::text("Press")
+                .id(id.clone())
+                .width(80)
+                .height(30)
+                .on_press(press)
+                .into()
+        };
+        let given = &std::cell::Cell::new(None);
+        for (held, goes, pressed) in [
+            (&grip, true, false),
+            (&grip, true, true),
+            (&other, false, false),
+        ] {
+            let region = |show_grip: bool| {
+                let mut row = vec![button(&other, Msg::Title), button(&chevron, Msg::Chevron)];
+                row.extend(show_grip.then(|| button(&grip, Msg::Grip)));
+                region_focus_fallback_beside(
+                    widget::row::with_children(row),
+                    Watch::Leaving,
+                    chevron.clone(),
+                    Id::new("aside"),
+                    move |by_itself| {
+                        given.set(Some(by_itself));
+                        Some(Msg::HandedOver)
+                    },
+                )
+            };
+            given.set(None);
+            super::super::note_pointer_press();
+            let mut before = region(true);
+            let mut tree = Tree::new(before.as_widget());
+            let node = before.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            let mut focus = focusable::focus::<()>(held.clone());
+            before
+                .as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut focus);
+            if pressed {
+                super::super::note_pointer_press();
+            }
+
+            let mut after = region(false);
+            tree.diff(after.as_widget_mut());
+            let node = after.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            let mut count = focusable::count();
+            after.as_widget_mut().operate(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &mut operation::black_box(&mut count),
+            );
+            assert_eq!(
+                given.get(),
+                goes.then_some(!pressed),
+                "with the operation that moved it"
+            );
+            let mut messages = Vec::new();
+            for _ in 0..2 {
+                after.as_widget_mut().update(
+                    &mut tree,
+                    &Event::Window(window::Event::RedrawRequested(Instant::now())),
+                    Layout::new(&node),
+                    mouse::Cursor::Unavailable,
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut messages),
+                    &viewport,
+                );
+            }
+            assert_eq!(messages.contains(&Msg::HandedOver), goes);
+            assert!(messages.len() <= 1, "told once: {messages:?}");
+        }
     }
 
     #[test]

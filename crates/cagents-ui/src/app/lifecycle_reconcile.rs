@@ -212,6 +212,13 @@ impl Cagents {
         if focus_changed {
             Arc::make_mut(&mut self.durable).focused = focused;
         }
+        if self
+            .input_focus
+            .arriving
+            .is_some_and(|(card, _)| Some(card) != focused)
+        {
+            self.input_focus.arriving = None;
+        }
         let mut tasks = Vec::new();
         if inspector_source_changed {
             self.sync_pull_request_inspector();
@@ -295,7 +302,26 @@ impl Cagents {
             }
         }
         if let Some(card) = self.workspace.take_widget_focus_request() {
-            tasks.push(self.focus_pane_keyboard(card));
+            let arrived = self.input_focus.arriving.take();
+            tasks.push(match arrived {
+                Some((_, unasked)) => {
+                    self.unasked_after(unasked.front, |app| app.focus_pane_keyboard(card))
+                }
+                None => self.focus_pane_keyboard(card),
+            });
+        } else if let Some(unasked) = self.shows_unasked()
+            && let Some(card) = self.workspace.focused()
+            && !self
+                .workspace
+                .visibility(card)
+                .is_some_and(VisibilityClass::is_mounted)
+        {
+            // Once scrolled to, it would take the keyboard from what has it.
+            self.input_focus.arriving.get_or_insert((card, unasked));
+        } else if self.workspace.focused().is_none()
+            && let Some(lost) = self.shows_unasked().and_then(|unasked| unasked.front)
+        {
+            tasks.push(self.wait_for_a_pane(lost));
         }
         tasks.push(self.restore_repository_editor_focus());
         reconcile_now |= self.take_passing_sweep();
@@ -763,7 +789,7 @@ impl Cagents {
         if self.chat_start_pending(card) {
             return (Task::none(), Projection::Unchanged);
         }
-        let (proof, worker, collected, clear, resumed, typing_lost) = {
+        let (proof, worker, collected, clear, resumed, typing_lost, paste_held) = {
             let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) else {
                 return (Task::none(), Projection::Unchanged);
             };
@@ -777,15 +803,21 @@ impl Cagents {
                 handle.take_scrollback_clear_updates(),
                 handle.take_input_resumed(),
                 handle.take_typing_lost(),
+                handle.take_paste_held(),
             )
         };
-        if typing_lost && self.ended_terminal(card).is_none() && !self.terminal_close_pending(card)
+        if (typing_lost || paste_held)
+            && self.ended_terminal(card).is_none()
+            && !self.terminal_close_pending(card)
         {
             // Recorded, not set as the status: the failure that lost it may
             // be told in this same update.
             let pane = self.terminal_notice_pane(card);
-            self.notices
-                .record(terminal_notices::typing_lost_notice(card, &pane));
+            self.notices.record(if paste_held {
+                terminal_notices::paste_held_notice(card, &pane)
+            } else {
+                terminal_notices::typing_lost_notice(card, &pane)
+            });
         }
         if clear.accepted {
             self.terminal_scrollback_clear_accepted(card);
@@ -810,6 +842,7 @@ impl Cagents {
         // can wait; see `REPORTED_TITLE_SAVE_DELAY`.
         let mut title_changed = false;
         let mut recovery = None;
+        let mut paste_lost = false;
         let mut clipboard_task = Task::none();
         let mut rejoin_look = Task::none();
         let mut exit_look = Task::none();
@@ -1015,6 +1048,18 @@ impl Cagents {
                     let notice =
                         terminal_notices::failure_notice(card, &pane, operation, &message);
                     let message = format!("terminal {operation}: {message}");
+                    if matches!(
+                        operation,
+                        "connect to cagents daemon" | "attach hosted terminal"
+                    ) {
+                        self.note_terminal_lost(card);
+                        if self.has_terminal_transfer(card) {
+                            // It goes with this connection.
+                            paste_lost = true;
+                            self.notices
+                                .record(terminal_notices::paste_held_notice(card, &pane));
+                        }
+                    }
                     if operation == "connect to cagents daemon"
                         && let Some(proof) = terminal_continuity(self.card_state(card))
                             .and_then(TerminalContinuity::live_proof)
@@ -1107,10 +1152,12 @@ impl Cagents {
                 Instant::now(),
             );
             self.cards.insert(card, CardRuntime::Loading);
+            let typing_waits = self.wait_for_terminal(card, paste_lost);
             return (
                 Task::batch([
                     title_save,
                     rejoin_look,
+                    typing_waits,
                     self.start_terminal(card, session, visible, TerminalStartIntent::Background),
                 ]),
                 Projection::Full,
@@ -1170,11 +1217,6 @@ impl Cagents {
         let mut tasks = Vec::new();
         let mut durable_changed = false;
         match event {
-            BrowserEvent::ActiveDocumentChanged => {
-                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
-                    browser.document = None;
-                }
-            }
             BrowserEvent::UrlChanged(url) => {
                 self.browser_document_left(id, &url);
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
@@ -1185,6 +1227,11 @@ impl Cagents {
                 {
                     session.current_url = url;
                     durable_changed = true;
+                }
+                // The person may have gone somewhere in a pane that stood in
+                // blank only until they did.
+                if self.settle_stand_in(id) {
+                    tasks.push(cosmic::task::message(Message::LifecycleSweep));
                 }
                 // The site is the page's saved name. An address reported
                 // again also replaces a page's title an earlier build saved.
@@ -1332,6 +1379,9 @@ impl Cagents {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
                     browser.lifecycle = lifecycle;
                 }
+                if lifecycle == crate::browser::BrowserLifecycle::Hibernated {
+                    self.browser_document_slept(id);
+                }
             }
             BrowserEvent::Error(error) => {
                 tracing::warn!(card = ?id, %error, "browser operation failed");
@@ -1392,6 +1442,7 @@ impl Cagents {
                 }
             }
             BrowserEvent::DocumentStarted(arrival) => {
+                self.browser_document_replaced(id, arrival);
                 // The page that asked is gone.
                 self.refuse_browser_clipboard_read(id);
                 tasks.push(self.browser_menu_document_started(id));

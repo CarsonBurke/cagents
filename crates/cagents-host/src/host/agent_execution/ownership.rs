@@ -3,7 +3,7 @@
 //! whose approvals are limited relies on a person to give that answer.
 use super::*;
 use crate::chat::failure::delivery;
-use crate::host::state::DeliberateClose;
+use crate::host::{chat::Availability, state::DeliberateClose};
 use crate::terminal_ipc::{ProtocolError, ProtocolErrorCode};
 use crate::upgrade::handoff::CloseReason;
 
@@ -13,7 +13,8 @@ pub(in crate::host) enum Reconciliation {
     Idle,
     /// The exact owned provider is busy or changed before idle close; retain its slot.
     Busy,
-    /// The run is over, and subagents of it are still at work or being stopped.
+    /// The run is over, and subagents of it are still at work or being stopped,
+    /// or its agent may yet pass on what they found.
     /// Look again in a minute; nothing else need tell that they have ended.
     LeftAtWork,
     /// The provider finished and its console still has time to print the result.
@@ -161,12 +162,20 @@ pub(in crate::host) fn interactive_unless<R: From<ServerResponse>>(
         if let Some(refusal) = refusal {
             return Err(unavailable(refusal.into()));
         }
-        let detached = registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .claim_chat_interaction(&agent)
-            .map_err(unavailable)?;
-        if detached {
+        let withdraws = dispatch.is_some()
+            && matches!(
+                &request,
+                ClientRequest::ChatCommand {
+                    command: Command::Interrupt,
+                    ..
+                }
+            );
+        if withdraws {
+            // The person stops the run itself, so not even an answer its
+            // provider saved is how it ends.
+            keep_cut_turn_of(host, &registry, agent.id);
+        }
+        if claim_from_owner(host, &registry, &agent).map_err(unavailable)? {
             announce(host, &registry);
         }
         // Stopping a run whose provider is still starting withdraws its prompt;
@@ -174,12 +183,7 @@ pub(in crate::host) fn interactive_unless<R: From<ServerResponse>>(
         // The provider has no turn yet, so the interrupt stops there. That the
         // person stopped it is noted first: a message the withdrawn run was
         // made of goes back to the courier.
-        if let ClientRequest::ChatCommand {
-            command: Command::Interrupt,
-            ..
-        } = &request
-            && dispatch.is_some()
-        {
+        if withdraws {
             super::continuation::interrupted(host, id);
             withdraw_undelivered(host, &mut dispatch, None).map_err(unavailable)?;
             return Ok(ServerResponse::Accepted.into());
@@ -223,15 +227,49 @@ pub(in crate::host) fn take_over(
     let Some(agent) = agent()?.filter(|agent| agent.id == bound.id) else {
         return Err(unavailable(delivery::UNFOLLOWED_RESTART.into()));
     };
-    let detached = registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .claim_chat_interaction(&agent)
-        .map_err(unavailable)?;
-    if detached {
+    if claim_from_owner(host, &registry, &agent).map_err(unavailable)? {
         announce(host, &registry);
     }
     Ok(())
+}
+
+/// Gives the conversation of `agent` to the person who operates it, and says
+/// whether that took it from its automation. Requires the agent's gate, and
+/// neither the host's nor the registry's lock.
+///
+/// A run that waits to go on after it was cut off won't any more. What its
+/// turn did is read now, before what the person does: Claude's transcript
+/// doesn't say where the run's turn ends and theirs begins. Codex's does, so a
+/// turn its process is still at is left to be read once it is over. Where it
+/// can't be read, the person takes over all the same.
+pub(in crate::host) fn claim_from_owner(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    agent: &Agent,
+) -> Result<bool, String> {
+    let cut = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .uncounted_cut_run(agent.id);
+    match cut {
+        Ok(Some(run)) => {
+            if let Some(chat) = hosted_chat(agent) {
+                let turn = match chat.launch.provider {
+                    crate::agent::Provider::Codex => CutTurn::MayGoOn,
+                    _ => CutTurn::Over,
+                };
+                settle_cut_turn(host, registry, run, chat, turn);
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(agent = %agent.id, %error, "cannot find a run that was cut off");
+        }
+    }
+    registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .claim_chat_interaction(agent)
 }
 
 fn chat_command_takes_control(host: &SharedHost, command: &Command) -> bool {
@@ -372,6 +410,13 @@ fn lingering(ended: State, held: Duration, waiting: Option<Duration>) -> Lingeri
     }
 }
 
+/// A provider tells an agent what a subagent found in a turn of its own, which
+/// starts a while after the subagent ends. Closing the chat before that turn
+/// would lose the report.
+const LAST_REPORT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+
+const NOT_IDLE: &str = "The provider is not idle; automatic cleanup did not stop it";
+
 /// Management RPC variant; its caller already holds the daemon control gate.
 pub(in crate::host) fn reconcile_agent_run_under_control(
     host: &SharedHost,
@@ -435,6 +480,20 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
             #[cfg(target_os = "linux")]
             if deferred_interactive_record(&state, source.id).is_some() {
                 return Ok(Reconciliation::Busy);
+            }
+            // The next run opens a chat to go on in again, so one whose
+            // provider ended by itself, or isn't in reach now, is kept as it
+            // is, unless it may have ended under this run's prompt.
+            let cut_off = expected.state == State::Failed && expected.started_ms.is_some();
+            if release == AutomationRelease::Reuse
+                && !cut_off
+                && (state.chat_availability(source.id) != Availability::Running
+                    || state
+                        .chats
+                        .get(&source.id)
+                        .is_some_and(|record| record.handle().lost_helper()))
+            {
+                return Ok(Reconciliation::Idle);
             }
             let record = state.chats.get(&source.id).filter(|record| {
                 HostedSession::Chat(source.clone())
@@ -533,10 +592,30 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                 .ok_or("Provider state is unavailable")?;
             if snapshot.ready && snapshot.busy && !snapshot.waiting && snapshot.requests.is_empty()
             {
-                return Ok(Reconciliation::Busy);
+                if release != AutomationRelease::Fresh || expected.state != State::Succeeded {
+                    return Ok(Reconciliation::Busy);
+                }
+                let execution = host.execution();
+                let now = std::time::Instant::now();
+                // Perhaps already the turn that reads what a subagent found,
+                // which may be the last of them.
+                if snapshot
+                    .subagents
+                    .iter()
+                    .any(|agent| agent.background || agent.is_live())
+                {
+                    execution.expect_last_report(expected.id, now);
+                }
+                return match execution.turn_after_work(expected.id, now) {
+                    Some(held) if lingering(expected.state, held, None) == Lingering::GiveUp => {
+                        Err(NOT_IDLE.into())
+                    }
+                    Some(_) => Ok(Reconciliation::LeftAtWork),
+                    None => Ok(Reconciliation::Busy),
+                };
             }
             if !snapshot.ready || snapshot.waiting || !snapshot.requests.is_empty() {
-                return Err("The provider is not idle; automatic cleanup did not stop it".into());
+                return Err(NOT_IDLE.into());
             }
             // A turn can end with subagents still at work. A removal, or a run
             // they hold for too long, is told of them by the close below.
@@ -561,6 +640,14 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                     Lingering::Wait | Lingering::Stop => return Ok(Reconciliation::LeftAtWork),
                     Lingering::GiveUp => {}
                 }
+            } else if release == AutomationRelease::Fresh
+                && expected.state == State::Succeeded
+                && host
+                    .execution()
+                    .quiet_after_work(expected.id, std::time::Instant::now())
+                    .is_some_and(|quiet| quiet < LAST_REPORT)
+            {
+                return Ok(Reconciliation::LeftAtWork);
             }
             Some(snapshot.generation)
         } else if release == AutomationRelease::Reuse {

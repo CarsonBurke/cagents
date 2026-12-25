@@ -37,6 +37,8 @@ pub mod candidates;
 pub mod chat;
 #[cfg(any(feature = "ui", feature = "host", not(test)))]
 pub mod chat_pictures;
+#[cfg(any(feature = "ui", feature = "host"))]
+pub mod clone_recipe;
 pub mod close_proof;
 pub mod commands;
 pub use cagents_os::companion;
@@ -47,6 +49,9 @@ pub mod daemon;
 #[cfg(feature = "ui")]
 #[doc(hidden)]
 pub mod daemon_health;
+#[cfg(any(feature = "ui", feature = "host"))]
+#[doc(hidden)]
+pub mod damaged_database;
 #[doc(hidden)]
 pub use cagents_os::descriptor;
 pub use cagents_os::descriptor_frame;
@@ -92,6 +97,7 @@ pub mod github;
 pub use cagents_repository::git_requirement;
 pub use cagents_repository::github_identity;
 pub use cagents_repository::github_status;
+pub mod hidden_text;
 #[doc(hidden)]
 pub mod install_guard;
 use cagents_os::instance_identity;
@@ -102,6 +108,8 @@ pub mod layout_metrics;
 pub mod lineage_birth;
 pub mod linear;
 pub mod location;
+#[cfg(any(feature = "ui", feature = "host"))]
+mod login_script;
 pub mod markdown_syntax;
 pub mod mobile;
 pub mod model;

@@ -21,7 +21,6 @@ use cagents_work_client::{
 use sha2::{Digest, Sha256};
 
 use cagents::{
-    agent::ActivityState,
     control::{ControlClient, ControlError},
     device_service::{Operation, Reply as DeviceReply},
     digest::hex,
@@ -36,7 +35,7 @@ use cagents::{
     unified_diff::unified,
     work::{
         Board, CheckState, Checks, Column, Forge, Item, Project, PullRequestState,
-        Request as WorkRequest, Response, Review, Scope,
+        Request as WorkRequest, Response, Review, Scope, Session,
         holders::Holders,
         next_step::{Going, Need, NextStep, next_step},
     },
@@ -80,6 +79,17 @@ fn holders(control: &mut ControlClient) -> Result<Option<Holders>, ControlError>
     }
 }
 
+/// `board` as the phone is told it, with what the daemon knows beside it.
+fn work(control: &mut ControlClient, mut board: Board) -> Result<api::Event, ControlError> {
+    let holders = holders(control)?;
+    cagents::work::tell_standings(&mut board, &overview::read_standings(control)?);
+    Ok(api::Event::Work(list(
+        &board,
+        holders.as_ref(),
+        now_unix_ms(),
+    )))
+}
+
 /// Has the daemon read every project and GitHub again, which its watchers
 /// then hear of.
 pub(super) fn refresh(control: &mut ControlClient) {
@@ -96,12 +106,7 @@ impl overview::Topic for Topic {
     fn open(&mut self, control: &mut ControlClient) -> Result<api::Event, Failure> {
         let (revision, board) = watch_work(control).map_err(daemon_lost)?;
         self.revision = revision;
-        let holders = holders(control).map_err(daemon_lost)?;
-        Ok(api::Event::Work(list(
-            &board,
-            holders.as_ref(),
-            now_unix_ms(),
-        )))
+        work(control, board).map_err(daemon_lost)
     }
 
     fn changed(&mut self, control: &mut ControlClient) -> Result<(), ControlError> {
@@ -113,12 +118,7 @@ impl overview::Topic for Topic {
 
     fn read(&mut self, control: &mut ControlClient) -> Result<api::Event, ControlError> {
         let board = self.board.take().expect("read follows a change");
-        let holders = holders(control)?;
-        Ok(api::Event::Work(list(
-            &board,
-            holders.as_ref(),
-            now_unix_ms(),
-        )))
+        work(control, board)
     }
 }
 
@@ -240,15 +240,15 @@ fn next(item: &Item, holders: &Holders, now_unix_ms: u64) -> Option<api::NextSte
 /// Whether what the phone is told of the item says by itself why it stands
 /// at `step`.
 fn says(item: &Item, step: &NextStep) -> bool {
-    let agent = |on: fn(ActivityState) -> bool| {
+    let agent = |on: fn(&Session) -> bool| {
         item.sessions
             .iter()
-            .any(|session| session.provider.is_some() && on(session.state))
+            .any(|session| session.provider.is_some() && on(session))
     };
     match step {
         // Its agent can work elsewhere than in its checkout.
-        NextStep::NeedsYou(Need::Answer) => agent(ActivityState::waits_on_user),
-        NextStep::UnderWay(Going::AtWork) => agent(ActivityState::goes_on),
+        NextStep::NeedsYou(Need::Answer) => agent(|session| session.state.waits_on_user()),
+        NextStep::UnderWay(Going::AtWork) => agent(Session::at_work),
         NextStep::NeedsYou(
             Need::ChangesRequested
             | Need::Conflicts

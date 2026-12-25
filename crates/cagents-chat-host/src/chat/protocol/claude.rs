@@ -1574,6 +1574,9 @@ struct Claude {
     /// The Agent tool calls whose agent ID this conversation has reported,
     /// so a replayed page does not report again what its history did.
     addressed_agents: HashSet<String>,
+    /// Agent tool calls Claude Code refused, so that no agent of theirs ever
+    /// ran and none is listed. Those the transcript records are kept whole.
+    refused_agents: HashSet<String>,
     /// The Agent tool call each agent task Claude reported was started by,
     /// with the task, oldest first: what stopping one subagent addresses,
     /// whether it runs in the foreground or the background.
@@ -2878,9 +2881,15 @@ fn injected(content: &Value) -> Injected<'_> {
 }
 
 /// What a reader is told when the model refused and Claude Code withdrew its
-/// reply to answer with another model. The frame is the harness's record of
-/// the switch, not words for a reader.
-const MODEL_REFUSAL_FALLBACK: &str = "The model declined this request, so Claude Code withdrew its reply and is answering with a fallback model.";
+/// reply to answer with another model, `used` where the frame names it. The
+/// frame is the harness's record of the switch, not words for a reader.
+fn model_refusal_fallback(used: Option<&str>) -> String {
+    format!(
+        "The model declined this request, so Claude Code withdrew its reply and is answering with {}.",
+        used.filter(|used| !used.is_empty())
+            .unwrap_or("a fallback model")
+    )
+}
 
 /// What a local slash command such as `/model` printed, which Claude Code
 /// records as a user message wrapped in `<local-command-stdout>` or
@@ -3274,7 +3283,7 @@ impl Claude {
                 step.events.push(Event::Item(text_item(
                     required(frame, "uuid")?.into(),
                     Role::System,
-                    MODEL_REFUSAL_FALLBACK.to_owned(),
+                    model_refusal_fallback(frame["fallback_model"].as_str()),
                     false,
                 )));
             }

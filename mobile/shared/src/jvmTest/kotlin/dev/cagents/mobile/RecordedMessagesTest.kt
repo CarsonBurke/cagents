@@ -4,6 +4,7 @@ import dev.cagents.mobile.client.Decision
 import dev.cagents.mobile.protocol.AccountState
 import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.AgentOwner
+import dev.cagents.mobile.protocol.AgentStanding
 import dev.cagents.mobile.protocol.Allowance
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.ChangeKind
@@ -158,6 +159,19 @@ class RecordedMessagesTest {
         assertEquals(AgentOwner.Session, agent.owner)
         assertEquals(RunState.Running, agent.run)
         assertEquals(session.lineage, agent.ownerLineage)
+    }
+
+    @Test
+    fun agentsSayWhatTheyAreReallyDoing() {
+        val limited = event<Event.Sessions>("event sessions with an agent out of usage").sessions.single()
+        assertEquals(Activity.Working, limited.activity)
+        assertEquals(AgentStanding.Limited, limited.standing)
+        val stopping = event<Event.Conversation>("event conversation stopping").update.state
+        assertTrue(stopping.busy)
+        assertEquals(AgentStanding.Stopping, stopping.standing)
+        // An older computer says nothing of it.
+        assertNull(event<Event.Sessions>("event sessions").sessions.single().standing)
+        assertNull(event<Event.Conversation>("event conversation").update.state.standing)
     }
 
     @Test

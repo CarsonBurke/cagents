@@ -14,9 +14,9 @@ use std::{path::Path, sync::Arc};
 use super::device_host;
 pub use super::device_host::DeviceFiles;
 use super::{
-    CommittedChoice, FileListRead, FileMatches, RepositoryFile, ResolvedBasis, last_commit,
-    load_directory_files, load_directory_listing, read_repository_files, resolve_basis,
-    resolved_branch_basis, search_directory_files,
+    CommittedChoice, FileListRead, FileMatches, RepositoryFile, ResolvedBasis, has_commit,
+    load_directory_files, load_directory_listing, read_history, read_repository_files,
+    resolve_basis, resolved_branch_basis, search_directory_files,
 };
 use crate::{
     device_folders::DeviceSession,
@@ -24,8 +24,8 @@ use crate::{
     editor::{FileIoError, FileRead, PdfTone},
     file_watch::FileWatch,
     repository::{
-        CancellationToken, DiffBasis, DiffContent, FileInventoryDigest, PullRequestGit, RepoPath,
-        ValidatedRefName,
+        CancellationToken, CommitSummary, DiffBasis, DiffContent, FileInventoryDigest,
+        HistoryRevision, Oid, PullRequestGit, RepoPath, ValidatedRefName,
     },
 };
 
@@ -192,17 +192,29 @@ impl FileHost {
         }
     }
 
-    /// The last commit that changed `path`, against its first parent.
-    pub(super) fn last_commit_of(
+    /// The latest commits `revision` reaches that changed `path`, newest
+    /// first.
+    pub(super) fn commits_of(
         &self,
         worktree: &Path,
+        revision: HistoryRevision,
         path: &Path,
-    ) -> Result<ResolvedBasis, String> {
+    ) -> Result<Vec<CommitSummary>, String> {
         let path = Some(RepoPath::parse(path).map_err(|error| error.to_string())?);
         match self {
-            Self::Local => last_commit(worktree, path),
+            Self::Local => read_history(worktree, revision, path),
+            Self::Device(device) => Self::connect(device).and_then(|mut session| {
+                device_host::history(session.as_mut(), worktree, revision, path)
+            }),
+        }
+    }
+
+    /// Whether the repository still has the commit `oid`.
+    pub(super) fn has_commit(&self, worktree: &Path, oid: &Oid) -> Result<bool, String> {
+        match self {
+            Self::Local => has_commit(worktree, oid),
             Self::Device(device) => Self::connect(device)
-                .and_then(|mut session| device_host::last_commit(session.as_mut(), worktree, path)),
+                .and_then(|mut session| device_host::has_commit(session.as_mut(), worktree, oid)),
         }
     }
 

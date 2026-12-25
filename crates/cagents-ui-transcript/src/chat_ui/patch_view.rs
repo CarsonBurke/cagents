@@ -774,7 +774,9 @@ impl PatchModel {
             DiffTextCommand::CopyWithoutRemoved => self.document(state).text_without_removed(),
             DiffTextCommand::CopyPatch => self.patch(state, place),
             DiffTextCommand::CopyReference => self.reference(state, &place.folder),
-            DiffTextCommand::OpenInEditor
+            DiffTextCommand::StageLines
+            | DiffTextCommand::RevertLines
+            | DiffTextCommand::OpenInEditor
             | DiffTextCommand::AskAgent
             | DiffTextCommand::SelectAll
             | DiffTextCommand::Find => None,
@@ -1048,12 +1050,16 @@ impl PatchModel {
         )];
         if options.asks {
             groups.push(vec![(
-                "Ask about these lines",
+                "Ask about these lines".into(),
                 DiffTextCommand::AskAgent,
                 nothing,
             )]);
         }
-        groups.push(vec![("Select all", DiffTextCommand::SelectAll, None)]);
+        groups.push(vec![(
+            "Select all".into(),
+            DiffTextCommand::SelectAll,
+            None,
+        )]);
         text_menu(groups, &|command| on_event(Event::Text(command)))
     }
 }

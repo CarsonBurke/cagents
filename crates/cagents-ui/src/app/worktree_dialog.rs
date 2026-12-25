@@ -570,15 +570,36 @@ impl Cagents {
         }
     }
 
+    /// The folder whose setup the open dialog shows: the project's main
+    /// checkout where the sidebar found it apart from the Git directory that
+    /// keys the project, since that directory may not say where it is.
+    fn worktree_setup_source(&self, dialog: &WorktreeDialog) -> PathBuf {
+        self.sidebar_model
+            .project(dialog.project_id)
+            .filter(|project| project.repository == dialog.repository && project.is_relocated())
+            .map_or(dialog.repository.as_path(), |project| {
+                project.primary_worktree()
+            })
+            .to_path_buf()
+    }
+
     /// Asks the repository's computer what the open dialog shows about it.
     fn load_worktree_project(&mut self) -> Task<Message> {
         let managed_directory = self.settings.managed_worktree_directory.clone();
+        let Some(repository) = self
+            .dialogs
+            .worktree
+            .as_ref()
+            .map(|dialog| self.worktree_setup_source(dialog))
+        else {
+            return Task::none();
+        };
         let Some(dialog) = &mut self.dialogs.worktree else {
             return Task::none();
         };
         let token = CancellationToken::new();
         dialog.setup_probe = Some(token.clone());
-        let (dialog, repository) = (dialog.id, dialog.repository.clone());
+        let dialog = dialog.id;
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 worktree_creation::load_project(&repository, managed_directory, &token)
@@ -1102,7 +1123,7 @@ impl Cagents {
                 "Branch or Linear issue",
                 input(
                     WorktreeField::Branch,
-                    "feature/name, ENG-123, or a Linear URL",
+                    "feature/name or ENG-123",
                     &dialog.draft.branch,
                     Message::WorktreeBranchChanged,
                 ),
@@ -1425,7 +1446,8 @@ pub(super) fn worktree_setup_launch_recipe(
 }
 
 /// What setup did besides starting its terminal, when it did anything or
-/// held its commands back.
+/// held its commands back. The dialog that could trust them has closed by
+/// then, so the notice names the commands that do.
 fn worktree_setup_notice(
     prepared: &crate::worktree_setup::SetupPreparation,
 ) -> Option<TransientNotice> {
@@ -1444,7 +1466,10 @@ fn worktree_setup_notice(
         message.push(summary);
     }
     if prepared.trust_required {
-        message.push("Its setup commands didn't run because you haven't trusted them.".to_owned());
+        message.push(
+            "Its setup commands didn't run because you haven't trusted them. To run them, open a terminal in the worktree. Read them with `cagents work setup show`, trust them with `cagents work setup trust`, then enter `cagents work setup run .`"
+                .to_owned(),
+        );
     }
     if message.is_empty() {
         return None;
@@ -1490,13 +1515,11 @@ fn worktree_setup_section<'a>(
             widget::container(
                 widget::column::with_children(vec![
                     design::heading("Worktree setup (.cagents/worktree.toml)").into(),
-                    widget::text::caption(format!(
-                        "Config is invalid and will be skipped: {message}"
-                    ))
-                    .size(design::TEXT_CAPTION)
-                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .into(),
+                    widget::text::caption(format!("Setup will be skipped: {message}"))
+                        .size(design::TEXT_CAPTION)
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                        .class(cosmic::theme::Text::Custom(design::warning_text))
+                        .into(),
                 ])
                 .spacing(space::XS),
             )
@@ -1690,7 +1713,14 @@ mod tests {
             BaseRevision, PrWorktreeCreationConsent, ValidatedBranchName, WorktreeLock,
             WorktreeRecord,
         };
-        for boundary in ["submit", "resolved", "accepted", "published"] {
+        for boundary in [
+            "submit",
+            "resolved",
+            "accepted",
+            "lost",
+            "changed",
+            "published",
+        ] {
             let Fixture {
                 mut app,
                 project,
@@ -1784,7 +1814,7 @@ mod tests {
                 operation_id: id,
                 setup_intent: None,
             };
-            if matches!(boundary, "accepted" | "published") {
+            if matches!(boundary, "accepted" | "lost" | "changed" | "published") {
                 // Accept the actual operation Task and hold it before worker execution.
                 drop(app.update(Message::WorktreeInputResolved {
                     project_id: project,
@@ -1795,6 +1825,27 @@ mod tests {
                 assert_eq!(app.worktree_operations[&id].pr_origin(), Some(&origin));
                 drop(app.update(Message::CloseCardUnasked(card)));
                 assert!(app.cards.contains_key(&card));
+            }
+            if matches!(boundary, "lost" | "changed") {
+                drop(app.update(Message::DeviceWorktreeLost {
+                    operation: id,
+                    generation: 1,
+                    reason: "broken pipe".into(),
+                }));
+            }
+            if boundary == "lost" {
+                // The device goes on without this window, so the pane can
+                // close, and that cancels nothing there.
+                drop(app.update(Message::CloseCardUnasked(card)));
+                drop(app.update(Message::CommitClose(card)));
+                assert!(!app.cards.contains_key(&card));
+                drop(app.catch_up_device_creations(false));
+                drop(app.update(Message::CancelDialog));
+                let operation = &app.worktree_operations[&id];
+                assert!(operation.pr_origin().is_none());
+                assert!(operation.outdated_origin_for_test().is_none());
+                assert!(!operation.pr_cancellation_for_test().unwrap().is_cancelled());
+                continue;
             }
             // Deliver same-OID metadata adoption through the actual App reducer behind the dialog.
             loaded.pull_request.head_ref_name = "renamed".into();
@@ -1819,6 +1870,13 @@ mod tests {
                         result: Ok(Box::new(request.clone())),
                     }));
                     assert!(dialog(&app).error.is_some());
+                }
+                "changed" => {
+                    // It goes on there too, and says what changed once ready.
+                    let operation = &app.worktree_operations[&id];
+                    assert!(operation.pr_origin().is_none());
+                    assert_eq!(operation.outdated_origin_for_test(), Some(&origin));
+                    assert!(operation.failure().is_some());
                 }
                 _ => assert!(
                     app.worktree_operations[&id]
@@ -2862,7 +2920,7 @@ mod tests {
                 })
                 .await
                 .expect("failed creation reducer settles finitely");
-                assert!(!fixture.app.has_active_worktree_operations());
+                assert!(fixture.app.running_worktree_creation().is_none());
                 assert_eq!(
                     fixture.app.worktree_operations[&operation].reopenable_draft(),
                     Some(&draft)
@@ -3077,7 +3135,7 @@ mod tests {
     }
 
     /// Untrusted commands start no terminal, and the notice says they were
-    /// held back beside what was copied.
+    /// held back, and how to run them, beside what was copied.
     #[test]
     fn untrusted_setup_reports_its_copies_and_the_commands_it_held_back() {
         let mut app = fixture().app;
@@ -3095,7 +3153,7 @@ mod tests {
         let notice = &app.notices.entries.back().expect("a notice").notice;
         assert_eq!(
             notice.message,
-            "Worktree setup copied 1 file. Its setup commands didn't run because you haven't trusted them."
+            "Worktree setup copied 1 file. Its setup commands didn't run because you haven't trusted them. To run them, open a terminal in the worktree. Read them with `cagents work setup show`, trust them with `cagents work setup trust`, then enter `cagents work setup run .`"
         );
         assert_eq!(notice.severity, NoticeSeverity::Warning);
     }
@@ -3205,7 +3263,7 @@ mod tests {
 
         // It goes on there: closing this window neither waits for it nor
         // stops it.
-        assert!(!app.has_active_worktree_operations());
+        assert!(app.running_worktree_creation().is_none());
         let generation = 1;
         drop(app.update(Message::DeviceWorktreeLost {
             operation,
@@ -3267,6 +3325,38 @@ mod tests {
             })),
         }));
         assert!(row(&app).detail.contains("Created"));
+    }
+
+    /// The Git directory of a `--separate-git-dir` project doesn't say where
+    /// its checkout, and so its setup file, is. The sidebar found it.
+    #[test]
+    fn setup_is_looked_for_in_the_main_checkout_the_sidebar_found() {
+        let Fixture {
+            mut app,
+            project,
+            _state,
+        } = fixture();
+        let row = app
+            .sidebar_model
+            .projects
+            .iter()
+            .position(|row| row.id == project)
+            .unwrap();
+        assert_eq!(
+            app.worktree_setup_source(dialog(&app)),
+            PathBuf::from("/repo")
+        );
+        app.sidebar_model.projects[row].primary = Some("/work/checkout".into());
+        assert_eq!(
+            app.worktree_setup_source(dialog(&app)),
+            PathBuf::from("/work/checkout")
+        );
+        // A creation opened again keeps the repository it was asked for.
+        app.sidebar_model.projects[row].repository = "/another".into();
+        assert_eq!(
+            app.worktree_setup_source(dialog(&app)),
+            PathBuf::from("/repo")
+        );
     }
 
     #[test]

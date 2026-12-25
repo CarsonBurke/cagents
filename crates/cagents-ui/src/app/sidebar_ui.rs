@@ -1,7 +1,10 @@
 //! Dispatch for the sidebar's actions: navigation, project, channel and
 //! worktree rows, and the confirmations they open.
 use super::*;
-use crate::model::ChannelId;
+use crate::{
+    interaction::{Ends, ListStep},
+    model::ChannelId,
+};
 use cagents_source_control::{CommitAll, commit_all};
 use sidebar::{
     SelectionIntent, SelectionRow,
@@ -88,12 +91,9 @@ impl Cagents {
 
     fn activate_focused_sidebar_row(&mut self, row: SelectionRow) -> Task<Message> {
         let activation = match Current::find(&self.sidebar_model, row) {
-            Some(Current::Project(project)) => Activation::project_heading(
-                project,
-                self.sidebar_state
-                    .worktree_display(project.id)
-                    .shows_checkouts(),
-            ),
+            Some(Current::Project(project)) => {
+                Activation::project_heading(project, self.sidebar_state.listed_under(project))
+            }
             Some(current) => Some(Activation::open(current)),
             None => None,
         };
@@ -564,7 +564,10 @@ impl Cagents {
                 if matches!(key, Named::ArrowLeft | Named::ArrowRight) {
                     if let SelectionRow::Project(project) = row {
                         let expanded = self.sidebar_state.project_expanded(project);
-                        if expanded == (key == Named::ArrowLeft) {
+                        // A search shows its matches whether folded or not.
+                        if expanded == (key == Named::ArrowLeft)
+                            && !self.sidebar_state.has_search_query()
+                        {
                             return ControlFlow::Break(self.dispatch(Message::Sidebar(SidebarAction::ToggleProject(project))));
                         }
                     } else if key == Named::ArrowLeft
@@ -576,6 +579,21 @@ impl Cagents {
                         );
                     }
                     return ControlFlow::Break(Task::none());
+                }
+                // Its rows differ in height, so a page is measured as drawn.
+                if let Some(step @ (ListStep::PageUp | ListStep::PageDown)) = ListStep::named(key) {
+                    return ControlFlow::Break(
+                        step.among_drawn(
+                            self.visible_sidebar_rows()
+                                .into_iter()
+                                .map(sidebar::selection_row_focus_id)
+                                .collect(),
+                            sidebar::selection_row_focus_id(row),
+                            Ends::Stop,
+                            sidebar::focus_and_reveal,
+                        )
+                        .map(cosmic::Action::App),
+                    );
                 }
                 self.sidebar_keyboard_neighbor(row, key).map_or_else(Task::none, |row| sidebar::focus_and_reveal(sidebar::selection_row_focus_id(row)).map(cosmic::Action::App))
             }
@@ -1190,9 +1208,16 @@ impl Cagents {
                     .and_then(|source| source.error.as_ref())
                     .and_then(|problem| problem.output.clone());
                 match output {
-                    Some(output) => iced::clipboard::write(output).map(cosmic::Action::App),
+                    Some(output) => {
+                        chat_ui::invalidate_copy_intent();
+                        iced::clipboard::write(output).map(cosmic::Action::App)
+                    }
                     None => Task::none(),
                 }
+            }
+            SidebarAction::CopyCommand { command, .. } => {
+                chat_ui::invalidate_copy_intent();
+                iced::clipboard::write(command).map(cosmic::Action::App)
             }
             // The publish form opens in the changes list; a chat's summary
             // shows the list, and the form takes focus, so it is in view.

@@ -14,7 +14,7 @@ use crate::location::SanitizedLocation;
 use crate::model::{CardId, CardKind, ProjectId, WorkspaceDestination};
 use crate::pull_request_review;
 use crate::repository::CancellationToken;
-use crate::repository_widget::RepositoryRuntime;
+use crate::repository_widget::{AskedLines, RepositoryRuntime};
 use crate::sidebar::{self, SidebarAction};
 use crate::ui_controls::Icon;
 use crate::workspace_widget;
@@ -406,7 +406,7 @@ pub(super) struct PullRequestPane {
     /// step from it then goes through, until the pane leaves it.
     pub(super) from_candidates: Option<u64>,
     /// Lines of it on their way to the chat of whoever made it.
-    pub(super) asking_about: Vec<String>,
+    pub(super) asking_about: Vec<AskedLines>,
 }
 
 impl PullRequestPane {

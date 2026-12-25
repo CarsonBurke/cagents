@@ -87,6 +87,7 @@ import dev.cagents.mobile.client.SessionEntry
 import dev.cagents.mobile.client.limitHeadline
 import dev.cagents.mobile.client.placeOf
 import dev.cagents.mobile.client.problemText
+import dev.cagents.mobile.client.standingText
 import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.Session
 import dev.cagents.mobile.protocol.Surface as SessionSurface
@@ -412,7 +413,7 @@ private fun members(sessions: List<Session>): String {
     val (live, ended) = sessions.partition { !it.exited }
     val named = live.map { session ->
         val who = session.providerLabel?.takeIf { it.isNotBlank() } ?: if (session.provider.isNullOrBlank()) "Terminal" else sessionTitle(session)
-        "$who, ${activityLabel(session.activity, exited = false).lowercase()}"
+        "$who, ${stateText(session).replaceFirstChar { it.lowercase() }}"
     }
     return (named + listOfNotNull(ended.size.takeIf { it > 0 }?.let { if (it == 1) "1 ended" else "$it ended" })).joinToString("; ")
 }
@@ -708,7 +709,6 @@ fun WorktreeChip(name: String) {
 /** What a session is doing, in words: the state isn't carried by colour or mark alone. */
 fun stateText(session: Session): String = when {
     session.exited -> "Exited"
-    session.activity == Activity.Working -> "Working"
     session.activity == Activity.Waiting -> when (AttentionInbox.askOf(session)) {
         Ask.Approval -> "Needs your approval"
         Ask.Question -> "Asks you a question"
@@ -716,7 +716,12 @@ fun stateText(session: Session): String = when {
         Ask.Consent -> "Asks for your consent"
         else -> "Waiting for you"
     }
-    session.activity == Activity.Idle -> "Idle"
+    else -> standingText(session.standing, session.background) ?: activityText(session.activity)
+}
+
+private fun activityText(activity: Activity): String = when (activity) {
+    Activity.Working -> "Working"
+    Activity.Idle -> "Idle"
     else -> "Unknown state"
 }
 

@@ -279,7 +279,11 @@ pub fn failed(host: &str, error: &GitHubError) {
     }
     let mut budgets = BUDGETS.lock().unwrap_or_else(|e| e.into_inner());
     let budget = budgets.entry(budget_key(host)).or_default();
-    budget.failures = budget.failures.saturating_add(1);
+    // A missing or signed-out gh never reached the host, and the person may
+    // set it up at any moment: look again soon however often it was missing.
+    if !GitHubAvailability::from_error(error.clone()).needs_setup() {
+        budget.failures = budget.failures.saturating_add(1);
+    }
     if let Some(limit) = rate_limit {
         budget.pause(limit);
     } else {
@@ -325,10 +329,83 @@ pub fn succeeded(host: &str) {
     }
 }
 
+/// What GitHub last said is left of an hour's quota.
+struct Quota {
+    limit: u64,
+    remaining: u64,
+    reset: u64,
+}
+/// By [`budget_key`] and resource.
+static QUOTAS: LazyLock<Mutex<HashMap<(String, String), Quota>>> = LazyLock::new(Default::default);
+
+/// Keeps the quota an answer's headers name.
+pub(super) fn observed(host: &str, head: &[u8]) {
+    let header = |name: &str| {
+        super::conditional::response_header(head, name).and_then(|value| value.parse::<u64>().ok())
+    };
+    if let (Some(limit), Some(remaining), Some(reset)) = (
+        header("x-ratelimit-limit"),
+        header("x-ratelimit-remaining"),
+        header("x-ratelimit-reset"),
+    ) {
+        let quota = Quota {
+            limit,
+            remaining,
+            reset,
+        };
+        QUOTAS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((budget_key(host), resource()), quota);
+    }
+}
+
+/// Whether less than a fifth of the quota was left when GitHub last said, so
+/// a read nobody would miss should leave it. Unknown, it isn't low.
+pub(super) fn runs_low(host: &str) -> bool {
+    QUOTAS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(budget_key(host), resource()))
+        .is_some_and(|quota| quota.reset > now() && quota.remaining < quota.limit / 5)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn a_gh_to_set_up_is_looked_for_again_soon_however_often_it_was_missing() {
+        let failure = |kind| {
+            let command = CommandSpec::new("gh");
+            crate::process::process_failure(&command, kind, "fixture", false)
+        };
+        let waits = |host: &str, error: GitHubError| {
+            with_scope("gh-to-set-up", || {
+                for _ in 0..8 {
+                    failed(host, &error);
+                }
+                let waits = ready_at(host).unwrap().saturating_sub(now());
+                BUDGETS.lock().unwrap().remove(&budget_key(host));
+                waits
+            })
+        };
+        let missing = GitHubError::Process(failure(ProcessFailureKind::Spawn));
+        assert!(waits("missing-gh.invalid", missing) <= 40);
+        // As the first read, `gh repo view`, leaves it, and as later ones do.
+        let mut signed_out = failure(ProcessFailureKind::Exit);
+        signed_out.exit_code = Some(4);
+        assert!(waits("signed-out.invalid", signed_out.clone().into()) <= 40);
+        let signed_out = GitHubError::AuthenticationRequired {
+            host: "signed-out.invalid".into(),
+            failure: Box::new(signed_out),
+        };
+        assert!(waits("signed-out.invalid", signed_out) <= 40);
+        // A host that doesn't answer is still asked less and less often.
+        let silent = GitHubError::Process(failure(ProcessFailureKind::TimedOut));
+        assert!(waits("silent.invalid", silent) > 1000);
+    }
 
     /// The agents' `cagents gh` and this process keep one host budget: a
     /// limit either meets pauses the other's reads of that resource, and
@@ -1097,5 +1174,53 @@ Retry-After: 120
             )
             .unwrap();
         assert!(ready(&repository.host, false));
+    }
+
+    /// What a pull request says of a rate limit isn't GitHub refusing a read:
+    /// the error beside it is, and nobody else has to wait.
+    #[test]
+    fn a_title_beside_an_error_is_not_a_rate_limit() {
+        struct Partial;
+        impl ProcessExecutor for Partial {
+            fn execute(
+                &self,
+                _: &CommandSpec,
+                _: &CancellationToken,
+            ) -> Result<ProcessOutput, ProcessFailure> {
+                Ok(ProcessOutput {
+                    success: false,
+                    exit_code: Some(1),
+                    signal: None,
+                    stdout: b"HTTP/2.0 200 OK\r\nX-RateLimit-Remaining: 4000\r\n\r\n{\"data\":{\"repository\":{\"title\":\"Wait out a secondary rate limit\"}},\"errors\":[{\"type\":\"FORBIDDEN\",\"message\":\"Resource not accessible\"}]}".to_vec(),
+                    stderr: b"gh: Resource not accessible\n".to_vec(),
+                })
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let shared = root.path().join("github-status");
+        TEST_SHARED.with(|root| *root.borrow_mut() = Some(shared.clone()));
+        let credentials = "titled-limit-account";
+        let host = "titled-limit.invalid";
+        let repository = GitHubRepoKey::new(host, None, "owner", "repo").unwrap();
+        with_scope(credentials, || {
+            let error = GitHubService::new("gh", Arc::new(Partial))
+                .graphql(
+                    &repository,
+                    "query{viewer{login}}",
+                    Vec::new(),
+                    &CancellationToken::new(),
+                )
+                .unwrap_err();
+            assert!(matches!(error, GitHubError::Process(_)), "{error:?}");
+            assert!(error.rate_limit().is_none());
+            for resource in ["graphql", "core"] {
+                assert!(rate_limit_for(host, resource).is_none());
+                assert!(
+                    crate::github_status::peek_cooldown(&shared, credentials, host, resource)
+                        .is_none()
+                );
+            }
+        });
+        TEST_SHARED.with(|root| *root.borrow_mut() = None);
     }
 }
