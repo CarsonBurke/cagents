@@ -11,6 +11,7 @@ mod discard_recovery;
 mod files;
 mod history_mutations;
 mod index;
+mod replaced_folders;
 mod stash;
 pub mod upstream;
 
