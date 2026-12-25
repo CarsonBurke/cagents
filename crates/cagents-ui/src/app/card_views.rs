@@ -56,6 +56,7 @@ impl Cagents {
             side.push(review.notice(modal_open));
             side.push(review.file_list(
                 modal_open,
+                pane.runtime.comment_room(),
                 &crate::shortcut_hints::EditorChords::workspace(&self.settings.keyboard_shortcuts),
             ));
         } else {
@@ -213,7 +214,9 @@ impl Cagents {
                 .into(),
             );
         }
-        if collapsed && let Some(left) = review.left_draft_notice(modal_open) {
+        if collapsed
+            && let Some(left) = review.left_draft_notice(modal_open, pane.runtime.comment_room())
+        {
             main.push(left.map(in_review));
         }
         let main = widget::column::with_children(main)

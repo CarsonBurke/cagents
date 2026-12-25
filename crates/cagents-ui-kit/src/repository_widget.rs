@@ -114,6 +114,17 @@ use crate::{
     ui_controls::{Icon, icon_button},
 };
 
+/// Whether what a pane shows of its file leaves room for a review's comments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommentRoom {
+    /// They show, or will once the comparison is read.
+    Shown,
+    /// Something else is shown in the comparison's place, such as a preview.
+    Covered,
+    /// The comparison couldn't be read, so there is nowhere to show them.
+    Failed,
+}
+
 /// What [`RepositoryAction::StageHunk`] and
 /// [`RepositoryAction::StageLines`] ask of Git.
 #[derive(Debug, Clone, PartialEq, Eq)]

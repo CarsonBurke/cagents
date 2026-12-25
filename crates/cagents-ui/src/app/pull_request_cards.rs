@@ -416,6 +416,15 @@ impl Cagents {
                 .map(cosmic::Action::App),
         ];
         tasks.extend(applied.repository_tasks.into_iter().map(repository_task));
+        // Someone typing in another pane goes on there.
+        if self.card_holds_keyboard(card) {
+            tasks.push(
+                applied
+                    .focus
+                    .map(move |action| Message::PullRequestReview { card, action })
+                    .map(cosmic::Action::App),
+            );
+        }
         let selection = applied
             .selection_changed
             .or_else(|| dismissed_pending.then_some(None));
