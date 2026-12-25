@@ -10,6 +10,7 @@ fn offer(app: &mut Cagents, device: &str, need: Need) {
         need,
         blocked: None,
         replace: true,
+        computer: None,
     });
 }
 
@@ -248,10 +249,35 @@ fn an_update_this_computer_cannot_send_is_never_started() {
         need: Need::Update(Some(208)),
         blocked: Some("cagents on rr was not installed with install.sh.".into()),
         replace: true,
+        computer: None,
     });
     assert!(app.device_update_banner().is_some());
     let _ = app.update_device_update(Action::Start("rr".into()));
     assert!(app.device_update_ui.run.is_none());
+}
+
+/// An offer made for a row's computer is for that one. Found to be another's
+/// when it is taken up, it goes, and says why.
+#[test]
+fn an_offer_whose_name_moved_is_withdrawn() {
+    let mut app = app();
+    let _ = app.update_device_update(Action::Offer {
+        device: "studio".into(),
+        need: Need::Install,
+        blocked: None,
+        replace: false,
+        computer: Some(ElsewhereComputer {
+            target: "studio".into(),
+            device_id: None,
+        }),
+    });
+    let _ = app.update_device_update(Action::Start("studio".into()));
+    assert_eq!(app.device_update_running(), Some("studio"));
+    let reason = "studio is another computer now, so nothing was done there.";
+    let _ = app.update_device_update(Action::Moved(reason.into()));
+    assert!(app.device_update_ui.run.is_none());
+    assert_eq!(app.device_update_ui.offer, None);
+    assert_eq!(app.status.as_ref().unwrap().message, reason);
 }
 
 #[test]

@@ -21,7 +21,7 @@ use crate::{
 use super::*;
 use super::{
     device_activity::{ChannelActivity, Loss},
-    device_ui::{CounterpartFailure, OpenFailure},
+    device_ui::{Counterpart, CounterpartFailure, OpenFailure},
     notices::{NoticeKey, Raised, TransientNotice},
 };
 
@@ -49,11 +49,11 @@ pub(super) struct State {
     wait: u64,
 }
 
-/// A computer's window is open, in the slot it names, or why it isn't.
+/// A computer's window is open, or why it isn't.
 #[derive(Debug, Clone)]
 pub struct Opened {
     computer: ElsewhereComputer,
-    slot: Result<String, CounterpartFailure>,
+    window: Result<Counterpart, CounterpartFailure>,
 }
 
 /// What the list calls `target`'s computer.
@@ -286,31 +286,32 @@ impl Cagents {
         self.status = Some(opening_notice(&computer.target));
         cosmic::task::future(async move {
             let asked = computer.clone();
-            let slot = tokio::task::spawn_blocking(move || device_ui::open_counterpart_of(&asked))
-                .await
-                .unwrap_or_else(|error| {
-                    Err(CounterpartFailure::Open(OpenFailure::Other(
-                        error.to_string(),
-                    )))
-                });
-            Message::ElsewhereOpened(Opened { computer, slot })
+            let window =
+                tokio::task::spawn_blocking(move || device_ui::open_counterpart_of(&asked))
+                    .await
+                    .unwrap_or_else(|error| {
+                        Err(CounterpartFailure::Open(OpenFailure::Other(
+                            error.to_string(),
+                        )))
+                    });
+            Message::ElsewhereOpened(Opened { computer, window })
         })
     }
 
     /// The computer's window is up, so it is asked to show the channel.
     pub(super) fn elsewhere_opened(&mut self, opened: Opened) -> Task<Message> {
-        let Opened { computer, slot } = opened;
+        let Opened { computer, window } = opened;
         let Some(channel) = self.elsewhere_ui.opening.remove(&computer) else {
             return Task::none();
         };
-        let ElsewhereComputer { target, device_id } = computer;
+        let target = computer.target.clone();
         match self.elsewhere_ui.opening.keys().next() {
             // Another is still on its way, which the notice says instead.
             Some(other) => self.status = Some(opening_notice(&other.target)),
             None => self.resolve_notice(NoticeKey::Elsewhere),
         }
-        let slot = match slot {
-            Ok(slot) => slot,
+        let Counterpart { slot, device_id } = match window {
+            Ok(window) => window,
             Err(CounterpartFailure::Moved(reason)) => {
                 self.status = Some(TransientNotice::warning(Raised::Asked, reason));
                 // The rows of a computer that lost its name go.
@@ -323,6 +324,7 @@ impl Cagents {
                     need,
                     blocked,
                     replace: false,
+                    computer: Some(computer),
                 });
             }
             Err(CounterpartFailure::Open(OpenFailure::Other(reason))) => {

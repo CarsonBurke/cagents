@@ -442,6 +442,15 @@ pub enum OpenFailure {
     Other(String),
 }
 
+/// The open window of the computer a row is on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Counterpart {
+    pub slot: String,
+    /// The computer it was opened for, by the ID saved when it was, which a
+    /// row listed before its daemon reported one doesn't have.
+    pub device_id: Option<crate::device::DeviceId>,
+}
+
 /// Why the window of the computer a row is on did not open.
 #[derive(Debug, Clone)]
 pub enum CounterpartFailure {

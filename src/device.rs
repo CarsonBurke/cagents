@@ -1270,22 +1270,25 @@ pub fn saved(name: &str) -> io::Result<Option<Device>> {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum NameMoved {
     #[error(
-        "{0} is another computer now, so nothing was opened. Reopen this window to see what’s on it."
+        "{0} is another computer now, so nothing was done there. Reopen this window to see what’s on it."
     )]
     Another(String),
     #[error(
-        "{0} was set up again and may be another computer now, so nothing was opened. Open {0} from the device menu, then reopen this window."
+        "{0} was set up again and may be another computer now, so nothing was done there. Open {0} from the device menu, then reopen this window."
     )]
     Unverified(String),
-    #[error("{0} isn’t one of your saved devices any more, so nothing was opened.")]
+    #[error("{0} isn’t one of your saved devices any more, so nothing was done there.")]
     Removed(String),
 }
 
 /// Checks that `device`, as this process knows it, is the computer its name
 /// still opens. `id` is the ID it had when what is being acted on was shown.
-/// A computer whose daemon reports no ID is known only by its connection,
-/// which must be the saved one. Answers with the ID saved for the name now,
-/// for whatever opens the name next to insist on: see [`expect_selected`].
+///
+/// The saved connection must be `device`'s whatever the IDs say: a saved ID
+/// tells which computer last answered, and editing the host in `devices.json`
+/// leaves it. Without an ID the connection is all there is to go by. Answers
+/// with the ID saved for the name now, for whatever opens the name next to
+/// insist on: see [`expect_selected`].
 pub fn still_named(
     name: &str,
     id: Option<DeviceId>,
@@ -1305,9 +1308,10 @@ fn still_named_in(
         .find(|saved| saved.device.name == name)
         .ok_or_else(|| io::Error::other(NameMoved::Removed(name.to_owned())))?;
     let moved = match (id, saved.device_id) {
-        (Some(shown), Some(now)) if shown == now => return Ok(Some(now)),
-        (Some(_), Some(_)) => NameMoved::Another(name.to_owned()),
-        (None, now) if device.is_some_and(|device| saved.connects_with(device)) => return Ok(now),
+        (Some(shown), Some(now)) if shown != now => NameMoved::Another(name.to_owned()),
+        // Added again since, and not connected to: nothing says who it is.
+        (Some(_), None) => NameMoved::Unverified(name.to_owned()),
+        (_, now) if device.is_some_and(|device| saved.connects_with(device)) => return Ok(now),
         _ => NameMoved::Unverified(name.to_owned()),
     };
     Err(io::Error::other(moved))

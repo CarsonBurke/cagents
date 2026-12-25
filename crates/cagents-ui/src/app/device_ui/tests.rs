@@ -6854,11 +6854,12 @@ fn a_name_that_is_another_computers_opens_nothing() {
         (result, opens.get(), diagnoses.get())
     };
     let unreachable = || Err(r#"{"ok":false,"error":{"kind":"launch","message":"no"}}"#.to_owned());
-    let moved = |result: &Result<(), CounterpartFailure>, why: &str| matches!(result, Err(CounterpartFailure::Moved(reason)) if reason == why);
+    let moved = |result: &Result<_, CounterpartFailure>, why: &str| matches!(result, Err(CounterpartFailure::Moved(reason)) if reason == why);
 
     let (result, opens, diagnoses) = attempt(0, Ok(()));
     assert!(moved(&result, "moved") && opens == 0 && diagnoses == 0);
-    assert!(attempt(1, Ok(())).0.is_ok());
+    // What asks the window next insists on the same computer.
+    assert!(matches!(attempt(1, Ok(())).0, Ok(((), Some(opened))) if opened == id));
     let (result, _, diagnoses) = attempt(1, unreachable());
     assert!(moved(&result, "moved") && diagnoses == 0);
     let (result, _, diagnoses) = attempt(2, unreachable());

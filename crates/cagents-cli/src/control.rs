@@ -1457,16 +1457,20 @@ fn execute_with_model_context(
 const OTHER_COMPUTER: &str = "other_computer";
 
 /// Whether the window of the computer the caller expects came forward, or an
-/// error when the window in its place may be another computer's.
-fn raised_expected(answer: Option<instance::WindowAnswer>) -> Result<bool, AppError> {
+/// error when the window in its place, `device`'s, may be another computer's.
+fn raised_expected(device: &str, answer: Option<instance::WindowAnswer>) -> Result<bool, AppError> {
     let refusal = match answer {
         None => return Ok(false),
         Some(instance::WindowAnswer::Taken) => return Ok(true),
         Some(instance::WindowAnswer::OtherComputer) => {
-            "The window open under that name shows another computer. Close it, then try again."
+            format!(
+                "The window open for {device} shows another computer. Close it, then try again."
+            )
         }
         Some(instance::WindowAnswer::Refused) => {
-            "The window open under that name can’t say which computer it shows. Close it, then try again."
+            format!(
+                "The window open for {device} can’t say which computer it shows. Close it, then try again."
+            )
         }
     };
     Err(AppError::new(OTHER_COMPUTER, refusal))
@@ -1519,7 +1523,7 @@ fn launch_ui(
             (Some(slot), Some(expected)) => {
                 let answer = instance::activate_window_of(slot, expected)
                     .map_err(|error| AppError::new("launch", error))?;
-                return raised_expected(answer);
+                return raised_expected(device.as_deref().unwrap_or(slot), answer);
             }
             (Some(slot), None) => instance::activate_window(slot),
             (None, _) => instance::activate_running_ui(),

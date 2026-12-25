@@ -1548,16 +1548,28 @@ fn a_name_given_to_another_computer_is_noticed() {
     // Shown before its daemon reported an ID, over the connection still saved.
     assert_eq!(check(None), Ok(Some(id(1))));
 
-    // The same computer over another connection is still the same.
+    // An edited host keeps the ID saved for the last one, and the bindings
+    // file gives it back if it was dropped. Neither says who answers there.
     save("studio.vpn", Some(id(1)));
-    assert_eq!(check(Some(id(1))), Ok(Some(id(1))));
+    assert_eq!(check(Some(id(1))), refused(NameMoved::Unverified));
     assert_eq!(check(None), refused(NameMoved::Unverified));
+    assert_eq!(check(Some(id(2))), refused(NameMoved::Another));
+    save("studio.vpn", None);
+    let bindings = path.with_file_name(DEVICE_BINDINGS_FILE_NAME);
+    let bound = serde_json::json!({ "bindings": { "studio": id(1).to_string() } });
+    fs::write(&bindings, bound.to_string()).unwrap();
+    assert_eq!(check(Some(id(1))), refused(NameMoved::Unverified));
+    fs::remove_file(&bindings).unwrap();
 
     // Added again, and not connected since.
     save("studio.lan", None);
     assert_eq!(check(Some(id(1))), refused(NameMoved::Unverified));
     assert_eq!(check(None), Ok(None));
-    assert!(still_named_in(&path, "studio", None, None).is_err());
+    // A computer this process never connected to.
+    save("studio.lan", Some(id(1)));
+    for shown in [None, Some(id(1))] {
+        assert!(still_named_in(&path, "studio", shown, None).is_err());
+    }
 
     fs::write(&path, r#"{"devices":[]}"#).unwrap();
     assert_eq!(check(Some(id(1))), refused(NameMoved::Removed));

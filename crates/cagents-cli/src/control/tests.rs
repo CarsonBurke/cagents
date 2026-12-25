@@ -2760,10 +2760,11 @@ fn a_definition_takes_the_names_listings_print() {
 #[test]
 fn only_the_expected_computers_window_counts_as_open() {
     use cagents::instance::WindowAnswer;
-    assert!(!super::raised_expected(None).unwrap());
-    assert!(super::raised_expected(Some(WindowAnswer::Taken)).unwrap());
+    assert!(!super::raised_expected("studio", None).unwrap());
+    assert!(super::raised_expected("studio", Some(WindowAnswer::Taken)).unwrap());
     for answer in [WindowAnswer::OtherComputer, WindowAnswer::Refused] {
-        let error = super::raised_expected(Some(answer)).unwrap_err();
+        let error = super::raised_expected("studio", Some(answer)).unwrap_err();
         assert_eq!(error.kind, "other_computer");
+        assert!(error.message.contains("studio"), "{}", error.message);
     }
 }

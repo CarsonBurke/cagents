@@ -334,9 +334,15 @@ fn each_device_keeps_its_own_registry() {
     assert!(app.device_registry(studio).is_some());
     assert!(!app.sidebar_model.elsewhere.is_empty());
 
-    // The name saved for another computer: this process still reaches the
-    // first one, so the name isn't listed as it.
+    // Its host edited: this process still reaches the first one, and the ID
+    // left in the file doesn't say who answers at the new host.
     let saved = std::fs::read_to_string(&configuration).unwrap();
+    let moved = saved.replace(r#""fixture-studio""#, r#""fixture-moved""#);
+    assert_ne!(moved, saved);
+    std::fs::write(&configuration, moved).unwrap();
+    assert_eq!(saved_endpoints().unwrap(), [again, laptop]);
+
+    // The name saved for another computer isn't listed as the first either.
     let other_id = "5f0c7c1e-9a51-4f4e-8a3c-1b2d3e4f5a6b";
     std::fs::write(&configuration, saved.replace(studio_id, other_id)).unwrap();
     let bindings = configuration.with_file_name("device-bindings.json");

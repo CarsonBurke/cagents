@@ -111,7 +111,7 @@ fn the_row_pressed_last_is_shown() {
 
     drop(app.elsewhere_opened(Opened {
         computer: at("studio"),
-        slot: Err(CounterpartFailure::Open(OpenFailure::Other(
+        window: Err(CounterpartFailure::Open(OpenFailure::Other(
             "no route to host".into(),
         ))),
     }));
@@ -146,14 +146,14 @@ fn a_press_is_for_the_computer_its_row_was_drawn_for() {
 
     drop(app.elsewhere_opened(Opened {
         computer: after,
-        slot: Err(CounterpartFailure::Open(OpenFailure::Other(
+        window: Err(CounterpartFailure::Open(OpenFailure::Other(
             "no route to host".into(),
         ))),
     }));
-    let reason = "studio is another computer now, so nothing was opened.";
+    let reason = "studio is another computer now, so nothing was done there.";
     drop(app.elsewhere_opened(Opened {
         computer: before,
-        slot: Err(CounterpartFailure::Moved(reason.into())),
+        window: Err(CounterpartFailure::Moved(reason.into())),
     }));
     assert!(app.elsewhere_ui.opening.is_empty());
     assert_eq!(app.status.as_ref().unwrap().message, reason);
