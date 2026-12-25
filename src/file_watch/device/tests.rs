@@ -292,6 +292,7 @@ fn a_read_that_keeps_losing_the_device_is_tried_less_and_less_often() {
     let mut entry = Entry {
         watch: Weak::new(),
         targets: BTreeSet::new(),
+        refusal: None,
         owed: false,
         missed: None,
         resumes: None,
@@ -334,5 +335,24 @@ fn a_path_no_computer_watches_says_so_and_holds_no_file_up() {
 
     // Shown by a direct path, it is watched as any other file is.
     indirect.arm(vec![file("notes.md")]);
-    assert!(indirect.live());
+    assert!(indirect.live() && indirect.error().is_none());
+}
+
+/// Whoever shows a file reads it again when its watch changes what it says,
+/// and arms it again then: two reasons in turn would never settle.
+#[test]
+fn a_path_no_computer_watches_settles_on_a_device_too_old_to_watch() {
+    let device = Arc::new(Device::default());
+    device.change(|files| files.outdated = true);
+    let watches = device.watches();
+    let (notes, _) = watch(&watches);
+    notes.arm(vec![file("notes.md")]);
+    let (mixed, changed) = watch(&watches);
+    mixed.arm(vec![file("plan.md"), file("../plan.md")]);
+    changed.recv_timeout(SOON).unwrap();
+    for _ in 0..2 {
+        mixed.arm(vec![file("plan.md"), file("../plan.md")]);
+        assert!(mixed.error().unwrap().contains("/project/../plan.md"));
+        assert!(changed.try_recv().is_err());
+    }
 }

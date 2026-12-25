@@ -280,10 +280,9 @@ impl DeviceWatches {
             watch.report(false, refusal.clone());
         }
         let mut state = self.state();
-        let missed = state
-            .watches
-            .get(&watch.id)
-            .and_then(|entry| entry.missed.filter(|_| entry.targets == targets));
+        let before = state.watches.get(&watch.id);
+        let missed = before.and_then(|entry| entry.missed.filter(|_| entry.targets == targets));
+        let was_refused = before.is_some_and(|entry| entry.refusal.is_some());
         state.watches.insert(
             watch.id,
             Entry {
@@ -305,6 +304,16 @@ impl DeviceWatches {
                 .all(|target| state.known.contains_key(target))
         };
         if known(&state) && state.failure.is_none() {
+            // No answer is due that would say it is watched now.
+            let watched = was_refused
+                && state
+                    .watches
+                    .get(&watch.id)
+                    .is_some_and(|entry| entry.refusal.is_none());
+            drop(state);
+            if watched {
+                watch.report(false, None);
+            }
             return;
         }
         // Somebody looks at these files now, so what failed is tried again.
@@ -499,7 +508,7 @@ impl State {
             reports.push(Report {
                 watch,
                 changed,
-                error: unwatched.or_else(|| entry.refusal.clone()),
+                error: entry.refusal.clone().or(unwatched),
             });
         }
         reports
@@ -536,8 +545,10 @@ impl State {
                 Some(Report {
                     watch: entry.watch.upgrade()?,
                     changed: false,
-                    // A lost link says so itself.
-                    error: message.clone().or_else(|| entry.refusal.clone()),
+                    // A lost link says so itself. A path nothing can watch
+                    // comes first, as when it was armed: a watch whose reason
+                    // went back and forth would be read again each time.
+                    error: entry.refusal.clone().or_else(|| message.clone()),
                 })
             })
             .collect()
