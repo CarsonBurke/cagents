@@ -92,19 +92,23 @@ fn report(results: &[(Deleted, Result<Restored, Unrestored>)]) -> TransientNotic
         }
     }
     let mut unkept = String::new();
-    for sentence in worktree_deletion::unkept(back.iter().map(|deleted| &deleted.saved)) {
+    for sentence in worktree_deletion::unkept(&saved(&back)) {
         unkept.push(' ');
-        unkept.push_str(sentence);
+        unkept.push_str(&sentence);
     }
     if reasons.is_empty() {
-        let notice = TransientNotice::success(
+        let mut notice = TransientNotice::success(
             Raised::Asked,
             format!("Restored {} with the unsaved work.{unkept}", named(&back)),
         );
-        return if notes.is_empty() {
+        if !notes.is_empty() {
+            notice = notice.with_details(notes.join("\n"));
+        }
+        // Nothing else says what is lost for good, so it waits to be read.
+        return if notes.is_empty() && unkept.is_empty() {
             notice
         } else {
-            notice.with_details(notes.join("\n")).until_dismissed()
+            notice.until_dismissed()
         };
     }
     let mut message = match (&back[..], &failed[..]) {

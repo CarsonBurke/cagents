@@ -7181,12 +7181,14 @@ fn resetting_settings_says_when_chats_will_trust_projects_again() {
         (
             false,
             &[("/repo/a", true)],
-            Some("Chats will trust all your projects again."),
+            Some("Chats on this computer will trust all your projects again."),
         ),
         (
             true,
             &[("/repo/a", true), ("/repo/b", false)],
-            Some("Chats will trust all your projects again, also those you said no to."),
+            Some(
+                "Chats on this computer will trust all your projects again, also those you said no to.",
+            ),
         ),
     ] {
         app.settings.trust_projects_in_chats = automatic;

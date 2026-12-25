@@ -313,7 +313,7 @@ fn decision_terms(asked: Asked, id: &str, value: &Value) -> String {
         }
         (chat::ALLOW_TOOL_ALWAYS, _) => {
             return "Allows any further call of this tool, in this chat and new ones, and on any \
-                    other account that shares this configuration. To take it back, remove the \
+                    other account that shares this Codex configuration. To take it back, remove the \
                     tool\u{2019}s approval_mode from the Codex config.toml that sets up its \
                     server."
                 .into();

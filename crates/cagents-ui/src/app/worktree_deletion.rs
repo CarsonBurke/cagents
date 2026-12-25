@@ -248,65 +248,77 @@ pub(super) struct Saved {
     unkept: Vec<Unkept>,
 }
 
-/// One kind of content a deletion lost, as the notice that restores the rest
-/// says it.
+/// One kind of content a deletion lost, with its names.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Unkept {
-    /// By name, where one worktree is restored.
-    named: String,
-    /// Where several are.
-    of_several: &'static str,
+enum Unkept {
+    /// `None` where the review only counted them.
+    Ignored(Option<String>),
+    Repository(String),
+    Repositories(String),
+    /// Files Git doesn't store whole.
+    Partial(String),
 }
 
 impl Unkept {
     fn all(inspection: &crate::worktree_content::Inspection) -> Vec<Self> {
-        let mut all = Vec::new();
-        if let Some((names, unlisted)) = notable_ignored(inspection) {
-            let of_several = "Ignored files weren't kept.";
-            all.push(Self {
-                named: if names.is_empty() {
-                    of_several.into()
-                } else {
-                    format!("Ignored files weren't kept: {}.", named(&names, unlisted))
-                },
-                of_several,
-            });
+        let ignored = notable_ignored(inspection).map(|(names, unlisted)| {
+            Self::Ignored((!names.is_empty()).then(|| named(&names, unlisted)))
+        });
+        let nested = match inspection.nested.as_slice() {
+            [] => None,
+            [one] => Some(Self::Repository(one.clone())),
+            several => Some(Self::Repositories(named_all(several))),
+        };
+        let partial = (!inspection.filtered.is_empty())
+            .then(|| Self::Partial(named_all(&inspection.filtered)));
+        [ignored, nested, partial].into_iter().flatten().collect()
+    }
+
+    /// What the notice says where `worktree` alone came back.
+    fn of_one(&self, worktree: &str) -> String {
+        match self {
+            Self::Ignored(None) => self.of_several().to_owned(),
+            Self::Ignored(Some(names)) => format!("Ignored files weren't kept: {names}."),
+            Self::Repository(name) => {
+                format!("The Git repository inside {worktree}, {name}, wasn't kept.")
+            }
+            Self::Repositories(names) => {
+                format!("The Git repositories inside {worktree}, {names}, weren't kept.")
+            }
+            Self::Partial(names) => {
+                format!("Git doesn't store all of {names}. What it leaves out wasn't kept.")
+            }
         }
-        if !inspection.nested.is_empty() {
-            all.push(Self {
-                named: match inspection.nested.as_slice() {
-                    [one] => format!("The Git repository inside it, {one}, wasn't kept."),
-                    several => format!(
-                        "The Git repositories inside it, {}, weren't kept.",
-                        named_all(several)
-                    ),
-                },
-                of_several: "Git repositories inside them weren't kept.",
-            });
+    }
+
+    fn of_several(&self) -> &'static str {
+        match self {
+            Self::Ignored(_) => "Ignored files weren't kept.",
+            Self::Repository(_) | Self::Repositories(_) => {
+                "Git repositories inside the restored worktrees weren't kept."
+            }
+            Self::Partial(_) => {
+                "Some files came back incomplete, because Git doesn't store all of them."
+            }
         }
-        if !inspection.filtered.is_empty() {
-            all.push(Self {
-                named: format!(
-                    "Git doesn't store all of {}. What it leaves out wasn't kept.",
-                    named_all(&inspection.filtered)
-                ),
-                of_several: "What Git doesn't store of some files wasn't kept.",
-            });
-        }
-        all
     }
 }
 
-/// What restoring all of `saved` leaves out, a sentence for each kind.
-pub(super) fn unkept<'a>(saved: impl Iterator<Item = &'a Saved>) -> Vec<&'a str> {
-    let saved: Vec<_> = saved.collect();
-    if let [one] = saved[..] {
-        return one.unkept.iter().map(|lost| lost.named.as_str()).collect();
+/// What the restored worktrees, each with its name, came back without: a
+/// sentence for each kind.
+pub(super) fn unkept(restored: &[(String, Saved)]) -> Vec<String> {
+    if let [(worktree, saved)] = restored {
+        return saved
+            .unkept
+            .iter()
+            .map(|lost| lost.of_one(worktree))
+            .collect();
     }
     let mut sentences = Vec::new();
-    for lost in saved.into_iter().flat_map(|saved| &saved.unkept) {
-        if !sentences.contains(&lost.of_several) {
-            sentences.push(lost.of_several);
+    for lost in restored.iter().flat_map(|(_, saved)| &saved.unkept) {
+        let sentence = lost.of_several().to_owned();
+        if !sentences.contains(&sentence) {
+            sentences.push(sentence);
         }
     }
     sentences

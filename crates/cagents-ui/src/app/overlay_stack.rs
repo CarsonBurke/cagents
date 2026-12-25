@@ -834,13 +834,14 @@ impl Cagents {
                 ),
             ];
             // The defaults trust every project, and the answers go with the rest.
+            // A device's chats go by its own settings, which stay.
             let refused = self.settings.project_trust.values().any(|trusted| !trusted);
             if refused {
                 rows.push(notice_body(
-                    "Chats will trust all your projects again, also those you said no to.",
+                    "Chats on this computer will trust all your projects again, also those you said no to.",
                 ));
             } else if !self.settings.trust_projects_in_chats {
-                rows.push(notice_body("Chats will trust all your projects again."));
+                rows.push(notice_body("Chats on this computer will trust all your projects again."));
             }
             rows.push(notice_detail(
                 "The file with your current settings is kept as a copy beside the new one.",

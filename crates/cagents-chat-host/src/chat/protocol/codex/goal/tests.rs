@@ -441,7 +441,7 @@ fn a_goal_codex_changes_is_told_once_and_usage_updates_are_silent() {
             (Role::System, "Goal under way: Fix the build"),
             (
                 Role::System,
-                "Goal stopped by a usage limit. If the chat continues but the goal doesn't, send /goal resume. After moving to another account, send the whole goal again."
+                "Goal stopped by a usage limit. Once this account has usage again, send /goal resume if the goal hasn't gone on. After moving to another account, send the whole goal again."
             ),
             (Role::System, "Goal cleared."),
         ]

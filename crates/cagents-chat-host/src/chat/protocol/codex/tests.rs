@@ -11664,7 +11664,7 @@ fn an_mcp_tool_can_be_allowed_for_as_long_as_codex_offers() {
     assert_eq!(
         request.actions[2].description,
         "Allows any further call of this tool, in this chat and new ones, and on any other \
-         account that shares this configuration. To take it back, remove the tool\u{2019}s \
+         account that shares this Codex configuration. To take it back, remove the tool\u{2019}s \
          approval_mode from the Codex config.toml that sets up its server."
     );
 

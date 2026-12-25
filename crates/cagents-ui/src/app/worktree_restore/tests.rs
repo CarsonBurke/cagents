@@ -252,13 +252,39 @@ fn the_report_names_what_the_snapshot_could_not_hold() {
         ]),
         "Restored a, but not feature."
     );
-    let inside = deleted_holding("feature", |inspection| {
-        inspection.nested = vec!["vendor/".into()];
-        inspection.filtered = vec!["plot.ipynb".into()];
-    });
+    let nesting = |label| {
+        deleted_holding(label, |inspection| {
+            inspection.nested = vec!["vendor/".into()];
+            inspection.filtered = vec!["plot.ipynb".into()];
+        })
+    };
     assert_eq!(
-        said(&[back(inside)]),
-        "Restored feature with the unsaved work. The Git repository inside it, vendor/, wasn't \
+        said(&[back(nesting("feature"))]),
+        "Restored feature with the unsaved work. The Git repository inside feature, vendor/, wasn't \
          kept. Git doesn't store all of plot.ipynb. What it leaves out wasn't kept."
     );
+    // The repository is in the one that came back, not the one just named.
+    assert_eq!(
+        said(&[back(nesting("feature")), (deleted("b"), Err(refused()))]),
+        "Restored feature, but not b. The Git repository inside feature, vendor/, wasn't kept. \
+         Git doesn't store all of plot.ipynb. What it leaves out wasn't kept."
+    );
+    assert_eq!(
+        said(&[
+            back(nesting("feature")),
+            back(nesting("b")),
+            (deleted("c"), Err(refused())),
+        ]),
+        "Restored 2 worktrees, but not c. Git repositories inside the restored worktrees weren't \
+         kept. Some files came back incomplete, because Git doesn't store all of them."
+    );
+
+    // What is lost for good waits to be read.
+    let stays = |deleted| {
+        let mut log = NoticeLog::default();
+        log.record_at(report(&[back(deleted)]), std::time::Instant::now());
+        log.next_expiry().is_none()
+    };
+    assert!(stays(env()));
+    assert!(!stays(deleted("feature")));
 }
