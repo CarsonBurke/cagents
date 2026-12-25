@@ -156,6 +156,20 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
+    // Before anything looks for a directory of the person's or asks their
+    // shell: it keeps to the copies and to itself.
+    if let Some(directory) = matches.get_one::<std::path::PathBuf>("start-in") {
+        return match cagents_host::host::start_in(directory) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("cagentsd: {error}");
+                error.exit_code().into()
+            }
+        };
+    }
+    // A rate limit the daemon meets pauses the windows and the agents on
+    // the account too, and theirs pause the daemon.
+    cagents::github::polling::share_cooldowns();
     // Informational flags exit before opening runtime state or taking its
     // daemon lease; the store maintenance flags below hold the lease only for
     // maintenance and never serve. Internal precheck owners keep their
@@ -200,20 +214,6 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         };
     }
-    // Before anything looks for a directory of the person's or asks their
-    // shell: it keeps to the copies and to itself.
-    if let Some(directory) = matches.get_one::<std::path::PathBuf>("start-in") {
-        return match cagents_host::host::start_in(directory) {
-            Ok(()) => std::process::ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("cagentsd: {error}");
-                error.exit_code().into()
-            }
-        };
-    }
-    // A rate limit the daemon meets pauses the windows and the agents on
-    // the account too, and theirs pause the daemon.
-    cagents::github::polling::share_cooldowns();
     if matches.get_flag("stored-schema") {
         return match cagents_host::host::stored_schema() {
             Ok(schema) => {
