@@ -23238,12 +23238,28 @@ fn a_parked_chat_loads_its_permission_settings_when_asked() {
         assert!(app.chat_ui.attempt(card).is_some());
         assert!(says(&shown(&app, card, false), "Loading…"));
 
-        let _live = finish_parked_resume(&mut app, card, true);
+        let live = finish_parked_resume(&mut app, card, true);
         let runtime = chat_runtime(&app, card);
         assert!(runtime.permission_picker);
         assert_eq!(runtime.permissions_form.page, page);
         assert!(runtime.commands.repeats(&Command::RefreshPermissions));
         assert!(says(&shown(&app, card, true), "Loading…"));
+
+        // The provider has the request, and has yet to answer it.
+        settle(&mut app, card, Ok(()));
+        assert!(chat_runtime(&app, card).commands.is_idle());
+        assert!(says(&shown(&app, card, true), "Loading…"));
+        let mut loaded = (*live.snapshot()).clone();
+        loaded.generation += 1;
+        loaded.permissions = Some(chat::PermissionSettings::default());
+        live.publish_snapshot_for_test(loaded);
+        let target = chat_runtime(&app, card).target;
+        drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+        let runtime = chat_runtime(&app, card);
+        assert!(!runtime.commands.permission_settings_coming());
+        let loaded = shown(&app, card, true);
+        assert!(!says(&loaded, "Loading…"), "{loaded:?}");
+        assert!(!says(&loaded, "aren't loaded"), "{loaded:?}");
     }
 
     // A chat that can't start by itself says when they can be loaded.
@@ -23252,6 +23268,68 @@ fn a_parked_chat_loads_its_permission_settings_when_asked() {
     let away = shown(&app, card, false);
     assert!(says(&away, "once this chat is running"), "{away:?}");
     assert!(!says(&away, "Load settings"), "{away:?}");
+}
+
+/// Permission settings asked for, or a change to them, read as loading until
+/// the chat reports them. An error, the chat's end or time brings back the
+/// way to ask again.
+#[test]
+fn permission_settings_that_never_come_can_be_asked_for_again() {
+    let change = Command::UpdatePermissionSettings {
+        update: chat::PermissionSettingsUpdate::AddRule {
+            behavior: chat::PermissionBehavior::Allow,
+            rule: "Bash(npm test)".into(),
+        },
+    };
+    for command in [Command::RefreshPermissions, change] {
+        for ending in ["error", "exit", "time"] {
+            let (mut app, card, target) = live_app_for(Provider::Claude, Some("settings"));
+            let live = {
+                let runtime = app.chat_runtime_mut(target).unwrap();
+                runtime.show(true);
+                runtime.handle().unwrap().clone()
+            };
+            let mut ready = (*live.snapshot()).clone();
+            ready.generation += 1;
+            ready.ready = true;
+            ready.error = Some("An earlier failure".into());
+            live.publish_snapshot_for_test(ready.clone());
+            drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+            let coming = |app: &Cagents| {
+                chat_runtime(app, card)
+                    .commands
+                    .permission_settings_coming()
+            };
+            assert!(!coming(&app));
+            drop(app.chat_send(target, command.clone(), false));
+            assert!(coming(&app), "{ending}");
+            settle(&mut app, card, Ok(()));
+
+            // A report that says nothing of them ends nothing.
+            ready.generation += 1;
+            live.publish_snapshot_for_test(ready.clone());
+            drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+            assert!(coming(&app), "{ending}");
+
+            ready.generation += 1;
+            match ending {
+                "error" => {
+                    ready.error = Some("Claude couldn't report its permission settings".into());
+                }
+                "exit" => ready.exited = true,
+                _ => chat_runtime_mut(&mut app, card)
+                    .commands
+                    .age(commands::CHOICE_PATIENCE),
+            }
+            if ending == "time" {
+                drop(app.handle_chat_ui(Action::CommandsDue(target)));
+            } else {
+                live.publish_snapshot_for_test(ready);
+                drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+            }
+            assert!(!coming(&app), "{ending}");
+        }
+    }
 }
 
 #[test]

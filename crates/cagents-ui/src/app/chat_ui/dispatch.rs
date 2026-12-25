@@ -3131,6 +3131,8 @@ impl Cagents {
                         if runtime.commands.turn_coming(&snapshot)
                             || (matches!(pending.choice, Some(commands::Choice::PermissionMode(_)))
                                 && runtime.commands.permission_mode_coming())
+                            || (snapshot.permissions.is_none()
+                                && runtime.commands.permission_settings_coming())
                         {
                             due = commands_due(target);
                         }

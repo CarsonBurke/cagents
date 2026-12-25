@@ -418,11 +418,11 @@ impl Runtime {
     /// starts no chat that rests: that is for the person to press.
     fn unloaded_permission_settings(&self, enabled: bool) -> Vec<Element<'_, Message>> {
         let target = self.target;
-        let load = Command::RefreshPermissions;
-        let loading = self.commands.repeats(&load)
+        let loading = self.commands.permission_settings_coming()
             || matches!(
-                self.idle_resume,
-                Some((_, IdleResumeAction::Command(Command::RefreshPermissions)))
+                &self.idle_resume,
+                Some((_, IdleResumeAction::Command(command)))
+                    if commands::reports_permission_settings(command)
             );
         let loadable = loading || (enabled && self.snapshot.read_only_reason.is_none());
         let state = if !loadable {
@@ -438,7 +438,10 @@ impl Runtime {
                 crate::ui_controls::button::secondary("Load settings")
                     .instead("Loading…", loading)
                     .id(card_control_id(target.card, "chat-permission-load"))
-                    .on_press_maybe((!loading).then(|| action(Action::Command(target, load))))
+                    .on_press_maybe(
+                        (!loading)
+                            .then(|| action(Action::Command(target, Command::RefreshPermissions))),
+                    )
                     .into(),
             );
         }

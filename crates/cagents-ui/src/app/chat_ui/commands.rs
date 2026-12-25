@@ -316,6 +316,15 @@ impl Choice {
     }
 }
 
+/// Whether the provider answers `command` with its permission settings, in a
+/// later report than its answer to the command.
+pub(super) fn reports_permission_settings(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::RefreshPermissions | Command::UpdatePermissionSettings { .. }
+    )
+}
+
 /// The model and reasoning effort a conversation is set to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ChosenModel<'a> {
@@ -752,6 +761,8 @@ fn newest_user_message(snapshot: &Snapshot) -> Option<(&str, &str)> {
 enum Effect {
     Outgoing(Outgoing),
     Choice(Choice),
+    /// The permission settings of a conversation that reported none yet.
+    PermissionSettings,
 }
 
 struct Settling {
@@ -773,6 +784,16 @@ impl Settling {
             || snapshot.exited
             || (snapshot.generation > self.after
                 && (snapshot.error != self.error || self.accepted.elapsed() >= CHOICE_PATIENCE))
+    }
+
+    /// Whether permission settings the provider was asked for are no longer
+    /// to be waited for: `snapshot` reports them, or an error since, or they
+    /// have had their time to come.
+    fn permission_settings_settled_by(&self, snapshot: &Snapshot) -> bool {
+        snapshot.permissions.is_some()
+            || snapshot.exited
+            || (snapshot.error.is_some() && snapshot.error != self.error)
+            || self.accepted.elapsed() >= CHOICE_PATIENCE
     }
 }
 
@@ -1079,6 +1100,20 @@ impl Commands {
                 matches!(settling.effect, Effect::Choice(Choice::PermissionMode(_)))
                     && settling.accepted.elapsed() < CHOICE_PATIENCE
             })
+    }
+
+    /// Whether the provider's permission settings were asked for, or a change
+    /// to them, and a conversation that shows none has yet to report them.
+    pub(super) fn permission_settings_coming(&self) -> bool {
+        self.iter().any(|pending| {
+            pending
+                .repeat
+                .as_ref()
+                .is_some_and(reports_permission_settings)
+        }) || self
+            .settling
+            .iter()
+            .any(|settling| matches!(settling.effect, Effect::PermissionSettings))
     }
 
     /// Whether the message in flight is one the provider answers from
@@ -1417,6 +1452,14 @@ impl Commands {
         if let Some(choice) = pending.choice.clone() {
             self.settling.push(settling(Effect::Choice(choice)));
         }
+        if snapshot.permissions.is_none()
+            && pending
+                .repeat
+                .as_ref()
+                .is_some_and(reports_permission_settings)
+        {
+            self.settling.push(settling(Effect::PermissionSettings));
+        }
     }
 
     /// Lets go of what `snapshot` now shows. A choice the provider took
@@ -1433,6 +1476,11 @@ impl Commands {
             match settling.effect {
                 Effect::Choice(ref choice) => {
                     if !settling.choice_settled_by(choice, snapshot) {
+                        self.settling.push(settling);
+                    }
+                }
+                Effect::PermissionSettings => {
+                    if !settling.permission_settings_settled_by(snapshot) {
                         self.settling.push(settling);
                     }
                 }
@@ -1727,7 +1775,7 @@ impl Commands {
             .iter()
             .filter_map(|settling| match &settling.effect {
                 Effect::Outgoing(outgoing) => Some(outgoing),
-                Effect::Choice(_) => None,
+                Effect::Choice(_) | Effect::PermissionSettings => None,
             })
     }
 
@@ -1742,7 +1790,7 @@ impl Commands {
             .iter_mut()
             .filter_map(|settling| match &mut settling.effect {
                 Effect::Outgoing(outgoing) => Some(outgoing),
-                Effect::Choice(_) => None,
+                Effect::Choice(_) | Effect::PermissionSettings => None,
             })
             .chain(
                 self.in_flight
@@ -1831,7 +1879,7 @@ impl Commands {
                     .rev()
                     .filter_map(|settling| match &settling.effect {
                         Effect::Choice(choice) => Some(choice),
-                        Effect::Outgoing(_) => None,
+                        Effect::Outgoing(_) | Effect::PermissionSettings => None,
                     }),
             )
             .find(|choice| matches!(choice, Choice::Model { .. }) == model)
