@@ -1387,7 +1387,7 @@ fn the_agent_used_last_starts_the_next_chat_once_none_is_open() {
 }
 
 /// A new chat nobody has touched starts with defaults as they are set. One
-/// whose text, model or permissions are the person's keeps them.
+/// whose text, model, permissions or account are the person's keeps them.
 #[test]
 fn only_an_untouched_new_chat_takes_defaults_set_later() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -1399,6 +1399,10 @@ fn only_an_untouched_new_chat_takes_defaults_set_later() {
     app.chat_runtime_mut(target)
         .unwrap()
         .replace_draft(text_editor::Content::with_text("Fix the build"));
+    let on_account = draft_chat_for_provider(&mut app, Provider::Codex);
+    let target = chat_runtime(&app, on_account).target;
+    let account = app.default_account(Provider::Codex).id();
+    drop(app.choose_chat_account(target, account));
 
     set_defaults(&mut app, |settings| {
         settings.set_new_agent_harness(Some(Provider::Claude));
@@ -1415,6 +1419,90 @@ fn only_an_untouched_new_chat_takes_defaults_set_later() {
         chat_runtime(&app, written).session.launch.provider,
         Provider::Codex
     );
+    let launch = &chat_runtime(&app, on_account).session.launch;
+    assert_eq!(launch.provider, Provider::Codex);
+    assert_eq!(
+        crate::account::routing::Hold::recorded(&launch.recipe),
+        Some(crate::account::routing::Hold::Pinned)
+    );
+}
+
+/// Resetting every setting takes the defaults for new chats back from the ones
+/// nobody has touched, and a reset that couldn't be saved gives them back.
+#[test]
+fn an_untouched_new_chat_follows_a_reset_and_its_undoing() {
+    let provider = Provider::Claude;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.settings_path = Some(path.clone());
+    app.settings_write_blocked = false;
+    let starts_with = |app: &Cagents, card| {
+        let (provider, model, reasoning) = chosen_model(app, card);
+        (
+            provider,
+            model.map(str::to_owned),
+            reasoning.map(str::to_owned),
+            draft_mode(app, card),
+        )
+    };
+    let untouched = draft_chat_for_provider(&mut app, provider);
+    settle_draft_permission(&mut app, untouched);
+    let built_in = starts_with(&app, untouched);
+
+    set_defaults(&mut app, |settings| {
+        settings.set_new_agent_harness(Some(provider));
+        settings.set_chat_model_preference(
+            provider,
+            Some("default-model".into()),
+            Some("high".into()),
+        );
+        settings.set_chat_permission_mode(provider, "acceptEdits");
+    });
+    settle_draft_permission(&mut app, untouched);
+    let set = starts_with(&app, untouched);
+    assert_eq!(
+        set,
+        (
+            provider,
+            Some("default-model".into()),
+            Some("high".into()),
+            both("acceptEdits"),
+        )
+    );
+    assert_ne!(set, built_in);
+
+    let picked = draft_chat_for_provider(&mut app, provider);
+    settle_draft_permission(&mut app, picked);
+    choose_mode(&mut app, picked, "bypassPermissions");
+    let picked_start = starts_with(&app, picked);
+    assert_eq!(picked_start.3, both("bypassPermissions"));
+    let written = draft_chat_for_provider(&mut app, provider);
+    settle_draft_permission(&mut app, written);
+    let target = chat_runtime(&app, written).target;
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_draft(text_editor::Content::with_text("Fix the build"));
+
+    // Nothing can be saved where a folder is.
+    std::fs::create_dir(&path).unwrap();
+    drop(app.reset_settings_keeping(None));
+    settle_draft_permission(&mut app, untouched);
+    assert_eq!(starts_with(&app, untouched), built_in);
+    assert_eq!(starts_with(&app, picked), picked_start);
+    assert_eq!(starts_with(&app, written), set);
+
+    // The reset's own save, whose task was dropped above.
+    app.settings_persistence.mark_reset_pending();
+    let save = app.capture_settings_save().unwrap();
+    let generation = save.generation;
+    let result = save.run();
+    assert!(result.is_err());
+    drop(app.update(Message::SettingsSaved { generation, result }));
+    settle_draft_permission(&mut app, untouched);
+    assert_eq!(starts_with(&app, untouched), set);
+    assert_eq!(starts_with(&app, picked), picked_start);
+    assert_eq!(starts_with(&app, written), set);
 }
 
 /// A window of another device starts chats with the defaults set on it, and

@@ -5,17 +5,22 @@ pub enum DeviceCommand {
     List,
     /// Link a saved device to this computer.
     #[command(
-        after_help = "Run it in a system terminal outside cagents. Linking alone lets no agent use the device; add --allow-agents, or run `cagents device allow-agents NAME` later."
+        after_help = "Run it in a system terminal outside cagents. Linking alone lets no agent use the device or see what runs there; add --allow-agents, or run `cagents device allow-agents NAME` later."
     )]
     Link {
         /// A device name from devices.json.
         name: String,
-        /// Also let agents on this computer start and drive agents there.
+        /// Also let agents on this computer start and drive agents there, and
+        /// list the chats and terminals running there, whose titles can quote
+        /// a chat's first prompt.
         #[arg(long)]
         allow_agents: bool,
     },
-    /// Let agents on this computer start and drive agents on a linked device.
-    #[command(after_help = "Run it in a system terminal outside cagents.")]
+    /// Let agents on this computer start and drive agents on a linked device,
+    /// and list what runs there.
+    #[command(
+        after_help = "Run it in a system terminal outside cagents. Agents here can then also list the chats and terminals running there, yours included, with their titles and projects, in `cagents ls --all`. A title can quote a chat's first prompt."
+    )]
     AllowAgents {
         /// A linked device's name.
         name: String,
@@ -73,6 +78,16 @@ pub enum DeviceCommand {
         /// Only report what an update would do, changing nothing.
         #[arg(long, conflicts_with_all = ["yes", "interrupt", "wait_for_idle"])]
         check: bool,
+        /// Start nothing: find out how the update under way there ends.
+        #[arg(long, hide = true, conflicts_with_all = ["yes", "interrupt", "wait_for_idle", "check"])]
+        follow: bool,
+        /// The update already on its record before the one to follow.
+        #[arg(long, hide = true, value_name = "JOB", requires = "follow")]
+        before: Option<String>,
+        /// Take `cancel` on standard input, whose end means the same, and say
+        /// on standard output when the update can no longer be cancelled.
+        #[arg(long, hide = true, conflicts_with = "check")]
+        controlled: bool,
     },
 }
 

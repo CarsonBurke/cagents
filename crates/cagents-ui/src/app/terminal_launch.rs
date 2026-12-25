@@ -29,6 +29,9 @@ pub(super) enum TerminalStartMode {
         started_here: bool,
     },
     Spawn(LaunchRecipe),
+    /// A verified same-boot cleanup receipt proved this terminal already
+    /// closed, so automatic recovery offers relaunch without spawning.
+    AlreadyClosed,
 }
 
 /// Where a terminal start finds the terminal it attaches, or makes it.
@@ -137,6 +140,13 @@ impl From<String> for RestoredAttachError {
 pub(super) struct TerminalWakeup {
     pub(super) card: CardId,
     pub(super) generation: u64,
+}
+
+/// Whether `launch` runs an install or a clone of cagents' own, which nobody
+/// wants a second of and which must not run again unasked.
+pub(super) fn runs_errand(launch: &LaunchRecipe) -> bool {
+    crate::account::install::installs(launch).is_some()
+        || crate::clone_recipe::folder(launch).is_some()
 }
 
 /// A terminal that has never run, under a new identity, waiting to launch `launch`.
@@ -303,14 +313,12 @@ pub(super) fn fresh_terminal_relaunch(
     })
 }
 
-/// Where a new, relaunched or cloned terminal records its output: nowhere
-/// for a provider sign-in, whose screen can carry a pasted authorization
-/// code.
+/// Where a new, relaunched or duplicated terminal records its output, if it
+/// may (see [`crate::terminal::records_output`]).
 pub(super) fn transcript_path_for(recipe: &LaunchRecipe, id: TerminalId) -> Option<PathBuf> {
-    if crate::account::login::is_sign_in(recipe) {
-        return None;
-    }
-    terminal_transcript_path(id)
+    crate::terminal::records_output(recipe)
+        .then(|| terminal_transcript_path(id))
+        .flatten()
 }
 
 /// An initial recovered pane can only subscribe to an exact issued owner.
@@ -351,6 +359,7 @@ pub(super) fn attach_initial_terminal_batched(
             session,
             expected_host: Some(proof.clone()),
             attach_completed: false,
+            already_closed: false,
             recovery_lease: None,
             socket: Some(socket.clone()),
         },
@@ -412,6 +421,7 @@ pub(super) fn attach_initial_terminal_over(
             session,
             expected_host: Some(proof.clone()),
             attach_completed: false,
+            already_closed: false,
             recovery_lease: None,
             socket: Some(socket.clone()),
         },
@@ -513,6 +523,7 @@ pub(super) fn shared_terminal_attachment(
             session: hosted,
             expected_host: Some(proof.clone()),
             attach_completed: false,
+            already_closed: false,
             recovery_lease: None,
             socket: Some(socket),
         },
@@ -643,6 +654,23 @@ pub(super) fn hosted_shared_terminal(
     Ok(shared_terminal_attachment(hosted.session, proof, socket))
 }
 
+pub(super) fn recovered_start_mode(
+    recovered: &daemon_recovery::RecoveredTerminal,
+) -> Result<TerminalStartMode, String> {
+    if recovered.already_closed {
+        Ok(TerminalStartMode::AlreadyClosed)
+    } else if recovered.attach_completed {
+        Ok(TerminalStartMode::Attach(
+            recovered
+                .expected_host
+                .clone()
+                .ok_or("completed holder has no owning background service")?,
+        ))
+    } else {
+        terminal_start_mode(&recovered.session)
+    }
+}
+
 fn recover_terminal_batched(
     endpoint: crate::device::DeviceEndpoint,
     session: TerminalSession,
@@ -651,16 +679,7 @@ fn recover_terminal_batched(
 ) -> Result<(daemon_recovery::RecoveredTerminal, TerminalStartMode), String> {
     let recovered =
         daemon_recovery::reconcile_batched(endpoint, session, inventory, window_sources)?;
-    let mode = if recovered.attach_completed {
-        TerminalStartMode::Attach(
-            recovered
-                .expected_host
-                .clone()
-                .ok_or("completed holder has no owning background service")?,
-        )
-    } else {
-        terminal_start_mode(&recovered.session)?
-    };
+    let mode = recovered_start_mode(&recovered)?;
     Ok((recovered, mode))
 }
 
@@ -671,16 +690,7 @@ pub(super) fn recover_terminal(
     explicit_retry: bool,
 ) -> Result<(daemon_recovery::RecoveredTerminal, TerminalStartMode), String> {
     let recovered = daemon_recovery::reconcile(endpoint, session, explicit_retry)?;
-    let mode = if recovered.attach_completed {
-        TerminalStartMode::Attach(
-            recovered
-                .expected_host
-                .clone()
-                .ok_or("completed holder has no owning background service")?,
-        )
-    } else {
-        terminal_start_mode(&recovered.session)?
-    };
+    let mode = recovered_start_mode(&recovered)?;
     Ok((recovered, mode))
 }
 
@@ -743,6 +753,7 @@ pub(super) fn recover_device_terminal_on(
         (
             daemon_recovery::RecoveredTerminal {
                 attach_completed: recovered.completed,
+                already_closed: false,
                 session: recovered.session,
                 expected_host: Some(proof.clone()),
                 recovery_lease: None,
@@ -799,6 +810,9 @@ pub(super) fn open_terminal(
             generation: wake.generation,
         });
     };
+    if mode == TerminalStartMode::AlreadyClosed {
+        return Err("This terminal already closed and cannot be started automatically.".into());
+    }
     let socket = match socket {
         Some(socket) => socket,
         None => crate::terminal::ensure_daemon_ready_on(
@@ -815,10 +829,13 @@ pub(super) fn open_terminal(
         TerminalStartMode::AttachRecovered { proof, worker, .. } => {
             HostedTerminalHandle::connect_recovered_at(socket, session.id, proof, worker, wake)
         }
+        TerminalStartMode::AlreadyClosed => {
+            return Err("This terminal already closed and cannot be started automatically.".into());
+        }
         TerminalStartMode::Spawn(recipe) => {
             if endpoint.is_remote()
                 && session.transcript_path.is_none()
-                && !crate::account::login::is_sign_in(&recipe)
+                && crate::terminal::records_output(&recipe)
             {
                 let mut client = crate::control::ControlClient::connect(&socket)
                     .map_err(|error| error.reason())?;

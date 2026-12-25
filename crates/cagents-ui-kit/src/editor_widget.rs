@@ -4093,6 +4093,7 @@ impl<Message> Update<Message> {
                 physical_key,
                 modifiers,
                 text,
+                repeat,
                 ..
             }) => {
                 let status = if state.focus.is_some() {
@@ -4110,6 +4111,11 @@ impl<Message> Update<Message> {
                     modifiers: *modifiers,
                     text: text.clone(),
                     status,
+                    repeat: *repeat,
+                    composing: state
+                        .preedit
+                        .as_ref()
+                        .is_some_and(|preedit| !preedit.content.is_empty()),
                 };
 
                 if let Some(key_binding) = key_binding {

@@ -90,7 +90,7 @@ pub(super) fn settle_lost_execution_after_startup(
 /// retained Claude actor's claim is its issued descriptor, which may predate
 /// the conversation its resident confirmed; its evidence is its own roster.
 pub(super) fn claimed_for_close(state: &HostState, session: &Session) -> bool {
-    state.chat_spawning.get(&session.id).is_some_and(|claim| {
+    state.chat_spawning.owner(&session.id).is_some_and(|claim| {
         session.launch.provider != Provider::Codex
             || same_conversation(&claim.launch, &session.launch)
             || session.launch.session_id.is_none()
@@ -218,10 +218,10 @@ pub(super) fn lost_execution_refusal(session: &Session, holds: Holds) -> String 
             "{provider} is still running for this conversation, but the Cagents helper that controlled it is gone, so the conversation was kept rather than leave {provider} running unseen."
         ),
         Holds::Starting => {
-            "A program on this computer was still starting, so Cagents can't yet tell whether this conversation stopped. Close it again in a moment.".into()
+            "A program on the computer this conversation runs on was still starting, so Cagents can't yet tell whether it stopped. Close it again in a moment.".into()
         }
         Holds::Unproved => format!(
-            "{LOST_EXECUTION_UNPROVED}. Its Cagents helper is gone, and Cagents can't tell whether its {provider} process stopped, so it was kept rather than leave {provider} running unseen. After the computer restarts nothing of it can run, so closing it will work."
+            "{LOST_EXECUTION_UNPROVED}. Its Cagents helper is gone, and Cagents can't tell whether its {provider} process stopped, so it was kept rather than leave {provider} running unseen. After the computer it runs on restarts, nothing of it can run, so closing it will work."
         ),
     }
 }
@@ -434,7 +434,7 @@ pub(super) const LOST_EXECUTION_UNPROVED: &str =
     "Cagents couldn't confirm this conversation stopped";
 
 /// What a Close says of a scheduled agent's conversation whose owner is gone.
-pub(super) const SCHEDULED_AGENT: &str =
+pub(in crate::host) const SCHEDULED_AGENT: &str =
     "A scheduled automation's agent runs this conversation, and only its automation can end it";
 
 /// What still holds a conversation whose native owner ended without its

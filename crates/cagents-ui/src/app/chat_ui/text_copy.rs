@@ -28,7 +28,7 @@ const REFUSED_FOR: Duration = if cfg!(test) {
 
 /// The copy control a copy answers at.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) enum CopyKey {
+pub enum CopyKey {
     /// An item's own Copy, in the row under it.
     #[cfg(test)]
     Item(String),
@@ -38,6 +38,8 @@ pub(super) enum CopyKey {
     Row(RowTarget, CopyPart),
     /// A failure card's Copy details.
     Failure(String),
+    /// A `/btw` side question card's Copy answer.
+    SideAnswer(String),
 }
 
 impl CopyKey {
@@ -76,7 +78,7 @@ impl CopyKey {
             Self::Item(id) | Self::Block(id, _) => {
                 id == &item.id && !runtime.colliding_row_ids.contains(id)
             }
-            Self::Failure(_) => false,
+            Self::Failure(_) | Self::SideAnswer(_) => false,
         }
     }
 }
@@ -114,13 +116,6 @@ impl Runtime {
         })
     }
 
-    /// What the last copy says at `key`, if it was made there.
-    pub(super) fn copy_feedback_at(&self, key: &CopyKey) -> Option<&CopyFeedback> {
-        self.copy_feedback
-            .as_ref()
-            .filter(|feedback| feedback.key == *key)
-    }
-
     /// What the Copy for item `id`, or for its `part`, shows.
     #[cfg(test)]
     pub(super) fn copy_state(&self, id: &str, part: Option<&CopyPart>) -> CopyState {
@@ -134,7 +129,7 @@ impl Runtime {
                     CopyKey::Row(_, copied) => copied == part.unwrap_or(&CopyPart::Text),
                     #[cfg(test)]
                     CopyKey::Item(_) | CopyKey::Block(..) => key.is(&item.id, part),
-                    CopyKey::Failure(_) => false,
+                    CopyKey::Failure(_) | CopyKey::SideAnswer(_) => false,
                 }
         })
     }
@@ -480,16 +475,22 @@ impl Cagents {
                     return runtime.tell_copy(details, Some(DETAILS_CHANGED.into()));
                 }
                 let (plan, handle) = (request.plan.clone(), request.handle.clone());
-                Task::batch([
-                    request.intent.clone().write_text(
-                        text,
-                        move || plan.is_current(&handle.snapshot()),
-                        move |text| {
-                            Message::ChatUi(Action::FailureCopied(target, key, request, Ok(text)))
-                        },
-                    ),
-                    runtime.tell_copy(details, None),
-                ])
+                let intent = request.intent.clone();
+                intent.clone().write_text(
+                    text,
+                    move || plan.is_current(&handle.snapshot()),
+                    move |text| {
+                        Message::ChatUi(Action::FailureCopied(target, key, request, Ok(text)))
+                    },
+                    move |result| {
+                        Message::ChatUi(Action::TextWritten(
+                            intent.clone(),
+                            target,
+                            details.clone(),
+                            result,
+                        ))
+                    },
+                )
             }
             Err(error) => {
                 let refusal = if runtime.failure_plan_still_shown(&key, &request.plan)
@@ -594,11 +595,6 @@ impl Cagents {
             .is_err_and(|error| error == chat::TEXT_COPY_CHANGED);
         let key = CopyKey::Row(row.clone(), request.part.clone().unwrap_or(CopyPart::Text));
         if refused || !request.snapshot_is_current(&current_snapshot) {
-            // It may have been accepted once, before its write found the
-            // source changed.
-            if runtime.copy_feedback_at(&key).is_some() {
-                runtime.copy_feedback = None;
-            }
             return match request.reread(&current_snapshot, &row.id) {
                 Some(reread)
                     if !request.retried && !(refused && reread.source == request.source) =>
@@ -614,18 +610,15 @@ impl Cagents {
             };
         }
         match result {
-            Ok(text) => Task::batch([
-                message_clipboard_write(target, row, request, text),
-                runtime.tell_copy(key, None),
-            ]),
+            Ok(text) => message_clipboard_write(target, row, request, text),
             Err(error) => runtime.tell_copy(key, Some(error)),
         }
     }
 }
 
 /// Checks the source when the task is polled and the copy order again when the
-/// shell writes. A source that changed after the read was accepted is read
-/// again as if the change had come first.
+/// shell writes, then reports the outcome. A source that changed after the read
+/// was accepted is read again as if the change had come first.
 fn message_clipboard_write(
     target: Target,
     row: RowTarget,
@@ -653,14 +646,50 @@ fn message_clipboard_write(
             prefix if text.is_empty() => prefix.to_owned(),
             prefix => format!("{prefix}\n\n{text}"),
         };
-        request.intent.write_literal(text)
+        let intent = request.intent;
+        let key = CopyKey::Row(row, request.part.unwrap_or(CopyPart::Text));
+        write_told(intent, target, key, text)
+    })
+}
+
+/// Writes `text` for `intent`, and says at the control `key` that it copied
+/// once the clipboard has it.
+pub(super) fn write_told(
+    intent: Intent,
+    target: Target,
+    key: CopyKey,
+    text: String,
+) -> Task<Message> {
+    intent.write_reported(text).map(move |result| {
+        cosmic::Action::App(Message::ChatUi(Action::TextWritten(
+            intent.clone(),
+            target,
+            key.clone(),
+            result,
+        )))
+    })
+}
+
+/// Copies `text` for a person whose control can't itself show that it copied,
+/// as in a menu that closes. Once the clipboard answers, a notice says
+/// `copied`, or that it wasn't. It supersedes a chat copy still being read.
+pub(in crate::app) fn copy_saying(text: String, copied: impl Into<String>) -> Task<Message> {
+    let intent = Intent::begin();
+    let copied = copied.into();
+    intent.write_reported(text).map(move |result| {
+        cosmic::Action::App(Message::ChatUi(Action::CopySaid(
+            intent.clone(),
+            copied.clone(),
+            result,
+        )))
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        assert_chat_copy_task_has_no_effects, clipboard_text, copy_refusal, shows_copied,
+        answer_text_write, assert_chat_copy_task_has_no_effects, clipboard_text, copy_refusal,
+        shows_copied,
     };
     use super::*;
 
@@ -1123,6 +1152,101 @@ mod tests {
         }
     }
 
+    /// What Git printed stays on the clipboard when a chat copy asked for
+    /// before it finishes reading afterwards.
+    #[test]
+    fn copying_git_output_supersedes_a_chat_copy_still_being_read() {
+        let _context = isolated_context();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let key = crate::app::tests::install_panel(&mut app);
+        app.source_control_model_mut(&key)
+            .unwrap()
+            .set_error(Some(sidebar::MutationProblem {
+                headline: "Couldn't push.".into(),
+                cause: "rejected".into(),
+                output: Some("everything Git printed".into()),
+                behind: false,
+            }));
+        let reading = Intent::begin();
+        let task = app.update(Message::Sidebar(SidebarAction::CopyGitOutput { key }));
+        assert!(!reading.is_current());
+        assert_eq!(written(task).as_deref(), Some("everything Git printed"));
+    }
+
+    fn last_notice(app: &Cagents) -> (NoticeSeverity, &str) {
+        let notice = app
+            .status
+            .as_ref()
+            .or_else(|| app.notices.entries.back().map(|entry| &entry.notice))
+            .expect("the copy is answered");
+        (notice.severity, notice.message.as_str())
+    }
+
+    /// A copy says that it worked only once the clipboard has it, and that it
+    /// didn't otherwise. One that a newer copy superseded says nothing.
+    #[test]
+    fn a_copy_says_what_the_clipboard_answers() {
+        use iced::runtime::clipboard::WriteError;
+        let _context = isolated_context();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let task = copy_saying("/repo".into(), "Copied path");
+        let unfocused = Err(WriteError::Unfocused);
+        assert_eq!(answer_text_write(&mut app, task, unfocused), "/repo");
+        assert_eq!(
+            last_notice(&app),
+            (
+                NoticeSeverity::Error,
+                "The text wasn't copied because this window lost focus first. Copy it again."
+            )
+        );
+        let task = copy_saying("/repo".into(), "Copied path");
+        assert_eq!(answer_text_write(&mut app, task, Ok(())), "/repo");
+        assert_eq!(last_notice(&app), (NoticeSeverity::Success, "Copied path"));
+        assert!(
+            app.notices
+                .entries
+                .iter()
+                .all(|entry| entry.notice.severity != NoticeSeverity::Error),
+            "copying again withdraws the refusal"
+        );
+
+        let older = copy_saying("older".into(), "Copied older");
+        let newer = copy_saying("newer".into(), "Copied newer");
+        assert_eq!(written(older), None);
+        assert_eq!(answer_text_write(&mut app, newer, Ok(())), "newer");
+        assert_eq!(last_notice(&app).1, "Copied newer");
+    }
+
+    /// A row's menu closes as it copies, and a command's button looks the same
+    /// afterwards.
+    #[test]
+    fn menus_and_plain_buttons_say_what_they_copied() {
+        let _context = isolated_context();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        crate::app::tests::install_panel(&mut app);
+        let project = &app.sidebar_model.projects[0];
+        let (project_id, row) = (project.id, project.worktrees[0].clone());
+        let menu = |command| crate::app::project_ui::Action::Command {
+            project_id,
+            worktree_id: Some(row.id),
+            command,
+        };
+        let path = row.path.display().to_string();
+        let branch = row.branch.clone().unwrap();
+
+        let task = app.handle_project_action(menu(sidebar::ProjectCommand::CopyPath));
+        assert_eq!(answer_text_write(&mut app, task, Ok(())), path);
+        assert_eq!(last_notice(&app).1, "Copied path");
+        let task = app.handle_project_action(menu(sidebar::ProjectCommand::CopyBranch));
+        assert_eq!(answer_text_write(&mut app, task, Ok(())), branch);
+        assert_eq!(last_notice(&app).1, format!("Copied branch {branch}"));
+
+        let command = crate::app::chrome_ui::Action::CopyCommand("cagents doctor".into());
+        let task = app.update_chrome(command);
+        assert_eq!(answer_text_write(&mut app, task, Ok(())), "cagents doctor");
+        assert_eq!(last_notice(&app).1, "Copied command");
+    }
+
     #[test]
     fn cross_surface_copy_invalidates_an_already_scheduled_chat_write() {
         use iced::futures::StreamExt;
@@ -1131,6 +1255,7 @@ mod tests {
             "old logical message".into(),
             || true,
             |_| unreachable!("the source is current"),
+            |_| unreachable!("a superseded copy is not written"),
         );
         let mut app = crate::app::tests::context_inspector_test_app(false);
         drop(app.update(Message::Repository(RepositoryAction::Clipboard {

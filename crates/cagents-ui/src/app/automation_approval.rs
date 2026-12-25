@@ -22,9 +22,7 @@ pub(super) struct State {
     /// The definition each request to change a saved command would replace,
     /// by request.
     replaced: HashMap<uuid::Uuid, crate::commands::Definition>,
-    /// The instructions the request under review changes, by runs of lines,
-    /// compared once as the review opens.
-    prompt_changes: Option<Vec<(crate::diff_view::DiffRowKind, String)>>,
+    prompt: PromptReview,
     /// The sessions open panes held when requests were last matched to
     /// them after a read; see [`sessions_fingerprint`].
     sessions_read: Option<u64>,
@@ -235,7 +233,7 @@ fn pending_proposals(
         let mut repo_proposals = Vec::with_capacity(proposals.len());
         let mut repo_refused = false;
         for visible in proposals {
-            match client.request(Request::Proposal { id: visible.id }) {
+            match client.request_with_visibility(Request::Proposal { id: visible.id }) {
                 Ok(Response::Proposal(proposal)) => {
                     repo_proposals.push(Proposal::Automation(proposal));
                 }
@@ -447,6 +445,7 @@ fn with_connection<C, T>(
 /// another daemon took over and told it to go first.
 fn closed(error: &ControlError) -> bool {
     match error {
+        ControlError::NotSent(error) => closed(error),
         ControlError::ConnectionClosed
         | ControlError::ConnectionRejected { .. }
         | ControlError::UnexpectedMessage { .. } => true,
@@ -485,15 +484,71 @@ impl Shown {
         shown.map_or(text, Cow::Owned)
     }
 
-    /// Settings, one on each line, none of which can pass for two.
-    fn lines(&mut self, lines: Vec<String>) -> String {
-        let lines: Vec<_> = lines.into_iter().map(|line| self.line(line)).collect();
-        lines.join("\n")
+    /// Settings, each `Label: value` on a row of its own.
+    fn settings<'a>(&mut self, settings: Vec<String>) -> Element<'a, Message> {
+        let rows: Vec<_> = settings
+            .into_iter()
+            .map(|setting| setting_row(&self.line(setting)))
+            .collect();
+        widget::column::with_children(rows)
+            .spacing(space::XXS)
+            .into()
     }
 
     fn line(&mut self, line: String) -> String {
         let shown = crate::hidden_text::reveal_line(&line);
         self.or(line.into(), shown).into_owned()
+    }
+}
+
+/// The label column of a review's settings, wide enough for "Reasoning effort".
+const SETTING_LABEL_WIDTH: f32 = 128.0;
+
+/// `setting`, a `Label: value`, with the value in a column of its own, so that
+/// no part of one that wraps can pass for another setting.
+fn setting_row<'a>(setting: &str) -> Element<'a, Message> {
+    let (label, value) = setting.split_once(": ").unwrap_or(("", setting));
+    widget::row::with_children(vec![
+        widget::selectable_text(label.to_owned())
+            .size(design::TEXT_BODY)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+            .width(Length::Fixed(SETTING_LABEL_WIDTH))
+            .class(cosmic::theme::Text::Custom(design::muted_text))
+            .into(),
+        notice_body(value.to_owned()),
+    ])
+    .spacing(space::S)
+    .into()
+}
+
+/// The instructions under review as it shows them, prepared once as it opens:
+/// they may be long.
+#[derive(Default)]
+struct PromptReview {
+    /// The instructions with what doesn't show in them written out, where
+    /// something was.
+    written_out: Option<String>,
+    /// What a request to change them changes, by runs of lines.
+    changes: Option<Vec<(crate::diff_view::DiffRowKind, String)>>,
+    /// Something was written out, here or in the instructions they replace.
+    revealed: bool,
+}
+
+impl PromptReview {
+    fn new(prompt: &str, former: Option<&str>) -> Self {
+        let former = former.filter(|former| *former != prompt);
+        let written_out = crate::hidden_text::reveal(prompt);
+        Self {
+            revealed: written_out.is_some()
+                || former.is_some_and(|former| crate::hidden_text::reveal(former).is_some()),
+            written_out,
+            changes: former.map(|former| prompt_changes(former, prompt)),
+        }
+    }
+
+    /// The instructions this was made of, as the review shows them.
+    fn shown<'a>(&'a self, prompt: &'a str) -> &'a str {
+        self.written_out.as_deref().unwrap_or(prompt)
     }
 }
 
@@ -518,16 +573,14 @@ fn approval_summary(
         None => crate::automation_ui::AUTO.into(),
     });
     let default = "The agent's default";
-    let each_run = match (definition.session_mode, definition.reuse_minutes) {
-        (crate::automations::SessionMode::Fresh, _) => "Starts a new chat".to_owned(),
-        (crate::automations::SessionMode::Reuse, None) => "Continues the same chat".to_owned(),
-        (crate::automations::SessionMode::Reuse, minutes) => format!(
-            "Continues the same chat, starting a new one after {} idle",
-            crate::automation_ui::reuse_time_label(minutes)
-        ),
+    let shown = match definition.visibility.unwrap_or_default() {
+        crate::automations::Visibility::Headfull => "Each run in the window",
+        crate::automations::Visibility::Headless => {
+            "A run appears only if it stops to ask you something. Find the others in Run history."
+        }
     };
     vec![
-        definition.name.clone(),
+        format!("Name: {}", definition.name),
         format!("Provider: {}", definition.agent.provider.label()),
         format!("Account: {account}"),
         format!(
@@ -541,6 +594,7 @@ fn approval_summary(
             display_path(&definition.agent.target.directory)
         ),
         format!("View: {}", placement_description(proposal)),
+        format!("Shown: {shown}"),
         format!(
             "Model: {}",
             definition.agent.model.as_deref().unwrap_or(default)
@@ -567,7 +621,7 @@ fn approval_summary(
                 crate::agent_execution::Surface::Terminal => "A terminal",
             }
         ),
-        format!("Each run: {each_run}"),
+        format!("Each run: {}", definition.each_run()),
         format!(
             "Schedule: {}",
             crate::automation_ui::when_description(&definition.when, calendar)
@@ -790,11 +844,26 @@ fn command_approval_summary(
     accounts: &[crate::automation_ui::AccountChoice],
 ) -> Vec<String> {
     let definition = &proposal.definition;
-    let mut lines = vec![with_former(
-        &definition.name,
-        former.map(|former| former.name.as_str()),
-        former.is_some_and(|former| former.name != definition.name),
+    let mut lines = vec![format!(
+        "Name: {}",
+        with_former(
+            &definition.name,
+            former.map(|former| former.name.as_str()),
+            former.is_some_and(|former| former.name != definition.name),
+        )
     )];
+    let described = former.is_some_and(|former| former.description != definition.description);
+    if described || !definition.description.is_empty() {
+        let said = |definition: &crate::commands::Definition| match definition.description.as_str()
+        {
+            "" => "none".to_owned(),
+            description => description.to_owned(),
+        };
+        lines.push(format!(
+            "Description: {}",
+            with_former(&said(definition), former.map(said).as_deref(), described)
+        ));
+    }
     let was = former.map(|former| command_settings(former, accounts));
     let changed = former.map_or([false; 4], |former| {
         [
@@ -1498,6 +1567,11 @@ impl Cagents {
         self.automation_approval.proposal.is_some()
     }
 
+    /// The request the open review is about.
+    pub(super) fn automation_approval_asking(&self) -> Option<uuid::Uuid> {
+        self.automation_approval.proposal.as_ref().map(Proposal::id)
+    }
+
     fn approval_action_is_current(&self, id: uuid::Uuid, revision: u64, generation: u64) -> bool {
         !self.window_exit.update_prepared
             && self.update_ui.confirmation.is_none()
@@ -1520,13 +1594,7 @@ impl Cagents {
         if self.window_exit.update_prepared || self.update_ui.confirmation.is_some() {
             return Task::none();
         }
-        iced::widget::operation::focus(
-            self.workspace
-                .focused()
-                .map(|card| self.card_keyboard_focus(card))
-                .unwrap_or_else(|| widget::Id::new(TOOLBAR_FOCUS_ID)),
-        )
-        .map(cosmic::Action::App)
+        self.focus_after_closing(ModalLayer::AutomationApproval)
     }
 
     pub(super) fn update_automation_approval(&mut self, action: Action) -> Task<Message> {
@@ -1677,15 +1745,17 @@ impl Cagents {
                 self.automation_approval.generation =
                     self.automation_approval.generation.wrapping_add(1);
                 self.automation_approval.reading = false;
-                self.automation_approval.prompt_changes = match &proposal {
-                    Proposal::Command(command) => self
-                        .automation_approval
-                        .replaced
-                        .get(&command.id)
-                        .map(|former| (&former.prompt, &command.definition.prompt))
-                        .filter(|(before, after)| before != after)
-                        .map(|(before, after)| prompt_changes(before, after)),
-                    Proposal::Automation(_) => None,
+                self.automation_approval.prompt = match &proposal {
+                    Proposal::Command(command) => PromptReview::new(
+                        &command.definition.prompt,
+                        self.automation_approval
+                            .replaced
+                            .get(&command.id)
+                            .map(|former| former.prompt.as_str()),
+                    ),
+                    Proposal::Automation(automation) => {
+                        PromptReview::new(&automation.definition.prompt, None)
+                    }
                 };
                 self.automation_approval.proposal = Some(proposal);
                 self.automation_approval.focus = 0;
@@ -1859,7 +1929,7 @@ impl Cagents {
             return None;
         }
         let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
-            return Some(Task::none());
+            return None;
         };
         if !self.approval_action_is_current(
             proposal.id(),
@@ -1882,20 +1952,19 @@ impl Cagents {
                 self.automation_approval.focus,
             ));
         }
-        if *key == Named::Escape
-            || (*key == Named::Enter
-                && !captured
-                && !modifiers.control()
-                && !modifiers.alt()
-                && !modifiers.logo()
-                // Only an Enter pressed on this approval answers it, not
-                // one held from the approval it replaced.
-                && self.input_focus.held_key.admits(
-                    event,
-                    held_key::Surface::AutomationApproval(self.automation_approval.generation),
-                ))
+        if *key == Named::Enter
+            && !captured
+            && !modifiers.control()
+            && !modifiers.alt()
+            && !modifiers.logo()
+            // Only an Enter pressed on this approval answers it, not one
+            // held from the approval it replaced.
+            && self.input_focus.held_key.admits(
+                event,
+                held_key::Surface::AutomationApproval(self.automation_approval.generation),
+            )
         {
-            let action = if *key == Named::Escape || self.automation_approval.focus == 0 {
+            let action = if self.automation_approval.focus == 0 {
                 Action::Dismiss {
                     id: proposal.id(),
                     revision: proposal.revision(),
@@ -1918,7 +1987,9 @@ impl Cagents {
         let state = &self.automation_approval;
         let proposal = state.proposal.as_ref()?;
         let accounts = self.automation_account_choices();
-        let mut shown = Shown::default();
+        let mut shown = Shown {
+            revealed: state.prompt.revealed,
+        };
         let (mut rows, approve_label) = match proposal {
             Proposal::Automation(automation) => {
                 let definition = &automation.definition;
@@ -1935,7 +2006,7 @@ impl Cagents {
                         self.request_asker_title(proposal)
                             .map_or_else(|| "A hosted chat".to_owned(), |title| format!("“{title}”")),
                     ))),
-                    notice_body(shown.lines(description)),
+                    shown.settings(description),
                 ];
                 if let Some(precheck) = &definition.precheck {
                     rows.push(notice_body(format!(
@@ -1946,7 +2017,7 @@ impl Cagents {
                 }
                 // Last, since it may be long and its lines can read as anything.
                 rows.push(design::caption("Prompt").into());
-                rows.push(notice_body(shown.text(&definition.prompt)));
+                rows.push(notice_body(state.prompt.shown(&definition.prompt)));
                 (rows, "Approve and enable")
             }
             Proposal::Command(command) => {
@@ -1972,28 +2043,6 @@ impl Cagents {
                             .into(),
                     );
                 }
-                match former {
-                    Some(former) if former.description != definition.description => {
-                        let said = |description: &str| match description {
-                            "" => "none".to_owned(),
-                            description => description.to_owned(),
-                        };
-                        rows.push(notice_body(shown.line(format!(
-                            "Description: {}",
-                            with_former(
-                                &said(&definition.description),
-                                Some(&said(&former.description)),
-                                true,
-                            )
-                        ))));
-                    }
-                    _ if !definition.description.is_empty() => {
-                        rows.push(notice_body(
-                            shown.line(format!("Description: {}", definition.description)),
-                        ));
-                    }
-                    _ => {}
-                }
                 if command.requested.variants != definition.variants {
                     rows.push(
                         design::caption(
@@ -2003,19 +2052,11 @@ impl Cagents {
                         .into(),
                     );
                 }
-                rows.push(notice_body(
-                    shown.lines(command_approval_summary(command, former, &accounts)),
-                ));
+                rows.push(shown.settings(command_approval_summary(command, former, &accounts)));
                 rows.push(design::caption("Prompt").into());
-                let prompt = shown.text(&definition.prompt);
-                rows.push(match &state.prompt_changes {
-                    Some(changes) => {
-                        if let Some(former) = former {
-                            shown.text(&former.prompt);
-                        }
-                        prompt_changes_view(changes)
-                    }
-                    None => notice_body(prompt),
+                rows.push(match &state.prompt.changes {
+                    Some(changes) => prompt_changes_view(changes),
+                    None => notice_body(state.prompt.shown(&definition.prompt)),
                 });
                 (rows, "Approve and save")
             }
@@ -2100,7 +2141,7 @@ fn approval_control_at(generation: u64, index: usize) -> widget::Id {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     mod authority;
 
     use super::*;
@@ -2111,6 +2152,11 @@ mod tests {
             Definition, DirectoryIdentity, Schedule, SchedulePattern, SessionMode, When,
         },
     };
+
+    /// Asks `app` to approve an automation.
+    pub(in crate::app) fn ask(app: &mut Cagents) {
+        app.automation_approval.proposal = Some(Proposal::from(proposal()));
+    }
 
     fn proposal() -> crate::automations::Proposal {
         let definition = Definition {
@@ -2222,6 +2268,19 @@ mod tests {
         assert!(
             summary.contains("Each run: Starts a new chat\n"),
             "{summary}"
+        );
+        assert!(
+            summary.contains("\nShown: Each run in the window\n"),
+            "{summary}"
+        );
+        proposal.definition.visibility = Some(crate::automations::Visibility::Headless);
+        let headless = approval_summary(&proposal, None, &calendar).join("\n");
+        assert!(
+            headless.contains(
+                "View: Channel Releases\nShown: A run appears only if it stops to ask you something. \
+                 Find the others in Run history.\n"
+            ),
+            "{headless}"
         );
         for internal in [
             "4242",
@@ -2913,7 +2972,11 @@ mod tests {
         app.active_workspace = Some("/fixture".into());
         app.refresh_ui.focused = true;
         app.core.set_keyboard_nav(true);
-        let proposal = proposal();
+        let mut proposal = proposal();
+        // As read from a daemon that can't show runs in the window.
+        let headless = Some(crate::automations::Visibility::Headless);
+        proposal.requested.visibility = headless;
+        proposal.definition.visibility = headless;
         app.automation_approval.available = vec![Proposal::from(proposal.clone())];
         drop(app.update(Message::AutomationApproval(Action::Open {
             id: proposal.id,
@@ -3271,6 +3334,31 @@ mod tests {
                 vec![Proposal::from(proposal)]
             );
         }
+    }
+
+    /// Escape leaves the keyboard on the row the request was opened from,
+    /// which kept it beneath the dialog.
+    #[test]
+    fn a_dismissed_approval_returns_the_keyboard_to_the_row_it_was_opened_from() {
+        let (mut app, _) = reviewing();
+        let focus = app.automation_approval_focus().unwrap();
+        let dismissed = dialog_ui::tests::press(
+            &mut app,
+            focus,
+            dialog_ui::tests::key_press(keyboard::key::Named::Escape),
+        );
+        assert!(!app.automation_approval_open());
+        let row = widget::Id::new("fixture.sidebar.request");
+        let control = |id: widget::Id| widget::text_input("", "").id(id).into();
+        let window = widget::column::with_children(vec![
+            control(widget::Id::new(TOOLBAR_FOCUS_ID)),
+            control(row.clone()),
+        ]);
+        let held = iced::widget::operation::focus(row.clone()).map(cosmic::Action::App);
+        assert_eq!(
+            super::super::tests::focused_element(window.into(), held.chain(dismissed)),
+            Some(row)
+        );
     }
 
     #[test]
@@ -3742,10 +3830,14 @@ mod tests {
         request.definition.agent.target.directory = "/fixture\nPermissions: Plan".into();
         let calendar = crate::ui_controls::Calendar::now();
         let mut shown = Shown::default();
-        let summary = shown.lines(approval_summary(&request, None, &calendar));
+        let summary = approval_summary(&request, None, &calendar)
+            .into_iter()
+            .map(|setting| shown.line(setting))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(shown.revealed);
         assert!(
-            summary.starts_with("Recap\\u{202e}\nProvider: "),
+            summary.starts_with("Name: Recap\\u{202e}\nProvider: "),
             "{summary}"
         );
         assert!(
@@ -3784,6 +3876,60 @@ mod tests {
                 (Addition, "+ Tag\\u{d}".to_owned()),
             ]
         );
+    }
+
+    /// The instructions are written out once, as the review opens, which says
+    /// so for what they replace too.
+    #[test]
+    fn a_review_prepares_its_instructions_as_it_opens() {
+        let (mut app, mut request) = reviewing();
+        assert!(!app.automation_approval.prompt.revealed);
+        assert_eq!(app.automation_approval.prompt.written_out, None);
+
+        drop(app.cancel_automation_approval());
+        request.definition.prompt = "Read\u{200b} it.".into();
+        app.automation_approval.available = vec![Proposal::from(request.clone())];
+        drop(app.update_automation_approval(Action::Open {
+            id: request.id,
+            revision: request.revision,
+        }));
+        let prompt = &app.automation_approval.prompt;
+        assert!(prompt.revealed);
+        assert_eq!(prompt.written_out.as_deref(), Some("Read\\u{200b} it."));
+        assert!(prompt.changes.is_none());
+
+        let replaced = PromptReview::new("Tag.", Some("Tag\u{200b}."));
+        assert!(replaced.revealed);
+        assert_eq!(replaced.written_out, None);
+        assert_eq!(replaced.changes.unwrap().len(), 2);
+        let same = PromptReview::new("Tag.", Some("Tag."));
+        assert!(!same.revealed && same.changes.is_none());
+    }
+
+    /// However a value wraps, none of it reaches the column of labels.
+    #[test]
+    fn a_setting_that_wraps_stays_beside_its_label() {
+        use iced::advanced::{layout, widget::Tree};
+        let layout = |setting: &str| {
+            let mut element = setting_row(setting);
+            let mut tree = Tree::new(element.as_widget());
+            element.as_widget_mut().layout(
+                &mut tree,
+                &crate::app::tests::headless_renderer(),
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(400.0, 900.0)),
+            )
+        };
+        let short = layout("Directory: /fixture");
+        let long = layout(&format!(
+            "Directory: /{} Permissions: Plan",
+            "fixture ".repeat(20)
+        ));
+        assert!(long.size().height > 2.0 * short.size().height);
+        let [label, value] = long.children() else {
+            panic!("a label and its value");
+        };
+        assert!(value.bounds().x >= label.bounds().x + SETTING_LABEL_WIDTH);
+        assert!(value.bounds().x + value.bounds().width <= 400.0);
     }
 
     /// In a narrow pane a request's text wraps, and its button still shows.

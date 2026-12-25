@@ -6,6 +6,7 @@
 //! GitHub calls failing have theirs listed in a short read of their own.
 use super::repo_cache::{CachedNumbered, CachedNumberedValue, MissedRead};
 use super::*;
+use crate::work::Read;
 use std::thread;
 
 /// How long a page or search someone is waiting to see waits for these
@@ -25,17 +26,23 @@ const OTHER_FRESH_SECS: u64 = 2 * 60;
 /// How soon a read that failed is tried again. Each further failure doubles
 /// it, up to eight times this.
 const RETRY_SECS: u64 = 60;
-/// How long the last answer is shown while no newer one can be had.
+/// How long the last answer is shown while reads miss.
 const KEPT_SECS: u64 = 15 * 60;
+/// How long it is shown while little of the quota is left. GitHub renews a
+/// quota within the hour, and until then the only other answer is the summary
+/// these checks already explained. Finished checks of the same commit change
+/// only when someone runs them again.
+const LOW_QUOTA_KEPT_SECS: u64 = 60 * 60 + KEPT_SECS;
 
 impl<E: ProcessExecutor> GitHubService<E> {
     /// Lists the checks of each open pull request here that GitHub only calls
     /// failing. The answers are shared between processes for a few minutes,
     /// by head commit, and only those not remembered are asked for, unless
     /// little of the quota is left. One whose checks can't be read within
-    /// `wait` keeps its last answer for that commit. Without one, or when they
-    /// don't account for what GitHub says, it stays as it was, so this never
-    /// fails what it is for.
+    /// `wait`, or aren't for the quota, keeps its last answer for that commit
+    /// for a while. Without one, or when they don't account for what GitHub
+    /// says, it stays as it was, so this never fails what it is for. Each row
+    /// says when the checks it was given were read.
     pub fn list_failing_checks<'a>(
         &self,
         repository: &GitHubRepoKey,
@@ -43,11 +50,21 @@ impl<E: ProcessExecutor> GitHubService<E> {
         wait: Duration,
         cancellation: &CancellationToken,
     ) {
-        let rows = pull_requests
+        let failing = pull_requests
             .into_iter()
-            .filter(|row| only_called_failing(row))
-            .take(ROWS)
-            .collect::<Vec<_>>();
+            .filter(|row| only_called_failing(row));
+        self.list_checks(repository, failing, wait, cancellation);
+    }
+
+    /// As [`Self::list_failing_checks`], for whichever rows these are.
+    fn list_checks<'a>(
+        &self,
+        repository: &GitHubRepoKey,
+        rows: impl Iterator<Item = &'a mut PullRequest>,
+        wait: Duration,
+        cancellation: &CancellationToken,
+    ) {
+        let rows = rows.take(ROWS).collect::<Vec<_>>();
         if rows.is_empty() {
             return;
         }
@@ -74,8 +91,14 @@ impl<E: ProcessExecutor> GitHubService<E> {
             }
         }
         // A request costs the same however few it asks for, so it takes along
-        // the rows due next, unless someone waits for it: more take longer.
-        if wait > BROWSING_CHECKS_WAIT {
+        // the rows due next, unless someone waits for it or it asks again
+        // after a miss: more take longer.
+        let retries = asked.iter().any(|&index| {
+            remembered[index]
+                .as_ref()
+                .is_some_and(|entry| entry.missed.is_some())
+        });
+        if wait > BROWSING_CHECKS_WAIT && !retries {
             fresh.sort_unstable();
             let room = asked.len().next_multiple_of(PULL_REQUEST_CHECKS_BATCH) - asked.len();
             asked.extend(fresh.into_iter().take(room).map(|(_, index)| index));
@@ -93,13 +116,16 @@ impl<E: ProcessExecutor> GitHubService<E> {
             if let Some(error) = failure {
                 tracing::debug!(target: "cagents::github::failing_checks", %error, "failing checks could not be listed");
             }
+            // An answer is as old as its request: a check that changed since
+            // may not be in it.
+            let asked_at = now;
             let now = polling::now();
             let mut updates = Vec::new();
             for (&index, answer) in asked.iter().zip(answers) {
                 let entry = match answer {
                     Numbered::PullRequest(listed) => CachedNumbered {
-                        recorded_at: now,
-                        expires_at: now.saturating_add(KEPT_SECS),
+                        recorded_at: asked_at,
+                        expires_at: asked_at.saturating_add(LOW_QUOTA_KEPT_SECS),
                         value: CachedNumberedValue::PullRequest(listed),
                         missed: None,
                     },
@@ -124,23 +150,149 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 let _ = repo_cache::record_numbered_batch(root, updates, now);
             }
         }
+        let kept_secs = if polling::runs_low(&repository.authority()) {
+            LOW_QUOTA_KEPT_SECS
+        } else {
+            KEPT_SECS
+        };
         for (row, entry) in rows.into_iter().zip(remembered) {
             if let Some(CachedNumbered {
                 recorded_at,
                 value: CachedNumberedValue::PullRequest(listed),
                 ..
             }) = entry
-                && now.saturating_sub(recorded_at) < KEPT_SECS
+                && now.saturating_sub(recorded_at) < kept_secs
                 && listed.head_ref_oid == row.head_ref_oid
                 && accounts_for_its_state(&listed)
             {
-                row.status_check_rollup = listed.status_check_rollup;
-                row.status_check_state = listed.status_check_state;
-                row.status_check_count = listed.status_check_count;
-                // Whether a required check may be missing from them.
-                row.merge_state_status = listed.merge_state_status;
+                row.take_checks(&listed, Some(recorded_at.saturating_mul(1000)));
             }
         }
+    }
+
+    /// As [`Self::list_failing_checks`], those from the `checked_out` branches
+    /// first: only so many are read, and their worktrees show them too.
+    pub(super) fn list_failing_checks_first(
+        &self,
+        repository: &GitHubRepoKey,
+        pull_requests: &mut [PullRequest],
+        checked_out: &[&str],
+        wait: Duration,
+        cancellation: &CancellationToken,
+    ) {
+        self.list_failing_checks(
+            repository,
+            checked_out_first(pull_requests, checked_out),
+            wait,
+            cancellation,
+        );
+    }
+
+    /// Brings the checks of a listing kept because GitHub says nothing changed
+    /// up to date, `checked_out` branches first: they are run again, and stop
+    /// or start holding up a merge, without a change it would show. Those
+    /// listed here or by another reader lately are only taken over, and
+    /// without a cache to share them the listing stays as it was.
+    pub(super) fn refresh_listed_checks(
+        &self,
+        repository: &GitHubRepoKey,
+        pull_requests: &mut [PullRequest],
+        checked_out: &[&str],
+        wait: Duration,
+        cancellation: &CancellationToken,
+    ) {
+        if polling::shared_root().is_none() {
+            return;
+        }
+        let failing = checked_out_first(pull_requests, checked_out).filter(|row| {
+            only_called_failing(row) || row.state.0 == "OPEN" && row.checks_read_at.is_some()
+        });
+        self.list_checks(repository, failing, wait, cancellation);
+    }
+}
+
+impl PullRequest {
+    /// Keeps the checks `known` lists while all this says is that GitHub calls
+    /// them failing, as a listing does of those it didn't read. They must be
+    /// the same commit's and explain that verdict. `known_at` is when `known`
+    /// was read, in Unix milliseconds.
+    pub fn keep_listed_checks(&mut self, known: &Self, known_at: Option<u64>) {
+        if self.failure_is_explained_by(known) {
+            self.take_checks(known, known.checks_read_at.or(known_at));
+        }
+    }
+
+    /// Shows the checks of `known` as [`Self::take_newer_checks`] does, and
+    /// otherwise as [`Self::keep_listed_checks`] does.
+    pub fn keep_newer_checks(
+        &mut self,
+        read: Option<Read>,
+        known: &Self,
+        known_read: Option<Read>,
+    ) {
+        if !self.take_newer_checks(read, known, known_read) {
+            self.keep_listed_checks(known, known_read.map(|read| read.checks_at_unix_ms));
+        }
+    }
+
+    /// Shows the checks of `known` where they are the same commit's and were
+    /// read after these, and says whether it does. This came with `read` and
+    /// `known` with `known_read`: GitHub can confirm that a list hasn't
+    /// changed long after its checks were read.
+    pub fn take_newer_checks(
+        &mut self,
+        read: Option<Read>,
+        known: &Self,
+        known_read: Option<Read>,
+    ) -> bool {
+        let read_at = |row: &Self, read: Option<Read>| {
+            row.checks_read_at
+                .or(read.map(|read| read.checks_at_unix_ms))
+        };
+        let known_at = read_at(known, known_read);
+        let newer = known.number == self.number
+            && known.head_ref_oid == self.head_ref_oid
+            && known.status_check_rollup.is_some()
+            && read
+                .zip(known_read)
+                .is_some_and(|(read, known_read)| read.reader == known_read.reader)
+            && known_at > read_at(self, read)
+            // A later read that only calls them failing says no more than
+            // checks that show the failure was replaced.
+            && !known.failure_is_explained_by(self);
+        if newer {
+            self.take_checks(known, known_at);
+        }
+        newer
+    }
+
+    /// Whether all this says is that GitHub calls its checks failing, and
+    /// `known` lists the same commit's and why.
+    fn failure_is_explained_by(&self, known: &Self) -> bool {
+        only_called_failing(self)
+            && known.number == self.number
+            && known.head_ref_oid == self.head_ref_oid
+            && matches!(
+                known
+                    .status_check_state
+                    .as_ref()
+                    .map(|state| state.0.as_str()),
+                Some("FAILURE" | "ERROR")
+            )
+            && accounts_for_its_state(known)
+    }
+
+    /// Shows the checks of `listed`, read at `read_at` in Unix milliseconds.
+    fn take_checks(&mut self, listed: &Self, read_at: Option<u64>) {
+        self.status_check_rollup
+            .clone_from(&listed.status_check_rollup);
+        self.status_check_state
+            .clone_from(&listed.status_check_state);
+        self.status_check_count = listed.status_check_count;
+        // Whether a required check may be missing from them.
+        self.merge_state_status
+            .clone_from(&listed.merge_state_status);
+        self.checks_read_at = read_at;
     }
 }
 
@@ -186,7 +338,9 @@ fn is_held_back(entry: &CachedNumbered, wait_ms: u64, now: u64) -> bool {
 }
 
 /// What is remembered of a `row` whose read got no answer: its last one, or
-/// that it has none, which is as old as can be.
+/// that it has none, which is as old as can be. Misses are counted from the
+/// first that waited as long as this one, since those of a shorter wait, such
+/// as a page's, say nothing of a longer.
 fn missed(
     last: Option<CachedNumbered>,
     row: &PullRequest,
@@ -196,15 +350,20 @@ fn missed(
     let count = last
         .as_ref()
         .and_then(|last| last.missed)
+        .filter(|missed| missed.wait_ms >= wait_ms)
         .map_or(0, |missed| missed.count);
-    let (recorded_at, value) = match last {
-        Some(last) => (last.recorded_at, last.value),
-        None => (0, CachedNumberedValue::PullRequest(Box::new(row.clone()))),
+    let (recorded_at, expires_at, value) = match last {
+        Some(last) => (last.recorded_at, last.expires_at, last.value),
+        None => (
+            0,
+            0,
+            CachedNumberedValue::PullRequest(Box::new(row.clone())),
+        ),
     };
     CachedNumbered {
         recorded_at,
-        // Past what is shown of it, so misses go on being counted.
-        expires_at: now.saturating_add(KEPT_SECS),
+        // Past the longest wait for a retry, so misses go on being counted.
+        expires_at: expires_at.max(now.saturating_add(KEPT_SECS)),
         value,
         missed: Some(MissedRead {
             at: now,
@@ -212,6 +371,17 @@ fn missed(
             count: count.saturating_add(1),
         }),
     }
+}
+
+/// The rows, those from `checked_out` branches before the others.
+fn checked_out_first<'a>(
+    pull_requests: &'a mut [PullRequest],
+    checked_out: &[&str],
+) -> impl Iterator<Item = &'a mut PullRequest> + use<'a> {
+    let (first, rest) = pull_requests
+        .iter_mut()
+        .partition::<Vec<_>, _>(|row| checked_out.contains(&row.head_ref_name.as_str()));
+    first.into_iter().chain(rest)
 }
 
 /// Whether all a row says of its checks is that GitHub calls them failing.
@@ -507,6 +677,42 @@ mod tests {
         assert_eq!(passing, 20);
     }
 
+    #[test]
+    fn a_checked_out_branch_has_its_checks_read_among_many_failing() {
+        let repository = repository("checked-out-failing");
+        let head = "a".repeat(40);
+        let mut rows = (1..=25)
+            .map(|number| row(&repository, number, "FAILURE"))
+            .collect::<Vec<_>>();
+        rows[24].head_ref_name = "mine".into();
+        let forge = Arc::new(Forge {
+            asked: Mutex::default(),
+            head: String::new(),
+            answer: |number| {
+                Some(listed(
+                    &repository,
+                    number,
+                    &head,
+                    &[("CANCELLED", 1), ("SUCCESS", 5)],
+                ))
+            },
+        });
+        GitHubService::new("gh", forge.clone()).list_failing_checks_first(
+            &repository,
+            &mut rows,
+            &["mine", "unlisted"],
+            REFRESH_CHECKS_WAIT,
+            &CancellationToken::new(),
+        );
+        assert_eq!(
+            forge.asked.lock().unwrap().concat(),
+            std::iter::once(25).chain(1..=19).collect::<Vec<_>>()
+        );
+        assert_eq!(rows[24].check_outcome(), Some(CheckOutcome::Passing));
+        // The listing keeps its order.
+        assert!(rows.iter().map(|row| row.number).eq(1..=25));
+    }
+
     /// A cache shared by the reads of one test, each as another window's.
     struct SharedCache {
         directory: tempfile::TempDir,
@@ -647,7 +853,15 @@ mod tests {
             ))
         });
         assert_eq!(passing[0].check_outcome(), Some(CheckOutcome::Passing));
-        let miss = || read(&repository, vec![failing.clone()], |_| None);
+        let undated = |mut rows: Vec<PullRequest>| {
+            rows[0].checks_read_at = None;
+            rows
+        };
+        let passing = undated(passing);
+        let miss = || {
+            let (rows, asked) = read(&repository, vec![failing.clone()], |_| None);
+            (undated(rows), asked)
+        };
         cache.age(OTHER_FRESH_SECS);
         assert_eq!(miss(), (passing.clone(), vec![vec![7]]));
         // It isn't asked for on every listing until GitHub answers.
@@ -661,6 +875,213 @@ mod tests {
         cache.age(KEPT_SECS);
         assert_eq!(miss(), (vec![failing.clone()], vec![vec![7]]));
         assert_eq!(miss(), (vec![failing.clone()], vec![]));
+    }
+
+    #[test]
+    fn a_row_says_when_its_checks_were_read() {
+        let cache = SharedCache::new();
+        let repository = repository("dated-checks");
+        let head = "a".repeat(40);
+        let failing = row(&repository, 7, "FAILURE");
+        let dated = || {
+            let (rows, _) = read(&repository, vec![failing.clone()], |number| {
+                Some(listed(
+                    &repository,
+                    number,
+                    &head,
+                    &[("CANCELLED", 1), ("SUCCESS", 5)],
+                ))
+            });
+            rows[0].checks_read_at
+        };
+        let before = polling::now() * 1000;
+        let first = dated().unwrap();
+        assert!(first >= before);
+        // Remembered, they are as old as they were.
+        cache.age(60);
+        assert_eq!(dated(), Some(first - 60_000));
+    }
+
+    #[test]
+    fn a_failure_left_unread_keeps_the_checks_that_explain_it() {
+        let repository = repository("kept-explanation");
+        let head = "a".repeat(40);
+        let failing = row(&repository, 7, "FAILURE");
+        let (mut known, _) = read(&repository, vec![failing.clone()], |number| {
+            Some(listed(
+                &repository,
+                number,
+                &head,
+                &[("CANCELLED", 1), ("SUCCESS", 5)],
+            ))
+        });
+        let mut known = known.remove(0);
+        known.checks_read_at = None;
+        let kept = |row: &PullRequest, known: &PullRequest| {
+            let mut row = row.clone();
+            row.keep_listed_checks(known, Some(5));
+            (row.check_outcome().unwrap(), row.checks_read_at)
+        };
+        assert_eq!(kept(&failing, &known), (CheckOutcome::Passing, Some(5)));
+        // Read apart from the rest, they have their own time.
+        let mut apart = known.clone();
+        apart.checks_read_at = Some(3);
+        assert_eq!(kept(&failing, &apart), (CheckOutcome::Passing, Some(3)));
+        // Checks of another commit, or from before GitHub called them failing,
+        // don't explain it.
+        let mut pushed = failing.clone();
+        pushed.head_ref_oid = "b".repeat(40);
+        assert_eq!(kept(&pushed, &known), (CheckOutcome::Failing, None));
+        let mut earlier = known.clone();
+        earlier.status_check_state = Some(RemoteValue("SUCCESS".into()));
+        assert_eq!(kept(&failing, &earlier), (CheckOutcome::Failing, None));
+        // What a listing says otherwise is its own.
+        let pending = row(&repository, 7, "PENDING");
+        assert_eq!(kept(&pending, &known), (CheckOutcome::Pending, None));
+    }
+
+    #[test]
+    fn the_later_read_of_the_same_checks_is_shown() {
+        let repository = repository("later-checks");
+        let passing = row(&repository, 7, "SUCCESS");
+        let failing = row(&repository, 7, "FAILURE");
+        let listed = Read::new("me", 5);
+        let shown = |read: Read, known: &PullRequest, known_read: Read| {
+            let mut row = passing.clone();
+            row.keep_newer_checks(Some(read), known, Some(known_read));
+            (row.check_outcome().unwrap(), row.checks_read_at)
+        };
+        let own = (CheckOutcome::Passing, None);
+        assert_eq!(shown(listed, &failing, Read::new("me", 4)), own);
+        assert_eq!(shown(listed, &failing, listed), own);
+        let later = Read::new("me", 6);
+        let newer = (CheckOutcome::Failing, Some(6));
+        assert_eq!(shown(listed, &failing, later), newer);
+        // GitHub confirming the list doesn't make its checks any newer.
+        let confirmed = Read {
+            at_unix_ms: 9,
+            ..listed
+        };
+        assert_eq!(shown(confirmed, &failing, later), newer);
+        // Another account's, another commit's, or none say nothing of these.
+        assert_eq!(shown(listed, &failing, Read::new("other", 6)), own);
+        let mut pushed = failing.clone();
+        pushed.head_ref_oid = "b".repeat(40);
+        assert_eq!(shown(listed, &pushed, later), own);
+        let mut unread = failing.clone();
+        unread.status_check_rollup = None;
+        assert_eq!(shown(listed, &unread, later), own);
+    }
+
+    /// Whether a refresh that gets no answer asked about `rows`.
+    fn missed_refresh(repository: &GitHubRepoKey, rows: &[PullRequest]) -> bool {
+        !read(repository, rows.to_vec(), |_| None).1.is_empty()
+    }
+
+    #[test]
+    fn each_miss_in_a_row_doubles_the_wait_up_to_eight_minutes() {
+        let cache = SharedCache::new();
+        let repository = repository("backoff-checks");
+        let failing = [row(&repository, 7, "FAILURE")];
+        assert!(missed_refresh(&repository, &failing));
+        for minutes in [1, 2, 4, 8, 8] {
+            // Short of it by more than the test takes.
+            cache.age(minutes * 60 - 30);
+            assert!(!missed_refresh(&repository, &failing), "{minutes}");
+            cache.age(30);
+            assert!(missed_refresh(&repository, &failing), "{minutes}");
+        }
+    }
+
+    #[test]
+    fn a_pages_misses_dont_lengthen_a_refreshs_wait() {
+        let cache = SharedCache::new();
+        let repository = repository("page-misses");
+        let failing = [row(&repository, 7, "FAILURE")];
+        for minutes in [1, 2, 4] {
+            let (_, asked) = read_with(
+                &repository,
+                failing.to_vec(),
+                BROWSING_CHECKS_WAIT,
+                "",
+                |_| None,
+            );
+            assert_eq!(asked, [[7]], "{minutes}");
+            cache.age(minutes * 60);
+        }
+        // The first to wait longer, it is tried again after a minute.
+        assert!(missed_refresh(&repository, &failing));
+        assert!(!missed_refresh(&repository, &failing));
+        cache.age(RETRY_SECS);
+        assert!(missed_refresh(&repository, &failing));
+        cache.age(RETRY_SECS);
+        assert!(!missed_refresh(&repository, &failing));
+    }
+
+    #[test]
+    fn a_retry_takes_no_other_rows_along() {
+        let cache = SharedCache::new();
+        let repository = repository("lone-retry");
+        let head = "a".repeat(40);
+        let rows = [
+            row(&repository, 1, "FAILURE"),
+            row(&repository, 2, "FAILURE"),
+        ];
+        let answer = |number| Some(listed(&repository, number, &head, &[("FAILURE", 5)]));
+        assert!(missed_refresh(&repository, &rows[1..]));
+        let (_, asked) = read(&repository, rows[..1].to_vec(), answer);
+        assert_eq!(asked, [[1]]);
+        cache.age(RETRY_SECS);
+        let (_, asked) = read(&repository, rows.to_vec(), answer);
+        assert_eq!(asked, [[2]]);
+        // Answered, it goes along again with one that is due.
+        cache.age(FAILING_FRESH_SECS - RETRY_SECS);
+        let (_, asked) = read(&repository, rows.to_vec(), answer);
+        assert_eq!(asked, [[1, 2]]);
+    }
+
+    #[test]
+    fn a_replaced_check_stays_replaced_while_little_quota_is_left() {
+        let cache = SharedCache::new();
+        let repository = repository("low-quota-replaced");
+        let head = "a".repeat(40);
+        let failing = row(&repository, 7, "FAILURE");
+        let quota = |remaining: u64| {
+            format!(
+                "HTTP/2.0 200 OK\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: {remaining}\r\nX-RateLimit-Reset: {}\r\n\r\n",
+                polling::now() + 3600
+            )
+        };
+        let read_low = |row: &PullRequest| {
+            let (rows, asked) = read_with(
+                &repository,
+                vec![row.clone()],
+                REFRESH_CHECKS_WAIT,
+                &quota(900),
+                |number| {
+                    Some(listed(
+                        &repository,
+                        number,
+                        &head,
+                        &[("CANCELLED", 1), ("SUCCESS", 5)],
+                    ))
+                },
+            );
+            (rows[0].check_outcome().unwrap(), !asked.is_empty())
+        };
+        // Its own answer says that little is left.
+        assert_eq!(read_low(&failing), (CheckOutcome::Passing, true));
+        cache.age(KEPT_SECS);
+        assert_eq!(read_low(&failing), (CheckOutcome::Passing, false));
+        // Another commit's checks are its own.
+        let mut pushed = failing.clone();
+        pushed.head_ref_oid = "b".repeat(40);
+        assert_eq!(read_low(&pushed), (CheckOutcome::Failing, false));
+        // With the quota back, an answer this old no longer stands for a miss.
+        polling::observed(&repository.authority(), quota(5000).as_bytes());
+        let (rows, asked) = read(&repository, vec![failing.clone()], |_| None);
+        assert_eq!(rows, std::slice::from_ref(&failing));
+        assert_eq!(asked, [[7]]);
     }
 
     #[test]

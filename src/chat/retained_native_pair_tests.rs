@@ -218,3 +218,10 @@ fn retained_claude_pair_requires_valid_previous_and_current_actor_continuity() {
         );
     }
 }
+
+/// An earlier version takes only helpers with its own number, and helpers
+/// outlive the version that started them.
+#[test]
+fn the_helper_protocol_number_is_the_one_every_version_takes() {
+    assert_eq!(NativeContinuity::RETAINED_ACTOR_PROTOCOL, 2);
+}

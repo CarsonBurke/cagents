@@ -414,6 +414,7 @@ impl Cagents {
                 message,
                 Message::ReplicaCaptureDue(_)
                     | Message::NavigationSaveDue(_)
+                    | Message::WindowViewSaved(_)
                     | Message::DeviceLoad(_)
                     | Message::DeviceLoadTransition
                     | Message::AcknowledgeVisiblePane { .. }
