@@ -170,7 +170,7 @@ fn a_request_read_in_part_says_so_and_waits_for_a_person() {
     };
     let asked: Request = serde_json::from_value(known.clone()).unwrap();
     let whole = read(&known);
-    assert_eq!(whole.requests, [asked.clone()]);
+    assert_eq!(whole.requests, std::slice::from_ref(&asked));
     let quick = |read: &Resident| {
         read.requests[0]
             .summary(None, read.request_readings.get("toolu_1"))
