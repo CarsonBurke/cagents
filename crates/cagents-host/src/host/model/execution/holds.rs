@@ -4,13 +4,18 @@
 //! would start a run without what a later version keeps about it. The later one
 //! marks such a run, or its agent, with the name of the feature it needs. A
 //! version that doesn't know that feature leaves the run in its agent's queue,
-//! where it can be cancelled, until one that does is back.
+//! where it can be cancelled, until one that does is back. It still ends the
+//! run where any version would: when the turn ahead of it was cut short, or the
+//! message it was made of was taken back.
 //!
 //! This version knows of none yet. The first feature to need it is left out of
 //! [`WAITS_FOR_NEWER`] by its name.
 
 use super::{AWAITS_CONTINUATION, ExecutionError, saved_conversation};
-use crate::{host::model::Registry, model::RunId};
+use crate::{
+    host::model::Registry,
+    model::{AgentId, RunId},
+};
 use rusqlite::{Connection, Transaction};
 
 /// A run that needs a later version, itself or by its agent. Expects the run's
@@ -27,6 +32,17 @@ pub(super) fn waits_for_newer(db: &Connection, run: RunId) -> Result<bool, Execu
 }
 
 impl Registry {
+    /// Whether nothing of `agent` starts before a later version is back.
+    pub(in crate::host) fn agent_waits_for_newer(&self, agent: AgentId) -> Result<bool, String> {
+        self.db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM holds WHERE subject = ?1)",
+                [agent.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
+    }
+
     /// Whether nothing of `run` starts before a later version is back.
     pub(in crate::host) fn agent_run_waits_for_newer(&self, run: RunId) -> Result<bool, String> {
         waits_for_newer(&self.db, run).map_err(Into::into)
@@ -41,7 +57,7 @@ const STOPPED_BY_OLDER: &str = "This stopped: an earlier version of cagents was 
     which doesn't have what this agent needs. Update cagents before you go on with it.";
 
 /// A daemon from before schema 73 knows no holds, so what waits ends, and with
-/// it what waits behind it in the same agent's queue.
+/// it everything else that the same agent has yet to begin.
 pub(in crate::host::model) fn downgrade(tx: &Transaction<'_>) -> Result<(), String> {
     const AGENTS: &str =
         "SELECT w.agent FROM agent_runs w JOIN holds h ON h.subject IN (w.id, w.agent)";

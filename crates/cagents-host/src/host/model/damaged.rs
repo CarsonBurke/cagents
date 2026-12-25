@@ -40,8 +40,9 @@ pub(super) fn repair(path: &Path) -> Result<bool, String> {
     let mut db = super::schema::open(&replacement)?;
     let now_ms = crate::chat::now_ms().unwrap_or(0);
     let loss = match &lost {
-        // Nobody has to know of an index made anew.
-        Some(lost) if lost.is_empty() => None,
+        // Nobody has to know of an index made anew, nor that it isn't known
+        // which build opened the registry last.
+        Some(lost) if lost.iter().all(|table| table == "last_opened") => None,
         Some(lost) => {
             tracing::error!(tables = ?lost, "rows of the workspace registry could not be read");
             Some(settle(&mut db, lost, now_ms)?)
