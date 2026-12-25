@@ -271,7 +271,13 @@ impl Cagents {
         self.attention_scope_changed |= changes_attention_scope(&message);
         let (message, settled) = match self.admit(message) {
             ControlFlow::Continue(admitted) => admitted,
-            ControlFlow::Break(refused) => return refused,
+            ControlFlow::Break(refused) => {
+                // A message held back owes no projection, which is where a
+                // notice is otherwise recorded. Said later, why it was held
+                // back may be over already.
+                self.report_status_notice();
+                return refused;
+            }
         };
         if !self.workspace.is_animating() && !self.pane_inspectors.is_animating() {
             // Whatever this message starts is measured from now. Its first

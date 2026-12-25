@@ -505,7 +505,7 @@ impl Cagents {
             _ => None,
         }
         .unwrap_or_else(|| "The file".into());
-        self.status = Some(TransientNotice::warning(
+        let notice = TransientNotice::warning(
             Raised::Asked,
             match miss {
                 MatchMiss::Changed => {
@@ -523,7 +523,12 @@ impl Cagents {
                     format!("{name} isn’t shown as text here, so its match isn’t either.")
                 }
             },
-        ));
+        );
+        if miss == MatchMiss::Busy {
+            self.report_wait(Wait::Line(card), notice);
+        } else {
+            self.status = Some(notice);
+        }
     }
 
     /// `card`'s search of its worktree's files.
