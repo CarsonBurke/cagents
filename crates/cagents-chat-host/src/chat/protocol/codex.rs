@@ -26,6 +26,7 @@ use std::{
 
 mod adapter;
 mod auto_review;
+mod branch_before;
 mod errors;
 mod events;
 mod goal;
@@ -833,6 +834,7 @@ fn create_inner(
             child_lineage: BTreeMap::new(),
             child_names: BTreeMap::new(),
             branch_points: Vec::new(),
+            edit_deadline: None,
             is_child: false,
             child_failure: None,
             outage: None,
@@ -1108,7 +1110,12 @@ enum Pending {
         pages: usize,
     },
     Prediction,
-    Fork,
+    /// The copy of this thread, given up on once `deadline` passes.
+    Fork {
+        deadline: std::time::Instant,
+    },
+    /// A step towards a thread that ends before one of the reader's messages.
+    BranchBefore(branch_before::BranchBefore),
 }
 
 /// The permission modes a thread offers by name: the draft's, each an
@@ -1447,6 +1454,9 @@ struct Codex {
     /// readmit.
     child_names: BTreeMap<String, (ChildName, String)>,
     branch_points: Vec<chat::BranchPoint>,
+    /// When the thread being made for an edited message is given up on. It
+    /// counts only while a step towards that thread is pending.
+    edit_deadline: Option<std::time::Instant>,
     is_child: bool,
     /// The turn and message of the last final error a child reported, which
     /// Codex repeats in that turn's failed completion: one failure, one item.

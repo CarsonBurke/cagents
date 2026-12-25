@@ -210,6 +210,10 @@ impl Codex {
                     )));
                     return Ok(step);
                 }
+                if let Pending::BranchBefore(stage) = pending {
+                    self.branch_refused(stage, error, &mut step);
+                    return Ok(step);
+                }
                 if matches!(pending, Pending::Compact) {
                     self.compaction_starting = false;
                     if self
@@ -417,6 +421,9 @@ impl Codex {
                         request,
                         result: Err(message.clone()),
                     });
+                }
+                if matches!(pending, Pending::Fork { .. }) {
+                    step.events.push(Event::Unbranched(message.clone()));
                 }
                 step.events
                     .push(if matches!(pending, Pending::History { .. }) {
@@ -1091,7 +1098,7 @@ impl Codex {
                     }));
                     self.read_queue(&mut step)?;
                 }
-                Pending::Fork => {
+                Pending::Fork { .. } => {
                     let id = string(&result["thread"], "id")?;
                     if uuid::Uuid::parse_str(id).is_err() || self.thread.as_deref() == Some(id) {
                         return Err("Codex did not create a distinct conversation".into());
@@ -1104,6 +1111,7 @@ impl Codex {
                     )?;
                     step.events.push(Event::Forked(id.into()));
                 }
+                Pending::BranchBefore(stage) => self.branch_answered(stage, result, &mut step),
                 Pending::ChildList { generation, .. } if generation != self.listing_generation => {}
                 Pending::ChildList {
                     listed, deferred, ..

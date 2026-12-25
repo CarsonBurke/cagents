@@ -389,6 +389,9 @@ pub enum Action {
     SessionLinkToken(String, TerminalId, Option<String>),
     Copy(Target, RowTarget, CopyPart),
     CopyMessage(Target, RowTarget, Option<chat::TextCopySource>),
+    /// Opens a chat that holds what came before one of the reader's messages,
+    /// with that message to edit.
+    EditInNewChat(Target, RowTarget),
     /// Copies a step whose row shows only an excerpt of its output, reading
     /// the whole output from its source.
     CopyStep(Target, RowTarget, CopyPart, chat::TextCopySource),
@@ -1121,6 +1124,7 @@ impl Action {
             Self::SessionLinkToken(..) => "SessionLinkToken",
             Self::Copy(..) => "Copy",
             Self::CopyMessage(..) => "CopyMessage",
+            Self::EditInNewChat(..) => "EditInNewChat",
             Self::CopyStep(..) => "CopyStep",
             Self::MessageCopied(..) => "MessageCopied",
             Self::LogicalProseRead(..) => "LogicalProseRead",
@@ -1473,7 +1477,10 @@ impl Action {
             | Self::RetryRefusedView(target)
             | Self::SendAgain(target)
             | Self::BranchPicker(target, true)
-            | Self::Command(target, Command::Branch { .. }) => Some(target.card),
+            | Self::EditInNewChat(target, _)
+            | Self::Command(target, Command::Branch { .. } | Command::BranchBefore { .. }) => {
+                Some(target.card)
+            }
             Self::Switch(card)
             | Self::StartFresh(card)
             | Self::RecoverAccount(card, _)
@@ -1533,6 +1540,7 @@ impl Action {
             | Self::ChooseAccount(target, _)
             | Self::NewChatOnAvailableAccount(target)
             | Self::MoveDraftToNewChat(target)
+            | Self::EditInNewChat(target, _)
             | Self::AccountPicker(target, _)
             | Self::ScopePicker(target, _, _)
             | Self::ScopeQuery(target, _)

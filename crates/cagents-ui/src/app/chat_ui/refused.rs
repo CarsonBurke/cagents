@@ -48,6 +48,7 @@ pub(super) const ACCOUNT_STAYS: &str =
 /// Said of Stop pressed for scheduled work that has run or been stopped since.
 pub(super) const NO_LONGER_SCHEDULED: &str = "That is no longer scheduled.";
 const NOT_SENT: &str = "nothing was sent";
+const NO_NEW_CHAT: &str = "no new chat was started";
 const NOT_STARTED: &str = "it wasn't started";
 
 impl Action {
@@ -80,6 +81,7 @@ impl Action {
             Self::StartFresh(_) => "no new chat was started",
             Self::Switch(_) => "it didn't move to a terminal",
             Self::BranchPicker(_, true) => "nothing was forked",
+            Self::EditInNewChat(..) => NO_NEW_CHAT,
             Self::SignIn(..) => "the sign-in didn't start",
             Self::Command(_, command) => return command_undone(command),
             Self::NewChatOnAvailableAccount(_)
@@ -148,6 +150,7 @@ fn command_undone(command: &Command) -> Option<&'static str> {
         Command::RemoveQueued { .. } => "that message stayed in the queue",
         Command::StartQueued { .. } | Command::SendQueuedNow => "the waiting messages weren't sent",
         Command::ListBranches | Command::Branch { .. } => "nothing was forked",
+        Command::BranchBefore { .. } => NO_NEW_CHAT,
         Command::ResumeAfterLogin { .. }
         | Command::RefreshPermissions
         | Command::Refresh

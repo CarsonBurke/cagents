@@ -266,11 +266,13 @@ impl Adapter for Codex {
     }
 
     fn outcome_deadline(&self) -> Option<std::time::Instant> {
-        self.goal_stop_deadline()
+        let copy = self.next_copy_due().map(|(_, at)| at);
+        self.goal_stop_deadline().into_iter().chain(copy).min()
     }
 
     fn expire_outcome(&mut self, now: std::time::Instant) -> Option<Step> {
         self.give_up_goal_stop(now)
+            .or_else(|| self.expire_copy(now))
     }
 
     fn compacting(&self) -> bool {
@@ -501,9 +503,11 @@ impl Adapter for Codex {
             Command::ListBranches => self.history(&mut step, None)?,
             Command::Branch { id } => {
                 if self.activity.is_busy() || !self.direct_input { return Err("Fork requires an idle writable Codex conversation".into()); }
+                if self.edit_under_way() { return Err(chat::BRANCH_UNDER_WAY.into()); }
                 if id.as_ref().is_some_and(|id| !self.branch_points.iter().any(|point| &point.id == id)) { return Err("Choose a completed turn from this conversation".into()); }
-                self.call(&mut step, "thread/fork", json!({"threadId":self.thread,"lastTurnId":id,"excludeTurns":true}), Pending::Fork)?;
+                self.call(&mut step, "thread/fork", json!({"threadId":self.thread,"lastTurnId":id,"excludeTurns":true}), Pending::Fork { deadline: branch_before::copy_deadline() })?;
             }
+            Command::BranchBefore { item, name } => self.branch_before(&item, name, &mut step)?,
             Command::Answer { request_id, action, answers } => self.answer(request_id, action, answers, &mut step)?,
             Command::SetModel { model, reasoning } => {
                 if !self.direct_input { return Err("This Codex thread does not accept direct input".into()); }

@@ -6397,6 +6397,10 @@
         [
           "stops_schedule",
           "Bool"
+        ],
+        [
+          "branches_before",
+          "Bool"
         ]
       ]
     },
@@ -6790,6 +6794,21 @@
                     "Container": "cagents::chat::Attachment"
                   }
                 }
+              ]
+            ]
+          }
+        ],
+        [
+          "BranchBefore",
+          {
+            "Struct": [
+              [
+                "item",
+                "Str"
+              ],
+              [
+                "name",
+                "Str"
               ]
             ]
           }
@@ -8076,6 +8095,14 @@
           {
             "Container": "cagents::agent::background::Tasks"
           }
+        ],
+        [
+          "unbranched",
+          {
+            "Option": {
+              "Container": "cagents::chat::Unbranched"
+            }
+          }
         ]
       ]
     },
@@ -8256,6 +8283,18 @@
         [
           "Ended",
           "Unit"
+        ]
+      ]
+    },
+    "cagents::chat::Unbranched": {
+      "Struct": [
+        [
+          "attempt",
+          "U32"
+        ],
+        [
+          "reason",
+          "Str"
         ]
       ]
     },

@@ -1,4 +1,5 @@
 //! Provider JSON protocols used by daemon-owned pipe and Unix WebSocket transports.
+pub(crate) use super::{COMPACT_CONTEXT, HOOK_CONTEXT};
 use super::{Command, Event, Launch};
 use crate::agent_execution::ProviderEvent;
 use serde_json::Value;
@@ -26,6 +27,8 @@ mod spill;
 mod terminal_output;
 
 pub use acp::AntigravityTranscriptHome;
+pub use claude::branch::Branch;
+pub(in crate::chat) use claude::branch::FAILED as BRANCH_FAILED;
 
 #[derive(Default)]
 pub struct HostedTranscriptSessions {
@@ -90,12 +93,6 @@ fn turns_stopped_by_updates() -> HashSet<String> {
         crate::update::stopped_turns::load(&root)
     })
 }
-
-/// The step that shows context a hook added for the model, whichever
-/// provider ran the hook.
-pub(crate) const HOOK_CONTEXT: &str = "Hook context";
-/// The name of the step that replaces a conversation's context with a summary.
-pub(crate) const COMPACT_CONTEXT: &str = "Compact context";
 
 /// Why a follow-up doesn't stop a turn: the stop could reach the message
 /// instead, which starts by itself.
@@ -1287,6 +1284,11 @@ pub trait Adapter: Send {
     /// `Err` withdraws the request, saying why, and leaves the running
     /// process as it was.
     fn take_restart(&mut self) -> Option<Result<ProviderRestart, String>> {
+        None
+    }
+    /// A copy of the conversation the last command asked for, which the actor
+    /// has made beside it.
+    fn take_branch(&mut self) -> Option<Branch> {
         None
     }
     /// Whether `frame`, one of this adapter's queued writes, is a request it

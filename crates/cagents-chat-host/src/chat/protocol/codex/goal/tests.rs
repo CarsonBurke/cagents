@@ -789,6 +789,36 @@ fn a_stop_is_not_given_up_while_its_own_turn_runs() {
     assert!(codex.outcome_deadline().is_some());
 }
 
+/// Neither wait hides the other's end.
+#[test]
+fn a_stop_and_a_fork_are_each_given_up_in_their_own_time() {
+    let mut codex = adapter();
+    codex.receive(updated("Fix the build", "active")).unwrap();
+    codex
+        .receive(turn("turn/started", "one", "inProgress"))
+        .unwrap();
+    codex.interrupt_by_reader().unwrap();
+    codex
+        .receive(turn("turn/completed", "one", "interrupted"))
+        .unwrap();
+    let stop = codex.outcome_deadline().unwrap();
+    let fork = stop + std::time::Duration::from_secs(1);
+    codex
+        .pending
+        .insert("fork".into(), Pending::Fork { deadline: fork });
+    let unbranched = |step: &Step| {
+        step.events
+            .iter()
+            .any(|event| matches!(event, Event::Unbranched(_)))
+    };
+    assert_eq!(codex.outcome_deadline(), Some(stop));
+    assert!(!unbranched(&codex.expire_outcome(stop).unwrap()));
+    assert_eq!(codex.outcome_deadline(), Some(fork));
+    assert!(codex.expire_outcome(stop).is_none());
+    assert!(unbranched(&codex.expire_outcome(fork).unwrap()));
+    assert_eq!(codex.outcome_deadline(), None);
+}
+
 /// The stop names its turn once, whichever way it does.
 #[test]
 fn a_stop_held_for_its_turn_interrupts_it_once() {
