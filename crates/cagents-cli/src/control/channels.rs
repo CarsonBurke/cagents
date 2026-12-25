@@ -732,8 +732,9 @@ pub(super) fn channel_in(
                 several
                     .iter()
                     .map(|channel| format!(
-                        "{} in {}",
+                        "{} {:?} in {}",
                         channel.id,
+                        channel.title,
                         super::format::location(&channel.repository, None)
                     ))
                     .collect::<Vec<_>>()
@@ -1918,7 +1919,7 @@ mod tests {
         let channel = ChannelId::new();
         assert_eq!(
             target(&["pane", "open", "a.rs:3", "--channel", &channel.to_string()]),
-            ("a.rs".into(), Some(3), Some(channel))
+            ("a.rs".into(), Some(3), Some(Handle::Id(channel)))
         );
         assert!(parse(&["pane", "open"]).is_err());
         assert!(parse(&["pane", "open", ""]).is_err());
