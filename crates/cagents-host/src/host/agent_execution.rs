@@ -5161,7 +5161,7 @@ fn resolve_answer_field<'a>(
 fn ambiguous_field_error(request: &chat::Request, name: &str, matches: &[&chat::Field]) -> String {
     let keys: Vec<String> = matches
         .iter()
-        .map(|field| format!("{:?}", field.id))
+        .map(|field| crate::process::shell_quote(&field.id))
         .collect();
     format!(
         "Request {} has multiple fields labeled {name}; use the full field key: {}",
@@ -5178,10 +5178,8 @@ fn unknown_field_error(request: &chat::Request, name: &str) -> String {
         );
     }
     let accepted: Vec<String> = request
-        .fields
-        .iter()
-        .enumerate()
-        .map(|(index, field)| accepted_field_name(&request.fields, index, field))
+        .displayed_field_keys()
+        .map(|(_, key, _)| crate::process::shell_quote(key))
         .collect();
     let noun = if accepted.len() == 1 {
         "field"
@@ -5193,43 +5191,6 @@ fn unknown_field_error(request: &chat::Request, name: &str) -> String {
         request.id,
         accepted.join(", ")
     )
-}
-
-fn accepted_field_name(fields: &[chat::Field], index: usize, field: &chat::Field) -> String {
-    let is_simple = |text: &str| {
-        !text.is_empty()
-            && text
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-_./~:@%+=,".contains(c))
-    };
-    let label = field.label.trim();
-    let prefer_label =
-        field.id.contains('=') || (!is_simple(&field.id) && label.len() < field.id.len());
-    let unique_label =
-        !label.is_empty() && !label.contains('=') && !label.chars().any(char::is_control) && {
-            let mut matches = 0usize;
-            let mut collides = false;
-            for (other_index, other) in fields.iter().enumerate() {
-                if other_index != index && other.id.eq_ignore_ascii_case(label) {
-                    collides = true;
-                    break;
-                }
-                if other.label.trim().eq_ignore_ascii_case(label) {
-                    matches += 1;
-                }
-            }
-            !collides && matches == 1
-        };
-    let chosen = if prefer_label && unique_label {
-        label
-    } else {
-        field.id.as_str()
-    };
-    if is_simple(chosen) {
-        chosen.to_owned()
-    } else {
-        format!("{chosen:?}")
-    }
 }
 
 /// Whether answering `request` with `choice` lasts past that request, which
@@ -5666,9 +5627,9 @@ fn control(
                 .find(|request| request.id == request_id)
                 .ok_or(chat::PROMPT_GONE)?;
             let choice = offered(request, &action)?;
-            let answers = resolve_answer_fields(request, answers)?;
             let provider = target.provider();
             let caller = caller_ceiling(host, authority)?;
+            let answers = resolve_answer_fields(request, answers)?;
             // An agent that runs with nothing asking gives any answer the
             // request offers: it may do what each of them allows by itself.
             // What the child's provider marks for a person, no agent allows.
