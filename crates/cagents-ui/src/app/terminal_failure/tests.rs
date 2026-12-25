@@ -277,6 +277,15 @@ fn each_missing_terminal_says_what_applies_to_it() {
         let details = app.terminal_details(card).unwrap();
         assert_eq!(details.code, code);
         assert_eq!(details.consequence, consequence);
+        // A logout ends everything the daemon ran, a crash of the daemon alone
+        // doesn't, and the pane can't tell which it was.
+        if code == "terminal_daemon_restarted" {
+            assert!(
+                details.message.contains("can't tell"),
+                "{}",
+                details.message
+            );
+        }
         // The shared notice log names the pane, then says what it says.
         let pane = app.notice_pane_name(card).unwrap();
         assert_eq!(

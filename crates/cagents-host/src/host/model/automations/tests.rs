@@ -4687,6 +4687,7 @@ fn the_notice_of_a_run_that_paused_its_automation_says_so() {
 
     // That its chat can't be closed either is no news, nor why it is paused.
     let blocked = registry.automation(automation.id).unwrap();
+    assert_eq!(blocked.blocked.as_deref(), interrupted);
     let audit = registry.automation_audit(automation.id, None, 100).unwrap();
     registry
         .block_automation_release(firing.id, "Its chat could not be closed".into(), 302)

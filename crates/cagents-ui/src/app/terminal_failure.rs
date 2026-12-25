@@ -87,7 +87,8 @@ pub(super) const TERMINAL_NOT_HOSTED: &str = "the daemon no longer hosts this sh
 /// it. Recovery treats that as unsafe to replace while that daemon runs.
 pub(super) const TERMINAL_RETIRED: &str = "the daemon that started this shared terminal retired it";
 /// Another daemon replaced the one that started this terminal on the same boot,
-/// so its process can have survived. Retry replaces it only if it has not.
+/// so its process can have survived, or have ended with that daemon. Retry
+/// replaces it only if it has not survived.
 pub(super) const TERMINAL_DAEMON_RESTARTED: &str =
     "the daemon that started this shared terminal restarted";
 /// A proven lineage names a live terminal that carries on this work under
@@ -396,7 +397,7 @@ fn known_failure(code: &str) -> (&'static str, &'static str) {
         "terminal_retired" => ("terminal_retired", "This terminal is no longer running."),
         "terminal_daemon_restarted" => (
             "terminal_daemon_restarted",
-            "This terminal's background service restarted. Its process may still be running.",
+            "This terminal's background service restarted. cagents can't tell whether its process has ended.",
         ),
         "terminal_moved" => ("terminal_moved", "This terminal needs to reconnect."),
         "terminals_restoring" => (

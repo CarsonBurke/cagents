@@ -135,7 +135,7 @@ impl State {
                 && !run.definition.when.outlives_interruption();
             reasons.push(
                 crate::design::body(stuck.unwrap_or(if cut_off {
-                    "Its automation is paused, because its agent may still be at work. End its agent, then enable the automation again."
+                    "Its automation is paused, because cagents can't tell whether its agent has ended. End its chat, then enable the automation again."
                 } else {
                     "Its session hasn't closed yet, and the automation counts it as running until it has. Subagents that are still working keep it open."
                 }))
