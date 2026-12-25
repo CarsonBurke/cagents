@@ -5186,7 +5186,13 @@ fn shutdown_bounds_a_root_that_ignores_hangup_and_preserves_graceful_exit() {
             }
         }
         assert_eq!(&ready, b"ready");
-        let root = RootIdentity::capture(held.child.pid(), None, held.child.reaper()).unwrap();
+        let root = RootIdentity::capture(
+            held.child.pid(),
+            None,
+            held.child.reaper(),
+            held.child.freeze_scope().cloned(),
+        )
+        .unwrap();
         let started = std::time::Instant::now();
         let shutdown = || shutdown_child_exit(&held.child, Some(&root), &exits, false, budget);
         #[cfg(target_os = "macos")]
