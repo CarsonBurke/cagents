@@ -1,5 +1,8 @@
 use super::*;
-use crate::terminal_ipc::any_version::{Answer, Hello, write_any_version};
+use crate::terminal_ipc::{
+    ProtocolErrorCode,
+    any_version::{Answer, Hello, write_any_version},
+};
 use std::{fs, io::Write as _, path::PathBuf};
 
 const NAME: &str = "host::try_out::start::tests::a_service_on_the_copies";
@@ -69,7 +72,7 @@ fn pids(directory: &Path) -> Vec<libc::pid_t> {
 fn starting(
     mode: &str,
     patience: Duration,
-    window: fn(&Path) -> Result<(), String>,
+    window: fn(&Path) -> Result<(), ControlError>,
 ) -> (Result<(), Refusal>, usize) {
     let directory = tempfile::tempdir().unwrap();
     let tried = Start {
@@ -141,10 +144,35 @@ fn a_version_that_does_not_come_up_is_refused_for_what_it_did() {
 
 #[test]
 fn a_window_that_cannot_open_refuses_the_version_without_quoting_what_is_saved() {
-    let refused = |_: &Path| Err("unknown state \"for nobody else\"".to_owned());
+    let refused = |_: &Path| {
+        Err(ControlError::Remote {
+            code: ProtocolErrorCode::Internal,
+            message: "unknown state \"for nobody else\"".to_owned(),
+            retryable: false,
+        })
+    };
     let (tried, _) = starting("serves", LONG, refused);
     let refusal = tried.unwrap_err();
     assert!(!refusal.passing);
     assert!(refusal.reason.contains("opens no window"));
     assert!(!refusal.reason.contains("nobody"), "{}", refusal.reason);
+}
+
+#[test]
+fn a_window_that_only_takes_time_is_no_fault_of_the_version() {
+    let late = |_: &Path| Err(ControlError::TerminalListTimeout);
+    assert!(starting("serves", LONG, late).0.unwrap_err().passing);
+
+    let busy = ControlError::Remote {
+        code: ProtocolErrorCode::Internal,
+        message: String::new(),
+        retryable: true,
+    };
+    assert!(takes_time(&ControlError::NotSent(Box::new(busy))));
+    assert!(takes_time(&ControlError::Connect(
+        io::ErrorKind::TimedOut.into()
+    )));
+    assert!(!takes_time(&ControlError::Connect(
+        io::ErrorKind::ConnectionRefused.into()
+    )));
 }

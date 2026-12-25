@@ -17,7 +17,7 @@ use std::{
 
 use super::{RESERVE, Refusal, free_space, no_place, passes, unquoted};
 use crate::{
-    control::ControlClient,
+    control::{ControlClient, ControlError, is_timeout_error},
     daemon::NEWER_STORE_EXIT,
     secure_file,
     terminal_ipc::any_version::{AskError, hello},
@@ -37,7 +37,7 @@ const PAUSE: Duration = Duration::from_millis(25);
 /// How to start a service, and what to ask it once it serves.
 pub(super) struct Start<'a> {
     pub(super) command: &'a dyn Fn(&Path) -> io::Result<Command>,
-    pub(super) window: fn(&Path) -> Result<(), String>,
+    pub(super) window: fn(&Path) -> Result<(), ControlError>,
     pub(super) patience: Duration,
 }
 
@@ -46,7 +46,11 @@ impl Start<'static> {
     pub(super) const OWN: Self = Self {
         command: &|directory| {
             let mut command = Command::new(std::env::current_exe()?);
-            command.arg("--start-in").arg(directory);
+            command
+                .arg("--start-in")
+                .arg(directory)
+                // Nor would anybody start it again once it is killed here.
+                .env("CAGENTS_DAEMON_SUPERVISOR", "off");
             Ok(command)
         },
         window: first_window,
@@ -127,9 +131,10 @@ impl Start<'_> {
             match service.0.try_wait() {
                 Ok(Some(status)) => ended(status, directory),
                 _ => {
-                    let error = unquoted(&error);
+                    let slow = takes_time(&error);
+                    let error = unquoted(&error.to_string());
                     Refusal {
-                        passing: passes(&error),
+                        passing: slow || passes(&error),
                         reason: format!(
                             "cagents {version} starts on what is saved here, but opens no window \
                              on it: {error}"
@@ -167,13 +172,23 @@ fn ended(status: ExitStatus, directory: &Path) -> Refusal {
 }
 
 /// Connects as a window does and reads what it shows first.
-fn first_window(socket: &Path) -> Result<(), String> {
-    let mut window = ControlClient::connect(socket).map_err(|error| error.to_string())?;
-    window
-        .read_workspace_model()
-        .map_err(|error| error.to_string())?;
-    window.list().map_err(|error| error.to_string())?;
+fn first_window(socket: &Path) -> Result<(), ControlError> {
+    let mut window = ControlClient::connect(socket)?;
+    window.read_workspace_model()?;
+    window.list()?;
     Ok(())
+}
+
+/// Whether a window that got `error` would only have to ask again. Whoever
+/// tries a version leaves everything else on this computer ahead of it.
+fn takes_time(error: &ControlError) -> bool {
+    match error {
+        ControlError::NotSent(error) => takes_time(error),
+        ControlError::Connect(error) => error.kind() == io::ErrorKind::TimedOut,
+        ControlError::Remote { retryable, .. }
+        | ControlError::ConnectionRejected { retryable, .. } => *retryable,
+        error => is_timeout_error(error),
+    }
 }
 
 #[cfg(test)]
