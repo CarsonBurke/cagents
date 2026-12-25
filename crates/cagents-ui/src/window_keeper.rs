@@ -15,7 +15,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cagents::instance::{self, UI_LAUNCH_ENVIRONMENT};
+use cagents::{
+    instance::{self, UI_LAUNCH_ENVIRONMENT},
+    pinned_process::PinnedProcess,
+    window_words::Inherited,
+};
 
 /// `1` gives every window opened from here on a keeper. Without it none has
 /// one, until keepers have proven themselves.
@@ -23,16 +27,19 @@ const WANTED: &str = "CAGENTS_KEEPER";
 /// This program is to go on alone: a keeper couldn't do its work, or ended.
 const REFUSED: &str = "CAGENTS_NO_KEEPER";
 
+/// How long a program whose keeper ended has to go on alone or to end.
+const TO_GO_ON: Duration = Duration::from_secs(5);
+
 /// The process of the keeper this program draws behind.
 static KEEPER: OnceLock<u32> = OnceLock::new();
 
-/// Becomes the keeper of the window that `arguments` open. Returns when it is
-/// to have none.
+/// Becomes the keeper of the window that `arguments` open, whose program gets
+/// what this one inherited. Returns when it is to have none.
 ///
 /// # Safety
 ///
 /// Only before any other thread exists, as it changes the environment.
-pub unsafe fn become_keeper(arguments: &[String]) {
+pub unsafe fn become_keeper(arguments: &[String], inherited: &Inherited) {
     let is_set = |name| env::var_os(name).is_some_and(|value| !value.is_empty());
     let refused = is_set(REFUSED);
     // It is about this window, not about those opened from it.
@@ -46,11 +53,17 @@ pub unsafe fn become_keeper(arguments: &[String]) {
         return;
     }
     let error = match cagents::process::current_executable() {
-        Ok(program) => Command::new(program.with_file_name("cagents"))
-            .arg("keep-window")
-            .arg(&program)
-            .args(arguments)
-            .exec(),
+        Ok(program) => {
+            let mut command = Command::new(program.with_file_name("cagents"));
+            command.arg("keep-window").arg(&program).args(arguments);
+            Inherited {
+                tried: inherited.tried,
+                crashed: inherited.crashed.clone(),
+                ..Inherited::default()
+            }
+            .hand_on(&mut command);
+            command.exec()
+        }
         Err(error) => error,
     };
     eprintln!("cagents-ui: this window goes without a keeper: {error}");
@@ -58,8 +71,35 @@ pub unsafe fn become_keeper(arguments: &[String]) {
 
 /// Draws over `display`, the connection a keeper gave this program.
 pub fn draw_behind(display: OwnedFd) {
-    let _ = KEEPER.set(parent_id());
+    let keeper = parent_id();
+    let _ = KEEPER.set(keeper);
     winit_wayland::connect_over(UnixStream::from(display));
+    let ends = thread::Builder::new()
+        .name("window-keeper-ends".into())
+        .spawn(move || end_after(keeper));
+    if let Err(error) = ends {
+        tracing::warn!(%error, "this program doesn't notice when its keeper ends");
+    }
+}
+
+/// Ends this program some time after `keeper`, whose window went with it. One
+/// that works has opened it again alone by then; one that hangs would hold on
+/// to the window's place without showing it, and nobody could open it.
+fn end_after(keeper: u32) {
+    // It may have ended before it could be watched.
+    if let Ok(process) = PinnedProcess::open(keeper)
+        && parent_id() == keeper
+    {
+        while matches!(process.wait_for_exit(Duration::from_secs(3600)), Ok(false)) {}
+    }
+    while parent_id() == keeper {
+        thread::sleep(Duration::from_millis(100));
+    }
+    thread::sleep(TO_GO_ON);
+    tracing::error!("the window's keeper ended and this program didn't go on alone, so it ends");
+    // SAFETY: _exit takes a scalar, and runs nothing of this process, which
+    // may be stuck anywhere.
+    unsafe { libc::_exit(1) }
 }
 
 /// Whether this program draws a keeper's window.

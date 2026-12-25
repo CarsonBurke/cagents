@@ -353,6 +353,29 @@ fn a_new_program_that_dies_with_the_window_in_hand_gives_it_back() {
 }
 
 #[test]
+fn an_old_program_whose_window_was_changed_is_started_anew() {
+    let now = Instant::now();
+    let (mut course, view) = given(now);
+    assert_eq!(course.ended(2, CRASH, &view, now), stay(CRASHED));
+    // The new one wrote to the window's data before it crashed.
+    assert_eq!(say(&mut course, 1, json!({"again": true}), now), []);
+    assert_eq!(course.ended(1, CLOSED, &view, now), [comes_back(CRASHED)]);
+}
+
+#[test]
+fn a_crash_is_still_told_when_the_program_that_was_to_tell_it_is_too_slow() {
+    let now = Instant::now();
+    let (mut course, view) = given(now);
+    assert_eq!(course.ended(1, CLOSED, &view, now), []);
+    assert_eq!(course.ended(2, CRASH, &view, now), [comes_back(CRASHED)]);
+    course.started(3, now);
+    assert_eq!(course.turn(&view, now), []);
+    let late = course.next_turn().unwrap();
+    assert_eq!(course.turn(&view, late), [Do::Kill(3)]);
+    assert_eq!(course.ended(3, CRASH, &view, late), [comes_back(CRASHED)]);
+}
+
+#[test]
 fn an_old_program_that_doesnt_let_go_is_ended_first() {
     let now = Instant::now();
     let (mut course, view) = asked(now);

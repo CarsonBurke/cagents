@@ -283,7 +283,7 @@ pub(crate) fn main_with_before_start(
     #[cfg(target_os = "linux")]
     if inherited.wayland.is_none() && inherited.words.is_none() {
         // SAFETY: no thread has been started yet.
-        unsafe { cagents_ui::window_keeper::become_keeper(&arguments) };
+        unsafe { cagents_ui::window_keeper::become_keeper(&arguments, &inherited) };
     }
     #[cfg(target_os = "macos")]
     if let Err(error) = cagents::instance::connect_ui_launcher() {
@@ -343,7 +343,10 @@ pub(crate) fn main_with_before_start(
     let takes_over = options.take_over;
     let result = run(options, inherited, false);
     drop(send_diagnostics);
-    if takes_over && let Err(error) = &result {
+    if takes_over
+        && !cagents::instance::ui_window_opened()
+        && let Err(error) = &result
+    {
         // The program before goes on with the window, so there is nothing to
         // tell anybody.
         tracing::warn!(%error, "this program doesn't take the window over");
