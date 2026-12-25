@@ -1019,6 +1019,8 @@ fn verify_editor_text(
 #[cfg(feature = "host")]
 fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
     use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
+    // Waiting for another change to the repository counts too.
+    let deadline = std::time::Instant::now() + CHECKOUT_BUDGET;
     let root = std::fs::canonicalize(root).map_err(|error| error.to_string())?;
     let lock = mutation_lock(root.clone());
     let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -1029,7 +1031,7 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
         GitOperation::Status => git_read_command(&root).args(["status", "--short", "--branch"]),
         GitOperation::Worktrees => git_read_command(&root).args(["worktree", "list"]),
         GitOperation::CreateWorktree { name, branch } => {
-            create_worktree_command(command, &name, &branch, None)?
+            create_worktree_command(command, &name, &branch, None, deadline)?
         }
         GitOperation::CreateWorktreeFromBranch {
             repository,
@@ -1048,7 +1050,7 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
                 root.join(crate::settings::DEFAULT_MANAGED_WORKTREE_DIRECTORY)
                     .join(&name),
             );
-            create_worktree_command(command, &name, &branch, Some(&base))?
+            create_worktree_command(command, &name, &branch, Some(&base), deadline)?
         }
         GitOperation::RecreateWorktree {
             repository,
@@ -1062,7 +1064,8 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
             if actual != repository {
                 return Err("The checkout no longer belongs to the selected repository.".into());
             }
-            let command = recreate_worktree_command(command, &service, &repository, &path, branch)?;
+            let command =
+                recreate_worktree_command(command, &service, &repository, &path, branch, deadline)?;
             created = Some(path);
             command
         }
@@ -1142,6 +1145,7 @@ fn create_worktree_command(
     name: &str,
     branch: &str,
     base: Option<&str>,
+    deadline: std::time::Instant,
 ) -> Result<crate::process::CommandSpec, String> {
     worktree_name(name)?;
     let root = command
@@ -1165,7 +1169,7 @@ fn create_worktree_command(
     };
     let directory = root.join(crate::settings::DEFAULT_MANAGED_WORKTREE_DIRECTORY);
     prepare_managed_directory(&root, &directory)?;
-    let mut command = command.args(["worktree", "add"]);
+    let mut command = checking_out(command, deadline)?.args(["worktree", "add"]);
     if start.is_some() {
         command = command.arg("--no-track");
     }
@@ -1189,6 +1193,7 @@ fn recreate_worktree_command(
     repository: &std::path::Path,
     path: &std::path::Path,
     branch: Option<String>,
+    deadline: std::time::Instant,
 ) -> Result<crate::process::CommandSpec, String> {
     use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
     use std::path::Component;
@@ -1279,12 +1284,14 @@ fn recreate_worktree_command(
             elsewhere.path.display()
         ));
     }
+    // Before the record goes, which nothing would replace if this refused.
+    let add = checking_out(command.clone(), deadline)?;
     // The worktree's own missing record goes first, so the add needs no
     // --force, which would also pass over Git's own checks of the branch,
     // such as another worktree rebasing it. Without --force, Git keeps a
     // folder that has appeared there since.
     if replaces_missing {
-        let mut remove = command.clone().args(["worktree", "remove", "--"]).arg(path);
+        let mut remove = command.args(["worktree", "remove", "--"]).arg(path);
         remove.stdout_limit = MAX_TEXT_BYTES as usize;
         let output = SystemProcessExecutor
             .execute(&remove, &CancellationToken::new())
@@ -1293,10 +1300,28 @@ fn recreate_worktree_command(
             return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
         }
     }
+    Ok(add.args(["worktree", "add", "--"]).arg(path).arg(branch))
+}
+
+/// `command`, a checkout, which takes as long as its files, filters and hooks
+/// do, with what is left until `deadline`. Nobody can cancel it here, and
+/// nobody hears of one that ends after whoever asked has stopped waiting.
+#[cfg(feature = "host")]
+fn checking_out(
+    command: crate::process::CommandSpec,
+    deadline: std::time::Instant,
+) -> Result<crate::process::CommandSpec, String> {
+    let time_left = deadline.saturating_duration_since(std::time::Instant::now());
+    if time_left < DEVICE_GIT_TIMEOUT {
+        return Err(
+            "Another change to this repository took too long, so the worktree wasn't started. \
+             Try again."
+                .into(),
+        );
+    }
     Ok(command
-        .args(["worktree", "add", "--"])
-        .arg(path)
-        .arg(branch))
+        .timeout(time_left)
+        .termination_grace(CHECKOUT_CLEANUP))
 }
 
 /// Whether `branch` is a branch name Git accepts and no checkout shorthand
@@ -1379,6 +1404,18 @@ fn prepare_managed_directory(
 
 #[cfg(feature = "host")]
 const DEVICE_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long a checkout told to stop may take to remove the folder it began,
+/// which Git does itself.
+#[cfg(feature = "host")]
+const CHECKOUT_CLEANUP: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a request for a worktree may take before its checkout is told to
+/// stop. With [`CHECKOUT_CLEANUP`] and the answer, that stays within
+/// [`crate::control::DEVICE_OPERATION_DEADLINE`], which windows and phones
+/// wait.
+#[cfg(feature = "host")]
+const CHECKOUT_BUDGET: std::time::Duration = std::time::Duration::from_secs(105);
 
 #[cfg(feature = "host")]
 fn git_command(root: &std::path::Path) -> crate::process::CommandSpec {

@@ -976,6 +976,61 @@ fn worktree_creation_uses_the_exact_device_branch_tip() {
     assert_eq!(git(&["branch", "--show-current"]), "main\n");
 }
 
+/// A checkout writes the repository's files, which can take longer than any
+/// other Git command here, but not longer than whoever asked waits.
+#[cfg(feature = "host")]
+#[test]
+fn a_worktree_is_checked_out_for_as_long_as_its_asker_waits() {
+    use std::time::Instant;
+
+    assert!(CHECKOUT_BUDGET + CHECKOUT_CLEANUP < crate::control::DEVICE_OPERATION_DEADLINE);
+
+    let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+        module_path!(),
+        "::a_worktree_is_checked_out_for_as_long_as_its_asker_waits"
+    )) else {
+        return;
+    };
+    let directory = crate::repository::retained_managed_fixture_directory();
+    let root = directory.path().canonicalize().unwrap();
+    git_output(&root, &["init", "-q", "-b", "main"]);
+    git_output(&root, &["config", "user.name", "Test"]);
+    git_output(&root, &["config", "user.email", "test@example.invalid"]);
+    git_output(&root, &["commit", "--allow-empty", "-m", "initial"]);
+    let gone = root.join(".worktrees/gone");
+    git_output(&root, &["worktree", "add", "-b", "gone", ".worktrees/gone"]);
+    std::fs::remove_dir_all(&gone).unwrap();
+
+    let create =
+        |deadline| create_worktree_command(git_command(&root), "topic", "topic", None, deadline);
+    let recreate = |deadline| {
+        recreate_worktree_command(
+            git_command(&root),
+            &crate::repository::RepositoryService::system("git"),
+            &root.join(".git"),
+            &gone,
+            None,
+            deadline,
+        )
+    };
+
+    // Another change to the repository used up the time. The missing
+    // worktree's record stays, so it can be asked for again.
+    let late = Instant::now();
+    assert!(create(late).is_err());
+    assert!(recreate(late).is_err());
+    assert!(root.join(".git/worktrees/gone").is_dir());
+
+    let deadline = Instant::now() + CHECKOUT_BUDGET;
+    for command in [create(deadline).unwrap(), recreate(deadline).unwrap()] {
+        let timeout = command.timeout.unwrap();
+        assert!(
+            timeout > DEVICE_GIT_TIMEOUT && timeout <= CHECKOUT_BUDGET,
+            "{timeout:?}"
+        );
+    }
+}
+
 /// Recreate checks a removed worktree's own branch out again where it
 /// was: taking over only that worktree's missing record, reading the
 /// branch from it, and refusing a branch the record doesn't name, a
