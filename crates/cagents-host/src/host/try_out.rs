@@ -354,6 +354,7 @@ impl Store {
 /// Tries this version on copies of this installation's databases in `directory`,
 /// which is empty.
 pub fn try_out(directory: &Path) -> Outcome {
+    end_with_whoever_asked();
     let directory = directory.to_owned();
     within(LIMIT, move || try_out_in(&data_directory()?, &directory))
 }
@@ -361,8 +362,24 @@ pub fn try_out(directory: &Path) -> Outcome {
 /// Tries this version on the copies in `directory` as another version left
 /// them.
 pub fn try_back(directory: &Path) -> Outcome {
+    end_with_whoever_asked();
     let directory = directory.to_owned();
     within(LIMIT, move || try_back_in(&data_directory()?, &directory))
+}
+
+/// Ends this process once nobody waits for its answer. Whoever asked keeps its
+/// standard input open until then, and deletes DIR afterwards, where nothing
+/// may be written any more.
+fn end_with_whoever_asked() {
+    let watching = std::thread::Builder::new()
+        .name("cagents-try-asker".into())
+        .spawn(|| {
+            let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+            std::process::exit(1);
+        });
+    if let Err(error) = watching {
+        tracing::warn!(%error, "a try-out goes on if whoever asked for it ends");
+    }
 }
 
 fn data_directory() -> Result<PathBuf, Refusal> {

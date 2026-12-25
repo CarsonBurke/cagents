@@ -710,8 +710,9 @@ version that can't read a row which the installed one can. Later versions may
 add fields to the file, which older ones ignore, but never change or drop one.
 
 Neither deletes the copies: whoever asked deletes `DIR`, also when no answer
-came. Each prints one line of JSON within three minutes, touches nothing outside
-`DIR`, and exits with 0 if it can and with 1 if it can't:
+came. They keep the standard input open while they wait, since both end at once
+when it closes. Each prints one line of JSON within three minutes, touches
+nothing outside `DIR`, and exits with 0 if it can and with 1 if it can't:
 
 ```json
 {"ok":true,"store":{"before":73,"after":73}}
