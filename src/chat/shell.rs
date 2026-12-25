@@ -614,7 +614,8 @@ fn heredoc_output(script: &str, depth: usize) -> Option<String> {
     }
 }
 
-fn is_assignment(word: &str) -> bool {
+/// Whether `word` is a `NAME=value` prefix.
+pub(crate) fn is_assignment(word: &str) -> bool {
     let Some((name, _)) = word.split_once('=') else {
         return false;
     };

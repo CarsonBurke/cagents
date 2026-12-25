@@ -57,6 +57,32 @@ pub fn read(command: &str) -> Reading {
     }
 }
 
+/// Whether `line` starts as one that only looks does: with a program that
+/// prints, searches or lists, or an `echo` that labels what follows. What
+/// comes later in the line can still make it a command that ran, which
+/// [`read`] tells once the line is whole; its start is settled as soon as
+/// its first words are, so it also serves a line still being written.
+pub fn starts_by_looking(line: &str) -> bool {
+    let (_, mut rest) = strip_leading_cd(line.trim());
+    while let Some((first, after)) = word(rest) {
+        let after = after.trim_start_matches([' ', '\t']);
+        if shell::is_assignment(&first) && !after.is_empty() {
+            rest = after;
+            continue;
+        }
+        return match first.rsplit('/').next().unwrap_or_default() {
+            "cat" | "bat" | "batcat" | "less" | "more" | "head" | "tail" | "nl" | "rg" | "grep"
+            | "egrep" | "fgrep" | "ag" | "ack" | "ls" | "tree" | "eza" | "exa" | "find" | "fd"
+            | "fdfind" | "echo" | "printf" => true,
+            // `sed` prints with `-n` and otherwise edits.
+            "sed" => word(after).is_some_and(|(flag, _)| flag == "-n"),
+            "git" => word(after).is_some_and(|(command, _)| command == "grep"),
+            _ => false,
+        };
+    }
+    false
+}
+
 /// The directory a line's leading `cd DIR &&` or `cd DIR;` moves to, and
 /// the line after it. Several are followed, as `cd a && cd b && make` moves
 /// to `a/b`. A `cd` with nothing after it is the whole command.
@@ -625,6 +651,40 @@ mod tests {
         assert_eq!(kind("cat"), Kind::Run);
         assert_eq!(kind("cat - < a.rs"), Kind::Run);
         assert_eq!(kind("cat > a.rs"), Kind::Run);
+    }
+
+    /// A line that turns out to only look started that way, and a command
+    /// that runs something is told from its first word.
+    #[test]
+    fn a_line_that_looks_starts_that_way() {
+        for line in [
+            "cat a.rs",
+            "cd /home/me/repo && sed -n 1,80p a.rs",
+            "echo '--- a'; cat a.rs 2>&1 | wc -l",
+            "LC_ALL=C rg foo src",
+            "/usr/bin/git grep fn_name",
+            "ls",
+            "find crates -name '*.rs'",
+        ] {
+            assert_ne!(kind(line), Kind::Run, "{line}");
+            assert!(starts_by_looking(line), "{line}");
+        }
+        // Looked first, then ran more; and an unfinished quote.
+        for line in ["cat a.rs && cargo test", "grep -n 'fn ma"] {
+            assert_eq!(kind(line), Kind::Run, "{line}");
+            assert!(starts_by_looking(line), "{line}");
+        }
+        for line in [
+            "",
+            "c",
+            "cargo test",
+            "cd crates && cargo test 'a",
+            "RUST_LOG=debug cargo test",
+            "sed -i s/a/b/ a.rs",
+            "git diff",
+        ] {
+            assert!(!starts_by_looking(line), "{line}");
+        }
     }
 
     #[test]

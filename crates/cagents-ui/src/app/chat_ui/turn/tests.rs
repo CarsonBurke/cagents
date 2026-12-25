@@ -740,8 +740,9 @@ fn failures_are_counted_alike_across_every_kind_of_step() {
     );
     assert_eq!(
         summary_and_glyph(vec![
-            edit("e1", "a.rs", Succeeded),
+            // Before the edit, as a command after it opens its own group.
             command("c1", Failed),
+            edit("e1", "a.rs", Succeeded),
             read("r1", Succeeded),
             tool("t1", Failed),
         ]),
@@ -2757,4 +2758,198 @@ fn a_run_counts_the_agents_its_messages_reached() {
         tip.plain()
     );
     assert_eq!(tip.notes().last(), Some("Rebase."));
+}
+
+/// An edit to one file of the project.
+fn edited(id: &str, status: ToolStatus) -> Item {
+    Item {
+        content: ItemContent::Changes {
+            changes: vec![FileChange {
+                lines: crate::chat::LineOrigin::File,
+                path: "/project/src/a.rs".into(),
+                kind: ChangeKind::Updated,
+                diff: "+fn a() {}\n".into(),
+                patch_too_large: false,
+            }],
+            status,
+        },
+        ..command(id, status)
+    }
+}
+
+/// A shell command of `line`.
+fn shell(id: &str, line: &str, status: ToolStatus) -> Item {
+    launched(id, line, "", status)
+}
+
+/// Each group's key and the steps in it.
+fn grouped(items: &[Item]) -> Vec<(String, Vec<usize>)> {
+    group(items, &unasked(), plain)
+        .iter()
+        .map(|turn| (turn.key.clone(), steps(turn)))
+        .collect()
+}
+
+/// Edits are drawn beneath their group's other steps, so a test that ran
+/// after one read as having run before it.
+#[test]
+fn a_command_stands_beneath_the_edit_it_followed() {
+    let items = [
+        text("u1", Role::User, Phase::Final, false),
+        edited("e1", ToolStatus::Succeeded),
+        command("c1", ToolStatus::Failed),
+        edited("e2", ToolStatus::Succeeded),
+        command("c2", ToolStatus::Succeeded),
+        command("c3", ToolStatus::Succeeded),
+    ];
+    let whole = [
+        ("u1".to_owned(), vec![1]),
+        ("c1".to_owned(), vec![2, 3]),
+        ("c2".to_owned(), vec![4, 5]),
+    ];
+    assert_eq!(grouped(&items), whole);
+    // Nothing already drawn changes its group as more arrives.
+    for end in 1..items.len() {
+        for (now, (key, members)) in grouped(&items[..end]).iter().zip(&whole) {
+            assert_eq!(&now.0, key, "{end}");
+            assert!(members.starts_with(&now.1), "{end}: {now:?}");
+        }
+    }
+}
+
+#[test]
+fn looking_and_more_edits_stay_with_an_edit() {
+    let mut read = command("r1", ToolStatus::Succeeded);
+    if let ItemContent::Command { action, .. } = &mut read.content {
+        *action = CommandAction::Read;
+    }
+    let items = [
+        text("u1", Role::User, Phase::Final, false),
+        edited("e1", ToolStatus::Succeeded),
+        read,
+        edited("e2", ToolStatus::Succeeded),
+        shell("s1", "sed -n 1,80p src/a.rs", ToolStatus::Succeeded),
+        edited("e3", ToolStatus::Succeeded),
+        shell("s2", "rg -n needle src", ToolStatus::Running),
+    ];
+    assert_eq!(grouped(&items), [("u1".to_owned(), vec![1, 2, 3, 4, 5, 6])]);
+}
+
+/// Claude's commands arrive a few characters at a time.
+#[test]
+fn a_command_being_written_does_not_jump_about() {
+    let groups = |line: &str, status| {
+        grouped(&[
+            text("u1", Role::User, Phase::Final, false),
+            edited("e1", ToolStatus::Succeeded),
+            shell("c1", line, status),
+        ])
+        .len()
+    };
+    for line in ["", "car", "cargo test", "cargo test 'a", "cargo test 'a'"] {
+        assert_eq!(groups(line, ToolStatus::Running), 2, "{line}");
+    }
+    // One that starts by looking stays with the edit until it has finished
+    // and what it did is known.
+    let line = "cat 'a.rs' && cargo test 'a'";
+    for end in "cat".len()..=line.len() {
+        assert_eq!(groups(&line[..end], ToolStatus::Running), 1, "{end}");
+    }
+    assert_eq!(groups(line, ToolStatus::Failed), 2);
+    assert_eq!(groups("cat 'a.rs'", ToolStatus::Succeeded), 1);
+}
+
+/// An agent can ask for an edit and a command at once. How the edit then
+/// ends does not move the command.
+#[test]
+fn an_edit_ending_leaves_the_command_beneath_it_in_place() {
+    let groups = |edit: Item| {
+        grouped(&[
+            text("u1", Role::User, Phase::Final, false),
+            edit,
+            timed(command("c1", ToolStatus::Running), 2_000, 2_000),
+        ])
+    };
+    let apart = [("u1".to_owned(), vec![1]), ("c1".to_owned(), vec![2])];
+    // What Claude's adapter makes of an edit that failed.
+    let failed = || Item {
+        content: ItemContent::Tool {
+            name: "Edit".into(),
+            input: "{}".into(),
+            output: "String to replace not found".into(),
+            status: ToolStatus::Failed,
+        },
+        ..edited("e1", ToolStatus::Failed)
+    };
+    for edit in [
+        edited("e1", ToolStatus::Running),
+        edited("e1", ToolStatus::Succeeded),
+        edited("e1", ToolStatus::Failed),
+        edited("e1", ToolStatus::Denied),
+        failed(),
+    ] {
+        assert_eq!(groups(timed(edit.clone(), 1_000, 3_000)), apart, "{edit:?}");
+    }
+    // One that had failed by then has no card for the command to follow.
+    assert_eq!(
+        groups(timed(failed(), 1_000, 1_500)),
+        [("u1".to_owned(), vec![1, 2])]
+    );
+}
+
+#[test]
+fn thinking_between_an_edit_and_a_command_goes_with_the_command() {
+    let items = [
+        text("u1", Role::User, Phase::Final, false),
+        timed(edited("e1", ToolStatus::Succeeded), 1_000, 2_000),
+        thought("t1", "", 2_000, 7_000),
+        thought("t2", "Now the tests.", 7_000, 8_000),
+        timed(command("c1", ToolStatus::Succeeded), 8_000, 9_000),
+    ];
+    let turns = group(&items, &unasked(), plain);
+    assert_eq!(turns.len(), 2, "{turns:#?}");
+    assert_eq!(steps(&turns[0]), [1]);
+    assert!(pauses(&turns[0]).is_empty());
+    assert_eq!(turns[0].working_for(u64::MAX), Some(1_000));
+    assert_eq!(turns[1].key, "c1");
+    assert_eq!(steps(&turns[1]), [3, 4]);
+    assert_eq!(pauses(&turns[1]), [(0, 2, 5_000)]);
+    assert_eq!(turns[1].working_for(u64::MAX), Some(7_000));
+}
+
+/// The launch's row, above the edit, already shows how it ended.
+#[test]
+fn a_notice_of_a_command_launched_before_an_edit_draws_no_row() {
+    let items = [
+        text("u1", Role::User, Phase::Final, false),
+        launched("bg", "make docs", "Build docs", ToolStatus::Succeeded),
+        edited("e1", ToolStatus::Succeeded),
+        command("c1", ToolStatus::Succeeded),
+        ended("notice", "Build docs · finished", "make docs"),
+        command("c2", ToolStatus::Succeeded),
+    ];
+    assert_eq!(
+        grouped(&items),
+        [("u1".to_owned(), vec![1, 2]), ("c1".to_owned(), vec![3, 5])]
+    );
+}
+
+#[test]
+fn an_edit_and_the_command_after_it_fold_as_one_exchange() {
+    let items = [
+        text("u1", Role::User, Phase::Final, false),
+        edited("e1", ToolStatus::Succeeded),
+        command("c1", ToolStatus::Failed),
+        text("a1", Role::Assistant, Phase::Final, false),
+        text("u2", Role::User, Phase::Final, false),
+    ];
+    let turns = group(&items, &unasked(), plain);
+    assert_eq!(turns.len(), 3, "{turns:#?}");
+    let fold = |at: usize| turns[at].fold.as_ref().expect("a finished exchange");
+    assert_eq!(fold(0).key, fold(1).key);
+    let line = fold(0).line.as_ref().expect("the fold's line");
+    assert_eq!(line.summary, "Edited a file, ran a command");
+    assert_eq!(line.state().as_deref(), Some("1 failed"));
+    assert!(fold(1).line.is_none());
+    assert_eq!(fold(1).answer, Some(0));
 }

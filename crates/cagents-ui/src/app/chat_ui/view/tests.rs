@@ -18320,16 +18320,33 @@ fn succeeded_edits_appear_once_as_canonical_edit_cards_and_never_as_patch_blocks
     let (mut runtime, _handle) = frame_cost::live_runtime(&[read, edit.clone(), cmd]);
     runtime.tool_groups_expanded = true;
     let turn = &runtime.turns[0];
-    // The strip contains only non-carded steps (Read + Run); the edit lives
+    // The strip contains only the non-carded step (Read); the edit lives
     // solely in TurnPart::Edits with zero duplication.
     let strip_steps = runtime.strip_steps(turn);
-    assert_eq!(strip_steps.len(), 2);
+    assert_eq!(strip_steps.len(), 1);
     assert!(
         strip_steps
             .iter()
             .all(|placed| runtime.snapshot.items[placed.index].id != "e1")
     );
     assert!(runtime.turn_has_edits(turn));
+    // The command ran after the edit, so its row is drawn beneath the card.
+    let mut drawn = Vec::new();
+    for turn in runtime.turns.iter() {
+        runtime.for_each_turn_part(turn, |placement| {
+            if let Placement::Row(part, _) = placement {
+                drawn.push((runtime.turn_part_first(turn, part), part));
+            }
+        });
+    }
+    assert_eq!(
+        drawn,
+        [
+            (0, TurnPart::Steps),
+            (1, TurnPart::Edits),
+            (2, TurnPart::Steps)
+        ]
+    );
     // Even if `step_detail` is rendered for an ItemContent::Changes item,
     // the deleted plain-code-block "Patch" renderer is gone.
     let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
@@ -18892,6 +18909,72 @@ fn flat_single_step_with_thought_carries_open_state_when_second_step_arrives() {
     assert!(runtime.group_open(&runtime.turns[0]));
     assert!(runtime.steps_shown(&runtime.turns[0]));
     assert!(runtime.item_expanded("c1"));
+}
+
+/// A command that starts by looking stays with the edit before it until it
+/// has finished, and only then stands beneath the edit's card. What the
+/// reader opened goes with it.
+#[test]
+fn a_command_that_leaves_for_beneath_an_edit_stays_open() {
+    let at = |id: &str, content, started_at: u64| chat::Item {
+        id: id.into(),
+        role: chat::Role::Assistant,
+        content,
+        started_at: Some(started_at),
+        at: Some(started_at + 500),
+    };
+    let edit = at(
+        "e1",
+        ItemContent::Changes {
+            changes: vec![chat::FileChange {
+                path: "/project/src/a.rs".into(),
+                kind: chat::ChangeKind::Updated,
+                diff: "@@ -1,1 +1,2 @@\n fn a() {}\n+fn b() {}\n".into(),
+                lines: chat::LineOrigin::default(),
+                patch_too_large: false,
+            }],
+            status: chat::ToolStatus::Succeeded,
+        },
+        1_000,
+    );
+    let command = |status| {
+        at(
+            "c1",
+            ItemContent::Command {
+                label: String::new(),
+                command: "cat src/a.rs && cargo test".into(),
+                working_directory: "/project".into(),
+                action: chat::CommandAction::Run,
+                status,
+                exit_code: None,
+                duration_ms: None,
+                output: "running 1 test".into(),
+            },
+            2_000,
+        )
+    };
+    let (runtime, handle) = frame_cost::live_runtime(&[edit, command(chat::ToolStatus::Running)]);
+    let target = runtime.target;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.cards
+        .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
+    assert_eq!(app.chat_runtime(target).unwrap().turns.len(), 1);
+    drop(app.handle_chat_ui(Action::Toggle(target, "c1".into())));
+
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.items[1] = Arc::new(command(chat::ToolStatus::Failed));
+    handle.publish_delta_snapshot_for_test(snapshot);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.refresh();
+    preparation::drain_fixture(runtime);
+    assert_eq!(runtime.turns.len(), 2);
+    assert_eq!(runtime.turns[1].key, "c1");
+    assert!(runtime.item_expanded("c1"));
+    assert!(
+        runtime.group_open(&runtime.turns[1]),
+        "a step joining it opens the strip they share over the open row"
+    );
 }
 
 #[test]
