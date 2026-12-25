@@ -11739,6 +11739,57 @@ fn a_message_sent_again_under_its_id_starts_one_run() {
     assert_eq!(prompts(root), before + 1);
 }
 
+/// The daemon went away before its answer arrived, and the sender asks again
+/// while an update installs. Refused, they would send it as a new one later.
+#[test]
+fn what_was_accepted_before_is_answered_while_an_update_installs() {
+    if isolated("what_was_accepted_before_is_answered_while_an_update_installs").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let send = |request: &Submit| submit(&host, &Authority::default(), request.clone());
+    let first = send(&request).unwrap();
+    assert_eq!(settled(&host, first.run.id).state, State::Succeeded);
+    let follow_up = Submit {
+        name: None,
+        destination: Destination::Existing(first.agent.id),
+        prompt: "Also check the docs".into(),
+        idempotency_key: "follow-up".into(),
+    };
+    let second = send(&follow_up).unwrap();
+    assert_eq!(settled(&host, second.run.id).state, State::Succeeded);
+    let before = prompts(root);
+
+    let runtime = root.join("update");
+    std::fs::create_dir(&runtime).unwrap();
+    let _courier = mailbox::Courier::start_in(&host, Some(runtime.clone())).unwrap();
+    let fence = if crate::instance::IS_DEVELOPMENT {
+        "cagents-development-ui.lock.update"
+    } else {
+        "cagents-ui.lock.update"
+    };
+    let fence = crate::instance::owned_file_lock(
+        std::fs::File::create(runtime.join(fence)).unwrap(),
+        libc::LOCK_EX,
+    )
+    .unwrap();
+    for (known, run) in [(&request, first.run.id), (&follow_up, second.run.id)] {
+        let again = send(known).unwrap();
+        assert!(!again.created);
+        assert_eq!(again.run.id, run);
+        let mut other = known.clone();
+        other.idempotency_key.push_str("-other");
+        let refused = send(&other).unwrap_err();
+        assert!(
+            matches!(refused, AcceptanceError::UpdateInProgress),
+            "{refused}"
+        );
+    }
+    drop(fence);
+    assert_eq!(prompts(root), before);
+}
+
 #[test]
 fn a_message_to_a_settled_agent_starts_a_run_with_it() {
     use crate::agent_execution::{
@@ -16328,6 +16379,639 @@ fn terminal_bound_agent_follow_up_fails_cleanly_instead_of_wedging_accepted() {
     fail_dispatch(&host, &follow_up, state, diagnostic, expected);
     let ended = store.lock().unwrap().agent_run(follow_up.run.id).unwrap();
     assert_eq!(ended.state, State::Failed, "{ended:?}");
+}
+
+#[test]
+fn retained_send_recovery_end_to_end_covers_kill_before_write_late_copy_legacy_ask_again_and_stop()
+{
+    if isolated(
+        "host::agent_execution::tests::retained_send_recovery_end_to_end_covers_kill_before_write_late_copy_legacy_ask_again_and_stop",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (old_host, request, _path) = fixture();
+    let old_proof = old_host.proof().clone();
+    let old_store = registry(&old_host).unwrap();
+    let initial = old_store
+        .lock()
+        .unwrap()
+        .submit_agent(&Origin::User, &request, 1)
+        .unwrap();
+    let dir = initial.agent.spec.target.directory.clone();
+    let session_id = TerminalId::new();
+    let make_session = |proof: HostSessionProof| chat::Session {
+        id: session_id,
+        launch: chat::Launch {
+            provider: Provider::Claude,
+            recipe: crate::model::LaunchRecipe {
+                program: "claude".into(),
+                arguments: Vec::new(),
+                working_directory: dir.clone(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            },
+            session_id: Some(uuid::Uuid::new_v4().to_string()),
+            draft_model: None,
+        },
+        proof: Some(proof),
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: chat::NativeContinuity::RetainedClaudeActor { protocol: 2 },
+    };
+    let old_session = make_session(old_proof.clone());
+    {
+        let mut store = old_store.lock().unwrap();
+        store
+            .bind_agent(
+                initial.agent.id,
+                None,
+                HostedSession::Chat(old_session.clone()),
+            )
+            .unwrap();
+        let started = store
+            .update_agent_run(
+                initial.run.id,
+                initial.run.revision,
+                Update::Started {
+                    provider_key: "initial-turn".into(),
+                },
+                2,
+            )
+            .unwrap();
+        store
+            .update_agent_run(
+                started.id,
+                started.revision,
+                Update::Finished {
+                    state: State::Succeeded,
+                    result: Default::default(),
+                },
+                3,
+            )
+            .unwrap();
+    }
+
+    // Restarted daemon adopts the surviving takes_once ScriptedHelper.
+    let (new_host, _, _) = fixture_after_a_restart();
+    let new_proof = new_host.proof().clone();
+    let new_store = registry(&new_host).unwrap();
+    let mut new_session = old_session.clone();
+    new_session.proof = Some(new_proof.clone());
+    let (handle, helper) =
+        chat::runtime::Handle::fixture_scripted(&new_session, Err("fixture has no account".into()));
+    let ready_snapshot = chat::Snapshot {
+        ready: true,
+        session_id: new_session.launch.session_id.clone(),
+        native_continuity: new_session.native_continuity.clone(),
+        ..Default::default()
+    };
+    helper.script.lock().unwrap().snapshot = Some(ready_snapshot.clone());
+    let actor_a = handle.surviving_once_actor().expect("takes_once helper");
+    {
+        let mut state = new_host.lock().unwrap();
+        let stream = crate::host::chat::presentation::ChatStream::shared(
+            handle.clone(),
+            actor_a,
+            &new_session,
+            Default::default(),
+            Default::default(),
+        );
+        state.chats.insert(
+            session_id,
+            crate::host::chat::Record {
+                console_recipe: None,
+                paired_terminal: None,
+                source_process: None,
+                completion_observed: false,
+                stream,
+            },
+        );
+    }
+
+    let submit_existing = |store: &SharedRegistry, key: &str, prompt: &str, ack: Option<RunId>| {
+        store
+            .lock()
+            .unwrap()
+            .submit_agent_with_spec(
+                &Origin::User,
+                &Submit {
+                    name: None,
+                    destination: Destination::Existing(initial.agent.id),
+                    prompt: prompt.into(),
+                    idempotency_key: key.into(),
+                },
+                Selection::default(),
+                ack,
+                now(),
+            )
+            .unwrap()
+    };
+
+    // 1. Kill BEFORE the write: old daemon arms SendingRetained, restarts;
+    //    surviving helper reports Untaken -> retracted preserving once_name ->
+    //    new daemon retries with the EXACT SAME once_name and runs ONCE.
+    let before_write = submit_existing(&old_store, "kill-before-write", "Prompt 1", None);
+    let mut claim1 = old_store
+        .lock()
+        .unwrap()
+        .claim_agent_dispatch_staged(&before_write, &old_proof, now())
+        .unwrap()
+        .unwrap();
+    let once1 =
+        crate::host::chat::retained_actor::run_claim_name(before_write.run.id, claim1.claim_id);
+    assert_eq!(
+        old_store
+            .lock()
+            .unwrap()
+            .arm_retained_send(before_write.run.id, &mut claim1, actor_a, once1.clone())
+            .unwrap(),
+        ClaimCas::Applied
+    );
+    // Simulate daemon restart: adopt session, run retained_runs + startup recovery.
+    assert!(
+        new_store
+            .lock()
+            .unwrap()
+            .adopt_authenticated_agent_session(
+                &[HostedSession::Chat(old_session.clone())],
+                &HostedSession::Chat(new_session.clone()),
+            )
+            .unwrap()
+    );
+    let load_accepted = |run_id: RunId| {
+        let store = new_store.lock().unwrap();
+        Accepted {
+            agent: store.agent(initial.agent.id).unwrap(),
+            run: store.agent_run(run_id).unwrap(),
+            created: true,
+        }
+    };
+
+    let retained = crate::host::chat::retained_actor::retained_runs(&new_host);
+    new_store
+        .lock()
+        .unwrap()
+        .interrupt_unproven_agent_runs_except(now(), &retained)
+        .unwrap();
+    assert!(
+        new_store
+            .lock()
+            .unwrap()
+            .agent_run_is_queued(before_write.run.id)
+            .unwrap()
+    );
+    let retried1 = load_accepted(before_write.run.id);
+    let mut retry_claim1 = new_store
+        .lock()
+        .unwrap()
+        .claim_agent_dispatch_staged(&retried1, &new_proof, now())
+        .unwrap();
+    dispatch_with_claim(&new_host, &retried1, None, &mut retry_claim1).unwrap();
+    assert!(retry_claim1.is_none());
+    {
+        let script = helper.script.lock().unwrap();
+        assert_eq!(script.inputs_executed, 1);
+        assert_eq!(script.input_names_received, vec![vec![once1.clone()]]);
+        assert!(script.taken_names.contains(&once1));
+    }
+
+    // 2. Deliberate continuation / ask-again on the SAME run mints a NEW
+    //    once_name so the helper accepts turn 2 instead of returning ALREADY_TAKEN.
+    {
+        let mut store = new_store.lock().unwrap();
+        let started = store
+            .update_agent_run(
+                retried1.run.id,
+                retried1.run.revision,
+                Update::Started {
+                    provider_key: "turn-1".into(),
+                },
+                1,
+            )
+            .unwrap();
+        assert_eq!(
+            store.mark_update_suspension(initial.agent.id, 2).unwrap(),
+            Some(started.id)
+        );
+        let resumed = store
+            .report_agent_run(
+                started.id,
+                started.revision,
+                Update::Finished {
+                    state: State::Cancelled,
+                    result: Default::default(),
+                },
+                3,
+            )
+            .unwrap();
+        assert_eq!(resumed.state, State::Accepted);
+        assert!(store.agent_run_is_queued(resumed.id).unwrap());
+    }
+    let cont_accepted = load_accepted(before_write.run.id);
+    let mut cont_claim = new_store
+        .lock()
+        .unwrap()
+        .claim_agent_dispatch_staged(&cont_accepted, &new_proof, now())
+        .unwrap();
+    dispatch_with_claim(&new_host, &cont_accepted, None, &mut cont_claim).unwrap();
+    {
+        let script = helper.script.lock().unwrap();
+        assert_eq!(script.inputs_executed, 2);
+        assert_eq!(script.input_names_received.len(), 2);
+        assert_eq!(script.input_names_received[1].len(), 1);
+        assert_ne!(
+            script.input_names_received[1][0], once1,
+            "continuation must mint a fresh Once name distinct from turn 1"
+        );
+    }
+    // Finish run 1 so follow-up runs can proceed.
+    {
+        let mut store = new_store.lock().unwrap();
+        let running = store
+            .update_agent_run(
+                cont_accepted.run.id,
+                cont_accepted.run.revision,
+                Update::Started {
+                    provider_key: "turn-2".into(),
+                },
+                now(),
+            )
+            .unwrap();
+        store
+            .update_agent_run(
+                running.id,
+                running.revision,
+                Update::Finished {
+                    state: State::Succeeded,
+                    result: Default::default(),
+                },
+                now(),
+            )
+            .unwrap();
+    }
+
+    // 3. Kill AFTER the write + late first copy:
+    //    (3a) Already taken before recovery -> stripped without retracting or resending.
+    let after_write = submit_existing(&new_store, "kill-after-write", "Prompt 2", None);
+    let mut claim2 = new_store
+        .lock()
+        .unwrap()
+        .claim_agent_dispatch_staged(&after_write, &old_proof, now())
+        .unwrap()
+        .unwrap();
+    let once2 =
+        crate::host::chat::retained_actor::run_claim_name(after_write.run.id, claim2.claim_id);
+    assert_eq!(
+        new_store
+            .lock()
+            .unwrap()
+            .arm_retained_send(after_write.run.id, &mut claim2, actor_a, once2.clone())
+            .unwrap(),
+        ClaimCas::Applied
+    );
+    {
+        let mut script = helper.script.lock().unwrap();
+        script.taken_names.push(once2.clone());
+        script.retained_runs.push(after_write.run.id);
+    }
+    let retained = crate::host::chat::retained_actor::retained_runs(&new_host);
+    new_store
+        .lock()
+        .unwrap()
+        .interrupt_unproven_agent_runs_except(now(), &retained)
+        .unwrap();
+    {
+        let store = new_store.lock().unwrap();
+        assert_eq!(
+            store.agent_run(after_write.run.id).unwrap().state,
+            State::Accepted
+        );
+        assert!(!store.agent_run_is_queued(after_write.run.id).unwrap());
+        assert!(store.pending_retained_sends(&new_proof).unwrap().is_empty());
+    }
+    // Settle run 2 as succeeded so we can test (3b) late arrival after Untaken retraction.
+    {
+        let mut store = new_store.lock().unwrap();
+        let started = store
+            .update_agent_run(
+                after_write.run.id,
+                after_write.run.revision,
+                Update::Started {
+                    provider_key: "after-write-turn".into(),
+                },
+                now(),
+            )
+            .unwrap();
+        store
+            .update_agent_run(
+                started.id,
+                started.revision,
+                Update::Finished {
+                    state: State::Succeeded,
+                    result: Default::default(),
+                },
+                now(),
+            )
+            .unwrap();
+    }
+
+    //    (3b) Late first copy arrives AFTER Untaken retraction and BEFORE retry:
+    //         retry sends the EXACT SAME once_name -> helper replies ALREADY_TAKEN ->
+    //         dispatch_with_claim returns Ok(()), keeps agent_dispatches, zero double-send!
+    let late_copy = submit_existing(&new_store, "late-copy", "Prompt 3", None);
+    let mut claim3 = new_store
+        .lock()
+        .unwrap()
+        .claim_agent_dispatch_staged(&late_copy, &old_proof, now())
+        .unwrap()
+        .unwrap();
+    let once3 =
+        crate::host::chat::retained_actor::run_claim_name(late_copy.run.id, claim3.claim_id);
+    assert_eq!(
+        new_store
+            .lock()
+            .unwrap()
+            .arm_retained_send(late_copy.run.id, &mut claim3, actor_a, once3.clone())
+            .unwrap(),
+        ClaimCas::Applied
+    );
+    let retained = crate::host::chat::retained_actor::retained_runs(&new_host);
+    new_store
+        .lock()
+        .unwrap()
+        .interrupt_unproven_agent_runs_except(now(), &retained)
+        .unwrap();
+    assert!(
+        new_store
+            .lock()
+            .unwrap()
+            .agent_run_is_queued(late_copy.run.id)
+            .unwrap()
+    );
+    // Simulate late copy from killed daemon arriving at helper before retry executes.
+    let executed_before_late = {
+        let mut script = helper.script.lock().unwrap();
+        script.taken_names.push(once3.clone());
+        script.retained_runs.push(late_copy.run.id);
+        script.inputs_executed
+    };
+    let retried3 = load_accepted(late_copy.run.id);
+    let mut retry_claim3 = new_store
+        .lock()
+        .unwrap()
+        .claim_agent_dispatch_staged(&retried3, &new_proof, now())
+        .unwrap();
+    dispatch_with_claim(&new_host, &retried3, None, &mut retry_claim3)
+        .expect("ALREADY_TAKEN must settle cleanly without failing the run");
+    assert!(retry_claim3.is_none());
+    {
+        let script = helper.script.lock().unwrap();
+        assert_eq!(
+            script.inputs_executed, executed_before_late,
+            "ALREADY_TAKEN must not execute a second turn"
+        );
+        assert_eq!(script.input_names_received.last(), Some(&vec![once3]));
+    }
+    {
+        let mut store = new_store.lock().unwrap();
+        assert!(!store.agent_run_is_queued(late_copy.run.id).unwrap());
+        assert_eq!(store.retained_send_attempt(late_copy.run.id).unwrap(), None);
+        let started = store
+            .update_agent_run(
+                retried3.run.id,
+                retried3.run.revision,
+                Update::Started {
+                    provider_key: "late-turn".into(),
+                },
+                now(),
+            )
+            .unwrap();
+        store
+            .update_agent_run(
+                started.id,
+                started.revision,
+                Update::Finished {
+                    state: State::Succeeded,
+                    result: Default::default(),
+                },
+                now(),
+            )
+            .unwrap();
+    }
+
+    //    (3c) If the surviving helper is replaced by a different actor_instance
+    //         after retraction to UNSENT, dispatch_with_claim fails closed to
+    //         State::Interrupted and never sends to the new helper.
+    let replaced_helper = submit_existing(&new_store, "replaced-helper", "Prompt 3c", None);
+    let mut claim3c = new_store
+        .lock()
+        .unwrap()
+        .claim_agent_dispatch_staged(&replaced_helper, &old_proof, now())
+        .unwrap()
+        .unwrap();
+    let once3c =
+        crate::host::chat::retained_actor::run_claim_name(replaced_helper.run.id, claim3c.claim_id);
+    assert_eq!(
+        new_store
+            .lock()
+            .unwrap()
+            .arm_retained_send(replaced_helper.run.id, &mut claim3c, actor_a, once3c)
+            .unwrap(),
+        ClaimCas::Applied
+    );
+    let retained = crate::host::chat::retained_actor::retained_runs(&new_host);
+    new_store
+        .lock()
+        .unwrap()
+        .interrupt_unproven_agent_runs_except(now(), &retained)
+        .unwrap();
+    assert!(
+        new_store
+            .lock()
+            .unwrap()
+            .agent_run_is_queued(replaced_helper.run.id)
+            .unwrap()
+    );
+    let (handle_b, helper_b) =
+        chat::runtime::Handle::fixture_scripted(&new_session, Err("fixture has no account".into()));
+    helper_b.script.lock().unwrap().snapshot = Some(ready_snapshot);
+    let actor_b = handle_b.surviving_once_actor().unwrap();
+    assert_ne!(actor_b, actor_a);
+    let saved_record_a = {
+        let mut state = new_host.lock().unwrap();
+        let stream_b = crate::host::chat::presentation::ChatStream::shared(
+            handle_b,
+            actor_b,
+            &new_session,
+            Default::default(),
+            Default::default(),
+        );
+        state
+            .chats
+            .insert(
+                session_id,
+                crate::host::chat::Record {
+                    console_recipe: None,
+                    paired_terminal: None,
+                    source_process: None,
+                    completion_observed: false,
+                    stream: stream_b,
+                },
+            )
+            .unwrap()
+    };
+    let retried3c = load_accepted(replaced_helper.run.id);
+    let mut retry_claim3c = new_store
+        .lock()
+        .unwrap()
+        .claim_agent_dispatch_staged(&retried3c, &new_proof, now())
+        .unwrap();
+    let (err_state, err_diag) =
+        dispatch_with_claim(&new_host, &retried3c, None, &mut retry_claim3c)
+            .expect_err("retracted retained send must fail closed on a different actor_instance");
+    assert_eq!(err_state, State::Interrupted);
+    assert_eq!(helper_b.script.lock().unwrap().inputs_executed, 0);
+    let expected3c = Some((
+        retried3c.run.revision,
+        retry_claim3c.as_ref().map(|claim| claim.claim_id),
+    ));
+    fail_dispatch(&new_host, &retried3c, err_state, err_diag, expected3c);
+    assert_eq!(
+        new_store
+            .lock()
+            .unwrap()
+            .agent_run(replaced_helper.run.id)
+            .unwrap()
+            .state,
+        State::Interrupted
+    );
+    new_host
+        .lock()
+        .unwrap()
+        .chats
+        .insert(session_id, saved_record_a);
+
+    // 4. Stopped / cancelled meanwhile: cancelled between kill and restart is
+    //    never re-sent.
+    let cancelled = submit_existing(
+        &new_store,
+        "cancelled-meanwhile",
+        "Prompt 4",
+        Some(replaced_helper.run.id),
+    );
+    let mut claim4 = new_store
+        .lock()
+        .unwrap()
+        .claim_agent_dispatch_staged(&cancelled, &old_proof, now())
+        .unwrap()
+        .unwrap();
+    let once4 =
+        crate::host::chat::retained_actor::run_claim_name(cancelled.run.id, claim4.claim_id);
+    assert_eq!(
+        new_store
+            .lock()
+            .unwrap()
+            .arm_retained_send(cancelled.run.id, &mut claim4, actor_a, once4)
+            .unwrap(),
+        ClaimCas::Applied
+    );
+    new_store
+        .lock()
+        .unwrap()
+        .update_agent_run(
+            cancelled.run.id,
+            cancelled.run.revision,
+            Update::Finished {
+                state: State::Cancelled,
+                result: Default::default(),
+            },
+            now(),
+        )
+        .unwrap();
+    let executed_before_cancel = helper.script.lock().unwrap().inputs_executed;
+    let retained = crate::host::chat::retained_actor::retained_runs(&new_host);
+    new_store
+        .lock()
+        .unwrap()
+        .interrupt_unproven_agent_runs_except(now(), &retained)
+        .unwrap();
+    assert_eq!(
+        new_store
+            .lock()
+            .unwrap()
+            .agent_run(cancelled.run.id)
+            .unwrap()
+            .state,
+        State::Cancelled
+    );
+    assert_eq!(
+        helper.script.lock().unwrap().inputs_executed,
+        executed_before_cancel
+    );
+
+    // 5. Helper without takes_once: fails closed to State::Interrupted on
+    //    restart, and never arms SendingRetained.
+    helper.script.lock().unwrap().predates_takes_once = true;
+    handle.refresh_retained_state().unwrap();
+    assert_eq!(handle.surviving_once_actor(), None);
+    let legacy = submit_existing(&new_store, "legacy-no-takes-once", "Prompt 5", None);
+    let mut claim5 = new_store
+        .lock()
+        .unwrap()
+        .claim_agent_dispatch_staged(&legacy, &old_proof, now())
+        .unwrap()
+        .unwrap();
+    let once5 = crate::host::chat::retained_actor::run_claim_name(legacy.run.id, claim5.claim_id);
+    assert_eq!(
+        new_store
+            .lock()
+            .unwrap()
+            .arm_retained_send(legacy.run.id, &mut claim5, actor_a, once5)
+            .unwrap(),
+        ClaimCas::Applied
+    );
+    let retained = crate::host::chat::retained_actor::retained_runs(&new_host);
+    assert!(retained.sending_verdicts.is_empty());
+    new_store
+        .lock()
+        .unwrap()
+        .interrupt_unproven_agent_runs_except(now(), &retained)
+        .unwrap();
+    assert_eq!(
+        new_store
+            .lock()
+            .unwrap()
+            .agent_run(legacy.run.id)
+            .unwrap()
+            .state,
+        State::Interrupted
+    );
+    assert_eq!(
+        helper.script.lock().unwrap().inputs_executed,
+        executed_before_cancel
+    );
+    // Live dispatch on a legacy !takes_once helper sends unwrapped (no Once name)
+    // and uses pre-send commit_agent_send.
+    let legacy_live = submit_existing(
+        &new_store,
+        "legacy-live-send",
+        "Prompt 6",
+        Some(legacy.run.id),
+    );
+    let mut claim6 = new_store
+        .lock()
+        .unwrap()
+        .claim_agent_dispatch_staged(&legacy_live, &new_proof, now())
+        .unwrap();
+    dispatch_with_claim(&new_host, &legacy_live, None, &mut claim6).unwrap();
+    assert!(claim6.is_none());
+    {
+        let script = helper.script.lock().unwrap();
+        assert_eq!(script.inputs_executed, executed_before_cancel + 1);
+        assert_eq!(script.input_names_received.last(), Some(&Vec::new()));
+    }
 }
 
 /// A message to a pausing chat is answered before this daemon leaves: one not

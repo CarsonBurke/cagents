@@ -23,6 +23,29 @@ pub enum ProviderState {
     Exited,
 }
 
+/// Live lifecycle flags observed on an attached retained actor's resident state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetainedLiveState {
+    pub installed: bool,
+    pub owns_work: bool,
+    pub completed: bool,
+    pub closing: bool,
+    pub exited: bool,
+}
+
+impl RetainedLiveState {
+    /// Whether the provider still owns live work and has neither completed nor
+    /// begun closing.
+    pub fn is_live_work(self) -> bool {
+        self.owns_work && !self.completed && !self.closing && !self.exited
+    }
+
+    /// Whether the actor is installed and still owns live work.
+    pub fn is_live_installed(self) -> bool {
+        self.installed && self.is_live_work()
+    }
+}
+
 /// The observed parent turn on one exact actor, used by delayed interrupts.
 pub struct InteractiveTurn {
     actor: Handle,
@@ -440,6 +463,21 @@ impl Handle {
             _ => None,
         }
     }
+    /// The source descriptor returned by the helper in its `attach` response.
+    pub fn retained_attached_source(&self) -> Option<&chat::Session> {
+        match &self.0 {
+            Owner::Remote(remote) => Some(remote.attached_source()),
+            Owner::Local(_) => None,
+        }
+    }
+    /// Current lifecycle flags from the retained actor's resident state
+    /// (initialized from `attach`'s `Attached.resident` and advanced monotonically).
+    pub fn retained_live_state(&self) -> Option<RetainedLiveState> {
+        match &self.0 {
+            Owner::Remote(remote) => Some(remote.live_state()),
+            Owner::Local(_) => None,
+        }
+    }
     pub fn commit_retained_outcomes(&self, through: u64) -> Result<(), String> {
         match &self.0 {
             Owner::Remote(remote) => remote.call("ack_outbox", serde_json::json!([through])),
@@ -611,6 +649,23 @@ impl Handle {
             Owner::Remote(remote) => remote.deliver_mailbox(run, text, evidence),
         }
     }
+    /// As [`Self::deliver_mailbox`], deduplicating under `name` on a surviving
+    /// `takes_once` retained helper when `name` is provided.
+    pub fn deliver_mailbox_once(
+        &self,
+        run: crate::model::RunId,
+        text: String,
+        evidence: crate::agent_execution::mailbox::FrameEvidence,
+        name: Option<String>,
+    ) -> Result<(), Rejection> {
+        match (&self.0, name) {
+            (Owner::Remote(remote), Some(name)) => {
+                remote.deliver_mailbox_once(name, run, text, evidence)
+            }
+            (Owner::Remote(remote), None) => remote.deliver_mailbox(run, text, evidence),
+            (Owner::Local(local), _) => local.command_for_run(run, mailbox_command(text)),
+        }
+    }
 
     /// Compaction support once the provider has initialized. An older
     /// retained helper cannot accept the idle-checked command.
@@ -708,6 +763,20 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) => local.command_for_run(run, command),
             Owner::Remote(remote) => remote.submit(Some(run), command),
+        }
+    }
+    /// As [`Self::command_for_run`], deduplicating under `name` on a surviving
+    /// `takes_once` retained helper when `name` is provided.
+    pub fn command_for_run_once(
+        &self,
+        run: crate::model::RunId,
+        command: Command,
+        name: Option<String>,
+    ) -> Result<(), Rejection> {
+        match (&self.0, name) {
+            (Owner::Remote(remote), Some(name)) => remote.submit_once(name, Some(run), command),
+            (Owner::Remote(remote), None) => remote.submit(Some(run), command),
+            (Owner::Local(local), _) => local.command_for_run(run, command),
         }
     }
     pub fn close_if_idle_for_resume(

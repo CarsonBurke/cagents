@@ -51,6 +51,7 @@ mod terms;
 pub use confirmed::ThreadPolicy;
 #[cfg(test)]
 pub(crate) use resume_settings::answer_until_resume;
+pub use resume_settings::may_lose_denied_paths;
 pub(super) use resume_settings::{recorded_mode, unrecorded_since};
 
 /// The Codex configuration key for a thread's reasoning effort. A launch

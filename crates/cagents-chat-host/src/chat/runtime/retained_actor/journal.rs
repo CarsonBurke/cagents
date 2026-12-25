@@ -795,7 +795,7 @@ impl Journal {
             let Some(oldest) = self
                 .names
                 .iter()
-                .min_by_key(|(_, named)| named.sequence)
+                .min_by_key(|(_, named)| (!named.taken, named.sequence))
                 .map(|(name, _)| name.clone())
             else {
                 break;
@@ -2045,6 +2045,55 @@ mod tests {
                 ("m2".into(), 1, 1),
                 ("m4".into(), 3, 1)
             ]
+        );
+    }
+
+    #[test]
+    fn remember_names_evicts_settled_entries_before_in_flight_names() {
+        let dir = tempfile::tempdir_in("/var/tmp").unwrap();
+        let mut journal = Journal::open(dir.path()).unwrap();
+        let identity = |sequence: u64| InputIdentity {
+            sequence,
+            id: uuid::Uuid::new_v4(),
+            hash: [sequence as u8; 32],
+        };
+
+        // Sequence 1 stays in flight (`taken == false`).
+        let in_flight = identity(1);
+        journal.admit(&in_flight).unwrap();
+        journal
+            .remember_names(&in_flight, vec!["active-oldest".into()])
+            .unwrap();
+
+        // Fill `MAX_NAMES` settled (`taken == true`) entries in batches so the
+        // table exceeds `MAX_NAMES` by 1.
+        let batch_size = MAX_NAMES_OF_ONE;
+        let batches = MAX_NAMES / batch_size;
+        for batch in 0..batches {
+            let seq = (batch as u64) + 2;
+            let entry = identity(seq);
+            let names: Vec<String> = (0..batch_size)
+                .map(|idx| format!("settled-{batch:02}-{idx:03}"))
+                .collect();
+            journal.admit(&entry).unwrap();
+            journal.remember_names(&entry, names).unwrap();
+            journal
+                .finish(&entry, InputState::Acknowledged(Ok(())))
+                .unwrap();
+        }
+
+        // The oldest settled entry was evicted while the older in-flight name survived.
+        assert!(
+            journal.was_given(&["active-oldest".into()]),
+            "in-flight name must not be evicted ahead of settled entries"
+        );
+        let remaining_first_batch = (0..batch_size)
+            .filter(|idx| journal.was_given(&[format!("settled-00-{idx:03}")]))
+            .count();
+        assert_eq!(
+            remaining_first_batch,
+            batch_size - 1,
+            "exactly one entry from the oldest settled batch should be evicted"
         );
     }
 }

@@ -1174,6 +1174,15 @@ impl OwedModes {
             .is_some_and(|process| process.instance == instance)
     }
 
+    /// Whether it has yet to be noted that the process `instance` of
+    /// `conversation` has the wider mode the person chose there.
+    pub(super) fn awaits_wider(&self, conversation: &str, instance: Uuid) -> bool {
+        let state = self.state();
+        let owed = state.owed.get(conversation);
+        owed.and_then(|owed| owed.process.as_ref())
+            .is_some_and(|process| process.instance == instance && process.wider.is_some())
+    }
+
     /// `conversation` gets another process, which has yet to be given what it
     /// is owed.
     pub(super) fn opens(&self, conversation: &str) {
@@ -1282,13 +1291,13 @@ impl OwedModes {
         }) || lets_go
             // Nor does one it already runs wait for a mode that allows more.
             || shown.turn.is_some() && shown.joins_turn && (shown.goes_on_without)(&owed.mode);
+        let wider = process.and_then(|process| process.wider.as_deref());
+        let is_wider = |mode: &str| wider.is_some_and(|wider| (shown.same)(mode, wider));
         if let Some(next) = shown.next {
             // Where the process took the mode, it sees to what begins in it.
             // What it took is noted once it is in force.
             let took = (shown.same)(next, &owed.mode)
-                || process
-                    .and_then(|process| process.wider.as_deref())
-                    .is_some_and(|wider| (shown.same)(next, wider))
+                || is_wider(next)
                 || process.is_some_and(|process| {
                     Self::chosen_elsewhere(process, &owed.mode, next, shown)
                 });
@@ -1307,6 +1316,8 @@ impl OwedModes {
         if owed.most
             && (shown.stays_within)(&owed.mode)
             && !(process.is_some_and(told) && has_most())
+            // What the person chose there since counts instead.
+            && !shown.mode.is_some_and(is_wider)
         {
             let noted = settles && !had;
             if noted {
@@ -1329,9 +1340,7 @@ impl OwedModes {
         }
         let is_owed = |mode: &str| {
             (shown.same)(mode, &owed.mode)
-                || process
-                    .and_then(|process| process.wider.as_deref())
-                    .is_some_and(|wider| (shown.same)(mode, wider))
+                || is_wider(mode)
                 || process
                     .is_some_and(|process| Self::chosen_elsewhere(process, &owed.mode, mode, shown))
         };
@@ -1368,7 +1377,9 @@ impl OwedModes {
             }
             return (still, asks_again);
         };
-        let changed = settles && (!had || !(shown.same)(mode, &owed.mode));
+        // The person can choose the mode that is kept already.
+        let chosen = is_wider(mode);
+        let changed = settles && (!had || chosen || !(shown.same)(mode, &owed.mode));
         if changed {
             if (shown.outlasts)(mode) {
                 let process = owed.running(shown.instance);
@@ -1378,7 +1389,7 @@ impl OwedModes {
                     told: process.told,
                     ..Process::new(shown.instance)
                 };
-                owed.recorded &= (shown.same)(mode, &owed.mode);
+                owed.recorded &= !chosen && (shown.same)(mode, &owed.mode);
                 owed.most = false;
                 owed.mode = mode.to_owned();
             } else {
@@ -1439,8 +1450,9 @@ impl OwedModes {
             return (Look::Follow, None);
         }
         if process.goes_on() {
-            // One at rest since the last look changes nothing by itself.
-            return match before == Some(turn) && !shared {
+            // One at rest since the last look changes nothing by itself, unless
+            // a wider mode is still on its way there.
+            return match before == Some(turn) && !shared && process.wider.is_none() {
                 true => (Look::Nothing, None),
                 false => (Look::Follow, None),
             };
@@ -1756,6 +1768,30 @@ mod tests {
         assert_eq!(modes.kept(CHAT).as_deref(), Some("manual"));
         // The launch allows no more than this one.
         assert_eq!(begins(&modes, process, "acceptEdits"), None);
+        assert_eq!(modes.kept(CHAT), None);
+    }
+
+    /// Whoever chose it can still hold the mode as the process shows it, and
+    /// nothing is noted until they let go.
+    #[test]
+    fn a_wider_choice_is_awaited_until_it_was_noted() {
+        let modes = Arc::new(OwedModes::default());
+        let process = Uuid::new_v4();
+        let looks = || [(); 2].map(|()| modes.look(CHAT, process, (1, false), false).0);
+        hold(&modes).has("plan", process, true, None);
+        assert_eq!(looks(), [Look::Follow, Look::Nothing], "it rests");
+
+        let choosing = hold(&modes);
+        choosing.choose_wider("acceptEdits", process);
+        assert_eq!(begins(&modes, process, "acceptEdits"), None);
+        drop(choosing);
+        assert_eq!(modes.kept(CHAT).as_deref(), Some("plan"));
+        assert!(modes.awaits_wider(CHAT, process));
+        assert!(!modes.awaits_wider(CHAT, Uuid::new_v4()), "not elsewhere");
+        assert_eq!(looks(), [Look::Follow; 2], "also at rest");
+
+        assert_eq!(begins(&modes, process, "acceptEdits"), None);
+        assert!(!modes.awaits_wider(CHAT, process));
         assert_eq!(modes.kept(CHAT), None);
     }
 
@@ -2075,6 +2111,52 @@ mod tests {
             assert_eq!(begins(&modes, instance, "manual"), None);
             assert_eq!(modes.kept(CHAT).as_deref(), Some("manual"));
             assert!(!modes.is_most(CHAT), "it was given that");
+        }
+    }
+
+    /// What the person chooses counts instead of the most the chat is to have,
+    /// though the process has no more than that either way.
+    #[test]
+    fn a_wider_choice_takes_the_place_of_the_most_a_chat_is_to_have() {
+        let modes = Arc::new(OwedModes::default());
+        let process = Uuid::new_v4();
+        let offer = Offer {
+            instead: None,
+            mode: "bypass".into(),
+        };
+        assert!(modes.offer(CHAT, offer));
+        assert_eq!(begins(&modes, process, "plan"), None);
+        hold(&modes).choose_wider("manual", process);
+        assert_eq!(begins(&modes, process, "plan"), None);
+        assert!(modes.is_most(CHAT), "its process doesn't have it yet");
+        assert_eq!(begins(&modes, process, "manual"), None);
+        assert_eq!(modes.kept(CHAT).as_deref(), Some("manual"));
+        assert!(!modes.is_most(CHAT));
+    }
+
+    /// A process can have less than what is kept, which the person then
+    /// chooses there.
+    #[test]
+    fn a_wider_choice_counts_as_one_where_that_mode_is_kept_already() {
+        let modes = Arc::new(OwedModes::default());
+        let most = || {
+            let offer = Offer {
+                instead: None,
+                mode: "manual".into(),
+            };
+            assert!(modes.offer(CHAT, offer));
+        };
+        let recorded = || modes.note_recorded(CHAT, "manual");
+        for (keep, opened) in [(&most as &dyn Fn(), "plan"), (&recorded, "manual")] {
+            let process = Uuid::new_v4();
+            keep();
+            assert_eq!(begins(&modes, process, opened), None);
+            assert!(modes.is_most(CHAT) || modes.is_recorded(CHAT));
+            hold(&modes).choose_wider("manual", process);
+            assert_eq!(begins(&modes, process, "manual"), None);
+            assert!(!modes.is_most(CHAT) && !modes.is_recorded(CHAT));
+            assert!(!modes.awaits_wider(CHAT, process));
+            assert_eq!(modes.kept(CHAT).as_deref(), Some("manual"));
         }
     }
 

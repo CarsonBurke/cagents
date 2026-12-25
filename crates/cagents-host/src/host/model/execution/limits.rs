@@ -1885,16 +1885,30 @@ impl Registry {
 
     /// Notes that `run` is about to give its conversation its prompt again, so
     /// that the turn it begins next is the one to look for later. Until that
-    /// begins, the last one stands for it.
+    /// begins, the last one stands for it. Clears any retained-send attempt
+    /// sidecar so a deliberate ask-again mints a fresh `Once` name.
     pub(in crate::host) fn ask_agent_run_again(&mut self, run: RunId) -> Result<(), String> {
-        self.db
-            .execute(
-                "UPDATE agent_run_limits SET result = json_remove(result, '$.prompt_key')
-                 WHERE run = ?1",
-                [run.to_string()],
-            )
-            .map(drop)
-            .map_err(|error| error.to_string())
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let id = run.to_string();
+        tx.execute(
+            "UPDATE agent_run_limits SET result = json_remove(result, '$.prompt_key')
+             WHERE run = ?1",
+            [&id],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.execute(
+            "UPDATE agent_runs
+             SET request = CASE WHEN json_valid(request)
+                           THEN json_remove(request, '$.retained_send_attempt')
+                           ELSE request END
+             WHERE id = ?1",
+            [&id],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())
     }
 
     /// Settles what is under way as the next daemon does after a power cut.
