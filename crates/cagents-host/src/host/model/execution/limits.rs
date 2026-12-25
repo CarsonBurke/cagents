@@ -335,6 +335,8 @@ pub(super) struct Stopped {
     /// limit or cut then is what the run had done: it goes on after the update
     /// like any other.
     updated: bool,
+    /// See [`Left::prompt_key`].
+    prompt_key: Option<String>,
 }
 
 /// The cuts of one run that came close together. A limit or an update that
@@ -358,15 +360,34 @@ struct Left {
     /// When the run went on from what this is about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     went_on_ms: Option<u64>,
+    /// The key of the turn the run's prompt began, as later ones only asked
+    /// that it go on. `None` where that is the next one, which
+    /// [gets it again](Registry::ask_agent_run_again).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt_key: Option<String>,
 }
 
 /// For a run that has yet to go on.
-fn encode_left(result: ResultSummary, trouble: Option<Trouble>) -> Result<String, String> {
+fn encode_left(
+    result: ResultSummary,
+    trouble: Option<Trouble>,
+    prompt_key: Option<String>,
+) -> Result<String, String> {
     encode(&Left {
         result,
         trouble,
         went_on_ms: None,
+        prompt_key,
     })
+}
+
+/// The key of the turn that `run`'s prompt began, `left` being what an earlier
+/// stop left of it. Where that wasn't kept, as after an update that stopped a
+/// turn before it said anything, it is the key of a later turn. A conversation
+/// that has that one has what came before it.
+fn prompt_key(run: &Run, left: Option<&Stopped>) -> Option<String> {
+    left.and_then(|left| left.prompt_key.clone())
+        .or_else(|| run.provider_key.clone())
 }
 
 /// What `agent_run_limits.cut` says of a run no limit stopped last. One that
@@ -557,6 +578,7 @@ pub(super) fn left(db: &Connection, run: RunId) -> Result<Option<Stopped>, Execu
             result,
             trouble,
             went_on_ms,
+            prompt_key,
         } = decode(&result)?;
         let is_cut = matches!(cut, CUT | CUT_COUNTED);
         Ok(Stopped {
@@ -581,6 +603,7 @@ pub(super) fn left(db: &Connection, run: RunId) -> Result<Option<Stopped>, Execu
             cut: is_cut,
             counted: cut != CUT,
             updated: cut == UPDATED,
+            prompt_key,
         })
     })
     .transpose()
@@ -615,7 +638,9 @@ pub(super) fn keep_over_update(
     result.diagnostic = None;
     let agent = read_agent(tx, run.agent)?;
     let mut trouble = None;
-    if let Some(left) = left(tx, run.id)? {
+    let left = left(tx, run.id)?;
+    let prompt_key = prompt_key(run, left.as_ref());
+    if let Some(left) = left {
         trouble = left.trouble;
         result = left.followed_by(agent.spec.provider, result);
     }
@@ -634,7 +659,7 @@ pub(super) fn keep_over_update(
         params![
             run.id.to_string(),
             session.unwrap_or_default(),
-            encode_left(result, trouble)?,
+            encode_left(result, trouble, prompt_key)?,
             crate::chat::CONTINUE_AFTER_UPDATE,
             UPDATED,
         ],
@@ -694,6 +719,7 @@ pub(super) fn hold(
     }
     let mut result = result.clone();
     let mut trouble = None;
+    let prompt_key = prompt_key(run, last.as_ref()).filter(|_| !unsent);
     if let Some(last) = last {
         trouble = last.trouble;
         result = last.followed_by(agent.spec.provider, result);
@@ -714,7 +740,7 @@ pub(super) fn hold(
             session.id.to_string(),
             now_ms,
             stops,
-            encode_left(result, trouble)?
+            encode_left(result, trouble, prompt_key)?
         ],
     )?;
     if !stopped {
@@ -743,10 +769,12 @@ fn stopped_by_someone(db: &Connection, run: RunId) -> Result<bool, ExecutionErro
 /// Takes `run`, whose turn ended with its process and no word of how, back to
 /// the head of its agent's queue, to go on once its conversation is open
 /// again. Its provider must have had its prompt, so that the conversation has
-/// the work. The agent is told that it was cut off and looks at what it had
-/// done first, so asking it again after another cut repeats nothing. `None`
-/// where the daemon doesn't decide what the agent does next, or it was cut off
-/// too often. `went_down` is whether [the computer did](went_down).
+/// the work, or had it until the computer went down with what was yet to be
+/// written out; see [`Registry::agent_run_prompt_at_risk`]. The agent is told
+/// that it was cut off and looks at what it had done first, so asking it again
+/// after another cut repeats nothing. `None` where the daemon doesn't decide
+/// what the agent does next, or it was cut off too often. `went_down` is
+/// whether [the computer did](went_down).
 pub(super) fn cut_off(
     tx: &Transaction<'_>,
     run: &Run,
@@ -771,6 +799,7 @@ pub(super) fn cut_off(
     }
     // One that had yet to go on from its last stop did nothing since.
     let counted = run.state == State::Accepted && last.as_ref().is_some_and(|last| last.counted);
+    let prompt_key = prompt_key(run, last.as_ref());
     let run = take_back_in(tx, run.clone(), true)?;
     tx.execute(
         "INSERT OR REPLACE INTO agent_run_limits(run, session, stopped_ms, stops, result, prompt, cut)
@@ -786,6 +815,7 @@ pub(super) fn cut_off(
                     ..last.map(Stopped::work).unwrap_or_default()
                 },
                 Some(trouble),
+                prompt_key,
             )?,
             crate::chat::CONTINUE_AFTER_CUT,
             if counted { CUT_COUNTED } else { CUT },
@@ -852,6 +882,7 @@ pub(super) fn went_on(tx: &Transaction<'_>, run: RunId, now_ms: u64) -> Result<(
         result: left.result,
         trouble,
         went_on_ms: Some(now_ms),
+        prompt_key: left.prompt_key,
     })?;
     tx.execute(
         "UPDATE agent_run_limits SET result = ?2 WHERE run = ?1",
@@ -1410,6 +1441,7 @@ impl Registry {
         let provider = read_agent(&tx, run.agent)?.spec.provider;
         let diagnostic = cut.result.diagnostic.clone();
         let trouble = cut.trouble;
+        let prompt_key = cut.prompt_key.clone();
         let mut result = cut.followed_by(provider, turn);
         result.diagnostic = diagnostic;
         result.bound();
@@ -1417,7 +1449,7 @@ impl Registry {
             "UPDATE agent_run_limits SET result = ?2, cut = ?3 WHERE run = ?1",
             params![
                 run.id.to_string(),
-                encode_left(result, trouble)?,
+                encode_left(result, trouble, prompt_key)?,
                 CUT_COUNTED
             ],
         )
@@ -1618,6 +1650,49 @@ impl Registry {
     /// by itself or is about to.
     pub(in crate::host) fn agent_run_cut(&self, run: RunId) -> Result<Option<CutOff>, String> {
         Ok(left(&self.db, run)?.and_then(|left| Some(left.trouble?.last)))
+    }
+
+    /// The key of the turn that `run`'s prompt began, where the computer went
+    /// down under the run, which has yet to go on. Providers don't flush what
+    /// they are asked, so the conversation can be without it since.
+    pub(in crate::host) fn agent_run_prompt_at_risk(
+        &self,
+        run: RunId,
+    ) -> Result<Option<String>, String> {
+        let Some(cut) = stopped(&self.db, run)?.filter(|stopped| {
+            stopped
+                .trouble
+                .is_some_and(|trouble| trouble.last.is_pending() && trouble.last.went_down)
+        }) else {
+            return Ok(None);
+        };
+        Ok(prompt_key(
+            &super::read_agent_run(&self.db, run)?,
+            Some(&cut),
+        ))
+    }
+
+    /// Notes that `run` is about to give its conversation its prompt again, so
+    /// that the turn it begins next is the one to look for later. Until that
+    /// begins, the last one stands for it.
+    pub(in crate::host) fn ask_agent_run_again(&mut self, run: RunId) -> Result<(), String> {
+        self.db
+            .execute(
+                "UPDATE agent_run_limits SET result = json_remove(result, '$.prompt_key')
+                 WHERE run = ?1",
+                [run.to_string()],
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Settles what is under way as the next daemon does after a power cut.
+    #[cfg(test)]
+    pub(in crate::host) fn lose_power(&mut self, now_ms: u64) -> Result<(), String> {
+        WENT_DOWN.set(true);
+        let settled = self.interrupt_unproven_agent_runs(now_ms);
+        WENT_DOWN.set(false);
+        settled
     }
 
     /// What carries `run` on past the usage limit that stopped it, or after it
