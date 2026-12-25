@@ -19057,6 +19057,11 @@ fn a_greyed_commit_says_when_untracked_files_hold_it_back() {
         "Stage changes, or open Untracked to commit every file"
     );
 
+    // Too many to list are left out with Untracked open too.
+    snapshot.status.untracked_overflow = true;
+    assert_eq!(described(&snapshot, "Commit"), "Stage changes to commit");
+    snapshot.status.untracked_overflow = false;
+
     let mut picking = merge_in_progress(None);
     picking.kind = OperationKind::CherryPick;
     picking.pending_commit = false;

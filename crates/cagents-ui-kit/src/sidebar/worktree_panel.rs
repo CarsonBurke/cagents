@@ -4645,7 +4645,10 @@ fn changes_footer<'a>(
             "Nothing is staged; commit every changed file"
         }
     } else if !source.has_commit_content() && !amending {
-        if source.operation.is_none() && source.totals.untracked_omitted {
+        if source.operation.is_none()
+            && source.totals.untracked_omitted
+            && !source.untracked_overflow
+        {
             "Stage changes, or open Untracked to commit every file"
         } else {
             "Stage changes to commit"
