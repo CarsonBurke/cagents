@@ -225,10 +225,15 @@ struct Omp {
     approval_mode: Option<&'static str>,
     sequence: u64,
     process_tag: ProcessTag,
-    /// What each message the reader queued for after the turn said, as sent,
-    /// until OMP takes it in: OMP gives no other way to tell it from a
-    /// steer when it reports the reader's message in the same run.
-    follow_ups: VecDeque<String>,
+    /// Each message the reader queued for after the turn, until OMP takes it
+    /// in: OMP may give no other way to tell it from a steer when it reports
+    /// the reader's message in the same run.
+    follow_ups: VecDeque<Handed>,
+    /// Each message the reader steered with, until OMP reads it. A Stop
+    /// leaves it queued, and OMP starts again on it by itself.
+    steers: VecDeque<Handed>,
+    /// Whether OMP has a Stop that hands back what it hasn't read.
+    restores_queue: bool,
     /// Last local request sequence from before the current conversation.
     previous_session_sequence: u64,
     /// Requests already retired on a session switch can still report a failure.
@@ -332,6 +337,25 @@ struct DirectPrompt {
 struct InteractivePrompt {
     id: String,
     acknowledged: bool,
+    /// A Stop went ahead of it, and OMP drops it while still answering that
+    /// it took it.
+    stopped: bool,
+}
+
+/// A message sent for the turn under way, which OMP holds until it reads it.
+struct Handed {
+    request: String,
+    /// Where the request came among all of them, to tell whether it went
+    /// before a Stop.
+    sequence: u64,
+    /// What it said, as sent.
+    said: String,
+    images: bool,
+    answered: bool,
+    /// Whether a Stop went before OMP answered.
+    overtaken: bool,
+    /// Whether a Stop has told the reader that OMP will still read it.
+    told: bool,
 }
 
 enum DirectStart {
@@ -826,6 +850,7 @@ impl Omp {
         self.interactive_prompts.push_back(InteractivePrompt {
             id: text(request, "id").into(),
             acknowledged: false,
+            stopped: false,
         });
     }
 
@@ -860,16 +885,7 @@ impl Omp {
         }
         let refused = interactive.is_some_and(|prompt| !prompt.acknowledged);
         if refused {
-            let message = crate::chat::failure::OMP_PROMPT_REFUSED;
-            let reason = reason[..reason.floor_char_boundary(MAX_DIAGNOSTIC_BYTES)].trim();
-            step.prompt_acknowledgement = Some(PromptAcknowledgement::Settled {
-                request: request.into(),
-                result: Err(if reason.is_empty() {
-                    message.into()
-                } else {
-                    format!("{message} {reason}")
-                }),
-            });
+            step.prompt_acknowledgement = Some(refused_prompt(request, reason));
         }
 
         // Judge the activity after releasing the refused prompt's local reservation.
@@ -918,6 +934,158 @@ impl Omp {
         } else if !busy {
             step.events.push(self.activity_status());
         }
+    }
+
+    /// Settles a message sent before the conversation changed. Its answer is
+    /// all that tells whoever wrote it what became of it.
+    fn answer_retired_prompt(&mut self, frame: &Value, step: &mut Step) {
+        let Some(accepted) = frame["success"].as_bool() else {
+            return;
+        };
+        let request = text(frame, "id");
+        if accepted {
+            self.acknowledge_interactive_prompt(request, step);
+            self.take_interactive_prompt(request);
+        } else if self
+            .take_interactive_prompt(request)
+            .is_some_and(|prompt| !prompt.acknowledged)
+        {
+            step.prompt_acknowledgement = Some(refused_prompt(request, text(frame, "error")));
+        }
+    }
+
+    /// OMP answered for a steer or a queued message. Returns whether it holds
+    /// the message for the turn.
+    fn accept_handed(&mut self, request: &str, step: &mut Step) -> bool {
+        if self
+            .interactive_prompts
+            .iter()
+            .any(|prompt| prompt.id == request && prompt.stopped)
+        {
+            self.report_prompt_failure(
+                request,
+                "The turn was stopped before Oh My Pi took it in.",
+                step,
+            );
+            return false;
+        }
+        self.acknowledge_interactive_prompt(request, step);
+        self.take_interactive_prompt(request);
+        if let Some(message) = self
+            .steers
+            .iter_mut()
+            .chain(&mut self.follow_ups)
+            .find(|message| message.request == request)
+        {
+            message.answered = true;
+        }
+        true
+    }
+
+    /// Lets go of the steers OMP read under other words, such as those of the
+    /// template a slash command names. It reads them in order, and `waiting`
+    /// are still to come.
+    fn forget_read_steers(&mut self, waiting: usize) {
+        let answered = self.steers.iter().filter(|steer| steer.answered).count();
+        let mut read = answered.saturating_sub(waiting);
+        self.steers.retain(|steer| {
+            let gone = steer.answered && read > 0;
+            read -= usize::from(gone);
+            !gone
+        });
+    }
+
+    /// OMP starts again on a steer it hadn't read when it stopped. Its abort
+    /// names no turn, so another one sent when that turn shows could stop
+    /// whatever runs by then instead; the reader is told what to expect.
+    fn tell_unread_steers(&mut self, step: &mut Step) {
+        let mut unread = 0;
+        for steer in &mut self.steers {
+            if steer.answered && !steer.told {
+                steer.told = true;
+                unread += 1;
+            }
+        }
+        let summary = match unread {
+            0 => return,
+            1 => "Oh My Pi will still read the message you sent it before it was stopped.",
+            _ => "Oh My Pi will still read the messages you sent it before it was stopped.",
+        };
+        self.sequence += 1;
+        step.events.push(Event::Item(deliveries::notice(
+            format!("notice:{}", self.sequence),
+            summary,
+            "",
+        )));
+    }
+
+    /// Shows the reader what the Stop `stop` took back from OMP's queue. OMP
+    /// keeps nothing of it, so nothing else would.
+    fn give_back_unread(&mut self, stop: &str, data: &Value, step: &mut Step) {
+        let stop = self.request_sequence(stop).unwrap_or_default();
+        let truncated = data["truncated"] == true;
+        let mut images_lost = data["imagesDropped"] == true;
+        let mut returned = Vec::new();
+        for (queue, handed) in [
+            ("steering", &mut self.steers),
+            ("followUp", &mut self.follow_ups),
+        ] {
+            for entry in data[queue].as_array().into_iter().flatten() {
+                let said = text(entry, "text");
+                if let Some(at) = handed
+                    .iter()
+                    .position(|message| message.sequence < stop && message.said == said)
+                {
+                    handed.remove(at);
+                }
+                let mut content = vec![json!({"type":"text","text":said})];
+                content.extend(entry["images"].as_array().into_iter().flatten().cloned());
+                returned.push(content);
+            }
+            // OMP doesn't list what it hadn't taken in when it read the Stop,
+            // though it drops that too, nor what its reply had no room for.
+            handed.retain(|message| {
+                if message.sequence > stop || (message.answered && !message.overtaken && !truncated)
+                {
+                    return true;
+                }
+                if message.answered {
+                    images_lost |= message.images;
+                    returned.push(vec![json!({"type":"text","text":message.said})]);
+                } else if let Some(prompt) = self
+                    .interactive_prompts
+                    .iter_mut()
+                    .find(|prompt| prompt.id == message.request)
+                {
+                    prompt.stopped = true;
+                }
+                false
+            });
+        }
+        let summary = match returned.len() {
+            0 => return,
+            1 => {
+                "Oh My Pi was stopped before it read this message. Send it again if you still want it read."
+            }
+            _ => {
+                "Oh My Pi was stopped before it read these messages. Send them again if you still want them read."
+            }
+        };
+        for content in returned {
+            let key = format!("returned:{}", uuid::Uuid::new_v4());
+            let items = self.message_items(&json!({"role":"user","content":content}), &key);
+            step.events.extend(items.into_iter().map(Event::Item));
+        }
+        self.sequence += 1;
+        step.events.push(Event::Item(deliveries::notice(
+            format!("notice:{}", self.sequence),
+            summary,
+            if images_lost {
+                "Its images didn't come back. Attach them again."
+            } else {
+                ""
+            },
+        )));
     }
 
     fn retire_parent_turn(&mut self) -> bool {
@@ -1224,11 +1392,16 @@ impl Omp {
         step.writes.push(self.request("get_state"));
     }
 
+    fn request_sequence(&self, id: &str) -> Option<u64> {
+        id.strip_prefix("cagents-")?
+            .strip_prefix(self.process_tag.0.as_str())?
+            .strip_prefix('-')?
+            .parse()
+            .ok()
+    }
+
     fn previous_session_request(&self, id: &str) -> bool {
-        id.strip_prefix("cagents-")
-            .and_then(|id| id.strip_prefix(self.process_tag.0.as_str()))
-            .and_then(|id| id.strip_prefix('-'))
-            .and_then(|sequence| sequence.parse::<u64>().ok())
+        self.request_sequence(id)
             .is_some_and(|sequence| sequence <= self.previous_session_sequence)
     }
 

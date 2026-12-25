@@ -16,6 +16,21 @@ pub(super) fn has_diagnostic(reason: &str) -> bool {
         .is_empty()
 }
 
+/// The answer to whoever wrote a message OMP didn't take, which gives them
+/// the message back.
+pub(super) fn refused_prompt(request: &str, reason: &str) -> PromptAcknowledgement {
+    let message = crate::chat::failure::OMP_PROMPT_REFUSED;
+    let reason = reason[..reason.floor_char_boundary(MAX_DIAGNOSTIC_BYTES)].trim();
+    PromptAcknowledgement::Settled {
+        request: request.into(),
+        result: Err(if reason.is_empty() {
+            message.into()
+        } else {
+            format!("{message} {reason}")
+        }),
+    }
+}
+
 pub(super) fn prompt_failure_notice(reason: &str, refused: bool) -> Item {
     const REASON_PREVIEW_BYTES: usize = 160;
     let heading = if refused {

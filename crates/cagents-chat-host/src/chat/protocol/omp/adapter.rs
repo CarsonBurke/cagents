@@ -265,7 +265,7 @@ impl Adapter for Omp {
                 if mode == PromptMode::Send {
                     let id = text(&request, "id").to_owned();
                     self.direct_prompt = Some(DirectPrompt {
-                        id: id.clone(),
+                        id,
                         session: self.session_id.clone(),
                         start: DirectStart::Submitted,
                         abort_request: None,
@@ -273,21 +273,35 @@ impl Adapter for Omp {
                     });
                     self.activity.set_reserved(true);
                     step.events.push(self.activity_status());
-                    self.track_interactive_prompt(&request);
-                    step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(id));
-                }
-                if mode == PromptMode::Queue {
-                    // Bounded by what a reader queues; the oldest goes first
+                } else {
+                    let handed = if mode == PromptMode::Queue { &mut self.follow_ups } else { &mut self.steers };
+                    // Bounded by what a reader sends; the oldest goes first
                     // should OMP never report one.
-                    if self.follow_ups.len() == MAX_FOLLOW_UPS {
-                        self.follow_ups.pop_front();
+                    if handed.len() == MAX_FOLLOW_UPS {
+                        handed.pop_front();
                     }
-                    self.follow_ups.push_back(request["message"].as_str().unwrap_or_default().to_owned());
+                    handed.push_back(Handed {
+                        request: text(&request, "id").into(),
+                        sequence: self.sequence,
+                        said: text(&request, "message").into(),
+                        images: request["images"].is_array(),
+                        answered: false,
+                        overtaken: false,
+                        told: false,
+                    });
                 }
+                self.track_interactive_prompt(&request);
+                step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(text(&request, "id").into()));
                 step.writes.push(request);
             }
             Command::Interrupt => {
-                let request = self.request("abort");
+                let takes_back = self.restores_queue && !self.steers.is_empty();
+                let request = self.request(if takes_back { "abort_and_restore_queue" } else { "abort" });
+                if takes_back {
+                    for message in self.steers.iter_mut().chain(&mut self.follow_ups) {
+                        message.overtaken |= !message.answered;
+                    }
+                }
                 self.stop_requested = self.activity.turn_started();
                 if !self.activity.turn_is_busy()
                     && let Some(prompt) = self.direct_prompt.as_mut().filter(|prompt| {
@@ -415,6 +429,9 @@ impl Adapter for Omp {
                 // Replies may arrive after a local extension has switched sessions.
                 // Only the current state request and current page may mutate the view.
                 let command = text(&frame, "command");
+                // It stops the turn as an abort does, and is answered alike.
+                let restored = command == "abort_and_restore_queue";
+                let command = if restored { "abort" } else { command };
                 if command == "prompt" {
                     let id = text(&frame, "id");
                     if self.unresolved_legacy_slash.as_deref() == Some(id) {
@@ -441,11 +458,18 @@ impl Adapter for Omp {
                     let exact_result = self.execution.as_ref().is_some_and(|execution| {
                         execution.request == id && execution.observed_result().is_some()
                     });
-                    if self.previous_session_request(id) || exact_result {
+                    if exact_result {
                         // A reordered response cannot replace exact terminal
-                        // proof or report failure in a different conversation.
+                        // proof.
                         return Ok(step);
                     }
+                }
+                if matches!(command, "prompt" | "steer" | "follow_up")
+                    && self.previous_session_request(text(&frame, "id"))
+                {
+                    // Nor can it report failure in a different conversation.
+                    self.answer_retired_prompt(&frame, &mut step);
+                    return Ok(step);
                 }
                 let state_request = if command == "get_state" {
                     let Some(request) = self
@@ -522,6 +546,30 @@ impl Adapter for Omp {
                         parent_abort,
                         &mut step,
                     );
+                    if success == Some(true) {
+                        if restored {
+                            self.give_back_unread(text(&frame, "id"), &frame["data"], &mut step);
+                        } else {
+                            self.tell_unread_steers(&mut step);
+                        }
+                    }
+                }
+                if matches!(command, "steer" | "follow_up") {
+                    let request = text(&frame, "id");
+                    match success {
+                        Some(true) => {
+                            if !self.accept_handed(request, &mut step) {
+                                return Ok(step);
+                            }
+                        }
+                        Some(false) => {
+                            self.steers.retain(|steer| steer.request != request);
+                            self.follow_ups.retain(|queued| queued.request != request);
+                            self.report_prompt_failure(request, text(&frame, "error"), &mut step);
+                            return Ok(step);
+                        }
+                        None => return Ok(step),
+                    }
                 }
                 if command == "prompt" {
                     let request = text(&frame, "id");
@@ -656,7 +704,9 @@ impl Adapter for Omp {
                         self.parent_abort = Some(ParentAbort::AwaitingIdle { run });
                         step.writes.push(self.request("get_state"));
                     }
-                    "follow_up" => {
+                    // Whether OMP still holds it, or a hook of its own dealt
+                    // with it.
+                    "steer" | "follow_up" => {
                         step.writes.push(self.request("get_state"));
                     }
                     "get_state" => {
@@ -690,7 +740,9 @@ impl Adapter for Omp {
                             self.previous_session_sequence = self.sequence;
                             requested_at = self.activity.switch_conversation(request.activity);
                             self.direct_prompt = None;
-                            self.interactive_prompts.clear();
+                            // OMP still answers those it hasn't.
+                            self.interactive_prompts
+                                .retain(|prompt| !prompt.acknowledged);
                             self.parent_abort = None;
                             self.reader_aborts.clear();
                             self.reader_abort_accepted = false;
@@ -714,12 +766,27 @@ impl Adapter for Omp {
                             self.plan.clear();
                             self.usage = chat::Usage::default();
                             self.follow_ups.clear();
+                            self.steers.clear();
                             step.events.push(Event::Reset {
                                 reason: "OMP changed the current conversation.".into(),
                             });
                             step.events.push(Event::Ready(false));
                         }
                         self.session_id = Some(id.into());
+                        // Every release that counts these has the Stop that
+                        // gives the queue back; no release says so itself.
+                        self.restores_queue = data["queuedMessages"]["liveSteered"].is_u64();
+                        let waiting = data["queuedMessages"]["steering"]
+                            .as_array()
+                            .map(Vec::len)
+                            .or_else(|| {
+                                data["queuedMessageCount"]
+                                    .as_u64()
+                                    .and_then(|count| usize::try_from(count).ok())
+                            });
+                        if let Some(waiting) = waiting {
+                            self.forget_read_steers(waiting);
+                        }
                         let streaming = data["isStreaming"].as_bool();
                         let compacting = data["isCompacting"].as_bool();
                         let idle = streaming == Some(false) && compacting == Some(false);
@@ -1100,7 +1167,13 @@ impl Adapter for Omp {
                 // A queued message OMP takes in begins an exchange of its own.
                 if text(message, "role") == "user" {
                     let said = content_text(&message["content"]);
-                    if let Some(at) = self.follow_ups.iter().position(|queued| *queued == said) {
+                    let steered = message["steering"] == true;
+                    if !steered
+                        && let Some(at) = self
+                            .follow_ups
+                            .iter()
+                            .position(|queued| queued.said == said)
+                    {
                         // OMP takes its follow-ups in the order they were
                         // queued, so none queued before this one is still
                         // to come: a stop or a new conversation dropped it.
@@ -1110,6 +1183,11 @@ impl Adapter for Omp {
                         }
                         step.follow_ups
                             .extend(items.iter().map(|item| item.id.clone()));
+                    } else if kind == "message_start"
+                        && let Some(at) = self.steers.iter().position(|steer| steer.said == said)
+                    {
+                        // Read in the order they were sent, too.
+                        self.steers.drain(..=at);
                     }
                 }
                 step.events.extend(items.into_iter().map(Event::Item));

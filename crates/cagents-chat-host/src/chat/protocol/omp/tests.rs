@@ -7742,7 +7742,13 @@ fn omp_stops_the_turn_for_a_follow_up_unless_the_person_queued_a_message() {
     };
     assert!(adapter.interrupt_interactive_turn().is_err());
     adapter.receive(json!({"type":"agent_start"})).unwrap();
-    adapter.follow_ups.push_back("then this".into());
+    adapter
+        .command(Command::Prompt {
+            text: "then this".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Queue,
+        })
+        .unwrap();
     assert_eq!(
         adapter.interrupt_interactive_turn().unwrap_err(),
         crate::chat::protocol::PERSON_QUEUED
@@ -7799,4 +7805,294 @@ fn omp_forgets_a_follow_up_queued_before_one_it_took_in() {
         [("begin", false), ("taken", false), ("dropped", true)]
             .map(|(text, steered)| (text.to_owned(), steered))
     );
+}
+
+fn working_adapter() -> Omp {
+    let mut adapter = Omp {
+        ready: true,
+        started: true,
+        session_id: Some("session".into()),
+        ..Omp::default()
+    };
+    adapter.receive(json!({"type":"agent_start"})).unwrap();
+    adapter
+}
+
+fn hand(adapter: &mut Omp, text: &str, mode: PromptMode) -> (Value, Step) {
+    let step = adapter
+        .command(Command::Prompt {
+            text: text.into(),
+            attachments: Vec::new(),
+            mode,
+        })
+        .unwrap();
+    (step.writes[0].clone(), step)
+}
+
+/// Oh My Pi's answer to `request`: that it took it, or why it didn't.
+fn answer(request: &Value, refusal: Option<&str>) -> Value {
+    json!({"type":"response","id":request["id"],"command":request["type"],
+        "success":refusal.is_none(),"error":refusal})
+}
+
+/// Tells the adapter what waits in Oh My Pi's queue, as `data` says it.
+fn observe_queue(adapter: &mut Omp, data: Value) {
+    let request = adapter.request("get_state");
+    let mut reply = state_reply(&request, "session");
+    reply["data"]["isStreaming"] = true.into();
+    for (key, value) in data.as_object().unwrap() {
+        reply["data"][key] = value.clone();
+    }
+    adapter.receive(reply).unwrap();
+}
+
+/// The person's messages and the notices a step shows, in order.
+fn shown(step: &Step) -> Vec<(Role, String)> {
+    step.events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Item(Item {
+                role,
+                content:
+                    ItemContent::Text { text, .. } | ItemContent::Delivery { summary: text, .. },
+                ..
+            }) => Some((*role, text.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn settled(step: &Step, request: &Value) -> Option<Result<(), String>> {
+    match &step.prompt_acknowledgement {
+        Some(PromptAcknowledgement::Settled {
+            request: id,
+            result,
+        }) => {
+            assert_eq!(request["id"], id.as_str());
+            Some(result.clone())
+        }
+        Some(PromptAcknowledgement::Pending(_)) => panic!("an answer can't be pending"),
+        None => None,
+    }
+}
+
+const STILL_READS: &str = "Oh My Pi will still read the message you sent it before it was stopped.";
+const NOT_READ: &str =
+    "Oh My Pi was stopped before it read this message. Send it again if you still want it read.";
+
+#[test]
+fn a_steer_or_queued_message_waits_for_oh_my_pi_to_take_it() {
+    for mode in [PromptMode::Steer, PromptMode::Queue] {
+        let mut adapter = working_adapter();
+        let (request, sent) = hand(&mut adapter, "And the docs", mode);
+        assert!(
+            matches!(&sent.prompt_acknowledgement, Some(PromptAcknowledgement::Pending(id))
+                if request["id"] == id.as_str()),
+            "{mode:?}"
+        );
+        let taken = adapter.receive(answer(&request, None)).unwrap();
+        assert_eq!(settled(&taken, &request), Some(Ok(())), "{mode:?}");
+        assert_eq!(taken.writes[0]["type"], "get_state", "{mode:?}");
+    }
+}
+
+#[test]
+fn a_refused_steer_or_queued_message_goes_back_and_leaves_the_others_waiting() {
+    let reason = "Extension command \"/x\" cannot be queued.";
+    for mode in [PromptMode::Steer, PromptMode::Queue] {
+        let mut adapter = working_adapter();
+        // The same words twice: only the refused one stops waiting.
+        let (kept, _) = hand(&mut adapter, "/x", mode);
+        let (refused, _) = hand(&mut adapter, "/x", mode);
+        let step = adapter.receive(answer(&refused, Some(reason))).unwrap();
+        assert_eq!(
+            settled(&step, &refused),
+            Some(Err(format!(
+                "{} {reason}",
+                crate::chat::failure::OMP_PROMPT_REFUSED
+            ))),
+            "{mode:?}"
+        );
+        assert!(adapter.activity.turn_started(), "{mode:?}");
+        let waiting = if mode == PromptMode::Queue {
+            &adapter.follow_ups
+        } else {
+            &adapter.steers
+        };
+        assert_eq!(waiting.len(), 1, "{mode:?}");
+        assert_eq!(kept["id"], waiting[0].request.as_str(), "{mode:?}");
+        adapter.receive(answer(&kept, Some(reason))).unwrap();
+        // Nothing the person queued is left for a stop to reach.
+        assert!(adapter.interrupt_interactive_turn().is_ok(), "{mode:?}");
+    }
+}
+
+#[test]
+fn a_message_is_still_answered_for_after_the_conversation_changes() {
+    for (mode, refusal) in [
+        (PromptMode::Steer, None),
+        (PromptMode::Steer, Some("Not now.")),
+        (PromptMode::Queue, Some("Not now.")),
+        (PromptMode::Send, None),
+        (PromptMode::Send, Some("Not now.")),
+    ] {
+        let mut adapter = working_adapter();
+        if mode == PromptMode::Send {
+            adapter.receive(json!({"type":"agent_end"})).unwrap();
+        }
+        let (request, _) = hand(&mut adapter, "And the docs", mode);
+        let state = adapter.request("get_state");
+        adapter.receive(state_reply(&state, "another")).unwrap();
+        assert!(adapter.steers.is_empty() && adapter.follow_ups.is_empty());
+
+        let step = adapter.receive(answer(&request, refusal)).unwrap();
+        let result = settled(&step, &request).expect("the message has its answer");
+        assert_eq!(result.is_err(), refusal.is_some(), "{mode:?}");
+        assert!(step.events.is_empty(), "{mode:?}");
+        assert!(adapter.interactive_prompts.is_empty(), "{mode:?}");
+    }
+}
+
+/// Oh My Pi 18.2.9 starts again by itself on a steer it hadn't read. Nothing
+/// is sent to stop that turn, and the person hears of it once.
+#[test]
+fn a_stop_says_that_an_unread_steer_will_still_be_read() {
+    type Stop = fn(&mut Omp) -> Result<Step, String>;
+    let stops: [Stop; 3] = [
+        |adapter| adapter.interrupt_by_reader(),
+        |adapter| adapter.interrupt_for_daemon(),
+        |adapter| adapter.interrupt_interactive_turn(),
+    ];
+    for stop in stops {
+        let mut adapter = working_adapter();
+        let (steer, _) = hand(&mut adapter, "Check the docs", PromptMode::Steer);
+        adapter.receive(answer(&steer, None)).unwrap();
+        observe_queue(&mut adapter, json!({"queuedMessageCount":1}));
+
+        let first = stop(&mut adapter).unwrap();
+        assert_eq!(first.writes[0]["type"], "abort");
+        let again = stop(&mut adapter).unwrap();
+        assert_eq!(again.writes[0]["type"], "abort");
+        adapter.receive(json!({"type":"agent_end"})).unwrap();
+        let stopped = adapter.receive(abort_reply(&first.writes[0])).unwrap();
+        assert_eq!(shown(&stopped), [(Role::System, STILL_READS.to_owned())]);
+        let repeated = adapter.receive(abort_reply(&again.writes[0])).unwrap();
+        assert!(shown(&repeated).is_empty());
+
+        let mut resumed = adapter.receive(json!({"type":"agent_start"})).unwrap();
+        let read = adapter
+            .receive(json!({"type":"message_start","message":{"role":"user",
+                "timestamp":5,"steering":true,"content":"Check the docs"}}))
+            .unwrap();
+        assert_eq!(shown(&read), [(Role::User, "Check the docs".to_owned())]);
+        resumed.writes.extend(read.writes);
+        assert!(resumed.writes.iter().all(|write| write["type"] != "abort"));
+
+        let stopped = stop(&mut adapter).unwrap();
+        let stopped = adapter.receive(abort_reply(&stopped.writes[0])).unwrap();
+        assert!(shown(&stopped).is_empty(), "it has read it by now");
+    }
+}
+
+#[test]
+fn a_stop_says_nothing_of_a_steer_that_was_read_or_refused() {
+    // Read as it was sent, read as the words of a template, and refused.
+    for case in ["as sent", "as a template", "refused"] {
+        let mut adapter = working_adapter();
+        let (steer, _) = hand(&mut adapter, "/review", PromptMode::Steer);
+        let refusal = (case == "refused").then_some("Not now.");
+        adapter.receive(answer(&steer, refusal)).unwrap();
+        match case {
+            "as sent" => {
+                adapter
+                    .receive(json!({"type":"message_start","message":{"role":"user",
+                        "timestamp":5,"steering":true,"content":"/review"}}))
+                    .unwrap();
+            }
+            "as a template" => observe_queue(&mut adapter, json!({"queuedMessageCount":0})),
+            _ => {}
+        }
+        let stop = adapter.interrupt_by_reader().unwrap();
+        let stopped = adapter.receive(abort_reply(&stop.writes[0])).unwrap();
+        assert!(shown(&stopped).is_empty(), "{case}");
+    }
+}
+
+#[test]
+fn a_stop_gives_back_what_oh_my_pi_had_not_read_where_it_can() {
+    let mut adapter = working_adapter();
+    observe_queue(
+        &mut adapter,
+        json!({"queuedMessages":{"steering":[],"followUp":[],"liveSteered":0}}),
+    );
+    // With no steer waiting, a stop leaves the queue where it is.
+    let plain = adapter.interrupt_by_reader().unwrap();
+    assert_eq!(plain.writes[0]["type"], "abort");
+
+    let (steer, _) = hand(&mut adapter, "Check the docs", PromptMode::Steer);
+    let (queued, _) = hand(&mut adapter, "Then the tests", PromptMode::Queue);
+    for request in [&steer, &queued] {
+        adapter.receive(answer(request, None)).unwrap();
+    }
+    let stop = adapter.interrupt_by_reader().unwrap();
+    assert_eq!(stop.writes.len(), 1);
+    assert_eq!(stop.writes[0]["type"], "abort_and_restore_queue");
+    adapter.receive(json!({"type":"agent_end"})).unwrap();
+    let mut reply = answer(&stop.writes[0], None);
+    reply["data"] = json!({"steering":[{"text":"Check the docs"}],
+        "followUp":[{"text":"Then the tests"}]});
+    let stopped = adapter.receive(reply).unwrap();
+    assert!(stopped.events.contains(&Event::ReaderStopAccepted));
+    assert_eq!(
+        shown(&stopped),
+        [
+            (Role::User, "Check the docs".to_owned()),
+            (Role::User, "Then the tests".to_owned()),
+            (
+                Role::System,
+                "Oh My Pi was stopped before it read these messages. Send them again if you still want them read."
+                    .to_owned()
+            ),
+        ]
+    );
+    // It is the person's to send again.
+    assert!(stopped.writes.is_empty());
+    assert!(adapter.steers.is_empty() && adapter.follow_ups.is_empty());
+}
+
+/// Oh My Pi drops a steer it hadn't taken in when it read the Stop, doesn't
+/// list it, and answers that it took it.
+#[test]
+fn a_steer_the_stop_overtook_comes_back_whichever_answer_is_first() {
+    for steer_first in [true, false] {
+        let mut adapter = working_adapter();
+        adapter.restores_queue = true;
+        let (steer, _) = hand(&mut adapter, "Check the docs", PromptMode::Steer);
+        let stop = adapter.interrupt_by_reader().unwrap();
+        // One sent after the stop is no part of it.
+        let (later, _) = hand(&mut adapter, "Something else", PromptMode::Steer);
+        let mut reply = answer(&stop.writes[0], None);
+        reply["data"] = json!({"steering":[],"followUp":[]});
+        if steer_first {
+            let taken = adapter.receive(answer(&steer, None)).unwrap();
+            assert_eq!(settled(&taken, &steer), Some(Ok(())));
+            let stopped = adapter.receive(reply).unwrap();
+            assert_eq!(
+                shown(&stopped),
+                [
+                    (Role::User, "Check the docs".to_owned()),
+                    (Role::System, NOT_READ.to_owned()),
+                ]
+            );
+        } else {
+            let stopped = adapter.receive(reply).unwrap();
+            assert!(shown(&stopped).is_empty());
+            let dropped = adapter.receive(answer(&steer, None)).unwrap();
+            assert!(matches!(settled(&dropped, &steer), Some(Err(error))
+                if error.starts_with(crate::chat::failure::OMP_PROMPT_REFUSED)));
+        }
+        let taken = adapter.receive(answer(&later, None)).unwrap();
+        assert_eq!(settled(&taken, &later), Some(Ok(())));
+        assert_eq!(adapter.steers.len(), 1);
+    }
 }
