@@ -8281,6 +8281,7 @@ fn device_file_toolbar_keeps_one_tooltip_wrapper_and_explains_disabled_actions()
     let view = app.device_file_viewer();
     let mut tree = iced::advanced::widget::Tree::new(view.as_widget());
     let enabled_nodes = tree_nodes(&tree);
+    drop(view);
 
     // Dirty and busy: all three toolbar buttons disable with "Waiting for the
     // device" while keeping the same widget tree shape (no nested disabled
@@ -8307,6 +8308,7 @@ fn device_file_toolbar_keeps_one_tooltip_wrapper_and_explains_disabled_actions()
         assert!(node.is_disabled(), "{label} should be disabled while busy");
         assert_eq!(node.description(), Some("Waiting for the device"));
     }
+    drop(busy_view);
 
     // Clean and idle: Save and Discard explain "No unsaved changes"; PopOut is
     // enabled again.
