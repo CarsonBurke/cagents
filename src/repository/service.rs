@@ -14,6 +14,46 @@ pub(super) enum PushEvidence {
     Unclear,
 }
 
+/// The configuration that decides where a repository's branches publish.
+#[derive(Default)]
+struct PublishingConfig {
+    remotes: Vec<RemoteRecord>,
+    values: BTreeMap<String, String>,
+}
+
+impl PublishingConfig {
+    fn remote(&self, branch: &ValidatedBranchName) -> Option<&RemoteRecord> {
+        let branch = branch.as_str();
+        let selected = self
+            .values
+            .get(&format!("branch.{branch}.pushremote"))
+            .or_else(|| self.values.get("remote.pushdefault"))
+            .or_else(|| self.values.get(&format!("branch.{branch}.remote")));
+        let named = |name: &str| self.remotes.iter().find(|remote| remote.name == name);
+        match selected {
+            Some(name) => named(name),
+            None => named("origin").or_else(|| match self.remotes.as_slice() {
+                [only] => Some(only),
+                _ => None,
+            }),
+        }
+    }
+
+    /// Whether an `includeIf` can give another checkout other values. Git
+    /// lists one whether or not its condition holds here.
+    fn is_conditional(&self) -> bool {
+        self.values.keys().any(|key| key.starts_with("includeif."))
+    }
+}
+
+/// The common Git directory `worktree` takes its configuration from, or `None`
+/// when it may have some of its own in a `config.worktree`.
+fn shared_configuration(worktree: &Path) -> Option<PathBuf> {
+    let directories = crate::project_location::git_directories(worktree)?;
+    let own = directories.private.join("config.worktree");
+    matches!(fs::exists(own), Ok(false)).then_some(directories.common)
+}
+
 impl RepositoryService<SystemProcessExecutor> {
     /// Git on this machine. Status reads go through this process's private
     /// index copies once [`PrivateIndexes::enable`] has been called.
@@ -2927,36 +2967,68 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         branch: &ValidatedBranchName,
         cancellation: &CancellationToken,
     ) -> Result<Option<RemoteRecord>, RepositoryError> {
+        let config = self.publishing_config(worktree, cancellation)?;
+        Ok(config.remote(branch).cloned())
+    }
+
+    /// What [`Self::branch_remote`] answers for each checkout and its branch,
+    /// in their order, with `None` for one it can't read. Checkouts of one
+    /// repository share a read of its configuration, unless theirs may differ.
+    pub fn branch_remotes<'a>(
+        &self,
+        checkouts: impl IntoIterator<Item = (&'a Path, &'a str)>,
+        cancellation: &CancellationToken,
+    ) -> Vec<Option<RemoteRecord>> {
+        let mut shared = HashMap::new();
+        checkouts
+            .into_iter()
+            .map(|(worktree, branch)| {
+                let branch = ValidatedBranchName::parse(branch).ok()?;
+                if let Some(common) = shared_configuration(worktree)
+                    && let Some(config) = shared.entry(common).or_insert_with(|| {
+                        self.publishing_config(worktree, cancellation)
+                            .ok()
+                            .filter(|config| !config.is_conditional())
+                    })
+                {
+                    return config.remote(&branch).cloned();
+                }
+                self.branch_remote(worktree, &branch, cancellation)
+                    .ok()
+                    .flatten()
+            })
+            .collect()
+    }
+
+    fn publishing_config(
+        &self,
+        worktree: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<PublishingConfig, RepositoryError> {
         let command = self.git_read(
             worktree,
-            ["config", "-z", "--get-regexp", r"^(remote|branch)\."],
+            [
+                "config",
+                "-z",
+                "--get-regexp",
+                r"^(remote|branch|includeif)\.",
+            ],
         );
         let output = self.run(&command, cancellation)?;
         if !output.success {
             return if output.exit_code == Some(1) {
-                Ok(None)
+                Ok(PublishingConfig::default())
             } else {
                 Err(git_failure(&command, output).into())
             };
         }
-        let config = String::from_utf8_lossy(&output.stdout).into_owned();
-        let remotes = invalid_output(parse_remote_config(&output.stdout), output)?;
-        let values: BTreeMap<_, _> = config
+        let values = String::from_utf8_lossy(&output.stdout)
             .split('\0')
             .filter_map(|entry| entry.split_once('\n'))
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
             .collect();
-        let selected = values
-            .get(format!("branch.{}.pushremote", branch.as_str()).as_str())
-            .or_else(|| values.get("remote.pushdefault"))
-            .or_else(|| values.get(format!("branch.{}.remote", branch.as_str()).as_str()));
-        Ok(match selected {
-            Some(name) => remotes.into_iter().find(|remote| remote.name == *name),
-            None => remotes
-                .iter()
-                .find(|remote| remote.name == "origin")
-                .cloned()
-                .or_else(|| (remotes.len() == 1).then(|| remotes[0].clone())),
-        })
+        let remotes = invalid_output(parse_remote_config(&output.stdout), output)?;
+        Ok(PublishingConfig { remotes, values })
     }
 
     pub(super) fn branch_config(
