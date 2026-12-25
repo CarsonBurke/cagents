@@ -2021,13 +2021,17 @@ fn worktree_setup_section<'a>(
             } else {
                 design::caption("Copies files automatically after creation.").into()
             };
+            let show_trust = !skip && plan.requires_trust() && !trusted;
+            let trust_id = widget::Id::new("dialog.worktree.setup.trust");
+            let skip_id = widget::Id::new("dialog.worktree.setup.skip");
             let mut action_row: Vec<Element<'a, Message>> =
                 vec![widget::container(status_note).width(Length::Fill).into()];
-            if !skip && plan.requires_trust() && !trusted {
+            if show_trust {
                 action_row.push(
                     crate::ui_controls::button::secondary("Trust commands")
                         .instead("Trusting…", *trusting)
-                        .id(widget::Id::new("dialog.worktree.setup.trust"))
+                        .id(trust_id.clone())
+                        .focus_stop(*trusting)
                         .on_press_maybe(
                             (editable && !*trusting).then_some(Message::TrustWorktreeSetup),
                         )
@@ -2037,7 +2041,7 @@ fn worktree_setup_section<'a>(
             action_row.push(
                 crate::ui_controls::button::quiet("Skip setup")
                     .instead("Run setup", *skip)
-                    .id(widget::Id::new("dialog.worktree.setup.skip"))
+                    .id(skip_id.clone())
                     .on_press_maybe(
                         (editable && !*trusting).then_some(Message::ToggleWorktreeSetupSkip),
                     )
@@ -2049,7 +2053,7 @@ fn worktree_setup_section<'a>(
                     .align_y(Alignment::Center)
                     .into(),
             );
-            Some(
+            Some(crate::interaction::focus_fallbacks(
                 widget::container(widget::column::with_children(items).spacing(space::XS))
                     .padding(space::S)
                     .width(Length::Fill)
@@ -2058,9 +2062,9 @@ fn worktree_setup_section<'a>(
                         [design::RADIUS_S; 4],
                         true,
                     ))
-                    .id(widget::Id::new("dialog.worktree.setup"))
-                    .into(),
-            )
+                    .id(widget::Id::new("dialog.worktree.setup")),
+                vec![(show_trust.then_some(trust_id), skip_id)],
+            ))
         }
     }
 }
@@ -4903,5 +4907,94 @@ mod tests {
         );
         assert!(!dialog(&app).told_existing());
         assert!(!dialog(&app).base_unused());
+    }
+
+    #[test]
+    fn trusting_setup_commands_keeps_keyboard_focus_through_in_flight_and_completion() {
+        use cosmic::iced::advanced::{
+            Layout, layout,
+            widget::{Operation as _, Tree, operation, operation::focusable},
+        };
+
+        fn focused_id(
+            element: &mut Element<'_, Message>,
+            tree: &mut Tree,
+            node: &layout::Node,
+            renderer: &cosmic::Renderer,
+        ) -> Option<widget::Id> {
+            let mut op = focusable::find_focused();
+            element.as_widget_mut().operate(
+                tree,
+                Layout::new(node),
+                renderer,
+                &mut operation::black_box(&mut op),
+            );
+            match op.finish() {
+                operation::Outcome::Some(id) => Some(id),
+                _ => None,
+            }
+        }
+
+        let renderer = crate::app::tests::headless_renderer();
+        let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(500.0, 240.0));
+        let trust_id = widget::Id::new("dialog.worktree.setup.trust");
+        let skip_id = widget::Id::new("dialog.worktree.setup.skip");
+        let plan = setup().plan;
+
+        // 1. Focus "Trust commands" (with a prior trust error displayed).
+        let before = WorktreeSetupView::Ready {
+            primary: "/repo".into(),
+            plan: plan.clone(),
+            trusted: false,
+            skip: false,
+            trusting: false,
+            trust_error: Some("Could not save trust".into()),
+        };
+        let mut el = worktree_setup_section(&before, true).expect("ready setup section");
+        let mut tree = Tree::new(el.as_widget());
+        let node = el.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let mut focus_trust = focusable::focus::<()>(trust_id.clone());
+        el.as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut focus_trust);
+        assert_eq!(
+            focused_id(&mut el, &mut tree, &node, &renderer),
+            Some(trust_id.clone())
+        );
+
+        // 2. While TrustWorktreeSetup is in flight ("Trusting…", error cleared),
+        //    focus remains parked on the button instead of dropping.
+        let in_flight = WorktreeSetupView::Ready {
+            primary: "/repo".into(),
+            plan: plan.clone(),
+            trusted: false,
+            skip: false,
+            trusting: true,
+            trust_error: None,
+        };
+        let mut el = worktree_setup_section(&in_flight, true).expect("in-flight setup section");
+        tree.diff_isolated(el.as_widget_mut());
+        let node = el.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        assert_eq!(
+            focused_id(&mut el, &mut tree, &node, &renderer),
+            Some(trust_id)
+        );
+
+        // 3. Once trusted, "Trust commands" disappears and focus transfers to
+        //    "Skip setup".
+        let after = WorktreeSetupView::Ready {
+            primary: "/repo".into(),
+            plan,
+            trusted: true,
+            skip: false,
+            trusting: false,
+            trust_error: None,
+        };
+        let mut el = worktree_setup_section(&after, true).expect("trusted setup section");
+        tree.diff_isolated(el.as_widget_mut());
+        let node = el.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        assert_eq!(
+            focused_id(&mut el, &mut tree, &node, &renderer),
+            Some(skip_id)
+        );
     }
 }
