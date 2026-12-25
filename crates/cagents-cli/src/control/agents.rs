@@ -565,6 +565,11 @@ fn taken_over_note(agents: &[String]) -> Option<String> {
     ))
 }
 
+/// How long an interrupt that was taken may wait for its turn to end, which
+/// is when what the agent left running is known, and how often it looks.
+const INTERRUPTED_TIMEOUT: Duration = Duration::from_secs(2);
+const INTERRUPTED_INTERVAL: Duration = Duration::from_millis(200);
+
 /// Said of a prompt to an agent whose last run was interrupted.
 const WENT_ON: &str = "Its last run was cut off, and some of that work may already be done. This prompt goes on from there.";
 
@@ -1714,11 +1719,57 @@ impl Session {
         self.listed()
             .into_iter()
             .filter(|member| {
-                member
-                    .session
-                    .delegation
-                    .as_ref()
-                    .is_some_and(|delegation| agents.contains(&delegation.agent))
+                let id = member.session.delegation.as_ref().map_or_else(
+                    || AgentId::from_uuid(member.session.id.as_uuid()),
+                    |delegation| delegation.agent,
+                );
+                agents.contains(&id)
+            })
+            .collect()
+    }
+
+    /// [`Self::members`] over the connection there is, each read answered by
+    /// `deadline`. A read that fails ends that connection, and without one
+    /// this reads nothing rather than start a service for it.
+    fn members_before(&mut self, agents: &[AgentId], deadline: Option<Instant>) -> Vec<Member> {
+        let authority = self.context.authority.clone();
+        let Some(client) = self.connection.as_mut() else {
+            return Vec::new();
+        };
+        let listed =
+            client.agent_before(authority.clone(), Operation::Sessions(Scope::All), deadline);
+        let mut listing = match listed {
+            Ok(Reply::Sessions(listing)) => listing,
+            Ok(_) => return Vec::new(),
+            Err(error) => {
+                tracing::debug!(%error, "cannot read what each agent is doing");
+                // Its reply may still come, and is no answer to what is asked next.
+                self.connection = None;
+                return Vec::new();
+            }
+        };
+        match client.agent_standings_before(authority, deadline) {
+            Ok(standings) => super::sessions::tell_standings(
+                &mut listing.caller,
+                &mut listing.sessions,
+                &standings,
+            ),
+            Err(error) => {
+                tracing::debug!(%error, "cannot read what each agent is doing");
+                // Its reply may still come, and is no answer to what is asked next.
+                self.connection = None;
+            }
+        }
+        listing
+            .caller
+            .into_iter()
+            .chain(listing.sessions)
+            .filter(|member| {
+                let id = member.session.delegation.as_ref().map_or_else(
+                    || AgentId::from_uuid(member.session.id.as_uuid()),
+                    |delegation| delegation.agent,
+                );
+                agents.contains(&id)
             })
             .collect()
     }
@@ -2511,6 +2562,17 @@ pub(super) fn execute_with_context(
                 data["withdrawn"] = json!(interrupted.withdrawn);
                 data["next"] = json!(interrupted.next);
             }
+            let member = once_interrupted(
+                |deadline| session.members_before(&[agent], Some(deadline)).pop(),
+                INTERRUPTED_INTERVAL,
+                INTERRUPTED_TIMEOUT,
+            );
+            tell_left_running(
+                &mut human,
+                &mut data,
+                member.as_ref(),
+                super::sessions::now_ms(),
+            );
             Ok(CommandOutput {
                 command: "agent.interrupt",
                 data,
@@ -2941,6 +3003,66 @@ fn interrupted_queue(
     said
 }
 
+/// The interrupted agent as `read` finds it once its turn has ended, or as it
+/// is after `timeout`. One at rest with nothing left running is read twice in
+/// a row: Codex is asked what still runs only as the turn ends. `read` is
+/// given when to answer by. Once it can't, the agent is as it was read last,
+/// or `None` if it never was, which is no failure of the interrupt.
+fn once_interrupted(
+    mut read: impl FnMut(Instant) -> Option<Member>,
+    interval: Duration,
+    timeout: Duration,
+) -> Option<Member> {
+    use cagents::agent::{ActivityState, standing::Standing};
+    let deadline = Instant::now() + timeout;
+    let mut last = None;
+    let mut rested = false;
+    loop {
+        let Some(member) = read(deadline) else {
+            return last;
+        };
+        let ending = match member.session.state {
+            // Other work that goes on, such as a message that ran next, is
+            // not waited for. Any other standing leaves the turn in doubt:
+            // a saved request is named ahead of a turn told to stop, and a
+            // daemon that predates standings names none.
+            ActivityState::Working => member.standing != Some(Standing::Working),
+            ActivityState::Background => true,
+            _ => false,
+        };
+        let known = !ending && (member.background.is_some() || rested);
+        if known || Instant::now() + interval >= deadline {
+            return Some(member);
+        }
+        rested = !ending;
+        last = Some(member);
+        thread::sleep(interval);
+    }
+}
+
+/// Adds what an interrupted agent left running, or that its turn hasn't ended,
+/// in the words and fields of `agent status`.
+fn tell_left_running(human: &mut String, data: &mut Value, member: Option<&Member>, now: u64) {
+    use cagents::agent_execution::directory::Shown;
+    let Some(member) = member else {
+        return;
+    };
+    if member.shown() == Some(Shown::Stopping)
+        && let Some(line) = provider_line(member)
+    {
+        human.push('\n');
+        human.push_str(line);
+    }
+    if let Some(standing) = member.standing {
+        data["standing"] = json!(standing.name());
+    }
+    if let Some(left) = super::sessions::left_going(member, now) {
+        human.push('\n');
+        human.push_str(&left);
+        data["background"] = json!(left);
+    }
+}
+
 /// Adds to a follow-up's `output` the settings it changed, after the first
 /// line, which readers of the output parse.
 fn add_settings(
@@ -2951,7 +3073,6 @@ fn add_settings(
     output.human = with_second_line(&output.human, &settings_line(name, applied));
     output.data["settings"] = json!(applied);
 }
-
 /// What an agent's settings are now, and when they apply.
 fn settings_line(name: &str, applied: &cagents::agent_execution::AppliedSettings) -> String {
     let mut parts = vec![match &applied.model {
