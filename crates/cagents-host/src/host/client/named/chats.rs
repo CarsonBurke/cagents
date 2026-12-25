@@ -57,6 +57,19 @@ pub(super) fn settle(
     reply::<ChatSettle>(frame, proof, ChatUnfinishedReply(answer), Vec::new())
 }
 
+pub(super) fn reopens(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let ChatReopens { chat } = payload::<ChatReopens>(frame)?;
+    // It changes nothing until this connection's own close, which is admitted
+    // then, so it doesn't wait for other work here.
+    host.client_standing().reopens(client_id, chat);
+    reply::<ChatReopens>(frame, proof, (), Vec::new())
+}
+
 pub(super) fn limit_waits(
     host: &SharedHost,
     client_id: ClientId,
@@ -153,6 +166,34 @@ pub(super) fn running_commands(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .running_commands();
     reply::<ChatRunningCommands>(frame, proof, ChatRunningCommandsReply(running), Vec::new())
+}
+
+pub(super) fn waiting_work(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::chat::waiting_work::Request;
+    let ChatWaitingWork(request) = payload::<ChatWaitingWork>(frame)?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // Dropping what waits is a person's window's, as settling what stopped
+    // agents left is.
+    let admitted_as = match request {
+        Request::Read(_) => ClientRequest::ReadNotifications,
+        Request::Remove { .. } => ClientRequest::AcknowledgeNotification {
+            id: uuid::Uuid::nil(),
+        },
+    };
+    admit_shared_request(host, client_id, &admitted_as)?;
+    let waiting = match request {
+        Request::Read(chat) => crate::host::chat_activity::waiting_work(host, client_id, chat),
+        Request::Remove { chat, id } => {
+            crate::host::chat_activity::remove_waiting_work(host, client_id, chat, id)
+        }
+    }?;
+    reply::<ChatWaitingWork>(frame, proof, ChatWaitingWorkReply(waiting), Vec::new())
 }
 
 pub(super) fn sent(

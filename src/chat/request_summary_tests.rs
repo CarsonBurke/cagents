@@ -108,6 +108,31 @@ fn recorded_command_headlines_drop_credential_values() {
             "PGPASSWORD=[redacted] psql",
         ),
         (
+            "STRIPE_KEY=fixture-secret ./deploy",
+            "STRIPE_KEY=[redacted] ./deploy",
+        ),
+        (
+            "psql postgres://app:fixture-secret@db/prod",
+            "psql postgres://[redacted]@db/prod",
+        ),
+        (
+            "TOKEN=fixture-secret git push https://app:fixture-secret@example.test/a main",
+            "TOKEN=[redacted] git push https://[redacted]@example.test/a main",
+        ),
+        ("curl https://example.test/a", "curl https://example.test/a"),
+        (
+            "git commit -m \"fix cache-key: use the new one\" --amend",
+            "git commit -m \"fix cache-key: [redacted]\" --amend",
+        ),
+        (
+            "print signing-key: fixture secret\" more",
+            "print signing-key: [redacted]",
+        ),
+        (
+            "print 5\" signing-key: fixture\" secret",
+            "print 5\" signing-key: [redacted]",
+        ),
+        (
             "A_TOKEN=one B_SECRET=two ./sync",
             "A_TOKEN=[redacted] B_SECRET=[redacted] ./sync",
         ),
@@ -398,6 +423,18 @@ fn a_question_is_its_first_question_wherever_the_provider_puts_it() {
         }];
         assert_eq!(summary(&claude).as_deref(), Some("Pick one"));
     }
+
+    let mut claude_one = request(
+        RequestKind::Question,
+        "Claude question",
+        CLAUDE_SINGLE_QUESTION_WAITING,
+    );
+    claude_one.fields = vec![Field {
+        id: "Pick one".into(),
+        ..field("Database?", "Pick one")
+    }];
+    assert_eq!(summary(&claude_one).as_deref(), Some("Pick one"));
+    assert!(claude_one.summary(None, None).unwrap().whole);
 
     let mut codex = request(
         RequestKind::Question,

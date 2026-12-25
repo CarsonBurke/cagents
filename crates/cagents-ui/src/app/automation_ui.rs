@@ -7,6 +7,13 @@ pub(super) mod transport;
 #[cfg(test)]
 mod tests;
 
+/// Why an agent's pane can't be brought forward here.
+pub(super) const PLACE_UNKNOWN: &str =
+    "cagents can't tell which channel or worktree this agent's pane is in.";
+pub(super) const PROJECT_NOT_LOADED: &str = "The agent's project and channel are not loaded in this window. Open the project, then try again.";
+pub(super) const WORKTREE_NOT_LOADED: &str =
+    "The agent's worktree view is not loaded in this window. Open its project, then try again.";
+
 #[derive(Clone, Copy)]
 struct HistoryOpen {
     firing: uuid::Uuid,
@@ -344,7 +351,7 @@ impl Cagents {
         }
         let (path, _) = crate::document_link::file_position(link);
         if path.starts_with("~/") || std::path::Path::new(path).is_absolute() {
-            return self.open_clicked_document_link_from(self.placement_anchor(), None, link);
+            return self.open_clicked_document_link_from(None, None, link);
         }
         let refusal = if url::Url::parse(path).is_ok() {
             "Only web links and files can be opened from here.".to_owned()
@@ -374,7 +381,11 @@ impl Cagents {
         } else {
             Task::none()
         };
+        let sends = matches!(action, Action::Save);
         let task = self.apply_automation_ui(action, None, None);
+        if sends {
+            self.save_unsent_text();
+        }
         // Decisions name the sessions open here that they answered.
         if self.automation_ui.shows_decisions() {
             let titles = self
@@ -391,7 +402,7 @@ impl Cagents {
                 .collect();
             self.automation_ui.set_session_titles(titles);
         }
-        Task::batch([task, answering])
+        Task::batch([task, answering, self.save_unsent_text_soon()])
     }
 
     /// Applies a daemon's reply. One that shows a run on an account added
@@ -403,6 +414,7 @@ impl Cagents {
         open_from: Option<(CardId, u64)>,
     ) -> Task<Message> {
         let task = self.apply_automation_ui(action, receipt_source, open_from);
+        self.save_unsent_text();
         if self.automation_ui.take_unlisted_account() {
             Task::batch([task, self.reload_registry()])
         } else {
@@ -651,37 +663,34 @@ impl Cagents {
 
     /// Brings forward managed `agent`'s own pane, `CardId::from_uuid` of its
     /// ID, in the channel or worktree view it was placed in, adopting it into
-    /// that view when this window has not shown it yet. `None` when this
-    /// window cannot show it, with a notice saying why that ends in `remains`.
+    /// that view when this window has not shown it yet. A chat closed here
+    /// reopens. `None` when this window cannot show it, with a notice saying
+    /// why that ends in `remains`.
     pub(super) fn open_agent_pane(
         &mut self,
         agent: &crate::agent_execution::Agent,
         remains: &str,
     ) -> Option<Task<Message>> {
-        if self
-            .card_state(CardId::from_uuid(agent.id.as_uuid()))
-            .is_some_and(|card| !card.existence.is_open())
+        let card = CardId::from_uuid(agent.id.as_uuid());
+        // One a save only left out is shown again like one never shown.
+        if let Some(closed) = self
+            .closed_pane(card)
+            .filter(|closed| !cagents_window_store::chat_may_return(closed))
+            .cloned()
         {
-            self.status = Some(TransientNotice::warning(
-                Raised::Asked,
-                format!("This agent's pane was closed in this window.{remains}"),
-            ));
-            return None;
+            return self.reopen_closed_chat(&closed, remains);
         }
+        let shown = self
+            .card_state(card)
+            .is_some_and(|state| state.existence.is_open());
         let Some(placement) = self.workspace_model.agent_view_scope(agent).cloned() else {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                format!(
-                    "cagents can't tell which channel or worktree this agent's pane is in.{remains}"
-                ),
+                format!("{PLACE_UNKNOWN}{remains}"),
             ));
             return None;
         };
-        if self
-            .card_state(CardId::from_uuid(agent.id.as_uuid()))
-            .is_none()
-            && self.refuse_workspace_write()
-        {
+        if !shown && self.refuse_workspace_write() {
             return None;
         }
         let selected = match &placement {
@@ -692,10 +701,7 @@ impl Cagents {
                     .iter()
                     .find(|channel| channel.id == *id)
                 else {
-                    self.status = Some(TransientNotice::error(
-                        Raised::Asked,
-                        "The agent's project and channel are not loaded in this window. Open the project, then try again.",
-                    ));
+                    self.status = Some(TransientNotice::error(Raised::Asked, PROJECT_NOT_LOADED));
                     return None;
                 };
                 self.sidebar_model.project(channel.project_id)?;
@@ -705,17 +711,14 @@ impl Cagents {
                 if self.project_ui.deleting_directory(path)
                     || self.worktree_view_scope(path).as_ref() != Some(&placement)
                 {
-                    self.status = Some(TransientNotice::error(
-                        Raised::Asked,
-                        "The agent's worktree view is not loaded in this window. Open its project, then try again.",
-                    ));
+                    self.status = Some(TransientNotice::error(Raised::Asked, WORKTREE_NOT_LOADED));
                     return None;
                 }
                 self.navigate_to_worktree(path.clone(), false)
             }
         };
         let adopted = self.adopt_execution_agent(agent).unwrap_or_else(Task::none);
-        let focus = self.dispatch(Message::FocusCard(CardId::from_uuid(agent.id.as_uuid())));
+        let focus = self.dispatch(Message::FocusCard(card));
         Some(Task::batch([adopted, selected, focus]))
     }
 }

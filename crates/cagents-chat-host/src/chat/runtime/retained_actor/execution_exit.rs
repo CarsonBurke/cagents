@@ -4,10 +4,7 @@ use crate::{daemon::holder_registry::Process, pinned_process::PinnedProcess};
 use std::io;
 
 pub(super) enum Observation {
-    Running {
-        #[cfg(target_os = "linux")]
-        pin: PinnedProcess,
-    },
+    Running { pin: PinnedProcess },
     Exited(ExecutionExit),
 }
 
@@ -129,11 +126,15 @@ pub(in crate::chat) fn native_holder_exit(
 ) -> Result<crate::chat::native_holder::NativeExit, String> {
     use crate::chat::native_holder::NativeExit;
 
-    let server = (server != root).then_some(server);
+    let root = (server != root).then_some(root);
     let mut exits = Vec::with_capacity(3);
     let mut groups = Vec::with_capacity(3);
-    for process in [Some(holder), Some(root), server].into_iter().flatten() {
+    // The server first: a holder is only ever left over once that has ended.
+    for process in [Some(server), Some(holder), root].into_iter().flatten() {
         match observe(process)? {
+            Observation::Running { pin } if process == holder => {
+                return Ok(NativeExit::HolderLeft(pin));
+            }
             Observation::Running { pin } => return Ok(NativeExit::Waiting(pin)),
             Observation::Exited(exit) => exits.push(exit),
         }
@@ -240,17 +241,15 @@ pub(super) fn observe(expected: &Process) -> Result<Observation, String> {
     }
     match pin.exited() {
         Ok(true) => Ok(Observation::Exited(ExecutionExit { _pidfd: Some(pin) })),
-        Ok(false) => Ok(Observation::Running {
-            #[cfg(target_os = "linux")]
-            pin,
-        }),
+        Ok(false) => Ok(Observation::Running { pin }),
         Err(error) => Err(format!(
             "Cannot observe exact retained helper exit: {error}"
         )),
     }
 }
 
-#[cfg(target_os = "linux")]
+/// Whether `expected` is proved to have ended within `timeout`. A process that
+/// can't be inspected is an error, never one that ended.
 pub(in crate::chat) fn wait_for_exact_exit(
     expected: &Process,
     timeout: std::time::Duration,

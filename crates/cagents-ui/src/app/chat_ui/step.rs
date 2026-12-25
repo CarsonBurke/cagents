@@ -425,6 +425,130 @@ const ENTER_PLAN_MODE: &str = "EnterPlanMode";
 pub(super) const ENTERED_PLAN_MODE: &str =
     "Claude explores and designs without changing files, then asks you to review its plan.";
 
+/// Whether `content` is the call that entered plan mode.
+fn entered_plan_mode(content: &ItemContent) -> bool {
+    matches!(content, ItemContent::Tool { name, .. } if name == ENTER_PLAN_MODE)
+        && content.status() == Some(ToolStatus::Succeeded)
+}
+
+/// What of a command's or a tool call's own text its opened detail draws. A
+/// selection takes exactly this, and Find goes to a match only in this, so
+/// neither lands in text the person can't see.
+pub(super) struct DrawnCall {
+    pub(super) input: bool,
+    pub(super) output: DrawnOutput,
+}
+
+/// What an opened detail shows for what its call returned.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DrawnOutput {
+    /// The output itself.
+    Text,
+    /// That there was none.
+    Nothing,
+    /// Only a way to copy it: the provider's map of its agents' states.
+    AgentStates,
+    /// Nothing, as the detail already says it another way.
+    Elsewhere,
+}
+
+pub(super) fn drawn_call(content: &ItemContent, cached: &CachedItem) -> DrawnCall {
+    let returned = |output: &str| {
+        if output.is_empty() {
+            DrawnOutput::Nothing
+        } else {
+            DrawnOutput::Text
+        }
+    };
+    let elsewhere = DrawnCall {
+        input: false,
+        output: DrawnOutput::Elsewhere,
+    };
+    match content {
+        // A command not yet known, as while the model writes it, has nothing
+        // to show in its box. A built-in file read whose command is only the
+        // file path already named in the row headline needs no redundant
+        // Command box either.
+        ItemContent::Command {
+            label,
+            command,
+            working_directory,
+            action,
+            output,
+            ..
+        } => {
+            let trimmed = command.trim();
+            let repeats_read_path =
+                *action == chat::CommandAction::Read && !label.trim().is_empty() && {
+                    let target = turn::step_label(content);
+                    let target = target.trim();
+                    let dir = std::path::Path::new(working_directory);
+                    trimmed == target
+                        || turn::full_path(trimmed, dir)
+                            .is_some_and(|cmd_path| turn::full_path(target, dir) == Some(cmd_path))
+                };
+            DrawnCall {
+                input: !trimmed.is_empty() && !repeats_read_path,
+                output: returned(output),
+            }
+        }
+        // Entering plan mode is said by the row; its result is the model's
+        // instructions for planning, which say nothing the person needs
+        // beyond what plan mode is.
+        ItemContent::Tool { .. } if entered_plan_mode(content) => elsewhere,
+        ItemContent::Tool {
+            name,
+            input,
+            output,
+            ..
+        } => {
+            // A plan's detail is the plan and how it was answered; its call
+            // carries the same plan as JSON, and its result, until answered,
+            // only Claude's words for a failure.
+            let plan = cached
+                .coordination
+                .as_deref()
+                .and_then(Coordinated::only)
+                .and_then(|step| match &step.reading.kind {
+                    chat::coordination::Kind::Plan(plan) => Some(plan),
+                    _ => None,
+                });
+            if let Some(plan) = plan {
+                let failed = plan.answer.is_none()
+                    && content.status() != Some(ToolStatus::Succeeded)
+                    && !output.is_empty();
+                return DrawnCall {
+                    output: if failed {
+                        DrawnOutput::Text
+                    } else {
+                        DrawnOutput::Elsewhere
+                    },
+                    ..elsewhere
+                };
+            }
+            // A question's record already says what it asked; a status alone,
+            // as a skipped one may have, leaves that to the input.
+            let repeated = super::tool_title::asks_the_reader(name)
+                && super::tool_title::output_repeats_questions(input, output);
+            // The agents' own rows say how each one is, so the provider's map
+            // of their states isn't drawn.
+            let agent_states = cached
+                .coordination
+                .as_deref()
+                .is_some_and(Coordinated::output_is_agent_states);
+            DrawnCall {
+                input: !chat::readable::is_empty(input) && !repeated,
+                output: if agent_states {
+                    DrawnOutput::AgentStates
+                } else {
+                    returned(output)
+                },
+            }
+        }
+        _ => elsewhere,
+    }
+}
+
 impl Runtime {
     /// Group indices refer to the selected transcript, including child streams.
     pub(super) fn step_items(&self) -> &[Arc<chat::Item>] {
@@ -653,6 +777,7 @@ impl Runtime {
                 disclosure::Headline::Path {
                     verb: said.verb.to_owned(),
                     path: format!("{}{}", said.label, turn.state_suffix()),
+                    full_path: said.full_path,
                 }
             } else {
                 disclosure::Headline::Text(format!(
@@ -664,9 +789,10 @@ impl Runtime {
         }
         let title = cached.and_then(|cached| cached.title_of(item));
         match self.named_file(item, title) {
-            Some((verb, path)) => disclosure::Headline::Path {
+            Some((verb, path, full_path)) => disclosure::Headline::Path {
                 verb: verb.to_owned(),
                 path: format!("{path}{}", turn.state_suffix()),
+                full_path,
             },
             None => {
                 let summary = if work.len() != turn.work().count() {
@@ -1348,6 +1474,7 @@ impl Runtime {
                 super::edit_card::dedent(&mut lines);
                 let file = super::edit_card::File {
                     path: turn::shown_path(&change.path, directory).into_owned(),
+                    full_path: turn::full_path(&change.path, directory),
                     change: kind,
                     counts,
                     lines,
@@ -1435,16 +1562,16 @@ impl Runtime {
         self.step_button(item, cached, open, self.step_mark(item))
     }
 
-    /// The verb and file of a step on one file, the file named the way the
-    /// agent working in its directory names it, by the part that tells it
-    /// apart. A command names the directory it ran in; anything else ran in
-    /// the conversation's.
+    /// The verb, displayed path, and full absolute path of a step on one file,
+    /// the file named the way the agent working in its directory names it, by
+    /// the part that tells it apart. A command names the directory it ran in;
+    /// anything else ran in the conversation's.
     fn named_file(
         &self,
         item: &chat::Item,
         title: Option<&tool_title::Title>,
-    ) -> Option<(&'static str, String)> {
-        chat::step_title::named_file(
+    ) -> Option<(&'static str, String, Option<String>)> {
+        chat::step_title::named_file_full(
             &item.content,
             title,
             self.session.launch.recipe.working_directory.as_path(),
@@ -1484,17 +1611,17 @@ impl Runtime {
         let said = reading
             .filter(|_| coordinated.is_none())
             .map(|reading| self.command_said(item, reading));
-        let (verb, label, path) = match (coordinated, said) {
+        let (verb, label, path, full_path) = match (coordinated, said) {
             (Some(coordinated), _) => {
                 let (verb, label) = coordinated.line(&|id| self.listed_agent_name(id));
-                (verb, label, false)
+                (verb, label, false, None)
             }
-            (None, Some(said)) => (said.verb.to_owned(), said.label, said.path),
+            (None, Some(said)) => (said.verb.to_owned(), said.label, said.path, said.full_path),
             (None, None) => match self.named_file(item, cached.title_of(item)) {
-                Some((verb, path)) => (verb.to_owned(), path, true),
+                Some((verb, path, full_path)) => (verb.to_owned(), path, true, full_path),
                 None => {
                     let (verb, label) = turn::step_title(&item.content, cached.title_of(item));
-                    (verb.to_owned(), label.into_owned(), false)
+                    (verb.to_owned(), label.into_owned(), false, None)
                 }
             },
         };
@@ -1533,7 +1660,11 @@ impl Runtime {
             name.push_str(&format!(" · {description}"));
         }
         let headline = if path {
-            disclosure::Headline::Path { verb, path: said }
+            disclosure::Headline::Path {
+                verb,
+                path: said,
+                full_path,
+            }
         } else {
             disclosure::Headline::Text(turn::headline(label))
         };
@@ -1638,38 +1769,11 @@ impl Runtime {
     pub(super) fn has_raw_detail(&self, item: &chat::Item, cached: &CachedItem) -> bool {
         match &item.content {
             ItemContent::Command { .. } => true,
-            ItemContent::Tool {
-                name,
-                input,
-                output,
-                ..
-            } => {
-                let entered =
-                    name == ENTER_PLAN_MODE && item.content.status() == Some(ToolStatus::Succeeded);
-                if entered {
-                    return true;
-                }
-                let plan = cached
-                    .coordination
-                    .as_deref()
-                    .and_then(Coordinated::only)
-                    .and_then(|step| match &step.reading.kind {
-                        chat::coordination::Kind::Plan(plan) => Some(plan),
-                        _ => None,
-                    });
-                if let Some(plan) = plan {
-                    return plan.answer.is_none()
-                        && item.content.status() != Some(ToolStatus::Succeeded)
-                        && !output.is_empty();
-                }
-                let repeated = super::tool_title::asks_the_reader(name)
-                    && super::tool_title::output_repeats_questions(input, output);
-                let has_input = !chat::readable::is_empty(input) && !repeated;
-                let has_output = !cached
-                    .coordination
-                    .as_deref()
-                    .is_some_and(Coordinated::output_is_agent_states);
-                has_input || has_output
+            ItemContent::Tool { .. } => {
+                let drawn = drawn_call(&item.content, cached);
+                drawn.input
+                    || matches!(drawn.output, DrawnOutput::Text | DrawnOutput::Nothing)
+                    || entered_plan_mode(&item.content)
             }
             _ => false,
         }
@@ -1685,6 +1789,7 @@ impl Runtime {
         settings: markdown::Settings,
     ) -> Vec<Element<'static, Message>> {
         let mut rows: Vec<Element<'static, Message>> = Vec::new();
+        let drawn = drawn_call(&item.content, cached);
         match &item.content {
             // A notice's body is a log line or a raw result, drawn verbatim.
             ItemContent::Delivery {
@@ -1709,7 +1814,6 @@ impl Runtime {
                 working_directory,
                 label,
                 command,
-                output,
                 status,
                 action,
                 ..
@@ -1723,9 +1827,7 @@ impl Runtime {
                             .into(),
                     );
                 }
-                // A command not yet known, as while the model writes it, has
-                // nothing to show in its box.
-                if !command.trim().is_empty() {
+                if drawn.input {
                     rows.push(self.tool_code_surface(
                         item,
                         cached,
@@ -1741,7 +1843,8 @@ impl Runtime {
                 let unwritten = *status == ToolStatus::Running
                     && command.trim().is_empty()
                     && label.trim().is_empty();
-                if unwritten && output.is_empty() {
+                let printed = drawn.output == DrawnOutput::Text;
+                if unwritten && !printed {
                     rows.push(
                         design::caption(match action {
                             chat::CommandAction::Run => "Waiting for the command.",
@@ -1752,8 +1855,8 @@ impl Runtime {
                         })
                         .into(),
                     );
-                } else if output.is_empty() {
-                    rows.push(design::caption("No output.").into());
+                } else if !printed {
+                    rows.push(design::caption(no_output(item.content.status())).into());
                 } else {
                     rows.push(self.tool_code_surface(
                         item,
@@ -1771,48 +1874,11 @@ impl Runtime {
             ItemContent::WebSearch { .. } => {
                 rows.push(literal_content::search_view(self, item, cached, settings))
             }
-            ItemContent::Tool {
-                name,
-                input,
-                output,
-                ..
-            } => {
-                // A question's record already says what it asked; a status
-                // alone, as a skipped one may have, leaves that to the input.
-                let repeated = super::tool_title::asks_the_reader(name)
-                    && super::tool_title::output_repeats_questions(input, output);
-                // A plan's detail is the plan and how it was answered; its
-                // call carries the same plan as JSON, and its result, until
-                // answered, only Claude's words for a failure.
-                let plan = cached
-                    .coordination
-                    .as_deref()
-                    .and_then(Coordinated::only)
-                    .and_then(|step| match &step.reading.kind {
-                        chat::coordination::Kind::Plan(plan) => Some(plan),
-                        _ => None,
-                    });
-                // Entering plan mode is said by the row; its result is the
-                // model's instructions for planning, which say nothing the
-                // person needs beyond what plan mode is.
-                let entered =
-                    name == ENTER_PLAN_MODE && item.content.status() == Some(ToolStatus::Succeeded);
-                if entered {
+            ItemContent::Tool { output, .. } => {
+                if entered_plan_mode(&item.content) {
                     rows.push(design::body(ENTERED_PLAN_MODE).into());
-                } else if let Some(plan) = plan {
-                    if plan.answer.is_none()
-                        && item.content.status() != Some(ToolStatus::Succeeded)
-                        && !output.is_empty()
-                    {
-                        rows.push(self.tool_code_surface(
-                            item,
-                            cached,
-                            CopyPart::Output,
-                            "Output",
-                            Some(Self::OUTPUT_HEIGHT),
-                        ));
-                    }
-                } else if !chat::readable::is_empty(input) && !repeated {
+                }
+                if drawn.input {
                     rows.push(self.tool_code_surface(
                         item,
                         cached,
@@ -1822,38 +1888,32 @@ impl Runtime {
                     ));
                     rows.extend(self.excerpt_note(item, CopyPart::Input));
                 }
-                let agent_states = cached
-                    .coordination
-                    .as_deref()
-                    .is_some_and(Coordinated::output_is_agent_states);
-                if entered || plan.is_some() {
-                    // What the plan's own card says stands for the result.
-                } else if agent_states {
-                    // The agents' own rows say how each one is, so the
-                    // provider's map of their states isn't drawn. It can hold
-                    // a last message no row has, for an agent whose
-                    // transcript never arrived, so it stays a click away.
-                    if !output.is_empty() {
-                        rows.push(
-                            self.copy_json(
-                                item,
-                                CopyPart::Received,
-                                "Copy the agents' states exactly as the agent sent them",
-                            )
-                            .0,
-                        );
+                match drawn.output {
+                    DrawnOutput::Text => {
+                        rows.push(self.tool_code_surface(
+                            item,
+                            cached,
+                            CopyPart::Output,
+                            "Output",
+                            Some(Self::OUTPUT_HEIGHT),
+                        ));
+                        rows.extend(self.excerpt_note(item, CopyPart::Output));
                     }
-                } else if output.is_empty() {
-                    rows.push(design::caption("No output.").into());
-                } else {
-                    rows.push(self.tool_code_surface(
-                        item,
-                        cached,
-                        CopyPart::Output,
-                        "Output",
-                        Some(Self::OUTPUT_HEIGHT),
-                    ));
-                    rows.extend(self.excerpt_note(item, CopyPart::Output));
+                    DrawnOutput::Nothing => {
+                        rows.push(design::caption(no_output(item.content.status())).into())
+                    }
+                    // The map can hold a last message no row has, for an
+                    // agent whose transcript never arrived, so it stays a
+                    // click away.
+                    DrawnOutput::AgentStates if !output.is_empty() => rows.push(
+                        self.copy_json(
+                            item,
+                            CopyPart::Received,
+                            "Copy the agents' states exactly as the agent sent them",
+                        )
+                        .0,
+                    ),
+                    DrawnOutput::AgentStates | DrawnOutput::Elsewhere => {}
                 }
             }
             ItemContent::Image { path, .. } => {
@@ -1897,6 +1957,15 @@ impl Runtime {
             }
         }
         rows
+    }
+}
+
+/// What stands for the output of a step that has none. One still under way may
+/// have some yet.
+fn no_output(status: Option<ToolStatus>) -> &'static str {
+    match status {
+        Some(ToolStatus::Running | ToolStatus::Waiting) => "No output yet.",
+        _ => "No output.",
     }
 }
 
@@ -2066,6 +2135,42 @@ mod tests {
         }
     }
 
+    /// A step still running hasn't ended with nothing to show.
+    #[test]
+    fn only_a_finished_step_says_it_had_no_output() {
+        let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+        for (status, says) in [
+            (ToolStatus::Running, "No output yet."),
+            (ToolStatus::Succeeded, "No output."),
+        ] {
+            let mut silent = command(status, None);
+            if let ItemContent::Command { output, .. } = &mut silent {
+                output.clear();
+            }
+            let tool = ItemContent::Tool {
+                name: "fetch".into(),
+                input: String::new(),
+                output: String::new(),
+                status,
+            };
+            for content in [silent, tool] {
+                let item = chat::Item {
+                    id: "silent".into(),
+                    role: chat::Role::Assistant,
+                    content,
+                    started_at: None,
+                    at: None,
+                };
+                let (runtime, _handle) =
+                    super::super::view::prepared_runtime_for_test(std::slice::from_ref(&item));
+                let mut detail = runtime.step_detail(&item, &runtime.cache[&item.id], settings);
+                let said =
+                    super::super::test_support::texts(&mut detail, iced::Size::new(600.0, 400.0));
+                assert!(said.iter().any(|text| text == says), "{said:?}");
+            }
+        }
+    }
+
     /// The agents' states a call came back with are not drawn, but an agent
     /// whose transcript never arrived has its last message only there, so
     /// they stay a click away.
@@ -2105,5 +2210,215 @@ mod tests {
                 "{said:?}"
             );
         }
+    }
+
+    #[test]
+    fn file_step_rows_carry_full_path_tooltip_and_non_file_steps_do_not() {
+        use std::time::{Duration, Instant};
+
+        let read_item = chat::Item {
+            id: "read-file".into(),
+            role: chat::Role::Assistant,
+            content: ItemContent::Command {
+                label: "/project/src/app.rs".into(),
+                command: "/project/src/app.rs".into(),
+                working_directory: "/project".into(),
+                action: chat::CommandAction::Read,
+                status: ToolStatus::Succeeded,
+                exit_code: None,
+                duration_ms: Some(1_000),
+                output: "fn main() {}\n".into(),
+            },
+            started_at: Some(1_000),
+            at: Some(2_000),
+        };
+        let run_item = chat::Item {
+            id: "run-tests".into(),
+            role: chat::Role::Assistant,
+            content: ItemContent::Command {
+                label: "Run tests".into(),
+                command: "cargo test --lib".into(),
+                working_directory: "/project".into(),
+                action: chat::CommandAction::Run,
+                status: ToolStatus::Succeeded,
+                exit_code: Some(0),
+                duration_ms: Some(2_000),
+                output: "ok".into(),
+            },
+            started_at: Some(2_000),
+            at: Some(4_000),
+        };
+
+        let renderer = crate::app::tests::headless_renderer();
+        let viewport = iced::Rectangle::with_size(iced::Size::new(500.0, 200.0));
+        let hover_opens_tooltip = |element: &mut Element<'static, Message>| -> bool {
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, viewport.size()),
+            );
+            let bounds = node.bounds();
+            let cursor = iced::mouse::Cursor::Available(iced::Point::new(
+                bounds.center_x(),
+                bounds.center_y(),
+            ));
+            let t0 = Instant::now();
+            for at in [t0, t0 + Duration::from_millis(500)] {
+                let mut messages = Vec::new();
+                element.as_widget_mut().update(
+                    &mut tree,
+                    &iced::Event::Window(iced::window::Event::RedrawRequested(at)),
+                    Layout::new(&node),
+                    cursor,
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut messages),
+                    &viewport,
+                );
+            }
+            element
+                .as_widget_mut()
+                .overlay(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    &viewport,
+                    iced::Vector::ZERO,
+                )
+                .is_some()
+        };
+
+        let (runtime, _handle) =
+            super::super::view::prepared_runtime_for_test(std::slice::from_ref(&read_item));
+        assert_eq!(
+            runtime.named_file(&read_item, None),
+            Some((
+                "Read",
+                "src/app.rs".into(),
+                Some("/project/src/app.rs".into()),
+            ))
+        );
+        assert_eq!(
+            runtime.strip_headline(&runtime.turns[0]).tooltip(),
+            Some("/project/src/app.rs")
+        );
+        let mut header = runtime.step_header(&read_item, &runtime.cache[&read_item.id], false);
+        assert!(
+            hover_opens_tooltip(&mut header),
+            "shortened file step row must open its full-path tooltip on hover"
+        );
+
+        let (run_runtime, _run_handle) =
+            super::super::view::prepared_runtime_for_test(std::slice::from_ref(&run_item));
+        assert_eq!(run_runtime.named_file(&run_item, None), None);
+        assert_eq!(
+            run_runtime.strip_headline(&run_runtime.turns[0]).tooltip(),
+            None
+        );
+        let mut run_header =
+            run_runtime.step_header(&run_item, &run_runtime.cache[&run_item.id], false);
+        assert!(
+            !hover_opens_tooltip(&mut run_header),
+            "step without a file path must not open a path tooltip"
+        );
+    }
+
+    #[test]
+    fn expanded_builtin_read_omits_redundant_command_box_while_shell_read_keeps_it() {
+        let builtin_read = chat::Item {
+            id: "builtin-read".into(),
+            role: chat::Role::Assistant,
+            content: ItemContent::Command {
+                label: "/project/src/app.rs".into(),
+                command: "/project/src/app.rs".into(),
+                working_directory: "/project".into(),
+                action: chat::CommandAction::Read,
+                status: ToolStatus::Succeeded,
+                exit_code: None,
+                duration_ms: Some(1_000),
+                output: "fn main() {}\n".into(),
+            },
+            started_at: Some(1_000),
+            at: Some(2_000),
+        };
+        let shell_read = chat::Item {
+            id: "shell-read".into(),
+            role: chat::Role::Assistant,
+            content: ItemContent::Command {
+                label: "src/app.rs".into(),
+                command: "sed -n '1,40p' src/app.rs".into(),
+                working_directory: "/project".into(),
+                action: chat::CommandAction::Read,
+                status: ToolStatus::Succeeded,
+                exit_code: Some(0),
+                duration_ms: Some(1_000),
+                output: "fn main() {}\n".into(),
+            },
+            started_at: Some(2_000),
+            at: Some(3_000),
+        };
+        let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+        let renderer = crate::app::tests::headless_renderer();
+        let collect = |rows: Vec<Element<'static, Message>>| -> Vec<String> {
+            let mut detail: Element<'_, Message> = widget::column::with_children(rows).into();
+            let (mut tree, node) = super::super::test_support::laid_out(
+                &mut detail,
+                &renderer,
+                iced::Size::new(600.0, 400.0),
+            );
+            super::super::test_support::operated(
+                &mut detail,
+                &mut tree,
+                &node,
+                &renderer,
+                super::super::test_support::TextsAndProse::default(),
+            )
+            .0
+        };
+
+        let (runtime, _handle) = super::super::view::prepared_runtime_for_test(&[
+            builtin_read.clone(),
+            shell_read.clone(),
+        ]);
+
+        let builtin_cached = &runtime.cache[&builtin_read.id];
+        let builtin_drawn = drawn_call(&builtin_read.content, builtin_cached);
+        assert!(!builtin_drawn.input);
+        assert!(builtin_drawn.output == DrawnOutput::Text);
+        let builtin_texts = collect(runtime.raw_detail(&builtin_read, builtin_cached, settings));
+        assert!(
+            !builtin_texts.iter().any(|text| text == "Command"),
+            "built-in Read must not render a redundant Command box: {builtin_texts:?}"
+        );
+        assert!(
+            !builtin_texts
+                .iter()
+                .any(|text| text.contains("/project/src/app.rs")),
+            "built-in Read must not repeat the absolute path in its body: {builtin_texts:?}"
+        );
+        assert!(
+            builtin_texts.iter().any(|text| text == "Output")
+                && builtin_texts.iter().any(|text| text.contains("fn main()")),
+            "built-in Read still renders its Output box: {builtin_texts:?}"
+        );
+
+        let shell_cached = &runtime.cache[&shell_read.id];
+        let shell_drawn = drawn_call(&shell_read.content, shell_cached);
+        assert!(shell_drawn.input);
+        assert!(shell_drawn.output == DrawnOutput::Text);
+        let shell_texts = collect(runtime.raw_detail(&shell_read, shell_cached, settings));
+        assert!(
+            shell_texts.iter().any(|text| text == "Command")
+                && shell_texts
+                    .iter()
+                    .any(|text| text.contains("sed -n '1,40p' src/app.rs")),
+            "shell Read command must keep its Command box: {shell_texts:?}"
+        );
+        assert!(
+            shell_texts.iter().any(|text| text == "Output")
+                && shell_texts.iter().any(|text| text.contains("fn main()")),
+            "shell Read command must keep its Output box: {shell_texts:?}"
+        );
     }
 }

@@ -47,24 +47,28 @@ pub(super) fn show(
     reply::<WorkShow>(frame, proof, WorkShowReply(shown), Vec::new())
 }
 
-/// Asks about merging a pull request, or merges it. The person's alone: every
-/// agent is refused before GitHub is asked anything.
+/// Asks about merging a pull request, or merges it, for the person or an agent
+/// with Full approvals. Any other agent is refused before GitHub is asked
+/// anything.
 pub(super) fn merge(
     host: &SharedHost,
     client_id: ClientId,
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
-    use crate::host::agent_execution::terminals::{Guardrail, admit_person_only};
+    use crate::{
+        github::merging::{Reply, Request},
+        host::agent_execution::terminals::{Act, Outcome, admit_person_or_full},
+    };
     let asked = std::time::Instant::now();
     ensure_open(host, None)?;
+    let MergePullRequest(request) = payload::<MergePullRequest>(frame)?;
     {
         // Held only to admit it: GitHub can take minutes to answer.
         let gate = control_gate(host);
         let _shared = gate.shared();
-        admit_person_only(host, client_id, Guardrail::Merging)?;
+        admit_person_or_full(host, client_id)?;
     }
-    let MergePullRequest(request) = payload::<MergePullRequest>(frame)?;
     let work = host.services().work().ok_or_else(|| {
         ProtocolError::new(
             ProtocolErrorCode::Internal,
@@ -72,10 +76,29 @@ pub(super) fn merge(
             true,
         )
     })?;
-    reply::<MergePullRequest>(
-        frame,
-        proof,
-        MergePullRequestReply(work.merging(request, asked)),
-        Vec::new(),
-    )
+    // Asking changes nothing, so only a merge is an act.
+    let act = match &request {
+        Request::Ask(_) => None,
+        Request::Merge(confirmed) => {
+            let key = &confirmed.pull_request;
+            Some(Act::begin(
+                host,
+                client_id,
+                "merge_pull_request",
+                format!(
+                    "{}/{}#{}",
+                    key.repository.owner, key.repository.name, key.number
+                ),
+            ))
+        }
+    };
+    let answer = work.merging(request, asked);
+    if let Some(act) = act {
+        act.end(match &answer {
+            Reply::Merged { .. } => Outcome::Done,
+            Reply::Failed(_) => Outcome::Refused,
+            Reply::Unknown(_) | Reply::Question(_) => Outcome::Unknown,
+        });
+    }
+    reply::<MergePullRequest>(frame, proof, MergePullRequestReply(answer), Vec::new())
 }

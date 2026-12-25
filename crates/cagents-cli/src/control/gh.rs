@@ -1,5 +1,6 @@
 use super::*;
 use cagents::{
+    control::grammar::gh::Numbered,
     github::issue_status::{self, Answer, FinishedBy, Kind, PullRequestReference, Status},
     github_identity::{GitHubRepoKey, PullRequestKey},
     github_status as pr_status,
@@ -15,7 +16,10 @@ pub(super) fn execute(command: GhCommand) -> Result<CommandOutput, AppError> {
             repository,
             hostname,
         } => {
-            let key = target(&repository, &hostname, number).map_err(failed)?;
+            let (repository, numbers) =
+                target(repository.as_deref(), &hostname, &[number]).map_err(failed)?;
+            let key = PullRequestKey::new(repository, numbers[0])
+                .map_err(|error| failed(error.to_string()))?;
             let report = pr_status::read(&key, &cancellation).map_err(failed)?;
             Ok(CommandOutput {
                 command: "gh.pr_status",
@@ -28,7 +32,8 @@ pub(super) fn execute(command: GhCommand) -> Result<CommandOutput, AppError> {
             repository,
             hostname,
         } => {
-            let repository = repository_key(&repository, &hostname).map_err(failed)?;
+            let (repository, numbers) =
+                target(repository.as_deref(), &hostname, &numbers).map_err(failed)?;
             let report =
                 issue_status::read(&repository, &numbers, &cancellation).map_err(failed)?;
             Ok(CommandOutput {
@@ -40,15 +45,42 @@ pub(super) fn execute(command: GhCommand) -> Result<CommandOutput, AppError> {
     }
 }
 
-fn target(repository: &str, hostname: &str, number: u64) -> Result<PullRequestKey, String> {
-    let repository = repository_key(repository, hostname)?;
-    PullRequestKey::new(repository, number).map_err(|error| error.to_string())
+/// The one repository that `repository` or the links among `named` name, and
+/// the numbers in it.
+fn target(
+    repository: Option<&str>,
+    hostname: &str,
+    named: &[Numbered],
+) -> Result<(GitHubRepoKey, Vec<u64>), String> {
+    let mut home = repository
+        .map(|repository| repository_key(repository, hostname))
+        .transpose()?;
+    let mut numbers = Vec::with_capacity(named.len());
+    for item in named {
+        match item {
+            Numbered::Number(number) => numbers.push(*number),
+            Numbered::Link(key) => {
+                let home = home.get_or_insert_with(|| key.repository.clone());
+                if !home.same_repository(&key.repository) {
+                    return Err(format!(
+                        "{} is not in {}; read one repository at a time",
+                        key.canonical(),
+                        home.gh_selector()
+                    ));
+                }
+                numbers.push(key.number);
+            }
+        }
+    }
+    let home = home.ok_or("Add -R OWNER/REPOSITORY, or give the link instead of the number")?;
+    home.validate_plain().map_err(|error| error.to_string())?;
+    Ok((home, numbers))
 }
 
 fn repository_key(repository: &str, hostname: &str) -> Result<GitHubRepoKey, String> {
     let (owner, name) = repository
         .split_once('/')
-        .ok_or("Use --repo OWNER/REPOSITORY")?;
+        .ok_or_else(|| format!("{repository} names no owner; use -R OWNER/REPOSITORY"))?;
     let url = url::Url::parse(&format!("https://{hostname}/"))
         .map_err(|_| "Use a valid GitHub hostname")?;
     if url.path() != "/"
@@ -59,13 +91,36 @@ fn repository_key(repository: &str, hostname: &str) -> Result<GitHubRepoKey, Str
     {
         return Err("Use a GitHub hostname without a path or credentials".into());
     }
-    GitHubRepoKey::new(
+    let key = GitHubRepoKey::new(
         url.host_str().ok_or("Missing GitHub hostname")?,
         url.port(),
         owner,
         name,
     )
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    key.validate_plain().map_err(|error| error.to_string())?;
+    Ok(key)
+}
+
+/// When running the command again reads GitHub again, `due` being in Unix
+/// seconds.
+fn next_read(due: u64) -> String {
+    let now = sessions::now_ms();
+    let due = due.saturating_mul(1000);
+    if due < now.saturating_add(1000) {
+        "\nRun this again to ask GitHub again".into()
+    } else {
+        // Rounded up to a whole minute, since sooner reads nothing.
+        let shown = if due - now < 60_000 {
+            due
+        } else {
+            due + 59_999
+        };
+        format!(
+            "\nThis can ask GitHub again {}",
+            format::relative_time(shown, now)
+        )
+    }
 }
 
 /// One line per number, under how many stand where. Of what others wrote, only
@@ -130,9 +185,7 @@ fn issues_human(report: &issue_status::Report) -> String {
         result.push_str(&format!("\nGitHub was not read: {}", printable(error)));
     }
     if let Some(due) = report.retry_at {
-        result.push_str(&format!(
-            "\nNext network attempt after Unix timestamp {due}"
-        ));
+        result.push_str(&next_read(due));
     }
     result
 }
@@ -242,10 +295,9 @@ fn human(report: &pr_status::Report) -> String {
     );
     if let Some(error) = &report.error {
         return format!(
-            "{target}: status unavailable ({age})\n{error}{}",
-            report.retry_at.map_or_else(String::new, |due| format!(
-                "\nNext network attempt after Unix timestamp {due}"
-            ))
+            "{target}: status unavailable ({age})\n{}{}",
+            printable(error),
+            report.retry_at.map_or_else(String::new, next_read)
         );
     }
     let Some(snapshot) = &report.snapshot else {
@@ -256,7 +308,7 @@ fn human(report: &pr_status::Report) -> String {
         "{target}: {}{}\n{}\nHead: {}\nChecks: {}{}{}\nReview: {} · Merge: {}\n{} ({}, {age})",
         pr.state,
         if pr.is_draft { " (draft)" } else { "" },
-        pr.title,
+        format::visible(&pr.title),
         pr.head_ref_oid,
         if snapshot.is_rest_bootstrap() {
             "unknown (REST bootstrap read)"
@@ -292,7 +344,8 @@ fn human(report: &pr_status::Report) -> String {
         let name = check["name"]
             .as_str()
             .or_else(|| check["context"].as_str())
-            .unwrap_or("Unnamed check");
+            .and_then(format::shown)
+            .unwrap_or_else(|| "Unnamed check".into());
         let state = check["conclusion"]
             .as_str()
             .filter(|value| !value.is_empty())
@@ -310,11 +363,12 @@ fn human(report: &pr_status::Report) -> String {
             .or_else(|| check["targetUrl"].as_str())
             .filter(|_| finished)
         {
-            result.push_str(&format!(" {link}"));
+            result.push_str(&format!(" {}", printable(link)));
         }
         if let Some(description) = check["description"]
             .as_str()
-            .filter(|description| finished && !description.is_empty())
+            .filter(|_| finished)
+            .and_then(format::shown)
         {
             result.push_str(&format!(" ({description})"));
         }
@@ -328,29 +382,71 @@ mod tests {
     #[test]
     fn explicit_target_requires_no_discovery_and_rejects_ambiguous_selectors() {
         assert_eq!(
-            target("Owner/Repo", "GHE.EXAMPLE:8443", 4)
+            repository_key("Owner/Repo", "GHE.EXAMPLE:8443")
                 .unwrap()
-                .repository
                 .gh_selector(),
             "ghe.example:8443/Owner/Repo"
         );
-        for (repository, hostname, number) in [
-            ("o/r/other", "github.com", 4),
-            ("o/r", "user@github.com", 4),
-            ("o/r", "github.com/private", 4),
-            ("o/r", "github.com", 0),
+        for (repository, hostname) in [
+            ("o/r/other", "github.com"),
+            ("o/r", "user@github.com"),
+            ("o/r", "github.com/private"),
         ] {
-            assert!(target(repository, hostname, number).is_err());
+            assert!(repository_key(repository, hostname).is_err());
         }
         assert!(
             Cli::try_parse_from(["cagents", "gh", "pr-status", "2", "-R", "o/r", "--json"]).is_ok()
         );
-        assert!(Cli::try_parse_from(["cagents", "gh", "pr-status", "2"]).is_err());
         let command = Cli::try_parse_from(["cagents", "gh", "pr-status", "2", "-R", "o/r"])
             .unwrap()
             .command;
         assert!(!staged_command_requires_daemon(&command));
         assert!(!routes_to_staged_owner(&command));
+    }
+
+    #[test]
+    fn repository_validation_rejects_url_metacharacters_and_accepts_github_names() {
+        for repository in [
+            "Owner/Repo",
+            "Org_1.2-3/Repo_4.5-6",
+            "octo-org/.github",
+            "A0_.-z9/Z9-._a0.git",
+        ] {
+            assert!(
+                repository_key(repository, "github.com").is_ok(),
+                "{repository}"
+            );
+        }
+        for repository in [
+            "o/r?foo=bar",
+            "o?foo=bar/r",
+            "o/r#frag",
+            "o#frag/r",
+            "o/r%2f..",
+            "o%20x/r",
+            "o/r name",
+            "o name/r",
+            "o/r/extra",
+            "./r",
+            "../r",
+            "o/.",
+            "o/..",
+        ] {
+            assert!(
+                repository_key(repository, "github.com").is_err(),
+                "{repository}"
+            );
+        }
+        for link in [
+            "https://github.com/o/r%3Ffoo=bar/pull/7",
+            "https://github.com/o/r%23frag/pull/7",
+            "https://github.com/o/r%252f../pull/7",
+            "https://github.com/o/r%20name/pull/7",
+            "https://github.com/o%20name/r/issues/7",
+        ] {
+            let parsed = [link.parse::<Numbered>().unwrap()];
+            assert!(target(None, "github.com", &parsed).is_err(), "{link}");
+        }
     }
 
     #[test]
@@ -371,14 +467,66 @@ mod tests {
         assert!(!routes_to_staged_owner(&command));
         assert!(matches!(
             command,
-            TopCommand::Gh { command: GhCommand::IssueStatus { numbers, .. } } if numbers == [2, 5]
+            TopCommand::Gh { command: GhCommand::IssueStatus { numbers, .. } } if numbers == [Numbered::Number(2), Numbered::Number(5)]
         ));
-        for arguments in [&["2"][..], &["-R", "o/r"], &["0", "-R", "o/r"]] {
+        for arguments in [&["-R", "o/r"][..], &["0", "-R", "o/r"]] {
             let arguments = ["cagents", "gh", "issue-status"]
                 .iter()
                 .chain(arguments)
                 .copied();
             assert!(Cli::try_parse_from(arguments).is_err());
+        }
+    }
+
+    #[test]
+    fn a_link_names_its_repository_and_a_number_needs_one() {
+        let named = |values: &[&str]| -> Vec<Numbered> {
+            values.iter().map(|value| value.parse().unwrap()).collect()
+        };
+        let read = |repository, values: &[&str]| {
+            target(repository, "github.com", &named(values))
+                .map(|(home, numbers)| (home.gh_selector(), numbers))
+        };
+        let link = "https://github.com/Owner/Repo/pull/7";
+        let home = "github.com/Owner/Repo".to_owned();
+        assert_eq!(read(None, &[link]).unwrap(), (home.clone(), vec![7]));
+        assert_eq!(
+            read(
+                None,
+                &["#4", "https://github.com/owner/repo/issues/9", link]
+            )
+            .unwrap(),
+            ("github.com/owner/repo".to_owned(), vec![4, 9, 7])
+        );
+        assert_eq!(read(Some("Owner/Repo"), &["4", link]).unwrap().0, home);
+        assert!(
+            read(None, &["4"])
+                .unwrap_err()
+                .contains("-R OWNER/REPOSITORY")
+        );
+        assert!(
+            read(Some("o/r"), &[link])
+                .unwrap_err()
+                .contains("one repository at a time")
+        );
+        assert!(read(Some("repo"), &["4"]).unwrap_err().starts_with("repo "));
+        assert_eq!(
+            named(&[&format!("{link}/files#diff"), &format!("{link}?tab=checks")]),
+            named(&[link, link])
+        );
+        for arguments in [["pr-status", link], ["issue-status", link]] {
+            assert!(
+                Cli::try_parse_from(["cagents", "gh"].iter().chain(&arguments).copied()).is_ok()
+            );
+        }
+        for unread in [
+            "0",
+            "-1",
+            "4294967296",
+            "x",
+            "https://github.com/Owner/Repo",
+        ] {
+            assert!(unread.parse::<Numbered>().is_err(), "{unread}");
         }
     }
 
@@ -573,7 +721,7 @@ mod tests {
                 "#13 finished by pull request #46 into release\\u{1b}: Thirteenth",
                 "#14 pull request, merged into release\\u{1b}: Fourteenth",
                 "GitHub was not read: GitHub is away",
-                "Next network attempt after Unix timestamp 500",
+                "Run this again to ask GitHub again",
             ]
         );
         let output = |report: &issue_status::Report| CommandOutput {
@@ -623,10 +771,11 @@ mod tests {
 
     #[test]
     fn human_status_counts_passing_checks_and_links_finished_failures() {
-        let key = target("Owner/Repo", "github.com", 7).unwrap();
+        let key =
+            PullRequestKey::new(repository_key("Owner/Repo", "github.com").unwrap(), 7).unwrap();
         let link = "https://github.com/Owner/Repo/actions/runs/1/job/2";
         let pull_request = serde_json::from_value(serde_json::json!({
-            "number":7,"title":"Fix it","url":"https://github.com/Owner/Repo/pull/7","state":"OPEN",
+            "number":7,"title":"Fix\u{1b} \u{202e}it","url":"https://github.com/Owner/Repo/pull/7","state":"OPEN",
             "isDraft":false,"headRefName":"fix","headRefOid":"a".repeat(40),"baseRefName":"main",
             "mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED","reviewDecision":null,
             "updatedAt":"2026-11-09T00:00:00Z"}))
@@ -636,10 +785,10 @@ mod tests {
             serde_json::json!({"__typename":"CheckRun","name":"Formatting","status":"COMPLETED","conclusion":"SUCCESS"}),
             serde_json::json!({"__typename":"CheckRun","name":"Suites (tooling)","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":link}),
             serde_json::json!({"__typename":"CheckRun","name":"Script contracts","status":"IN_PROGRESS","conclusion":null,"detailsUrl":link}),
-            serde_json::json!({"__typename":"StatusContext","context":"lint","state":"ERROR","targetUrl":link,"description":"Lint crashed"}),
+            serde_json::json!({"__typename":"StatusContext","context":"li\u{202e}nt","state":"ERROR","targetUrl":link,"description":"Lint\u{9b}crashed"}),
             serde_json::json!({"__typename":"StatusContext","context":"deploy","state":"PENDING","targetUrl":link,"description":"Waiting"}),
         ];
-        let report = pr_status::Report {
+        let mut report = pr_status::Report {
             target: key,
             fetched_at: Some(100),
             age_seconds: Some(5),
@@ -667,6 +816,12 @@ mod tests {
                  ERROR: lint {link} (Lint crashed)\n  PENDING: deploy",
                 "a".repeat(40)
             )
+        );
+        report.error = Some("GitHub is away\u{1b}[2J".into());
+        assert_eq!(
+            human(&report),
+            "github.com/Owner/Repo #7: status unavailable (snapshot 5s old)\n\
+             GitHub is away\\u{1b}[2J"
         );
     }
 }

@@ -21,6 +21,7 @@ mod checkout_watch;
 mod client;
 mod commands;
 mod control_gate;
+mod damaged;
 mod delivery;
 mod device_stats;
 mod device_trust;
@@ -282,6 +283,11 @@ pub enum HostError {
     /// Another runtime directory's daemon serves this instance's saved data.
     #[error("{0}")]
     StateInUse(crate::instance::state_claim::StateInUse),
+    /// The saved data holds an update's checkpoint from another boot that
+    /// another computer saved, or that can't be replayed any more and isn't
+    /// shown to be this computer's.
+    #[error("{}", crate::terminal::HostedTerminalStartError::UpdateFromAnotherBoot)]
+    UpdateFromAnotherBoot,
 }
 
 impl From<PlatformError> for HostError {
@@ -986,10 +992,20 @@ pub(crate) fn observe_fixture_startup(phase: &'static str, error: Option<&str>) 
     crate::fixture_startup::observe(phase, error);
 }
 
-/// Saves the conversation IDs an abandoned update's checkpoint alone records,
-/// so the chats they name resume their conversations rather than start new
-/// ones. The archive stays as evidence; a later start finds nothing to save.
+/// Saves the conversation IDs and terminal resume hints an abandoned update's
+/// checkpoint alone records, so the panes they name resume their conversations
+/// rather than start new ones. The archive stays as evidence; a later start
+/// finds nothing to save. An update that a reboot ended or a person abandoned
+/// stays pending on disk until all it recorded is saved and what couldn't be is
+/// reported, so a start that ends anywhere in between leaves the rest to the
+/// next.
 fn save_abandoned_identities(host: &SharedHost) {
+    /// A way to a conversation that needs neither its card nor its ID.
+    const RESUME_IT: &str =
+        "choose Resume chat in the new tab (+) menu and look for it under its folder.";
+    use crate::model::TerminalId;
+    use crate::upgrade::handoff::{AbandonedArchive, UnattachedChat};
+    use std::collections::BTreeSet;
     // A daemon without its shared model has nothing to save them to.
     let Ok(registry) = agent_execution::registry(host) else {
         return;
@@ -1011,39 +1027,164 @@ fn save_abandoned_identities(host: &SharedHost) {
     };
     // A conversation restore reattached is its holder's to name: that
     // reattachment saves the identity it confirmed, through the lineage it
-    // authenticates.
-    let restored: std::collections::BTreeSet<_> = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .chats
-        .keys()
-        .copied()
-        .collect();
-    for checkpoint in checkpoints {
-        let checkpoint = match checkpoint {
-            Ok(checkpoint) => checkpoint,
+    // authenticates. An adopted terminal likewise reports its own hint.
+    let (restored, hosted, ended) = {
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        (
+            state.chats.keys().copied().collect::<BTreeSet<_>>(),
+            state.terminals.keys().copied().collect::<BTreeSet<_>>(),
+            state.update_ended_by_reboot.take(),
+        )
+    };
+    let listeners = host.codex_listeners();
+    // Latest last. This start's own is missing on disk if noting it failed.
+    let set_aside = store.set_aside();
+    let (mut pending, abandoned) = (set_aside.sources, set_aside.abandoned);
+    if let Some(ended) = ended
+        && !pending.contains(&ended)
+    {
+        pending.push(ended);
+    }
+    let (mut unread, mut undecodable) = (false, false);
+    let mut checkpoints: Vec<_> = checkpoints
+        .filter_map(|archive| match archive {
+            Ok(AbandonedArchive::Read(checkpoint)) => Some(checkpoint),
+            Ok(AbandonedArchive::Undecodable { name, error }) => {
+                undecodable = true;
+                tracing::warn!(archive = name, %error, "cannot understand an abandoned update's checkpoint");
+                None
+            }
             Err(error) => {
-                tracing::warn!(%error, "cannot read an abandoned update's conversation IDs");
-                continue;
+                unread = true;
+                tracing::warn!(%error, "cannot read an abandoned update's checkpoint");
+                None
+            }
+        })
+        .collect();
+    let missing: Vec<_> = pending
+        .iter()
+        .filter(|ended| {
+            !checkpoints
+                .iter()
+                .any(|checkpoint| checkpoint.proof == **ended)
+        })
+        .cloned()
+        .collect();
+    if unread && !missing.is_empty() {
+        // Its conversations could then learn an older update's IDs, which
+        // nothing replaces later.
+        tracing::warn!("cannot read an update set aside; the next start saves what it recorded");
+        return;
+    }
+    // An archive fills only what a pane lacks, so the newest goes first: an
+    // older update must not name a conversation the pane moved on from. One
+    // that doesn't say when it was saved comes after all that do. The order in
+    // which updates were set aside settles the rest.
+    checkpoints.sort_by_key(|checkpoint| {
+        let ended = pending.iter().position(|ended| *ended == checkpoint.proof);
+        std::cmp::Reverse((checkpoint.saved_at_ms, ended))
+    });
+    // One whose archive is gone has nothing left to save.
+    let mut unsaved = if undecodable { missing } else { Vec::new() };
+    // What a newer archive couldn't save here, no older one may.
+    let mut unsettled = BTreeSet::<TerminalId>::new();
+    let mut hinted = BTreeSet::<TerminalId>::new();
+    let mut settled = Vec::<TerminalId>::new();
+    let mut lost: Vec<UnattachedChat> = Vec::new();
+    for checkpoint in checkpoints {
+        let just_ended = pending.contains(&checkpoint.proof);
+        // Someone may have worked on after the update that they abandoned, so
+        // its hints only fill in for missing ones.
+        let by_reboot = just_ended && !abandoned.contains(&checkpoint.proof);
+        let ending = if by_reboot {
+            "This computer restarted during the update"
+        } else {
+            "The update was abandoned"
+        };
+        let mut failed = false;
+        // Without a terminal's full lineage, fewer panes are known to be its.
+        let checkpoint = match store.expand_terminal_history((*checkpoint).clone()) {
+            Ok(expanded) => expanded,
+            Err(error) => {
+                failed = true;
+                tracing::warn!(%error, "cannot read which terminals an abandoned update's came from");
+                *checkpoint
             }
         };
+        for (source, previous) in checkpoint
+            .terminals
+            .iter()
+            .map(|terminal| (&terminal.source, &terminal.previous_sources))
+            .chain(
+                checkpoint
+                    .carried
+                    .iter()
+                    .map(|terminal| (&terminal.source, &terminal.previous_sources)),
+            )
+            .filter(|(source, _)| !hosted.contains(&source.id))
+        {
+            if unsettled.contains(&source.id) {
+                continue;
+            }
+            // Only the newest to name a terminal may replace its pane's hint.
+            let newest = hinted.insert(source.id);
+            let saved = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .save_checkpoint_hint(source, previous, by_reboot && newest);
+            match saved {
+                Ok(true) => tracing::info!(terminal = %source.id,
+                    "saved a resume hint only the abandoned update recorded"),
+                Ok(false) => {}
+                Err(error) => {
+                    failed = true;
+                    unsettled.insert(source.id);
+                    tracing::warn!(terminal = %source.id, %error,
+                        "cannot save the abandoned update's resume hint for this terminal");
+                }
+            }
+        }
         let unheld: Vec<_> = checkpoint
             .chats
             .into_iter()
-            .filter(|chat| !restored.contains(&chat.source.id))
+            .filter(|chat| {
+                !restored.contains(&chat.source.id) && !unsettled.contains(&chat.source.id)
+            })
             .collect();
         let saved = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .save_checkpoint_identities(&unheld);
+            .save_checkpoint_identities(&unheld, &listeners);
         if !saved.written.is_empty() {
             tracing::info!(chats = ?saved.written, "saved conversation IDs only the abandoned update recorded");
+            // An earlier start may have reported that it couldn't.
+            if just_ended {
+                settled.extend(&saved.written);
+            }
         }
+        failed |= !saved.failed.is_empty();
+        unsettled.extend(saved.failed.iter().map(|(chat, _)| *chat));
+        // A person learns once of an ID this update cost its card. Older
+        // archives are read at every start, long after they were acted on.
+        let mut tell = |chat: TerminalId, reason: String| {
+            if just_ended
+                && !lost.iter().any(|told| told.summary.id == chat)
+                && let Some(entry) = unheld.iter().find(|entry| entry.source.id == chat)
+            {
+                lost.push(UnattachedChat::stopped(entry.clone(), reason));
+            }
+        };
         for chat in saved.unrecoverable {
             let conversation = unheld
                 .iter()
                 .find(|entry| entry.source.id == chat)
                 .and_then(|entry| entry.launch.session_id.as_deref());
+            tell(
+                chat,
+                format!(
+                    "{ending}, and this chat's card has since moved on to another conversation. To open this one again, {RESUME_IT}"
+                ),
+            );
             tracing::warn!(
                 %chat,
                 conversation,
@@ -1052,7 +1193,24 @@ fn save_abandoned_identities(host: &SharedHost) {
         }
         for (chat, error) in saved.failed {
             tracing::warn!(%chat, %error, "cannot save the abandoned update's ID for this chat; a later start tries again unless it is reopened first");
+            tell(
+                chat,
+                format!(
+                    "{ending}, and the conversation's ID could not be saved to its card: {error}. If its card opens without it, {RESUME_IT}"
+                ),
+            );
         }
+        if failed && just_ended {
+            unsaved.push(checkpoint.proof);
+        }
+    }
+    if let Err(error) = store.record_unattached(&lost, &settled) {
+        tracing::warn!(%error, "cannot report the chats whose conversation IDs were not saved");
+        return;
+    }
+    pending.retain(|ended| !unsaved.contains(ended));
+    if let Err(error) = store.forget_set_aside(&pending) {
+        tracing::warn!(%error, "cannot note that an update set aside is settled; the next start checks it again");
     }
 }
 
@@ -1083,7 +1241,12 @@ fn open_chat_deliveries(
 ) -> io::Result<(Option<Arc<crate::chat::runtime::Deliveries>>, bool)> {
     use crate::chat::runtime::Deliveries;
 
-    match Deliveries::open() {
+    let path = || {
+        crate::instance::project_dirs()
+            .map(|directories| directories.data_dir().join(Deliveries::FILE_NAME))
+            .ok_or_else(|| "the data directory is unavailable".to_owned())
+    };
+    match path().and_then(|path| Deliveries::open(&path, damaged::open_or_copy)) {
         Ok(deliveries) => return Ok((Some(Arc::new(deliveries)), true)),
         Err(error) if require_durable_workspace => {
             return Err(io::Error::other(format!(
@@ -1110,7 +1273,7 @@ fn open_chat_deliveries(
         let Some(deliveries) = fallback.upgrade() else {
             return service::Next::Stop;
         };
-        match deliveries.restore_persistence() {
+        match path().and_then(|path| deliveries.restore_persistence(&path, damaged::open_or_copy)) {
             Ok(()) => {
                 tracing::info!("the persistent message delivery ledger is available again");
                 service::Next::Stop
@@ -1131,6 +1294,36 @@ fn open_chat_deliveries(
 #[cfg(target_os = "linux")]
 mod workspace_reopen;
 
+/// Reads all of the service's databases once, when the start's own work is
+/// done: a fault of the disk can lie for long where nothing reads.
+fn look_for_damage() {
+    let looked = std::thread::Builder::new()
+        .name("cagents-damage-check".into())
+        .spawn(|| {
+            std::thread::sleep(Duration::from_secs(60));
+            if let Err(error) = model::Registry::look_for_damage() {
+                tracing::warn!(%error, "the workspace registry could not be checked for damage");
+            }
+            let Some(directories) = crate::instance::project_dirs() else {
+                return;
+            };
+            for store in [
+                schedules::FILE_NAME,
+                unfinished::FILE_NAME,
+                work::FILE_NAME,
+                notifications::FILE_NAME,
+                crate::chat::runtime::Deliveries::FILE_NAME,
+            ] {
+                if let Err(error) = damaged::look(&directories.data_dir().join(store)) {
+                    tracing::warn!(%error, store, "a database could not be checked for damage");
+                }
+            }
+        });
+    if let Err(error) = looked {
+        tracing::warn!(%error, "the service's databases are not checked for damage");
+    }
+}
+
 fn workspace_reopening(_host: &SharedHost) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -1150,7 +1343,13 @@ fn open_workspace(
     require_durable_workspace: bool,
     managed_candidate: bool,
 ) -> io::Result<(state::WorkspaceConnections, bool)> {
-    let mut registry = model::Registry::open().map_err(|error| {
+    // An update or its way back needs the registry as it was left.
+    let opened = if require_durable_workspace || managed_candidate {
+        model::Registry::open()
+    } else {
+        model::Registry::open_or_repair()
+    };
+    let mut registry = opened.map_err(|error| {
         io::Error::other(format!("Cannot reopen the shared workspace model: {error}"))
     })?;
     match crate::agent_execution::concurrency::Setting::configured() {
@@ -1306,7 +1505,7 @@ fn initialize_serving_host(
         }
     }
     let codex_listeners = chat::CodexListenerRoots::in_runtime_directory(&paths.directory);
-    let native_chat_capacity = crate::native_chat_capacity::load()? as usize;
+    let native_chat_capacity = crate::native_chat_capacity::load_or_default() as usize;
     let (chat_deliveries, durable_deliveries) = open_chat_deliveries(require_durable_workspace)?;
     let prompt_cache = Arc::new(agent_execution::prompt_cache::Calibration::installation());
     host.services().set_chat_deliveries(chat_deliveries);
@@ -1367,6 +1566,7 @@ fn initialize_serving_host(
         }
     };
     collect_transcript_caches(&paths.directory);
+    look_for_damage();
     // There can be thousands, and nothing waits for them.
     let swept = std::thread::Builder::new()
         .name("cagents-codex-temp".into())
@@ -1530,9 +1730,15 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut state = HostState::new(proof);
     if saved_state_claim.is_some() {
-        state
-            .device_id
-            .set(Some(crate::device::load_or_create_id(&receipt_root)?));
+        // Only other computers need the ID, and they refuse a daemon that
+        // reports none. Everything on this one opens without it.
+        match crate::device::load_or_create_id(&receipt_root) {
+            Ok(id) => state.device_id.set(Some(id)),
+            Err(error) => tracing::error!(
+                %error,
+                "this computer's device ID cannot be read; computers that saved it cannot connect until the next start that can read it"
+            ),
+        }
     }
     state
         .exited_queue_archive
@@ -1593,18 +1799,21 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         None
     };
     #[cfg(target_os = "macos")]
-    let mut cutover_checkpoint = {
-        if standby.is_none()
-            && let Err(error) = crate::update::retire_completed_cutover_checkpoint()
-        {
-            tracing::warn!(%error, "could not retire the selected daemon's verified checkpoint");
-        }
-        Some(if parked_installed.is_some() {
-            crate::update::CutoverStartupCheckpoint::Unsettled
-        } else {
-            crate::update::cutover_startup_checkpoint().map_err(io::Error::other)?
-        })
-    };
+    if standby.is_none()
+        && let Err(error) = crate::update::retire_completed_cutover_checkpoint()
+    {
+        tracing::warn!(%error, "could not retire the selected daemon's verified checkpoint");
+    }
+    // Before anything reads the checkpoint to replay, park or settle it.
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    let ended_by_reboot =
+        update_recovery::set_aside_ended_by_reboot(&host, saved_state_claim.as_ref())?;
+    #[cfg(target_os = "macos")]
+    let mut cutover_checkpoint = Some(if parked_installed.is_some() || ended_by_reboot {
+        crate::update::CutoverStartupCheckpoint::Unsettled
+    } else {
+        crate::update::cutover_startup_checkpoint().map_err(io::Error::other)?
+    });
     #[cfg(target_os = "macos")]
     if let Some(crate::update::CutoverStartupCheckpoint::ParkedReady { digest, .. }) =
         &cutover_checkpoint
@@ -1852,6 +2061,20 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("admission released", None);
     crate::diagnostics::record(crate::diagnostics::Event::Ready);
+    // Restore has settled what an earlier boot left, so the claim needs to name
+    // only this one. Until here, a start that ended passed the earlier on, and
+    // one whose restore failed or was cut short still must.
+    let failed = matches!(
+        host.startup_state(),
+        crate::terminal_ipc::StartupState::Retained { .. }
+    );
+    if !failed
+        && !crate::daemon::termination_requested()
+        && let Some(claim) = &saved_state_claim
+        && let Err(error) = claim.serving()
+    {
+        tracing::warn!(%error, "could not record that this daemon serves the saved data; if this computer restarts during the next update, cagents may refuse to start");
+    }
     // Only once this daemon holds its lease and serves: a start that failed
     // must not leave a later one from a login thinking it started at boot.
     match crate::instance::record_daemon_started_at_boot(&paths.directory) {
@@ -1879,6 +2102,13 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             .unwrap_or_else(|p| p.into_inner())
             .startup_recovery()
             .is_some();
+    if recovered_prepared {
+        // Nothing starts them later: the recovery's report says so too.
+        tracing::warn!(
+            "messages between sessions, scheduled runs, automations and the Work board are off \
+             after recovering an update; they start with the next start of this daemon"
+        );
+    }
     if !recovery_only
         && let Err(error) = account_lifecycle::repair_released_home_markers(Arc::downgrade(&host))
     {
@@ -2065,6 +2295,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     let mut ordinary_cleanup_finished = false;
     let mut cleanup_retries = OwnerCleanupRetries::default();
     let mut listener_retry_at = None;
+    // An accept failure is said once until a client is accepted again.
+    let mut accept_warned = false;
     let mut sealed_deliveries = None;
     let mut lifecycle = lifecycle::Lifecycle::new();
     tracing::info!(
@@ -2335,7 +2567,10 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             #[cfg(all(test, target_os = "linux"))]
             fixture_user.as_ref(),
         ) {
-            Ok(()) => None,
+            Ok(()) => {
+                accept_warned = false;
+                None
+            }
             // Nothing is pending. Park until a peer connects, a client thread
             // exits, a holder exits, a signal arrives, or a scheduled deadline
             // expires. There is no periodic polling timer.
@@ -2343,6 +2578,14 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                 daemon::wait_for_activity_until(&listener, deadline, holders).err()
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => None,
+            Err(error) if crate::descriptor::transient_accept_error(&error) => {
+                if !accept_warned {
+                    tracing::warn!(%error, "could not accept a client; retrying");
+                }
+                accept_warned = true;
+                listener_retry_at = Some(Instant::now() + Duration::from_millis(100));
+                None
+            }
             Err(error) => Some(error),
         };
         if let Some(error) = fatal {
@@ -2544,6 +2787,11 @@ fn finish_shutdown_owners(
     runtime_error: &mut Option<io::Error>,
     close_deliveries: bool,
 ) -> bool {
+    // That the person confirmed the exit is on disk before their agents end by
+    // it, or a daemon killed meanwhile would leave them to the next as cut off.
+    if let Some(unfinished) = host.services().unfinished() {
+        unfinished.keep();
+    }
     let (handles, deliveries) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         if !close_deliveries && state.ordinary_exit_cleanup_blocked() {
@@ -2627,6 +2875,7 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
             state.has_committed_upgrade(),
         )
     };
+    agent_execution::continuation::owe_ended_modes(host, &chats);
     if !upgrading && let Some(registry) = host.services().execution_registry() {
         registry
             .lock()

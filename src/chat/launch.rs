@@ -139,6 +139,11 @@ impl Launch {
     /// cannot prove which mode was confirmed; it proves the recipe differs from
     /// the resume by nothing else.
     pub fn resumes_in_terminal(&self, recipe: &LaunchRecipe) -> bool {
+        if self.provider == Provider::Codex {
+            // Older daemons kept the permission options of the launch.
+            return self.terminal_recipe_with_permission_mode(None).as_ref() == Ok(recipe)
+                || self.terminal_recipe().as_ref() == Some(recipe);
+        }
         let mode = if self.provider.speaks_acp() {
             // An exact resume can leave its original mode unnamed.
             if self.terminal_recipe_with_permission_mode(None).as_ref() == Ok(recipe) {
@@ -156,6 +161,15 @@ impl Launch {
             return true;
         }
         if self.provider == Provider::Antigravity {
+            if mode.as_deref() == Some(ANTIGRAVITY_BYPASS) {
+                // Older daemons issued the switch without the session mode.
+                return confirmed.is_ok_and(|mut legacy| {
+                    if let Some(acp) = self.provider.acp() {
+                        write_acp_permission_mode(&mut legacy, self.provider, acp, None);
+                    }
+                    legacy == *recipe
+                });
+            }
             if let Some(range) =
                 crate::agent::antigravity::terminal_permission_override(&recipe.arguments)
             {
@@ -311,6 +325,8 @@ pub fn apply_terminal_permission_mode(
         if let Some(mode) = mode {
             apply_claude_permission_mode(recipe, mode);
         }
+    } else if provider == Provider::Codex {
+        crate::agent::codex::apply_permission_mode(&mut recipe.arguments, mode)?;
     } else if provider == Provider::Antigravity {
         apply_antigravity_terminal_permission_mode(recipe, mode)?;
     }
@@ -346,6 +362,12 @@ pub(super) fn apply_antigravity_terminal_permission_mode(
     };
     if mode == ANTIGRAVITY_BYPASS {
         apply_native_permission_mode(recipe, provider, ANTIGRAVITY_BYPASS);
+        write_acp_permission_mode(
+            recipe,
+            provider,
+            acp,
+            Some(crate::agent::antigravity::BYPASS_SESSION_MODE),
+        );
         return Ok(());
     }
 

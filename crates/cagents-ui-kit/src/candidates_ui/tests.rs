@@ -143,7 +143,7 @@ fn pull_requests_are_listed_around_an_open_one() {
         with("comet", "d", 4, 1),
     ];
     let mut state = viewing(board(&["atlas", "comet"], items.clone()), Vec::new());
-    state.set_pull_request_filter(PullRequestFilter::Any);
+    state.set_pull_request_filter(PullRequestFilter::With);
     let beside = |state: &State, project: &str, number, forward| -> Vec<u64> {
         let project = format!("/{project}/.git");
         (state
@@ -171,7 +171,7 @@ fn pull_requests_are_listed_around_an_open_one() {
         with("atlas", "d", 7, 4),
     ];
     let mut state = viewing(board(&["atlas"], twice.clone()), Vec::new());
-    state.set_pull_request_filter(PullRequestFilter::Any);
+    state.set_pull_request_filter(PullRequestFilter::With);
     state.go_on_from(CardRef::of(&twice[0]));
     assert_eq!(beside(&state, "atlas", 5, true), [6, 7]);
     state.go_on_from(CardRef::of(&twice[2]));
@@ -202,6 +202,8 @@ fn pressing(key: &str, modifiers: Modifiers) -> keyboard::Event {
         "Up" => Key::Named(Named::ArrowUp),
         "Home" => Key::Named(Named::Home),
         "End" => Key::Named(Named::End),
+        "PageDown" => Key::Named(Named::PageDown),
+        "PageUp" => Key::Named(Named::PageUp),
         "Enter" => Key::Named(Named::Enter),
         "Escape" => Key::Named(Named::Escape),
         character => Key::Character(character.into()),
@@ -215,6 +217,15 @@ fn pressing(key: &str, modifiers: Modifiers) -> keyboard::Event {
         text: None,
         repeat: false,
     }
+}
+
+/// The key of `code` pressed on a layout that types `character` with it.
+fn typing(character: &str, code: keyboard::key::Code, modifiers: Modifiers) -> keyboard::Event {
+    let mut event = pressing(character, modifiers);
+    if let keyboard::Event::KeyPressed { physical_key, .. } = &mut event {
+        *physical_key = keyboard::key::Physical::Code(code);
+    }
+    event
 }
 
 /// Presses a key the view answers, and does what it asks for.
@@ -392,7 +403,7 @@ fn leaving_a_page_returns_the_keyboard_to_its_row() {
 #[test]
 fn typing_finds_work_and_enter_opens_the_first() {
     let mut state = viewing(two_projects(), Vec::new());
-    state.update(Action::Step(1));
+    state.update(Action::Step(ListStep::Next));
     // As the project's name does.
     state.update(Action::Query("s".into()));
     assert_eq!(shown(&state), ["First", "Second", "1 older"]);
@@ -418,7 +429,7 @@ fn typing_finds_work_and_enter_opens_the_first() {
 
     // Escape empties the field, then leaves it for the list.
     state.update(Action::Query("third".into()));
-    state.update(Action::Step(1));
+    state.update(Action::Step(ListStep::Next));
     let effects = state.update(Action::ClearFilter);
     assert!(matches!(effects[..], [Effect::Focus(_)]), "{effects:?}");
     assert_eq!(shown(&state).len(), 6);
@@ -447,13 +458,14 @@ fn a_list_of_pull_requests_waits_for_github_before_it_says_there_are_none() {
         assert!(shown(&state).is_empty());
         state
     };
-    let none = "Nothing with a pull request";
+    let none = "No open pull requests";
     let mut state = on(work::Forge::Pending, None);
     assert!(says(&state, "Reading your work…"));
-    assert!(!says(&state, none) && !says(&state, "Show all"));
+    assert!(!says(&state, none) && !says(&state, "Show 3 branches"));
     // The other project's have been read.
     state.update(Action::Project(Some("/comet/.git".into())));
-    assert!(says(&state, "Nothing with a pull request in comet"));
+    state.update(Action::PullRequests(PullRequestFilter::With));
+    assert!(says(&state, "No open pull requests in comet"));
 
     // Git couldn't be read, so GitHub won't be asked.
     assert!(says(
@@ -461,27 +473,20 @@ fn a_list_of_pull_requests_waits_for_github_before_it_says_there_are_none() {
         none
     ));
 
-    let mut state = on(
-        work::Forge::Unavailable {
-            reason: "gh is not signed in".into(),
-        },
-        None,
-    );
+    let unavailable = || work::Forge::Unavailable {
+        reason: "gh is not signed in".into(),
+    };
+    let mut state = on(unavailable(), None);
     assert!(says(&state, "Couldn’t read the pull requests"));
-    assert!(says(&state, "Show all"));
-    // Another choice beside it doesn't hide the cause.
-    state.update(Action::WorkedOn(true));
-    assert!(says(&state, "Couldn’t read the pull requests"));
-    // Nor does a search, which may be for one of those.
+    assert!(says(&state, "Show 3 branches"));
+    // Nor does a search hide the cause, which may be for one of those.
     state.update(Action::Query("nowhere".into()));
     assert!(says(&state, "The pull requests couldn’t be read."));
 
     // With no branch to offer in their place either.
     let mut board = two_projects();
     board.items.clear();
-    board.projects[0].forge = work::Forge::Unavailable {
-        reason: "gh is not signed in".into(),
-    };
+    board.projects[0].forge = unavailable();
     let mut state = viewing(board, Vec::new());
     state.update(Action::PullRequests(PullRequestFilter::With));
     assert!(says(&state, "Couldn’t read the pull requests"));
@@ -494,85 +499,165 @@ fn a_list_of_pull_requests_waits_for_github_before_it_says_there_are_none() {
     assert!(says(&on(synced, None), none));
 }
 
-/// With nothing listed, the view says what was looked for, or which choices
-/// leave nothing. Work that only those hide is one press away, and what is
-/// typed stays.
+/// Two projects' branches, and one pull request of the second.
+fn with_a_pull_request() -> Board {
+    let mut board = two_projects();
+    let mut opened = branch("comet", "d", "wip", 1);
+    opened.pull_request = Some(pull_request(48, "Keep labels upright"));
+    board.items.push(opened);
+    board
+}
+
+/// Work that has no pull request yet is not behind an empty list: it opens on
+/// the branches, and on the pull requests again once there is one.
 #[test]
-fn an_empty_list_says_what_hides_the_work_and_offers_it_again() {
+fn a_project_without_a_pull_request_opens_on_its_branches() {
+    let mut state = viewing(two_projects(), Vec::new());
+    state.set_pull_request_filter(PullRequestFilter::With);
+    assert_eq!(state.pull_request_filter(), PullRequestFilter::Without);
+    assert_eq!(shown(&state).len(), 6);
+
+    state.show_board(Some(&Arc::new(with_a_pull_request())));
+    state.shown_again(true);
+    assert_eq!(state.pull_request_filter(), PullRequestFilter::With);
+    assert_eq!(shown(&state), ["Keep labels upright"]);
+
+    // So does each project, and the choice that is kept stays what it was.
+    let project = |name: &str| Action::Project(Some(format!("/{name}/.git").into()));
+    assert!(state.update(project("atlas")).is_empty());
+    assert_eq!(state.pull_request_filter(), PullRequestFilter::Without);
+    state.update(project("comet"));
+    assert_eq!(state.pull_request_filter(), PullRequestFilter::With);
+
+    // Letting go of it lists both, and that is kept.
+    let effects = state.update(Action::PullRequests(PullRequestFilter::Any));
+    assert!(
+        matches!(
+            effects[..],
+            [Effect::SavePullRequestFilter(PullRequestFilter::Any)]
+        ),
+        "{effects:?}"
+    );
+    assert_eq!(shown(&state), ["Keep labels upright", "Third"]);
+    state.set_pull_request_filter(PullRequestFilter::With);
+
+    // Nor is that chosen by looking for a branch in the other projects.
+    state.update(project("atlas"));
+    state.update(Action::Query("third".into()));
+    assert!(says(&state, "Look in all projects"));
+    let effects = state.update(Action::ShowElsewhere);
+    assert!(matches!(effects[..], [Effect::Reveal(_)]), "{effects:?}");
+    assert_eq!(shown(&state), ["Third"]);
+    // The window hands over what the settings keep after every change.
+    state.set_pull_request_filter(PullRequestFilter::With);
+    state.shown_again(true);
+    assert_eq!(shown(&state), ["Third"]);
+    state.update(Action::Query(String::new()));
+
+    // Someone who asks for the pull requests is shown that there are none.
+    state.update(project("atlas"));
+    state.update(Action::PullRequests(PullRequestFilter::With));
+    assert!(says(&state, "No open pull requests in atlas"));
+    state.show_board(Some(&Arc::new(two_projects())));
+    state.shown_again(true);
+    assert_eq!(state.pull_request_filter(), PullRequestFilter::With);
+
+    // GitHub may still have some.
+    for forge in [
+        work::Forge::Pending,
+        work::Forge::Unavailable {
+            reason: "gh is not signed in".into(),
+        },
+    ] {
+        let mut board = two_projects();
+        board.projects[0].forge = forge;
+        let mut state = viewing(board, Vec::new());
+        state.set_pull_request_filter(PullRequestFilter::With);
+        assert_eq!(state.pull_request_filter(), PullRequestFilter::With);
+    }
+}
+
+/// With nothing listed, the view says what there is none of. Work that the
+/// choices in the header leave out is one press away, and what is typed
+/// stays.
+#[test]
+fn an_empty_list_says_what_it_lacks_and_where_there_is_work() {
     let mut state = viewing(two_projects(), Vec::new());
     state.update(Action::Query("no such thing".into()));
     assert!(says(&state, "Nothing matches “no such thing”"));
-    assert!(!says(&state, "Show all"), "there is nothing more to show");
+    assert!(state.elsewhere().is_none(), "there is nothing more to show");
+    assert!(state.update(Action::ShowElsewhere).is_empty());
 
-    let project = |name: &str| Action::Project(Some(format!("/{name}/.git").into()));
     let with = || Action::PullRequests(PullRequestFilter::With);
-    let without = || Action::PullRequests(PullRequestFilter::Without);
-    for (choices, words) in [
-        (vec![with()], "Nothing with a pull request"),
-        (vec![Action::WorkedOn(true)], "Nothing being worked on"),
-        (
-            vec![Action::WorkedOn(true), without()],
-            "Nothing matches these filters",
-        ),
-        (
-            vec![project("atlas"), with()],
-            "Nothing with a pull request in atlas",
-        ),
-        (vec![project("empty")], "Nothing in empty"),
-    ] {
-        let mut state = viewing(two_projects(), Vec::new());
-        for choice in choices {
-            state.update(choice);
-        }
-        assert!(shown(&state).is_empty(), "{words}");
-        assert!(says(&state, words), "{words}");
-        assert!(says(&state, "Show all"), "{words}");
-        state.update(Action::ShowAll);
-        assert_eq!(shown(&state).len(), 6, "{words}");
-    }
-
-    // The keyboard goes on in the list.
     let mut state = viewing(two_projects(), Vec::new());
     state.update(with());
-    state.update(Action::Query("third".into()));
-    assert!(says(&state, "Nothing matches “third”"));
-    assert!(says(
-        &state,
-        "Branches without a pull request are left out."
-    ));
-    let effects = state.update(Action::ShowAll);
-    assert!(matches!(effects[..], [Effect::Reveal(_)]), "{effects:?}");
-    assert_eq!(shown(&state), ["Third"]);
-    assert_eq!(current(&state).as_deref(), Some("Third"));
-
-    // Only that search was widened. The settings, taken again as the list is
-    // read, leave it so, and the list goes back to them once it is cleared.
-    state.set_pull_request_filter(PullRequestFilter::With);
-    assert_eq!(shown(&state), ["Third"]);
-    state.update(Action::ClearFilter);
-    assert_eq!(state.pull_request_filter(), PullRequestFilter::With);
-
-    // Its project comes back with it.
-    state.update(project("comet"));
-    state.update(Action::Query("third".into()));
-    state.update(Action::ShowAll);
-    assert_eq!(state.filter.project, None);
-    state.update(Action::ClearFilter);
-    assert_eq!(state.filter.project, Some("/comet/.git".into()));
-    state.update(Action::Project(None));
-
-    // Pressed with nothing typed, it is a choice about the list, and kept.
-    let effects = state.update(Action::ShowAll);
+    assert!(says(&state, "No open pull requests"));
+    // The old row is not counted, as the header doesn't count it.
+    assert!(says(&state, "Show 3 branches"));
+    let effects = state.update(Action::ShowElsewhere);
     assert!(
         matches!(
             effects[..],
             [
                 Effect::Reveal(_),
-                Effect::SavePullRequestFilter(PullRequestFilter::Any)
+                Effect::SavePullRequestFilter(PullRequestFilter::Without)
             ]
         ),
         "{effects:?}"
     );
+    assert_eq!(shown(&state).len(), 6);
+
+    // The keyboard goes on in the list.
+    state.update(with());
+    state.update(Action::Query("third".into()));
+    assert!(says(&state, "Nothing matches “third”"));
+    assert!(says(&state, "Show 1 branch"));
+    state.update(Action::ShowElsewhere);
+    assert_eq!(shown(&state), ["Third"]);
+    assert_eq!(current(&state).as_deref(), Some("Third"));
+
+    // It is in another project, which no setting keeps.
+    state.update(Action::Project(Some("/atlas/.git".into())));
+    assert!(says(&state, "Nothing matches “third”"));
+    assert!(says(&state, "Look in all projects"));
+    let effects = state.update(Action::ShowElsewhere);
+    assert!(matches!(effects[..], [Effect::Reveal(_)]), "{effects:?}");
+    assert_eq!(state.filter.project, None);
+    assert_eq!(shown(&state), ["Third"]);
+
+    let mut state = viewing(two_projects(), Vec::new());
+    state.update(Action::PullRequests(PullRequestFilter::Without));
+    state.update(Action::Project(Some("/empty/.git".into())));
+    assert!(says(&state, "No branches without a pull request in empty"));
+    assert!(says(&state, "Look in all projects"));
+
+    // No agent is on any of it.
+    let mut state = viewing(two_projects(), Vec::new());
+    state.update(Action::WorkedOn(true));
+    assert!(says(&state, "No agent is at work"));
+    assert!(says(&state, "Show 3 candidates without an agent"));
+    state.update(with());
+    assert!(says(&state, "No agent is on a pull request"));
+    assert!(says(&state, "Show 3 branches without an agent"));
+    state.update(Action::ShowElsewhere);
+    assert_eq!(shown(&state).len(), 6);
+}
+
+/// The daemon sends the board again each time it has read the projects. The
+/// rows are worked out again only when that found something.
+#[test]
+fn a_board_with_the_same_work_leaves_the_rows_alone() {
+    let mut state = viewing(two_projects(), Vec::new());
+    state.rows[0].title = "As it was".into();
+    let mut later = two_projects();
+    later.generated_at_unix_ms += 5_000;
+    later.projects[0].scanned_at_unix_ms = Some(NOW + 5_000);
+    state.show_board(Some(&Arc::new(later.clone())));
+    assert_eq!(state.rows[0].title, "As it was");
+    assert_eq!(state.board.as_deref(), Some(&later), "but it is the board");
+    later.items[0].subject = Some("Reworded".into());
+    state.show_board(Some(&Arc::new(later)));
+    assert!(state.rows.iter().all(|row| row.title != "As it was"));
 }
 
 /// While someone goes through the list, work that changes stays where it is
@@ -581,8 +666,8 @@ fn an_empty_list_says_what_hides_the_work_and_offers_it_again() {
 #[test]
 fn rows_hold_their_places_until_the_person_comes_back() {
     let mut state = viewing(two_projects(), Vec::new());
-    state.update(Action::Step(1));
-    state.update(Action::Step(1));
+    state.update(Action::Step(ListStep::Next));
+    state.update(Action::Step(ListStep::Next));
     assert_eq!(current(&state).as_deref(), Some("Second"));
     let changed = board(
         &["atlas", "comet"],
@@ -665,8 +750,8 @@ fn no_project_offers_a_folder_to_open() {
 fn the_rows_are_options_the_keyboard_moves_through_and_keep_their_node() {
     use iced_accessibility::{A11yId, accesskit::NodeId};
     let mut state = viewing(two_projects(), Vec::new());
-    state.update(Action::Step(1));
-    let effects = state.update(Action::Step(1));
+    state.update(Action::Step(ListStep::Next));
+    let effects = state.update(Action::Step(ListStep::Next));
     let focused = match effects.as_slice() {
         [Effect::Reveal(id)] => NodeId::from(A11yId::from(id.clone())),
         effects => panic!("{effects:?}"),
@@ -902,9 +987,14 @@ fn a_row_says_that_its_agent_stopped_or_has_no_usage_left() {
     settled.sort();
     assert_eq!(settled, [session(1), session(2)]);
     item.sessions = vec![agent(2, ActivityState::Approval)];
-    let asking = row_name(&state(&item, &[(session(2), limit.clone())]));
+    let mut waits = state(&item, &[(session(2), limit.clone())]);
+    let asking = row_name(&waits);
     assert!(asking.contains("Waiting for your permission"), "{asking}");
     assert!(!asking.contains("Out of usage"), "{asking}");
+    // Its question is answered in its chat, a key away.
+    waits.update(Action::Step(ListStep::Next));
+    let opens = waits.key(&pressing("c", Modifiers::empty()));
+    assert!(matches!(opens, Some(Action::OpenChat(chat)) if chat == session(2)));
 
     // Tried again, it is at work before the daemon takes its record back.
     item.sessions = vec![agent(2, ActivityState::Working)];
@@ -1739,7 +1829,13 @@ fn an_answer_for_a_page_since_left_never_lands_on_another() {
     assert_ne!(state.page_visit(), Some(left));
     state.update(Action::Answer(
         left,
-        page::Action::Commits("topic-1".into(), Ok(Vec::new())),
+        page::Action::Commits(Ok(git::Log {
+            tips: git::Tips {
+                head: "a".repeat(40),
+                merge_base: None,
+            },
+            commits: Vec::new(),
+        })),
     ));
     state.update(Action::Answer(
         left,
@@ -1761,8 +1857,38 @@ fn an_answer_for_a_page_since_left_never_lands_on_another() {
     assert_eq!(page.id(), second.id);
     assert_ne!(page.candidate().map(|c| c.id), Some(first.id));
 
-    // A dismissal asked to delete its worktree still does, though its
-    // page was left before the answer came.
+    // A channel created for a page since left updates the list without
+    // opening that channel over the other open page.
+    let channel_id = ChannelId::from_uuid(uuid::Uuid::from_u128(42));
+    let mut with_channel = first.clone();
+    with_channel.channel = Some(channel_id);
+    let effects = state.update(Action::Answer(
+        left,
+        page::Action::ChannelReady(Ok(Box::new(with_channel))),
+    ));
+    assert!(
+        matches!(effects.as_slice(), [Effect::List(..)]),
+        "{effects:?}"
+    );
+    assert_eq!(
+        state
+            .candidates()
+            .iter()
+            .find(|c| c.id == first.id)
+            .and_then(|c| c.channel),
+        Some(channel_id)
+    );
+    assert_eq!(state.page().map(Page::id), Some(second.id));
+    assert_eq!(
+        state
+            .page()
+            .and_then(Page::candidate)
+            .and_then(|c| c.channel),
+        None
+    );
+
+    // A dismissal asked to delete its worktree still does, and updates the
+    // list without touching the other open page.
     let mut gone = first.clone();
     gone.state = CandidateState::Discarded;
     let effects = state.update(Action::Answer(
@@ -1770,9 +1896,23 @@ fn an_answer_for_a_page_since_left_never_lands_on_another() {
         page::Action::Discarded(true, Ok(Box::new(gone))),
     ));
     assert!(
-        matches!(effects.as_slice(), [Effect::Page(page::Effect::DeleteWorktree(path))] if *path == first.worktree),
+        matches!(
+            effects.as_slice(),
+            [Effect::Page(page::Effect::DeleteWorktree(path)), Effect::List(..)]
+                if *path == first.worktree
+        ),
         "{effects:?}"
     );
+    assert_eq!(shown(&state), ["Second"]);
+    assert_eq!(
+        state
+            .candidates()
+            .iter()
+            .find(|c| c.id == first.id)
+            .map(|c| &c.state),
+        Some(&CandidateState::Discarded)
+    );
+    assert_eq!(state.page().map(Page::id), Some(second.id));
     // A dismissal that failed says so, though no page is left to show it.
     let effects = state.update(Action::Answer(
         left,
@@ -1788,8 +1928,372 @@ fn an_answer_for_a_page_since_left_never_lands_on_another() {
         page::Action::Sent(uuid::Uuid::from_u128(9), Err("the author stopped".into())),
     ));
     assert!(
-        matches!(effects.as_slice(), [Effect::Notice { text, details: Some(details), warning: true }] if text.starts_with("Your feedback couldn’t be sent.") && details == "the author stopped"),
+        matches!(effects.as_slice(), [Effect::Notice { text, details: Some(details), warning: true }] if text.starts_with("Your feedback may not have arrived.") && details == "the author stopped"),
         "{effects:?}"
+    );
+}
+
+#[test]
+fn dismissing_a_candidate_and_going_back_before_the_daemon_answers_updates_the_list() {
+    let first = candidate(1, "First", 200);
+    let second = candidate(2, "Second", 100);
+    let mut state = listed(vec![first.clone(), second.clone()]);
+    state.update(Action::Check(filed(1)));
+    assert_eq!(picked(&state), ["First"]);
+    let stale_effects = state.update(Action::Refresh);
+    let [Effect::List(stale_ticket, _)] = stale_effects[..] else {
+        panic!("{stale_effects:?}");
+    };
+    state.open_page(first.id);
+    let left = state.page_visit().expect("a page is open");
+    press(&mut state, "Escape", Modifiers::empty());
+    assert!(state.page().is_none());
+    assert_eq!(shown(&state), ["First", "Second"]);
+    assert_eq!(current(&state).as_deref(), Some("First"));
+
+    // Keeping the worktree still drops the candidate from the list and
+    // selection, cancels the stale in-flight read, and starts a fresh one.
+    let mut gone = first.clone();
+    gone.state = CandidateState::Discarded;
+    let effects = state.update(Action::Answer(
+        left,
+        page::Action::Discarded(false, Ok(Box::new(gone.clone()))),
+    ));
+    let [Effect::List(fresh_ticket, _)] = effects[..] else {
+        panic!("{effects:?}");
+    };
+    assert_ne!(fresh_ticket, stale_ticket);
+    assert_eq!(shown(&state), ["Second"]);
+    assert!(state.selected().is_empty());
+    assert_eq!(current(&state).as_deref(), Some("Second"));
+    assert_eq!(
+        state
+            .candidates()
+            .iter()
+            .find(|c| c.id == first.id)
+            .map(|c| &c.state),
+        Some(&CandidateState::Discarded)
+    );
+    state.update(Action::Listed(
+        stale_ticket,
+        Ok(Some(Listed::new(
+            vec![first.clone(), second.clone()],
+            Vec::new(),
+            None,
+        ))),
+    ));
+    assert_eq!(shown(&state), ["Second"]);
+
+    // Deleting the worktree still emits DeleteWorktree alongside updating the
+    // list and reading it again.
+    let mut state = listed(vec![first.clone(), second.clone()]);
+    state.update(Action::Check(filed(1)));
+    state.open_page(first.id);
+    let left = state.page_visit().expect("a page is open");
+    state.update(Action::Back);
+    let effects = state.update(Action::Answer(
+        left,
+        page::Action::Discarded(true, Ok(Box::new(gone.clone()))),
+    ));
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [Effect::Page(page::Effect::DeleteWorktree(path)), Effect::List(..)]
+                if *path == first.worktree
+        ),
+        "{effects:?}"
+    );
+    assert_eq!(shown(&state), ["Second"]);
+    assert!(state.selected().is_empty());
+
+    // When the worktree is already gone, no deletion is requested, yet the
+    // list still updates and refreshes.
+    let mut state = listed(vec![first.clone(), second.clone()]);
+    state.open_page(first.id);
+    let left = state.page_visit().expect("a page is open");
+    state.update(Action::Back);
+    let mut already_gone = gone.clone();
+    already_gone.worktree_gone = true;
+    let effects = state.update(Action::Answer(
+        left,
+        page::Action::Discarded(true, Ok(Box::new(already_gone))),
+    ));
+    assert!(
+        matches!(effects.as_slice(), [Effect::List(..)]),
+        "{effects:?}"
+    );
+    assert_eq!(shown(&state), ["Second"]);
+
+    // Reopening the same candidate before the dismissal answers updates both
+    // the reopened page and the list, and cancels stale in-flight List and
+    // Show reads so neither can revert it back to open.
+    let mut state = listed(vec![first.clone(), second.clone()]);
+    state.update(Action::Check(filed(1)));
+    let stale_list_effects = state.update(Action::Refresh);
+    let [Effect::List(stale_list_ticket, _)] = stale_list_effects[..] else {
+        panic!("{stale_list_effects:?}");
+    };
+    state.open_page(first.id);
+    let left = state.page_visit().expect("a page is open");
+    state.update(Action::Back);
+    let reopened_effects = state.open_page(first.id);
+    let [
+        Effect::Page(page::Effect::Show {
+            ticket: stale_page_ticket,
+            ..
+        }),
+    ] = reopened_effects[..]
+    else {
+        panic!("{reopened_effects:?}");
+    };
+    let reopened = state.page_visit().expect("the reopened page is open");
+    assert_ne!(reopened, left);
+    let effects = state.update(Action::Answer(
+        left,
+        page::Action::Discarded(true, Ok(Box::new(gone))),
+    ));
+    let [
+        Effect::Page(page::Effect::Show {
+            ticket: fresh_page_ticket,
+            ..
+        }),
+        Effect::Page(page::Effect::DeleteWorktree(path)),
+        Effect::List(fresh_list_ticket, _),
+    ] = effects.as_slice()
+    else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(*path, first.worktree);
+    assert_ne!(*fresh_page_ticket, stale_page_ticket);
+    assert_ne!(*fresh_list_ticket, stale_list_ticket);
+    assert_eq!(
+        state.page().and_then(Page::candidate).map(|c| &c.state),
+        Some(&CandidateState::Discarded)
+    );
+    assert_eq!(shown(&state), ["Second"]);
+    assert!(state.selected().is_empty());
+
+    // Neither the pre-dismissal Shown nor the pre-dismissal Listed can revert
+    // the reopened page or the list back to open.
+    state.update(Action::Answer(
+        reopened,
+        page::Action::Shown(
+            stale_page_ticket,
+            Ok(Some(Box::new(page::Shown {
+                candidate: first.clone(),
+                timeline: TimelinePage {
+                    events: Vec::new(),
+                    earlier: None,
+                    through_ms: None,
+                },
+                sessions: Vec::new(),
+                revision: None,
+            }))),
+        ),
+    ));
+    state.update(Action::Listed(
+        stale_list_ticket,
+        Ok(Some(Listed::new(vec![first, second], Vec::new(), None))),
+    ));
+    assert_eq!(
+        state.page().and_then(Page::candidate).map(|c| &c.state),
+        Some(&CandidateState::Discarded)
+    );
+    assert_eq!(shown(&state), ["Second"]);
+
+    // Dismissing on an open page whose candidate isn't in `self.candidates`
+    // yet (`newer` is `None`) still clears its row from the selection.
+    let item = branch("atlas", "a", "First", 1);
+    let mut state = viewing(board(&["atlas"], vec![item.clone()]), Vec::new());
+    state.update(Action::Check(CardRef::of(&item)));
+    assert_eq!(picked(&state), ["First"]);
+    let mut unlisted = candidate(1, "First", 200);
+    unlisted.project = "/atlas/.git".into();
+    unlisted.branch = "a".into();
+    state.open_page(unlisted.id);
+    let visit = state.page_visit().expect("a page is open");
+    unlisted.state = CandidateState::Discarded;
+    let effects = state.update(Action::Answer(
+        visit,
+        page::Action::Discarded(false, Ok(Box::new(unlisted))),
+    ));
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [Effect::Page(page::Effect::Show { .. }), Effect::List(..)]
+        ),
+        "{effects:?}"
+    );
+    assert!(state.selected().is_empty());
+}
+
+#[test]
+fn opening_a_channel_and_going_back_before_the_daemon_answers_still_opens_it() {
+    let first = candidate(1, "First", 200);
+    let second = candidate(2, "Second", 100);
+    let channel_id = ChannelId::from_uuid(uuid::Uuid::from_u128(42));
+    let mut with_channel = first.clone();
+    with_channel.channel = Some(channel_id);
+
+    let mut state = listed(vec![first.clone(), second.clone()]);
+    let stale_effects = state.update(Action::Refresh);
+    let [Effect::List(stale_ticket, _)] = stale_effects[..] else {
+        panic!("{stale_effects:?}");
+    };
+    state.open_page(first.id);
+    let left = state.page_visit().expect("a page is open");
+    state.update(Action::Back);
+
+    let effects = state.update(Action::Answer(
+        left,
+        page::Action::ChannelReady(Ok(Box::new(with_channel.clone()))),
+    ));
+    let [
+        Effect::Page(page::Effect::OpenChannel(opened)),
+        Effect::List(fresh_ticket, _),
+    ] = effects[..]
+    else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(opened, channel_id);
+    assert_ne!(fresh_ticket, stale_ticket);
+    assert_eq!(
+        state
+            .candidates()
+            .iter()
+            .find(|c| c.id == first.id)
+            .and_then(|c| c.channel),
+        Some(channel_id)
+    );
+    // The pre-channel list read arriving late cannot clear the channel.
+    state.update(Action::Listed(
+        stale_ticket,
+        Ok(Some(Listed::new(
+            vec![first.clone(), second.clone()],
+            Vec::new(),
+            None,
+        ))),
+    ));
+    assert_eq!(
+        state
+            .candidates()
+            .iter()
+            .find(|c| c.id == first.id)
+            .and_then(|c| c.channel),
+        Some(channel_id)
+    );
+
+    // A failure to open the channel still surfaces as a notice after leaving.
+    let effects = state.update(Action::Answer(
+        left,
+        page::Action::ChannelReady(Err("the daemon refused".into())),
+    ));
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [Effect::Notice { text, details: Some(details), warning: true }]
+                if text == "The channel couldn’t be opened." && details == "the daemon refused"
+        ),
+        "{effects:?}"
+    );
+
+    // Reopening the same candidate before the channel answer arrives updates
+    // the reopened page and the list, opens the channel, and cancels stale
+    // in-flight List and Show reads so neither can clear the channel.
+    let mut state = listed(vec![first.clone(), second.clone()]);
+    let stale_list_effects = state.update(Action::Refresh);
+    let [Effect::List(stale_list_ticket, _)] = stale_list_effects[..] else {
+        panic!("{stale_list_effects:?}");
+    };
+    state.open_page(first.id);
+    let left = state.page_visit().expect("a page is open");
+    state.update(Action::Back);
+    let reopened_effects = state.open_page(first.id);
+    let [
+        Effect::Page(page::Effect::Show {
+            ticket: stale_page_ticket,
+            ..
+        }),
+    ] = reopened_effects[..]
+    else {
+        panic!("{reopened_effects:?}");
+    };
+    let reopened = state.page_visit().expect("the reopened page is open");
+    assert_ne!(reopened, left);
+    let effects = state.update(Action::Answer(
+        left,
+        page::Action::ChannelReady(Ok(Box::new(with_channel))),
+    ));
+    let [
+        Effect::Page(page::Effect::Show {
+            ticket: fresh_page_ticket,
+            ..
+        }),
+        Effect::Page(page::Effect::OpenChannel(opened)),
+        Effect::List(fresh_list_ticket, _),
+    ] = effects.as_slice()
+    else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(*opened, channel_id);
+    assert_ne!(*fresh_page_ticket, stale_page_ticket);
+    assert_ne!(*fresh_list_ticket, stale_list_ticket);
+    assert_eq!(
+        state
+            .page()
+            .and_then(Page::candidate)
+            .and_then(|c| c.channel),
+        Some(channel_id)
+    );
+    assert_eq!(
+        state
+            .candidates()
+            .iter()
+            .find(|c| c.id == first.id)
+            .and_then(|c| c.channel),
+        Some(channel_id)
+    );
+
+    // Neither the pre-channel Shown nor the pre-channel Listed can clear the
+    // channel on the reopened page or in the list.
+    state.update(Action::Answer(
+        reopened,
+        page::Action::Shown(
+            stale_page_ticket,
+            Ok(Some(Box::new(page::Shown {
+                candidate: first.clone(),
+                timeline: TimelinePage {
+                    events: Vec::new(),
+                    earlier: None,
+                    through_ms: None,
+                },
+                sessions: Vec::new(),
+                revision: None,
+            }))),
+        ),
+    ));
+    state.update(Action::Listed(
+        stale_list_ticket,
+        Ok(Some(Listed::new(
+            vec![first.clone(), second],
+            Vec::new(),
+            None,
+        ))),
+    ));
+    assert_eq!(
+        state
+            .page()
+            .and_then(Page::candidate)
+            .and_then(|c| c.channel),
+        Some(channel_id)
+    );
+    assert_eq!(
+        state
+            .candidates()
+            .iter()
+            .find(|c| c.id == first.id)
+            .and_then(|c| c.channel),
+        Some(channel_id)
     );
 }
 
@@ -2072,6 +2576,72 @@ fn feedback_nobody_heard_the_end_of_is_settled_by_the_timeline() {
     assert!(back.unsent_feedback().is_empty());
 }
 
+/// The answer to feedback can be lost though it arrived. The timeline says so
+/// before or after, and then nothing offers to send it again.
+#[test]
+fn feedback_that_arrived_is_not_offered_again_when_its_answer_is_lost() {
+    use crate::{
+        agent_execution::mailbox,
+        model::{AgentId, MessageId},
+    };
+    let message = MessageId::from_uuid(uuid::Uuid::from_u128(5));
+    let posted = |state| FeedbackDelivery::AuthorMailbox { message, state };
+    let agent = AgentId::new();
+    let started = FeedbackDelivery::Started {
+        agent,
+        session: None,
+    };
+    let unstarted = FeedbackDelivery::FailedToStart {
+        agent,
+        reason: "no agent".into(),
+    };
+    for (delivery, arrived) in [
+        (FeedbackDelivery::Sent { message }, true),
+        (started, true),
+        (posted(Some(mailbox::State::Pending)), true),
+        (posted(None), false),
+        (FeedbackDelivery::Pending, false),
+        (FeedbackDelivery::Failed("stopped".into()), false),
+        (unstarted, false),
+    ] {
+        for read_first in [true, false] {
+            let mut state = page_on(candidate(1, "First", 100), Vec::new());
+            write(&mut state, "Split this function");
+            let outgoing = sent(&state.update(Action::Page(page::Action::Send)));
+            let mut event = receipt(&outgoing).event;
+            if let EventKind::Feedback { delivery: now, .. } = &mut event.kind {
+                *now = delivery.clone();
+            }
+            let read = Action::Page(page::Action::EarlierRead(Ok(TimelinePage {
+                events: vec![event],
+                earlier: None,
+                through_ms: None,
+            })));
+            let lost = Action::Page(page::Action::Sent(
+                outgoing.id,
+                Err("the connection was lost".into()),
+            ));
+            let answers = if read_first {
+                [read, lost]
+            } else {
+                [lost, read]
+            };
+            for answer in answers {
+                state.update(answer);
+            }
+            assert_eq!(
+                state.unsent_feedback().is_empty(),
+                arrived,
+                "{delivery:?}, read first: {read_first}"
+            );
+            assert_eq!(
+                state.page().unwrap().composer_text().trim(),
+                if arrived { "" } else { "Split this function" }
+            );
+        }
+    }
+}
+
 /// A failed send whose words were then cleared leaves nothing unsent once it
 /// is dismissed; words still there stay.
 #[test]
@@ -2097,6 +2667,59 @@ fn a_failed_send_can_be_dismissed_on_its_page() {
         state.update(Action::Page(page::Action::Compose(edit)));
     }
     assert!(state.unsent_feedback().is_empty());
+}
+
+/// A review is sent from Files changed, so its failure is said there too, once
+/// on each tab, with its comments still to be sent.
+#[test]
+fn a_review_that_failed_says_so_on_every_tab() {
+    let mut state = page_on(candidate(1, "First", 100), Vec::new());
+    state.set_local(true);
+    state.update(Action::Page(page::Action::Tab(PageTab::Files)));
+    state.update(Action::Page(page::Action::Compared(Ok(Arc::new(
+        one_changed_file(),
+    )))));
+    state.update(Action::Page(page::Action::Comment(0, 3)));
+    state.update(Action::Page(page::Action::Draft(
+        text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new("Rename this".into()))),
+    )));
+    state.update(Action::Page(page::Action::SaveDraft));
+    let review = sent(&state.update(Action::Page(page::Action::SendReview)));
+    state.update(Action::Page(page::Action::Sent(
+        review.id,
+        Err("the review is too long".into()),
+    )));
+    for tab in [PageTab::Files, PageTab::Commits, PageTab::Conversation] {
+        state.update(Action::Page(page::Action::Tab(tab)));
+        let work = work_ui::State::default();
+        let controls = crate::ui_controls::accessibility_probe::control_bounds(
+            state.view(&work, false, &crate::daemon_health::State::Responsive),
+            900.0,
+        );
+        for name in ["Try again", "Send to a new chat", "Dismiss this error"] {
+            assert_eq!(
+                controls.iter().filter(|(shown, _)| shown == name).count(),
+                1,
+                "{name} on {tab:?}: {controls:?}"
+            );
+        }
+    }
+    assert_eq!(state.page().unwrap().drafts()[0].text, "Rename this");
+
+    // Dismissing it leaves the keyboard on something the tab shows.
+    for (tab, focused) in [
+        (PageTab::Conversation, page::COMPOSER_ID),
+        (PageTab::Files, page::BACK_ID),
+    ] {
+        state.update(Action::Page(page::Action::Tab(tab)));
+        let effects = state.update(Action::Page(page::Action::DismissFailure));
+        assert!(
+            matches!(&effects[..], [Effect::Page(page::Effect::Focus(id))]
+                if *id == widget::Id::new(focused)),
+            "{effects:?}"
+        );
+    }
+    assert_eq!(state.page().unwrap().drafts().len(), 1);
 }
 
 /// The daemon's word that it took `outgoing` and is delivering it.
@@ -2229,7 +2852,7 @@ fn a_projects_mark_selects_all_of_its_rows_and_lets_them_go() {
     let mark = |state: &mut State, project: &str| {
         state.update(Action::CheckProject(project.into()));
     };
-    state.update(Action::Step(1));
+    state.update(Action::Step(ListStep::Next));
     state.update(Action::ToggleCurrent);
     mark(&mut state, "/atlas/.git");
     assert_eq!(picked(&state), ["First", "Second"]);
@@ -2247,8 +2870,8 @@ fn the_keyboard_arrives_on_a_row() {
     let mut state = inbox();
     let first = state.shown[0].clone();
     assert_eq!(state.keyboard_focus(), Some(row_id(&first)));
-    state.update(Action::Step(1));
-    state.update(Action::Step(1));
+    state.update(Action::Step(ListStep::Next));
+    state.update(Action::Step(ListStep::Next));
     let second = state.shown[1].clone();
     assert_eq!(state.keyboard_focus(), Some(row_id(&second)));
 }
@@ -2441,6 +3064,59 @@ fn shift_and_the_arrows_select_up_to_the_row_reached() {
     assert_eq!(picked(&state), ["First", "Second", "Third"]);
 }
 
+/// The page keys go as far as still shows the row they left, and select with
+/// Shift as the arrows do.
+#[test]
+fn page_keys_step_by_what_the_list_shows() {
+    let none = Modifiers::empty();
+    let mut state = inbox();
+    // Room for three rows.
+    let height = list::height_of(&[Line::Row(0), Line::Row(1), Line::Row(2)]);
+    state.scroll.set((0.0, height));
+    press(&mut state, "Home", none);
+    let mut walked = Vec::new();
+    for key in ["PageDown", "PageDown", "PageDown", "PageUp"] {
+        press(&mut state, key, none);
+        walked.extend(current(&state));
+    }
+    assert_eq!(
+        walked,
+        ["Candidate 3", "Candidate 5", "Candidate 6", "Candidate 4"]
+    );
+    press(&mut state, "Home", none);
+    press(&mut state, "PageDown", Modifiers::SHIFT);
+    assert_eq!(
+        picked(&state),
+        ["Candidate 1", "Candidate 2", "Candidate 3"]
+    );
+}
+
+/// The letters the view answers are found by their keys on a layout of
+/// another script.
+#[test]
+fn letters_answer_on_cyrillic_and_greek_layouts() {
+    use keyboard::key::Code;
+    let none = Modifiers::empty();
+    let mut state = listed(vec![candidate(1, "One", 10)]);
+    state.set_halts(HashMap::from([(session(1), cut_off(None))]));
+    press(&mut state, "Home", none);
+    assert!(matches!(
+        state.key(&typing("ф", Code::KeyA, Modifiers::CTRL)),
+        Some(Action::SelectAll)
+    ));
+    for character in ["с", "ψ"] {
+        assert!(matches!(
+            state.key(&typing(character, Code::KeyC, none)),
+            Some(Action::OpenChat(chat)) if chat == session(1)
+        ));
+    }
+    state.open_page(id(1));
+    assert!(matches!(
+        state.key(&typing("с", Code::KeyC, none)),
+        Some(Action::Page(page::Action::FocusComposer))
+    ));
+}
+
 /// Before the list is drawn, no key acts on rows nobody sees.
 #[test]
 fn keys_wait_for_the_list() {
@@ -2451,7 +3127,7 @@ fn keys_wait_for_the_list() {
     }
     assert!(state.key(&pressing("a", Modifiers::CTRL)).is_none());
     assert!(state.update(Action::OpenCurrent).is_empty());
-    assert!(state.update(Action::Step(1)).is_empty());
+    assert!(state.update(Action::Step(ListStep::Next)).is_empty());
     read(&mut state, Ok(Vec::new()));
     assert_eq!(press(&mut state, "Down", Modifiers::empty()).len(), 1);
 }
@@ -2724,10 +3400,9 @@ fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll(
             .any(|effect| matches!(effect, Effect::Page(page::Effect::Commits(_)))),
         "opening Commits starts a read: {effects:?}"
     );
-    state.update(Action::Page(page::Action::Commits(
-        "topic-1".into(),
-        Err("git rev-list failed".into()),
-    )));
+    state.update(Action::Page(page::Action::Commits(Err(
+        "git rev-list failed".into(),
+    ))));
     let shown = page_controls(&state);
     assert!(
         shown.iter().any(|name| name == "Try again"),
@@ -2741,10 +3416,9 @@ fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll(
         "Try again rereads Commits: {retried:?}"
     );
     // Fail again, then switch away and back: showing the tab retries automatically.
-    state.update(Action::Page(page::Action::Commits(
-        "topic-1".into(),
-        Err("git rev-list failed again".into()),
-    )));
+    state.update(Action::Page(page::Action::Commits(Err(
+        "git rev-list failed again".into(),
+    ))));
     state.update(Action::Page(page::Action::Tab(PageTab::Conversation)));
     let switched = state.update(Action::Page(page::Action::Tab(PageTab::Commits)));
     assert!(
@@ -2756,10 +3430,9 @@ fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll(
     // Fail three consecutive times on scheduled polls (backoff 2 s, 4 s, 8 s):
     // after the 3rd failure, a 5-second page poll skips retrying until the
     // 8-second backoff elapses, while an explicit RetryRead still retries at once.
-    state.update(Action::Page(page::Action::Commits(
-        "topic-1".into(),
-        Err("still unavailable 1".into()),
-    )));
+    state.update(Action::Page(page::Action::Commits(Err(
+        "still unavailable 1".into(),
+    ))));
     // 1st failure wait is 2 s (< 5 s PAGE_POLL), so the first 5 s poll retries.
     state.age_page(page::PAGE_POLL);
     let poll_ticket = state
@@ -2781,10 +3454,9 @@ fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll(
         "page poll retries Commits once its 2 s backoff elapses: {retried_1:?}"
     );
     // 2nd failure (4 s wait) -> 5 s poll retries.
-    state.update(Action::Page(page::Action::Commits(
-        "topic-1".into(),
-        Err("still unavailable 2".into()),
-    )));
+    state.update(Action::Page(page::Action::Commits(Err(
+        "still unavailable 2".into(),
+    ))));
     state.age_page(page::PAGE_POLL);
     let poll_ticket = state
         .freshen_page()
@@ -2802,10 +3474,9 @@ fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll(
         "page poll retries Commits once its 4 s backoff elapses: {retried_2:?}"
     );
     // 3rd failure (8 s wait) -> a 5 s poll must NOT hammer Git yet.
-    state.update(Action::Page(page::Action::Commits(
-        "topic-1".into(),
-        Err("still unavailable 3".into()),
-    )));
+    state.update(Action::Page(page::Action::Commits(Err(
+        "still unavailable 3".into(),
+    ))));
     state.age_page(page::PAGE_POLL);
     let poll_ticket = state
         .freshen_page()
@@ -2842,10 +3513,9 @@ fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll(
     );
     // 4th failure (16 s wait) -> an explicit RetryRead still bypasses backoff
     // immediately.
-    state.update(Action::Page(page::Action::Commits(
-        "topic-1".into(),
-        Err("still unavailable 4".into()),
-    )));
+    state.update(Action::Page(page::Action::Commits(Err(
+        "still unavailable 4".into(),
+    ))));
     let explicit = state.update(Action::Page(page::Action::RetryRead));
     assert!(
         explicit
@@ -3034,6 +3704,100 @@ fn an_unchanged_page_is_kept_and_read_in_full_once_a_minute() {
     );
 }
 
+/// A chat's start moves no revision, so the page reads everything until it
+/// shows the start, but not for ever where nothing will tell of one.
+#[test]
+fn a_page_reads_in_full_while_a_chat_is_to_start() {
+    use crate::candidates::SessionStatus;
+
+    let revision = crate::candidates::Revision {
+        epoch: uuid::Uuid::from_u128(9),
+        sequence: 5,
+    };
+    let agent = crate::model::AgentId::new();
+    // Feedback sent to a new agent, and the link to its chat.
+    let events = |chat: Option<TerminalId>, status: SessionStatus| {
+        [
+            EventKind::Feedback {
+                id: uuid::Uuid::from_u128(7),
+                feedback: Feedback::Comment("Keep the order".into()),
+                destination: FeedbackDestination::NewSession {
+                    provider: None,
+                    account: None,
+                },
+                delivery: FeedbackDelivery::Started {
+                    agent,
+                    session: chat,
+                },
+            },
+            EventKind::SessionLinked {
+                agent: Some(agent),
+                session: chat,
+                status,
+            },
+        ]
+        .into_iter()
+        .zip(1..)
+        .map(|(kind, sequence)| Event {
+            sequence,
+            at_ms: 10,
+            kind,
+        })
+        .collect::<Vec<_>>()
+    };
+    let show = |effects: Vec<Effect>| {
+        effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Page(page::Effect::Show { ticket, known, .. }) => Some((ticket, known)),
+                _ => None,
+            })
+            .expect("the page is read")
+    };
+    let answer = |state: &mut State, ticket, events| {
+        state.update(Action::Page(page::Action::Shown(
+            ticket,
+            Ok(Some(Box::new(page::Shown {
+                candidate: candidate(1, "Waits", 10),
+                timeline: TimelinePage {
+                    events,
+                    earlier: None,
+                    through_ms: None,
+                },
+                sessions: Vec::new(),
+                revision: Some(revision),
+            }))),
+        )));
+    };
+    let poll = |state: &mut State| {
+        state.age_page(page::PAGE_POLL);
+        show(state.freshen_page())
+    };
+
+    let mut state = State::default();
+    let (ticket, _) = show(state.open_page(id(1)));
+    answer(&mut state, ticket, events(None, SessionStatus::Pending));
+    let (ticket, known) = poll(&mut state);
+    assert_eq!(known, None, "a check would not tell that the chat started");
+
+    // One that never starts is waited for no longer for being read again.
+    state.age_page(page::STARTS_WITHIN);
+    answer(&mut state, ticket, events(None, SessionStatus::Pending));
+    let (_, known) = poll(&mut state);
+    assert_eq!(known, Some(revision), "the wait for a start ends");
+
+    // An older daemon never adds the chat to the feedback, but its link tells.
+    for chat in [Some(session(3)), None] {
+        let mut state = State::default();
+        let (ticket, _) = show(state.open_page(id(1)));
+        answer(&mut state, ticket, events(None, SessionStatus::Pending));
+        let (ticket, _) = poll(&mut state);
+        answer(&mut state, ticket, events(chat, SessionStatus::Running));
+        let (_, known) = poll(&mut state);
+        assert_eq!(known, Some(revision), "{chat:?} has started");
+    }
+}
+
 #[test]
 fn page_stale_notice_offers_try_again_and_defers_during_daemon_outage() {
     let controls = |state: &State, health: &crate::daemon_health::State| {
@@ -3157,6 +3921,48 @@ fn a_row_says_where_its_work_is_in_the_steward_queue() {
     assert!(!row_name(&state).contains("steward"));
 }
 
+/// Work that was to be merged says that no pull request was found from its
+/// branch once GitHub was read after its run ended.
+#[test]
+fn a_row_to_be_merged_says_that_no_pull_request_was_found_for_it() {
+    use crate::steward_ui::test_support::entry;
+    use steward::{Mode, Queue, State as Stage};
+    let item = branch("atlas", "a", "First", 1);
+    let detached = Item {
+        key: work::ItemKey::Worktree("/trees/atlas-a".into()),
+        ..item.clone()
+    };
+    let name = |item: &Item, forge: work::Forge| {
+        let mut done = entry(ItemRef::of(item), Stage::Done);
+        done.mode = Mode::Merge;
+        done.finished_at_unix_ms = Some(NOW);
+        let mut board = board(&["atlas"], vec![item.clone()]);
+        board.projects[0].forge = forge;
+        let mut state = viewing(board, Vec::new());
+        state.set_steward(Some(Arc::new(Queue {
+            entries: vec![done],
+        })));
+        row_name(&state)
+    };
+    let synced = |at_unix_ms| work::Forge::Synced {
+        at_unix_ms,
+        error: None,
+    };
+    let known = "Finished · no pull request found in the steward queue";
+    let unknown = "Finished in the steward queue";
+    let later = NOW + 5 * 60_000;
+    for (item, forge, said) in [
+        (&item, synced(later), known),
+        (&item, synced(NOW), unknown),
+        (&item, work::Forge::Pending, unknown),
+        (&item, work::Forge::NotGitHub, unknown),
+        (&detached, synced(later), unknown),
+    ] {
+        let name = name(item, forge);
+        assert!(name.contains(said), "{name}");
+    }
+}
+
 #[test]
 fn a_menu_opened_on_one_of_several_selected_rows_marks_them_all() {
     let items = [
@@ -3206,6 +4012,88 @@ fn the_selected_work_is_marked_for_the_steward_queue() {
         }
     );
     assert_eq!(picked(&state), ["First", "Second"]);
+}
+
+/// One key puts the row it is on in the steward queue and takes it off again,
+/// or does so for all that are selected.
+#[test]
+fn s_marks_for_stewarding_and_takes_the_mark_back() {
+    use crate::steward_ui::test_support::entry;
+    use steward::{Queue, Request, State as Stage};
+    let items = [
+        branch("atlas", "a", "First", 1),
+        branch("atlas", "b", "Second", 2),
+    ];
+    let mut state = viewing(board(&["atlas"], items.to_vec()), Vec::new());
+    state.update(Action::Step(ListStep::Next));
+    let key = pressing("s", Modifiers::empty());
+    assert!(state.key(&key).is_none(), "there is no queue");
+    let asked = |state: &mut State| match &press(state, "s", Modifiers::empty())[..] {
+        [] => None,
+        [Effect::Steward(steward_ui::Command::Ask(asked))] => Some(asked.clone()),
+        effects => panic!("{effects:?}"),
+    };
+    let marks = |items: &[Item]| {
+        Some(Request::Mark {
+            items: items.iter().map(ItemRef::of).collect(),
+            mode: steward::Mode::Soft,
+        })
+    };
+    state.set_steward(Some(Arc::default()));
+    assert_eq!(asked(&mut state), marks(&items[..1]));
+
+    let waiting = entry(ItemRef::of(&items[0]), Stage::Queued);
+    let ids = vec![waiting.id];
+    state.set_steward(Some(Arc::new(Queue {
+        entries: vec![waiting],
+    })));
+    assert_eq!(asked(&mut state), Some(Request::Remove { ids }));
+    // Of two selected, the one not marked yet is.
+    state.update(Action::SelectAll);
+    assert_eq!(asked(&mut state), marks(&items[1..]));
+
+    // An agent has it, so there is nothing to take back.
+    state.update(Action::ClearSelection);
+    state.set_steward(Some(Arc::new(Queue {
+        entries: vec![entry(ItemRef::of(&items[0]), Stage::Running)],
+    })));
+    assert_eq!(asked(&mut state), None);
+}
+
+/// A pull request that lacks commits made in its worktree is not all there is
+/// to review. A branch without one has nothing to be behind.
+#[test]
+fn a_row_says_that_commits_of_its_pull_request_were_not_pushed() {
+    let said = "Has commits that aren’t pushed";
+    let mut item = branch("atlas", "a", "wip", 1);
+    item.head_comparison = Some(work::HeadComparison {
+        unpushed: Some(true),
+        unpulled: None,
+    });
+    let name = |item: &Item| row_name(&viewing(board(&["atlas"], vec![item.clone()]), Vec::new()));
+    assert!(!name(&item).contains(said));
+    item.pull_request = Some(pull_request(48, "Keep labels upright"));
+    assert!(name(&item).contains(said), "{}", name(&item));
+
+    // Beside feedback the person hasn't sent, its mark still says so.
+    let filed = Candidate {
+        project: "/atlas/.git".into(),
+        branch: "a".into(),
+        ..candidate(1, "Filed", NOW)
+    };
+    let mut state = viewing(board(&["atlas"], vec![item.clone()]), vec![filed.clone()]);
+    show(&mut state, filed, Vec::new());
+    write(&mut state, "Split this function");
+    state.update(Action::Back);
+    let both = row_name(&state);
+    let unsent = "You have feedback you haven’t sent";
+    assert!(both.contains(&format!(", {unsent}, {said}, ")), "{both}");
+
+    item.head_comparison = Some(work::HeadComparison {
+        unpushed: Some(false),
+        unpulled: Some(true),
+    });
+    assert!(!name(&item).contains(said));
 }
 
 /// Why the queue couldn't be changed is said on the page that asked, or by

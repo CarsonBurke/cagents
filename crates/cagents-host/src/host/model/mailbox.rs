@@ -10,7 +10,7 @@ use crate::{
         AcceptanceError, Lineage,
         mailbox::{Inbox, MAX_PENDING, Message, Party, Receipt, State},
     },
-    model::{MessageId, TerminalId},
+    model::{MIN_ID_PREFIX, MessageId, TerminalId, id_prefix},
 };
 use rusqlite::{
     Connection, Row, TransactionBehavior, params,
@@ -77,6 +77,23 @@ pub(super) fn return_run_message_in(
         params![run.to_string(), MESSAGE_RUN_KEY],
     )
     .map(|changed| changed == 1)
+    .map_err(Into::into)
+}
+
+/// Counts the message `run` was made of as read, in the transaction that ends
+/// the run for good: [`return_run_message_in`] then returns it to no queue.
+pub(super) fn read_run_message_in(
+    db: &Connection,
+    run: crate::model::RunId,
+) -> Result<(), super::ExecutionError> {
+    db.execute(
+        "UPDATE messages SET state = 'read'
+         WHERE state = 'delivered' AND delivery_claim IS NULL AND id = (
+             SELECT substr(idempotency_key, length(?2) + 1) FROM agent_runs
+             WHERE id = ?1 AND substr(idempotency_key, 1, length(?2)) = ?2)",
+        params![run.to_string(), MESSAGE_RUN_KEY],
+    )
+    .map(|_| ())
     .map_err(Into::into)
 }
 
@@ -182,6 +199,19 @@ fn earlier_message_waits(db: &Connection, id: MessageId, now: u64) -> Result<boo
     .map_err(|error| error.to_string())
 }
 
+/// Whether a session waits for the answer to a message that its recipient,
+/// who is also that of `id`, has yet to be given.
+fn recipient_is_awaited(db: &Connection, id: MessageId, now: u64) -> Result<bool, String> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages given JOIN messages m
+             ON m.recipient_lineage = given.recipient_lineage
+         WHERE given.id = ?1 AND m.state = 'pending' AND m.wait_until_ms > ?2)",
+        params![id.to_string(), now as i64],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
+
 /// How handing a pending message to its recipient agent fared.
 #[derive(Debug)]
 pub(crate) enum MessageHandoff {
@@ -276,31 +306,57 @@ impl ToSql for Recipient {
 /// Counts the messages left through a registry and the connections opened
 /// from it, so a thread can wait for the next without holding the registry.
 /// Anything else that should end such a wait, such as a peer being
-/// forgotten or the daemon stopping, notifies it too.
+/// forgotten or the daemon stopping, notifies it too. Changes to the live
+/// sessions are counted apart, for a relay that lists them.
 #[derive(Default)]
 pub(crate) struct MailPosted {
-    generation: std::sync::Mutex<u64>,
+    generations: std::sync::Mutex<Generations>,
     changed: std::sync::Condvar,
 }
 
+/// How many notifications there have been of each kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Generations {
+    pub(crate) mail: u64,
+    pub(crate) sessions: u64,
+}
+
 impl MailPosted {
+    fn locked(&self) -> std::sync::MutexGuard<'_, Generations> {
+        self.generations.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     pub(crate) fn notify(&self) {
-        *self.generation.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+        self.locked().mail += 1;
         self.changed.notify_all();
     }
 
-    /// How many notifications there have been.
-    pub(crate) fn generation(&self) -> u64 {
-        *self.generation.lock().unwrap_or_else(|p| p.into_inner())
+    /// A session started, ended or changed what a listing says of it.
+    pub(crate) fn notify_sessions(&self) {
+        self.locked().sessions += 1;
+        self.changed.notify_all();
     }
 
-    /// Waits until a notification after `seen`, or `deadline`.
+    pub(crate) fn generations(&self) -> Generations {
+        *self.locked()
+    }
+
+    /// Waits until a notification of mail after `seen`, or `deadline`.
     pub(crate) fn wait_past(&self, seen: u64, deadline: std::time::Instant) {
-        let generation = self.generation.lock().unwrap_or_else(|p| p.into_inner());
+        self.wait_while(deadline, |now| now.mail == seen);
+    }
+
+    /// Waits until a notification of either kind after `seen`, or
+    /// `deadline`.
+    pub(crate) fn wait_past_either(&self, seen: Generations, deadline: std::time::Instant) {
+        self.wait_while(deadline, |now| now == seen);
+    }
+
+    fn wait_while(&self, deadline: std::time::Instant, unchanged: impl Fn(Generations) -> bool) {
         let timeout = deadline.saturating_duration_since(std::time::Instant::now());
         drop(
             self.changed
-                .wait_timeout_while(generation, timeout, |generation| *generation == seen)
+                .wait_timeout_while(self.locked(), timeout, |now| unchanged(*now))
                 .unwrap_or_else(|p| p.into_inner()),
         );
     }
@@ -311,8 +367,8 @@ impl MailPosted {
 enum Posting<'a> {
     /// Left here, and recorded as a new message.
     New,
-    /// Left by a linked computer's session, which may send it again.
-    Relayed,
+    /// Named by whoever left it, who may leave it again.
+    Once,
     /// Carried from the linked device it names, which may give it again.
     Carried(&'a str),
 }
@@ -483,7 +539,7 @@ fn has_user_message(db: &Connection, message: &Message) -> Result<bool, Acceptan
     let existing = db
         .query_row(
             "SELECT recipient_lineage IS ?2
-                 AND sender_lineage IS NULL AND body = ?3
+                 AND sender_lineage IS NULL AND sender_device IS NULL AND body = ?3
              FROM messages WHERE id = ?1",
             params![
                 message.id.to_string(),
@@ -528,25 +584,25 @@ impl Registry {
     /// everyone's.
     pub(crate) fn post_message(&mut self, message: &Message) -> Result<(), AcceptanceError> {
         self.post_routed_message(message, None, Posting::New)
+            .map(drop)
     }
 
-    /// Records a reply a linked computer's session sent here, unless it was
-    /// kept already: that computer sends it again when it did not hear it was.
-    pub(crate) fn keep_relayed_message(
-        &mut self,
-        message: &Message,
-    ) -> Result<(), AcceptanceError> {
-        self.post_routed_message(message, None, Posting::Relayed)
+    /// Records a message whose ID its sender chose, unless it was kept already:
+    /// a sender that did not hear it was leaves it again.
+    pub(crate) fn keep_message_once(&mut self, message: &Message) -> Result<(), AcceptanceError> {
+        self.post_routed_message(message, None, Posting::Once)
+            .map(drop)
     }
 
     /// Records mail `device` carried here for a session of this computer,
     /// unless it was kept already: the device gives it again until it hears
-    /// it was kept. A reply to it goes back to the device.
+    /// it was kept. A reply to it goes back to the device. Returns whether it
+    /// was new here.
     pub(crate) fn keep_carried_message(
         &mut self,
         message: &Message,
         device: &str,
-    ) -> Result<(), AcceptanceError> {
+    ) -> Result<bool, AcceptanceError> {
         self.post_routed_message(message, None, Posting::Carried(device))
     }
 
@@ -558,6 +614,7 @@ impl Registry {
         session: TerminalId,
     ) -> Result<(), AcceptanceError> {
         self.post_routed_message(message, Some(session), Posting::New)
+            .map(drop)
     }
 
     #[cfg(test)]
@@ -565,18 +622,19 @@ impl Registry {
         has_user_message(&self.db, message)
     }
 
+    /// Returns whether `message` was recorded now rather than before.
     fn post_routed_message(
         &mut self,
         message: &Message,
         exact_recipient: Option<TerminalId>,
         posting: Posting<'_>,
-    ) -> Result<(), AcceptanceError> {
+    ) -> Result<bool, AcceptanceError> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(store_error)?;
         if exact_recipient.is_some() && has_user_message(&tx, message)? {
-            return Ok(());
+            return Ok(false);
         }
         if posting != Posting::New
             && tx
@@ -587,7 +645,7 @@ impl Registry {
                 )
                 .map_err(store_error)?
         {
-            return Ok(());
+            return Ok(false);
         }
         let pending: i64 = tx
             .query_row(
@@ -635,7 +693,7 @@ impl Registry {
                 message.from.device,
                 match posting {
                     Posting::Carried(device) => Some(device),
-                    Posting::New | Posting::Relayed => None,
+                    Posting::New | Posting::Once => None,
                 },
             ],
         )
@@ -659,7 +717,7 @@ impl Registry {
         }
         tx.commit().map_err(store_error)?;
         self.mail_posted.notify();
-        Ok(())
+        Ok(true)
     }
 
     /// Has this connection tell `posted`'s waiters of the mail it leaves, so
@@ -826,10 +884,12 @@ impl Registry {
         session: Option<TerminalId>,
         handle: &str,
     ) -> Result<Message, AcceptanceError> {
-        let handle = handle.to_ascii_lowercase();
-        if !handle.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
-            return Err(format!("No message {handle} was left for you").into());
-        }
+        let Some(handle) = id_prefix(handle) else {
+            return Err(format!(
+                "No message {handle} was left for you; name one by at least {MIN_ID_PREFIX} characters of its ID"
+            )
+            .into());
+        };
         let mut statement = self
             .db
             .prepare_cached(&format!(
@@ -877,6 +937,8 @@ impl Registry {
         ))
     }
 
+    /// What cagents itself sent is in a line of its own: it can have to wait
+    /// for a turn to end that another's message may join.
     pub(crate) fn delivery_heads(
         &self,
         now: u64,
@@ -887,7 +949,9 @@ impl Registry {
                 "SELECT {COLUMNS}, exact_recipient FROM messages WHERE rowid IN (
                      SELECT message_rowid FROM (
                          SELECT m.rowid AS message_rowid, row_number() OVER (
-                             PARTITION BY m.recipient_lineage, m.exact_recipient, {RETURNED}
+                             PARTITION BY m.recipient_lineage, m.exact_recipient, {RETURNED},
+                                 m.sender_lineage IS NULL AND m.sender_session IS NULL
+                                     AND m.sender_title IS ?2
                              ORDER BY m.created_ms, m.rowid
                          ) AS position
                          FROM messages m INDEXED BY messages_pending
@@ -900,7 +964,7 @@ impl Registry {
             ))
             .map_err(|error| error.to_string())?;
         let messages = statement
-            .query_map([now as i64], |row| {
+            .query_map(params![now as i64, Party::cagents().title], |row| {
                 let exact = row
                     .get::<_, Option<String>>(12)?
                     .map(|id| {
@@ -1055,17 +1119,22 @@ impl Registry {
     /// claim left to answer for, and returns them in the order given. A
     /// provider's hook hands what it is given to its agent with no answer to
     /// wait for, so a message it took is never given again, even if the
-    /// daemon stops meanwhile.
+    /// daemon stops meanwhile. Storage can be busy for longer than the hook
+    /// `listens`: nothing is given to one that has stopped.
     pub(crate) fn hand_messages_to_hook(
         &mut self,
         ids: &[MessageId],
         session: TerminalId,
         now: u64,
+        listens: impl Fn() -> bool,
     ) -> Result<Vec<MessageId>, String> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
+        if !listens() {
+            return Ok(Vec::new());
+        }
         let mut settled = Vec::with_capacity(ids.len());
         {
             let mut update = prepare_delivery_claim(&tx).map_err(|error| error.to_string())?;
@@ -1084,7 +1153,25 @@ impl Registry {
             }
         }
         tx.commit().map_err(|error| error.to_string())?;
-        Ok(settled)
+        if settled.is_empty() || listens() {
+            return Ok(settled);
+        }
+        // The commit itself outlasted the hook, which dropped them.
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        for id in &settled {
+            tx.execute(
+                "UPDATE messages SET state = 'pending', delivered_session = NULL, settled_ms = NULL
+                 WHERE id = ?1 AND state = 'delivered' AND delivered_session = ?2
+                     AND delivery_claim IS NULL",
+                params![id.to_string(), session.to_string()],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(Vec::new())
     }
 
     /// Settles this hand-over alone. An inbox receipt or a newer hand-over
@@ -1192,6 +1279,11 @@ impl Registry {
     /// A message that must wait, behind an earlier one or for room, stays
     /// pending. One a follow-up goes behind `waits_for_slot` as a run instead,
     /// as the follow-up does.
+    ///
+    /// While a session waits for the recipient's answer, the recipient takes
+    /// its messages past the agent limit: the asker holds a slot itself, and
+    /// with every slot held by askers none of them would get an answer. This
+    /// only starts agents that are already open, one run each.
     pub(crate) fn hand_message_to_agent(
         &mut self,
         id: MessageId,
@@ -1211,6 +1303,11 @@ impl Registry {
         if earlier_message_waits(&tx, id, now)? {
             return Ok(MessageHandoff::Behind);
         }
+        let slots = if recipient_is_awaited(&tx, id, now)? {
+            usize::MAX
+        } else {
+            slots
+        };
         let claimed = prepare_delivery_claim(&tx)
             .and_then(|mut update| {
                 update.execute(rusqlite::named_params! {
@@ -1259,7 +1356,8 @@ impl Registry {
                 "UPDATE messages SET state = 'read', delivery_claim = NULL,
                      settled_ms = coalesce(settled_ms, ?3)
                  WHERE recipient_lineage = ?1 AND state IN ('pending', 'delivered')
-                   AND sender_lineage IS NULL AND sender_session IS NULL AND sender_title = ?2",
+                   AND sender_lineage IS NULL AND sender_session IS NULL AND sender_title = ?2
+                   AND sender_device IS NULL",
                 params![recipient, cagents, now as i64],
             )
             .map_err(|error| error.to_string())?;
@@ -1271,7 +1369,8 @@ impl Registry {
                      ON r.idempotency_key GLOB 'cagents-message:*'
                     AND r.idempotency_key = 'cagents-message:' || m.id
                  WHERE m.recipient_lineage = ?1 AND m.sender_lineage IS NULL
-                   AND m.sender_session IS NULL AND m.sender_title = ?2 AND r.state = 'accepted'",
+                   AND m.sender_session IS NULL AND m.sender_title = ?2
+                   AND m.sender_device IS NULL AND r.state = 'accepted'",
             )
             .and_then(|mut statement| {
                 statement
@@ -1311,6 +1410,36 @@ impl Registry {
         query: &Inbox,
     ) -> Result<Vec<Message>, AcceptanceError> {
         select_messages(&self.db, recipient, session, query)
+    }
+
+    /// The messages [`Self::post_exact_user_message`] last left for
+    /// `session`, oldest first, each with when it was given to it.
+    pub(crate) fn exact_user_messages(
+        &self,
+        lineage: Lineage,
+        session: TerminalId,
+    ) -> Result<Vec<(Message, Option<u64>)>, String> {
+        let mut messages = self
+            .db
+            .prepare_cached(&format!(
+                "SELECT {COLUMNS}, settled_ms FROM messages
+                 WHERE recipient_lineage = ?1 AND exact_recipient = ?2
+                 ORDER BY created_ms DESC, rowid DESC LIMIT ?3"
+            ))
+            .and_then(|mut query| {
+                query
+                    .query_map(
+                        params![lineage.to_string(), session.to_string(), RECENT as i64],
+                        |row| {
+                            let settled: Option<i64> = row.get(12)?;
+                            Ok((message(row)?, settled.map(|ms| ms as u64)))
+                        },
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(|error| error.to_string())?;
+        messages.reverse();
+        Ok(messages)
     }
 
     /// Atomically validates the whole receipt against its recipient before
@@ -1474,6 +1603,13 @@ mod tests {
         };
         assert_eq!(ids(exact), [feedback.id, ordinary.id]);
         assert_eq!(ids(successor), [ordinary.id]);
+        // Only the person's own client leaves one that way.
+        let theirs = |session| store.exact_user_messages(lineage, session).unwrap();
+        let [(left, None)] = <[_; 1]>::try_from(theirs(exact)).unwrap() else {
+            panic!("it was given to no session yet");
+        };
+        assert_eq!((left.id, left.state), (feedback.id, State::Pending));
+        assert!(theirs(successor).is_empty());
         assert!(
             store
                 .deliver_messages(&[feedback.id], successor, 3, uuid::Uuid::new_v4())
@@ -1537,11 +1673,16 @@ mod tests {
         store.post_message(&first).unwrap();
         store.post_message(&second).unwrap();
         let ids = [first.id, second.id];
-        assert_eq!(store.hand_messages_to_hook(&ids, session, 3).unwrap(), ids);
+        assert_eq!(
+            store
+                .hand_messages_to_hook(&ids, session, 3, || true)
+                .unwrap(),
+            ids
+        );
         // A second hook, or the courier, finds nothing left to give.
         assert!(
             store
-                .hand_messages_to_hook(&ids, session, 4)
+                .hand_messages_to_hook(&ids, session, 4, || true)
                 .unwrap()
                 .is_empty()
         );
@@ -1555,6 +1696,38 @@ mod tests {
             assert_eq!(delivered.state, State::Delivered);
             assert_eq!(delivered.to.session, Some(session));
         }
+    }
+
+    #[test]
+    fn a_hook_that_stopped_listening_leaves_its_messages_waiting() {
+        let (mut store, _directory) = registry();
+        let session = TerminalId::new();
+        let lineage = Lineage(session);
+        let waiting = message(Party::user(), party(lineage), 1);
+        store.post_message(&waiting).unwrap();
+        // It gave up while the write waited its turn, or during the commit.
+        for answers in [0, 1] {
+            let asked = std::cell::Cell::new(0);
+            let given = store
+                .hand_messages_to_hook(&[waiting.id], session, 3, || {
+                    asked.set(asked.get() + 1);
+                    asked.get() <= answers
+                })
+                .unwrap();
+            assert!(given.is_empty());
+            assert_eq!(asked.get(), answers + 1);
+            let left = store.message(waiting.id).unwrap().unwrap();
+            assert_eq!(left.state, State::Pending);
+            let deliverable = store.deliverable_to(lineage, 4).unwrap();
+            assert_eq!(deliverable.len(), 1);
+            assert_eq!(deliverable[0].id, waiting.id);
+        }
+        assert_eq!(
+            store
+                .hand_messages_to_hook(&[waiting.id], session, 5, || true)
+                .unwrap(),
+            [waiting.id]
+        );
     }
 
     #[test]
@@ -1636,8 +1809,14 @@ mod tests {
         let given = message(Party::cagents(), party(recipient), 2);
         let theirs = message(Party::user(), party(recipient), 3);
         let elsewhere = message(Party::cagents(), party(other), 4);
-        for message in [&waiting, &given, &theirs, &elsewhere] {
-            store.keep_relayed_message(message).unwrap();
+        // As kept from a device before its mail always named a session.
+        let from_device = Party {
+            device: Some("desktop".into()),
+            ..Party::cagents()
+        };
+        let carried = message(from_device, party(recipient), 4);
+        for message in [&waiting, &given, &theirs, &elsewhere, &carried] {
+            store.keep_message_once(message).unwrap();
         }
         assert!(store.deliver_message(given.id, recipient.0, 5).unwrap());
 
@@ -1645,11 +1824,17 @@ mod tests {
             .withdraw_cagents_messages(recipient, "Stopped", 6)
             .unwrap();
         assert_eq!((withdrawn.messages, withdrawn.runs), (2, 0));
-        let states = [&waiting, &given, &theirs, &elsewhere]
+        let states = [&waiting, &given, &theirs, &elsewhere, &carried]
             .map(|message| store.message(message.id).unwrap().unwrap().state);
         assert_eq!(
             states,
-            [State::Read, State::Read, State::Pending, State::Pending]
+            [
+                State::Read,
+                State::Read,
+                State::Pending,
+                State::Pending,
+                State::Pending
+            ]
         );
         let again = store
             .withdraw_cagents_messages(recipient, "Stopped", 7)
@@ -2958,7 +3143,10 @@ mod tests {
         // Another lineage, the user, and a pattern are refused.
         assert!(registry.received_message(Some(a), prefix).is_err());
         assert!(registry.received_message(None, prefix).is_err());
-        assert!(registry.received_message(Some(b), "%").is_err());
+        // So is too little of the ID to mean that message.
+        for handle in ["%", "", &prefix[..1], &prefix[..3]] {
+            assert!(registry.received_message(Some(b), handle).is_err());
+        }
     }
 
     #[test]

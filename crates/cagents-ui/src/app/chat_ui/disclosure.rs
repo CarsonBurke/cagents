@@ -90,12 +90,14 @@ impl From<&str> for Elapsed {
     }
 }
 
+/// How long work took, or has taken: whole seconds, then minutes and seconds,
+/// then hours and minutes, which is as close as an hour's work needs.
 pub(super) fn duration(millis: u64) -> String {
     let seconds = millis / 1_000;
-    if seconds < 60 {
-        format!("{seconds}s")
-    } else {
-        format!("{}m {}s", seconds / 60, seconds % 60)
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3_600 => format!("{}m {}s", seconds / 60, seconds % 60),
+        _ => format!("{}h {}m", seconds / 3_600, seconds / 60 % 60),
     }
 }
 
@@ -637,6 +639,8 @@ pub(super) enum Headline {
     Path {
         verb: String,
         path: String,
+        /// Full absolute path shown in a hover tooltip when known.
+        full_path: Option<String>,
     },
 }
 
@@ -656,7 +660,7 @@ impl Headline {
             // The fade is in the glyphs themselves, so it is right on the
             // row's resting, hovered, pressed and focused paint alike.
             Self::Text(text) | Self::Line { text, .. } => line(text).width(Length::Fill).into(),
-            Self::Path { verb, path } => {
+            Self::Path { verb, path, .. } => {
                 // Uniform middle elision across every path-bearing tool row
                 // and edit card: keeps both the leading path prefix (`~/`,
                 // `/`, `.worktrees/...`) and the trailing file name intact,
@@ -682,7 +686,16 @@ impl Headline {
     pub(super) fn plain(&self) -> String {
         match self {
             Self::Text(text) | Self::Line { text, .. } => text.clone(),
-            Self::Path { verb, path } => format!("{verb} {path}"),
+            Self::Path { verb, path, .. } => format!("{verb} {path}"),
+        }
+    }
+
+    /// Hover tooltip text for the headline, if any (e.g. a file's full
+    /// absolute path).
+    pub(super) fn tooltip(&self) -> Option<&str> {
+        match self {
+            Self::Path { full_path, .. } => full_path.as_deref().filter(|path| !path.is_empty()),
+            Self::Text(_) | Self::Line { .. } => None,
         }
     }
 
@@ -695,7 +708,7 @@ impl Headline {
         match self {
             Self::Text(text) => line(text).into(),
             Self::Line { kept, .. } => line(kept).into(),
-            Self::Path { verb, path } => {
+            Self::Path { verb, path, .. } => {
                 widget::row::with_children(vec![line(verb).into(), line(path).into()])
                     .spacing(space::XS)
                     .into()
@@ -804,6 +817,7 @@ pub(super) fn row_beneath(
     beneath: Option<Element<'static, Message>>,
 ) -> Element<'static, Message> {
     let label = label.into();
+    let tooltip = label.tooltip().map(str::to_owned);
     let glyph = status_glyph(icon, status);
     let indicator = if failed(status) {
         widget::icon(glyph.handle())
@@ -899,15 +913,23 @@ pub(super) fn row_beneath(
                 .padding([step::GAP_XS as u16, step::TIMELINE_EDGE as u16])
                 .on_press(action(toggle)),
         );
+        let control = match tooltip {
+            Some(tip) => crate::interaction::tooltip(control, tip),
+            None => crate::interaction::tipless_tooltip(control),
+        };
         match owner {
             Some(owner) => crate::ui_controls::owned(owner, control),
             None => control,
         }
     } else {
-        widget::container(line)
+        let container: Element<'static, Message> = widget::container(line)
             .width(Length::Fill)
             .padding([step::GAP_XS as u16, step::TIMELINE_EDGE as u16])
-            .into()
+            .into();
+        match tooltip {
+            Some(tip) => crate::interaction::tooltip(container, tip),
+            None => crate::interaction::tipless_tooltip(container),
+        }
     }
 }
 
@@ -924,10 +946,21 @@ mod tests {
     }
 
     #[test]
-    fn transcript_duration_uses_whole_seconds_and_minutes() {
-        for (ms, expected) in [(0, "0s"), (999, "0s"), (12_999, "12s"), (65_000, "1m 5s")] {
+    fn a_duration_reads_as_a_person_would_say_it() {
+        for (ms, expected) in [
+            (0, "0s"),
+            (999, "0s"),
+            (12_999, "12s"),
+            (65_000, "1m 5s"),
+            (842_000, "14m 2s"),
+            (3_599_000, "59m 59s"),
+            (3_600_000, "1h 0m"),
+            (4_530_000, "1h 15m"),
+        ] {
             assert_eq!(duration(ms), expected);
         }
+        assert_eq!(shown_duration(999), None);
+        assert_eq!(shown_duration(4_530_000).as_deref(), Some("1h 15m"));
     }
 
     #[test]
