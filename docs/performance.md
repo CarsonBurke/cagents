@@ -1189,6 +1189,13 @@ bookkeeping cannot be watched is polled: each worktree comes due on its own,
 every 15 s while live and every 120 s otherwise, with the refs at each poll
 and the worktree list every 120 s.
 
+GitHub is read with `gh`: two `gh pr list` calls per repository, plus a cached
+lookup for a checked-out branch whose pull request someone else opened. While
+a board is being read, listings refresh every 30 seconds; otherwise every 10
+minutes, enough to keep merges and pins current. Failures back off, and a
+project without a GitHub remote is asked again hourly. `--fresh` reuses a scan
+or listing from the last five seconds.
+
 Before, a project past the budget re-read every worktree's status every
 120 s and a covered one every 10 minutes, and the publisher reassembled a
 watched board every 5 s. On a workstation, an installed daemon with a few
