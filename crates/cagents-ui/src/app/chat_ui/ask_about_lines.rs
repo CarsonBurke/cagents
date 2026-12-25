@@ -2,20 +2,26 @@
 //! message box, for the person to write the question and send it.
 use super::*;
 use crate::{
+    chat::quotation::Quoted,
     repository_widget::{AskedLines, OpenedFrom},
     work::show::Subject,
 };
 
-/// Says that the chat for the lines selected on `card` is being found.
-pub(super) fn finding_chat(card: CardId) -> TransientNotice {
+/// Says that the chat for what the person asked about on `card` is being found.
+pub(super) fn finding_chat(card: CardId, asked: Quoted) -> TransientNotice {
     TransientNotice::progress(
         Raised::Asked,
         NoticeKey::AskedLines(card),
-        "Finding the chat that worked on these lines…",
+        match asked {
+            Quoted::Lines => "Finding the chat that worked on these lines…",
+            Quoted::Discussion | Quoted::Checks => {
+                "Finding the chat that worked on this pull request…"
+            }
+        },
     )
 }
 
-/// Takes `quote` off the lines that wait for their chat to be found.
+/// Takes `quote` off those that wait for their chat to be found.
 pub(super) fn take_asked(asking: &mut Vec<AskedLines>, quote: &str) -> Option<AskedLines> {
     let index = asking.iter().position(|asked| asked.quote == quote)?;
     Some(asking.remove(index))
@@ -30,7 +36,7 @@ impl Cagents {
     /// work it is, see [`Self::put_lines_in_agents_chat`]. Nothing is sent.
     pub(in crate::app) fn ask_about_lines(&mut self, card: CardId, quote: String) -> Task<Message> {
         if matches!(self.cards.get(&card), Some(CardRuntime::PullRequests(_))) {
-            return self.ask_agent_about_lines(card, quote);
+            return self.ask_agent_about_quote(card, quote);
         }
         let Some(directory) = self
             .card_state(card)
@@ -56,7 +62,7 @@ impl Cagents {
             .map(|worktree| Subject::Card(worktree.to_owned()));
         let Some(worktree) = named else {
             return match opener {
-                Some((chat, session)) => self.quote_in_open_chat(chat, &session, quote),
+                Some((chat, session)) => self.quote_in_open_chat(chat, &session, quote, None),
                 None => self.quote_beside(card, to, directory, quote),
             };
         };
@@ -77,7 +83,7 @@ impl Cagents {
             file: runtime.selected_path().map(Path::to_owned),
             opener: opener.map(|(chat, _)| chat),
         });
-        self.status = Some(finding_chat(card));
+        self.status = Some(finding_chat(card, Quoted::Lines));
         let workers = ask_about_pull_request::workers_on(worktree);
         cosmic::task::future(async move {
             Message::DiffLinesAsked {
@@ -95,7 +101,8 @@ impl Cagents {
     /// or else in the one the comparison was opened from, in the one
     /// [`Self::chat_beside`] `card`, or in a new one. Whoever went to another
     /// pane since is not taken from it, and whoever went on to another file
-    /// there keeps reading it. Nothing is sent.
+    /// there keeps reading it. A notice says where they went when none of
+    /// `workers` is open. Nothing is sent.
     pub(in crate::app) fn put_diff_lines_in_agents_chat(
         &mut self,
         card: CardId,
@@ -117,9 +124,9 @@ impl Cagents {
         if !waiting {
             self.resolve_notice(NoticeKey::AskedLines(card));
         }
-        let known = self
-            .open_chat_of(workers)
-            .or_else(|| self.find_open_chat(opener?));
+        let worker = self.open_chat_of(workers);
+        let found = worker.is_some();
+        let known = worker.or_else(|| self.find_open_chat(opener?));
         let to = known
             .as_ref()
             .map(|(chat, _)| *chat)
@@ -138,12 +145,12 @@ impl Cagents {
             return Task::none();
         }
         if let Some(chat) = to.filter(|_| read_on) {
-            return self.quote_out_of_the_way(chat, quote);
+            return self.quote_out_of_the_way(card, chat, quote);
         }
-        match known {
-            Some((chat, session)) => self.quote_in_open_chat(chat, &session, quote),
-            None => self.quote_beside(card, to, worktree, quote),
-        }
+        let Some((chat, session)) = known else {
+            return self.quote_beside(card, to, worktree, quote);
+        };
+        self.quote_in_open_chat(chat, &session, quote, (!found).then_some(card))
     }
 
     /// Whether the person who asked about lines while the keyboard was in
@@ -197,12 +204,14 @@ impl Cagents {
     }
 
     /// Puts `quote` in the open `chat`, going to where its pane is when that
-    /// is not among those on screen.
+    /// is not among those on screen. Whoever asked on `unsure` is told which
+    /// chat it is, as it isn't known to have worked on this.
     pub(super) fn quote_in_open_chat(
         &mut self,
         chat: CardId,
         session: &chat::Session,
         quote: String,
+        unsure: Option<CardId>,
     ) -> Task<Message> {
         let mut shown = Task::none();
         if self.workspace.card(chat).is_none() {
@@ -217,12 +226,15 @@ impl Cagents {
             return shown;
         };
         let target = runtime.target;
-        let quoted = self.quote_in_chat(target, quote);
+        let quoted = self.quote_in_chat(target, quote.clone());
+        if let Some(card) = unsure {
+            self.say_where_quoted(card, chat, &quote, self.pane_name(chat));
+        }
         Task::batch([shown, quoted])
     }
 
     /// Puts `quote` from `card` in `chat`, or else in a new one in
-    /// `directory`.
+    /// `directory`, and says which: neither is known to have worked on it.
     pub(super) fn quote_beside(
         &mut self,
         card: CardId,
@@ -236,13 +248,61 @@ impl Cagents {
                 self.refuse_elsewhere(device);
                 return Task::none();
             }
-            return self.draft_native_thread_at(directory, &quote);
+            let (chat, opened) = self.draft_new_chat_at(directory, &quote);
+            if let Some(chat) = chat {
+                self.say_where_quoted(card, chat, &quote, "a new chat".to_owned());
+            }
+            return opened;
         };
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&chat) else {
             return Task::none();
         };
         let target = runtime.target;
-        self.quote_in_chat(target, quote)
+        let quoted = self.quote_in_chat(target, quote.clone());
+        self.say_where_quoted(card, chat, &quote, self.pane_name(chat));
+        quoted
+    }
+
+    /// Says that `quote`, asked about on `card`, is in the message box of
+    /// `chat`, called `name`, once it is. While `card` waits for the chat of
+    /// another quote, the notice about that stays instead.
+    pub(super) fn say_where_quoted(
+        &mut self,
+        card: CardId,
+        chat: CardId,
+        quote: &str,
+        name: String,
+    ) {
+        let waiting = match self.cards.get(&card) {
+            Some(CardRuntime::PullRequests(pane)) => !pane.asking_about.is_empty(),
+            Some(CardRuntime::Repository(runtime)) => !runtime.asking_about.is_empty(),
+            _ => false,
+        };
+        if waiting {
+            return;
+        }
+        // An automation run's chat takes them only once it has opened.
+        let arrived = matches!(
+            self.cards.get(&chat),
+            Some(CardRuntime::Chat(runtime))
+                if runtime.composer.text().contains(quote.trim_end())
+        );
+        if !arrived {
+            return;
+        }
+        let what = match Quoted::in_quote(quote) {
+            Quoted::Lines => "The lines are",
+            Quoted::Discussion => "The discussion is",
+            Quoted::Checks => "The failed checks are",
+        };
+        // The next quote asked about there replaces it.
+        self.status = Some(
+            TransientNotice::success(
+                Raised::Asked,
+                format!("{what} in the message box of {name}."),
+            )
+            .with_key(NoticeKey::AskedLines(card)),
+        );
     }
 
     /// Puts `quote` in the message box of `target`, and the keyboard there.
@@ -256,30 +316,21 @@ impl Cagents {
     }
 
     /// Puts `quote` in the message box of `chat` for someone who has gone on
-    /// reading: the keyboard and the panes stay as they are, and a notice says
-    /// where the lines went.
-    pub(super) fn quote_out_of_the_way(&mut self, chat: CardId, quote: String) -> Task<Message> {
+    /// reading `card`: the keyboard and the panes stay as they are, and a notice
+    /// says where it went.
+    pub(super) fn quote_out_of_the_way(
+        &mut self,
+        card: CardId,
+        chat: CardId,
+        quote: String,
+    ) -> Task<Message> {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&chat) else {
             return Task::none();
         };
         let target = runtime.target;
         let quoted = self.handle_chat_ui(Action::Quote(target, quote.clone()));
         self.persist();
-        // An automation run's chat takes them only once it has opened.
-        let arrived = matches!(
-            self.cards.get(&chat),
-            Some(CardRuntime::Chat(runtime))
-                if runtime.composer.text().contains(quote.trim_end())
-        );
-        if arrived {
-            self.status = Some(TransientNotice::success(
-                Raised::Asked,
-                format!(
-                    "The lines are in the message box of {}.",
-                    self.pane_name(chat)
-                ),
-            ));
-        }
+        self.say_where_quoted(card, chat, &quote, self.pane_name(chat));
         quoted
     }
 
@@ -553,13 +604,20 @@ mod tests {
         ));
         assert_eq!(draft(&app, beside).trim_end(), other.trim_end());
         assert_eq!(draft(&app, writer).trim_end(), "First this.");
+        let said = |app: &Cagents| app.status.as_ref().map(|notice| notice.message.clone());
+        assert!(
+            said(&app).is_some_and(|said| said.starts_with("The lines are in")),
+            "it isn't theirs for sure, so it is said"
+        );
 
+        app.status = None;
         let workers = [TerminalId::new(), session(&app, writer)];
         drop(app.put_diff_lines_in_agents_chat(diff, Some(diff), QUOTE.into(), nested, &workers));
         assert_eq!(
             draft(&app, writer).trim_end(),
             format!("{QUOTE}First this.")
         );
+        assert!(said(&app).is_none_or(|said| !said.starts_with("The lines are in")));
         assert!(
             chat_runtime(&app, writer).commands.is_idle(),
             "nothing is sent"

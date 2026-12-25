@@ -732,6 +732,15 @@ Threads whose lines are unavailable,
 including non-text files, also appear above the file so their replies and
 resolution controls remain reachable.
 
+**Ask about this** beside **Reply** puts the discussion, with its file and
+lines, in the message box of an open chat that works on the pull request. With
+none, it goes to the chat this window began for that pull request, or to a new
+one, and a notice says which. It is quoted as
+[lines you ask about](#images-and-diffs-in-the-editor) are, for you to send. Of
+a long discussion, the first comment and the newest of the first 100 are quoted.
+HTML comments and invisible characters are left out; open the quote to read
+exactly what is sent.
+
 **Review** opens a popover with an optional pull request comment and
 **Comment**, **Approve**, or **Request changes**; once you have pending
 comments the button becomes **Finish review** with their count. Save or cancel
@@ -748,6 +757,8 @@ Press **Merge** on an open pull request's page, or on its Work row in the
 inspector. The page shows what stands against merging: a reviewer who asked for
 changes, and whether commits came since, and checks that failed or are still
 running. When GitHub hasn't said whether it can be merged, the page says that.
+**Ask about these** under the failed checks quotes their results and links in
+the same way. It doesn't fetch their logs.
 
 Merging asks first. The question names the branch, the commit and everything
 that stands against it, and shows the commit message, which you can edit. Lines
@@ -1827,8 +1838,9 @@ turn, never types a secret, and can leave a prompt for you, with a note. It is g
 prompt with the chat's title, the first message you wrote there and the latest
 four, and the last dozen entries of the conversation. Your own messages count
 as your instructions, so what you ruled out there stays ruled out; long ones
-are shortened, and it is told where. Lines you ask about from a diff and words
-you quote from the conversation are marked as quoted, not as yours. Text you
+are shortened, and it is told where. Lines you ask about from a diff, a pull
+request's discussions and failed checks, and words you quote from the
+conversation are marked as quoted, not as yours. Text you
 paste or drop into a message yourself counts as yours, because cagents can't
 tell it from what you type. Everything else, such as an agent's
 replies, the output of tools, and tasks and messages from other agents and
@@ -2263,13 +2275,15 @@ the moment an alert is sent can lose or repeat it.
   back. In a split diff a row counts with both its lines. A new or deleted file
   is staged whole. **Stage this change** and **Revert this change** take the
   whole change that the lines are part of.
-- **Ask about these lines** puts the selected lines, and where they
-  are, in the message box of a chat: the one whose change you are looking at, else one
-  known to have worked on that branch or pull request, else one you used in the same
-  folder, or a new one. The status bar says while the chat is being found. If you go
-  to another pane meanwhile, nothing is added and a notice says so. The lines stand
-  folded above what you write: press them to read them, and **×** or Delete to take
-  them off. Several can go in one message. Nothing is sent until you send it.
+- **Ask about these lines** puts the selected lines, and where they are, in the
+  message box of a chat: the one whose change you are looking at, else one known
+  to have worked on that branch or pull request, else one you used in the same
+  folder, or a new one. Lines of a pull request go to the chat this window began
+  for it, or to a new one. The status bar says while the chat is being found. If
+  you go to another pane meanwhile, nothing is added and a notice says so. The
+  lines stand folded above what you write: press them to read them, and **×** or
+  Delete to take them off. Several can go in one message. Nothing is sent until
+  you send it.
 - Unchanged diff regions fold by default, with context around each change.
   Expand a region from either end or reveal it entirely. Editor settings can
   turn off **Hide unchanged lines in diffs**.
