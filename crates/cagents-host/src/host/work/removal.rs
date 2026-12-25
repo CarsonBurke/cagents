@@ -21,8 +21,6 @@ use crate::{
 };
 
 const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-/// Deleting a large tree of build output can take minutes on a slow disk.
-const GIT_REMOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 const CHANGED: &str = "The worktree changed since its removal plan; review the new plan and retry";
 /// Removal reads and deletes branches by their UTF-8 name, so it refuses one
 /// whose name has other bytes rather than act on a lossy look-alike.
@@ -41,11 +39,14 @@ pub(super) enum Care<'a> {
     /// A person who saw its plan.
     Accepted,
     /// Nobody: this must still allow it once nothing new can start in the
-    /// worktree, and Git isn't told to force it, so Git's own check for
-    /// changed and untracked files comes last.
+    /// worktree, and Git's own check for changed and untracked files has to
+    /// agree.
     Unattended {
         allows: &'a dyn Fn() -> Result<(), String>,
-        /// Stops it until Git starts to delete.
+        /// The last word before its files start to go, which nothing stops
+        /// then.
+        begins: &'a dyn Fn() -> Result<(), String>,
+        /// Stops it until `begins` returned.
         cancellation: &'a CancellationToken,
     },
 }
@@ -81,7 +82,7 @@ impl Handle {
         removal: &Removal,
         care: Care<'_>,
     ) -> Result<Removed, String> {
-        use crate::worktree_cleanup::{FencedTarget, WindowPolicy, remove_fenced};
+        use crate::worktree_cleanup::{FencedTarget, WindowPolicy, remove_fenced, survey};
         let request = &subject.request;
         let cancellation = match care {
             Care::Accepted => &self.0.cancellation,
@@ -118,14 +119,16 @@ impl Handle {
             return Err(CHANGED.into());
         }
         let mut snapshot = None;
+        let mut checked = Err(CHANGED.into());
         let removed = remove_fenced(
             target,
             WindowPolicy::AllowNone,
             |_| reservation.ensure_unoccupied(host),
             || {
                 // The reservation, not control admission, keeps sessions out,
-                // and holds off a daemon upgrade or shutdown until Git is done.
+                // and holds off a daemon upgrade or shutdown until it is over.
                 reservation.read_undisturbed(|| {
+                    checked = Ok(survey(&request.path)?);
                     let save = keep == Keep::Snapshot;
                     confirm_content(request, &removal.token, save, &mut snapshot, cancellation)
                         .map_err(|error| match error {
@@ -133,15 +136,13 @@ impl Handle {
                             error => error.to_string(),
                         })
                 })?;
-                // Git's deletion is not to be cut short, so this is the last
-                // moment to stop it.
-                if matches!(care, Care::Unattended { .. }) && cancellation.is_cancelled() {
-                    return Err("the daemon is about to stop".into());
+                if let Care::Unattended { begins, .. } = care {
+                    begins()?;
                 }
-                Ok(())
+                checked
             },
+            |aside| super::super::worktree_removal::ensure_left(aside, &[]),
             matches!(care, Care::Accepted),
-            GIT_REMOVE_TIMEOUT,
         );
         if let Err(error) = removed {
             return Err(match snapshot {

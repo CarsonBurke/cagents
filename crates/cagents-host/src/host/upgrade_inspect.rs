@@ -1641,14 +1641,19 @@ fn darwin_codex_writer(
             else {
                 return Ok(None);
             };
-            darwin_writer_matches(program.executable, &program.arguments, marker, conversation).map(
-                |matches| {
-                    matches.then_some(crate::daemon::holder_registry::Process {
-                        pid: program.pid,
-                        start: program.start,
-                    })
-                },
+            darwin_writer_matches(
+                program.executable,
+                &program.arguments,
+                program.rewritten,
+                marker,
+                conversation,
             )
+            .map(|matches| {
+                matches.then_some(crate::daemon::holder_registry::Process {
+                    pid: program.pid,
+                    start: program.start,
+                })
+            })
         });
         match observation {
             Ok(Some(owner)) => return Ok((Some(owner), None)),
@@ -1695,6 +1700,7 @@ fn observe_darwin_codex_process(
 fn darwin_writer_matches(
     executable: io::Result<PathBuf>,
     argv: &[u8],
+    rewritten: bool,
     marker: &[u8],
     conversation: Option<&str>,
 ) -> io::Result<bool> {
@@ -1702,10 +1708,17 @@ fn darwin_writer_matches(
         return Err(io::Error::other(CODEX_PROCESS_STARTING));
     }
     // Arguments can exclude this conversation even if proc_pidpath failed.
-    // Arguments that do name it still need a verified Codex executable.
+    // Arguments that do name it still need a verified Codex executable, and
+    // arguments the process wrote over exclude nothing. An interpreter that
+    // did so is not Codex: its launcher script keeps its arguments, and npm
+    // and many development servers don't.
     match executable {
-        Ok(path) => Ok(codex_writer_arguments(&path, argv, marker, conversation)),
-        Err(error) if codex_writer_target(argv, marker, conversation) => Err(error),
+        Ok(path) if codex_writer_arguments(&path, argv, marker, conversation) => Ok(true),
+        Ok(path) if rewritten && named_codex_writer(path.file_name().unwrap_or_default()) => {
+            Err(io::Error::other("it wrote over its arguments"))
+        }
+        Ok(_) => Ok(false),
+        Err(error) if rewritten || codex_writer_target(argv, marker, conversation) => Err(error),
         Err(_) => Ok(false),
     }
 }

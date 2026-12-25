@@ -239,7 +239,26 @@ stream. Each transport carries eight streams, below sshd's default
 connecting separately. Where SSH cannot share a connection, each stream
 connects separately under your own configuration, as before.
 
-Closing the window leaves the device's jobs running. When the connection is
+Closing the window doesn't stop the device's terminals and agents, but the
+device itself may. A Linux computer stops an account's programs, the background
+service and its terminals and agents included, soon after the account's last
+sign-out: 10 seconds later, unless its `logind.conf` says otherwise. Your
+connection ending counts as one when you aren't signed in there some other way,
+whether you close your last window on the device or this computer goes to sleep
+and the device notices that it is gone. To keep them running, turn lingering on
+once for your account, in a terminal on the device:
+
+```sh
+loginctl enable-linger
+```
+
+If the device refuses, an administrator can run
+`sudo loginctl enable-linger NAME` with your account's name there. Your
+account's programs then go on while you're signed out, and those set to start
+with it start when the computer does. `loginctl show-user "$USER" -p Linger`
+says whether it is on, and `loginctl disable-linger` turns it off again.
+
+When the connection is
 lost, as when this computer sleeps or changes network, a banner says so, and
 open terminals and chats reconnect by themselves once the device answers. Chats
 and terminals rejoin only what still runs there; otherwise a chat keeps
