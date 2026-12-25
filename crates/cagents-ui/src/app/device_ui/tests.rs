@@ -734,6 +734,13 @@ fn saved_device_reload_failure_keeps_selection_and_allows_retry() {
     );
 }
 
+/// What the window last reported. An update files its report among the
+/// notices as it ends.
+fn last_notice(app: &Cagents) -> Option<&str> {
+    let entry = app.notices.recent().next()?;
+    Some(entry.notice.message.as_str())
+}
+
 /// A device window's Files lists the device's checkout with its Git
 /// status, keeps it current on the device timer, and opens its rows on
 /// the device rather than on this computer.
@@ -821,6 +828,7 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
         remote_heads: Vec::new(),
         operation: None,
         upstream_replaced: 0,
+        upstream_others: None,
         created_base: None,
     };
     let read = source_control_ui::source_control_read(
@@ -843,7 +851,7 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
     );
     assert!(
         app.refresh_ui.source_reload.due().is_some(),
-        "with no watcher on the device, shown Files are read again on a timer"
+        "until the device reports changes, shown Files are read again on a timer"
     );
 
     // A file opens in a pane that reads it on the device, at the
@@ -919,7 +927,6 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
     settle(&mut app);
 
     // No editor here reaches the device.
-    app.status = None;
     drop(
         app.update(Message::Sidebar(SidebarAction::OpenFileInEditor {
             key: key.clone(),
@@ -928,7 +935,10 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
         })),
     );
     assert!(!app.device_ui.open);
-    assert!(app.status.is_some());
+    assert_eq!(
+        last_notice(&app),
+        Some("The selected editor is no longer available.")
+    );
 
     // A folder project on the device is listed through the device too,
     // and a poll that finds it as it was leaves the rows alone.
@@ -1161,8 +1171,9 @@ fn remote_row_navigation_and_metadata_keep_daemon_paths() {
     );
     assert_eq!(*app.sidebar_model.external_editors, [editor]);
     drop(app.update(Message::ProjectUi(project_ui::Action::Finished(Ok(())))));
-    assert!(
-        app.status.is_none(),
+    assert_eq!(
+        last_notice(&app),
+        None,
         "Background local completions must not warn in a device window"
     );
     drop(
@@ -1170,10 +1181,7 @@ fn remote_row_navigation_and_metadata_keep_daemon_paths() {
             "code exited".into(),
         )))),
     );
-    assert_eq!(
-        app.status.take().unwrap().message,
-        "Couldn't open that app."
-    );
+    assert_eq!(last_notice(&app), Some("Couldn't open that app."));
     let root = tempfile::tempdir().unwrap();
     let local_target = root.path().join("unrelated-local");
     std::fs::create_dir(&local_target).unwrap();
@@ -1367,6 +1375,39 @@ fn remote_row_navigation_and_metadata_keep_daemon_paths() {
     ));
     assert!(!links.device_ui.open);
     assert!(links.device_ui.pending.is_none());
+    // A folder linked as a file is opened from its pane.
+    drop(links.open_document_link(Some(chat), "file:///remote/folder"));
+    let folder = links
+        .cards
+        .iter()
+        .find_map(|(card, runtime)| match runtime {
+            CardRuntime::Repository(runtime)
+                if runtime.descriptor.selected_file.as_deref() == Some(Path::new("folder")) =>
+            {
+                Some(*card)
+            }
+            _ => None,
+        })
+        .unwrap();
+    // Whatever the dialog last showed, the folder's files are shown.
+    links.device_ui.panel = Panel::Changes;
+    drop(
+        links.update(Message::Repository(RepositoryAction::OpenInDeviceFiles {
+            card: folder,
+            path: "/remote/folder".into(),
+        })),
+    );
+    assert!(links.device_ui.open);
+    assert_eq!(links.device_ui.path, "/remote/folder");
+    assert_eq!(links.device_ui.panel, Panel::Files);
+    // Searching text there isn't offered, and its shortcut says so.
+    drop(links.search_files());
+    assert!(
+        links
+            .status
+            .as_ref()
+            .is_some_and(|notice| notice.message.contains("can't be searched"))
+    );
 
     let mut navigation = super::super::tests::context_inspector_test_app(false);
     drop(
@@ -1515,7 +1556,7 @@ fn device_checkout_reads_verify_saved_paths_and_fall_back_to_the_key() {
 }
 
 #[test]
-fn picking_a_linked_checkout_does_not_replace_a_known_device_primary() {
+fn picking_a_linked_checkout_does_not_replace_a_known_primary() {
     use crate::device_service::{Navigation, NavigationWorktree};
     let external = Path::new("/device/external");
     let metadata = external.join(".git");
@@ -5350,7 +5391,7 @@ impl ListedProject {
             Vec::new(),
             Vec::new(),
         );
-        project.device_primary = Some(main.clone());
+        project.primary = Some(main.clone());
         project.worktrees = vec![SidebarWorktree::from_repository(
             &WorktreeRecord {
                 id: crate::repository::stable_worktree_id(&main),

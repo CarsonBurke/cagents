@@ -8,7 +8,7 @@ use crate::chat::{
     Item, ItemContent,
     find::{
         Author, Earlier, Excerpt, Found, MATCH_LIMIT, Match, Place, QUERY_LIMIT, Query, Reading,
-        Request, Seen, Start, Stream, captions,
+        Request, Seen, Side, Start, Stream, captions,
     },
 };
 use rusqlite::{Connection, OptionalExtension};
@@ -109,6 +109,9 @@ enum Outcome {
 }
 
 fn find(db: &Connection, request: &Request, mut budget: Budget) -> Result<Found, StoreError> {
+    if let Some(side) = request.message {
+        return own_message(db, request, side, budget);
+    }
     if request.query.is_empty() || request.query.len() > QUERY_LIMIT {
         return Err("Find needs a query of at most 4 KiB".into());
     }
@@ -281,6 +284,105 @@ fn find(db: &Connection, request: &Request, mut budget: Budget) -> Result<Found,
             });
         }
     }
+}
+
+/// The person's own message nearest to [`Request::known`] on `side` of it: the
+/// first of the items it reached the conversation as, such as its words before
+/// what was attached to them. `done` says that there is none among those cached.
+fn own_message(
+    db: &Connection,
+    request: &Request,
+    side: Side,
+    mut budget: Budget,
+) -> Result<Found, StoreError> {
+    const BEFORE: &str = "SELECT COUNT(*) FROM items WHERE ordinal<?1";
+    let known: i64 = db
+        .query_row(
+            "SELECT ordinal FROM items WHERE id=?1",
+            [&request.known],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or("The conversation no longer holds that message")?;
+    let from = match request.from {
+        Start::Newest => Place {
+            item: known,
+            ..Place::default()
+        },
+        Start::Before(place) | Start::After(place) => place,
+    };
+    // How many items come before the ones looked through.
+    let start: u64 = db.query_row(
+        match side {
+            Side::Earlier => BEFORE,
+            Side::Later => "SELECT COUNT(*) FROM items WHERE ordinal<=?1",
+        },
+        [from.item],
+        |row| row.get(0),
+    )?;
+    let mut found = Found {
+        matches: Vec::new(),
+        start,
+        end: start,
+        next: from,
+        known: Some(db.query_row(BEFORE, [known], |row| row.get(0))?),
+        newest: None,
+        since: None,
+        done: false,
+        earlier: Earlier::None,
+        words: false,
+    };
+    let mut statement = db.prepare(match side {
+        Side::Earlier => {
+            "SELECT id,ordinal,metadata FROM items WHERE ordinal<?1 ORDER BY ordinal DESC"
+        }
+        Side::Later => "SELECT id,ordinal,metadata FROM items WHERE ordinal>?1 ORDER BY ordinal",
+    })?;
+    let mut rows = statement.query([from.item])?;
+    while let Some(row) = rows.next()? {
+        // Once it is found it is followed to its first item.
+        if found.matches.is_empty() && found.next != from && budget.spent() {
+            return Ok(found);
+        }
+        let metadata = row
+            .get_ref(2)?
+            .as_blob()
+            .map_err(|error| error.to_string())?;
+        budget.take(metadata.len() + 128);
+        let index = match side {
+            Side::Earlier => found.end - 1,
+            Side::Later => found.end,
+        };
+        let own = postcard::from_bytes::<Item>(metadata)
+            .ok()
+            .filter(|item| Author::of(item) == Author::Person);
+        match own {
+            Some(item) => {
+                found.matches = vec![Match {
+                    item: row.get(0)?,
+                    index,
+                    author: Some(Author::Person),
+                    at: item.started_at.or(item.at),
+                    ..Match::default()
+                }];
+                if side == Side::Later {
+                    return Ok(found);
+                }
+            }
+            None if !found.matches.is_empty() => return Ok(found),
+            None => {}
+        }
+        found.end = match side {
+            Side::Earlier => index,
+            Side::Later => index + 1,
+        };
+        found.next = Place {
+            item: row.get(1)?,
+            ..Place::default()
+        };
+    }
+    found.done = found.matches.is_empty();
+    Ok(found)
 }
 
 /// The query's terms in `text`, beside those already `seen`.
@@ -573,6 +675,7 @@ mod tests {
             retry: false,
             known: None,
             words: crate::chat::find::terms(query).len() > 1,
+            message: None,
         }
     }
     fn within(store: &Store, query: &str, from: Start, bytes: usize) -> Found {
@@ -658,6 +761,62 @@ mod tests {
         }
         assert_eq!(matches, whole.matches);
         assert_eq!(answers, 40, "each answer covers one item");
+    }
+
+    #[test]
+    fn the_persons_own_messages_are_gone_through_one_by_one() {
+        let asked = |id: &str| Item {
+            role: Role::User,
+            ..text(id, "a question")
+        };
+        let mut items = vec![text("greeting", "hello"), asked("first")];
+        items.extend((0..5).map(|index| tool(&format!("step-{index}"), "ran")));
+        items.extend([asked("second"), asked("attached"), text("answer", "done")]);
+        let store = store(items, false);
+        let beside = |known: &str, side, from, bytes| {
+            let request = Request {
+                known: Some(known.into()),
+                message: Some(side),
+                ..request("", from)
+            };
+            unhurried(&store, &request, bytes)
+        };
+        let nearest = |known: &str, side| beside(known, side, Start::Newest, ANSWER_BYTES);
+        // Two items that came together are one message.
+        let second = nearest("answer", Side::Earlier);
+        assert_eq!(ids(&second), [("second", 7)]);
+        assert_eq!(second.known, Some(9));
+        assert!(!second.done);
+        assert_eq!(ids(&nearest("second", Side::Earlier)), [("first", 1)]);
+        assert_eq!(ids(&nearest("first", Side::Later)), [("second", 7)]);
+        assert_eq!(ids(&nearest("greeting", Side::Later)), [("first", 1)]);
+        for (known, side) in [("first", Side::Earlier), ("answer", Side::Later)] {
+            let none = nearest(known, side);
+            assert!(none.matches.is_empty() && none.done);
+        }
+        assert!(
+            store
+                .reader()
+                .find(&Request {
+                    known: Some("gone".into()),
+                    message: Some(Side::Earlier),
+                    ..request("", Start::Newest)
+                })
+                .is_err()
+        );
+
+        // An answer cut short goes on where it ended.
+        let (mut from, mut answers) = (Start::Newest, 0);
+        let found = loop {
+            let found = beside("second", Side::Earlier, from, 1);
+            answers += 1;
+            if !found.matches.is_empty() || found.done {
+                break found;
+            }
+            from = Start::Before(found.next);
+        };
+        assert_eq!(ids(&found), [("first", 1)]);
+        assert_eq!(answers, 6, "each covers one of the steps between them");
     }
 
     #[test]

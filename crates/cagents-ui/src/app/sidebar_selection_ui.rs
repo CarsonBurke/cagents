@@ -227,7 +227,17 @@ pub(in crate::app) mod tests {
             drop(app.update(enter()));
             assert_eq!(app.sidebar_state.project_expanded(project), !expanded);
         }
+        // Unreadable, it still folds the rows it lists.
         app.sidebar_model.projects[0].unreachable = Some("Missing folder".into());
+        let expanded = app.sidebar_state.project_expanded(project);
+        drop(app.update(enter()));
+        assert_eq!(app.sidebar_state.project_expanded(project), !expanded);
+        assert!(!app.sidebar_model.projects[0].reloading);
+        // With no rows left, it reads the project again.
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.channels.clear();
+        durable.active_channel = None;
+        app.refresh_sidebar_channels();
         let expanded = app.sidebar_state.project_expanded(project);
         drop(app.update(enter()));
         assert_eq!(app.sidebar_state.project_expanded(project), expanded);
@@ -268,6 +278,33 @@ pub(in crate::app) mod tests {
             Some("/fieldnotes".into()),
             "the folder's root is where the user now works"
         );
+    }
+
+    /// Left and Right fold and unfold a project, which a search shows open
+    /// either way: a press there would fold it behind the person's back.
+    #[test]
+    fn arrows_on_a_searched_project_leave_its_fold_alone() {
+        use keyboard::key::Named;
+        let (mut app, project, _) = fixture();
+        drop(app.update(Message::Sidebar(SidebarAction::ToggleControls)));
+        drop(app.update(Message::Sidebar(SidebarAction::SearchChanged(
+            "channel".into(),
+        ))));
+        let row = SelectionRow::Project(project);
+        assert!(app.visible_sidebar_rows().contains(&row));
+        let expanded = app.sidebar_state.project_expanded(project);
+        for key in [Named::ArrowLeft, Named::ArrowRight] {
+            drop(app.update(Message::Sidebar(SidebarAction::NavigateRow { row, key })));
+            assert_eq!(app.sidebar_state.project_expanded(project), expanded);
+        }
+        drop(app.update(Message::Sidebar(
+            SidebarAction::SearchChanged(String::new()),
+        )));
+        drop(app.update(Message::Sidebar(SidebarAction::NavigateRow {
+            row,
+            key: Named::ArrowLeft,
+        })));
+        assert!(!app.sidebar_state.project_expanded(project));
     }
 
     #[test]

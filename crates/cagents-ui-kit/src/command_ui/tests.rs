@@ -625,23 +625,58 @@ fn a_past_run_says_what_it_ran_on_and_opens_its_agent() {
     ));
 }
 
+/// What a pane draws, and where.
+#[derive(Default)]
+struct Drawn {
+    texts: Vec<(String, cosmic::iced::Rectangle)>,
+    /// The viewport of each region that scrolls.
+    scrolling: Vec<cosmic::iced::Rectangle>,
+}
+
+impl cosmic::iced::advanced::widget::Operation for Drawn {
+    fn traverse(
+        &mut self,
+        visit: &mut dyn FnMut(&mut dyn cosmic::iced::advanced::widget::Operation),
+    ) {
+        visit(self);
+    }
+    fn text(&mut self, _: Option<&widget::Id>, bounds: cosmic::iced::Rectangle, text: &str) {
+        self.texts.push((text.to_owned(), bounds));
+    }
+    fn scrollable(
+        &mut self,
+        _: Option<&widget::Id>,
+        bounds: cosmic::iced::Rectangle,
+        _: cosmic::iced::Rectangle,
+        _: cosmic::iced::Vector,
+        _: &mut dyn cosmic::iced::advanced::widget::operation::Scrollable,
+    ) {
+        self.scrolling.push(bounds);
+    }
+}
+
+impl Drawn {
+    fn text(&self, label: &str) -> cosmic::iced::Rectangle {
+        self.texts
+            .iter()
+            .find(|(text, _)| text == label)
+            .unwrap_or_else(|| panic!("{label:?} is drawn in {:?}", self.texts))
+            .1
+    }
+}
+
 /// The texts `state` draws in a pane `width` wide.
 fn texts(state: &State, width: f32) -> Vec<String> {
-    use cosmic::iced::advanced::{
-        Layout, layout,
-        widget::{Operation, Tree},
-    };
-    use cosmic::iced::{Rectangle, Size};
+    drawn(state, width, 700.0)
+        .texts
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect()
+}
 
-    struct Texts(Vec<String>);
-    impl Operation for Texts {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn text(&mut self, _: Option<&widget::Id>, _: Rectangle, text: &str) {
-            self.0.push(text.to_owned());
-        }
-    }
+fn drawn(state: &State, width: f32, height: f32) -> Drawn {
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{Layout, layout, widget::Tree};
 
     let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
     let mut element = state.view();
@@ -649,13 +684,44 @@ fn texts(state: &State, width: f32) -> Vec<String> {
     let node = element.as_widget_mut().layout(
         &mut tree,
         &renderer,
-        &layout::Limits::new(Size::ZERO, Size::new(width, 700.0)),
+        &layout::Limits::new(Size::ZERO, Size::new(width, height)),
     );
-    let mut texts = Texts(Vec::new());
+    let mut drawn = Drawn::default();
     element
         .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
-    texts.0
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut drawn);
+    drawn
+}
+
+/// Save is at the foot of a form that scrolls, so why it was refused stands
+/// above the form, whole, however long the form is.
+#[test]
+fn a_refused_save_says_why_above_the_form_that_scrolls() {
+    let mut state = State::default();
+    state.update(Action::New);
+    assert!(state.update(Action::Save).is_none());
+    let why = state.error.clone().expect("a command needs a name");
+    for width in [400.0, 1200.0] {
+        let drawn = drawn(&state, width, 400.0);
+        let told: Vec<_> = drawn
+            .texts
+            .iter()
+            .filter(|(text, _)| *text == why)
+            .map(|(_, bounds)| *bounds)
+            .collect();
+        let [told] = told[..] else {
+            panic!("{width}: told once in {:?}", drawn.texts);
+        };
+        let field = drawn.text("Runs on");
+        let form = drawn
+            .scrolling
+            .iter()
+            .filter(|region| region.y <= field.y)
+            .max_by(|one, other| one.y.total_cmp(&other.y))
+            .expect("the form scrolls");
+        assert!(told.y + told.height <= form.y, "{width}: {told:?} {form:?}");
+        assert!(form.y + form.height <= 400.0, "{width}: {form:?}");
+    }
 }
 
 /// With no command open, a narrow pane shows its list alone, which has to say
@@ -706,4 +772,82 @@ fn the_instructions_hint_says_what_the_agent_is_given() {
         draft.placeholders(),
         "The pull request's link, title, description and branch are added for the agent, and so is what you type at run time. You can also write {{pr.url}}, {{pr.number}}, {{repo}}, {{project}} and {{input}} where you want them."
     );
+}
+
+/// What the window saved comes back in the form it was written in, once, and
+/// goes when it is saved or discarded.
+#[test]
+fn what_was_written_in_a_form_comes_back_with_it() {
+    let reopened = |written: &State| {
+        let saved = serde_json::to_string(&written.unsent()).unwrap();
+        let mut state = State::default();
+        state.restore_unsent(serde_json::from_str(&saved).unwrap());
+        assert_eq!(
+            state.unsent(),
+            written.unsent(),
+            "kept until its form opens"
+        );
+        state
+    };
+    let mut state = State::default();
+    state.start_new();
+    assert!(state.unsent().is_empty(), "nothing is written yet");
+    type_name(&mut state, "Triage");
+    state.update(Action::Prompt(text_editor::Action::Edit(
+        text_editor::Edit::Paste(Arc::new("Sort the new issues".into())),
+    )));
+    state.update(Action::AddVariant);
+    state.update(Action::VariantModelId(1, "some-model".into()));
+    let written = state.draft.as_ref().unwrap().values();
+    // A save whose reply is lost is sent again as the same request.
+    let first = sent(state.update(Action::Save));
+
+    let mut state = reopened(&state);
+    open(&mut state, command("Review PR", 3));
+    state.update(Action::Edit);
+    assert_eq!(state.draft.as_ref().unwrap().name, "Review PR");
+    state.update(Action::CancelEdit);
+    state.start_new();
+    assert_eq!(state.draft.as_ref().unwrap().values(), written);
+    assert_eq!(state.unsent().len(), 1);
+    assert_eq!(sent(state.update(Action::Save)), first);
+
+    // An edit comes back against the revision it was written on.
+    let mut state = State::default();
+    open(&mut state, command("Review PR", 3));
+    state.update(Action::Edit);
+    type_name(&mut state, "Review");
+    let mut state = reopened(&state);
+    open(&mut state, command("Review PR", 4));
+    state.update(Action::Edit);
+    assert!(matches!(
+        sent(state.update(Action::Save)),
+        Request::Edit { revision: 3, definition, .. } if definition.name == "Review"
+    ));
+
+    // The palette's Edit opens the same form.
+    let mut state = State::default();
+    let saved = command("Review PR", 3);
+    let id = saved.id;
+    open(&mut state, saved.clone());
+    state.update(Action::Edit);
+    type_name(&mut state, "Review");
+    let mut state = reopened(&state);
+    let effect = state.edit_saved(id);
+    reply(&mut state, effect, Response::Command(Box::new(saved)));
+    assert_eq!(state.draft.as_ref().unwrap().name, "Review");
+
+    // Discarded, or its command gone, it is kept no longer.
+    let mut state = State::default();
+    state.start_new();
+    type_name(&mut state, "Discarded");
+    state.update(Action::CancelEdit);
+    state.update(Action::DiscardDraft);
+    assert!(state.unsent().is_empty());
+    open(&mut state, command("Review PR", 3));
+    state.update(Action::Edit);
+    type_name(&mut state, "Review");
+    let mut state = reopened(&state);
+    state.set_catalog(&[], Catalog::Read);
+    assert!(state.unsent().is_empty());
 }

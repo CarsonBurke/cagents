@@ -1591,6 +1591,204 @@ mod git_contracts {
         );
     }
 
+    /// What a person is told to replace is the commit the numbers count to.
+    #[test]
+    fn a_fetch_during_a_read_is_in_the_count_of_a_replaced_upstream() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        git(root, &["init", "-b", "topic"]);
+        git(root, &["commit", "--allow-empty", "-m", "base"]);
+        git(root, &["commit", "--allow-empty", "-m", "pushed"]);
+        git(root, &["remote", "add", "origin", "elsewhere"]);
+        git(root, &["update-ref", "refs/remotes/origin/topic", "HEAD"]);
+        git(root, &["branch", "--set-upstream-to", "origin/topic"]);
+        git(
+            root,
+            &["commit", "--amend", "--allow-empty", "-m", "amended"],
+        );
+        let cancel = CancellationToken::new();
+        let listing = || {
+            service()
+                .snapshot_listing(root, SnapshotOptions::default(), &cancel)
+                .unwrap()
+        };
+        let before = listing();
+        git(root, &["checkout", "--detach", "origin/topic"]);
+        git(root, &["commit", "--allow-empty", "-m", "theirs"]);
+        git(root, &["update-ref", "refs/remotes/origin/topic", "HEAD"]);
+        git(root, &["checkout", "topic"]);
+        let torn = SnapshotListing {
+            status: before.status,
+            ..listing()
+        };
+        let snapshot = service().complete_snapshot(root, torn, &cancel).unwrap();
+        assert_eq!(snapshot.upstream_replaced, 1);
+        assert!(
+            matches!(
+                snapshot.status.tracking,
+                TrackingState::Compared {
+                    ahead: 1,
+                    behind: 2,
+                    ..
+                }
+            ),
+            "{:?}",
+            snapshot.status.tracking
+        );
+    }
+
+    /// Only what still has to be brought over is named, so that one arriving
+    /// after another was isn't lost behind a count.
+    #[test]
+    fn a_replaced_upstreams_other_commits_are_named_until_the_branch_has_copies() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let commit = |file: &str, text: &str| {
+            fs::write(root.join(file), text).unwrap();
+            git(root, &["add", file]);
+            git(root, &["commit", "-m", file]);
+        };
+        let tip = || {
+            let oid = git_output(root, &["rev-parse", "HEAD"]);
+            Oid::parse(String::from_utf8(oid).unwrap().trim()).unwrap()
+        };
+        let read = || {
+            let snapshot = service().snapshot(root, &CancellationToken::new()).unwrap();
+            assert_eq!(snapshot.upstream_replaced, 1);
+            snapshot
+                .upstream_others
+                .map(|others| (others.missing, others.noted))
+        };
+        let pushed = || git(root, &["update-ref", "refs/remotes/origin/topic", "HEAD"]);
+        git(root, &["init", "-b", "main"]);
+        commit("base", "base\n");
+        git(root, &["checkout", "-b", "topic"]);
+        commit("ours", "one\n");
+        git(root, &["remote", "add", "origin", "elsewhere"]);
+        pushed();
+        git(root, &["branch", "--set-upstream-to", "origin/topic"]);
+        fs::write(root.join("ours"), "two\n").unwrap();
+        git(root, &["commit", "--amend", "-am", "amended"]);
+        assert_eq!(read(), None, "there is nothing else there");
+
+        git(root, &["checkout", "--detach", "origin/topic"]);
+        commit("first", "first\n");
+        let first = tip();
+        pushed();
+        git(root, &["checkout", "topic"]);
+        assert_eq!(read(), Some((vec![first.clone()], false)));
+        git(root, &["cherry-pick", "-x", first.as_str()]);
+        assert_eq!(read(), Some((Vec::new(), false)), "it is an exact copy");
+
+        git(root, &["checkout", "--detach", "origin/topic"]);
+        commit("second", "second\n");
+        let second = tip();
+        pushed();
+        git(root, &["checkout", "topic"]);
+        assert_eq!(read(), Some((vec![second], false)));
+
+        git(root, &["checkout", "-b", "side", "main"]);
+        commit("side", "side\n");
+        git(root, &["checkout", "--detach", "origin/topic"]);
+        git(root, &["merge", "--no-ff", "-m", "merge", "side"]);
+        pushed();
+        git(root, &["checkout", "topic"]);
+        assert_eq!(read(), None, "a merge isn't picked like the others");
+    }
+
+    /// Git's comparison takes the first two for copies of each other. A commit
+    /// that is only like one here would be deleted by the push.
+    #[test]
+    fn a_commit_that_differs_in_white_space_is_no_copy_and_a_noted_one_is() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let commit = |file: &str, text: &str| {
+            fs::write(root.join(file), text).unwrap();
+            git(root, &["add", file]);
+            git(root, &["commit", "-m", file]);
+            let oid = git_output(root, &["rev-parse", "HEAD"]);
+            Oid::parse(String::from_utf8(oid).unwrap().trim()).unwrap()
+        };
+        let read = || {
+            let snapshot = service().snapshot(root, &CancellationToken::new()).unwrap();
+            assert_eq!(snapshot.upstream_replaced, 1);
+            snapshot
+                .upstream_others
+                .map(|others| (others.missing, others.noted))
+        };
+        git(root, &["init", "-b", "topic"]);
+        commit("base", "base\n");
+        commit("ours", "one\n");
+        git(root, &["remote", "add", "origin", "elsewhere"]);
+        git(root, &["checkout", "--detach"]);
+        let indented = commit("block", "if x:\n    y\n");
+        let conflicting = commit("both", "theirs\n");
+        git(root, &["update-ref", "refs/remotes/origin/topic", "HEAD"]);
+        git(root, &["checkout", "topic"]);
+        git(root, &["branch", "--set-upstream-to", "origin/topic"]);
+        fs::write(root.join("ours"), "two\n").unwrap();
+        git(root, &["commit", "--amend", "-am", "amended"]);
+        commit("block", "if x:\n  y\n");
+        let neither = Some((vec![indented.clone(), conflicting.clone()], false));
+        assert_eq!(read(), neither);
+
+        // A conflict resolved to nothing, and a note beside unrelated work.
+        let note = format!("(cherry picked from commit {conflicting})");
+        git(
+            root,
+            &["commit", "--allow-empty", "-m", "both", "-m", &note],
+        );
+        assert_eq!(read(), neither);
+        fs::write(root.join("unrelated"), "unrelated\n").unwrap();
+        git(root, &["add", "unrelated"]);
+        git(root, &["commit", "-m", "both", "-m", &note]);
+        assert_eq!(read(), neither);
+
+        // As a conflict leaves it: other changes, and the note of `-x`.
+        fs::write(root.join("both"), "both\n").unwrap();
+        git(root, &["add", "both"]);
+        git(root, &["commit", "-m", "both", "-m", &note]);
+        assert_eq!(read(), Some((vec![indented], true)));
+    }
+
+    #[test]
+    fn a_checkout_during_a_read_pairs_no_branch_with_anothers_upstream() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        git(root, &["init", "-b", "topic"]);
+        git(root, &["commit", "--allow-empty", "-m", "base"]);
+        git(root, &["branch", "other"]);
+        git(root, &["commit", "--allow-empty", "-m", "pushed"]);
+        git(root, &["remote", "add", "origin", "elsewhere"]);
+        for branch in ["topic", "other"] {
+            let remote = format!("refs/remotes/origin/{branch}");
+            git(root, &["update-ref", &remote, "HEAD"]);
+            let upstream = format!("origin/{branch}");
+            git(root, &["branch", "--set-upstream-to", &upstream, branch]);
+        }
+        git(
+            root,
+            &["commit", "--amend", "--allow-empty", "-m", "amended"],
+        );
+        let cancel = CancellationToken::new();
+        let listing = || {
+            service()
+                .snapshot_listing(root, SnapshotOptions::default(), &cancel)
+                .unwrap()
+        };
+        let before = listing();
+        let tracking = before.status.tracking.clone();
+        let read = |listing| service().complete_snapshot(root, listing, &cancel).unwrap();
+        assert_eq!(read(listing()).upstream_replaced, 1);
+        git(root, &["checkout", "other"]);
+        let snapshot = read(SnapshotListing {
+            status: before.status,
+            ..listing()
+        });
+        assert_eq!(snapshot.upstream_replaced, 0);
+        assert_eq!(snapshot.status.tracking, tracking);
+    }
+
     #[test]
     fn bare_repository_preserves_identity_without_a_worktree() {
         let directory = tempfile::tempdir().unwrap();
@@ -2273,6 +2471,7 @@ fn both_halves_of_a_ref_listing_name_a_remote_the_same_way() {
         remote_heads: refs.remote_heads.clone(),
         operation: None,
         upstream_replaced: 0,
+        upstream_others: None,
         created_base: None,
     };
     assert_eq!(
@@ -3051,6 +3250,39 @@ fn a_push_is_refused_only_when_every_destination_refused_it() {
     ));
     // Without the destinations Git pushed to, nothing can be counted.
     assert!(!push_refused_everywhere(&refused("/a"), refspec, None));
+}
+
+/// A large repository's fetch takes longer than other commands may.
+#[test]
+fn a_review_here_lets_its_fetch_run_longer() {
+    let fetch = PullRequestFetch {
+        remote: "origin".into(),
+        number: 7,
+        base_branch: ValidatedBranchName::parse("main").unwrap(),
+        base: Some(oid(1)),
+        head: oid(2),
+    };
+    let limits = |review: bool| {
+        let service = fake_service(vec![success(b"/repo/.git\n"), Err(unstarted_failure())]);
+        let cancellation = CancellationToken::new();
+        let worktree = Path::new("/repo");
+        let refused = if review {
+            PullRequestGit::fetch_pull_request_range(&service, worktree, &fetch, &cancellation)
+        } else {
+            service.fetch_pull_request_range(worktree, &fetch, &cancellation)
+        };
+        assert!(refused.is_err());
+        let commands = service.executor.commands.lock().unwrap();
+        commands
+            .iter()
+            .map(|command| command.timeout.unwrap())
+            .collect::<Vec<_>>()
+    };
+    let (usual, review) = (limits(false), limits(true));
+    assert_eq!(usual.len(), 2);
+    assert_eq!(usual[0], usual[1]);
+    assert_eq!(review[0], usual[0]);
+    assert_eq!(review[1], Duration::from_secs(240));
 }
 
 #[test]
@@ -3892,18 +4124,24 @@ fn an_untracked_file_compares_against_an_absent_index_side() {
 }
 
 /// Both an object's recorded mode and a worktree file's own say whether it
-/// can be run.
+/// can be run, unless Git is told that files don't keep theirs.
 #[test]
 fn a_text_side_says_whether_its_file_can_be_run() {
     use std::os::unix::fs::PermissionsExt as _;
     let worktree = tempfile::tempdir().unwrap();
     let script = worktree.path().join("run.sh");
     fs::write(&script, b"echo\n").unwrap();
-    for (index, disk) in [(0o755, 0o644), (0o644, 0o755)] {
+    for (index, disk, kept, shown) in [
+        (0o755, 0o644, exit(0, b"true\n"), 0o644),
+        (0o644, 0o755, exit(1, b""), 0o755),
+        (0o755, 0o644, exit(0, b"false\n"), 0o755),
+        (0o644, 0o755, exit(0, b"false\n"), 0o644),
+    ] {
         fs::set_permissions(&script, fs::Permissions::from_mode(disk)).unwrap();
         let service = fake_service(vec![
             success(format!("100{index:o} {} 0\trun.sh\0", oid(1)).as_bytes()),
             success(format!("{} blob 5\necho\n\n", oid(1)).as_bytes()),
+            kept,
         ]);
         let content = service
             .diff(
@@ -3925,7 +4163,7 @@ fn a_text_side_says_whether_its_file_can_be_run() {
             content,
             DiffContent::Comparison {
                 old: side(index),
-                new: side(disk),
+                new: side(shown),
                 old_label: "Index".into(),
                 new_label: "Working tree".into(),
             }
@@ -4739,6 +4977,60 @@ fn reads_carry_the_conservative_settings_and_changes_keep_their_own() {
             "{options:?}"
         );
     }
+}
+
+#[test]
+fn a_hook_finds_a_tool_only_the_shells_path_names() {
+    use super::test_fixture::git::git;
+    static TOOLS: std::sync::OnceLock<OsString> = std::sync::OnceLock::new();
+    let directory = crate::test_fixture::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let tools = root.join("tools");
+    let repository = root.join("repository");
+    fs::create_dir(&tools).unwrap();
+    git(&root, &["init", "-b", "main", "repository"]);
+    git(&repository, &["config", "user.name", "Test"]);
+    git(
+        &repository,
+        &["config", "user.email", "test@example.invalid"],
+    );
+    git(&repository, &["config", "commit.gpgsign", "false"]);
+    let hooks = repository.join(".git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    git(
+        &repository,
+        &["config", "core.hooksPath", hooks.to_str().unwrap()],
+    );
+    for (program, script) in [
+        (tools.join("cagents-fixture-linter"), "#!/bin/sh\nexit 0\n"),
+        (
+            hooks.join("pre-commit"),
+            "#!/bin/sh\nexec cagents-fixture-linter\n",
+        ),
+    ] {
+        crate::test_fixture::write_script(&program, script).unwrap();
+    }
+    let own = std::env::var_os("PATH").unwrap();
+    let path = std::env::join_paths(std::env::split_paths(&own).chain([tools])).unwrap();
+    TOOLS.set(path).unwrap();
+
+    let commit = |service: &RepositoryService| {
+        service.run_checked(
+            &service.git_mutation(&repository, ["commit", "--allow-empty", "-m", "first"]),
+            &CancellationToken::new(),
+        )
+    };
+    // A shell that hasn't answered changes nothing.
+    let mut service = RepositoryService::new("git", Arc::new(SystemProcessExecutor));
+    let name = OsString::from("PATH");
+    let environment = service.git_mutation(&repository, ["commit"]).environment;
+    assert!(!environment.contains_key(&name));
+    assert!(commit(&service).is_err());
+
+    service.tool_path = || TOOLS.get().cloned();
+    commit(&service).unwrap();
+    let read = service.git_read(&repository, ["status"]);
+    assert!(!read.environment.contains_key(&name));
 }
 
 #[test]

@@ -132,7 +132,7 @@ class FormatCheck(unittest.TestCase):
     def run_checker(self, env=None):
         # Calling from outside the fixture verifies checkout-relative resolution.
         return subprocess.run(
-            [str(self.script)], cwd=self.root.parent, env=env,
+            [str(self.script), "--all"], cwd=self.root.parent, env=env,
             capture_output=True, text=True, timeout=HANG_GUARD,
         )
 
@@ -221,7 +221,7 @@ sys.exit({status})
         self.assertEqual(source_includes(self.root), {"src/first.rs", "src/contract.rs"})
 
     def test_workspace_inventory(self):
-        for arguments, mode in (([], ["--check"]), (["--write"], [])):
+        for arguments, mode in ((["--all"], ["--check"]), (["--all", "--write"], []), (["--write", "--all"], [])):
             with self.subTest(arguments=arguments):
                 log, env = self.mock_tools()
                 log.unlink(missing_ok=True)
@@ -250,7 +250,7 @@ sys.exit({status})
                 log, env = self.mock_tools(cargo_status, rustfmt_status)
                 log.unlink(missing_ok=True)
                 result = subprocess.run(
-                    [str(self.script), "--write"], cwd=self.root.parent, env=env,
+                    [str(self.script), "--all", "--write"], cwd=self.root.parent, env=env,
                     capture_output=True, text=True, timeout=HANG_GUARD,
                 )
                 self.assertEqual(result.returncode, cargo_status or rustfmt_status)
@@ -259,7 +259,7 @@ sys.exit({status})
 
     def test_unknown_arguments_are_refused_before_formatting(self):
         log, env = self.mock_tools()
-        for arguments in (["--check"], ["--write", "--write"], ["src/main.rs"]):
+        for arguments in (["--check"], ["--write", "--write"], ["--all", "--all"], ["src/main.rs"]):
             with self.subTest(arguments=arguments):
                 result = subprocess.run(
                     [str(self.script), *arguments], cwd=self.root.parent, env=env,
@@ -267,6 +267,76 @@ sys.exit({status})
                 )
                 self.assertEqual(result.returncode, 2)
                 self.assertFalse(log.exists())
+
+    def changed_checkout(self):
+        """A checkout whose origin/main has one clean and one untidy file."""
+        def git(*arguments):
+            subprocess.run(["git", "-C", str(self.root), "-c", "user.name=Fixture",
+                            "-c", "user.email=fixture@example.invalid", *arguments], check=True)
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        self.write("src/lib.rs", "mod untidy;\n")
+        self.write("src/untidy.rs", "fn  old( ) {}\n")
+        self.write("src/gone.rs", "")
+        git("add", ".")
+        git("commit", "-qm", "base")
+        git("update-ref", "refs/remotes/origin/main", "HEAD")
+        return git
+
+    def run_changed(self, *arguments, env=None):
+        return subprocess.run([str(self.script), *arguments], cwd=self.root.parent, env=env,
+                              capture_output=True, text=True, timeout=HANG_GUARD)
+
+    @unittest.skipUnless(shutil.which("rustfmt"), "needs rustfmt")
+    def test_only_the_files_changed_since_main_are_checked_or_written(self):
+        git = self.changed_checkout()
+        result = self.run_changed()
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        # A committed, an uncommitted and an untracked change, and one that is gone.
+        # The untidy module below lib.rs is main's, not this change's.
+        self.write("src/committed.rs", "fn  one( ) {}\n")
+        git("add", ".")
+        git("commit", "-qm", "change")
+        self.write("src/lib.rs", "mod untidy;\nfn  two( ) {}\n")
+        self.write("src/new é.rs", "fn  three( ) {}\n")
+        self.write("vendor/theirs.rs", "fn  theirs( ) {}\n")
+        (self.root / "src/gone.rs").unlink()
+        result = self.run_changed()
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(re.findall(r"^Diff in (.*?):\d+:", result.stderr, re.M),
+                         ["src/committed.rs", "src/lib.rs", "src/new é.rs"])
+        result = self.run_changed("--write")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual((self.root / "src/committed.rs").read_text(), "fn one() {}\n")
+        self.assertEqual((self.root / "src/lib.rs").read_text(), "mod untidy;\nfn two() {}\n")
+        self.assertEqual((self.root / "src/new é.rs").read_text(), "fn three() {}\n")
+        self.assertEqual((self.root / "src/untidy.rs").read_text(), "fn  old( ) {}\n")
+        self.assertEqual((self.root / "vendor/theirs.rs").read_text(), "fn  theirs( ) {}\n")
+        self.assertEqual(self.run_changed().returncode, 0)
+
+    @unittest.skipUnless(shutil.which("rustfmt"), "needs rustfmt")
+    def test_a_file_that_does_not_parse_is_named_and_left_as_it_is(self):
+        self.changed_checkout()
+        self.write("src/broken.rs", "fn broken( {}\n")
+        for arguments in ((), ("--write",)):
+            with self.subTest(arguments=arguments):
+                result = self.run_changed(*arguments)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("src/broken.rs:1:", result.stderr)
+                self.assertEqual((self.root / "src/broken.rs").read_text(), "fn broken( {}\n")
+
+    def test_without_main_or_with_another_formatter_everything_is_checked(self):
+        log, env = self.mock_tools()
+        result = self.run_changed(env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("no origin/main to compare with", result.stderr)
+        self.assert_format_routes(log, ["--check"])
+        self.write(".gitignore", "calls.jsonl\ntools\ntarget\n")
+        self.write("rust-toolchain.toml", "[toolchain]\n")
+        self.changed_checkout()
+        self.write("rust-toolchain.toml", "[toolchain]\nchannel = 'other'\n")
+        log.unlink()
+        self.assertEqual(self.run_changed(env=env).returncode, 0)
+        self.assert_format_routes(log, ["--check"])
 
     def test_absolute_cargo_target_keeps_formatter_cache_out_of_checkout(self):
         target = tempfile.TemporaryDirectory(prefix="cagents-format-target-")

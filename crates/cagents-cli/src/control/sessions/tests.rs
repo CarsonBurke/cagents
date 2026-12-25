@@ -1810,8 +1810,8 @@ fn rollup_and_topology_human_surface_cold_caches_providers_accounts_and_blocks()
         &sessions,
     ));
     assert!(
-        tree.contains("1 pending, 1 limited"),
-        "expected pending and limited counts in tree header:\n{tree}"
+        tree.contains("1 waiting, 1 limited, 0 idle, 0 exited; 0 delegated, 1 pending"),
+        "expected a limited session among the states of the tree header:\n{tree}"
     );
     assert!(tree.contains("Pending approvals (1):"));
 

@@ -49,6 +49,10 @@ fn comparison_state(
         return Some(match shown {
             DiffBasis::HeadToIndex => ("Staged", "This change is staged now"),
             DiffBasis::IndexToWorktree => ("Unstaged", "This change isn’t staged any more"),
+            _ if runtime.followed_commit_is_gone() => (
+                "Not on this branch",
+                "The commit this change was in isn’t on the branch that’s checked out",
+            ),
             _ => ("Committed", "This change is committed now"),
         });
     }
@@ -555,7 +559,7 @@ impl Cagents {
         if let Some(CardRuntime::Repository(runtime)) =
             card.and_then(|card| self.cards.get_mut(&card))
         {
-            runtime.review_origin = Some((origin, area));
+            runtime.review_origins.insert(origin, area);
         }
         (task, card)
     }
@@ -599,10 +603,10 @@ impl Cagents {
                         .is_some_and(|group| group.rows().iter().any(|row| row.entry.path == path))
                 };
                 let origin = runtime
-                    .review_origin
-                    .as_ref()
-                    .filter(|(origin, area)| origin == selected && *area != ChangeArea::Staged)
-                    .map(|(_, area)| *area);
+                    .review_origins
+                    .get(selected)
+                    .copied()
+                    .filter(|area| *area != ChangeArea::Staged);
                 let area = origin
                     .filter(|area| holds(*area))
                     .or_else(|| {
@@ -786,6 +790,17 @@ impl Cagents {
         Some((key, scope, file))
     }
 
+    /// Whether the next change, or with `forward` false the one before, is in
+    /// another file than the one `card` shows.
+    pub(super) fn goes_past_changes(&self, card: CardId, forward: bool) -> bool {
+        match self.cards.get(&card) {
+            Some(CardRuntime::PullRequests(pane)) => {
+                pane.review.goes_past_changes(&pane.runtime, forward)
+            }
+            _ => self.file_past_changes(card, forward).is_some(),
+        }
+    }
+
     /// Goes on from the last change of `card`'s file to the first of the next
     /// file, or back from its first to the last of the one before. `None`
     /// while the file has another change to go to, and at the list's ends.
@@ -794,6 +809,17 @@ impl Cagents {
         card: CardId,
         forward: bool,
     ) -> Option<Task<Message>> {
+        if matches!(self.cards.get(&card), Some(CardRuntime::PullRequests(_))) {
+            // The review knows its files, and what is being written on them.
+            let action = if forward {
+                pull_request_review::Action::NextChange
+            } else {
+                pull_request_review::Action::PreviousChange
+            };
+            return self
+                .goes_past_changes(card, forward)
+                .then(|| self.apply_pull_request_review(card, action));
+        }
         let (key, scope, file) = self.file_past_changes(card, forward)?;
         self.review_advanced = None;
         let path = file.path.clone();
@@ -1352,6 +1378,7 @@ impl Cagents {
                 _ => Some(DiffBasisRefusal::NoComparisons),
             };
             let Some(refusal) = refusal else {
+                self.note_comparison_opener(card, path.as_path(), &basis, opener);
                 let show = Message::Repository(RepositoryAction::ApplyDiffBasis { card, basis });
                 return (
                     Task::batch([focus, cosmic::task::message(show)]),
@@ -1378,8 +1405,59 @@ impl Cagents {
                     opener,
                 ),
             };
+        self.note_comparison_opener(card, path.as_path(), &basis, opener);
         let open = cosmic::task::message(Message::Repository(open(card)));
         (Task::batch([prepare, open]), Some(card))
+    }
+
+    /// Records in `card` which chat the comparison of `path` it is about to
+    /// show was opened from, for questions about its lines. A file opened
+    /// from `card` itself, as stepping through a review does, is still that
+    /// review, so the chat stays, unless it is of another commit: that is the
+    /// person looking through the history.
+    fn note_comparison_opener(
+        &mut self,
+        card: CardId,
+        path: &Path,
+        basis: &DiffBasis,
+        opener: Option<CardId>,
+    ) {
+        let from_chat =
+            opener.filter(|opener| matches!(self.cards.get(opener), Some(CardRuntime::Chat(_))));
+        let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) else {
+            return;
+        };
+        runtime.opened_from = if opener == Some(card) {
+            let same_commit = commit_of(runtime.reviewed_basis()) == commit_of(basis);
+            // The pane may not show yet what the press before opened.
+            let shown = runtime.selected_path();
+            runtime
+                .opened_from
+                .as_ref()
+                .filter(|from| {
+                    same_commit && (from.file == path || shown == Some(from.file.as_path()))
+                })
+                .map(|from| repository_widget::OpenedFrom {
+                    file: path.to_owned(),
+                    // The chat reported that one file, not those beside it.
+                    reported: from.reported && from.file == path,
+                    ..from.clone()
+                })
+        } else {
+            from_chat.map(|chat| repository_widget::OpenedFrom {
+                file: path.to_owned(),
+                chat,
+                reported: false,
+            })
+        };
+    }
+}
+
+/// The commit whose own changes `basis` compares, if it is of one.
+fn commit_of(basis: &DiffBasis) -> Option<&Oid> {
+    match basis {
+        DiffBasis::CommitToParent { oid, .. } => Some(oid),
+        _ => None,
     }
 }
 
@@ -1461,6 +1539,7 @@ mod tests {
             remote_heads: Vec::new(),
             operation: None,
             upstream_replaced: 0,
+            upstream_others: None,
             created_base: None,
         }
     }

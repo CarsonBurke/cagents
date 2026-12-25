@@ -209,6 +209,10 @@ pub const ACP_NO_ALLOWANCE_PREFIX: &str = "No usage allowance: ";
 /// refused never began, so its message isn't in the conversation.
 pub const CODEX_REFUSED_PREFIX: &str = "Codex RPC error: ";
 
+/// What stands before the last line a provider printed as an error, in the
+/// report of a run that ended because its process did.
+pub const LAST_ERROR_OUTPUT: &str = ". Its last error output: ";
+
 /// The provider's reason, when `message` is an ACP conversation's report of
 /// a login with no usage allowance: only the adapter's own words begin one.
 pub fn no_allowance_reason(provider: Provider, message: &str) -> Option<&str> {
@@ -1683,12 +1687,14 @@ impl PermissionDenial {
 impl QueuedMessage {
     pub const LIMIT: usize = 128;
     pub const PREVIEW_BYTES: usize = 16 * 1024;
+    /// What ends the text of a message that is only listed by its beginning.
+    pub const CUT: &str = "\n[Queue preview truncated]";
     pub fn new(mut id: String, mut text: String) -> Self {
         id.truncate(id.floor_char_boundary(256));
         let whole = text.len() <= Self::PREVIEW_BYTES;
         if !whole {
             text.truncate(text.floor_char_boundary(Self::PREVIEW_BYTES));
-            text.push_str("\n[Queue preview truncated]");
+            text.push_str(Self::CUT);
         }
         Self {
             id,
@@ -1697,6 +1703,11 @@ impl QueuedMessage {
             delivery: QueueDelivery::default(),
             attachments: Vec::new(),
         }
+    }
+
+    /// The beginning of the message, when that is all its text holds of it.
+    pub fn cut_text(&self) -> Option<&str> {
+        self.text.strip_suffix(Self::CUT).filter(|_| !self.editable)
     }
 }
 
@@ -2057,6 +2068,38 @@ impl Snapshot {
         self.busy && self.detail == WAITING_ON_BACKGROUND_WORK
     }
 
+    /// Whether the plan is pinned over the conversation, and if so whether
+    /// the agent is at work on its step in hand. The plan last changed in
+    /// `plan_turn`, or in `fallback_plan_turn` where the daemon didn't say.
+    ///
+    /// It is pinned through the turn that last changed it. Only that turn is
+    /// at work on its step in hand: a later one may be about anything else
+    /// until it changes the plan again. A finished plan is put away once a
+    /// later turn starts; an unfinished one stays while the next turn runs,
+    /// which may take it up again, and is put away once a turn has ended
+    /// without touching it.
+    pub fn pinned_plan(&self, fallback_plan_turn: u64) -> Option<bool> {
+        if self.plan.is_empty() {
+            return None;
+        }
+        let plan_turn = self.plan_turn.unwrap_or(fallback_plan_turn);
+        let current = plan_turn == self.turn_generation;
+        let finished = self.plan.iter().all(|step| step.status == PlanState::Done);
+        let resumable = !finished
+            && self.turn_accepted()
+            && self.turn_generation.checked_sub(plan_turn) == Some(1);
+        (current || resumable).then(|| current && self.works_on_plan())
+    }
+
+    /// Whether the agent is at work on its plan's step in hand. A turn that
+    /// ended, or one waiting on the reader, leaves the step pointed at
+    /// instead: a spinner there would say work goes on that doesn't.
+    /// A turn kept open only by background commands is not at work on it
+    /// either.
+    pub fn works_on_plan(&self) -> bool {
+        self.busy && !self.waiting && self.requests.is_empty() && !self.waits_on_background_work()
+    }
+
     /// What goes on for an agent that does nothing itself, in the states
     /// that say so: [`ActivityState::Background`],
     /// [`ActivityState::LeftRunning`] and [`ActivityState::Scheduled`].
@@ -2317,9 +2360,9 @@ impl Command {
 
     /// Whether the message this carries is answered by the provider's own
     /// reply to it, rather than once it is written: one Oh My Pi is sent, or
-    /// one Codex is given for its running turn or its queue. Without that
-    /// reply the provider may have the message all the same, so its outcome
-    /// is unknown and not a refusal.
+    /// one Codex is given for its running turn, its queue or its goal. Without
+    /// that reply the provider may have the message all the same, so its
+    /// outcome is unknown and not a refusal.
     pub fn awaits_prompt_receipt(&self, provider: crate::agent::Provider) -> bool {
         use crate::agent::Provider;
         matches!(
@@ -2335,7 +2378,7 @@ impl Command {
                 Self::Prompt {
                     mode: PromptMode::Steer | PromptMode::Queue,
                     ..
-                }
+                } | Self::Slash { .. }
             )
         )
     }
@@ -3285,6 +3328,14 @@ pub const CONTINUE_WITH_CAPACITY: &str = "Your model had no capacity, and that s
 /// The summary of the notice that stands for [`CONTINUE_WITH_CAPACITY`].
 pub const CONTINUED_WITH_CAPACITY_NOTICE: &str = "Carried on after the model had no capacity";
 
+/// What the daemon asks an automation's agent whose turn ended because its
+/// provider's service could not be reached, as on a computer without a
+/// network.
+pub const CONTINUE_CONNECTED: &str = "The connection to your model was lost, and that stopped your turn before it finished. Check what you had already done, then carry on with the task from where you left off.";
+
+/// The summary of the notice that stands for [`CONTINUE_CONNECTED`].
+pub const CONTINUED_CONNECTED_NOTICE: &str = "Carried on after the connection was lost";
+
 /// The sentence every prompt [`internal_prompt`] recognizes contains, for a
 /// search of encoded items that opens only those that may hold one.
 pub const CARRY_ON: &str =
@@ -3314,6 +3365,7 @@ fn internal_notice(text: &str) -> Option<(&str, &str)> {
         (CONTINUE_AFTER_CUT, CONTINUED_AFTER_CUT_NOTICE),
         (CONTINUE_SIGNED_IN, CONTINUED_SIGNED_IN_NOTICE),
         (CONTINUE_WITH_CAPACITY, CONTINUED_WITH_CAPACITY_NOTICE),
+        (CONTINUE_CONNECTED, CONTINUED_CONNECTED_NOTICE),
     ] {
         if text == prompt {
             return Some((notice, text));

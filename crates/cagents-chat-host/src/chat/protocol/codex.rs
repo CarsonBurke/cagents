@@ -28,6 +28,7 @@ mod adapter;
 mod auto_review;
 mod errors;
 mod events;
+mod goal;
 mod hooks;
 mod images;
 mod outage;
@@ -150,6 +151,8 @@ const MAX_ACTIVE_ITEMS: usize = 128;
 const MAX_CHILD_HYDRATION_FRAMES: usize = 128;
 const MAX_CHILD_HYDRATION_BYTES: usize = 512 * 1024;
 const MAX_ITEM_BYTES: usize = 512 * 1024;
+/// The most of a command, or of what a search found, that is kept.
+const MAX_NAMED_BYTES: usize = 32 * 1024;
 // Reserve for every possible byte count, leaving the rest for real output.
 const OUTPUT_MARKER_BYTES: usize =
     "\n[...  bytes omitted ...]\n".len() + usize::MAX.ilog10() as usize + 1;
@@ -836,6 +839,7 @@ fn create_inner(
             parent_child: None,
             listed_unloaded: BTreeMap::new(),
             idle_retirement: IdleRetirement::default(),
+            goals: goal::Goals::default(),
             retired_children: VecDeque::new(),
             spawn_calls: std::collections::BTreeSet::new(),
             turn_diffs: BTreeMap::new(),
@@ -967,6 +971,16 @@ enum Pending {
     IdleGoal {
         revision: u64,
     },
+    /// A typed `/goal`, whose answer settles what the composer sent.
+    Goal(goal::Request),
+    /// The pause that goes with an interrupt, or Codex would start the goal's
+    /// next turn.
+    GoalStop {
+        /// The turn that interrupt named.
+        turn: Option<String>,
+        /// The interrupt waits for a `turn/start` to name its turn.
+        held: bool,
+    },
     Attach {
         /// A verified connection may set or clear the name before resume answers.
         renamed: Option<Option<String>>,
@@ -994,6 +1008,9 @@ enum Pending {
         /// Only the reply's turn ID may promote one of these bounded frames.
         early: BTreeMap<String, EarlyNotification>,
         terminal_ids_overflowed: bool,
+        /// It carries a message steered into a turn that had ended, whose
+        /// sender waits for Codex's answer as for any steer's.
+        steered: bool,
     },
     /// Acknowledges the asynchronous start and triggers the existing
     /// history/context refresh. The provider reports the turn separately.
@@ -1244,6 +1261,7 @@ impl IdleRetirement {
 #[derive(Default)]
 struct Codex {
     idle_retirement: IdleRetirement,
+    goals: goal::Goals,
     /// The thread's permission mode, as [`permission_mode`] names it.
     permission_mode: Option<String>,
     /// The total input of the latest usage reading, which tells a new
@@ -1859,6 +1877,29 @@ fn sent_request(step: &Step, method: &str) -> Result<String, String> {
         .map(str::to_owned)
         .ok_or_else(|| format!("Codex did not create the {method} request"))
 }
+/// Makes a refusal one a person can read. Codex's releases answer a method they
+/// don't know as an invalid request, naming every method they do; it becomes
+/// JSON-RPC's own error for that.
+fn plain_refusal(error: &mut Value) {
+    const LONGEST: usize = 1_000;
+    let Some(message) = error["message"].as_str() else {
+        return;
+    };
+    // A method has a slash; a parameter's value that Codex doesn't know hasn't.
+    let method = message
+        .split_once("unknown variant `")
+        .and_then(|(_, rest)| rest.split_once('`'))
+        .map(|(name, _)| name)
+        .filter(|name| name.contains('/'));
+    if let Some(method) = method {
+        let message =
+            format!("This version of Codex doesn't know {method}. Update Codex to use it.");
+        *error = json!({"code":-32601,"message":message});
+    } else if let Some((end, _)) = message.char_indices().nth(LONGEST) {
+        let message = format!("{}…", &message[..end]);
+        error["message"] = json!(message);
+    }
+}
 fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
     value[key]
         .as_str()
@@ -2316,6 +2357,24 @@ fn image_url_file_name(url: &str) -> Option<String> {
     }
 }
 
+/// What a step's own `status` says of it, in the app-server's spelling or a
+/// rollout's.
+fn step_status(status: Option<&str>, done: bool) -> ToolStatus {
+    match status {
+        Some("failed") => ToolStatus::Failed,
+        Some("declined") => ToolStatus::Denied,
+        // A collaboration call cut short with its turn.
+        Some("interrupted") => ToolStatus::Stopped,
+        // Still in progress when its item or turn ended: the turn ended it
+        // unfinished, as a stop does, and nothing will finish it later.
+        Some("inProgress" | "in_progress") if done => ToolStatus::Stopped,
+        Some("inProgress" | "in_progress") => ToolStatus::Running,
+        Some("completed") => ToolStatus::Succeeded,
+        _ if done => ToolStatus::Succeeded,
+        _ => ToolStatus::Running,
+    }
+}
+
 fn parse_item(value: &Value, done: bool, turn: &str) -> Result<Vec<Item>, String> {
     parse_item_with_windows(value, done, turn, |_, _| {})
 }
@@ -2348,19 +2407,10 @@ fn parse_item_with_windows(
     // detail line, which is where a reader who needs it looks, and only what
     // Codex itself reports as an error - a failed status, an error payload, an
     // explicit `success: false` - marks the step failed.
-    let status = match value["status"].as_str() {
-        _ if value["success"] == false || value["error"].is_object() => ToolStatus::Failed,
-        Some("failed") => ToolStatus::Failed,
-        Some("declined") => ToolStatus::Denied,
-        // A collaboration call cut short with its turn.
-        Some("interrupted") => ToolStatus::Stopped,
-        // Still in progress when its item or turn ended: the turn ended it
-        // unfinished, as a stop does, and nothing will finish it later.
-        Some("inProgress") if done => ToolStatus::Stopped,
-        Some("inProgress") => ToolStatus::Running,
-        Some("completed") => ToolStatus::Succeeded,
-        _ if done => ToolStatus::Succeeded,
-        _ => ToolStatus::Running,
+    let status = if value["success"] == false || value["error"].is_object() {
+        ToolStatus::Failed
+    } else {
+        step_status(value["status"].as_str(), done)
     };
     let tool_call = |name: String, input: String, output: String| {
         vec![Item {
@@ -2776,32 +2826,7 @@ fn parse_item_with_windows(
     };
     for item in &mut items {
         let mut window = OutputWindow::default();
-        let bytes = item.content.byte_len();
-        let limit = if matches!(&item.content, ItemContent::Image { path, .. } if path.starts_with("data:image/"))
-        {
-            chat::MAX_INLINE_IMAGE_URL_BYTES + 1024
-        } else {
-            MAX_ITEM_BYTES
-        };
-        if bytes > MAX_ITEM_BYTES {
-            match &mut item.content {
-                ItemContent::Tool { output, .. } | ItemContent::Command { output, .. } => {
-                    let limit = MAX_ITEM_BYTES.saturating_sub(bytes.saturating_sub(output.len()));
-                    // Completed items replace streamed items, so apply the same bound.
-                    let full = std::mem::take(output);
-                    if done {
-                        clip_display_output(output, &full, limit, &mut window);
-                    } else {
-                        // A running item keeps streaming, so it leaves room to append.
-                        append_display_output(output, &full, limit, &mut window);
-                    }
-                }
-                _ => {}
-            }
-        }
-        if item.content.byte_len() > limit {
-            return Err("Codex item exceeds native client size bound".into());
-        }
+        fit_item(&mut item.content, kind, status, done, &mut window);
         if matches!(
             &item.content,
             ItemContent::Tool { .. } | ItemContent::Command { .. }
@@ -2810,6 +2835,97 @@ fn parse_item_with_windows(
         }
     }
     Ok(items)
+}
+
+/// Shortens a step too large to hold, saying where: a file handed to a tool
+/// whole is one item among the turn's others, and refusing it would end the
+/// conversation it is part of and keep it from opening again.
+fn fit_item(
+    content: &mut ItemContent,
+    kind: &str,
+    status: ToolStatus,
+    done: bool,
+    window: &mut OutputWindow,
+) {
+    fn shorten(text: &mut String, limit: usize) {
+        if text.len() <= limit {
+            return;
+        }
+        let keep = limit - OUTPUT_MARKER_BYTES;
+        let head = text.floor_char_boundary(keep / 4);
+        let tail = text.ceil_char_boundary(text.len() - (keep - head));
+        *text = format!(
+            "{}\n[... {} bytes omitted ...]\n{}",
+            &text[..head],
+            tail - head,
+            &text[tail..]
+        );
+    }
+    match content {
+        // The store pages a message of any length, and part of one would be
+        // sent again, or compared with what was sent, as if it were all of it.
+        // Of a change it keeps the files that fit.
+        ItemContent::Text { .. } | ItemContent::Changes { .. } => return,
+        // What was asked for leaves room for what came of it.
+        ItemContent::Tool { input, output, .. }
+            if input.len().saturating_add(output.len()) > MAX_ITEM_BYTES =>
+        {
+            shorten(input, MAX_ITEM_BYTES / 2);
+        }
+        // The store keeps these whole with the item or cuts them short
+        // without a word, so they stay well within its 64 KiB for that.
+        ItemContent::Command { label, command, .. } => {
+            shorten(label, MAX_NAMED_BYTES / 4);
+            shorten(command, MAX_NAMED_BYTES);
+        }
+        ItemContent::WebSearch { query, results } => {
+            shorten(query, MAX_NAMED_BYTES / 4);
+            let mut room = MAX_NAMED_BYTES;
+            results.retain(|result| {
+                let size = result.title.len() + result.url.len() + result.snippet.len();
+                let fits = size <= room;
+                if fits {
+                    room -= size;
+                }
+                fits
+            });
+        }
+        _ => {}
+    }
+    let bytes = content.byte_len();
+    if bytes > MAX_ITEM_BYTES
+        && let ItemContent::Tool { output, .. } | ItemContent::Command { output, .. } = content
+    {
+        let limit = MAX_ITEM_BYTES.saturating_sub(bytes.saturating_sub(output.len()));
+        // Completed items replace streamed items, so apply the same bound.
+        let full = std::mem::take(output);
+        if done {
+            clip_display_output(output, &full, limit, window);
+        } else {
+            // A running item keeps streaming, so it leaves room to append.
+            append_display_output(output, &full, limit, window);
+        }
+    }
+    let bytes = content.byte_len();
+    // An image carried in its own address may be larger than text.
+    if matches!(content, ItemContent::Image { path, .. } if path.starts_with("data:image/")) {
+        if bytes > chat::MAX_INLINE_IMAGE_URL_BYTES + 1024 {
+            *content = ItemContent::Image {
+                reference: None,
+                path: String::new(),
+                description: "This image is too large to show.".into(),
+                steered: false,
+            };
+        }
+    } else if bytes > MAX_ITEM_BYTES {
+        *window = OutputWindow::default();
+        *content = ItemContent::Tool {
+            name: kind.into(),
+            input: String::new(),
+            output: "This step is too large to show.".into(),
+            status,
+        };
+    }
 }
 
 /// A skill a message names, as Codex finds it in the text.

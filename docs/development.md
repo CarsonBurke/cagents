@@ -66,8 +66,8 @@ dependencies and compiles. Run tasks from anywhere in the checkout.
 | `budget:ui` | Fail when opening, switching, typing or streaming takes the window's thread more work than its [budget](performance.md#the-windows-budget) |
 | `test:lib` | Build one lane's library tests once and run the named ones; `--clippy` also lints the lane ([`scripts/test-lib`](#testing)) |
 | `test:scripts` | Verify and run every script contract suite CI runs, one `GROUP`, or a CI job's `--units` |
-| `fmt`, `fmt:check` | Format, or check the formatting of, Cargo roots and the Rust sources behind `include!` |
-| `ci` | What GitHub CI runs: `fmt:check`, `check:protocol`, `check:bundled` and `test:scripts`, but not its [Rust lanes](#rust-lanes-in-ci) |
+| `fmt`, `fmt:check` | Format, or check the formatting of, the Rust files changed since `origin/main`; `-- --all` takes the whole workspace |
+| `ci` | What GitHub CI runs: `fmt:check -- --all`, `check:protocol`, `check:bundled` and `test:scripts`, but not its [Rust lanes](#rust-lanes-in-ci) |
 | `install` | [Install your checkout](#installing-your-checkout) |
 | `package`, `package:smoke` | Build Linux packages; exercise package upgrades in a networkless root |
 | `release:build`, `release:verify` | [Build a release](releasing.md#building-a-release) from a tag; verify a bundle without publishing |
@@ -117,6 +117,21 @@ a HOST test build first builds shows its errors but not its warnings, which the
 tests' own build reports for what it compiles; `check:host` covers the daemon's
 whole build. Both the task and the sentinel judge a warning with
 `scripts/cargo_warnings.py`.
+
+A `test:*` lane task says how many tests ran, right after them and
+before the closing Clippy step:
+
+```
+cargo-lane: 27 tests ran: 27 passed, 0 failed (0 ignored, 4210 filtered out)
+```
+
+It exits 1 when a test name matches nothing, or a `--test` target has no tests in
+that lane, though Cargo calls both a pass, and says which name it was. Given
+several names, it catches one that matched nothing only while the output lists
+every test, so not under `--quiet`:
+`cargo-lane: FAILED, no test ran: wrong:: matches none; …`. `test:lib` refuses
+such a name before it runs anything. Quote the count when you report a test run;
+a pipe such as `| tail` hides the exit status.
 
 The development runner (`mise run dev`) and `scripts/native-evidence build`,
 on the build host or in your checkout with `--remote`, run their three
@@ -734,8 +749,8 @@ the agent's provider process for a hosted caller, otherwise the shell that ran
 the runner. The grace period is meant to leave an instance alone while its
 agent moves on to its next step. A restarted provider is a new process,
 though, so the instance doesn't pass to it: it still stops 10 minutes after the
-first one ended. Outside a cagents session the starter is the runner's parent
-process. A tool that runs each command in a shell of its own, as an agent in a
+first one ended. Outside a cagents session the starter is the process that ran
+the runner, or the one that ran mise if a mise task did. A tool that runs each command in a shell of its own, as an agent in a
 plain terminal does, ends that shell as soon as the command returns, so its
 instance stops 10 minutes later; start it with `--keep` or `--ttl` instead. `CAGENTS_INSTANCE_GRACE_SECONDS` changes the 10 minutes for
 the instances a launch starts.
@@ -1217,20 +1232,41 @@ tell nobody when they fail. For each of the Rust, Rust compile, Script contracts
 Script contracts, more, Mobile app and Deploy website to GitHub Pages workflows whose
 newest finished run failed, it keeps an issue titled **Main GitHub sentinel:
 WORKFLOW failed**, with a link to the run, the commits since the last run that
-passed, the jobs and steps that failed, and their failed tests or errors. A later
+passed, the jobs and steps that failed, and their failed tests or errors. Under
+`Likely (changed a file or test named below):` come first up to five of those
+commits that changed a file the compiler names or a line with a failed test's
+name, counted for each lane from the last commit that lane passed at. The issues on fw16's own checks
+and tests have them too. There are none when no commit did, as when a change
+elsewhere broke the test. Editing an issue notifies nobody, so an error or a
+failed test that turns up while the issue is open also gets one comment, with
+the commits likely to have caused it. A failure the issue has had before gets
+none unless its lane has passed on a later commit since, whichever run, lane or line it is in now; nor does one in a log without a
+verdict, unless it is a Python test. For
+Rust and Rust compile, whose lanes end up to half an hour apart, it does so once
+the first job fails, says that the run hasn't finished, and updates the issue as
+more jobs fail and when the run ends. What a run says before its end clears no
+lane and closes no issue. A later
 run that passes closes it; a cancelled or replaced run changes nothing, and
 neither does a push that a workflow doesn't run for, such as one that leaves the
 website alone. It reads at the start of a tick and while a lane or a
 release's tests run, at most once
-in five minutes, with one conditional request that covers every workflow and one
-more for a failed run's jobs and each failed job's log. When GitHub limits
+in two minutes, with one conditional request that covers every workflow and one
+more for a failed run's jobs and each failed job's log. While a Rust or Rust
+compile run goes on, it also reads its jobs, as conditionally and as often, and
+the log of each that failed once. When GitHub limits
 requests, it waits as long as the answer says. What it last read is in
 `github-runs.json` in the state directory. See `scripts/github_runs.py`. The
 Rust workflow's issue lists each lane whose code failed, and `scripts/land-pr`
 [holds landings into those](#landing-a-pull-request). A lane stopped by
 something else, such as a full disk or a step that ran out of time before any
 test had failed, is named only in what the run said. It holds no landing unless
-its code had failed before: a lane that failed holds them until it passes.
+its code had failed before: a lane that failed holds them until it passes. Where
+the run the issue names hasn't judged a lane, the list has the commit the lane
+failed at, and a fix that landed after that commit counts. A lane whose tests
+did not compile says so. One that failed only for warnings is listed as
+`warnings only` and holds no landing, though the issue stays open until it
+passes; warnings in the code as it ships do hold them, as `Rust compile` can't
+tell those from an error without a file.
 
 When GitHub has said nothing for four hours, the sentinel opens **Main GitHub
 sentinel: no word on main**: either its runs could not be read, or no Rust run
@@ -2719,16 +2755,21 @@ frontend and its retry on one thread after a crash. The log then has a
 `cargo-gate:` note naming the crate. The tests' temporary files are on an ext4
 image in memory, where a sync costs nothing.
 
-Nothing runs on a pull request. A push to `main` runs all four lanes, unless it
-changes only guides, the website or the mobile clients, which no lane builds or
-reads; `tests/lane_reads.py` holds the workflow to that. Two runs go at a
-time, even and odd by number, so one compiles what landed while the other tests,
-and each always finishes. Pushes made meanwhile wait: GitHub keeps only the
-newest queued run of each kind, so it tests everything that landed before it. A
-failure therefore belongs to one of the commits after the last run that passed.
+Nothing runs on a pull request. `main` is tested only at commits that compile:
+`.github/workflows/rust-compile.yml`, `Rust compile`, runs for every push to it,
+unless the push changes only guides, the website or the mobile clients, which no
+lane builds or reads; `tests/lane_reads.py` holds the workflow to that. When it
+passes, `Rust` runs all four lanes at the commit it checked. GitHub lists that run
+at `main`'s newest commit, so its title, `Rust at COMMIT`, names the one tested. Two
+runs go at a time, even and odd by number, so one compiles what landed while the
+other tests, and each always finishes. Commits that compile meanwhile wait: GitHub
+keeps only the newest queued run of each kind, so it tests everything that landed
+before it. A failure therefore belongs to one of the commits after the last run
+that passed. After a commit that doesn't compile, `Rust` has a run whose jobs were
+all skipped. Running `Rust compile` again for a commit starts the tests only while
+that commit is `main`'s newest, so that no older one is judged after a newer one.
 
-`.github/workflows/rust-compile.yml`, `Rust compile`, answers first whether `main`
-compiles. For each lane it checks and lints every target, then the executable as a
+For each lane `Rust compile` checks and lints every target, then the executable as a
 release selects it, which its verdict calls `shipped`. It links no executable and
 runs no test, and has its own queue, so it doesn't wait for tests. When it fails,
 the issue "Main GitHub sentinel: Rust compile failed" names the errors and
@@ -3033,9 +3074,16 @@ mise run test:ui -- --test source_control_contracts repository_scale_contract::
 ```
 
 Run `mise run fmt:check` (`scripts/check-format`) after Rust edits, or
-`mise run fmt` to rewrite the same files. The check runs `cargo fmt --check` for
-Cargo roots and directly checks `src/modules.rs` and nested Rust-source
-`include!` fragments, which rustfmt does not discover through macro expansion.
+`mise run fmt` to rewrite the same files: those changed since the merge base with
+`origin/main`, committed or not, and new ones. Each is formatted alone, so a
+change to a `lib.rs` doesn't bring its whole crate. Vendored files are left out.
+Without an `origin/main`, or when the change touches the toolchain or rustfmt's
+configuration, the whole workspace is taken.
+
+`-- --all` takes the whole workspace, as GitHub does on `main`. It runs
+`cargo fmt --check` for Cargo roots and directly checks `src/modules.rs` and
+nested Rust-source `include!` fragments, which rustfmt does not discover through
+macro expansion.
 Both stages report their diagnostics and any failure makes the command fail;
 the check never rewrites source or formats vendored packages. When adding a
 Rust-source `include!`, update the explicit list in the script. Its lightweight
@@ -3161,6 +3209,13 @@ Exit zero confirms a readable snapshot; inspect `checks_state` to decide
 whether CI passed, failed or is pending.
 For GraphQL snapshots, the aggregate check state covers all contexts;
 `checks_complete=false` means the displayed context list stops at 100.
+A cancelled check that a later run of the same workflow, event and name
+replaced is left out. GitHub's own aggregate stays `FAILURE` over it, so when
+the list is complete `checks_state` says what the remaining checks come to.
+If they all passed it is `SUCCESS` only while `mergeStateStatus` is `CLEAN`,
+`HAS_HOOKS` or `UNSTABLE`; otherwise a required check may never have reported,
+and it is `PENDING`. `mergeStateStatus` is GitHub's own and can still say
+`UNSTABLE`.
 Passing checks are counted in `checks_passed` rather than listed: `checks`
 holds only the contexts that are running or have not passed, each with its
 name, state and link (`detailsUrl`, or `targetUrl` and `description`), and
@@ -3369,6 +3424,21 @@ Pass the head the reviewer approved.
 The helper refuses a different head and skips automatic branch updates so a
 conflict must be resolved and the resulting head reviewed before landing.
 
+To hold landings, for example while `main` doesn't compile, give the reason in a
+setting that all of this repository's worktrees share:
+
+```sh
+git config --local cagents.landingHold "ui-build: main's UI doesn't compile; only its repair lands"
+git config --local --unset-all cagents.landingHold   # let landings go on
+```
+
+Until it is cleared, the helper refuses every PR, in dry runs too, and prints the
+reason. It looks again before it updates the branch and before it merges. For a
+PR the reason lets through, pass the hold's name, which is what stands before the
+first colon: `--during-hold ui-build`. A later hold needs its own name. A copy of
+the helper from before this setting doesn't know it, so land from a worktree that
+is up to date with `origin/main`.
+
 It squash-merges the PR pinned to the head it checked (a REST merge with
 `sha=`), so a push made meanwhile can't land unseen. The squash message is the PR
 title with `(#1234)` and a `*` bullet per commit message, with AI attribution
@@ -3399,6 +3469,32 @@ changes what that covers: two PRs can take the same protocol number, and
 section of the user guide that no page in `website/lib/docs.js` shows, stops the
 website deploying. Run that script after renaming a heading; it needs none of the
 website's packages.
+
+It must not define a Rust item twice either. Two PRs that each add the same
+method, function, type, field or enum variant merge without a conflict, are each
+right alone, and stop `main` compiling. `scripts/rust_items.py` tells such names
+from the text of the changed files, in a second or two; the refusal says where
+both stand. It leaves out what a `cfg` other than `cfg(test)` may drop, methods
+of generic types, and those whose type it can't tell from others of the same
+name. If it is wrong, pass `--allow-same-name`.
+
+Three more checks run on the whole merged tree, unpacked below `/var/tmp` for a
+few seconds, since a change to one file can make another's list wrong:
+
+- `scripts/script-contracts verify`: every suite is listed, and every file it declares exists
+- `tests/fixture_home_guard.py Inventory`: every fixture is classified
+- `scripts/check-credential-guard`: no source names provider credentials or services
+
+A problem that `main` has too doesn't stop the landing, so a red `main` can be
+repaired in parts. For a new one, the refusal shows what the check says and which
+list to correct. A check can stop at its first failure, so mending that one may
+show another that `main` already had; it counts as new, and the landing is
+refused until the pull request mends it too. If the tree can't be unpacked, or a
+check takes over a minute, the landing goes on and says so. It also goes on,
+showing what the check says, when only `main`'s run of it can't finish. The lists are in files that pull requests edit,
+so what runs is the branch's own version of each check, with `--dry-run` too.
+Its environment has no tokens and an empty home directory, but it runs as you:
+read a branch before you try landing it.
 
 When GitHub refuses the merge because `main` moved while it was merging
 (`Base branch was modified`, HTTP 405), it reads the PR again after a short
@@ -3433,14 +3529,18 @@ Otherwise `scripts/gh-test-sentinel` reads them all through the same shared
 cache and REST cooldown as `scripts/gh-pr-status`. Every local caller shares
 one read of each per two minutes, after a search that finds its number
 once. If a touched lane is failing, the landing is refused (exit 5), naming the
-lanes, the failing commit and the issue. The lanes, not the issue's state,
+lanes, the failing commit and the issue, for every issue that holds it. The lanes, not the issue's state,
 decide, and the sentinel clears the list when every lane passes. Until
 that retest, a lane counts as fixed when a commit on `main` after the failing
-one, and in the PR's merge base, says it repairs the issue and
-touches that lane; the landing goes ahead with a note.
+one says it repairs the issue and touches that lane, whether or not the PR's
+branch has it; the landing goes ahead with a note. So does one that says `This
+reverts commit SHA` or `Reverts OWNER/REPO#N` of a commit the issue names as
+`Likely`; reverting another commit doesn't. A fix that was itself reverted since doesn't count. Where a lane of `Rust failed`
+only did not compile, what repairs `Rust compile failed` counts too: that run
+ends sooner, and the fix may land before the other issue opens.
 
 The landing also goes ahead when the PR description or one of its commits says,
-outside code, that it repairs the issue (`Repairs #3839`); a line
+outside code, that it repairs the issue (`Repairs #3839`) or reverts such a commit; a line
 only in the description is added to the squash message, so later landings see
 the fix. `--allow-red-main` lands a change that cannot make those failures
 worse. A sentinel that cannot be read, a report last read more than a day ago,
@@ -3630,6 +3730,13 @@ harness, it provides:
   A window opened by a device switch or the app's new-window action appends
   to the log of the window it came from. `stop` ends all the windows and their
   fixture processes.
+- **Losing the graphics device.** A development build destroys its own
+  graphics device when it gets SIGUSR2, at the next frame it draws, and has to
+  replace it as after a driver reset. The driver and other applications don't
+  notice. In a session, send it to every window with
+  `nested sh -c "niri msg --json windows | jq '.[].pid' | sort -u | xargs kill -USR2"`,
+  then move the pointer or type so that a frame is drawn. The log says
+  `The graphics device was lost`, then `Graphics restored`.
 - **UI-only restart.** To measure restored chats while their providers keep
   running, close the app window normally, then run `relaunch` in the same
   session. It reuses the recorded executables through the development runner
@@ -3677,6 +3784,11 @@ harness, it provides:
   steps script run under `set -e`; that happens only where shots were edited,
   never on the host. `raw/` holds the unedited originals, so never publish
   from it.
+- **Earlier shots are named.** A `--remote` task keeps its shots from one
+  `pair` to the next, so several steps files can fill one comparison. `pair`
+  ends by naming the pictures it took and those from before it, which may show
+  a revision that has changed since. `pair --together` first moves the earlier
+  ones to the task's `earlier/`, except those you edited.
 - **Identities at shot time.** The native app replaces deliverable account
   addresses with aliases in evidence sessions. The same task uses the same
   aliases across launches and sides that support redaction. Fixture addresses

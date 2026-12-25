@@ -476,12 +476,10 @@ fn topology_human(topology: &cagents::agent_execution::topology::Topology) -> St
     if topology.pending_requests > 0 {
         flags.push(format!("{} pending", topology.pending_requests));
     }
-    if topology.rate_limited_sessions > 0 {
-        flags.push(format!("{} limited", topology.rate_limited_sessions));
-    }
     let states = counted(&[
         (topology.active_sessions, "working", true),
         (topology.waiting_sessions, "waiting", true),
+        (topology.rate_limited_sessions, "limited", false),
         (topology.failed_sessions, "failed", false),
         (topology.starting_sessions, "starting", false),
         (topology.stopping_sessions, "stopping", false),
@@ -536,6 +534,7 @@ fn format_scope_summary(rollup: &cagents::agent_execution::topology::ScopeRollup
     let states = counted(&[
         (rollup.active_sessions, "working", false),
         (rollup.waiting_sessions, "waiting", false),
+        (rollup.rate_limited_sessions, "limited", false),
         (rollup.failed_sessions, "failed", false),
         (rollup.starting_sessions, "starting", false),
         (rollup.stopping_sessions, "stopping", false),
@@ -555,9 +554,6 @@ fn format_scope_summary(rollup: &cagents::agent_execution::topology::ScopeRollup
     }
     if rollup.pending_requests > 0 {
         parts.push(format!("{} pending", rollup.pending_requests));
-    }
-    if rollup.rate_limited_sessions > 0 {
-        parts.push(format!("{} limited", rollup.rate_limited_sessions));
     }
     if rollup.total_context_tokens > 0 {
         let mut ctx = format!("ctx {}", format_tokens(rollup.total_context_tokens));
@@ -1363,7 +1359,7 @@ impl<'a> From<&'a Member> for Row<'a> {
 
 /// What an agent that does nothing itself left running, or when it runs
 /// again, in the words every view says it.
-fn left_going(member: &Member, now: u64) -> Option<String> {
+pub(super) fn left_going(member: &Member, now: u64) -> Option<String> {
     member
         .background
         .as_ref()

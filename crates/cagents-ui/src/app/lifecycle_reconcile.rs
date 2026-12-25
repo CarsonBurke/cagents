@@ -212,17 +212,26 @@ impl Cagents {
         if focus_changed {
             Arc::make_mut(&mut self.durable).focused = focused;
         }
+        if self
+            .input_focus
+            .arriving
+            .is_some_and(|(card, _)| Some(card) != focused)
+        {
+            self.input_focus.arriving = None;
+        }
         let mut tasks = Vec::new();
         if inspector_source_changed {
             self.sync_pull_request_inspector();
             tasks.push(self.rebind_source_control());
             tasks.push(self.refresh_git_interest());
         }
-        // A pane the pointer only passed over is not read.
+        // A pane just opened has the saved focus before it comes here, so
+        // `focus_changed` misses it. One the pointer only passed over was
+        // not chosen.
+        if self.input_focus.hover_focus.is_none() {
+            self.end_walk_away_from(focused);
+        }
         if focus_changed {
-            if self.input_focus.hover_focus.is_none() {
-                self.decision_inbox.note_focus_moved(focused);
-            }
             tasks.push(self.acknowledge_active_pane());
         }
         if self.chrome_ui.tabs_focus != focused {
@@ -293,7 +302,22 @@ impl Cagents {
             }
         }
         if let Some(card) = self.workspace.take_widget_focus_request() {
-            tasks.push(self.focus_pane_keyboard(card));
+            let arrived = self.input_focus.arriving.take();
+            tasks.push(match arrived {
+                Some((_, unasked)) => {
+                    self.unasked_after(unasked.front, |app| app.focus_pane_keyboard(card))
+                }
+                None => self.focus_pane_keyboard(card),
+            });
+        } else if let Some(unasked) = self.shows_unasked()
+            && let Some(card) = self.workspace.focused()
+            && !self
+                .workspace
+                .visibility(card)
+                .is_some_and(VisibilityClass::is_mounted)
+        {
+            // Once scrolled to, it would take the keyboard from what has it.
+            self.input_focus.arriving.get_or_insert((card, unasked));
         }
         tasks.push(self.restore_repository_editor_focus());
         reconcile_now |= self.take_passing_sweep();
