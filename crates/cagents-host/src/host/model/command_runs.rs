@@ -11,7 +11,9 @@ use uuid::Uuid;
 
 use super::{Registry, commands::require_command_revision, repository_key};
 use crate::{
-    agent_execution::{AcceptanceError, Accepted, Origin, State, permission::StatedCeiling},
+    agent_execution::{
+        AcceptanceError, Accepted, Origin, State, agent_label, permission::StatedCeiling,
+    },
     commands::{
         CommandRun, HistoryCursor, MAX_PAGE, RoutingDecision, Run, RunError, RunOutcome,
         RunRequest, RunSummary, Session, Subject, SubjectKind,
@@ -62,6 +64,75 @@ struct Record {
     session: Session,
     routing: Option<RoutingDecision>,
     existing_ceilings: Vec<StatedCeiling>,
+}
+
+/// The schema that first recorded command runs.
+const COMMAND_RUNS_SCHEMA: u32 = 46;
+
+/// A SQL expression for what an agent's first run `r` was of, read by
+/// [`run_title`]: null when no saved command started it. A daemon's record
+/// from before there were command runs has none.
+pub(super) fn run_title_column(version: u32) -> &'static str {
+    if version < COMMAND_RUNS_SCHEMA {
+        return "NULL";
+    }
+    "(SELECT json_object('name', json_extract(v.summary, '$.name'),
+                         'subject', json_extract(c.record, '$.subject'),
+                         'input', json_extract(c.record, '$.input'))
+        FROM command_runs c
+        JOIN command_revisions v ON v.command = c.command AND v.revision = c.revision
+       WHERE c.run = r.id)"
+}
+
+/// What an agent started by a saved command is called, from what
+/// [`run_title_column`] read.
+pub(super) fn run_title(read: &str) -> Result<String, String> {
+    #[derive(Deserialize)]
+    struct Ran {
+        name: String,
+        subject: Option<Subject>,
+        input: Option<String>,
+    }
+    let ran: Ran = decode(read).map_err(|error| error.to_string())?;
+    Ok(title(&ran.name, ran.subject.as_ref(), ran.input.as_deref()))
+}
+
+/// The command's name, as it was when the run began, with the pull request or
+/// issue it runs on or else what was typed for it. The prompt made from those
+/// opens the same way in every run.
+fn title(name: &str, subject: Option<&Subject>, input: Option<&str>) -> String {
+    let Some(subject) = subject else {
+        return agent_label(name, input);
+    };
+    let kind = match subject.kind {
+        SubjectKind::PullRequest => "PR",
+        SubjectKind::Issue => "Issue",
+    };
+    format!("{} · {kind} #{}", agent_label(name, None), subject.number)
+}
+
+/// [`title`] of a run about to be accepted, to name what is made for it.
+pub(super) fn title_in(tx: &Transaction<'_>, prepared: &Prepared<'_>) -> Result<String, RunError> {
+    let name: String = tx
+        .prepare_cached(
+            "SELECT json_extract(summary, '$.name') FROM command_revisions
+             WHERE command = ?1 AND revision = ?2",
+        )
+        .and_then(|mut query| {
+            query.query_row(
+                params![
+                    prepared.request.command.to_string(),
+                    prepared.request.revision
+                ],
+                |row| row.get(0),
+            )
+        })
+        .map_err(unavailable)?;
+    Ok(title(
+        &name,
+        prepared.subject,
+        prepared.request.input.as_deref(),
+    ))
 }
 
 pub(super) fn migrate(tx: &Transaction<'_>) -> Result<(), String> {

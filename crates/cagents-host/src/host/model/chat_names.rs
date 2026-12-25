@@ -2,7 +2,7 @@
 //! channel's and its agent's. With its conversation's own title, these give
 //! the one name every listing, message and notification uses; see
 //! `workspace_model::ChatNames` for the order.
-use super::Registry;
+use super::{Registry, SCHEMA_VERSION, command_runs};
 use crate::{
     agent_execution::agent_label,
     model::TerminalId,
@@ -97,29 +97,42 @@ impl Registry {
                 }
             }
         }
-        // The task is what `agent_execution::Submit::subject` says.
-        names.started_as = self
+        // The task is what `agent_execution::Submit::subject` says, unless a
+        // saved command started the agent.
+        let started = self
             .db
-            .prepare_cached(
+            .prepare_cached(&format!(
                 "SELECT json_extract(a.record, '$.name'),
-                        (SELECT substr(coalesce(
-                                    nullif(trim(json_extract(
-                                        r.request, '$.destination.Saved[1].title')), ''),
-                                    json_extract(r.request, '$.prompt')), 1, ?2)
-                           FROM agent_runs r WHERE r.agent = a.id ORDER BY r.rowid LIMIT 1)
-                   FROM live_agents a WHERE a.session_id = ?1",
-            )
+                        substr(coalesce(
+                            nullif(trim(json_extract(
+                                r.request, '$.destination.Saved[1].title')), ''),
+                            json_extract(r.request, '$.prompt')), 1, ?2),
+                        {title}
+                   FROM live_agents a
+                   LEFT JOIN agent_runs r ON r.rowid = (
+                        SELECT first.rowid FROM agent_runs first
+                         WHERE first.agent = a.id ORDER BY first.rowid LIMIT 1)
+                  WHERE a.session_id = ?1",
+                title = command_runs::run_title_column(SCHEMA_VERSION),
+            ))
             .map_err(error)?
             .query_row(params![session.to_string(), TASK_CHARS as i64], |row| {
                 Ok((
                     row.get::<_, Option<String>>(0)?,
                     row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
                 ))
             })
             .optional()
-            .map_err(error)?
-            .filter(|(name, task)| name.is_some() || task.is_some())
-            .map(|(name, task)| agent_label(name.as_deref().unwrap_or_default(), task.as_deref()));
+            .map_err(error)?;
+        names.started_as = match started {
+            Some((_, _, Some(command))) => Some(command_runs::run_title(&command)?),
+            Some((None, None, None)) | None => None,
+            Some((name, task, None)) => Some(agent_label(
+                name.as_deref().unwrap_or_default(),
+                task.as_deref(),
+            )),
+        };
         Ok(names)
     }
 }
