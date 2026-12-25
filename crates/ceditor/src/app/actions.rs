@@ -2192,18 +2192,12 @@ impl Editor {
             Some(EditorShortcut::GoToLine) => return Some(self.update(Message::GoToLine)),
             _ => {}
         }
-        match key {
-            keyboard::Key::Named(keyboard::key::Named::ArrowDown) => {
-                Some(self.update(Message::QuickOpenNext))
-            }
-            keyboard::Key::Named(keyboard::key::Named::ArrowUp) => {
-                Some(self.update(Message::QuickOpenPrevious))
-            }
-            keyboard::Key::Named(keyboard::key::Named::Enter) => {
-                Some(self.update(Message::QuickOpenActivate))
-            }
-            _ => None,
+        if *key == keyboard::Key::Named(keyboard::key::Named::Enter) {
+            return Some(self.update(Message::QuickOpenActivate));
         }
+        let field_empty = self.quick_open.as_ref()?.query.is_empty();
+        let step = cagents_ui_kit::interaction::ListStep::pressed_in_field(event, field_empty)?;
+        Some(self.update(Message::QuickOpenStep(step)))
     }
 
     pub(super) fn stage(&mut self, id: CardId, stage: bool) -> Task<Message> {

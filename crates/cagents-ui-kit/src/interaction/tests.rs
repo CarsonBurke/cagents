@@ -1481,6 +1481,48 @@ fn an_arrow_in_a_keyboard_list_shows_the_reached_rows_tip() {
     assert_eq!(tips.shown(), [true, false], "back up the list");
 }
 
+/// Page Down in a keyboard list goes as far as still shows the row it left,
+/// and stops at the last.
+#[test]
+fn page_keys_step_a_keyboard_list_by_its_view() {
+    use cosmic::iced::keyboard::key::Named;
+    const NAMES: [&str; 8] = [
+        "page.0", "page.1", "page.2", "page.3", "page.4", "page.5", "page.6", "page.7",
+    ];
+    let mut tips = Tips::new(
+        widget::scrollable(keyboard_list(
+            widget::column::with_children(
+                NAMES
+                    .iter()
+                    .map(|name| {
+                        keyboard_list_row(
+                            widget::button::text(*name)
+                                .id(Id::new(*name))
+                                .on_press(1u8)
+                                .height(Length::Fixed(50.0)),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            true,
+        ))
+        .height(Length::Fixed(200.0)),
+    );
+    tips.focus(NAMES[0]);
+    for (key, reached) in [
+        (Named::PageDown, 3),
+        (Named::PageDown, 6),
+        (Named::PageDown, 7),
+        (Named::PageDown, 7),
+        (Named::PageUp, 4),
+        (Named::PageUp, 1),
+        (Named::PageUp, 0),
+    ] {
+        tips.key(key);
+        assert_eq!(focused_controls(&mut tips), [Id::new(NAMES[reached])]);
+    }
+}
+
 /// The Menu key and Shift+F10 ask for a row's menu while the row has the
 /// keyboard, and for none while it offers none.
 #[test]
