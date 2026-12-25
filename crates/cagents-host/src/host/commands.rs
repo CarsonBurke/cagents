@@ -259,6 +259,13 @@ pub(super) fn prepare(
         if let Some(outcome) = store.replay_command_run(&origin, request)? {
             return Ok(Preparation::Done(Response::Run(Box::new(outcome))));
         }
+        // An agent gets a command's prompt with no sender, so what a linked
+        // computer's session puts in it would read as the person's.
+        if request.agent.is_some() && super::device_trust::is_peer_capability(authority) {
+            return Err(RunError::PermissionDenied(
+                crate::commands::NOT_ON_A_DEVICES_AGENT.into(),
+            ));
+        }
         let command = store.command(request.command)?;
         if command.revision != request.revision {
             return Err(RunError::CommandChanged {

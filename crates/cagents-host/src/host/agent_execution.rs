@@ -971,7 +971,8 @@ fn accept(
 
 /// The key a follow-up's run is kept under. One an agent session wrote is
 /// that session's message, so its run keeps which session, and is delivered
-/// as one ([`crate::agent_execution::owner_run_key`]). The person, on their
+/// as one ([`crate::agent_execution::owner_run_key`]); a linked computer's
+/// session is given as its peer lineage's ID. The person, on their
 /// own connection or in a shell they opened, has no session, and a sign-in
 /// retry gives the agent's first task again, not new words: their keys stay
 /// as they came.
@@ -1000,10 +1001,17 @@ fn accept_with_acknowledgment(
     // The person typing in a shell they opened acts under its authority, but
     // writes their own words, as on their own connection.
     let session = session.filter(|session| !presenter::person_in(authority, *session));
-    let by_person = session.is_none();
+    // A linked computer's session has none here, and is named by the lineage
+    // its connection proved. It is no more the person than one here is.
+    let asker = session.or(match &origin {
+        Origin::Child { parent } if super::device_trust::is_peer_capability(authority) => {
+            Some(parent.0)
+        }
+        _ => None,
+    });
+    let by_person = asker.is_none();
     let stops = super::unfinished::stops(host);
-    request.idempotency_key =
-        follow_up_key(session, login_retry.is_some(), request.idempotency_key);
+    request.idempotency_key = follow_up_key(asker, login_retry.is_some(), request.idempotency_key);
     // While a confirmed update holds new turns, a prompt for an existing
     // agent waits for it like any queued prompt. Once it installs, refuse it.
     if mailbox::refuses_for_update(host) {
@@ -2759,6 +2767,11 @@ fn dispatch(
     {
         return Err((State::Cancelled, UNDELIVERED_CANCELLATION.into()));
     }
+    let owner_prompt = if carry_on.is_none() {
+        owner_run_prompt(host, accepted, &request, &handle).map_err(before)?
+    } else {
+        None
+    };
     // Once command submission begins an absent acknowledgement is ambiguous.
     // Only the adapter's exact correlated result may declare success.
     #[cfg(test)]
@@ -2785,7 +2798,7 @@ fn dispatch(
     {
         let late = mailbox::given_late(&registry, &request, now());
         mailbox::deliver_run(host, session.id, run, &handle, request.prompt, &late)
-    } else if let Some(prompt) = owner_run_prompt(host, accepted, &request, &handle) {
+    } else if let Some(prompt) = owner_prompt {
         mailbox::deliver_run(host, session.id, run, &handle, prompt, "")
     } else {
         submit_work(Some(host), session.id, &handle, || {
@@ -2993,7 +3006,8 @@ fn settle_cut_turn(
 /// a sign-in retry, a saved command's run and the person's own follow-ups
 /// carry no session and keep their words as they are. A conversation whose
 /// helper predates the frame would show it whole, as the person's message,
-/// so it is given the words alone.
+/// so it is given the words alone, unless they are a linked computer's
+/// session's: those are refused instead, before anything is sent.
 ///
 /// [`owner_run_key`]: crate::agent_execution::owner_run_key
 fn owner_run_prompt(
@@ -3001,16 +3015,46 @@ fn owner_run_prompt(
     accepted: &Accepted,
     request: &Submit,
     handle: &chat::runtime::Handle,
-) -> Option<String> {
-    let session = crate::agent_execution::owner_run_session(&request.idempotency_key)?;
-    if !matches!(request.destination, Destination::Existing(_)) || !handle.accepts_owner_frames() {
-        return None;
+) -> Result<Option<String>, String> {
+    let Some(session) = crate::agent_execution::owner_run_session(&request.idempotency_key) else {
+        return Ok(None);
+    };
+    if !matches!(request.destination, Destination::Existing(_)) {
+        return Ok(None);
     }
     let lineage = match accepted.agent.origin {
         Origin::Child { parent } => Some(parent),
         _ => None,
     };
-    mailbox::owner_run_prompt(host, session, lineage, &request.prompt)
+    let linked = linked_owner(session, lineage);
+    let framed = handle
+        .accepts_owner_frames()
+        .then(|| match linked {
+            Some(linked) => mailbox::linked_run_prompt(host, linked, &request.prompt),
+            None => mailbox::owner_run_prompt(host, session, lineage, &request.prompt),
+        })
+        .flatten();
+    framed_or_bare(linked.is_some(), framed)
+}
+
+/// The peer lineage of the linked computer's session that asked for a run
+/// kept as `session`'s, of an agent `lineage` started: it stands for both, as
+/// that session has no ID here.
+fn linked_owner(session: TerminalId, lineage: Option<Lineage>) -> Option<Lineage> {
+    lineage.filter(|lineage| lineage.0 == session && crate::device_trust::is_peer_lineage(*lineage))
+}
+
+/// Why a linked computer's prompt isn't given to a conversation that would
+/// show it as the person's.
+const UNFRAMED: &str = "This agent's chat can't show that the prompt came from another computer and would show it as the person's own, so it was not sent. Send it with `cagents send`, or try again once the chat has been reopened";
+
+/// The prompt `framed` as its owner's, or `None` to give its words alone,
+/// which a `linked` computer's never are.
+fn framed_or_bare(linked: bool, framed: Option<String>) -> Result<Option<String>, String> {
+    if linked && framed.is_none() {
+        return Err(UNFRAMED.into());
+    }
+    Ok(framed)
 }
 
 /// Saves a daemon-hosted Codex or ACP conversation's provider-confirmed ID
@@ -4982,6 +5026,9 @@ fn control(
             if let Some(HostedSession::Chat(session)) = &agent.session {
                 let who = match caller(host, authority)? {
                     (_, Some(session)) if !presenter::person_in(authority, session) => Who::Owner,
+                    // A linked computer's session has none here, and is no
+                    // more the person than one here is.
+                    _ if super::device_trust::is_peer_capability(authority) => Who::Owner,
                     _ => Who::Person,
                 };
                 continuation::interrupted_by(host, session.id, who);

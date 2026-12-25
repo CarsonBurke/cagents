@@ -2537,6 +2537,28 @@ mod tests {
         assert_eq!(headed(None), (true, Some(Provider::Claude)));
     }
 
+    /// An agent running here is read by its ID, so its name is refused as an
+    /// unknown handle is, which must not send the caller to another computer.
+    #[test]
+    fn an_agents_name_is_not_a_handle() {
+        let mut agent = member(ORIGINAL, ORIGINAL, Relation::Child, false);
+        agent.session.title = Some("tests".into());
+        agent.session.delegation = Some(Delegation {
+            agent: "33334444-0000-4000-8000-000000000004".parse().unwrap(),
+            owner: Owner::User,
+            run: None,
+            run_state: None,
+        });
+        let listed = listing(vec![agent]);
+        let read = |handle| resolve(&listed, &HashMap::new(), &HashSet::new(), handle);
+        let refused = read("tests").unwrap_err();
+        assert!(
+            refused.starts_with(&format!("{NO_SESSION} tests;")),
+            "{refused}"
+        );
+        assert_eq!(read("33334444").unwrap().session.id.to_string(), ORIGINAL);
+    }
+
     #[test]
     fn a_saved_console_agent_prefix_can_collide_with_a_live_session_prefix() {
         let mut console = member(ORIGINAL, ORIGINAL, Relation::Child, true);

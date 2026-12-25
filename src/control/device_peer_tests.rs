@@ -276,6 +276,11 @@ fn translates_session_authority_over_framed_connections() {
 }
 
 #[test]
+fn a_device_that_would_show_a_sessions_prompt_as_the_persons_is_not_sent_it() {
+    in_private_device_fixture(exercise_follow_ups);
+}
+
+#[test]
 fn a_progressing_device_snapshot_uses_the_current_attach_replay() {
     in_private_device_fixture(exercise_progressing_snapshot);
 }
@@ -593,6 +598,153 @@ fn exercise_candidates_and_pages() {
         })
         .unwrap();
     assert_eq!(reply, Some(shown));
+    drop(client);
+    served.join().unwrap();
+}
+
+fn exercise_follow_ups() {
+    use crate::{
+        agent_execution::{Destination, Submit},
+        commands::{NOT_ON_A_DEVICES_AGENT, Request as CommandRequest, RunRequest},
+        model::{AgentId, RunId},
+        terminal_ipc::capabilities::Capabilities,
+    };
+
+    let session = Authority::session(LOCAL_TOKEN.into());
+    let person = Authority::default();
+    let request = Submit {
+        name: None,
+        destination: Destination::Existing(AgentId::new()),
+        prompt: "Build on it".into(),
+        idempotency_key: "more".into(),
+    };
+    let follow_ups = [
+        Operation::Submit(request.clone()),
+        Operation::Prompt {
+            request: request.clone(),
+            interrupt: false,
+        },
+        Operation::ContinueInterrupted {
+            request,
+            interrupted: RunId::new(),
+        },
+    ];
+    // Any answer shows that the device was asked.
+    let answer = || {
+        ServerMessage::Error(ProtocolError::new(
+            ProtocolErrorCode::InvalidRequest,
+            "asked",
+            false,
+        ))
+    };
+    let asked = |authority: &Authority, operation: &Operation| {
+        (
+            ClientRequest::Agent {
+                authority: authority.clone(),
+                operation: operation.clone(),
+            },
+            answer(),
+        )
+    };
+    let was_asked = |error: &ControlError| matches!(error, ControlError::Remote { message, .. } if message == "asked");
+
+    for operation in &follow_ups {
+        // An earlier version says nothing of such prompts. Not even a proof
+        // reaches it.
+        let (mut client, served) = framed_device([]);
+        let error = client
+            .agent(session.clone(), operation.clone())
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                ControlError::DeviceAccess(message)
+                    if message.contains("devx runs an earlier version")
+                        && message.contains("was not sent")
+                        && message.contains("`cagents send`")
+            ),
+            "{error:?}"
+        );
+        assert!(client.device_peer.is_none());
+        drop(client);
+        served.join().unwrap();
+
+        // The person's own prompts are theirs there too.
+        let (mut client, served) = framed_device([asked(&person, operation)]);
+        let error = client.agent(person.clone(), operation.clone()).unwrap_err();
+        assert!(was_asked(&error), "{error:?}");
+        drop(client);
+        served.join().unwrap();
+
+        // This version names the session and its computer.
+        let peer = Authority::session("peer-first".into());
+        let (mut client, served) = framed_device([asked(&peer, operation)]);
+        client.capabilities = Capabilities::for_control_client();
+        proved(&mut client, Duration::ZERO);
+        let error = client
+            .agent(session.clone(), operation.clone())
+            .unwrap_err();
+        assert!(was_asked(&error), "{error:?}");
+        drop(client);
+        served.join().unwrap();
+    }
+
+    // A saved command's prompt names no sender in any version, so a session
+    // can start an agent with one but not give it to an agent that exists.
+    let run = |authority: &Authority, agent| ClientRequest::Command {
+        authority: authority.clone(),
+        operation: CommandRequest::Run(RunRequest {
+            command: uuid::Uuid::from_u128(1),
+            revision: 1,
+            subject: None,
+            input: Some("Build on it".into()),
+            project: None,
+            agent,
+            idempotency_key: uuid::Uuid::from_u128(2),
+            account: None,
+        }),
+    };
+    let existing = Some(AgentId::new());
+    let peer = Authority::session("peer-first".into());
+    let command = |client: &mut ControlClient, authority: &Authority, agent| {
+        let ClientRequest::Command {
+            authority,
+            operation,
+        } = run(authority, agent)
+        else {
+            unreachable!()
+        };
+        client.command(authority, operation).unwrap_err()
+    };
+    for capabilities in [None, Some(Capabilities::for_control_client())] {
+        let (mut client, served) = framed_device([]);
+        if let Some(capabilities) = capabilities {
+            client.capabilities = capabilities;
+        }
+        let error = command(&mut client, &session, existing);
+        assert!(
+            matches!(&error, ControlError::DeviceAccess(message) if message == NOT_ON_A_DEVICES_AGENT),
+            "{error:?}"
+        );
+        assert!(client.device_peer.is_none());
+        drop(client);
+        served.join().unwrap();
+    }
+    for (caller, sent, agent) in [(&person, &person, existing), (&session, &peer, None)] {
+        let (mut client, served) = framed_device([(run(sent, agent), answer())]);
+        proved(&mut client, Duration::ZERO);
+        let error = command(&mut client, caller, agent);
+        assert!(was_asked(&error), "{error:?}");
+        drop(client);
+        served.join().unwrap();
+    }
+
+    // Whatever else a session asks of an earlier version still goes.
+    let peer = Authority::session("peer-first".into());
+    let (mut client, served) = framed_device([asked(&peer, &Operation::List)]);
+    proved(&mut client, Duration::ZERO);
+    let error = client.agent(session, Operation::List).unwrap_err();
+    assert!(was_asked(&error), "{error:?}");
     drop(client);
     served.join().unwrap();
 }

@@ -558,7 +558,7 @@ fn framed(message: &Message, waiting: bool, late: &str) -> String {
     }
     if let Some(device) = &message.from.device {
         // After the party, which a window reads up to the first `; `.
-        heading.push_str(&format!("; sent from {}", title(device)));
+        heading.push_str(&sent_from(device));
     }
     if waiting {
         heading.push_str("; they are waiting for your reply");
@@ -578,13 +578,20 @@ fn framed(message: &Message, waiting: bool, late: &str) -> String {
 /// with `cagents agent spawn`, gives it another run with `cagents agent
 /// send`, before the final bracket. The agent learns that the session, not
 /// the person, wrote it, and a window shows it as that session's message:
-/// shown as the person's own, it read as words they never typed.
+/// shown as the person's own, it read as words they never typed. One on
+/// another computer is named with that computer, as in [`frame`].
 pub fn owner_frame(from: &Party, body: &str) -> String {
+    let device = from.device.as_deref().map_or_else(String::new, sent_from);
     format!(
-        "{OPENING}message from {}{STARTED_YOU}]\n{}\n{OWNER_REPLY}",
+        "{OPENING}message from {}{device}{STARTED_YOU}]\n{}\n{OWNER_REPLY}",
         from.label(),
         body.trim_end()
     )
+}
+
+/// What a frame says after its sender of the other computer it is on.
+fn sent_from(device: &str) -> String {
+    format!("; sent from {}", title(device))
 }
 
 /// A complete prompt and the boundaries of the frames the courier wrote.
@@ -1793,6 +1800,61 @@ mod tests {
             assert_eq!(opened.sender, "unknown on desktop");
             assert_eq!(opened.body, "Go on");
         }
+    }
+
+    /// A daemon from before a linked computer's sessions were named with it
+    /// knows only the lineage they are kept under, in a message as in the run
+    /// of a prompt. That is another session's to it, never the person's.
+    #[test]
+    fn a_linked_sender_without_its_computer_is_still_not_the_person() {
+        let here = Lineage(TerminalId::new());
+        let linked = crate::device_trust::peer_lineage(uuid::Uuid::new_v4(), here);
+        let id = short(linked.0);
+        // Mail keeps no session; a run's key gives the lineage as one.
+        for session in [None, Some(linked.0)] {
+            let from = Party {
+                lineage: Some(linked),
+                session,
+                title: None,
+                device: None,
+            };
+            assert!(!from.is_user() && !from.is_cagents());
+            let mail = Message {
+                from: from.clone(),
+                reply_to: None,
+                ..message()
+            };
+            for framed in [frame(&mail, 0), owner_frame(&from, "Build on it")] {
+                assert!(
+                    framed.starts_with(OPENING) && framed.contains(&format!(" from session {id}")),
+                    "{framed}"
+                );
+                assert_eq!(parse(&framed).unwrap().from, format!("agent {id}"));
+            }
+        }
+    }
+
+    #[test]
+    fn an_owner_on_another_computer_is_named_with_it() {
+        let lineage = Lineage(TerminalId::new());
+        let owner = Party {
+            lineage: Some(lineage),
+            session: None,
+            title: None,
+            device: Some("lap; [top]".into()),
+        };
+        let framed = owner_frame(&owner, "Build on it");
+        let id = short(lineage.0);
+        assert!(
+            framed.starts_with(&format!(
+                "[cagents message from session {id}; sent from lap top; it started you as its agent]\n"
+            )),
+            "{framed}"
+        );
+        let opened = parse(&framed).unwrap();
+        assert_eq!(opened.from, format!("agent {id}"));
+        assert_eq!(opened.sender, format!("{id} on lap top"));
+        assert_eq!(opened.body, "Build on it");
     }
 
     /// A session that started an agent and gives it another run is named as
