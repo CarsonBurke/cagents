@@ -4228,7 +4228,8 @@ fn space_goes_on_with_a_name_being_typed_and_otherwise_presses_the_row() {
     };
     assert_eq!(type_name(&mut app, "my "), "my file");
     assert_eq!(type_name(&mut app, "my n"), "my notes.txt");
-    assert_eq!(type_name(&mut app, "mz "), "my notes.txt", "nothing does");
+    // A new name starts from the entry after this one.
+    assert_eq!(type_name(&mut app, "mz "), "my file", "nothing does");
     assert!(app.device_ui.open && !app.device_ui.busy);
 
     if let Some((_, last)) = &mut app.device_ui.file_list.typed {
@@ -4242,8 +4243,8 @@ fn space_goes_on_with_a_name_being_typed_and_otherwise_presses_the_row() {
     );
 }
 
-/// The key for the folder above leaves a path being written in Directory
-/// alone. On macOS it moves the caret there, as in any field.
+/// The key and the button for the folder above leave a path being written in
+/// Directory alone. On macOS it moves the caret there, as in any field.
 #[test]
 fn the_parent_folders_key_leaves_a_path_being_written() {
     use iced::keyboard::{Modifiers, key::Named};
@@ -4261,9 +4262,30 @@ fn the_parent_folders_key_leaves_a_path_being_written() {
             .iter()
             .any(|message| matches!(message, Message::Device(Action::Parent)))
     };
+    let button = |app: &Cagents| {
+        use iced::advanced::{Layout, layout, widget::Tree};
+        let renderer = super::super::tests::headless_renderer();
+        let mut dialog = app.device_dialog();
+        let mut tree = Tree::new(dialog.as_widget());
+        let node = dialog.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 700.0)),
+        );
+        let nodes = dialog.as_widget().a11y_nodes(
+            Layout::new(&node),
+            &tree,
+            iced::mouse::Cursor::Unavailable,
+        );
+        super::super::chat_ui::test_support::a11y_nodes(&nodes)
+            .find(|node| node.node().label() == Some("Parent directory"))
+            .map(|node| !node.node().is_disabled())
+    };
     assert_eq!(up(&app), !macos);
+    assert_eq!(button(&app), Some(true));
     drop(app.update_device(Action::Path("/remote/pro".into())));
     assert!(!up(&app));
+    assert_eq!(button(&app), Some(false));
     assert_eq!(app.device_ui.path, "/remote/pro");
 }
 

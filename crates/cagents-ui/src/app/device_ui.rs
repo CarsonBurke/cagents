@@ -3617,7 +3617,7 @@ impl Cagents {
                     Icon::ChevronUp,
                     "Parent directory",
                     Action::Parent,
-                    state.directory.parent().is_some(),
+                    state.directory.parent().is_some() && !state.path_differs(),
                 ),
                 crate::ui_controls::field::text("Directory", &state.path)
                     .id(widget::Id::new(DIRECTORY_ID))
