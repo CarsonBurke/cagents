@@ -332,6 +332,13 @@ impl ScriptedDaemon {
                                 sent.lock().unwrap().push((chat_id, command));
                                 ServerMessage::Response { response: ServerResponse::Accepted }
                             }
+                            // A refused start looks for its chat among those
+                            // that run. None does here.
+                            ClientRequest::ChatList => ServerMessage::Response {
+                                response: ServerResponse::ChatListed {
+                                    sessions: Vec::new(),
+                                },
+                            },
                             other => panic!("unexpected startup request: {other:?}"),
                         };
                         let reply = ServerEnvelope {
