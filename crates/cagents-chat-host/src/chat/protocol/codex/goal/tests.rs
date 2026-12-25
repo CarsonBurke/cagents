@@ -373,6 +373,28 @@ fn a_goal_command_that_waited_out_the_turn_never_reaches_the_model() {
     assert_eq!(methods(&run), ["turn/start"]);
 }
 
+/// The goal's next turn began before the message arrived, in a Codex that
+/// keeps no queue for it.
+#[test]
+fn a_message_that_meets_the_goals_turn_is_refused_in_plain_words() {
+    let mut codex = adapter();
+    let mut snapshot = chat::Snapshot::default();
+    shown(
+        &mut codex,
+        &mut snapshot,
+        turn("turn/started", "turn-1", "inProgress"),
+    );
+    let refused = codex.command(Command::Prompt {
+        text: "Also check the logs".into(),
+        attachments: Vec::new(),
+        mode: PromptMode::Send,
+    });
+    assert_eq!(
+        refused.map(|step| step.writes),
+        Err(chat::failure::delivery::TURN_BEGAN.into())
+    );
+}
+
 /// `/goal` typed between two of the goal's turns starts none, so its answer
 /// ends the wait for one that the actor shows.
 #[test]

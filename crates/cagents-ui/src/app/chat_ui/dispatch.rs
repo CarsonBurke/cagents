@@ -3226,6 +3226,16 @@ impl Cagents {
                         }
                         None
                     }
+                    // Held for the next turn, they met one that began by
+                    // itself. They stay held, for when that one has ended.
+                    (Err(error), None)
+                        if !pending.followups.is_empty()
+                            && error == chat::failure::delivery::TURN_BEGAN =>
+                    {
+                        runtime.commands.expect_turn(&pending);
+                        let _ = runtime.present();
+                        None
+                    }
                     (Err(error), None)
                         if provider == Provider::Omp
                             && error.starts_with(chat::failure::OMP_PROMPT_REFUSED) =>

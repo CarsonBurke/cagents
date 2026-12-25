@@ -20302,6 +20302,7 @@ fn a_declined_send_is_a_notice_unless_the_conversation_cannot_go_on() {
         (delivery::RECONNECTING_INPUT, false),
         (delivery::CROWDED_INPUT, false),
         (delivery::RETIRING_INPUT, false),
+        (delivery::TURN_BEGAN, false),
         (delivery::OVERSIZED_INPUT, false),
         (delivery::HANDOVER_INPUT, false),
         (delivery::DAMAGED_INPUT, false),

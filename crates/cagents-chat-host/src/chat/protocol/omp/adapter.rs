@@ -188,7 +188,7 @@ impl Adapter for Omp {
         match command {
             Command::Prompt{text:message,attachments,mode} => {
                 if self.activity.is_busy() && mode == PromptMode::Send {
-                    return Err("OMP is busy; steer or queue instead of sending another prompt".into());
+                    return Err(chat::failure::delivery::TURN_BEGAN.into());
                 }
                 // Written for a turn that has just ended, it starts the next
                 // one: OMP would hold it until something else did.

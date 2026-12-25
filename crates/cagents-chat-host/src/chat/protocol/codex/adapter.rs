@@ -592,7 +592,7 @@ impl Codex {
         let steered = matches!(mode, PromptMode::Steer);
         let mode = match mode {
             PromptMode::Send if self.activity.is_busy() => {
-                return Err("A Codex turn is active; explicitly steer or queue instead".into());
+                return Err(chat::failure::delivery::TURN_BEGAN.into());
             }
             // Written for a turn that has just ended, it starts the next one.
             PromptMode::Steer if !self.activity.is_busy() => PromptMode::Send,

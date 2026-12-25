@@ -1341,6 +1341,10 @@ delivery_outcomes! {
     /// A new input while completed ones are still being retired.
     refused send RETIRING_INPUT: "Claude is still finishing earlier requests, so this was not sent.",
         "Try again in a moment.";
+    /// A message for an idle conversation that met a turn begun just before
+    /// it, where the provider keeps no queue for it to wait in.
+    refused send TURN_BEGAN: "The agent had just begun another turn, so this was not sent.",
+        "Send it again when that turn has ended.";
     /// An input too large for one protocol frame.
     refused send OVERSIZED_INPUT: "This is too large, so it was not sent.",
         "Shorten it or split it into smaller messages.";
@@ -1572,6 +1576,7 @@ mod tests {
             RECONNECTING_INPUT,
             CROWDED_INPUT,
             RETIRING_INPUT,
+            TURN_BEGAN,
             OVERSIZED_INPUT,
             HANDOVER_INPUT,
             DAMAGED_INPUT,

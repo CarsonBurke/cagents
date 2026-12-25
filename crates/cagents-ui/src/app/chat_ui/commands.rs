@@ -805,17 +805,18 @@ pub(super) struct Commands {
     unconfirmed: Vec<Unconfirmed>,
     /// Whether a look back at those still being delivered is on its way.
     asks_delivering: bool,
-    /// The held provider command that went last, until its turn has begun.
+    /// The turn that what is held waits for, until it is shown.
     turn_after: Option<TurnAfter>,
     /// Whether the messages [`Self::accepted`], which are saved, changed
     /// since [`Self::take_accepted_changed`].
     accepted_changed: bool,
 }
 
-/// A turn that a held provider command may start. Codex answers `/goal
-/// resume`, and shows it, before it starts the goal's turn.
+/// A turn yet to be shown here: one that a held provider command may start, as
+/// Codex answers `/goal resume`, and shows it, before it starts the goal's turn,
+/// or one that a held message met.
 struct TurnAfter {
-    /// The turns there were when the command went.
+    /// The turns there were when the command or message went.
     turns: u64,
     went: Instant,
     /// The chat that looks again once [`TURN_PATIENCE`] is over.
@@ -1088,8 +1089,18 @@ impl Commands {
             })
     }
 
-    /// What waits for the turn that the held command before it may start,
-    /// where `snapshot` doesn't show that turn and it may still begin.
+    /// Holds what the window keeps until a turn begun since `pending` went is
+    /// shown.
+    pub(super) fn expect_turn(&mut self, pending: &PendingCommand) {
+        self.turn_after = Some(TurnAfter {
+            turns: pending.turns,
+            went: Instant::now(),
+            looking: None,
+        });
+    }
+
+    /// What waits for the turn that the held command before it may start, or
+    /// that it met, where `snapshot` doesn't show that turn yet.
     pub(super) fn wait_for_command_turn(
         &mut self,
         target: Target,
@@ -1942,14 +1953,13 @@ impl Runtime {
         if went.is_empty() {
             return false;
         }
-        self.commands.turn_after = went
+        self.commands.turn_after = None;
+        if went
             .iter()
             .any(|followup| is_command(&followup.text, &self.snapshot))
-            .then(|| TurnAfter {
-                turns: pending.turns,
-                went: Instant::now(),
-                looking: None,
-            });
+        {
+            self.commands.expect_turn(pending);
+        }
         // The update stopped the turn before these. One stopped from here on
         // is stopped by someone.
         let mut held_for_update = false;
@@ -4974,6 +4984,47 @@ mod tests {
             .age(TURN_PATIENCE);
         drop(app.update(Message::ChatUi(Action::DispatchQueued(target))));
         assert_eq!(going(chat_runtime(&app, card)), Some("also run the tests"));
+    }
+
+    /// A goal can begin its next turn as what was held goes, which the provider
+    /// then refuses. It waits that turn out, also while this window has yet to
+    /// see it, and goes once.
+    #[test]
+    fn what_is_held_waits_out_a_turn_it_met_and_goes_once() {
+        const SENT: &str = "Check the logs\nand the build";
+        let held = ["Check the logs", "and the build"];
+        let (mut app, card) = holding_a_goal(&held);
+        end_turn(&mut app, card, "Ready");
+        assert_eq!(going(chat_runtime(&app, card)), Some(SENT));
+        settle(
+            &mut app,
+            card,
+            Err(chat::failure::delivery::TURN_BEGAN.into()),
+        );
+        publish(&mut app, card, |_| {});
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle(), "it doesn't ask again at once");
+        assert!(!runtime.followups_wait_for_reader());
+        assert!(runtime.composer.text().trim().is_empty());
+        assert!(runtime.error.is_none() && runtime.failures.is_empty());
+        assert_eq!(held_texts(&app, card), held);
+
+        publish(&mut app, card, |snapshot| {
+            snapshot.busy = true;
+            snapshot.turn_generation += 1;
+        });
+        assert!(chat_runtime(&app, card).commands.is_idle());
+        end_turn(&mut app, card, "Ready");
+        assert_eq!(going(chat_runtime(&app, card)), Some(SENT));
+        settle(&mut app, card, Ok(()));
+        assert!(held_texts(&app, card).is_empty());
+        publish(&mut app, card, |snapshot| {
+            snapshot.busy = true;
+            snapshot.turn_generation += 1;
+            snapshot.items.push(user_text("u-logs", SENT));
+        });
+        end_turn(&mut app, card, "Ready");
+        assert!(chat_runtime(&app, card).commands.is_idle(), "it went once");
     }
 
     /// The update stopped the turn before what it held, which goes on. The

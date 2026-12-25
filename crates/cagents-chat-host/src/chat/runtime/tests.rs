@@ -11914,6 +11914,49 @@ fn a_message_that_meets_a_turn_just_begun_waits_for_the_next_one() {
     assert_eq!(goes(&state, "next", PromptMode::Send), PromptMode::Send);
 }
 
+/// Where the provider keeps no queue, whoever sent such a message is told. The
+/// turn it met hasn't failed, so the conversation shows no error.
+#[test]
+fn a_message_refused_for_a_turn_just_begun_is_no_error_of_the_conversation() {
+    use crate::chat::failure::delivery::TURN_BEGAN;
+    struct Refusing;
+    impl Adapter for Refusing {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            Err(TURN_BEGAN.into())
+        }
+        fn receive(&mut self, _: serde_json::Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Step::default();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle =
+        LocalHandle::start(spec, Box::new(Refusing), initial, store, None, |_| {}).unwrap();
+    let refused = handle.command(Command::Prompt {
+        text: "more".into(),
+        attachments: Vec::new(),
+        mode: super::super::PromptMode::Send,
+    });
+    assert_eq!(refused, Err(TURN_BEGAN.into()));
+    assert_eq!(handle.snapshot(None).unwrap().error, None);
+    handle.close().unwrap();
+}
+
 #[test]
 fn idle_close_expired_request_leaves_the_actor_available() {
     let (handle, release) = pause_idle_stdio_actor();
