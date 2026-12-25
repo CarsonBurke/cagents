@@ -1605,7 +1605,7 @@ impl<'a> Attempt<'a> {
     /// read is used by what an old reading showed, unless a reset is near. One
     /// it just failed to move to is tried again only where no other has room.
     ///
-    /// Its account can have been archived while it had no process. Where that
+    /// Its account can have been archived while no process ran. Where that
     /// was as a duplicate, the entry kept for the same login takes its place,
     /// once a current reading proves that login. Where it was removed, only the
     /// others count, and none does where its project had chosen that one.
@@ -1649,7 +1649,7 @@ impl<'a> Attempt<'a> {
             {
                 return Ok(Go::Ends(ACCOUNT_GONE));
             }
-            let removed = handle.is_none() && on.as_ref().is_some_and(|on| accounts.is_removed(on));
+            let removed = !runs && on.as_ref().is_some_and(|on| accounts.is_removed(on));
             if removed && self.wait.project_chose && reach == Reach::Anywhere {
                 return Ok(Go::Ends(ACCOUNT_ARCHIVED));
             }
@@ -2039,8 +2039,8 @@ impl<'a> Attempt<'a> {
     }
 
     /// Closes the `original` process of the conversation, unless its account
-    /// was removed and it has none, and opens it again under `choice`. Then
-    /// asks it to go on.
+    /// was removed and none runs, and opens it again under `choice`. Then asks
+    /// it to go on.
     fn move_to(
         &mut self,
         source: &chat::Session,

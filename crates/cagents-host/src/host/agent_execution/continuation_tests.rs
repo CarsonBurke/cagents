@@ -5,8 +5,8 @@ use super::{
         mailbox::Courier,
         process,
         tests::{
-            fixture, fixture_after_a_reboot, install_console, isolated, isolated_with_console_cli,
-            settled as run_ended, when_reopening,
+            fixture, fixture_after_a_reboot, install_console, isolated, isolated_retained,
+            isolated_with_console_cli, settled as run_ended, when_reopening,
         },
     },
     *,
@@ -70,6 +70,18 @@ fn ran_out(handle: &runtime::Handle) -> bool {
         .is_some_and(|failure| failure.contains("limit"))
         && !handle.turn_accepted()
         && (handle.finished_at().is_some() || !handle.background_subagents().is_empty())
+}
+
+/// Has the process of a conversation end while it is idle, as one does that
+/// nobody used for a while.
+fn pause(handle: &runtime::Handle) {
+    eventually("its process ending while idle", || {
+        let _ = handle.try_retire_idle_provider(
+            handle.resident_generation(),
+            crate::daemon::owned_children::DetachedWork::Spare,
+        );
+        handle.provider_parked()
+    });
 }
 
 impl Drop for Limited {
@@ -655,6 +667,26 @@ impl Limited {
         assert!(self.running().is_empty(), "nothing starts before the reset");
         assert_eq!(self.wait().map(|wait| wait.session), Some(waited.session));
         self
+    }
+
+    /// A window opened it again after a restart of the computer and asked it
+    /// nothing, and it was paused.
+    fn pause_reopened(&self) {
+        let session = self.wait().unwrap().session;
+        let opened = resume::reopen(&self.host, &session, resume::Basis::Prompt)
+            .unwrap()
+            .session
+            .id;
+        let handle = self.handle(opened);
+        eventually("the provider becoming ready", || handle.is_ready());
+        pause(&handle);
+    }
+
+    /// The person removes the account it has.
+    fn remove_account(&self) {
+        let key = self.accounts.default.registry_key().unwrap();
+        self.accounts
+            .edit(|registry| registry.record_sign_out_pending(key));
     }
 
     /// Several looks later, the conversation is where it was and has been
@@ -1581,6 +1613,129 @@ fn a_wait_on_a_removed_account_ends_where_no_other_is_allowed() {
     });
     assert_eq!(chat.running(), []);
     assert_eq!(chat.prompts().len(), 1);
+}
+
+/// One that is paused has a process that ended, which holds the account no more
+/// than none does.
+#[test]
+fn a_paused_wait_on_a_removed_account_ends_where_no_other_is_allowed() {
+    if isolated("host::agent_execution::continuation::tests::a_paused_wait_on_a_removed_account_ends_where_no_other_is_allowed").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    chat.pause_reopened();
+    let starts = chat.starts(&chat.accounts.default);
+    chat.remove_account();
+    eventually("the wait ending", || {
+        chat.scan();
+        chat.plan(None) == Some(LimitWaitState::Ended)
+    });
+    assert_eq!(chat.running(), []);
+    assert_eq!(chat.starts(&chat.accounts.default), starts);
+    assert_eq!(chat.prompts().len(), 1);
+}
+
+/// It goes on under one that has room, and never opens under its own again.
+#[test]
+fn a_paused_wait_on_a_removed_account_moves_to_one_with_room() {
+    if isolated("host::agent_execution::continuation::tests::a_paused_wait_on_a_removed_account_moves_to_one_with_room").is_some() {
+        return;
+    }
+    let chat = Limited::held("1", |accounts, _| {
+        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+    });
+    chat.run_out();
+    chat.settled();
+    let chat = chat.over_a_reboot(&[]);
+    chat.pause_reopened();
+    let starts = chat.starts(&chat.accounts.default);
+    chat.remove_account();
+    chat.accounts
+        .keep(&chat.accounts.other, UsageStatus::Ok, 0.0);
+    chat.look_now();
+    eventually("the conversation being asked to go on", || {
+        chat.scan();
+        chat.prompts().len() == 2
+    });
+    chat.assert_moved();
+    assert!(chat.prompts()[1].contains("Continued on Work. Personal was archived."));
+    assert_eq!(chat.starts(&chat.accounts.default), starts);
+}
+
+/// A process with a helper of its own leaves that when it is paused, which
+/// doesn't count as the conversation still running.
+#[test]
+fn a_paused_agent_whose_account_was_removed_opens_under_another() {
+    if isolated_retained() {
+        return;
+    }
+    let (host, request, root, accounts) = Limited::installation();
+    accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
+    let proof = host.lock().unwrap().proof().clone();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let run = submitted(&host, request);
+    assert_eq!(run_ended(&host, run.id).state, RunState::Succeeded);
+    let id = session(&host, run.agent);
+    let source = host.lock().unwrap().chats[&id].current_session();
+    let courier = Some(Courier::start(&host).unwrap());
+    let chat = Limited {
+        host,
+        root,
+        accounts,
+        chat: source,
+        conversation: OnceLock::new(),
+        courier,
+    };
+    let history = chat.history(&chat.accounts.default);
+    std::fs::create_dir_all(history.parent().unwrap()).unwrap();
+    std::fs::write(history, "{}\n").unwrap();
+    pause(&chat.handle(id));
+    let source = chat.session(id);
+    chat.remove_account();
+    let begin = Begin {
+        wait: LimitWait::new(
+            lineage_of(&chat.host, id).unwrap(),
+            source.clone(),
+            Some(chat.accounts.default.id()),
+            now(),
+            None,
+            Kept::default(),
+            None,
+        ),
+        live: None,
+        original: false,
+        limit: None,
+        pressed: false,
+        reread: false,
+        not_before: 0,
+        pick: None,
+        saved: true,
+    };
+    let courier = chat.continuations();
+    let attempt = Attempt {
+        host: &chat.host,
+        continuations: courier.continuations(),
+        chat: id,
+        turn: None,
+        wait: begin.wait.clone(),
+        begin: &begin,
+        first: None,
+        reopened: None,
+        mode: None,
+    };
+    let mut replacement = source.account_successor();
+    let successor = replacement.id;
+    chat.accounts
+        .other
+        .bind_launch(&mut replacement.launch.recipe)
+        .unwrap();
+    let opened = attempt.open_elsewhere(&source, replacement).unwrap();
+    assert_eq!(opened.map(|session| session.id), Some(successor));
+    assert_eq!(session(&chat.host, run.agent), successor);
+    assert_eq!(chat.assert_moved(), successor);
+    let Accounts { default, other, .. } = &chat.accounts;
+    assert_eq!((chat.starts(default), chat.starts(other)), (1, 1));
 }
 
 /// What the person sent just before its process ended came instead of what the
@@ -3780,9 +3935,7 @@ impl LimitedAgent {
 
     /// The person removes the account its conversation has.
     fn remove_account(&self) {
-        let accounts = &self.chat.accounts;
-        let key = accounts.default.registry_key().unwrap();
-        accounts.edit(|registry| registry.record_sign_out_pending(key));
+        self.chat.remove_account();
     }
 
     /// When a listing says the agent can work again.
@@ -6256,15 +6409,7 @@ fn a_paused_conversation_whose_account_was_signed_in_elsewhere_stays() {
     }
     let chat = Limited::signed_out("0", "SIGNED_OUT");
     chat.keep_history(&[]);
-    let handle = chat.handle(chat.chat.id);
-    eventually("its process ending while idle", || {
-        handle
-            .try_retire_idle_provider(
-                handle.resident_generation(),
-                crate::daemon::owned_children::DetachedWork::Spare,
-            )
-            .unwrap()
-    });
+    pause(&chat.handle(chat.chat.id));
     let default = &chat.accounts.default;
     chat.accounts
         .reported(default, UsageStatus::Ok, 0.1, 0.0, now() + 1);

@@ -1174,6 +1174,9 @@ impl Attempt<'_> {
             Some(None) => return Ok(None),
             start => start.flatten(),
         };
+        // One that was paused leaves its helper until it opens again.
+        crate::host::chat::retained_actor::finish_exited_attachment_for_start(host, source)
+            .map_err(|failure| failure.to_string())?;
         // An account isn't removed while a process has it, so one still here
         // is one nobody can account for.
         if crate::host::chat::has_native_owner(source).map_err(|error| error.message)? {
