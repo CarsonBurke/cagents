@@ -771,6 +771,7 @@ fn a_chat_whose_ended_actor_had_a_paired_terminal_is_not_said_to_have_stopped() 
             super::retained_resume::ended_saved_chat(&host, &source),
             !paired
         );
+        assert_eq!(super::stays_ended(&host, &source), !paired);
     }
 }
 

@@ -1075,10 +1075,15 @@ vec![settings_group("", "", fields),            settings_group(
                 vec![
                     toggle(
                         SettingsField::ResumeSessionsAfterReboot,
-                        "They wait for your next message.",
+                        // Only systemd's record tells that a logout ended them.
+                        if cfg!(target_os = "linux") {
+                            "Also after a logout that ended them. They wait for your next message."
+                        } else {
+                            "They wait for your next message."
+                        },
                         draft.resume_sessions_after_reboot,
                     )
-                    .keywords("resume sessions when this computer starts restarts reboot boot headless resume_sessions_after_reboot"),
+                    .keywords("resume sessions when this computer starts restarts reboot boot logout headless resume_sessions_after_reboot"),
                 ],
             )
             .keywords("general"),

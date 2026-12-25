@@ -100,7 +100,7 @@ mod retained_receipt_collection_tests;
 #[cfg(test)]
 pub(super) mod retained_resolution_tests;
 mod retained_resume;
-pub(super) use retained_resume::provider_ended;
+pub(super) use retained_resume::{goes_on_by_itself, provider_ended, stays_ended};
 pub(super) mod settings_watch;
 #[cfg(test)]
 mod start_retryability_tests;

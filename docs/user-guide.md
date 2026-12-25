@@ -2069,7 +2069,13 @@ happens as soon as cagents' background service starts: with the computer, if you
 set that up, otherwise when you open the app or run a `cagents` command. It
 happens once for each time the computer starts, so not again after an update.
 
-One that cannot resume gets a **Did not resume when this computer started**
+The same happens on Linux after a logout that ended your programs while the
+computer stayed on, as systemd does soon after you log out unless lingering is
+on. Claude and Codex chats and agents that this ended are resumed once, when
+cagents' background service next starts. One whose end isn't proved is left for
+you, and so is one paired with its provider's terminal.
+
+One that cannot resume gets a **Did not resume by itself**
 notification naming the `cagents resume` command for it, and the ones it leaves
 untried, such as chats paired with their provider's terminal, share one
 notification. They follow your **An agent fails or is stopped** notification

@@ -37,6 +37,7 @@ mod fixture_startup_recovery;
 mod fixture_test;
 mod lifecycle;
 mod lock;
+mod logins;
 mod model;
 mod notifications;
 mod phone_access;
@@ -1355,6 +1356,8 @@ fn initialize_serving_host(
         host.services().set_mobile_relay(broker.mobile_relay());
         host.services().set_notifications(Some(broker.handle()));
     }
+    host.services()
+        .set_login(logins::Login::enter(host.proof()));
     // Before any chat is restored, which it learns from.
     let chat_record = match unfinished::Handle::open() {
         Ok((handle, writer)) => {

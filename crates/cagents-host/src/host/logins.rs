@@ -1,0 +1,284 @@
+//! Which daemons ran before the person's programs were last ended with the
+//! computer still on, as systemd does shortly after a user without lingering
+//! logs out.
+//!
+//! The boot stays the same then, and the runtime directory goes with what the
+//! daemon keeps there, so neither proves anything. systemd does: every start
+//! of the user's service manager has an invocation ID of its own, and a manager
+//! that stops ends every process below it first. A daemon that ran below an
+//! earlier one is therefore gone, with everything it ran. An update, a crash or
+//! a stop of cagents alone leaves the manager as it is, and so does a logout
+//! while lingering is on.
+//!
+//! Each daemon adds itself to a record in the data directory. Only the daemons
+//! named there are taken to have ended, so whatever is unknown, such as a
+//! daemon that predates the record or ran outside the manager, proves nothing.
+//! Where there is no systemd nothing is recorded.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use super::private_store;
+use crate::model::{BootId, HostSessionId, HostSessionProof};
+
+const RECORD: &str = "logins.json";
+/// Daemons remembered of one login. The oldest go first, and what they alone
+/// ran is then left for the person.
+const DAEMONS: usize = 512;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Record {
+    boot: BootId,
+    /// The invocation ID of the user's service manager.
+    manager: String,
+    /// The daemons that ran below it, oldest first.
+    daemons: Vec<HostSessionId>,
+    /// Those of this boot that an earlier manager ended, until what they ran
+    /// has been looked after.
+    #[serde(default)]
+    ended: Vec<HostSessionId>,
+}
+
+/// The login this daemon runs in.
+#[derive(Debug, Clone)]
+pub(super) struct Login {
+    directory: PathBuf,
+    record: Record,
+}
+
+impl Login {
+    /// Adds the daemon of `proof` to the record. `None` where nothing shows
+    /// which login it runs in.
+    pub(super) fn enter(proof: &HostSessionProof) -> Option<Self> {
+        let directory = crate::instance::project_dirs()?
+            .data_local_dir()
+            .to_path_buf();
+        Self::enter_at(directory, proof, manager())
+    }
+
+    pub(super) fn enter_at(
+        directory: PathBuf,
+        proof: &HostSessionProof,
+        manager: Option<String>,
+    ) -> Option<Self> {
+        let manager = manager.filter(|_| proof.is_complete())?;
+        let earlier = read(&directory).unwrap_or_else(|error| {
+            tracing::warn!(%error, "which daemons ran before the last logout is unknown");
+            None
+        });
+        let record = entered(earlier, proof, manager);
+        // Unrecorded, a later daemon would only know less.
+        if let Err(error) = write(&directory, &record) {
+            tracing::warn!(%error, "what this daemon runs will not be known to have ended at a logout");
+        }
+        Some(Self { directory, record })
+    }
+
+    /// Names this login among those of its boot.
+    pub(super) fn id(&self) -> &str {
+        &self.record.manager
+    }
+
+    /// Whether a logout ended daemons, with all they ran, and nothing had
+    /// looked after that when this one started.
+    pub(super) fn followed_a_logout(&self) -> bool {
+        !self.record.ended.is_empty()
+    }
+
+    /// Whether `daemon` is one of those.
+    pub(super) fn ended(&self, daemon: &HostSessionId) -> bool {
+        self.record.ended.contains(daemon)
+    }
+
+    /// What the ended daemons ran was looked after, so no later daemon does
+    /// it again.
+    pub(super) fn settle(&self) -> Result<(), String> {
+        let mut record = self.record.clone();
+        record.ended.clear();
+        write(&self.directory, &record)
+    }
+}
+
+fn entered(earlier: Option<Record>, proof: &HostSessionProof, manager: String) -> Record {
+    let mut record = match earlier.filter(|earlier| earlier.boot == proof.boot_id) {
+        Some(same) if same.manager == manager => same,
+        Some(mut before) => {
+            before.ended.append(&mut before.daemons);
+            Record { manager, ..before }
+        }
+        None => Record {
+            boot: proof.boot_id.clone(),
+            manager,
+            daemons: Vec::new(),
+            ended: Vec::new(),
+        },
+    };
+    if !record.daemons.contains(&proof.host_session_id) {
+        record.daemons.push(proof.host_session_id.clone());
+    }
+    for daemons in [&mut record.daemons, &mut record.ended] {
+        daemons.drain(..daemons.len().saturating_sub(DAEMONS));
+    }
+    record
+}
+
+fn read(directory: &Path) -> Result<Option<Record>, String> {
+    Ok(private_store::load(&directory.join(RECORD))?)
+}
+
+fn write(directory: &Path, record: &Record) -> Result<(), String> {
+    private_store::save(&directory.join(RECORD), record)
+}
+
+/// The invocation ID of the user's service manager, when this process runs
+/// below it.
+#[cfg(target_os = "linux")]
+fn manager() -> Option<String> {
+    let unit = format!("user@{}.service", crate::daemon::current_uid());
+    let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    if !below(&groups, &unit) {
+        return None;
+    }
+    // What systemd publishes of each running unit, as a link to nowhere. The
+    // manager's own bus need not be up yet when a daemon starts with it.
+    let invocation = std::fs::read_link(format!("/run/systemd/units/invocation:{unit}")).ok()?;
+    let invocation = invocation.to_str()?;
+    is_invocation(invocation).then(|| invocation.to_owned())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn manager() -> Option<String> {
+    None
+}
+
+/// Whether a process whose `/proc/self/cgroup` reads `groups` is in `unit`.
+#[cfg(any(target_os = "linux", test))]
+fn below(groups: &str, unit: &str) -> bool {
+    groups.lines().any(|line| {
+        line.splitn(3, ':')
+            .nth(2)
+            .is_some_and(|path| path.split('/').any(|name| name == unit))
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_invocation(text: &str) -> bool {
+    text.len() == 32 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::HostIncarnation;
+
+    fn daemon(boot: &str, id: &str) -> HostSessionProof {
+        HostSessionProof {
+            host_session_id: HostSessionId::new(id),
+            boot_id: BootId::new(boot),
+            host_incarnation: HostIncarnation::new(id),
+        }
+    }
+
+    fn ended(login: &Login) -> Vec<&str> {
+        login
+            .record
+            .ended
+            .iter()
+            .map(HostSessionId::as_str)
+            .collect()
+    }
+
+    /// Only daemons of an earlier login of the same boot have ended, until
+    /// one that came after says it looked after what they ran.
+    #[test]
+    fn a_logout_ends_the_daemons_that_ran_before_it() {
+        let data = tempfile::tempdir().unwrap();
+        let enter = |boot: &str, id: &str, manager: &str| {
+            Login::enter_at(
+                data.path().join("data"),
+                &daemon(boot, id),
+                Some(manager.into()),
+            )
+            .unwrap()
+        };
+        assert!(!enter("boot", "a", "first").followed_a_logout());
+        // An update or a crash of the daemon alone.
+        assert!(!enter("boot", "b", "first").followed_a_logout());
+        let after = enter("boot", "c", "second");
+        assert!(after.followed_a_logout());
+        assert!(after.ended(&HostSessionId::new("a")) && !after.ended(&HostSessionId::new("c")));
+        assert_eq!(ended(&after), ["a", "b"]);
+        // Stopped before it was done, so the next one goes on, without what
+        // the first one ran in this login.
+        let next = enter("boot", "d", "second");
+        assert_eq!(ended(&next), ["a", "b"]);
+        assert_eq!(next.id(), "second");
+        // The person logged out again before anyone was done.
+        let again = enter("boot", "e", "third");
+        assert_eq!(ended(&again), ["a", "b", "c", "d"]);
+        again.settle().unwrap();
+        assert!(!enter("boot", "f", "third").followed_a_logout());
+        assert_eq!(ended(&enter("boot", "g", "fourth")), ["e", "f"]);
+        // A restart ends everything by itself; each session's boot says so.
+        assert!(!enter("later", "h", "fifth").followed_a_logout());
+    }
+
+    #[test]
+    fn what_cannot_be_told_ends_nothing() {
+        let data = tempfile::tempdir().unwrap();
+        let path = data.path().join("data");
+        let first = daemon("boot", "a");
+        assert!(Login::enter_at(path.clone(), &first, None).is_none());
+        assert!(!path.exists());
+        Login::enter_at(path.clone(), &first, Some("first".into())).unwrap();
+        std::fs::write(path.join(RECORD), "{").unwrap();
+        let second = daemon("boot", "b");
+        let login = Login::enter_at(path, &second, Some("second".into())).unwrap();
+        assert!(!login.followed_a_logout());
+    }
+
+    #[test]
+    fn the_oldest_daemons_of_a_login_are_forgotten_first() {
+        let mut record = None;
+        for index in 0..DAEMONS + 3 {
+            let proof = daemon("boot", &index.to_string());
+            record = Some(entered(record, &proof, "first".into()));
+        }
+        let record = record.unwrap();
+        assert_eq!(record.daemons.len(), DAEMONS);
+        assert_eq!(record.daemons[0], HostSessionId::new("3"));
+        // With IDs as long as real ones the record is still small enough to
+        // be read.
+        let id = HostSessionId::new(uuid::Uuid::new_v4().to_string());
+        let full = Record {
+            daemons: vec![id.clone(); DAEMONS],
+            ended: vec![id; DAEMONS],
+            ..record
+        };
+        let data = tempfile::tempdir().unwrap();
+        write(data.path(), &full).unwrap();
+        assert_eq!(read(data.path()), Ok(Some(full)));
+    }
+
+    #[test]
+    fn only_a_process_below_the_manager_ends_with_it() {
+        let unit = "user@1000.service";
+        let below = |groups: &str| below(groups, unit);
+        assert!(below(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/cagents.service\n"
+        ));
+        assert!(below(
+            "2:cpu:/\n1:name=systemd:/user.slice/user-1000.slice/user@1000.service/init.scope\n"
+        ));
+        // A login session's own scope, which can outlive the manager.
+        assert!(!below("0::/user.slice/user-1000.slice/session-2.scope\n"));
+        assert!(!below(
+            "0::/user.slice/user-1001.slice/user@1001.service/app.slice\n"
+        ));
+        assert!(!below("0::/\n"));
+        assert!(is_invocation("0123456789abcdef0123456789abcdef"));
+        assert!(!is_invocation("0123456789abcdef"));
+        assert!(!is_invocation("../../../../etc/passwd-and-more-00"));
+    }
+}

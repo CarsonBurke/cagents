@@ -286,7 +286,7 @@ impl Kind {
             Self::Interrupted => "Agent outcome unknown",
             Self::MessageReceived => "Session messages waiting",
             Self::AutomationPaused | Self::AutomationBlocked => "Automation paused",
-            Self::NotResumed => "Did not resume when this computer started",
+            Self::NotResumed => "Did not resume by itself",
             Self::MergedWorktree => "Merged worktree needs review",
         }
     }
@@ -833,10 +833,10 @@ mod tests {
         );
         let here = presentation::message(&event, true);
         assert_eq!(here.title, "Codex · project");
-        assert_eq!(here.body, "Did not resume when this computer started");
+        assert_eq!(here.body, "Did not resume by itself");
         let there = presentation::device_message(&event, true, "build-host");
         assert_eq!(there.title, "build-host · Codex · project");
-        assert_eq!(there.body, "Did not resume when build-host started");
+        assert_eq!(there.body, "Did not resume by itself");
         event.content = Some(Content {
             conversation: "Fix the parser".into(),
             preview: "Ran out of memory".into(),

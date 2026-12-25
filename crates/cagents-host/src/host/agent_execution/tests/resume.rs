@@ -898,6 +898,69 @@ fn ready_restore_leaves_an_unopened_idle_agent_for_its_next_prompt() {
     crate::host::finish_chat_shutdown(&replacement).unwrap();
 }
 
+/// A logout ends the person's programs and keeps the boot. What ran before it
+/// is looked at once by the first daemon after it, and a conversation that
+/// can't itself show that nothing is left of it, as this one's provider keeps
+/// no record, is left for the person and said to be. An update alone is no
+/// logout.
+#[test]
+fn after_a_logout_a_conversation_without_proof_of_its_end_is_left_once() {
+    if in_child("after_a_logout_a_conversation_without_proof_of_its_end_is_left_once") {
+        return;
+    }
+    use crate::host::logins::Login;
+
+    opt_in(true);
+    let (host, accepted, _) = stopped_agent(BootId::new("another-boot"));
+    let before = session_of(&host, accepted.agent.id);
+    let proof = before.proof.clone().unwrap();
+    drop(host);
+    let data = crate::instance::project_dirs()
+        .unwrap()
+        .data_local_dir()
+        .to_path_buf();
+    let enter = |proof: &HostSessionProof, manager: &str| {
+        Login::enter_at(data.clone(), proof, Some(manager.into()))
+    };
+    enter(&proof, "first").unwrap();
+    let daemon = |manager: &str| {
+        let host = daemon_on(proof.boot_id.clone());
+        let login = enter(host.proof(), manager);
+        host.services().set_login(login);
+        host
+    };
+    let spawns = || {
+        let root = std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap();
+        let spawns = std::path::Path::new(&root).join("spawns");
+        std::fs::read_to_string(spawns).unwrap().lines().count()
+    };
+    assert_eq!(spawns(), 1);
+
+    let host = daemon("first");
+    let pass = ran(after_boot(&host));
+    assert!(pass.resumed.is_empty() && pass.failed.is_empty() && pass.left.is_empty());
+    drop(host);
+    let host = daemon("first");
+    assert!(matches!(after_boot(&host), AfterBoot::AlreadyRan));
+    drop(host);
+
+    let host = daemon("second");
+    let pass = ran(after_boot(&host));
+    assert!(pass.resumed.is_empty() && pass.failed.is_empty());
+    assert_eq!(
+        pass.left
+            .iter()
+            .map(|session| session.id)
+            .collect::<Vec<_>>(),
+        [before.id]
+    );
+    assert_eq!(stopped_ids(&host), [before.id]);
+    drop(host);
+    let host = daemon("second");
+    assert!(matches!(after_boot(&host), AfterBoot::AlreadyRan));
+    assert_eq!(spawns(), 1);
+}
+
 /// The boot whose resume ran to the end, as the daemon recorded it.
 fn handled_boot() -> Option<String> {
     let path = crate::instance::project_dirs()

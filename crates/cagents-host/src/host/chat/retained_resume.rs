@@ -534,24 +534,55 @@ pub(super) fn ended_saved_chat(host: &SharedHost, source: &Session) -> bool {
             return false;
         }
     }
-    let waits_for_the_person = || -> Result<bool, String> {
-        let registry = super::super::agent_execution::registry(host)?;
-        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        // An agent is bound to its chat only once its launch is confirmed.
-        // One whose work goes on in another chat is bound to that one.
-        if registry.has_agent_launch_for_session(source.id)?
-            || registry.cut_off_sessions_going_on()?.contains(&source.id)
-        {
-            return Ok(false);
-        }
-        Ok(registry
-            .agent_for_session(source.id)?
-            .is_none_or(|agent| !agent.closed && agent.console.is_none()))
-    };
-    waits_for_the_person().unwrap_or(false)
+    waits_for_the_person(host, source).unwrap_or(false)
         && (super::from_earlier_boot(host, source)
             || ran_unpaired(host, source).unwrap_or(false)
                 && provider_ended(host, source).unwrap_or(false))
+}
+
+/// Whether nothing but the person would start `source` again, by what the
+/// registry says of its agent.
+fn waits_for_the_person(host: &SharedHost, source: &Session) -> Result<bool, String> {
+    let registry = super::super::agent_execution::registry(host)?;
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    // An agent is bound to its chat only once its launch is confirmed.
+    // One whose work goes on in another chat is bound to that one.
+    if registry.has_agent_launch_for_session(source.id)?
+        || registry.cut_off_sessions_going_on()?.contains(&source.id)
+    {
+        return Ok(false);
+    }
+    Ok(registry
+        .agent_for_session(source.id)?
+        .is_none_or(|agent| !agent.closed && agent.console.is_none()))
+}
+
+/// Whether `source`, all of whose processes a logout ended, shows itself that
+/// none is left and that nothing but the person would start it again. A Claude
+/// chat has the record of its actors for that. A Codex one is prepared before
+/// it starts, which refuses while its server may live, so here it is enough
+/// that no holder is left. Any other provider leaves no such record.
+pub(in crate::host) fn stays_ended(host: &SharedHost, source: &Session) -> bool {
+    if source.launch.provider != Provider::Codex {
+        return ended_saved_chat(host, source);
+    }
+    source.terminal.is_none()
+        && waits_for_the_person(host, source).unwrap_or(false)
+        && matches!(super::has_native_owner(source), Ok(false))
+}
+
+/// Whether cagents goes on with the work `session` was cut off in.
+pub(in crate::host) fn goes_on_by_itself(
+    host: &SharedHost,
+    session: crate::model::TerminalId,
+) -> bool {
+    super::super::agent_execution::registry(host).is_ok_and(|registry| {
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cut_off_sessions_going_on()
+            .is_ok_and(|sessions| sessions.contains(&session))
+    })
 }
 
 pub(super) fn inspect_resume_retirement_for_start(

@@ -13,25 +13,20 @@ pub struct Message {
     pub needs_input: bool,
 }
 
-pub fn message(event: &super::Event, previews: bool) -> Message {
-    message_from(event, previews, None)
-}
-
 /// The notice of another computer's daemon, saved here as `device`. Its name
 /// leads the title, the one line every desktop shows.
 pub fn device_message(event: &super::Event, previews: bool, device: &str) -> Message {
-    let mut message = message_from(event, previews, Some(device));
+    let mut message = message(event, previews);
     message.title = format!("{device} · {}", message.title);
     message
 }
 
-fn message_from(event: &super::Event, previews: bool, device: Option<&str>) -> Message {
+pub fn message(event: &super::Event, previews: bool) -> Message {
     use super::{Kind, RequestType, Target};
     let content = previews.then_some(event.content.as_ref()).flatten();
     let excerpt = content
         .map(|content| plain_preview(&content.preview))
         .filter(|value| !value.is_empty());
-    let not_resumed;
     let outcome = match event.evidence.kind {
         Kind::Succeeded => "Response ready",
         Kind::Failed if matches!(event.target, Target::Automation { .. }) => {
@@ -65,13 +60,8 @@ fn message_from(event: &super::Event, previews: bool, device: Option<&str>) -> M
         Kind::ReviewRequested => "Review requested",
         Kind::MessageReceived => "Messages waiting",
         Kind::AutomationPaused | Kind::AutomationBlocked => "Automation paused",
-        Kind::NotResumed => {
-            not_resumed = format!(
-                "Did not resume when {} started",
-                device.unwrap_or("this computer")
-            );
-            not_resumed.as_str()
-        }
+        // After a restart or a logout. The title names another computer.
+        Kind::NotResumed => "Did not resume by itself",
         Kind::MergedWorktree => {
             if excerpt.is_some() {
                 "Merged worktree"

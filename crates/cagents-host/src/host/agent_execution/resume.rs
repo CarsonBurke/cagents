@@ -51,9 +51,9 @@ pub(super) enum Basis<'a> {
     /// when this daemon observed its provider exit, an earlier boot ran it, or
     /// a standalone agent without a pane has an exact recorded stop.
     Prompt,
-    /// The daemon's own resume when this computer starts, which the person
-    /// opted into. It reopens only what an earlier boot ran, whose processes
-    /// are all gone.
+    /// The daemon's own resume when this computer starts, or when it runs again
+    /// after a logout, which the person opted into. It reopens only what an
+    /// earlier boot ran, or what a logout is proved to have ended.
     Boot,
 }
 
@@ -807,7 +807,7 @@ fn refused_initial_prompt(
     )))
 }
 
-/// The boot pass already selected one saved session per lineage. Recheck
+/// The pass already selected one saved session per lineage. Recheck
 /// that exact selection before starting it instead of resolving an alias
 /// through a fresh directory.
 fn resume_for_boot(
@@ -1044,7 +1044,10 @@ fn reopen_at(
         }
         .into());
     }
-    if basis == Basis::Boot && !earlier_boot {
+    if basis == Basis::Boot
+        && !earlier_boot
+        && !(ended_at_logout(host, source) && super::super::chat::stays_ended(host, source))
+    {
         return Err(
             "This boot already ran this conversation, so it is not resumed by itself".into(),
         );
@@ -1765,8 +1768,9 @@ pub(super) fn resolve<'a>(
     }
 }
 
-/// Whether the person asked for sessions to resume when this computer starts:
-/// the `resume_sessions_after_reboot` preference, off unless it says otherwise.
+/// Whether the person asked for sessions to resume when this computer starts,
+/// or runs the daemon again after a logout ended their programs: the
+/// `resume_sessions_after_reboot` preference, off unless it says otherwise.
 fn resumes_after_boot() -> bool {
     let Some(path) = crate::instance::settings_path() else {
         return false;
@@ -1779,9 +1783,10 @@ fn resumes_after_boot() -> bool {
 
 /// Names the last boot whose resume ran to the end, in the daemon's data
 /// directory, which a logout leaves in place. Only the first daemon of a boot
-/// resumes anything by itself: one restarted later in that boot, as by an
-/// update or after a crash, finds its boot here and leaves what is stopped
-/// for the person.
+/// resumes by itself what an earlier boot ran: one restarted later in that
+/// boot, as by an update or after a crash, finds its boot here and leaves what
+/// is stopped for the person. What a logout ended within the boot is
+/// [`super::super::logins`]' to say.
 const HANDLED_BOOT: &str = "resumed-boot";
 const HANDLED_BOOT_LIMIT: u64 = 256;
 
@@ -1840,16 +1845,35 @@ fn record_handled_boot(directory: &std::path::Path, boot: &BootId) -> Result<(),
 /// What the daemon's own resume did when it started.
 #[derive(Debug)]
 pub(super) enum AfterBoot {
-    /// This boot's resume already ran, so this daemon was restarted within it.
+    /// This boot's resume already ran, and no logout ended anything since.
     AlreadyRan,
     /// The person did not ask for it.
     Off,
     Ran(Pass),
 }
 
-/// One run of the resume over what an earlier boot left stopped.
+/// What one run of the resume is for.
+struct Occasion {
+    /// The boot has no resume behind it yet, so this one covers what earlier
+    /// boots ran, beside what a logout ended.
+    first_of_boot: bool,
+    name: String,
+}
+
+impl Occasion {
+    /// Whether `session` last ran before the occasion. One this boot ran and
+    /// no logout ended did not, as when an interrupted pass runs again.
+    fn covers(&self, host: &SharedHost, session: &Session) -> bool {
+        ended_at_logout(host, session)
+            || self.first_of_boot && super::super::chat::from_earlier_boot(host, session)
+    }
+}
+
+/// One run of the resume over what an earlier boot or a logout left stopped.
 #[derive(Debug, Default)]
 pub(super) struct Pass {
+    /// The [`Occasion::name`] it ran for, which each notice is told once for.
+    occasion: String,
     pub(super) resumed: Vec<Resumed>,
     /// Each session that could not resume, with why.
     pub(super) failed: Vec<(Stopped, String)>,
@@ -1863,9 +1887,10 @@ pub(super) struct Pass {
 }
 
 /// Once the daemon serves, puts away the consoles an earlier boot ran. Then
-/// resumes, if the person opted in and this is the first daemon of this boot to
-/// get this far, stopped conversations from an earlier boot. The scheduler
-/// retains control of untouched fresh runs.
+/// resumes, if the person opted in and this is the first daemon to get this far
+/// in this boot or since a logout ended the person's programs, the stopped
+/// conversations that ended with either. The scheduler retains control of
+/// untouched fresh runs.
 /// Each failed resume is announced and stays listed by `cagents resume`.
 pub(in crate::host) fn resume_after_boot(host: std::sync::Weak<crate::host::state::HostLock>) {
     if let Some(host) = host.upgrade()
@@ -1879,13 +1904,13 @@ pub(in crate::host) fn resume_after_boot(host: std::sync::Weak<crate::host::stat
             failed = pass.failed.len(),
             left = pass.left.len(),
             interrupted = pass.interrupted,
-            "resumed what an earlier boot ran"
+            "resumed what an earlier boot or login ran"
         );
     }
 }
 
-/// [`resume_after_boot`]'s pass, unless this boot's already ran or the
-/// person did not ask for one.
+/// [`resume_after_boot`]'s pass, unless this boot's already ran and no logout
+/// ended anything since, or the person did not ask for one.
 pub(super) fn resume_once_per_boot(
     host: &std::sync::Weak<crate::host::state::HostLock>,
 ) -> AfterBoot {
@@ -1901,24 +1926,45 @@ pub(super) fn resume_once_per_boot(
         );
         return AfterBoot::Off;
     };
-    match handled_boot(&directory) {
-        Ok(Some(handled)) if handled == boot => return AfterBoot::AlreadyRan,
-        Ok(_) => {}
+    let logged_out = host
+        .upgrade()
+        .and_then(|host| host.services().login())
+        .filter(|login| login.followed_a_logout());
+    let first_of_boot = match handled_boot(&directory) {
+        Ok(handled) => handled.as_ref() != Some(&boot),
         // Each conversation's own proof still keeps one this boot ran.
-        Err(error) => tracing::warn!(%error, "the last resumed boot is unknown"),
-    }
-    let record = || {
-        if let Err(error) = record_handled_boot(&directory, &boot) {
-            tracing::warn!(%error, "a daemon restarted within this boot may resume again");
+        Err(error) => {
+            tracing::warn!(%error, "the last resumed boot is unknown");
+            true
         }
     };
-    // Recorded even when off, so turning the setting on later in this boot
-    // waits for the next one.
+    if !first_of_boot && logged_out.is_none() {
+        return AfterBoot::AlreadyRan;
+    }
+    let record = || {
+        if first_of_boot && let Err(error) = record_handled_boot(&directory, &boot) {
+            tracing::warn!(%error, "a daemon restarted within this boot may resume again");
+        }
+        if let Some(login) = &logged_out
+            && let Err(error) = login.settle()
+        {
+            tracing::warn!(%error, "a daemon restarted within this login may resume again");
+        }
+    };
+    // Recorded even when off, so turning the setting on later waits for the
+    // next boot or logout.
     if !resumes_after_boot() {
         record();
         return AfterBoot::Off;
     }
-    let mut pass = pass(host);
+    let occasion = Occasion {
+        first_of_boot,
+        name: match &logged_out {
+            Some(login) => format!("{boot}:{}", login.id()),
+            None => boot.to_string(),
+        },
+    };
+    let mut pass = pass(host, occasion);
     if !pass.interrupted
         && host
             .upgrade()
@@ -1930,7 +1976,7 @@ pub(super) fn resume_once_per_boot(
     AfterBoot::Ran(pass)
 }
 
-fn pass(host: &std::sync::Weak<crate::host::state::HostLock>) -> Pass {
+fn pass(host: &std::sync::Weak<crate::host::state::HostLock>, occasion: Occasion) -> Pass {
     let interrupted = || Pass {
         interrupted: true,
         ..Pass::default()
@@ -1958,9 +2004,16 @@ fn pass(host: &std::sync::Weak<crate::host::state::HostLock>) -> Pass {
         unreadable,
         mut in_app,
     } = listing;
-    // As below: one this boot ran is no earlier boot's to report, as when an
-    // interrupted pass runs again.
-    in_app.retain(|session| !ran_this_boot(&shared, session));
+    // As below. One whose record is incomplete may be an earlier boot's.
+    in_app.retain(|session| {
+        let complete = (session.proof.as_ref()).is_some_and(|proof| proof.is_complete());
+        if !complete {
+            return occasion.first_of_boot;
+        }
+        occasion.covers(&shared, session)
+            && (super::super::chat::from_earlier_boot(&shared, session)
+                || !super::super::chat::goes_on_by_itself(&shared, session.id))
+    });
     drop(shared);
     for (session, error) in unreadable {
         tracing::info!(%session, %error, "not resumed: nothing saved to reopen");
@@ -1969,6 +2022,7 @@ fn pass(host: &std::sync::Weak<crate::host::state::HostLock>) -> Pass {
         tracing::info!(session = %session.id, "not resumed: the saved session requires its app pane");
     }
     let mut pass = Pass {
+        occasion: occasion.name.clone(),
         left: in_app,
         ..Pass::default()
     };
@@ -1988,17 +2042,31 @@ fn pass(host: &std::sync::Weak<crate::host::state::HostLock>) -> Pass {
             .is_none_or(|proof| !proof.is_complete())
         {
             tracing::info!(session = %stopped.id, "not resumed: its saved record cannot prove its process ended");
-            pass.left.push(source.session);
+            if occasion.first_of_boot {
+                pass.left.push(source.session);
+            }
             continue;
         }
-        // Run by this boot already, as by a window that opened first.
-        if ran_this_boot(&host, &source.session) {
-            tracing::info!(session = %stopped.id, "not resumed: this boot already ran it");
+        // Run since already, as by a window that opened first, or left from
+        // an earlier boot that was looked at before.
+        if !occasion.covers(&host, &source.session) {
+            tracing::info!(session = %stopped.id, "not resumed: its end was looked at before, or it ran since");
             continue;
         }
         // A window that opened meanwhile restores what it shows itself.
         if window_holds(&host, stopped.id) {
             tracing::info!(session = %stopped.id, "not resumed: a window is reopening it");
+            continue;
+        }
+        // A logout keeps the boot, so each conversation has to show as well
+        // that nothing runs it or is about to.
+        if !super::super::chat::from_earlier_boot(&host, &source.session)
+            && !super::super::chat::stays_ended(&host, &source.session)
+        {
+            tracing::info!(session = %stopped.id, "not resumed: a logout ended it, but it may go on by itself or its end is not proved");
+            if !super::super::chat::goes_on_by_itself(&host, stopped.id) {
+                pass.left.push(source.session);
+            }
             continue;
         }
         // Under the daemon's control admission, as every other start, so an
@@ -2037,7 +2105,7 @@ fn pass(host: &std::sync::Weak<crate::host::state::HostLock>) -> Pass {
             }
             Err(reason) => {
                 tracing::warn!(session = %stopped.id, %reason, "could not resume now that this computer started");
-                announce_failure(&host, &source.session, &stopped, &reason);
+                announce_failure(&host, &pass.occasion, &source.session, &stopped, &reason);
                 pass.failed.push((stopped, reason));
             }
         }
@@ -2061,7 +2129,7 @@ fn pass(host: &std::sync::Weak<crate::host::state::HostLock>) -> Pass {
     if !pass.interrupted
         && let Some(host) = host.upgrade()
     {
-        announce_left(&host, &pass.left);
+        announce_left(&host, &pass.occasion, &pass.left);
     }
     pass
 }
@@ -2170,7 +2238,13 @@ impl PendingBoot {
             }
             Err(reason) => {
                 tracing::warn!(session = %self.stopped.id, %reason, "could not resume now that this computer started");
-                announce_failure(host, &self.start.recovery, &self.stopped, &reason);
+                announce_failure(
+                    host,
+                    &pass.occasion,
+                    &self.start.recovery,
+                    &self.stopped,
+                    &reason,
+                );
                 pass.failed.push((self.stopped.clone(), reason));
             }
         }
@@ -2223,14 +2297,16 @@ fn finish_boot_codex_pair(
     Ok(())
 }
 
-/// Whether `session`'s complete saved record says this boot ran it. One
-/// whose record is incomplete may be an earlier boot's.
-fn ran_this_boot(host: &SharedHost, session: &Session) -> bool {
-    session
-        .proof
-        .as_ref()
-        .is_some_and(|proof| proof.is_complete())
-        && !super::super::chat::from_earlier_boot(host, session)
+/// Whether `session` last ran under a daemon that a logout is proved to have
+/// ended, with everything it ran, and that nothing has looked after since.
+fn ended_at_logout(host: &SharedHost, session: &Session) -> bool {
+    session.proof.as_ref().is_some_and(|proof| {
+        proof.is_complete()
+            && host
+                .services()
+                .login()
+                .is_some_and(|login| login.ended(&proof.host_session_id))
+    })
 }
 
 /// Whether a window holds the provider attachment, or a start is pending.
@@ -2265,11 +2341,11 @@ fn conversation_runs(host: &SharedHost, source: &Session) -> bool {
     })
 }
 
-/// A notice that `session` did not resume when this computer started, once
-/// for boot `boot`. Desktop alerts follow the person's failure notification
+/// A notice that `session` did not resume by itself, once for the `occasion`,
+/// a boot or a logout. Desktop alerts follow the person's failure notification
 /// setting; the title and text show where they allow previews.
 fn notice(
-    boot: &BootId,
+    occasion: &str,
     session: &Session,
     key: &str,
     conversation: &str,
@@ -2281,7 +2357,7 @@ fn notice(
         session.launch.provider,
         session.launch.recipe.working_directory.clone(),
         notice::Evidence {
-            key: format!("resume-after-boot:{boot}{key}"),
+            key: format!("resume-after-boot:{occasion}{key}"),
             kind: notice::Kind::NotResumed,
         },
     );
@@ -2293,9 +2369,9 @@ fn notice(
     event
 }
 
-fn announce(host: &SharedHost, event: impl FnOnce(&BootId) -> Option<crate::notifications::Event>) {
+fn announce(host: &SharedHost, event: impl FnOnce() -> Option<crate::notifications::Event>) {
     if let Some(notifications) = host.services().notifications()
-        && let Some(event) = event(&host.proof().boot_id)
+        && let Some(event) = event()
     {
         notifications.record(event);
     }
@@ -2304,7 +2380,7 @@ fn announce(host: &SharedHost, event: impl FnOnce(&BootId) -> Option<crate::noti
 /// Says that `stopped` did not come back, why, and how to resume it. A long
 /// reason is cut, never the command after it.
 fn failure_notice(
-    boot: &BootId,
+    occasion: &str,
     source: &Session,
     stopped: &Stopped,
     reason: &str,
@@ -2321,7 +2397,7 @@ fn failure_notice(
         format!("{reason}.")
     };
     notice(
-        boot,
+        occasion,
         source,
         "",
         &format!("{title} ({short})"),
@@ -2332,15 +2408,21 @@ fn failure_notice(
     )
 }
 
-fn announce_failure(host: &SharedHost, source: &Session, stopped: &Stopped, reason: &str) {
-    announce(host, |boot| {
-        Some(failure_notice(boot, source, stopped, reason))
+fn announce_failure(
+    host: &SharedHost,
+    occasion: &str,
+    source: &Session,
+    stopped: &Stopped,
+    reason: &str,
+) {
+    announce(host, || {
+        Some(failure_notice(occasion, source, stopped, reason))
     });
 }
 
 /// One notice for every stopped session the resume left without trying,
 /// about the first of them, or none when it tried them all.
-fn left_notice(boot: &BootId, left: &[Session]) -> Option<crate::notifications::Event> {
+fn left_notice(occasion: &str, left: &[Session]) -> Option<crate::notifications::Event> {
     let first = left.first()?;
     let preview = match left.len() {
         1 => "1 stopped session was not resumed. Resume it from the app; `cagents resume` shows what is still stopped.".to_owned(),
@@ -2348,11 +2430,17 @@ fn left_notice(boot: &BootId, left: &[Session]) -> Option<crate::notifications::
             "{count} stopped sessions were not resumed. Resume them from the app; `cagents resume` shows what is still stopped."
         ),
     };
-    Some(notice(boot, first, ":left", "Stopped sessions", &preview))
+    Some(notice(
+        occasion,
+        first,
+        ":left",
+        "Stopped sessions",
+        &preview,
+    ))
 }
 
-fn announce_left(host: &SharedHost, left: &[Session]) {
-    announce(host, |boot| left_notice(boot, left));
+fn announce_left(host: &SharedHost, occasion: &str, left: &[Session]) {
+    announce(host, || left_notice(occasion, left));
 }
 
 #[cfg(test)]
@@ -2631,10 +2719,10 @@ mod tests {
     #[test]
     fn a_session_that_did_not_resume_is_announced_with_how_to_resume_it() {
         use crate::notifications::{Kind, Preferences, presentation};
-        let boot = BootId::new("boot");
+        let boot = "boot";
         let (source, stopped) = saved(Some("Fix the parser"));
         let short = crate::agent_execution::mailbox::short(stopped.id);
-        let event = failure_notice(&boot, &source, &stopped, "Claude sign-in needs attention");
+        let event = failure_notice(boot, &source, &stopped, "Claude sign-in needs attention");
         event.validate().unwrap();
         assert_eq!(event.evidence.kind, Kind::NotResumed);
         assert_eq!(event.evidence.key, "resume-after-boot:boot");
@@ -2649,14 +2737,14 @@ mod tests {
         assert_eq!(shown.title, format!("Fix the parser ({short})"));
         assert!(
             shown.body.starts_with(&format!(
-                "Did not resume when this computer started: Claude sign-in needs attention. Then run `cagents resume {short}`."
+                "Did not resume by itself: Claude sign-in needs attention. Then run `cagents resume {short}`."
             )),
             "{}",
             shown.body
         );
         // A long reason is cut, never the command that resumes it.
         let long = "The provider said no. ".repeat(40);
-        let event = failure_notice(&boot, &source, &stopped, &long);
+        let event = failure_notice(boot, &source, &stopped, &long);
         let preview = &event.content.as_ref().unwrap().preview;
         assert!(
             preview.ends_with(&format!("… Then run `cagents resume {short}`.")),
@@ -2671,9 +2759,7 @@ mod tests {
         let private = presentation::message(&event, false);
         assert!(!private.title.contains("Fix the parser"));
         assert!(
-            private
-                .body
-                .starts_with("Did not resume when this computer started"),
+            private.body.starts_with("Did not resume by itself"),
             "{}",
             private.body
         );
@@ -2684,7 +2770,7 @@ mod tests {
 
         // A reason with nothing to add, or already cut, gains no period.
         for (reason, preview) in [("", ""), ("Cut short…", "Cut short… ")] {
-            let event = failure_notice(&boot, &source, &stopped, reason);
+            let event = failure_notice(boot, &source, &stopped, reason);
             assert_eq!(
                 event.content.unwrap().preview,
                 format!("{preview}Then run `cagents resume {short}`.")
@@ -2693,7 +2779,7 @@ mod tests {
 
         // One nothing named yet is a new chat.
         let (source, stopped) = saved(None);
-        let event = failure_notice(&boot, &source, &stopped, "gone");
+        let event = failure_notice(boot, &source, &stopped, "gone");
         assert!(
             event
                 .content
@@ -2706,17 +2792,17 @@ mod tests {
     /// The sessions the resume did not try share one notice.
     #[test]
     fn the_sessions_left_untried_share_one_notice() {
-        let boot = BootId::new("boot");
-        assert!(left_notice(&boot, &[]).is_none());
+        let boot = "boot";
+        assert!(left_notice(boot, &[]).is_none());
         let (one, _) = saved(None);
         let (two, _) = saved(None);
-        let event = left_notice(&boot, std::slice::from_ref(&one)).unwrap();
+        let event = left_notice(boot, std::slice::from_ref(&one)).unwrap();
         event.validate().unwrap();
         assert_eq!(
             event.content.unwrap().preview,
             "1 stopped session was not resumed. Resume it from the app; `cagents resume` shows what is still stopped."
         );
-        let event = left_notice(&boot, &[one.clone(), two]).unwrap();
+        let event = left_notice(boot, &[one.clone(), two]).unwrap();
         assert_eq!(event.evidence.key, "resume-after-boot:boot:left");
         assert_eq!(event.source_session(), Some(one.id));
         assert_eq!(

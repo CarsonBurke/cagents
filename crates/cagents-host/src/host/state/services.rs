@@ -1,5 +1,5 @@
 //! Lock-independent handles for daemon background services and runtime
-//! subsystems (`work`, `candidates`, `unfinished`, `schedules`, `automations`,
+//! subsystems (`work`, `candidates`, `unfinished`, `login`, `schedules`, `automations`,
 //! `prompt_answering`, `merge_automations`, `browser_cdp`, `mobile_relay`, `prompt_cache`,
 //! `owed_modes`, `chat_deliveries`, `background_chat_closes`, `delivered_frames`,
 //! `channel_titles`, `workspace_registry`, `execution_registry`, `mailbox`,
@@ -23,6 +23,7 @@ struct Inner {
     work: Option<super::super::work::Handle>,
     candidates: Option<super::super::candidates::Handle>,
     unfinished: Option<super::super::unfinished::Handle>,
+    login: Option<Arc<super::super::logins::Login>>,
     schedules: Option<super::super::schedules::Handle>,
     schedules_failed: Option<String>,
     automations: Option<super::super::automations::Handle>,
@@ -55,6 +56,7 @@ impl Default for Inner {
             work: None,
             candidates: None,
             unfinished: None,
+            login: None,
             schedules: None,
             schedules_failed: None,
             automations: None,
@@ -130,6 +132,19 @@ impl ServiceHandles {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .unfinished = handle;
+    }
+
+    /// The login this daemon runs in; `None` where nothing shows which.
+    pub(in crate::host) fn login(&self) -> Option<Arc<super::super::logins::Login>> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .login
+            .clone()
+    }
+
+    pub(in crate::host) fn set_login(&self, login: Option<super::super::logins::Login>) {
+        self.0.write().unwrap_or_else(PoisonError::into_inner).login = login.map(Arc::new);
     }
 
     pub(in crate::host) fn schedules(&self) -> Option<super::super::schedules::Handle> {
