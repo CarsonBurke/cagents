@@ -829,12 +829,22 @@ fn exchange_current(prefix: &Path, link: &Path, expected: &Path) -> io::Result<(
     CurrentExchange::prepare(prefix, link, expected)?.commit()
 }
 
-/// Locks the installation at `prefix` for moving its `current` link to a
-/// version that has not run, and removes the links that only suit the version
-/// it leaves.
-pub(crate) fn leave_current(prefix: &Path) -> io::Result<crate::install::Lock> {
+/// Locks the installation at `prefix` for moving its `current` link to the
+/// version in `root`, which has not run, and removes the links that only suit
+/// the version it leaves.
+pub(crate) fn leave_current(prefix: &Path, root: &Path) -> io::Result<crate::install::Lock> {
+    // Whoever holds the lock does for a moment only. Giving up here can leave
+    // a failed version selected, with nothing running.
+    const PATIENCE: Duration = Duration::from_secs(15);
     let install = crate::install::Install::at(prefix).map_err(io::Error::other)?;
-    let lock = install.lock().map_err(io::Error::other)?;
+    let lock = install.lock_within(PATIENCE).map_err(io::Error::other)?;
+    // Until now the service could delete a version that no link names.
+    if !std::fs::symlink_metadata(root).is_ok_and(|root| root.is_dir()) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{} is no longer installed", root.display()),
+        ));
+    }
     install.leave_current(&lock).map_err(io::Error::other)?;
     Ok(lock)
 }
@@ -919,7 +929,8 @@ impl CurrentExchange {
                 "current installation changed independently",
             ));
         }
-        let _lock = leave_current(self.current.parent().unwrap())?;
+        let prefix = self.current.parent().unwrap();
+        let _lock = leave_current(prefix, &prefix.join(&self.link))?;
         self.swap(&self.current).map_err(|error| {
             io::Error::new(
                 error.kind(),
@@ -1818,7 +1829,18 @@ IFS= read -r released <&3
             let version = Path::new("versions").join(version);
             std::os::unix::fs::symlink(version, prefix.join(link)).unwrap();
         }
-        exchange_current(prefix, Path::new("versions/new"), Path::new("versions/old")).unwrap();
+        // The service may delete a version nothing names while it is checked.
+        let select =
+            || exchange_current(prefix, Path::new("versions/new"), Path::new("versions/old"));
+        assert_eq!(select().unwrap_err().kind(), io::ErrorKind::NotFound);
+        for (link, version) in [("current", "versions/old"), ("next", "versions/waiting")] {
+            assert_eq!(
+                std::fs::read_link(prefix.join(link)).unwrap(),
+                Path::new(version)
+            );
+        }
+        std::fs::create_dir(prefix.join("versions/new")).unwrap();
+        select().unwrap();
         assert_eq!(
             std::fs::read_link(&current).unwrap(),
             Path::new("versions/new")

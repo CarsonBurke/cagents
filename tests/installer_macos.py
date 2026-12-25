@@ -16,6 +16,7 @@ import unittest
 
 INSTALLER = Path(__file__).resolve().parents[1] / "install-macos.sh"
 INSTALLATION_GUIDE = INSTALLER.parent / "docs/installation.md"
+SMOKE = INSTALLER.parent / "packaging/macos/smoke"
 VERSION = "9.9.9"
 APP = "Cagents.app"
 LAUNCHER = "Contents/MacOS/Cagents"
@@ -239,6 +240,33 @@ esac""")
         self.reinstall()
         self.assertTrue(self.tree.is_dir())
         self.assertEqual(notes.read_text(), "user file\n")
+
+    def test_the_release_smoke_finds_the_step_of_a_repair_it_pauses_at(self):
+        # Only a Mac that packages a release runs the smoke itself. Its other
+        # pauses need a Mac's own tools.
+        hook, = re.findall(r"^cat > \"\$ROOT/hooks/pause\" <<'EOF'\n(.*?)^EOF\n", SMOKE.read_text(),
+                           re.MULTILINE | re.DOTALL)
+        hooks = self.root / "hooks"
+        self.executable(hooks / "mv", hook.removeprefix("#!/bin/sh\n"))
+        label, = re.findall(r"^LABEL=(\S+)$", INSTALLER.read_text(), re.MULTILINE)
+        self.environment |= {
+            "PATH": f"{hooks}{os.pathsep}{self.environment['PATH']}", "SMOKE_PHASE": "repair",
+            "SMOKE_ROOT": str(self.root), "SMOKE_PREFIX": str(self.prefix),
+            "SMOKE_AGENT": str(self.home / f"Library/LaunchAgents/{label}.plist")}
+        (self.root / "repair-release").touch()
+        (self.tree / ".smoke-damaged-member").touch()
+        self.reinstall()
+        self.assertFalse((self.tree / ".smoke-damaged-member").exists())
+        self.assertTrue((self.root / "repair-ready").exists(), "the smoke would never go on")
+
+    def test_uninstall_leaves_a_folder_that_only_has_a_name_of_its_own_files(self):
+        for name in ("next", ".next.new"):
+            (self.prefix / name).mkdir()
+        (self.prefix / "notes.new").touch()
+        result = self.run_installer("--uninstall", "--publish-removal")
+        self.assertFalse((self.prefix / "versions").exists(), result.stderr)
+        self.assertEqual({path.name for path in self.prefix.iterdir()},
+                         {".cagents-install-root", "next", ".next.new", "notes.new"})
 
     def test_uninstall_removes_an_empty_prefix(self):
         self.run_installer("--uninstall", "--publish-removal")

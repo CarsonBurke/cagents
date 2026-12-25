@@ -3252,6 +3252,21 @@ esac
                     self.assertFalse(link.is_symlink(), link)
                 self.calls.unlink()
 
+    def test_uninstall_leaves_a_folder_that_only_has_a_name_of_the_services_files(self):
+        for uninstaller in self.UNINSTALLERS:
+            with self.subTest(uninstaller=uninstaller):
+                self.install_serving()
+                for name in ("next", ".next.new"):
+                    (self.prefix / name).mkdir()
+                (self.prefix / ".mine.new").write_text("")
+                result = self.uninstall(uninstaller)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse((self.prefix / "versions").exists(), result.stderr)
+                self.assertEqual({path.name for path in self.prefix.iterdir()},
+                                 {".cagents-install-root", "next", ".next.new", ".mine.new"})
+                shutil.rmtree(self.prefix)
+                self.calls.unlink()
+
     def test_uninstall_removes_a_version_cagents_prepared_itself(self):
         state = Path(self.environment["XDG_DATA_HOME"]) / "cagents"
         for uninstaller in self.UNINSTALLERS:

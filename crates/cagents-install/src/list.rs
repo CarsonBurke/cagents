@@ -258,7 +258,10 @@ pub fn version_in(name: &str) -> &str {
         .unwrap_or(name)
         .rsplit_once('-')
         .filter(|(_, hash)| {
-            hash.len() == HASH_IN_NAME && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            hash.len() == HASH_IN_NAME
+                && hash
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
         })
         .map_or(name, |(version, _)| version)
 }

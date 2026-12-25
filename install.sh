@@ -90,8 +90,8 @@ if [ "${CAGENTS_DAEMON_LEASE_FD:-}" = 3 ] \
     # Preserve command -v detection for optional and missing tools. Aliases
     # apply inside functions and command substitutions too.
     for installer_utility in awk cat chmod cp curl df find flock getconf gh \
-        gtk-update-icon-cache id ln mkdir mktemp mv od readlink rm rmdir sed \
-        sha256sum shasum sleep sort sync tar uname update-desktop-database; do
+        gtk-update-icon-cache head id ln mkdir mktemp mv od readlink rm rmdir sed \
+        sha256sum shasum sleep sort sync tar tr uname update-desktop-database; do
         if command -v "$installer_utility" >/dev/null 2>&1; then
             alias "$installer_utility=installer_tool $installer_utility"
         fi
@@ -663,11 +663,15 @@ with_links_locked() (
 )
 
 remove_versions() {
+    rm -f "$PREFIX/current" || return 1
     # What the background service keeps beside the versions, and what a change
-    # that was cut off left of it.
-    rm -f "$PREFIX/current" "$PREFIX/previous" "$PREFIX/next" "$PREFIX/start" \
-        "$PREFIX/state.json" "$PREFIX"/.*.new \
-        && rm -rf "$PREFIX/versions" "$PREFIX/incoming" "$PREFIX/entries" \
+    # that was cut off left of it. A folder by one of these names isn't its.
+    for file in "$PREFIX/previous" "$PREFIX/next" "$PREFIX/start" "$PREFIX/state.json" \
+        "$PREFIX/.current.new" "$PREFIX/.previous.new" "$PREFIX/.next.new" \
+        "$PREFIX/.start.new" "$PREFIX/.state.json.new" "$PREFIX"/.*.desktop.new; do
+        rm -f "$file" 2>/dev/null || :
+    done
+    rm -rf "$PREFIX/versions" "$PREFIX/incoming" "$PREFIX/entries" \
         && rm -f "$PREFIX/.stage.lock"
 }
 
@@ -1336,7 +1340,7 @@ cleanup() {
             rm -f "$rollback_current" || ROLLBACK_OK=0
             if [ "$ROLLBACK_OK" -eq 1 ] \
                 && ln -s "$PREVIOUS_CURRENT_TARGET" "$rollback_current" \
-                && { with_links_locked select_link_again "$rollback_current" \
+                && { with_links_locked select_link_again "$rollback_current" 2>/dev/null \
                     || select_link_again "$rollback_current"; }; then
                 :
             else

@@ -425,11 +425,16 @@ if [ "$UNINSTALL" -eq 1 ]; then
         esac
     fi
     remove_versions() {
+        rm -f "$PREFIX/current" || return 1
         # What the background service keeps beside the versions, and what a
-        # change that was cut off left of it.
-        rm -f "$PREFIX/current" "$PREFIX/previous" "$PREFIX/next" "$PREFIX/start" \
-            "$PREFIX/state.json" "$PREFIX"/.*.new \
-            && rm -rf "$PREFIX/versions" "$PREFIX/incoming" \
+        # change that was cut off left of it. A folder by one of these names
+        # isn't its.
+        for file in "$PREFIX/previous" "$PREFIX/next" "$PREFIX/start" "$PREFIX/state.json" \
+            "$PREFIX/.current.new" "$PREFIX/.previous.new" "$PREFIX/.next.new" \
+            "$PREFIX/.start.new" "$PREFIX/.state.json.new"; do
+            rm -f "$file" 2>/dev/null || :
+        done
+        rm -rf "$PREFIX/versions" "$PREFIX/incoming" \
             && rm -f "$PREFIX/.stage.lock"
     }
     with_links_locked remove_versions || exit 1
@@ -871,7 +876,7 @@ roll_back() {
             if exists "$APP"; then ok=0; else mv "$STAGE/Cagents.app.prior" "$APP" || ok=0; fi
         fi
     fi
-    with_links_locked select_prior || select_prior || ok=0
+    with_links_locked select_prior 2>/dev/null || select_prior || ok=0
     # The unpacked release is gone from the stage once it was moved into
     # place; the tree it replaced is in the stage once it was set aside.
     if [ "$TREE" != kept ] && ! exists "$NEW"; then

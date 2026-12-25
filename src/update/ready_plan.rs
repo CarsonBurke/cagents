@@ -1094,6 +1094,7 @@ pub(super) fn record(
     state: &Path,
     job: &UpdateJob,
     receipt: &Receipt,
+    target: &Path,
     selection: &installed::Selection,
     stamp: &installed::Stamp,
     binaries: &str,
@@ -1112,7 +1113,7 @@ pub(super) fn record(
         stored_digest: [0; 32],
         plan: Plan {
             version: 1,
-            target: prefix.join("versions").join(&job.version),
+            target: target.to_owned(),
             selection: selection.clone(),
             stamp: stamp.core(),
             binaries: binaries.into(),

@@ -1898,6 +1898,13 @@ fn a_failed_build_requires_a_later_matched_installation_to_be_superseded() {
         !superseded(&job, true),
         "a candidate kept after its update failed was never withdrawn"
     );
+    fs::create_dir(root.join("versions/0.1.4-0123456789ab")).unwrap();
+    assert!(
+        superseded(&job, true),
+        "a build the service had prepared can be withdrawn too"
+    );
+    job.version = "0.1.5".into();
+    assert!(!superseded(&job, true));
     job.version = "0.1.2".into();
     assert!(superseded(&job, true));
     job.version = "invalid".into();

@@ -672,6 +672,7 @@ pub(super) fn perform(
                         state,
                         job,
                         receipt,
+                        root,
                         &selection,
                         &before,
                         &staged.identity.digest,
@@ -1074,7 +1075,7 @@ pub(super) fn restore_current(
     previous: &Path,
 ) -> Result<(), UpdateError> {
     selected_candidate(prefix, candidate)?;
-    let _lock = crate::install_guard::leave_current(prefix)?;
+    let _lock = crate::install_guard::leave_current(prefix, previous)?;
     let current = prefix.join("current");
     // Both roots came from the authenticated installation layout. Keep a new
     // relative link beside current, then replace it atomically under the fence.

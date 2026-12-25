@@ -1916,13 +1916,13 @@ fn failed_job_is_superseded(
             .is_some_and(|(target, running)| target <= running)
             // A newer build still installed here but no longer served was
             // withdrawn by selecting this one; its failure no longer applies.
-            || matches!(
-                Path::new(&job.version).components().collect::<Vec<_>>()[..],
-                [std::path::Component::Normal(_)]
-            ) && {
-                let root = window.prefix.join("versions").join(&job.version);
-                root.is_dir() && !is_unverified_candidate(&root)
-            })
+            || fs::read_dir(window.prefix.join("versions")).is_ok_and(|roots| {
+                roots.flatten().map(|root| root.path()).any(|root| {
+                    version_named(&window.prefix, &root) == Some(job.version.as_str())
+                        && root.is_dir()
+                        && !is_unverified_candidate(&root)
+                })
+            }))
 }
 
 /// A failed job whose target is the build this window runs, served by its own
