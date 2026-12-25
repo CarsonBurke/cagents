@@ -1047,15 +1047,29 @@ impl cosmic::Application for StartupError {
 
     fn view(&self) -> cosmic::Element<'_, StartupErrorMessage> {
         let (title, happened, advice) = self.trouble.words(&self.message);
-        let mut rows = vec![
-            cagents_ui_kit::design::title(title).into(),
-            cagents_ui_kit::design::body(happened).into(),
-        ];
-        rows.extend(
+        // What failed can name a long path and several steps. It scrolls, so
+        // that the buttons never leave the window.
+        let mut explanation: Vec<cosmic::Element<'_, StartupErrorMessage>> =
+            vec![cagents_ui_kit::design::body(happened).into()];
+        explanation.extend(
             advice
                 .into_iter()
                 .map(|line| cagents_ui_kit::design::body(line).into()),
         );
+        let mut rows = vec![
+            cagents_ui_kit::design::title(title).into(),
+            cosmic::widget::scrollable(
+                cosmic::widget::container(
+                    cosmic::widget::column::with_children(explanation).spacing(space::L),
+                )
+                .padding(cagents_ui_kit::design::with_vertical_rail(
+                    iced::Padding::ZERO,
+                )),
+            )
+            .width(iced::Length::Fill)
+            .height(iced::Length::Fill)
+            .into(),
+        ];
         if let Some(failure) = &self.retry_failure {
             rows.push(cagents_ui_kit::design::body(failure.as_str()).into());
         }
