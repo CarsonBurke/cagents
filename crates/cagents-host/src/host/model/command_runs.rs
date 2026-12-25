@@ -9,14 +9,21 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{Registry, commands::require_command_revision, records::readable, repository_key};
+use super::{
+    Registry,
+    commands::require_command_revision,
+    execution::{awaits_slot, slot_occupancy_in},
+    records::readable,
+    repository_key,
+};
 use crate::{
     agent_execution::{
-        AcceptanceError, Accepted, Origin, State, agent_label, permission::StatedCeiling,
+        AcceptanceError, Accepted, Origin, State, agent_label, concurrency::SlotOccupancy,
+        permission::StatedCeiling,
     },
     commands::{
         CommandRun, HistoryCursor, MAX_PAGE, RoutingDecision, Run, RunError, RunOutcome,
-        RunRequest, RunSummary, Session, Subject, SubjectKind,
+        RunRequest, RunSummary, RunWait, Session, Subject, SubjectKind,
     },
     github_identity::GitHubRepoKey,
     model::RunId,
@@ -207,7 +214,13 @@ impl Registry {
         origin: &Origin,
         request: &RunRequest,
     ) -> Result<Option<RunOutcome>, RunError> {
-        replay(&self.db, &encode(origin)?, request)
+        replay(
+            &self.db,
+            origin,
+            &encode(origin)?,
+            request,
+            self.concurrency(),
+        )
     }
 
     /// Record this retry key as an alias of the caller's active run, if any.
@@ -219,45 +232,51 @@ impl Registry {
         place: &Path,
         subject: Option<&Subject>,
     ) -> Result<Option<RunOutcome>, RunError> {
-        let origin = encode(origin)?;
+        let slots = self.concurrency();
+        let origin_json = encode(origin)?;
         // The common path reads an indexed identity and takes no write lock.
         // The same checks run again while recording the alias or a fresh run.
-        if let Some(outcome) = replay(&self.db, &origin, request)? {
+        if let Some(outcome) = replay(&self.db, origin, &origin_json, request, slots)? {
             return Ok(Some(outcome));
         }
         require_command_revision(&self.db, request.command, request.revision)?;
         let key = subject_key(place, subject, request)?;
-        if active(&self.db, &origin, request.command, &key)?.is_none() {
+        if active(&self.db, origin, &origin_json, request.command, &key, slots)?.is_none() {
             return Ok(None);
         }
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(unavailable)?;
-        let outcome = read_or_alias(&tx, &origin, request, &key)?;
+        let outcome = read_or_alias(&tx, origin, &origin_json, request, &key, slots)?;
         tx.commit().map_err(unavailable)?;
         Ok(outcome)
     }
 
     pub(in crate::host) fn command_run(&self, origin: &Origin, id: RunId) -> Result<Run, RunError> {
         let owner = history_owner(origin)?;
+        let slots = self.concurrency();
+        let query = format!(
+            "SELECT r.id, r.agent, r.state, c.origin, c.accepted_ms, c.record, {waits}, r.record
+             FROM command_runs c JOIN agent_runs r ON r.id = c.run
+             WHERE c.run = ?1 AND (?2 IS NULL OR c.origin = ?2)",
+            waits = wait_column(),
+        );
         self.db
-            .prepare_cached(
-                "SELECT r.id, r.agent, r.state, c.origin, c.accepted_ms, c.record, r.record
-                 FROM command_runs c JOIN agent_runs r ON r.id = c.run
-                 WHERE c.run = ?1 AND (?2 IS NULL OR c.origin = ?2)",
-            )
+            .prepare_cached(&query)
             .and_then(|mut query| {
                 query
                     .query_row(params![id.to_string(), owner], |row| {
-                        Ok((summary_row(row)?, row.get::<_, String>(6)?))
+                        Ok((summary_row(row)?, row.get::<_, String>(7)?))
                     })
                     .optional()
             })
             .map_err(unavailable)?
             .map(|(summary, execution)| -> Result<Run, RunError> {
+                let mut summary = summary.decode()?;
+                attach_slots(&self.db, origin, slots, &mut summary)?;
                 Ok(Run {
-                    summary: summary.decode()?,
+                    summary,
                     execution: decode(&execution)?,
                 })
             })
@@ -273,39 +292,58 @@ impl Registry {
         limit: u32,
     ) -> Result<Vec<RunSummary>, RunError> {
         let owner = history_owner(origin)?;
+        let slots = self.concurrency();
         let (before_ms, before_run) = before
             .and_then(|cursor| {
                 let accepted_ms = i64::try_from(cursor.accepted_ms).ok()?;
                 Some((accepted_ms, cursor.run.to_string()))
             })
             .unwrap_or_else(|| (i64::MAX, "~".into()));
+        let waits = wait_column();
         let query = if owner.is_some() {
-            "SELECT r.id, r.agent, r.state, c.origin, c.accepted_ms, c.record
-             FROM command_runs c JOIN agent_runs r ON r.id = c.run
-             WHERE c.command = ?1 AND c.origin = ?2 AND (c.accepted_ms, c.run) < (?3, ?4)
-             ORDER BY c.accepted_ms DESC, c.run DESC"
+            format!(
+                "SELECT r.id, r.agent, r.state, c.origin, c.accepted_ms, c.record, {waits}
+                 FROM command_runs c JOIN agent_runs r ON r.id = c.run
+                 WHERE c.command = ?1 AND c.origin = ?2 AND (c.accepted_ms, c.run) < (?3, ?4)
+                 ORDER BY c.accepted_ms DESC, c.run DESC"
+            )
         } else {
-            "SELECT r.id, r.agent, r.state, c.origin, c.accepted_ms, c.record
-             FROM command_runs c JOIN agent_runs r ON r.id = c.run
-             WHERE c.command = ?1 AND (c.accepted_ms, c.run) < (?3, ?4)
-             ORDER BY c.accepted_ms DESC, c.run DESC"
+            format!(
+                "SELECT r.id, r.agent, r.state, c.origin, c.accepted_ms, c.record, {waits}
+                 FROM command_runs c JOIN agent_runs r ON r.id = c.run
+                 WHERE c.command = ?1 AND (c.accepted_ms, c.run) < (?3, ?4)
+                 ORDER BY c.accepted_ms DESC, c.run DESC"
+            )
         };
-        let mut query = self.db.prepare_cached(query).map_err(unavailable)?;
+        let mut query = self.db.prepare_cached(&query).map_err(unavailable)?;
         let rows = query
             .query_map(
                 params![command.to_string(), owner, before_ms, before_run],
                 summary_row,
             )
             .map_err(unavailable)?;
-        rows.filter_map(|row| match row {
-            Ok(row) => {
-                let run = row.id.clone();
-                readable("command_runs", &run, row.decode()).map(Ok)
+        let mut summaries: Vec<RunSummary> = rows
+            .filter_map(|row| match row {
+                Ok(row) => {
+                    let run = row.id.clone();
+                    readable("command_runs", &run, row.decode()).map(Ok)
+                }
+                Err(error) => Some(Err(unavailable(error))),
+            })
+            .take((limit as usize).clamp(1, MAX_PAGE))
+            .collect::<Result<_, _>>()?;
+        if summaries
+            .iter()
+            .any(|summary| summary.waits == Some(RunWait::Slot))
+        {
+            let occupancy = slot_occupancy_in(&self.db, origin, slots).map_err(unavailable)?;
+            for summary in &mut summaries {
+                if summary.waits == Some(RunWait::Slot) {
+                    summary.slots = Some(occupancy);
+                }
             }
-            Err(error) => Some(Err(unavailable(error))),
-        })
-        .take((limit as usize).clamp(1, MAX_PAGE))
-        .collect()
+        }
+        Ok(summaries)
     }
 }
 
@@ -321,12 +359,15 @@ pub(super) fn previous_or_running_in(
     tx: &Transaction<'_>,
     origin: &Origin,
     prepared: &Prepared<'_>,
+    slots: usize,
 ) -> Result<Option<RunOutcome>, RunError> {
     read_or_alias(
         tx,
+        origin,
         &encode(origin)?,
         prepared.request,
         &subject_key(prepared.place, prepared.subject, prepared.request)?,
+        slots,
     )
 }
 
@@ -335,6 +376,7 @@ pub(super) fn record_run_in(
     origin: &Origin,
     prepared: &Prepared<'_>,
     accepted: &Accepted,
+    slots: usize,
 ) -> Result<RunOutcome, RunError> {
     let request = prepared.request;
     let record = Record {
@@ -368,12 +410,20 @@ pub(super) fn record_run_in(
     )
     .map_err(unavailable)?;
     save_receipt(tx, &origin_json, request, run.id)?;
+    let waits = run_wait_in(tx, run.id)?;
+    let occupancy = if waits == Some(RunWait::Slot) {
+        Some(slot_occupancy_in(tx, origin, slots).map_err(unavailable)?)
+    } else {
+        None
+    };
     let summary = record.summary(
         run.id,
         run.agent,
         run.state,
         run.accepted_ms,
         origin.clone(),
+        waits,
+        occupancy,
     );
     Ok(if prepared.continued_in_background {
         RunOutcome::ContinuedInBackground(summary)
@@ -384,39 +434,43 @@ pub(super) fn record_run_in(
 
 fn read_or_alias(
     tx: &Transaction<'_>,
-    origin: &str,
+    origin: &Origin,
+    origin_json: &str,
     request: &RunRequest,
     key: &str,
+    slots: usize,
 ) -> Result<Option<RunOutcome>, RunError> {
-    if let Some(outcome) = replay(tx, origin, request)? {
+    if let Some(outcome) = replay(tx, origin, origin_json, request, slots)? {
         return Ok(Some(outcome));
     }
     require_command_revision(tx, request.command, request.revision)?;
-    let Some(run) = active(tx, origin, request.command, key)? else {
+    let Some(run) = active(tx, origin, origin_json, request.command, key, slots)? else {
         return Ok(None);
     };
-    save_receipt(tx, origin, request, run.id)?;
+    save_receipt(tx, origin_json, request, run.id)?;
     Ok(Some(RunOutcome::AlreadyRunning(run)))
 }
 
 fn replay(
     db: &Connection,
-    origin: &str,
+    origin: &Origin,
+    origin_json: &str,
     request: &RunRequest,
+    slots: usize,
 ) -> Result<Option<RunOutcome>, RunError> {
-    let mut query = db
-        .prepare_cached(
-            "SELECT r.id, r.agent, r.state, c.origin, c.accepted_ms, c.record, receipt.submitted
+    let query = format!(
+        "SELECT r.id, r.agent, r.state, c.origin, c.accepted_ms, c.record, {waits}, receipt.submitted
          FROM command_run_receipts receipt
          JOIN command_runs c ON c.run = receipt.run
          JOIN agent_runs r ON r.id = c.run
          WHERE receipt.origin = ?1 AND receipt.request = ?2",
-        )
-        .map_err(unavailable)?;
+        waits = wait_column(),
+    );
+    let mut query = db.prepare_cached(&query).map_err(unavailable)?;
     query
         .query_row(
-            params![origin, request.idempotency_key.to_string()],
-            |row| Ok((summary_row(row)?, row.get::<_, String>(6)?)),
+            params![origin_json, request.idempotency_key.to_string()],
+            |row| Ok((summary_row(row)?, row.get::<_, String>(7)?)),
         )
         .optional()
         .map_err(unavailable)?
@@ -424,31 +478,42 @@ fn replay(
             if decode::<RunRequest>(&submitted)? != *request {
                 return Err(RunError::IdempotencyConflict);
             }
-            summary.decode().map(RunOutcome::Replayed)
+            let mut summary = summary.decode()?;
+            attach_slots(db, origin, slots, &mut summary)?;
+            Ok(RunOutcome::Replayed(summary))
         })
         .transpose()
 }
 
 fn active(
     db: &Connection,
-    origin: &str,
+    origin: &Origin,
+    origin_json: &str,
     command: Uuid,
     subject: &str,
+    slots: usize,
 ) -> Result<Option<RunSummary>, RunError> {
-    let mut query = db
-        .prepare_cached(
-            "SELECT r.id, r.agent, r.state, c.origin, c.accepted_ms, c.record
+    let query = format!(
+        "SELECT r.id, r.agent, r.state, c.origin, c.accepted_ms, c.record, {waits}
          FROM command_runs c JOIN agent_runs r ON r.id = c.run
          WHERE c.origin = ?1 AND c.command = ?2 AND c.subject = ?3
            AND c.active = 1
          ORDER BY c.accepted_ms DESC, c.run DESC LIMIT 1",
-        )
-        .map_err(unavailable)?;
+        waits = wait_column(),
+    );
+    let mut query = db.prepare_cached(&query).map_err(unavailable)?;
     query
-        .query_row(params![origin, command.to_string(), subject], summary_row)
+        .query_row(
+            params![origin_json, command.to_string(), subject],
+            summary_row,
+        )
         .optional()
         .map_err(unavailable)?
-        .map(StoredSummary::decode)
+        .map(|row| {
+            let mut summary = row.decode()?;
+            attach_slots(db, origin, slots, &mut summary)?;
+            Ok(summary)
+        })
         .transpose()
 }
 
@@ -509,6 +574,52 @@ fn subject_key(
     }
 }
 
+/// SQL expression classifying why an accepted run `r` has not started yet.
+fn wait_column() -> String {
+    format!(
+        "CASE
+            WHEN r.state != 'accepted' THEN NULL
+            WHEN ({slot}) THEN 'slot'
+            WHEN EXISTS(
+                SELECT 1 FROM agent_runs e
+                WHERE e.agent = r.agent AND e.rowid < r.rowid
+                  AND e.state IN ('accepted', 'running', 'waiting')
+            ) THEN 'agent'
+            ELSE NULL
+        END",
+        slot = awaits_slot(),
+    )
+}
+
+fn parse_wait(key: Option<&str>) -> Option<RunWait> {
+    match key? {
+        "slot" => Some(RunWait::Slot),
+        "agent" => Some(RunWait::Agent),
+        _ => None,
+    }
+}
+
+fn run_wait_in(db: &Connection, run: RunId) -> Result<Option<RunWait>, RunError> {
+    let query = format!("SELECT {} FROM agent_runs r WHERE r.id = ?1", wait_column());
+    let key: Option<String> = db
+        .prepare_cached(&query)
+        .and_then(|mut query| query.query_row([run.to_string()], |row| row.get(0)))
+        .map_err(unavailable)?;
+    Ok(parse_wait(key.as_deref()))
+}
+
+fn attach_slots(
+    db: &Connection,
+    origin: &Origin,
+    slots: usize,
+    summary: &mut RunSummary,
+) -> Result<(), RunError> {
+    if summary.waits == Some(RunWait::Slot) {
+        summary.slots = Some(slot_occupancy_in(db, origin, slots).map_err(unavailable)?);
+    }
+    Ok(())
+}
+
 struct StoredSummary {
     id: String,
     agent: String,
@@ -516,6 +627,7 @@ struct StoredSummary {
     origin: String,
     accepted_ms: u64,
     record: String,
+    waits: Option<String>,
 }
 
 fn summary_row(row: &Row<'_>) -> rusqlite::Result<StoredSummary> {
@@ -526,11 +638,13 @@ fn summary_row(row: &Row<'_>) -> rusqlite::Result<StoredSummary> {
         origin: row.get(3)?,
         accepted_ms: row.get(4)?,
         record: row.get(5)?,
+        waits: row.get(6)?,
     })
 }
 
 impl StoredSummary {
     fn decode(self) -> Result<RunSummary, RunError> {
+        let waits = parse_wait(self.waits.as_deref());
         Ok(decode::<Record>(&self.record)?.summary(
             self.id.parse().map_err(unavailable)?,
             self.agent.parse().map_err(unavailable)?,
@@ -538,11 +652,14 @@ impl StoredSummary {
                 .ok_or_else(|| unavailable("Stored command run state is invalid"))?,
             self.accepted_ms,
             decode(&self.origin)?,
+            waits,
+            None,
         ))
     }
 }
 
 impl Record {
+    #[allow(clippy::too_many_arguments)]
     fn summary(
         self,
         id: RunId,
@@ -550,6 +667,8 @@ impl Record {
         state: State,
         accepted_ms: u64,
         origin: Origin,
+        waits: Option<RunWait>,
+        slots: Option<SlotOccupancy>,
     ) -> RunSummary {
         RunSummary {
             id,
@@ -563,6 +682,8 @@ impl Record {
             routing: self.routing,
             accepted_ms,
             state,
+            waits,
+            slots,
         }
     }
 }

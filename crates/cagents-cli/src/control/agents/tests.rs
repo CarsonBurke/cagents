@@ -151,6 +151,7 @@ fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
                 state: State::Interrupted,
             },
         ],
+        interrupted: 1,
     };
     let remote = |retryable| ControlError::Remote {
         code: ProtocolErrorCode::QueueFull,
@@ -192,6 +193,7 @@ fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
         limit: 32,
         yours: 0,
         holders: Vec::new(),
+        interrupted: 0,
     };
     let text = limit_message(&global, Handles::default(), &names);
     assert!(!text.contains("Yours"), "{text}");
@@ -199,9 +201,113 @@ fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
         text.contains("32 agent runs are active or unconfirmed, and 32 may be at once"),
         "{text}"
     );
+    assert!(!text.contains("interrupted"), "{text}");
+
+    // Another session's interrupted runs holding slots are explained even when
+    // none of the caller's own agents are interrupted.
+    let other_interrupted = LimitReached {
+        running: 32,
+        limit: 32,
+        yours: 0,
+        holders: Vec::new(),
+        interrupted: 28,
+    };
+    let text = limit_message(&other_interrupted, Handles::default(), &names);
+    assert!(
+        text.contains("28 of 32 agent slots are held by interrupted runs in other sessions."),
+        "{text}"
+    );
+    assert!(!text.contains("agent close --interrupted"), "{text}");
 
     // A sentence that only looks like one, or a final refusal, is not.
     assert_eq!(protocol_error(remote(false)).kind, "protocol");
+}
+
+#[test]
+fn slot_wait_explanation_distinguishes_own_other_and_active_slot_holders() {
+    use cagents::agent_execution::concurrency::SlotOccupancy;
+
+    let other_only = SlotOccupancy {
+        running: 32,
+        limit: 32,
+        interrupted: 28,
+        your_interrupted: 0,
+    };
+    let note = slot_wait_note(Some(other_only)).expect("explains other sessions' interrupted runs");
+    assert!(
+        note.contains("28 of 32 agent slots are held by interrupted runs in other sessions."),
+        "{note}"
+    );
+    let steps = slot_steps("cagents", &[], Some(other_only));
+    assert!(
+        steps.iter().any(|(cmd, _)| cmd == "cagents ls"),
+        "names `cagents ls` for other sessions' slots: {steps:?}"
+    );
+    assert!(
+        !steps
+            .iter()
+            .any(|(cmd, _)| cmd.contains("close --interrupted")),
+        "does not suggest closing own interrupted agents when caller has none: {steps:?}"
+    );
+
+    let own_only = SlotOccupancy {
+        running: 4,
+        limit: 4,
+        interrupted: 2,
+        your_interrupted: 2,
+    };
+    let note = slot_wait_note(Some(own_only)).expect("explains caller's own interrupted runs");
+    assert!(
+        note.contains("2 of 4 agent slots are held by interrupted runs of yours."),
+        "{note}"
+    );
+    let steps = slot_steps("cagents", &[], Some(own_only));
+    assert!(
+        steps
+            .iter()
+            .any(|(cmd, _)| cmd == "cagents agent close --interrupted"),
+        "{steps:?}"
+    );
+    assert!(
+        !steps.iter().any(|(cmd, _)| cmd == "cagents ls"),
+        "{steps:?}"
+    );
+
+    let mixed = SlotOccupancy {
+        running: 8,
+        limit: 8,
+        interrupted: 5,
+        your_interrupted: 2,
+    };
+    let note = slot_wait_note(Some(mixed)).expect("explains mixed interrupted runs");
+    assert!(
+        note.contains(
+            "5 of 8 agent slots are held by interrupted runs (2 yours, 3 in other sessions)."
+        ),
+        "{note}"
+    );
+    let steps = slot_steps("cagents", &[], Some(mixed));
+    assert!(
+        steps
+            .iter()
+            .any(|(cmd, _)| cmd == "cagents agent close --interrupted"),
+        "{steps:?}"
+    );
+    assert!(
+        steps.iter().any(|(cmd, _)| cmd == "cagents ls"),
+        "{steps:?}"
+    );
+
+    let active_only = SlotOccupancy {
+        running: 8,
+        limit: 8,
+        interrupted: 0,
+        your_interrupted: 0,
+    };
+    assert_eq!(slot_wait_note(Some(active_only)), None);
+    let steps = slot_steps("cagents", &[], Some(active_only));
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].0, "cagents agent list");
 }
 
 #[test]

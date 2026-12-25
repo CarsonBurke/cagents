@@ -11,6 +11,7 @@ pub(in crate::app::chat_ui) fn entry(from: Option<Sender>, text: &str) -> Entry 
         files: 0,
         waits: For::Turn,
         after_person: false,
+        slots: None,
     }
 }
 

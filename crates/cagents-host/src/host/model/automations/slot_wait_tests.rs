@@ -601,10 +601,24 @@ fn a_waiting_firing_says_how_many_runs_hold_the_slots() {
         limit: 2,
         yours: 2,
         holders: Vec::new(),
+        interrupted: 0,
     };
     assert!(slot_wait_diagnostic(&refusal).starts_with(
         "Waiting for an agent slot: 2 of the 2 agent runs allowed at once are active or unconfirmed."
     ));
+
+    let interrupted = crate::agent_execution::concurrency::LimitReached {
+        running: 4,
+        limit: 4,
+        yours: 0,
+        holders: Vec::new(),
+        interrupted: 3,
+    };
+    let diagnostic = slot_wait_diagnostic(&interrupted);
+    assert!(
+        diagnostic.contains("3 slots are held by interrupted runs."),
+        "{diagnostic}"
+    );
 }
 
 /// A trigger that refuses each new run with `why`.
