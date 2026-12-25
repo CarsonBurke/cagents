@@ -263,12 +263,19 @@ impl EditorDocument {
     /// of them, only when the EditorConfig leaves the answer open, and only
     /// once: when they show none, later calls read just the lines around the
     /// caret, so a flat file costs a few dozen lines per Tab or Enter.
+    ///
+    /// Where the language needs tabs, only the EditorConfig says otherwise:
+    /// a Makefile's lines may show just the spaces its lists are aligned with.
     pub(super) fn indentation(&mut self) -> crate::editor_indent::Indentation {
-        use crate::editor_indent::{DETECTION_LINES, Detector, Indentation};
+        use crate::editor_indent::{DETECTION_LINES, Detector, Indentation, Style};
         /// The lines either side of the caret read once the whole buffer
         /// showed no indentation.
         const NEARBY_LINES: usize = 32;
-        if !self.editorconfig.decides() && self.detected_indentation.is_none() {
+        let mut config = self.editorconfig;
+        if config.style.is_none() && self.indent_syntax().needs_tabs {
+            config.style = Some(Style::Tabs);
+        }
+        if !config.decides() && self.detected_indentation.is_none() {
             let count = self.content.line_count();
             let lines = if self.indentation_read {
                 let caret = self.content.cursor().position.line;
@@ -283,7 +290,7 @@ impl EditorDocument {
             }
             self.detected_indentation = detector.finish();
         }
-        Indentation::resolve(self.editorconfig, self.detected_indentation)
+        Indentation::resolve(config, self.detected_indentation)
     }
 
     /// Lets the next edit read the lines for their indentation again, after

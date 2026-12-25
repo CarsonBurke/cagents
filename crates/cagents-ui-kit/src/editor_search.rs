@@ -298,10 +298,6 @@ impl<'a> Replacement<'a> {
         })
     }
 
-    pub fn expand(&self, line: &str, start: usize, end: usize) -> Result<String, String> {
-        self.expand_bounded(line, start, end, replacement_budget(line.len()))
-    }
-
     pub(crate) fn expand_bounded(
         &self,
         line: &str,
@@ -316,16 +312,6 @@ impl<'a> Replacement<'a> {
 
     /// Replace All streams directly into one output; it does not allocate a
     /// temporary replacement String or letter Vec for every occurrence.
-    pub fn append(
-        &self,
-        line: &str,
-        start: usize,
-        end: usize,
-        result: &mut String,
-    ) -> Result<(), String> {
-        self.append_bounded(line, start, end, result, replacement_budget(line.len()))
-    }
-
     pub(crate) fn append_bounded(
         &self,
         line: &str,
@@ -396,18 +382,6 @@ impl<'a> Replacement<'a> {
         }
         Ok(())
     }
-}
-
-pub fn replacement(
-    line: &str,
-    start: usize,
-    end: usize,
-    query: &str,
-    text: &str,
-    options: FindOptions,
-    preserve: bool,
-) -> Result<String, String> {
-    Replacement::new(query, text, options, preserve)?.expand(line, start, end)
 }
 
 #[cfg(test)]
@@ -583,10 +557,15 @@ mod tests {
             assert_eq!(preserve_case("foo", text), expected);
             let replacement = Replacement::new("foo", text, FindOptions::default(), true).unwrap();
             let mut output = String::new();
-            replacement.append("foo foo", 0, 3, &mut output).unwrap();
+            let limit = 2 * expected.len() + 1;
+            replacement
+                .append_bounded("foo foo", 0, 3, &mut output, limit)
+                .unwrap();
             let allocation = replacement.lowercase.get().unwrap().as_ptr();
             output.push(' ');
-            replacement.append("foo foo", 4, 7, &mut output).unwrap();
+            replacement
+                .append_bounded("foo foo", 4, 7, &mut output, limit)
+                .unwrap();
             assert_eq!(output, format!("{expected} {expected}"));
             assert_eq!(replacement.lowercase.get().unwrap().as_ptr(), allocation);
             assert!(replacement.uppercase.get().is_none());
@@ -608,10 +587,15 @@ mod tests {
             assert_eq!(preserve_case("Foo", text), expected);
             let replacement = Replacement::new("foo", text, FindOptions::default(), true).unwrap();
             let mut output = String::new();
-            replacement.append("Foo Foo", 0, 3, &mut output).unwrap();
+            let limit = 2 * expected.len() + 1;
+            replacement
+                .append_bounded("Foo Foo", 0, 3, &mut output, limit)
+                .unwrap();
             let allocation = replacement.titlecase.get().unwrap().as_ptr();
             output.push(' ');
-            replacement.append("Foo Foo", 4, 7, &mut output).unwrap();
+            replacement
+                .append_bounded("Foo Foo", 4, 7, &mut output, limit)
+                .unwrap();
             assert_eq!(output, format!("{expected} {expected}"));
             assert_eq!(replacement.titlecase.get().unwrap().as_ptr(), allocation);
             assert!(replacement.uppercase.get().is_none());
@@ -661,7 +645,10 @@ mod tests {
             ..FindOptions::default()
         };
         assert_eq!(
-            replacement("item42", 0, 6, r"item(\d+)", "value$1", options, false).unwrap(),
+            Replacement::new(r"item(\d+)", "value$1", options, false)
+                .unwrap()
+                .expand_bounded("item42", 0, 6, "value42".len())
+                .unwrap(),
             "value42"
         );
         for (source, expected) in [

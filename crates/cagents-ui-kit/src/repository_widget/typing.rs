@@ -3,7 +3,9 @@
 //! lines.
 
 use super::*;
-use crate::editor_indent::{BRACKET_SCAN_LINES, closer_of, pair_with};
+use crate::editor_indent::{
+    BRACKET_SCAN_LINES, EmbeddedCode, Syntax, closer_of, leading_whitespace, pair_with,
+};
 use text_editor::{Cursor, Edit, Position};
 
 /// How much text is read for the bracket that pairs with the caret's.
@@ -309,19 +311,57 @@ impl EditorDocument {
         )
     }
 
+    /// The syntax the lines from `first` to `last` are written in, which in
+    /// markup may be that of a script or a style. Lines that take in whole
+    /// elements are markup, whose comments disable the elements; `None` is
+    /// lines that take in a part of one, for which no one comment is right.
+    ///
+    /// Markup is read from its start, as an element can open any number of
+    /// lines above.
+    fn lines_syntax(&self, first: usize, last: usize) -> Option<Syntax> {
+        let document = self.indent_syntax();
+        if !document.embeds_code {
+            return Some(document);
+        }
+        let mut embedded = EmbeddedCode::default();
+        let mut shared = None;
+        let mut mixed = false;
+        let mut starts_in_markup = false;
+        for index in 0..=last {
+            if index == first {
+                starts_in_markup = embedded.in_markup();
+            }
+            let (syntax, blank) = self.content.with_line(index, |line, _| {
+                (
+                    embedded.line(line).unwrap_or(document),
+                    leading_whitespace(line).len() == line.len(),
+                )
+            })?;
+            if index >= first && !blank {
+                mixed |= *shared.get_or_insert(syntax) != syntax;
+            }
+        }
+        if mixed {
+            return (starts_in_markup && embedded.in_markup()).then_some(document);
+        }
+        Some(shared.unwrap_or(document))
+    }
+
     /// Ctrl+/: comments out the lines at the indentation they share, or takes
     /// the comment off when every line with text has one. Lines with no text
     /// are left alone.
     fn toggle_comment(&mut self) -> Applied {
-        let syntax = self.indent_syntax();
+        let (first, last) = self.selected_lines();
+        let Some(syntax) = self.lines_syntax(first, last) else {
+            return Applied::Unchanged;
+        };
         let (open, close) = match (syntax.line_comment, syntax.block_comment) {
             (Some(marker), _) => (marker, None),
             (None, Some((open, close))) => (open, Some(close)),
             (None, None) => return Applied::Unchanged,
         };
-        let (first, last) = self.selected_lines();
         let mut lines: Vec<_> = (first..=last).map(|index| self.line(index)).collect();
-        let indent = |line: &str| crate::editor_indent::leading_whitespace(line).len();
+        let indent = |line: &str| leading_whitespace(line).len();
         let blank = |line: &str| indent(line) == line.len();
         let commented = |line: &str| {
             let text = line[indent(line)..].trim_end();
@@ -700,6 +740,156 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn a_script_and_a_style_are_commented_in_their_own_language() {
+        let page = "\
+<template>
+  <p title=\"a > b\">
+  <!-- <script> -->
+  <p>
+</template>
+<script
+  setup
+  generics=\"T extends Set<string>\"
+  lang=\"ts\"
+>
+  let a
+
+  let b = \"<style>\"
+</script>
+<style>
+  p { }
+</style>
+<style lang='scss'>
+  p { }
+</style>
+<script src=\"a.js\" />
+<p>
+<script type=\"text/x-template\">
+  <p>
+</script>
+<SCRIPT TYPE=module>
+  let c
+</SCRIPT>
+<script type=\"application/json\">
+  {}
+</script>
+<style-guide>
+  <p>
+<script type=\"text/ng-template\">
+  <p>
+</script>
+<script type=\"x-tmpl-mustache\">
+  <p>
+</script>
+";
+        for name in ["a.vue", "a.svelte", "a.html"] {
+            for (line, commented) in [
+                (1, "  <!-- <p title=\"a > b\"> -->"),
+                (3, "  <!-- <p> -->"),
+                (10, "  // let a"),
+                (12, "  // let b = \"<style>\""),
+                (13, "<!-- </script> -->"),
+                (15, "  /* p { } */"),
+                (18, "  // p { }"),
+                (21, "<!-- <p> -->"),
+                (23, "  <!-- <p> -->"),
+                (26, "  // let c"),
+                // JSON has no comments.
+                (29, "  {}"),
+                (32, "  <!-- <p> -->"),
+                (34, "  <!-- <p> -->"),
+                (37, "  <!-- <p> -->"),
+            ] {
+                let card = CardId::new();
+                let (mut runtime, _) = RepositoryRuntime::open_fixture(card, name, page);
+                let DocumentState::Editable(document) = &mut runtime.document else {
+                    panic!("editable fixture");
+                };
+                select(document, (line, 0), None);
+                let mut toggle = || {
+                    drop(runtime.update(RepositoryAction::EditLines {
+                        card,
+                        edit: LineEdit::ToggleComment,
+                    }));
+                    runtime.editor_text().expect("an editable buffer")
+                };
+                assert_eq!(toggle().lines().nth(line), Some(commented), "{name}");
+                assert_eq!(toggle(), page, "{name}: line {line}");
+            }
+        }
+
+        // Lines of one script are commented together; with only one of its
+        // tags, which are markup, no one comment does.
+        let mut script = document("a.vue", page, 12, 1);
+        select(&mut script, (12, 1), Some((10, 0)));
+        script.edit_lines(LineEdit::ToggleComment);
+        assert!(
+            (script.content.text()).contains("\n  // let a\n\n  // let b = \"<style>\"\n</script>")
+        );
+        let mut across = document("a.vue", page, 13, 1);
+        select(&mut across, (13, 1), Some((12, 0)));
+        assert_eq!(
+            across.edit_lines(LineEdit::ToggleComment),
+            Applied::Unchanged
+        );
+    }
+
+    #[test]
+    fn a_whole_script_or_style_is_commented_out_as_markup() {
+        let text = "\
+<script
+setup>
+let a
+
+</script>
+<style>
+p { }
+</style>
+";
+        for (first, last, commented) in [
+            (
+                0,
+                4,
+                "<!-- <script -->\n<!-- setup> -->\n<!-- let a -->\n\n<!-- </script> -->\n\
+                 <style>\np { }\n</style>\n",
+            ),
+            (
+                5,
+                7,
+                "<script\nsetup>\nlet a\n\n</script>\n\
+                 <!-- <style> -->\n<!-- p { } -->\n<!-- </style> -->\n",
+            ),
+            (
+                0,
+                7,
+                "<!-- <script -->\n<!-- setup> -->\n<!-- let a -->\n\n<!-- </script> -->\n\
+                 <!-- <style> -->\n<!-- p { } -->\n<!-- </style> -->\n",
+            ),
+        ] {
+            let mut page = document("a.vue", text, last, 1);
+            select(&mut page, (last, 1), Some((first, 0)));
+            page.edit_lines(LineEdit::ToggleComment);
+            assert_eq!(page.content.text(), commented);
+            page.edit_lines(LineEdit::ToggleComment);
+            assert_eq!(page.content.text(), text);
+        }
+        // From inside the start tag, or from one element into the next.
+        for (first, last) in [(1, 4), (2, 6)] {
+            let mut page = document("a.vue", text, last, 1);
+            select(&mut page, (last, 1), Some((first, 0)));
+            assert_eq!(page.edit_lines(LineEdit::ToggleComment), Applied::Unchanged);
+        }
+    }
+
+    #[test]
+    fn a_long_script_is_a_script_to_its_end() {
+        let text = format!("<script>\n{}</script>\n", "a()\n".repeat(3_000));
+        let mut script = document("a.html", &text, 3_000, 0);
+        script.edit_lines(LineEdit::ToggleComment);
+        assert!(script.content.text().ends_with("a()\n// a()\n</script>\n"));
     }
 
     #[test]
