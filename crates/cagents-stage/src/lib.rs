@@ -1,0 +1,377 @@
+//! Gets the next version of cagents ready in the background: finds it,
+//! fetches what is not here yet, builds a complete copy beside the running
+//! one and verifies every byte.
+//!
+//! Nothing here touches what runs. It can be killed at any moment and goes on
+//! from there the next time: finished files stay, and an unfinished download
+//! continues where it stopped.
+
+mod build;
+mod feed;
+mod fetch;
+mod frame;
+mod network;
+mod offer;
+mod schedule;
+
+pub use feed::{Feed, Release};
+pub use fetch::{Fetch, FetchError, Folder, Web};
+pub use network::network;
+pub use offer::{BACK, TRY_OUT, let_others_go_first};
+pub use schedule::{Looked, Schedule};
+
+use cagents_install::{Checked, Install, Staged, Tree};
+use semver::Version;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// Another one is at it already.
+    #[error("the next version is being prepared already")]
+    Busy,
+    #[error("it needs {} MB more space on the disk", megabytes(*missing))]
+    Space { missing: u64 },
+    #[error(transparent)]
+    Fetch(#[from] FetchError),
+    #[error(transparent)]
+    Install(#[from] cagents_install::Error),
+    /// It is here, but it does not work here.
+    #[error("{reason}")]
+    Unfit {
+        version: String,
+        reason: String,
+        detail: String,
+    },
+    #[error("{0}")]
+    Invalid(String),
+}
+
+impl Error {
+    /// Whether it is only the network that is missing.
+    pub fn offline(&self) -> bool {
+        matches!(self, Self::Fetch(error) if error.may_pass())
+    }
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+fn megabytes(bytes: u64) -> u64 {
+    bytes.div_ceil(1_000_000)
+}
+
+fn failed(what: &Path, error: &io::Error) -> Error {
+    Error::Invalid(format!("{}: {error}", what.display()))
+}
+
+/// What the service and whoever else watches are told, one line of JSON each.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    /// There is a newer version, and `size` bytes of it are not here yet.
+    Found {
+        version: String,
+        size: u64,
+    },
+    Fetching {
+        version: String,
+        received: u64,
+        size: u64,
+    },
+    Verifying {
+        version: String,
+    },
+    Trying {
+        version: String,
+    },
+    /// `version` is offered, and lies in the folder `tree`.
+    Ready {
+        version: String,
+        tree: PathBuf,
+    },
+    /// There is nothing newer.
+    Current,
+    /// Another one is at it, or the version that runs has not proven itself
+    /// yet.
+    Busy,
+    /// The network is missing. Worth another try soon.
+    Offline {
+        reason: String,
+    },
+    Failed {
+        reason: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
+    },
+    /// What another version says.
+    #[serde(other, skip_serializing)]
+    Unknown,
+}
+
+impl Event {
+    /// How an attempt ended.
+    pub fn of(outcome: Result<Option<Tree>>) -> Self {
+        match outcome {
+            Ok(Some(tree)) => Self::Ready {
+                version: tree.version().to_owned(),
+                tree: tree.root().to_owned(),
+            },
+            Ok(None) => Self::Current,
+            Err(Error::Busy | Error::Install(cagents_install::Error::Busy)) => Self::Busy,
+            Err(error) if error.offline() => Self::Offline {
+                reason: error.to_string(),
+            },
+            Err(error) => Self::Failed {
+                reason: error.to_string(),
+                detail: match error {
+                    Error::Unfit { detail, .. } => detail,
+                    _ => String::new(),
+                },
+            },
+        }
+    }
+}
+
+/// Prepares versions for one installation.
+pub struct Stager<'a> {
+    pub install: &'a Install,
+    pub feed: &'a Feed,
+    /// Without the window and its parts, for a computer without a screen.
+    pub base_only: bool,
+}
+
+/// How often a request is made again without a byte of progress in between.
+const ATTEMPTS: u32 = 6;
+const FIRST_PAUSE: Duration = Duration::from_secs(1);
+const LONGEST_PAUSE: Duration = Duration::from_secs(60);
+
+const PAUSE: fn(Duration) = if cfg!(test) { |_| () } else { thread::sleep };
+
+/// Held by the one attempt that is going on.
+struct Only {
+    _file: File,
+}
+
+/// Counts failures in a row and waits longer after each.
+#[derive(Default)]
+struct Patience {
+    failures: u32,
+}
+
+impl Patience {
+    fn progress(&mut self) {
+        self.failures = 0;
+    }
+
+    /// Returns once it is time to try again, or gives the error back.
+    fn after(&mut self, error: FetchError) -> Result<(), FetchError> {
+        self.failures += 1;
+        if !error.may_pass() || self.failures >= ATTEMPTS {
+            return Err(error);
+        }
+        let mut pause = FIRST_PAUSE * 2_u32.pow(self.failures - 1);
+        if let FetchError::Refused {
+            retry_after: Some(asked),
+            ..
+        } = &error
+        {
+            // One that asks for more than this is asked again the next time
+            // the service looks.
+            if *asked > LONGEST_PAUSE {
+                return Err(error);
+            }
+            pause = pause.max(*asked);
+        }
+        PAUSE(pause);
+        Ok(())
+    }
+
+    fn persist<T>(&mut self, mut step: impl FnMut() -> Result<T, FetchError>) -> Result<T> {
+        loop {
+            match step() {
+                Ok(done) => {
+                    self.progress();
+                    return Ok(done);
+                }
+                Err(error) => self.after(error)?,
+            }
+        }
+    }
+}
+
+impl Stager<'_> {
+    /// Looks for a newer version than the selected one and, if there is one,
+    /// returns it complete and verified. Returns `None` when there is nothing
+    /// newer that can be used here.
+    fn prepare(&self, _: &Only, report: &mut dyn FnMut(Event)) -> Result<Option<Tree>> {
+        let prepared = self.look(report);
+        let error = prepared.as_ref().err().map(ToString::to_string);
+        let version = match &prepared {
+            Ok((version, _)) => version.clone(),
+            Err(_) => None,
+        };
+        let recorded = self.install.lock().and_then(|lock| {
+            self.install.update_state(&lock, |state| {
+                state.checked = Some(Checked {
+                    at: now(),
+                    version,
+                    error,
+                });
+            })
+        });
+        let (_, tree) = prepared?;
+        recorded?;
+        Ok(tree)
+    }
+
+    /// Keeps every other attempt out until it is dropped.
+    fn only_one(&self) -> Result<Only> {
+        let incoming = self.install.incoming();
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&incoming)
+            .map_err(|error| failed(&incoming, &error))?;
+        let path = incoming.join(".lock");
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|error| failed(&path, &error))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Only { _file: file }),
+            Err(fs::TryLockError::WouldBlock) => Err(Error::Busy),
+            Err(fs::TryLockError::Error(error)) => Err(failed(&path, &error)),
+        }
+    }
+
+    /// The newest version offered, and its tree if it is to be used here.
+    fn look(&self, report: &mut dyn FnMut(Event)) -> Result<(Option<String>, Option<Tree>)> {
+        let install = self.install;
+        let current = install.current()?;
+        let mut patience = Patience::default();
+        let Some(latest) = patience.persist(|| self.feed.latest())? else {
+            return Ok((None, None));
+        };
+        self.read_status(&latest, &mut patience)?;
+        // Somebody may have asked for a version that is not offered to
+        // everybody yet, or that their other computers run.
+        let wanted = install.state().wanted.map(|wanted| wanted.version);
+        if let Some(wanted) = wanted.filter(|wanted| *wanted != latest) {
+            match self.ready(&wanted, &current, &mut patience, report) {
+                Ok(None) | Err(Error::Fetch(FetchError::Missing(_))) => {}
+                ready => return Ok((Some(latest), ready?)),
+            }
+        }
+        let ready = self.ready(&latest, &current, &mut patience, report)?;
+        Ok((Some(latest), ready))
+    }
+
+    /// Returns `version` complete, or `None` if it is not one to go to from
+    /// `current`.
+    fn ready(
+        &self,
+        version: &str,
+        current: &Tree,
+        patience: &mut Patience,
+        report: &mut dyn FnMut(Event),
+    ) -> Result<Option<Tree>> {
+        let install = self.install;
+        let state = install.state();
+        if !newer(version, current.version())? || state.refuses("", version) {
+            return Ok(None);
+        }
+        if let Some(next) = install.next()?
+            && next.version() == version
+            && next.complete().is_ok()
+        {
+            return Ok(Some(next));
+        }
+        let release = self.feed.release(version, patience)?;
+        let name = release.list.tree_name(&release.bytes, self.base_only);
+        // The release may lead to an older one first.
+        if !newer(&release.list.version, current.version())?
+            || state.refuses(&name, &release.list.version)
+        {
+            return Ok(None);
+        }
+        let tree = match install.tree(&name) {
+            Ok(tree) if tree.complete().is_ok() => tree,
+            _ => build::Build::new(self, &release, name.clone())?.run(report, patience)?,
+        };
+        let lock = install.lock()?;
+        install.update_state(&lock, |state| {
+            let tried = state
+                .staged
+                .as_ref()
+                .is_some_and(|staged| staged.tree == name && staged.tried);
+            state.staged = Some(Staged {
+                tree: name,
+                version: release.list.version.clone(),
+                verified: true,
+                tried,
+            });
+        })?;
+        Ok(Some(tree))
+    }
+
+    /// Remembers which versions were taken back. A release without a status
+    /// takes none back.
+    fn read_status(&self, latest: &str, patience: &mut Patience) -> Result<()> {
+        let seen = self.install.state().status_number;
+        let Some(status) = self.feed.status(latest, patience)? else {
+            return Ok(());
+        };
+        if status.number <= seen {
+            return Ok(());
+        }
+        let lock = self.install.lock()?;
+        self.install.update_state(&lock, |state| {
+            state.status_number = status.number;
+            state.withdrawn = status.withdrawn(self.feed.target);
+        })?;
+        Ok(())
+    }
+}
+
+/// Whether version `one` comes after `other`.
+fn newer(one: &str, other: &str) -> Result<bool> {
+    let parse = |text: &str| {
+        Version::parse(text)
+            .map_err(|_| Error::Invalid(format!("{text:?} is not a version of cagents")))
+    };
+    // What a local build adds after `+` says nothing about its age.
+    Ok(parse(one)?.cmp_precedence(&parse(other)?).is_gt())
+}
+
+/// Makes an attempt to offer the newest version and says how it goes, one line
+/// of JSON for each event. Returns the last one.
+pub fn narrate(stager: &Stager<'_>, out: &mut dyn Write) -> Event {
+    let last = Event::of(stager.offer(&mut |event| say(out, &event)));
+    say(out, &last);
+    last
+}
+
+/// Says one event as one line of JSON.
+pub fn say(out: &mut dyn Write, event: &Event) {
+    if let Ok(line) = serde_json::to_string(event) {
+        // Nobody may be listening any more, which is no reason to stop.
+        let _ = writeln!(out, "{line}").and_then(|()| out.flush());
+    }
+}
+
+/// Seconds since 1970.
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
