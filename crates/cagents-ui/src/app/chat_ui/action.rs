@@ -157,6 +157,7 @@ pub enum Action {
     Retired(Target, Result<(), String>),
     FirstSendRollbackRead(Target, bool, Result<FirstSendWorkspace, String>),
     ChatCloseAccepted(Target, background_close::CloseHandoff),
+    EarlierStopChecked(Target, background_close::RunsAgain),
     ChatCloseOutcome(
         Target,
         uuid::Uuid,
@@ -1030,6 +1031,7 @@ impl Action {
             Self::Retired(..) => "Retired",
             Self::FirstSendRollbackRead(..) => "FirstSendRollbackRead",
             Self::ChatCloseAccepted(..) => "ChatCloseAccepted",
+            Self::EarlierStopChecked(..) => "EarlierStopChecked",
             Self::ChatCloseOutcome(..) => "ChatCloseOutcome",
             Self::ChatCloseAcknowledgementsFinished { .. } => "ChatCloseAcknowledgementsFinished",
             Self::RetryChatCloseAcknowledgements(..) => "RetryChatCloseAcknowledgements",
@@ -1435,6 +1437,7 @@ impl Action {
                 | Self::Retired(..)
                 | Self::FirstSendRollbackRead(..)
                 | Self::ChatCloseAccepted(..)
+                | Self::EarlierStopChecked(..)
                 | Self::ChatCloseOutcome(..)
                 | Self::ChatCloseAcknowledgementsFinished { .. }
                 | Self::RetryChatCloseAcknowledgements(..)

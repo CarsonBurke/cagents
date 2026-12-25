@@ -2565,6 +2565,7 @@ fn chats_still_stopping_survive_a_restart() {
         stopped: false,
         device: None,
         kept_running: false,
+        told_unread: false,
     };
     let refused = StoppingChat {
         refused: Some("the provider did not exit".into()),
@@ -2810,6 +2811,7 @@ fn a_named_window_snapshot_keeps_a_chat_close_receipt_needed() {
         stopped: false,
         device: None,
         kept_running: false,
+        told_unread: false,
     });
     let mut lane = SaveLane::default();
     let before_copy = lane.save(&store, &workspace).unwrap();

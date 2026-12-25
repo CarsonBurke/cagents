@@ -1198,6 +1198,9 @@ impl Cagents {
             Action::ChatCloseAccepted(target, handoff) => {
                 return self.background_close_accepted(target, handoff);
             }
+            Action::EarlierStopChecked(target, answer) => {
+                return self.earlier_stop_checked(target, answer);
+            }
             Action::ChatCloseOutcome(target, receipt, outcome) => {
                 return self.background_close_outcome(target, receipt, outcome);
             }

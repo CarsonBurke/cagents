@@ -495,7 +495,7 @@ pub struct StoppingChat {
     pub dismissed: bool,
     /// Whether the daemon said it stopped. It stays saved only until the
     /// closed pane a shared view put back has gone, which the next launch
-    /// takes away without asking again; a pane that reopened the
+    /// takes away unless the conversation runs again; a pane that reopened the
     /// conversation does not wait for it.
     #[serde(default)]
     pub stopped: bool,
@@ -511,6 +511,11 @@ pub struct StoppingChat {
     /// what runs it, but `refused` then says only that and is never shown.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub kept_running: bool,
+    /// Whether the reader was already told that nobody can read how it went.
+    /// Each launch reads it again, and the same answer is then not news, so
+    /// a notice they dismissed stays dismissed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub told_unread: bool,
 }
 
 impl StoppingChat {
