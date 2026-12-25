@@ -54,7 +54,7 @@ fn backlink_target(admin: &Path, backlink: &[u8]) -> PathBuf {
     if marker.is_absolute() {
         marker.to_owned()
     } else {
-        crate::host::work::conversations::normalize(&admin.join(marker))
+        crate::project_location::lexically_normal(&admin.join(marker))
     }
 }
 /// Why a linked worktree isn't at `place`, where Git recorded it, and what to
