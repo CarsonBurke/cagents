@@ -531,7 +531,7 @@ impl Runtime {
                 .outgoing()
                 .any(|outgoing| outgoing.in_transcript())
             || self.choosing_attachments()
-            || self.disconnected
+            || (self.disconnected && !self.reconnects_quietly())
             || self.provider_stopped()
         {
             return None;
@@ -1234,6 +1234,9 @@ impl Runtime {
             None
         };
         match self.snapshot.send_now {
+            _ if self.holds_until_connected() => {
+                ("Queued", Some(format!("goes once {provider} connects")))
+            }
             _ if after_stop == Some(QueueTiming::HeldByStop) => {
                 queued("waits for you after the stop")
             }
@@ -1612,6 +1615,7 @@ impl Runtime {
                 widget::row::with_children(actions)
                     .spacing(space::XS)
                     .align_y(Alignment::Center)
+                    .wrap()
                     .into(),
             ),
         };
@@ -2476,7 +2480,20 @@ impl Runtime {
         surface_scale: f32,
     ) -> Element<'a, Message> {
         let transition = transition.into();
-        let transitioning = !matches!(transition, ViewTransition::Idle);
+        let transitioning = transition.holds_pane();
+        let connecting_to_page = matches!(transition, ViewTransition::ConnectingToPage { .. });
+        // A page that only waits for its agent says so where the agent's
+        // model will be named, so that nothing moves when it connects.
+        let connecting = match transition {
+            ViewTransition::ConnectingToPage {
+                provider,
+                sends: false,
+                attaching: None,
+                long,
+                quiet,
+            } => Some((!quiet).then(|| connecting_words(provider, long))),
+            _ => None,
+        };
         if self.awaiting_admission() {
             return self.pending_admission_view(
                 transcript_clearance,
@@ -2796,13 +2813,27 @@ impl Runtime {
             );
         }
         // The bar's field names the row the list is at, so the list says
-        // first how many it has room for.
+        // first how many it has room for. Both sit in one above-transcript
+        // block so the dropdown shares the bar's margins and keeps its field
+        // at the same tree slot as the list opens and closes.
         let find_list = self.find_list_view(pane_height, content_width);
-        content.extend(self.find_bar(content_width));
-        let covered = find_list.map_or(0.0, |(list, height)| {
-            content.push(list);
-            height + space::S
-        });
+        let covered = if let Some(bar) = self.find_bar(content_width) {
+            let mut find = Vec::with_capacity(2);
+            find.push(bar);
+            let covered = find_list.map_or(0.0, |(list, height)| {
+                find.push(list);
+                height + space::S
+            });
+            content.push(
+                widget::column::with_children(find)
+                    .spacing(space::S)
+                    .width(Length::Fill)
+                    .into(),
+            );
+            covered
+        } else {
+            0.0
+        };
         // The scroll viewport spans the pane, so its scrollbar follows the
         // pane edge, while the rows keep the reading column the composer
         // shares and its leading inset. The trailing side keeps extra
@@ -2841,7 +2872,10 @@ impl Runtime {
                                 || snapshot.history_loading
                                 || self.paging() == Some(Page::Latest)
                                 || self.deferred_page == Some(HistoryNavigation::Latest)))
-                        || {
+                        || (edge != scroll::Edge::Start
+                            && self.scroll_memory.unread(self.selected_subagent.as_deref())
+                            && self.opening_pending(selected, content_width))
+                        || self.preparation.error().is_none() && {
                             let items = selected
                                 .map_or(snapshot.items.as_slice(), |agent| agent.items.as_slice());
                             match edge {
@@ -3117,7 +3151,7 @@ impl Runtime {
         let transcript_layer = crate::ui_trace::region("transcript", transcript_layer);
         let transcript_layer = crate::interaction::layer(
             transcript_layer,
-            self.history_retry_view(transitioning)
+            self.history_retry_view(transitioning && !connecting_to_page)
                 .unwrap_or_else(|| widget::Space::new().into()),
         );
         // The jump to new activity floats over the transcript's foot rather
@@ -3166,7 +3200,8 @@ impl Runtime {
         // itself.
         // An explicit resume says so on its own stopped control, whereas a
         // silently parked conversation wakes with a subtle inline status.
-        if transitioning
+        if (transitioning || connecting_to_page)
+            && connecting.is_none()
             && self.queued.is_none()
             && (!matches!(transition, ViewTransition::Resuming) || self.silently_parked())
             && !(matches!(transition, ViewTransition::Connecting)
@@ -3180,10 +3215,7 @@ impl Runtime {
         if self.closed_elsewhere {
             content.push(self.closed_draft_controls(transitioning));
         } else if waiting_for_workspace
-            && (self.view_refused.is_some()
-                || self.capacity_refused()
-                || self.identity_refused()
-                || self.missing_cli_failed())
+            && (self.view_refused.is_some() || self.capacity_refused() || self.identity_refused())
         {
             content.push(design::caption(WAITING_FOR_WORKSPACE).into());
         } else if self.view_refused.is_some() {
@@ -3222,14 +3254,20 @@ impl Runtime {
                     .on_press_maybe(enabled.then(|| action(Action::MoveDraftToNewChat(target))))
                     .into(),
             );
-        } else if let Some(provider) = self
-            .missing_cli_provider()
-            .filter(|_| !waiting_for_account_home)
-        {
-            content.push(self.missing_cli_controls(provider, transitioning, missing_cli_action));
+        } else if let Some(provider) = self.missing_cli_provider() {
+            content.push(self.missing_cli_controls(
+                provider,
+                transitioning,
+                missing_cli_action,
+                waiting_for_account_home,
+                waiting_for_workspace,
+            ));
         } else if !waiting_for_account_home
+            // Its line above says that it is on its way.
+            && !connecting_to_page
             && (self.start_blocked.is_some()
-                || ((self.disconnected || (self.provider_stopped() && !self.silently_parked()))
+                || (((self.disconnected && !self.reconnects_quietly())
+                    || (self.provider_stopped() && !self.silently_parked()))
                     && self.auth_error().is_none()))
         {
             content.push(self.stopped_controls(
@@ -3683,6 +3721,7 @@ impl Runtime {
                 ViewTransition::CheckingAccountUsage
                     | ViewTransition::ChoosingAccount
                     | ViewTransition::PreparingAutomaticDraft
+                    | ViewTransition::ConnectingToPage { sends: true, .. }
                     | ViewTransition::MovingAccount {
                         send: Some(PendingSend::Waiting),
                         ..
@@ -4103,55 +4142,59 @@ impl Runtime {
             .into(),
             None => iced::widget::Space::new().height(0).into(),
         };
+        let composer_editor_id = card_control_id(target.card, "chat-composer");
         content.push(crate::interaction::composer_popover(
-            widget::container(
-                widget::column::with_children(vec![
-                    subagent_bar,
-                    widget::column::with_children(
-                        self.queue_view(transitioning, enter_sends, content_width)
-                            .map(|queue| self.with_keys_resting(queue))
-                            .into_iter()
-                            .chain(self.restored_waiting_notice())
-                            .chain(self.dictation_view())
-                            .chain(self.side_question_view())
-                            .chain(
-                                submission_waits
-                                    .then(|| design::caption(WAITING_FOR_WORKSPACE).into()),
-                            )
-                            .chain(self.composer_note_view(
-                                provider_note.map(|text| ProviderNote {
-                                    text,
-                                    action: missing_cli_action,
-                                }),
-                                can_copy_draft,
-                            ))
-                            // Above the draft, so the row with Stop keeps
-                            // its place for the second press.
-                            .chain(self.stop_confirmation())
-                            .chain(self.message_beside_plan_view(read_only))
-                            .chain(pictures)
-                            .chain(attachment_tray),
-                    )
-                    .spacing(step::GAP_XS)
-                    .into(),
-                    widget::row::with_children(row)
+            composer_surface::composer_surface(
+                widget::container(
+                    widget::column::with_children(vec![
+                        subagent_bar,
+                        widget::column::with_children(
+                            self.queue_view(transitioning, enter_sends, content_width)
+                                .map(|queue| self.with_keys_resting(queue))
+                                .into_iter()
+                                .chain(self.restored_waiting_notice())
+                                .chain(self.dictation_view())
+                                .chain(self.side_question_view())
+                                .chain(
+                                    submission_waits
+                                        .then(|| design::caption(WAITING_FOR_WORKSPACE).into()),
+                                )
+                                .chain(self.composer_note_view(
+                                    provider_note.map(|text| ProviderNote {
+                                        text,
+                                        action: missing_cli_action,
+                                    }),
+                                    can_copy_draft,
+                                ))
+                                // Above the draft, so the row with Stop keeps
+                                // its place for the second press.
+                                .chain(self.stop_confirmation())
+                                .chain(self.message_beside_plan_view(read_only))
+                                .chain(pictures)
+                                .chain(attachment_tray),
+                        )
                         .spacing(step::GAP_XS)
-                        .align_y(Alignment::End)
-                        .padding([0.0, COMPOSER_TOOLBAR_PADDING])
                         .into(),
-                    suggestion_hint,
-                ])
+                        widget::row::with_children(row)
+                            .spacing(step::GAP_XS)
+                            .align_y(Alignment::End)
+                            .padding([0.0, COMPOSER_TOOLBAR_PADDING])
+                            .into(),
+                        suggestion_hint,
+                    ])
+                    .width(Length::Fill),
+                )
+                .id(card_control_id(target.card, "chat-composer-surface"))
+                .class(design::surface(
+                    Some(composer_fill),
+                    [design::RADIUS_M; 4],
+                    false,
+                ))
                 .width(Length::Fill),
-            )
-            .id(card_control_id(target.card, "chat-composer-surface"))
-            .class(design::surface(
-                Some(composer_fill),
-                [design::RADIUS_M; 4],
-                true,
-            ))
-            .width(Length::Fill),
+                composer_editor_id.clone(),
+            ),
             menu,
-            card_control_id(target.card, "chat-composer"),
+            composer_editor_id,
             action(Action::ComposerActions(target, false)),
         ));
         let usage = &snapshot.usage;
@@ -4232,6 +4275,18 @@ impl Runtime {
             if fit != FooterFit::Tight {
                 status.extend(controls.account.take());
             }
+        }
+        if let Some(words) = connecting {
+            // The line is as tall with nothing to say yet.
+            status.push(footer_cell(
+                widget::container(words.map_or_else(
+                    || widget::Space::new().into(),
+                    |words| -> Element<'_, Message> {
+                        crate::ui_controls::FadeText::caption(words).into()
+                    },
+                ))
+                .height(design::LINE_CAPTION),
+            ));
         }
         let notice = permissions::notice(snapshot).map(|notice| {
             // A narrow footer shows the mark alone, so the tooltip says what

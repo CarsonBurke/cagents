@@ -117,8 +117,9 @@ const GLOBAL_OPTIONS_NOTE: &str =
 /// the visible originals, since it skips a subcommand that already has an
 /// argument of that ID. The copies are still global, so they reach every
 /// nested subcommand and are accepted wherever the originals were, and a
-/// value given to one still reaches [`GlobalOptions`]. Shell completions keep
-/// offering them: the generators include hidden options.
+/// value given to one still reaches [`GlobalOptions`]. Shell completions
+/// exclude hidden commands and options via `public_grammar()`, which strips
+/// these hidden copies so clap propagates the visible root globals there.
 fn quiet_global_options(command: clap::Command) -> clap::Command {
     use clap::Args;
     let options = GlobalOptions::augment_args(clap::Command::new("cagents"));
@@ -266,7 +267,8 @@ impl Cli {
     }
 
     /// The whole grammar, built, with every command and argument a parse can
-    /// reach, as shell completions describe it.
+    /// reach, including hidden ones. Shell completions derive the public tree
+    /// from this via `public_grammar()`, excluding hidden commands and options.
     pub fn grammar() -> clap::Command {
         use clap::CommandFactory;
         let mut command = Self::command();
@@ -467,6 +469,17 @@ pub enum TopCommand {
         #[command(subcommand)]
         command: ChatCommand,
     },
+    /// Update cagents to its newest release.
+    #[command(
+        after_help = "Your chats, agents and terminals carry on. Windows close and open again. If the new version doesn't start, the one you have comes back."
+    )]
+    Update {
+        /// Update to this release instead of the newest.
+        version: Option<String>,
+        /// Go back to the version you had before.
+        #[arg(long, conflicts_with = "version")]
+        back: bool,
+    },
     /// Manage the background service, which keeps chats and terminals running.
     Daemon {
         #[command(subcommand)]
@@ -486,6 +499,19 @@ pub enum TopCommand {
         #[arg(help = "Detached update job ID.")]
         job_id: String,
     },
+    /// Finish an update begun by an older version, whose updater waits for the
+    /// installer that runs this.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    TakeOverUpdate {
+        #[arg(help = "Detached update job ID.")]
+        job_id: String,
+    },
+    /// Go on with this version where a package manager put it over a running
+    /// one.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    FinishPackageUpgrade,
     /// Finish an accepted Linux application update after the updater exits.
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
@@ -554,6 +580,10 @@ pub enum TopCommand {
         #[arg(help = "Link target current must still hold.")]
         expect_current: PathBuf,
     },
+    /// Answer another computer's questions about updating cagents here, one
+    /// JSON object per line (used by SSH).
+    #[command(hide = true)]
+    Network,
     /// Save, close and reopen every window with this installation's executables.
     #[command(hide = true)]
     RestartWindows {
@@ -875,9 +905,8 @@ pub enum TerminalCommand {
         #[arg(help = "The terminal's ID, or at least four characters of it.")]
         terminal_id: Handle<TerminalId>,
         #[arg(
-            allow_hyphen_values = true,
             required_unless_present_any = ["file", "enter"],
-            help = "The text, which may begin with `-`; a lone `-` reads standard input."
+            help = "The text; pass `--` before text beginning with `-`, or a lone `-` to read standard input."
         )]
         text: Option<String>,
         /// Read the text from this file, or from standard input for `-`.
@@ -1138,7 +1167,7 @@ pub enum PaneCommand {
     /// focusing it, scrolled to LINE. A file already open in an editor pane
     /// of the channel shows the line there instead.
     #[command(
-        after_help = "The file must be in the channel's project: its main checkout or one of its worktrees. From the person's own shell outside a cagents terminal, name the channel with --channel; `cagents channel list` lists them."
+        after_help = "The file must be in the channel's project: its main checkout or one of its worktrees. An agent whose own pane is in no channel, or in several, opens it in the channel it last belonged to, or else in that of the directory it was started in: a linked worktree's oldest, or the main checkout's only one. Where neither says which, and from the person's own shell outside a cagents terminal, name the channel with --channel; `cagents channel list` lists them."
     )]
     Open {
         /// The file, relative to the current directory, with an optional
@@ -1146,8 +1175,7 @@ pub enum PaneCommand {
         /// whose column is ignored.
         #[arg(value_parser = parse_file_target)]
         target: FileTarget,
-        /// Open it in this channel, by title or ID, rather than the one
-        /// showing your pane.
+        /// Open it in this channel, by title or ID, rather than your own.
         #[arg(long)]
         channel: Option<Handle<ChannelId>>,
     },
@@ -1593,5 +1621,331 @@ mod tests {
                 "{arguments:?}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn unknown_flags_are_refused_and_leading_dash_text_uses_double_dash_or_input_sources() {
+        const TERMINAL: &str = "00000000-0000-0000-0000-000000000001";
+        for refused in [
+            &["agent", "spawn", "--provider", "claude", "--fake-flag"][..],
+            &["agent", "spawn", "-z"],
+            &["agent", "send", "1a2b", "--bogus-flag"],
+            &["agent", "send", "1a2b", "-z"],
+            &["send", "1a2b", "--wait"],
+            &["send", "1a2b", "-z"],
+            &["ask", "1a2b", "--timeout", "1", "--bogus-flag"],
+            &["ask", "1a2b", "-z"],
+            &["reply", "7f3e", "--bogus-flag"],
+            &["reply", "7f3e", "-z"],
+            &["terminal", "write", TERMINAL, "--newline"],
+            &["terminal", "write", TERMINAL, "--enter", "-y"],
+            &["candidates", "comment", "1111", "--bogus-flag"],
+            &["candidates", "feedback", "1111", "--author", "--bogus-flag"],
+            &["work", "comments", "add", "fix/login", "--bogus-flag"],
+            &["work", "comments", "edit", "3f2a", "--bogus-flag"],
+            &["candidates", "create", "Title", "--fake-flag"],
+        ] {
+            let Err(error) =
+                Cli::parse_arguments(std::iter::once("cagents").chain(refused.iter().copied()))
+            else {
+                panic!("expected unknown flag refusal for {refused:?}");
+            };
+            assert_eq!(
+                error.kind(),
+                ClapErrorKind::UnknownArgument,
+                "{refused:?}: {error}"
+            );
+            assert_eq!(error.exit_code(), 2, "{refused:?}: {error}");
+        }
+
+        let parse = |arguments: &[&str]| {
+            Cli::parse_arguments(std::iter::once("cagents").chain(arguments.iter().copied()))
+                .unwrap_or_else(|error| panic!("{arguments:?}: {error}"))
+                .command
+        };
+
+        // Text starting with `-` still parses after `--`.
+        for value in ["--not-a-flag", "- bullet"] {
+            assert!(matches!(
+                parse(&["agent", "spawn", "--provider", "claude", "--", value]),
+                TopCommand::Agent {
+                    command: AgentCommand::Spawn { prompt, .. }
+                } if prompt.text.as_deref() == Some(value) && !prompt.reads_stdin()
+            ));
+            assert!(matches!(
+                parse(&["agent", "send", "1a2b", "--", value]),
+                TopCommand::Agent {
+                    command: AgentCommand::Send { prompt, .. }
+                } if prompt.text.as_deref() == Some(value) && !prompt.reads_stdin()
+            ));
+            assert!(matches!(
+                parse(&["send", "1a2b", "--", value]),
+                TopCommand::Send(send)
+                    if send.message.text.as_deref() == Some(value) && !send.message.reads_stdin()
+            ));
+            assert!(matches!(
+                parse(&["ask", "1a2b", "--timeout", "1", "--", value]),
+                TopCommand::Ask(ask)
+                    if ask.send.message.text.as_deref() == Some(value)
+                        && !ask.send.message.reads_stdin()
+            ));
+            assert!(matches!(
+                parse(&["reply", "7f3e", "--", value]),
+                TopCommand::Reply(reply)
+                    if reply.message.text.as_deref() == Some(value)
+                        && !reply.message.reads_stdin()
+            ));
+            assert!(matches!(
+                parse(&["terminal", "write", TERMINAL, "--", value]),
+                TopCommand::Terminal {
+                    command: TerminalCommand::Write { text, .. }
+                } if text.as_deref() == Some(value)
+            ));
+            assert!(matches!(
+                parse(&["candidates", "comment", "1111", "--", value]),
+                TopCommand::Candidates {
+                    command: CandidateCommand::Comment { message, .. }
+                } if message.text.as_deref() == Some(value)
+            ));
+            assert!(matches!(
+                parse(&["candidates", "feedback", "1111", "--author", "--", value]),
+                TopCommand::Candidates {
+                    command: CandidateCommand::Feedback(feedback)
+                } if feedback.message.text.as_deref() == Some(value)
+            ));
+            assert!(matches!(
+                parse(&["work", "comments", "add", "fix/login", "--", value]),
+                TopCommand::Work {
+                    command: Some(WorkCommand::Comments {
+                        command: Some(WorkCommentsCommand::Add { message, .. }),
+                    }),
+                    ..
+                } if message.text.as_deref() == Some(value)
+            ));
+            assert!(matches!(
+                parse(&["work", "comments", "edit", "3f2a", "--", value]),
+                TopCommand::Work {
+                    command: Some(WorkCommand::Comments {
+                        command: Some(WorkCommentsCommand::Edit { message, .. }),
+                    }),
+                    ..
+                } if message.text.as_deref() == Some(value)
+            ));
+        }
+
+        // Standard input (`-` or `--file -`) and `--file` still parse cleanly.
+        for arguments in [
+            &["agent", "spawn", "-"][..],
+            &["agent", "spawn", "--file", "-"],
+            &["agent", "spawn", "--prompt-file", "-"],
+            &["agent", "send", "1a2b", "-"],
+            &["agent", "send", "1a2b", "--file", "-"],
+        ] {
+            assert!(
+                matches!(
+                    parse(arguments),
+                    TopCommand::Agent {
+                        command: AgentCommand::Spawn { prompt, .. }
+                            | AgentCommand::Send { prompt, .. }
+                    } if prompt.reads_stdin()
+                ),
+                "{arguments:?}"
+            );
+        }
+        assert!(matches!(
+            parse(&["agent", "spawn", "--file", "prompt.md"]),
+            TopCommand::Agent {
+                command: AgentCommand::Spawn { prompt, .. }
+            } if prompt.prompt_file.as_deref() == Some(std::path::Path::new("prompt.md"))
+                && !prompt.reads_stdin()
+        ));
+        for arguments in [
+            &["send", "1a2b", "-"][..],
+            &["send", "1a2b", "--file", "-"],
+            &["ask", "1a2b", "-", "--timeout", "30"],
+            &["ask", "1a2b", "--file", "-"],
+            &["reply", "7f3e", "-"],
+            &["reply", "7f3e", "--file", "-"],
+        ] {
+            assert!(
+                matches!(
+                    parse(arguments),
+                    TopCommand::Send(SendArgs { message, .. })
+                        | TopCommand::Ask(AskArgs {
+                            send: SendArgs { message, .. },
+                            ..
+                        })
+                        | TopCommand::Reply(ReplyArgs { message, .. })
+                        if message.reads_stdin()
+                ),
+                "{arguments:?}"
+            );
+        }
+        assert!(matches!(
+            parse(&["send", "1a2b", "--file", "body.md"]),
+            TopCommand::Send(send)
+                if send.message.file.as_deref() == Some(std::path::Path::new("body.md"))
+                    && !send.message.reads_stdin()
+        ));
+        for arguments in [
+            &["terminal", "write", TERMINAL, "-"][..],
+            &["terminal", "write", TERMINAL, "--file", "-"],
+        ] {
+            assert!(
+                matches!(
+                    parse(arguments),
+                    TopCommand::Terminal {
+                        command: TerminalCommand::Write { text, file, .. }
+                    } if text.as_deref().is_some_and(standard_input)
+                        || file.as_deref().is_some_and(standard_input)
+                ),
+                "{arguments:?}"
+            );
+        }
+        // `--description` is a named option taking Markdown, not a positional argument.
+        assert!(matches!(
+            parse(&["candidates", "create", "Title", "--description", "- item"]),
+            TopCommand::Candidates {
+                command: CandidateCommand::Create { description, .. }
+            } if description.description.as_deref() == Some("- item")
+        ));
+    }
+    #[test]
+    fn agent_spawn_help_describes_directory_and_channel_defaults() {
+        let error = Cli::parse_arguments(["cagents", "agent", "spawn", "--help"]).unwrap_err();
+        assert_eq!(error.kind(), ClapErrorKind::DisplayHelp);
+        let help = error
+            .to_string()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for expected in [
+            "defaults to the one containing the agent's directory, or --channel's project when --directory is omitted outside any open project",
+            "defaults to --worktree or --channel's bound worktree (unless --project names another project), else the current directory when inside the chosen project, else the --project path or the chosen project's main checkout",
+            "Without --directory, a channel bound to a worktree starts there unless --project names another project; without --project either, an unbound channel starts in its project's main checkout from outside any open project",
+        ] {
+            assert!(help.contains(expected), "missing {expected:?} in: {help}");
+        }
+    }
+
+    #[test]
+    fn work_rm_landed_accepts_fetch_and_still_rejects_single_item_flags() {
+        let parse = |arguments: &[&str]| {
+            Cli::parse_arguments(std::iter::once("cagents").chain(arguments.iter().copied()))
+        };
+        let parsed = parse(&["work", "rm", "--landed", "--fetch", "--dry-run"])
+            .expect("--landed --fetch --dry-run parses");
+        assert!(matches!(
+            parsed.command,
+            TopCommand::Work {
+                command: Some(WorkCommand::Rm(work::RemoveArgs {
+                    item: None,
+                    landed: true,
+                    fetch: true,
+                    dry_run: true,
+                    yes: false,
+                    ..
+                })),
+                ..
+            }
+        ));
+        let confirmed = parse(&["work", "rm", "--landed", "--fetch", "--yes"])
+            .expect("--landed --fetch --yes parses");
+        assert!(matches!(
+            confirmed.command,
+            TopCommand::Work {
+                command: Some(WorkCommand::Rm(work::RemoveArgs {
+                    item: None,
+                    landed: true,
+                    fetch: true,
+                    dry_run: false,
+                    yes: true,
+                    ..
+                })),
+                ..
+            }
+        ));
+        for refused in ["fix/login", "--snapshot", "--discard", "--token=abc"] {
+            assert!(
+                parse(&["work", "rm", "--landed", refused]).is_err(),
+                "--landed must still conflict with {refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn work_help_and_parser_cover_started_column_alias() {
+        use crate::work::Column;
+
+        let help_text = |arguments: &[&str]| {
+            let error = Cli::parse_arguments(
+                std::iter::once("cagents")
+                    .chain(arguments.iter().copied())
+                    .chain(["--help"]),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), ClapErrorKind::DisplayHelp);
+            error
+                .to_string()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+
+        for command in [&["work"][..], &["work", "pin"][..]] {
+            let help = help_text(command);
+            assert!(
+                help.contains("active, started (or in-progress), in-review, landed or stale"),
+                "{command:?}: {help}"
+            );
+        }
+
+        for (raw, expected) in [
+            ("active", Column::Active),
+            ("started", Column::InProgress),
+            ("in-progress", Column::InProgress),
+            ("in_progress", Column::InProgress),
+            ("in-review", Column::InReview),
+            ("in_review", Column::InReview),
+            ("landed", Column::Landed),
+            ("stale", Column::Stale),
+        ] {
+            let listed = Cli::parse_arguments(["cagents", "work", "--column", raw])
+                .unwrap_or_else(|error| panic!("--column {raw}: {error}"));
+            assert!(
+                matches!(
+                    listed.command,
+                    TopCommand::Work {
+                        command: None,
+                        list: work::WorkListArgs {
+                            column: Some(column),
+                            ..
+                        },
+                    } if column == expected
+                ),
+                "--column {raw}"
+            );
+
+            let pinned = Cli::parse_arguments(["cagents", "work", "pin", "fix/login", raw])
+                .unwrap_or_else(|error| panic!("pin {raw}: {error}"));
+            assert!(
+                matches!(
+                    pinned.command,
+                    TopCommand::Work {
+                        command: Some(WorkCommand::Pin { column, .. }),
+                        ..
+                    } if column == expected
+                ),
+                "pin {raw}"
+            );
+        }
+
+        let invalid = Cli::parse_arguments(["cagents", "work", "--column", "bogus"])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            invalid.contains("active, started (or in-progress), in-review, landed, stale"),
+            "{invalid}"
+        );
     }
 }

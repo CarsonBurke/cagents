@@ -2,6 +2,8 @@
 //!
 //! A shell that supports it reports each presented frame to the observer the
 //! application installs, if any. Without one it reads no clock.
+use crate::core::window::Id;
+
 use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -33,6 +35,30 @@ static OBSERVER: OnceLock<fn(Frame)> = OnceLock::new();
 /// presents it. Only the first observer installed is kept.
 pub fn observe(observer: fn(Frame)) {
     let _ = OBSERVER.set(observer);
+}
+
+thread_local! {
+    static AFTER_NEXT: RefCell<Vec<(Id, Box<dyn FnOnce()>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Calls `then` once a shell that supports it has put the next frame of
+/// `window` on the screen, or the system says that nobody could see one. Both
+/// happen on the thread that runs the windows.
+pub fn after_next(window: Id, then: impl FnOnce() + 'static) {
+    AFTER_NEXT.with_borrow_mut(|waiting| waiting.push((window, Box::new(then))));
+}
+
+/// Tells whoever waits with [`after_next`] that `window` shows a new frame.
+pub fn presented(window: Id) {
+    let now = AFTER_NEXT.with_borrow_mut(|waiting| {
+        waiting
+            .extract_if(.., |(waits_for, _)| *waits_for == window)
+            .collect::<Vec<_>>()
+    });
+    for (_, then) in now {
+        then();
+    }
 }
 
 /// Takes an event timestamp only while a frame observer is installed.

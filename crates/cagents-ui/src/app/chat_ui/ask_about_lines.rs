@@ -166,7 +166,7 @@ impl Cagents {
     }
 
     /// `card`, if it is a chat open in this window that can take a message.
-    fn find_open_chat(&self, card: CardId) -> Option<(CardId, chat::Session)> {
+    pub(super) fn find_open_chat(&self, card: CardId) -> Option<(CardId, chat::Session)> {
         self.open_chats()
             .find(|(chat, _)| *chat == card)
             .map(|(chat, session)| (chat, session.clone()))
@@ -382,7 +382,9 @@ impl Cagents {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
             return false;
         };
-        if self.chat_awaiting_admission(card) || self.chat_start_pending(card) {
+        if self.chat_awaiting_admission(card)
+            || (self.chat_start_pending(card) && !self.chat_opens_to_page(card))
+        {
             return false;
         }
         !matches!(

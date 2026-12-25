@@ -151,6 +151,7 @@ pub mod revision;
 #[doc(hidden)]
 pub use cagents_os::secure_file;
 mod selected_file_path;
+pub mod serving_version;
 #[cfg(feature = "host")]
 pub mod session_environment;
 pub mod settings;
@@ -176,8 +177,11 @@ pub mod upgrade;
 pub mod usage;
 use cagents_os::user_runtime;
 pub mod git_lock;
+#[cfg(feature = "ui")]
+pub mod window_host;
 pub mod work;
 pub mod worktree_cleanup;
+pub use cagents_os::window_words;
 use cagents_os::worktree_protection;
 pub use cagents_repository::worktree_content;
 #[cfg(any(feature = "ui", feature = "host"))]

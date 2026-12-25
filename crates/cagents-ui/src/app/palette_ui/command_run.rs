@@ -190,6 +190,16 @@ impl Flow {
         (self.command.id, std::mem::discriminant(&self.stage))
     }
 
+    pub(super) fn command_id(&self) -> uuid::Uuid {
+        self.command.id
+    }
+
+    /// Whether it still asks what the command needs, so that nothing has been
+    /// sent for it.
+    pub(super) fn is_asking(&self) -> bool {
+        matches!(self.stage, Stage::Asking(_))
+    }
+
     /// What the subject starts as: the context's, for a command that takes
     /// one of its kind.
     fn first_subject(command: &Chosen, context: &Context) -> String {

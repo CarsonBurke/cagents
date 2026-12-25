@@ -2,6 +2,7 @@ use super::*;
 use crate::automation_ui::{Action, Effect, TargetChoice, openable_run_agent};
 use cosmic::iced::futures::SinkExt;
 
+mod kept;
 pub(super) mod transport;
 
 #[cfg(test)]
@@ -196,12 +197,16 @@ impl Cagents {
     /// Whether the automations themselves are in view: an Automations card
     /// showing its Commands tab shows the commands instead.
     pub(super) fn automations_visible(&self) -> bool {
-        !self.automation_ui.shows_commands()
-            && self.durable.cards.iter().any(|card| {
-                card.kind == CardKind::Automations
-                    && card.existence.is_open()
-                    && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
-            })
+        !self.automation_ui.shows_commands() && self.automations_pane_visible()
+    }
+
+    /// Whether the Automations pane is in view, whichever of its tabs it shows.
+    fn automations_pane_visible(&self) -> bool {
+        self.durable.cards.iter().any(|card| {
+            card.kind == CardKind::Automations
+                && card.existence.is_open()
+                && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
+        })
     }
 
     /// The projects a new automation can run in. Automations run on the
@@ -477,7 +482,14 @@ impl Cagents {
         if !listed.is_empty() {
             self.acknowledge_listed_failures(&listed);
         }
-        match effect {
+        let restores_draft_dialog_focus = was_draft_dialog
+            && !self.automation_ui.draft_dialog_open()
+            && !self.modal_covers(ModalLayer::AutomationDraft)
+            && !matches!(
+                effect,
+                Some(Effect::ReviewProposal { .. } | Effect::OpenRun(_))
+            );
+        let task = match effect {
             None if self.automation_ui.question().is_some()
                 && self.automation_ui.question() != was_asking =>
             {
@@ -497,23 +509,17 @@ impl Cagents {
                 .map(cosmic::Action::App),
                 None => Task::none(),
             },
-            None if !was_draft_dialog && self.automation_ui.draft_dialog_open() => {
+            None if !was_draft_dialog
+                && self.automation_ui.draft_dialog_open()
+                && !self.modal_covers(ModalLayer::AutomationDraft) =>
+            {
                 iced::widget::operation::focus(crate::automation_ui::draft_dialog_focus_id())
                     .map(cosmic::Action::App)
             }
             // A new automation begins with its instructions, and what was
             // pressed into them is typed on from there.
-            None if wrote_placeholder
-                || (starts_new
-                    && self.automation_ui.has_draft()
-                    && !self.automation_ui.draft_dialog_open()) =>
-            {
-                iced::widget::operation::focus(crate::automation_ui::draft_editor_focus_id())
-                    .map(cosmic::Action::App)
-            }
-            None if was_draft_dialog
-                && self.automation_ui.has_draft()
-                && !self.automation_ui.draft_dialog_open() =>
+            None if !self.modal_is_open()
+                && (wrote_placeholder || (starts_new && self.automation_ui.has_draft())) =>
             {
                 iced::widget::operation::focus(crate::automation_ui::draft_editor_focus_id())
                     .map(cosmic::Action::App)
@@ -658,6 +664,17 @@ impl Cagents {
                     revision,
                 })
             }
+        };
+        if restores_draft_dialog_focus {
+            let focus = if self.modal_is_open() || !self.automation_ui.has_draft() {
+                self.focus_after_dialog()
+            } else {
+                iced::widget::operation::focus(crate::automation_ui::draft_editor_focus_id())
+                    .map(cosmic::Action::App)
+            };
+            Task::batch([focus, task])
+        } else {
+            task
         }
     }
 

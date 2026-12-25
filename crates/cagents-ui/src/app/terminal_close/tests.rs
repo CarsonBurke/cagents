@@ -3815,3 +3815,63 @@ fn unconfirmed_exited_terminal_brings_pane_back_names_processes_and_offers_leave
     assert!(app.terminal_close_state.intent.is_none());
     assert!(!app.terminal_close_state.attempts.contains(&session.id));
 }
+
+#[test]
+fn rejected_abandon_exited_clears_attempt_fence_for_subsequent_close() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let proof = HostSessionProof {
+        host_session_id: HostSessionId::new("host"),
+        boot_id: BootId::new("boot"),
+        host_incarnation: HostIncarnation::new("incarnation"),
+    };
+    let mut state = super::super::tests::terminal_card_state();
+    let card = state.id;
+    let session = match &mut state.kind {
+        CardKind::Terminal(session) => {
+            session.continuity = TerminalContinuity::Exited {
+                last_exit: crate::model::TerminalExit {
+                    code: Some(0),
+                    signal: None,
+                    occurred_at_unix_ms: 1,
+                },
+            };
+            session.clone()
+        }
+        _ => unreachable!(),
+    };
+    Arc::make_mut(&mut app.durable).cards.push(state);
+    drop(app.completed_terminal_closed(
+        card,
+        session.clone(),
+        false,
+        Ok(CompletedCloseOutcome::Unconfirmed {
+            proof: proof.clone(),
+            reason: "Terminal process cleanup remains unconfirmed".into(),
+            processes: Vec::new(),
+        }),
+    ));
+    drop(app.confirm_terminal_close());
+    let generation = app
+        .terminal_close_state
+        .intent
+        .as_ref()
+        .expect("abandon_exited close should be pending")
+        .generation;
+    assert!(app.terminal_close_state.attempts.contains(&session.id));
+
+    drop(app.terminal_close_finished(
+        card,
+        session.id,
+        proof,
+        generation,
+        CloseOutcome::Unreachable("Only a terminal whose root process has already exited".into()),
+    ));
+    assert!(
+        !app.terminal_close_state.attempts.contains(&session.id),
+        "rejected abandon_exited must clear the attempt fence immediately"
+    );
+    let intent = app.terminal_close_state.intent.as_ref().unwrap();
+    assert!(!intent.pending);
+    assert!(!intent.abandon_exited);
+    assert!(intent.detail.is_some());
+}

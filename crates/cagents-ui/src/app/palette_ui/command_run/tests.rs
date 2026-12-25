@@ -476,6 +476,54 @@ fn commands_that_failed_to_load_are_loaded_again_from_the_palette() {
     assert_eq!(highlighted(&app).as_deref(), Some("Tidy up"));
 }
 
+/// The next process of a window lists its saved commands only once they are
+/// read. The one that was highlighted is highlighted then, and another one only
+/// if it is gone.
+#[test]
+fn the_command_highlighted_before_waits_until_the_commands_are_read() {
+    use crate::command_ui::Catalog;
+
+    let highlighted = |app: &Cagents| {
+        app.selected_palette_index()
+            .and_then(|index| app.palette.results().nth(index))
+            .map(|entry| entry.label.clone())
+    };
+    let commands = || {
+        vec![
+            summary("Review", Accepts::Nothing, None),
+            summary("Tidy up", Accepts::Nothing, None),
+        ]
+    };
+    let read = |app: &mut Cagents, result| {
+        let _ = app.update_commands(crate::app::command_ui::Action::Read(Arc::new(result)));
+    };
+    let next = || {
+        let mut app = app_with(commands());
+        let _ = app.update_palette(super::super::Action::OpenCommands);
+        for _ in 0..app.palette.results().count() {
+            if highlighted(&app).as_deref() != Some("Tidy up") {
+                let _ = app.step_palette_selection(crate::interaction::ListStep::Next);
+            }
+        }
+        assert_eq!(highlighted(&app).as_deref(), Some("Tidy up"));
+        let kept = app.kept_palette().unwrap();
+        let mut next = app_with(Vec::new());
+        next.commands.catalog = Catalog::Reading;
+        let _ = next.reopen_palette(kept);
+        next
+    };
+
+    let mut app = next();
+    read(&mut app, Err("The background service stopped".to_owned()));
+    assert_eq!(highlighted(&app), None);
+    read(&mut app, Ok(commands()));
+    assert_eq!(highlighted(&app).as_deref(), Some("Tidy up"));
+
+    let mut app = next();
+    read(&mut app, Ok(commands()[..1].to_vec()));
+    assert!(highlighted(&app).is_some());
+}
+
 /// With no project to run in, the refusal leads to opening one.
 #[test]
 fn a_command_refused_for_want_of_a_project_offers_to_open_one() {

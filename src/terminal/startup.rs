@@ -28,6 +28,9 @@ const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const DAEMON_READY_POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// How long a listener that closes connections unanswered is looked at again.
 /// A killed daemon's descriptors close within moments of each other.
+#[cfg(not(test))]
+const DAEMON_LEAVING_TIMEOUT: Duration = crate::control::TAKEOVER;
+#[cfg(test)]
 const DAEMON_LEAVING_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long an explicit start waits for the previous daemon to finish
 /// stopping, as long as the CLI waits for a stop it asked for.
@@ -94,9 +97,13 @@ pub enum HostedTerminalStartError {
     #[error("Cagents couldn't connect to its background service. Try again in a moment. ({0})")]
     HostProtocol(#[source] crate::control::ControlError),
     #[error(
-        "Cagents and its background service are different versions. Close every Cagents window and open it again. If that doesn't help, restart the background service, which closes its chats and terminals. (the running daemon uses protocol {actual}; this program expects {PROTOCOL_VERSION})"
+        "This Cagents is another version than its background service, maybe because it is being updated. Try again in a moment. If that doesn't help, open the window again, or run the command in a new terminal. (the running daemon uses protocol {actual}; this program expects {PROTOCOL_VERSION})"
     )]
     HostIncompatible { actual: u16 },
+    /// A package manager put this version over the running one, and the switch
+    /// to it couldn't be finished. The text says why.
+    #[error("{0}")]
+    PackageUpgrade(String),
     #[error(
         "Cagents' background service stopped while it was starting. Try again. (the daemon exited before becoming ready at {path}: {status})"
     )]
@@ -151,7 +158,9 @@ pub struct ReadyDaemon {
     pub client: crate::control::ControlClient,
 }
 
-/// Returns the per-user daemon socket, starting the sibling `cagentsd` if necessary.
+/// Returns the per-user daemon socket, starting the installation's selected
+/// `cagentsd` if necessary, or outside an installation the one beside this
+/// program.
 ///
 /// Startup has a bounded base allowance, extended per session for upgrade
 /// restoration. The same allowance bounds authentication to a daemon started
@@ -352,7 +361,15 @@ fn ensure_daemon_ready_at(
     application: crate::notifications::Application,
     pause: Option<&NewerStorePause>,
 ) -> Result<crate::control::ControlClient, HostedTerminalStartError> {
-    match connect_remaining_daemon(socket) {
+    let reached = match connect_remaining_daemon(socket) {
+        Ok(None) | Err(HostedTerminalStartError::HostIncompatible { .. })
+            if finished_package_upgrade(socket)? =>
+        {
+            connect_remaining_daemon(socket)
+        }
+        reached => reached,
+    };
+    match reached {
         Ok(Some(client)) => return Ok(client),
         Ok(None) => {}
         Err(error) => {
@@ -374,19 +391,6 @@ fn ensure_daemon_ready_at(
     if application == crate::notifications::Application::Ceditor {
         validate_editor_daemon_installation(&current_exe)?;
     }
-    let daemon_binary = crate::companion::Product::Daemon
-        .beside(&current_exe)
-        .map_err(|_| HostedTerminalStartError::HostBinaryMissing(current_exe))?;
-    if !daemon_binary.is_file() {
-        return Err(HostedTerminalStartError::HostBinaryMissing(daemon_binary));
-    }
-    #[cfg(target_os = "macos")]
-    let timeout = crate::upgrade::handoff::startup_timeout_for(&daemon_binary)
-        .map_err(HostedTerminalStartError::HostStartup)?;
-    #[cfg(not(target_os = "macos"))]
-    let timeout = crate::upgrade::handoff::startup_timeout()
-        .map_err(HostedTerminalStartError::HostStartup)?;
-
     // User scopes execute the command locally and preserve explicitly
     // forwarded descriptors, including both update admission and inventory.
     // Recovery authority belongs to the verified daemon itself. A scope
@@ -394,14 +398,34 @@ fn ensure_daemon_ready_at(
     let recovery = crate::upgrade::recovery::has_inherited_receipt()
         .map_err(|error| HostedTerminalStartError::HostStartup(error.to_string()))?;
     let scoped = systemd_user_manager_available() && !recovery;
+    let daemons = if recovery || start_is_ordered()? {
+        vec![daemon_beside(&current_exe)?]
+    } else {
+        startable_daemons(&current_exe)?
+    };
+    #[cfg(target_os = "macos")]
+    let allowance = crate::upgrade::handoff::startup_timeout_for(&daemons[0]);
+    #[cfg(not(target_os = "macos"))]
+    let allowance = crate::upgrade::handoff::startup_timeout();
+    let allowance = allowance.map_err(HostedTerminalStartError::HostStartup)?;
+    if let Some(client) = outwait_lease_holder(socket, allowance)? {
+        return Ok(client);
+    }
     // A daemon started here would refuse to serve data that a daemon in
     // another runtime directory already serves, and exit with its reason on
     // a standard error nobody reads. Say why before starting it, and again if
     // it exits for that reason after all.
     refuse_state_served_elsewhere(socket)?;
     let launch = || {
-        start_and_verify_daemon_at(socket, timeout, &daemon_binary, scoped, |scoped| {
-            spawn_daemon(&daemon_binary, application, scoped)
+        start_first_that_runs(&daemons, |daemon| {
+            #[cfg(target_os = "macos")]
+            let timeout = crate::upgrade::handoff::startup_timeout_for(daemon);
+            #[cfg(not(target_os = "macos"))]
+            let timeout = crate::upgrade::handoff::startup_timeout();
+            let timeout = timeout.map_err(HostedTerminalStartError::HostStartup)?;
+            start_and_verify_daemon_at(socket, timeout, daemon, scoped, |scoped| {
+                spawn_daemon(daemon, application, scoped)
+            })
         })
         // However the start failed, as a daemon that exited or, under a service
         // manager, one that never became ready.
@@ -427,6 +451,151 @@ fn ensure_daemon_ready_at(
     match pause {
         Some(pause) => pause.launch(Instant::now(), launch),
         None => launch(),
+    }
+}
+
+/// Whether an installer or an updater runs this program to start the daemon
+/// beside it. That one need not be selected yet, and whoever ordered it judges
+/// how the start went.
+fn start_is_ordered() -> Result<bool, HostedTerminalStartError> {
+    let leased = crate::daemon::lease_handoff::has_inherited_lease()
+        .map_err(|error| HostedTerminalStartError::HostStartup(error.to_string()))?;
+    Ok(leased
+        || crate::instance::has_inherited_fence()
+        || std::env::var_os(crate::install_guard::INSTALL_CANDIDATE_DAEMON_ENV).is_some())
+}
+
+/// The daemons that may start here, best first: the installation's selected
+/// version, the one before it, and the one beside the program that asks, which
+/// can be older than both, such as a window from before an update. Outside an
+/// installation there is only the last.
+fn startable_daemons(current_exe: &Path) -> Result<Vec<PathBuf>, HostedTerminalStartError> {
+    let mut daemons = installed_daemons(current_exe).unwrap_or_else(|error| {
+        if !matches!(error, crate::install::Error::NotInstalled) {
+            tracing::warn!(target: "cagents::terminal::hosted",%error, "could not read which version starts; starting the one of this program");
+        }
+        Vec::new()
+    });
+    daemons.retain(|daemon| has_content(daemon));
+    match daemon_beside(current_exe) {
+        Ok(own) if !daemons.contains(&own) => daemons.push(own),
+        Err(error) if daemons.is_empty() => return Err(error),
+        _ => {}
+    }
+    Ok(daemons)
+}
+
+fn installed_daemons(current_exe: &Path) -> crate::install::Result<Vec<PathBuf>> {
+    let (installation, asking) = crate::install::Install::of(current_exe)?;
+    // The program that asks goes on to talk to the daemon it starts, so a
+    // version it shares no protocol with is no use to it. An old window that is
+    // still open after such an update keeps to its own version, as it does
+    // while the selected one waits for it to close. A version from before they
+    // said what they speak counts as one that shares none.
+    let shares_a_daemon = |version: &crate::install::Tree| {
+        version.name() == asking.name()
+            || version
+                .protocols()
+                .is_some_and(|theirs| crate::terminal_ipc::shares_a_protocol(&theirs))
+                && !crate::install_guard::waits_for_older_windows(version.root())
+    };
+    let selected = installation.current();
+    if selected
+        .as_ref()
+        .is_ok_and(|selected| !shares_a_daemon(selected))
+    {
+        return Ok(Vec::new());
+    }
+    let before = installation
+        .previous()
+        .unwrap_or_else(|error| {
+            tracing::warn!(target: "cagents::terminal::hosted",%error, "could not read which version was here before");
+            None
+        })
+        .filter(shares_a_daemon);
+    let daemon = |version: crate::install::Tree| version.program("cagentsd");
+    match (selected, before) {
+        (Ok(selected), before) => Ok(std::iter::once(selected)
+            .chain(before)
+            .map(daemon)
+            .collect()),
+        // Its folder is gone or can't be read.
+        (Err(_), Some(before)) => Ok(vec![daemon(before)]),
+        (Err(error), None) => Err(error),
+    }
+}
+
+/// Whether there is a program at `path`. A computer that lost power while it
+/// was written can leave an empty file.
+fn has_content(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|file| file.is_file() && file.len() > 0)
+}
+
+fn daemon_beside(current_exe: &Path) -> Result<PathBuf, HostedTerminalStartError> {
+    let daemon = crate::companion::Product::Daemon
+        .beside(current_exe)
+        .map_err(|_| HostedTerminalStartError::HostBinaryMissing(current_exe.to_owned()))?;
+    if !daemon.is_file() {
+        return Err(HostedTerminalStartError::HostBinaryMissing(daemon));
+    }
+    Ok(daemon)
+}
+
+/// Starts the first of `daemons`, and the next one only if that can't run here
+/// at all. Any other end is an answer, which another version doesn't change.
+fn start_first_that_runs<T>(
+    daemons: &[PathBuf],
+    mut start: impl FnMut(&Path) -> Result<T, HostedTerminalStartError>,
+) -> Result<T, HostedTerminalStartError> {
+    let (last, earlier) = daemons.split_last().expect("there is a daemon to start");
+    for daemon in earlier {
+        match start(daemon) {
+            Err(error) if could_not_run(&error) => {
+                tracing::warn!(target: "cagents::terminal::hosted",%error, daemon = %daemon.display(), "this version can't run here; starting the one before it");
+            }
+            started => return started,
+        }
+    }
+    start(last)
+}
+
+fn could_not_run(error: &HostedTerminalStartError) -> bool {
+    match error {
+        HostedTerminalStartError::HostExited { status, .. } => crate::install::cannot_run(*status),
+        // What a shell in between would answer with 126 or 127.
+        HostedTerminalStartError::LaunchHost { source, .. } => matches!(
+            source.raw_os_error(),
+            Some(libc::ENOENT | libc::EACCES | libc::ENOEXEC)
+        ),
+        _ => false,
+    }
+}
+
+/// Whether this version's daemon just took the place of the one at `socket`,
+/// which a package manager left running when it put this version over that
+/// one's.
+fn finished_package_upgrade(socket: &Path) -> Result<bool, HostedTerminalStartError> {
+    if !super::ipc::local_daemon_socket_path().is_ok_and(|own| own == socket) {
+        return Ok(false);
+    }
+    crate::update::finish_package_upgrade()
+        .map_err(|error| HostedTerminalStartError::PackageUpgrade(error.to_string()))
+}
+
+/// What `reach` returns once no update is in its way. One that replaces the
+/// daemon at once is over in a moment; one that takes longer than a takeover
+/// may is what the caller hears about.
+pub fn past_update<T>(
+    mut reach: impl FnMut() -> Result<T, HostedTerminalStartError>,
+) -> Result<T, HostedTerminalStartError> {
+    let deadline = Instant::now() + crate::control::takeover_time();
+    loop {
+        match reach() {
+            Err(HostedTerminalStartError::UpdateInProgress(_)) if Instant::now() < deadline => {
+                thread::sleep(DAEMON_READY_POLL_INTERVAL);
+            }
+            reached => return reached,
+        }
     }
 }
 
@@ -533,6 +702,31 @@ fn connect_remaining_daemon(
             result => return result,
         }
     }
+}
+
+/// The daemon that holds the lease without listening, once it answers: it is
+/// about to serve. `None` once the lease is free, as when that daemon was
+/// ending. One started while another holds the lease could only exit.
+fn outwait_lease_holder(
+    socket: &Path,
+    timeout: Duration,
+) -> Result<Option<crate::control::ControlClient>, HostedTerminalStartError> {
+    let deadline = Instant::now() + timeout;
+    let mut pauses = crate::control::Pauses::begin();
+    while another_daemon_holds_lease(socket)? {
+        if let Some(client) = connect_remaining_daemon(socket)? {
+            return Ok(Some(client));
+        }
+        refuse_update_launch(socket)?;
+        if Instant::now() >= deadline {
+            return Err(HostedTerminalStartError::HostReadyTimeout {
+                path: socket.to_owned(),
+                timeout,
+            });
+        }
+        pauses.pause(deadline);
+    }
+    Ok(None)
 }
 
 /// A bound listener may still be restoring. A full backlog and a slow hello

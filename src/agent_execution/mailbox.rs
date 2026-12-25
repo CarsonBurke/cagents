@@ -1666,6 +1666,14 @@ mod tests {
             assert!(looks_like_recorded(&given.text));
             let opened = open_recorded(&given.text, &given.lengths).unwrap();
             assert_eq!(opened[0].body, message.body.trim_end());
+            let before = opened;
+
+            // A power cut can have it given twice.
+            let note = note + crate::chat::GIVEN_AGAIN;
+            let given = seal.unseal_run(&stored).unwrap().given_late(&note);
+            assert!(given.text.contains(crate::chat::GIVEN_AGAIN));
+            let opened = open_recorded(&given.text, &given.lengths).unwrap();
+            assert_eq!(opened, before);
         }
     }
 

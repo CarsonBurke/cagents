@@ -45,6 +45,11 @@
 //! can happen in between: the request fences in HostState what must stay as it
 //! is, and checks the rest again before it goes on.
 //!
+//! When another daemon takes this one's place, [`ControlGate::close`] shuts the
+//! gate for good. Whoever comes to it afterwards stops there until the process
+//! ends, moments later, and a client's request that never got past it is known
+//! to have changed nothing (see [`super::parting`]).
+//!
 //! The gate sits first in the daemon's lock order: control gate, agent gate,
 //! registry, HostState. Its own mutex is held only to update the counts, never
 //! while acquiring anything else. A thread already holding a shared admission
@@ -59,6 +64,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use super::parting;
 use crate::terminal_ipc::{ProtocolError, ProtocolErrorCode};
 
 #[derive(Debug, Default)]
@@ -72,20 +78,24 @@ struct Counts {
     /// Once the current readers leave, reserve the empty gate for the
     /// accept loop to start ordinary cleanup.
     exit_waiting: bool,
+    /// Nobody is admitted any more.
+    closed: bool,
 }
 
 impl Counts {
     fn admits_exclusive(&self) -> bool {
-        !self.exclusive && self.shared == 0 && !self.exit_waiting
+        !self.closed && !self.exclusive && self.shared == 0 && !self.exit_waiting
     }
 
     fn admits_ordinary(&self) -> bool {
-        !self.exclusive && self.queued == 0 && !self.exit_waiting
+        !self.closed && !self.exclusive && self.queued == 0 && !self.exit_waiting
     }
 
     /// An empty gate with a request queued is that request's to take.
     fn admits_terminal_io(&self) -> bool {
-        !self.exclusive && !(self.shared == 0 && (self.queued > 0 || self.exit_waiting))
+        !self.closed
+            && !self.exclusive
+            && !(self.shared == 0 && (self.queued > 0 || self.exit_waiting))
     }
 
     fn waiters(&mut self, queued: bool) -> &mut usize {
@@ -160,19 +170,90 @@ impl ControlGate {
         self.counts.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn wait<'a>(&self, counts: MutexGuard<'a, Counts>) -> MutexGuard<'a, Counts> {
-        self.changed.wait(counts).unwrap_or_else(|p| p.into_inner())
+    /// The counts for someone who waits to be admitted. Doesn't return once
+    /// the gate has closed.
+    fn arrive(&self) -> MutexGuard<'_, Counts> {
+        Self::unless_closed(self.counts())
+    }
+
+    fn unless_closed(counts: MutexGuard<'_, Counts>) -> MutexGuard<'_, Counts> {
+        if counts.closed {
+            drop(counts);
+            parting::shut_out();
+        }
+        counts
+    }
+
+    fn wait<'a>(
+        &self,
+        counts: MutexGuard<'a, Counts>,
+        at_most: Option<Duration>,
+    ) -> MutexGuard<'a, Counts> {
+        Self::unless_closed(match at_most {
+            None => self.changed.wait(counts).unwrap_or_else(|p| p.into_inner()),
+            Some(at_most) => {
+                self.changed
+                    .wait_timeout(counts, at_most)
+                    .unwrap_or_else(|p| p.into_inner())
+                    .0
+            }
+        })
+    }
+
+    fn admit_shared(&self, mut counts: MutexGuard<'_, Counts>) -> Shared<'_> {
+        counts.shared += 1;
+        parting::admitted();
+        Shared(self)
+    }
+
+    fn admit_exclusive(&self, mut counts: MutexGuard<'_, Counts>) -> Exclusive<'_> {
+        counts.exclusive = true;
+        parting::admitted();
+        Exclusive(self)
+    }
+
+    /// Shuts the gate for good. Until `polite_until` that waits for a moment
+    /// when nobody is inside, then it holds back new ordinary requests, and at
+    /// `deadline` it leaves behind whoever is still there. If it is `called_off`
+    /// by then, the gate stays open, and this returns false.
+    pub(super) fn close(
+        &self,
+        polite_until: Instant,
+        deadline: Instant,
+        called_off: impl Fn() -> bool,
+    ) -> bool {
+        let alone = self
+            .exclusive_when_free_until(polite_until)
+            .or_else(|| self.exclusive_until(deadline));
+        // Whoever calls it off does so from inside or is about to come in.
+        if called_off() {
+            return false;
+        }
+        if alone.is_none() {
+            tracing::warn!("the control gate closes with requests still inside");
+        }
+        self.counts().closed = true;
+        // Nobody is let in by its release.
+        std::mem::forget(alone);
+        self.changed.notify_all();
+        true
+    }
+
+    /// Whether nobody is admitted any more, because this daemon ends for
+    /// another one.
+    pub(super) fn is_closed(&self) -> bool {
+        self.counts().closed
     }
 
     fn enter_shared(&self, admits: fn(&Counts) -> bool) -> Shared<'_> {
-        let mut counts = self.counts();
+        let mut counts = self.arrive();
         while !admits(&counts) {
-            counts = self.wait(counts);
+            counts = self.wait(counts, None);
         }
-        counts.shared += 1;
+        let shared = self.admit_shared(counts);
         #[cfg(test)]
         self.changed.notify_all();
-        Shared(self)
+        shared
     }
 
     /// Ordinary shared admission. Waits while an exclusive request holds the
@@ -184,15 +265,14 @@ impl ControlGate {
     /// Inspection and connection teardown can proceed without admission once
     /// ordinary exit reserves the gate.
     pub(super) fn shared_or_exit(&self) -> Option<Shared<'_>> {
-        let mut counts = self.counts();
+        let mut counts = self.arrive();
         while !counts.admits_ordinary() {
             if counts.exit_waiting {
                 return None;
             }
-            counts = self.wait(counts);
+            counts = self.wait(counts, None);
         }
-        counts.shared += 1;
-        Some(Shared(self))
+        Some(self.admit_shared(counts))
     }
 
     /// Ordinary shared admission for a wire request whose client stops
@@ -203,7 +283,7 @@ impl ControlGate {
         deadline: Instant,
         abandoned: impl Fn() -> bool,
     ) -> Result<Shared<'_>, WaitFailure> {
-        let mut counts = self.counts();
+        let mut counts = self.arrive();
         loop {
             if abandoned() {
                 return Err(WaitFailure::Abandoned);
@@ -213,16 +293,12 @@ impl ControlGate {
                 return Err(WaitFailure::Busy);
             }
             if counts.admits_ordinary() {
-                counts.shared += 1;
+                let shared = self.admit_shared(counts);
                 #[cfg(test)]
                 self.changed.notify_all();
-                return Ok(Shared(self));
+                return Ok(shared);
             }
-            counts = self
-                .changed
-                .wait_timeout(counts, remaining.min(PEER_CHECK_INTERVAL))
-                .unwrap_or_else(|p| p.into_inner())
-                .0;
+            counts = self.wait(counts, Some(remaining.min(PEER_CHECK_INTERVAL)));
         }
     }
 
@@ -234,22 +310,20 @@ impl ControlGate {
 
     /// Ordinary shared admission only if it would not wait.
     pub(super) fn try_shared(&self) -> Option<Shared<'_>> {
-        let mut counts = self.counts();
+        let counts = self.counts();
         if !counts.admits_ordinary() {
             return None;
         }
-        counts.shared += 1;
-        Some(Shared(self))
+        Some(self.admit_shared(counts))
     }
 
     /// Exclusive admission only if the gate is free now.
     pub(super) fn try_exclusive(&self) -> Option<Exclusive<'_>> {
-        let mut counts = self.counts();
+        let counts = self.counts();
         if !counts.admits_exclusive() {
             return None;
         }
-        counts.exclusive = true;
-        Some(Exclusive(self))
+        Some(self.admit_exclusive(counts))
     }
 
     /// Keep the accept loop responsive until the current holders leave,
@@ -261,6 +335,9 @@ impl ControlGate {
             return Some(self.exclusive());
         }
         let mut counts = self.counts();
+        if counts.closed {
+            return None;
+        }
         if counts.exclusive || counts.shared != 0 {
             if !counts.exit_waiting {
                 counts.exit_waiting = true;
@@ -340,7 +417,7 @@ impl ControlGate {
         queue: bool,
         abandoned: Option<&dyn Fn() -> bool>,
     ) -> Result<Exclusive<'_>, WaitFailure> {
-        let mut counts = self.counts();
+        let mut counts = self.arrive();
         *counts.waiters(queue) += 1;
         #[cfg(test)]
         self.changed.notify_all();
@@ -356,23 +433,16 @@ impl ControlGate {
             }
             if counts.admits_exclusive() && (queue || counts.queued == 0) {
                 *counts.waiters(queue) -= 1;
-                counts.exclusive = true;
-                return Ok(Exclusive(self));
+                return Ok(self.admit_exclusive(counts));
             }
-            counts = match remaining {
-                None => self.wait(counts),
-                Some(remaining) => {
-                    let remaining = if abandoned.is_some() {
-                        remaining.min(PEER_CHECK_INTERVAL)
-                    } else {
-                        remaining
-                    };
-                    self.changed
-                        .wait_timeout(counts, remaining)
-                        .unwrap_or_else(|p| p.into_inner())
-                        .0
+            let at_most = remaining.map(|remaining| {
+                if abandoned.is_some() {
+                    remaining.min(PEER_CHECK_INTERVAL)
+                } else {
+                    remaining
                 }
-            };
+            });
+            counts = self.wait(counts, at_most);
         };
         *counts.waiters(queue) -= 1;
         let released = queue && counts.queued == 0;

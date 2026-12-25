@@ -548,20 +548,9 @@ os.write(1, b'NEXT_INPUT_OBSERVED\n')
         );
         interrupt.modifiers.control = true;
         handle.key(interrupt).unwrap();
-        let boundary = worker.interrupt_input_with_carried(carried.as_ref());
-        if queued == Some(2) {
-            assert_eq!(handle.command_budget().used(), 1);
-            assert!(
-                carried
-                    .as_ref()
-                    .is_some_and(|command| is_cancelable_input_before(command, boundary))
-            );
-            // Match the run loop: retain the exact owner through interruption,
-            // then drop it at the same captured generation boundary.
-            carried = None;
-            assert!(carried.is_none());
-            assert_eq!(handle.command_budget().used(), 0);
-        }
+        worker.interrupt_input_with_carried(&mut carried);
+        assert!(carried.is_none());
+        assert_eq!(handle.command_budget().used(), 0);
         observe(&mut worker, b"SIGINT_OBSERVED");
         assert!(worker.pending_input.is_empty());
         assert!(!worker.pending_input.can_flush_kernel());
@@ -943,7 +932,7 @@ fn aggregate_credits_bound_interrupt_stash_while_producers_try_to_refill() {
     };
     handle.input(b"old generation".to_vec()).unwrap();
     handle.focus(true).unwrap();
-    assert!(worker.published.request_interrupt(None));
+    assert!(worker.published.request_interrupt(None, None));
     handle.input(b"new generation".to_vec()).unwrap();
     worker.interrupt_input();
     assert_eq!(
@@ -974,7 +963,7 @@ fn aggregate_credits_bound_interrupt_stash_while_producers_try_to_refill() {
     assert_eq!(handle.command_budget().used(), 2);
     handle.focus(false).unwrap();
     for _ in 0..64 {
-        assert!(worker.published.request_interrupt(None));
+        assert!(worker.published.request_interrupt(None, None));
         worker.interrupt_input();
         assert!(worker.retained_commands.len() <= 3);
         assert!(handle.command_budget().used() <= 3);
@@ -1026,7 +1015,7 @@ fn aggregate_command_credit_follows_actual_encoded_backlog_until_cancellation() 
         "bytes retain the consumed command's aggregate credit"
     );
     assert_eq!(handle.focus(true), Err(TerminalSendError::Full));
-    worker.published.request_interrupt(None);
+    worker.published.request_interrupt(None, None);
     worker.interrupt_input();
     assert_eq!(handle.command_budget().used(), 0);
     handle.focus(true).unwrap();
