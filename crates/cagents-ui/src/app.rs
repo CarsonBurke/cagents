@@ -71,6 +71,7 @@ use crate::editor_assistance::{
 use crate::file_manager;
 #[cfg(test)]
 use crate::file_manager::open_system_url_with_opener;
+mod asked_pages;
 mod browser_agents;
 #[cfg(target_os = "linux")]
 mod browser_backend;

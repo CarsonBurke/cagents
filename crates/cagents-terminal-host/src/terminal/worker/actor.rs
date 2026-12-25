@@ -310,6 +310,22 @@ impl Worker {
                 ) {
                     command.env("PATH", path);
                 }
+                if !execution
+                    .unset_environment
+                    .contains(crate::web_page::BROWSER)
+                {
+                    match crate::web_page::launch_change(|name| {
+                        command.get_env(name).map(|value| value.to_owned())
+                    }) {
+                        Some(crate::web_page::Change::Set(opener)) => {
+                            command.env(crate::web_page::BROWSER, opener);
+                        }
+                        Some(crate::web_page::Change::Remove) => {
+                            command.env_remove(crate::web_page::BROWSER);
+                        }
+                        None => {}
+                    }
+                }
                 let agy_home = crate::agent::antigravity::launch_home(&execution)?;
                 let agy_permissions = (crate::agent::Provider::from_program(&execution.program)
                     == Some(crate::agent::Provider::Antigravity))

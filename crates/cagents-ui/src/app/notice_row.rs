@@ -204,6 +204,8 @@ pub enum Action {
     ToggleDetails(Source),
     /// Go to the pane a notice is about.
     OpenPane(CardId),
+    /// Open the web page this notice shows the address of.
+    OpenPage(u64),
     /// Go to the page of Settings a notice speaks of.
     OpenSettings(SettingsCategory),
 }
@@ -312,19 +314,7 @@ impl Cagents {
                         .filter(|stop| stop.id == id)
                         .for_each(|stop| stop.put_away = true),
                 }
-                // The next one, if any, has its own control in the same
-                // place, for the pointer and the keyboard alike.
-                if self.standing_answers().is_empty()
-                    && let Some(card) = self.workspace.focused()
-                    && self.card_holds_keyboard(card)
-                {
-                    let target = self.card_keyboard_focus(card);
-                    return Task::batch([
-                        recorded,
-                        self.focus_unless_held_outside(target, None, None),
-                    ]);
-                }
-                return recorded;
+                return Task::batch([recorded, self.focus_after_answer()]);
             }
             Action::ToggleDetails(source) => return self.toggle_notice_details(source),
             Action::OpenPane(card) => {
@@ -333,6 +323,7 @@ impl Cagents {
                 }
                 return self.focus_attention_card(card);
             }
+            Action::OpenPage(id) => return self.open_asked_page(id),
             Action::OpenSettings(page) => {
                 if self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Notices) {
                     self.chrome_ui.close();
@@ -359,6 +350,20 @@ impl Cagents {
             }
         }
         Task::none()
+    }
+
+    /// Gives the focused pane the keyboard once the row has nothing left to
+    /// say. Until then the next answer has its own controls in the same place,
+    /// for the pointer and the keyboard alike.
+    pub(super) fn focus_after_answer(&self) -> Task<Message> {
+        if self.standing_answers().is_empty()
+            && let Some(card) = self.workspace.focused()
+            && self.card_holds_keyboard(card)
+        {
+            self.focus_unless_held_outside(self.card_keyboard_focus(card), None, None)
+        } else {
+            Task::none()
+        }
     }
 
     /// The notices that say no more than that they failed for `shown`'s
@@ -523,6 +528,7 @@ impl Cagents {
                     )
                 })
                 .collect(),
+            Some(NoticeKey::PageAsked(_)) => asked_pages::action(entry).into_iter().collect(),
             Some(NoticeKey::PaneMoved) => self.moved_pane_action().into_iter().collect(),
             Some(NoticeKey::WorktreeRestore(offer)) => self
                 .worktree_restore_action(*offer, chrome_ui::notice_restore_id(entry.id))

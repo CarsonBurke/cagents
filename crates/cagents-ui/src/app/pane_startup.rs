@@ -1608,22 +1608,29 @@ impl Cagents {
         url: Url,
         destination: LinkOpenDestination,
     ) -> Task<Message> {
+        self.pane_link_opened(source, url, destination)
+            .unwrap_or_else(Task::none)
+    }
+
+    /// [`Self::open_pane_link`], or `None` once it has said why the link
+    /// doesn't open.
+    pub(super) fn pane_link_opened(
+        &mut self,
+        source: Option<CardId>,
+        url: Url,
+        destination: LinkOpenDestination,
+    ) -> Option<Task<Message>> {
         if url.scheme() == "file" {
-            return self.open_document_link(self.placement_anchor(), url.as_str());
+            return Some(self.open_document_link(self.placement_anchor(), url.as_str()));
         }
         if destination == LinkOpenDestination::IntegratedBrowser
             && !self.browser_pane_admitted(None)
         {
-            return Task::none();
+            return None;
         }
-        let Some(login) = self.carry_login(source, &url) else {
-            return Task::none();
-        };
-        let Some(Carried { url, task, .. }) =
-            self.carry_device_port(url, crate::device::loopback::open)
-        else {
-            return Task::none();
-        };
+        let login = self.carry_login(source, &url)?;
+        let Carried { url, task, .. } =
+            self.carry_device_port(url, crate::device::loopback::open)?;
         let open = match destination {
             LinkOpenDestination::IntegratedBrowser => self.add_browser(url),
             LinkOpenDestination::SystemDefault => {
@@ -1631,7 +1638,7 @@ impl Cagents {
                 cosmic::task::future(async move { Message::ExternalLinkOpened(opened.await) })
             }
         };
-        Task::batch([login, task, open])
+        Some(Task::batch([login, task, open]))
     }
 
     /// Lets the sign-in at `url`, pressed in pane `source`, end where it

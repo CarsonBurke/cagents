@@ -300,7 +300,8 @@ impl Cagents {
                     | NoticeKey::PaneFailure(card)
                     | NoticeKey::PaneUnload(card)
                     | NoticeKey::TerminalStart(card)
-                    | NoticeKey::TerminalSave(card, _)),
+                    | NoticeKey::TerminalSave(card, _)
+                    | NoticeKey::PageAsked(card)),
                 ) if self
                     .card_state(*card)
                     .is_none_or(|state| !state.existence.is_open()) =>

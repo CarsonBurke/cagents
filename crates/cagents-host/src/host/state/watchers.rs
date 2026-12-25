@@ -424,6 +424,60 @@ impl SharedWatchers {
         }
     }
 
+    /// Tells `client` alone that its notifications changed.
+    pub(in crate::host) fn tell_notifications_changed(&self, client: ClientId) {
+        if let Some(delivery) = self.delivery(client) {
+            let _ = delivery.push(ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: None,
+                proof: (*self.proof).clone(),
+                message: ServerMessage::NotificationsChanged,
+            });
+        }
+    }
+
+    /// The window on another computer that shows `session`: the one it has
+    /// the focus in if several do. Only of `among`.
+    pub(in crate::host) fn window_elsewhere(
+        &self,
+        session: TerminalId,
+        among: &BTreeSet<ClientId>,
+    ) -> Option<ClientId> {
+        use crate::notifications::{Application, Side};
+        self.inner
+            .lock()
+            .notification_watchers
+            .iter()
+            .filter(|(client, presence)| {
+                among.contains(client)
+                    && presence.application == Application::Cagents
+                    && Side::of_window(&presence.window) == Side::Away
+                    && presence.sessions.contains(&session)
+            })
+            .max_by_key(|(client, presence)| {
+                (
+                    presence.focused == Some(session),
+                    presence.focused.is_some(),
+                    **client,
+                )
+            })
+            .map(|(client, _)| *client)
+    }
+
+    /// Whether one of this computer's own windows has the keyboard.
+    pub(in crate::host) fn own_window_focused(&self) -> bool {
+        use crate::notifications::{Application, Side};
+        self.inner
+            .lock()
+            .notification_watchers
+            .values()
+            .any(|presence| {
+                presence.application == Application::Cagents
+                    && Side::of_window(&presence.window) == Side::Here
+                    && (presence.focused.is_some() || presence.focused_target.is_some())
+            })
+    }
+
     pub(in crate::host) fn activate_notification_destination(
         &self,
         target: crate::notifications::Target,

@@ -1,6 +1,7 @@
 //! Named requests are decoded and authorized one operation at a time.
 
 use super::*;
+use crate::terminal_ipc::named::WebPage;
 use crate::terminal_ipc::named::{
     AccountCheck, AccountCheckReply, AccountChecked, AccountModels, AccountReport,
     AccountReportReply, AccountsHistory, AgentSchedule, AgentSettings, AgentStanding,
@@ -341,6 +342,12 @@ fn dispatch(
                 notifications.attended()
             });
             reply::<AttendedSide>(frame, proof, AttendedSideReply { side }, Vec::new())
+        }
+        Some(WebPage::CAPABILITY) => {
+            let WebPage(request) = payload::<WebPage>(frame)?;
+            ensure_open(host, None)?;
+            let answer = super::super::web_pages::answer(host, client_id, &request)?;
+            reply::<WebPage>(frame, proof, answer, Vec::new())
         }
         Some(ShowDeviceNotices::CAPABILITY) => {
             let request = payload::<ShowDeviceNotices>(frame)?;

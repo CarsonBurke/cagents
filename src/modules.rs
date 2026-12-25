@@ -164,6 +164,7 @@ pub mod unified_diff;
 pub mod update;
 pub mod upgrade;
 pub mod usage;
+pub mod web_page;
 use cagents_os::user_runtime;
 pub mod git_lock;
 pub mod work;

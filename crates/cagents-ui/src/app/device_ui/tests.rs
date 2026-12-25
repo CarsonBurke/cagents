@@ -6887,6 +6887,33 @@ fn a_localhost_link_in_a_device_window_opens_the_devices_port() {
     assert!(!refusal.contains("secret"), "{refusal}");
     assert!(opened_urls().is_empty());
 
+    // Nor does the same page when a program there opens it and the person
+    // agrees. The offer stays, to be taken once the port is free.
+    let session = match &app.card_state(terminal).unwrap().kind {
+        CardKind::Terminal(session) => session.id,
+        _ => unreachable!(),
+    };
+    app.settings.link_open_destination = LinkOpenDestination::SystemDefault;
+    drop(app.update(Message::NotificationUi(
+        super::super::notification_ui::Action::PagesAsked(vec![crate::web_page::Page {
+            session,
+            url: sign_in(there).into(),
+        }]),
+    )));
+    let asked = app
+        .notices
+        .recent()
+        .find(|entry| entry.notice.key == Some(NoticeKey::PageAsked(terminal)))
+        .expect("the window asks");
+    assert_eq!(
+        asked.notice.message,
+        "Open accounts.example.test? A program on links-test asked to."
+    );
+    let press_open = Message::NoticeRow(super::super::notice_row::Action::OpenPage(asked.id));
+    drop(app.update(press_open));
+    assert!(app.notices.has(NoticeKey::PageAsked(terminal)));
+    assert!(opened_urls().is_empty());
+
     // Free a moment ago, so most likely still.
     let free = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = free.local_addr().unwrap().port();

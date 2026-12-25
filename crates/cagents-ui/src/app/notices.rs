@@ -186,6 +186,9 @@ pub(super) enum NoticeKey {
     PrCheckout(CardId),
     /// Finding the chat to ask about the lines selected in this card.
     AskedLines(CardId),
+    /// The web page a program in this pane last opened, which waits for the
+    /// person. Its details are the address. The pane closing withdraws it.
+    PageAsked(CardId),
     /// Pinning a card of the Work board. Pinning again withdraws it.
     WorkPin,
     /// Queuing the work of the worktree at this path for stewarding.
@@ -213,7 +216,8 @@ impl NoticeKey {
             | Self::SharedWorktreeClose(card)
             | Self::CloseWaiting(card)
             | Self::PrCheckout(card)
-            | Self::AskedLines(card) => Some(*card),
+            | Self::AskedLines(card)
+            | Self::PageAsked(card) => Some(*card),
             _ => None,
         }
     }

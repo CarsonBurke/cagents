@@ -13,6 +13,8 @@ use crate::terminal_ipc::{
     write_frame,
 };
 
+use crate::web_page::{Page, Reply, Request};
+
 use super::{ControlClient, ControlError, Signer, message_name, reply_error, sign_here};
 
 /// Longer than the daemon spends asking the accounts' CLIs, so its answer
@@ -191,6 +193,47 @@ impl ControlClient {
                 Instant::now() + super::IO_TIMEOUT,
             )?
             .and_then(|reply| reply.side))
+    }
+
+    /// Offers a page a program in `authority`'s session opened to the window
+    /// that shows the session, and says whether that window has it; see
+    /// [`crate::web_page`]. It never has with a daemon that predates it.
+    pub fn offer_web_page(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        url: String,
+        deadline: Instant,
+    ) -> Result<bool, ControlError> {
+        let reply = self.web_page(&Request::Offer { authority, url }, deadline)?;
+        Ok(matches!(reply, Some(Reply::Held(true))))
+    }
+
+    /// Takes the pages that programs opened for the window this connection
+    /// watches notifications for, and those to come, of which
+    /// `NotificationsChanged` tells it. None from a daemon that predates it.
+    pub fn take_web_pages(&mut self) -> Result<Vec<Page>, ControlError> {
+        let reply = self.web_page(&Request::Take, Instant::now() + super::IO_TIMEOUT)?;
+        Ok(match reply {
+            Some(Reply::Pages(pages)) => pages,
+            Some(Reply::Held(_)) | None => Vec::new(),
+        })
+    }
+
+    fn web_page(
+        &mut self,
+        request: &Request,
+        deadline: Instant,
+    ) -> Result<Option<Reply>, ControlError> {
+        let unreadable = |_: String| ControlError::UnexpectedMessage {
+            expected: "web pages",
+            actual: "something this version cannot read",
+        };
+        self.request_named_until(
+            crate::terminal_ipc::named::WebPage(request.encode().map_err(unreadable)?),
+            deadline,
+        )?
+        .map(|reply| Reply::decode(&reply).map_err(unreadable))
+        .transpose()
     }
 
     /// Removes the name an agent gave a pane or channel, as the person; see

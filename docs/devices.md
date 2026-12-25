@@ -295,6 +295,20 @@ another 5 minutes. If a program on this computer uses that port already, the
 page doesn't open and a notice says so. This works only when the link itself
 names the port, in its `redirect_uri`.
 
+When a program in one of the device's terminals or chats opens a web page, the
+window that shows that pane asks you: the notice names the device and the
+address's real host, with letters from other alphabets in their `xn--` form, and
+the whole address below it in Notices. **Open page** opens it here, like a link
+in that pane; nothing opens by itself, and the program isn't told whether you
+did. Each pane asks about its newest page only. While you are using the device's
+own screen, or no window here shows the pane, the page opens there as usual.
+
+Programs learn of this through the `BROWSER` variable, which cagents sets in the
+terminals and chats it starts unless you set your own. `gh`, `cargo doc --open`
+and Python's `webbrowser` follow it, for example. `xdg-open` does only outside a
+desktop such as GNOME, KDE or Xfce, and macOS's `open` never does. On a device
+with a desktop, only what starts while a window here is connected gets it.
+
 ## Starting a chat on another device
 
 Once you have saved another device, the one named above a new chat's message is

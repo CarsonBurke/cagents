@@ -1228,6 +1228,20 @@ pub(super) fn start_publishing(
             {
                 spec.environment.insert("PATH".into(), path);
             }
+            if !spec.unset_environment.contains(crate::web_page::BROWSER) {
+                match crate::web_page::launch_change(|name| {
+                    spec.environment.get(name).map(std::ffi::OsString::from)
+                }) {
+                    Some(crate::web_page::Change::Set(opener)) => {
+                        spec.environment
+                            .insert(crate::web_page::BROWSER.into(), opener);
+                    }
+                    Some(crate::web_page::Change::Remove) => {
+                        spec.environment.remove(crate::web_page::BROWSER);
+                    }
+                    None => {}
+                }
+            }
             // Transient like the capability: a later start reads the setting
             // again, and removes the hook an earlier start registered when it
             // has been turned off since.

@@ -1071,6 +1071,7 @@ pub(crate) struct HostLock {
     device_stats: super::device_stats::Watch,
     rollouts: Arc<super::agent_execution::Rollouts>,
     phone_watch: Arc<super::notifications::phone_watch::PhoneWatch>,
+    web_pages: Arc<super::web_pages::WebPages>,
     mail_posted: Arc<super::model::MailPosted>,
     tally_updates: Arc<tokio::sync::Notify>,
     control_gate: Arc<super::control_gate::ControlGate>,
@@ -1115,6 +1116,7 @@ impl HostLock {
         let device_stats = state.device_stats.clone();
         let rollouts = Arc::clone(&state.rollouts);
         let phone_watch = Arc::clone(&state.phone_watch);
+        let web_pages = Arc::clone(&state.web_pages);
         let mail_posted = Arc::clone(&state.mail_posted);
         let tally_updates = Arc::clone(&state.tally_updates);
         let control_gate = Arc::clone(&state.control_gate);
@@ -1156,6 +1158,7 @@ impl HostLock {
             device_stats,
             rollouts,
             phone_watch,
+            web_pages,
             mail_posted,
             tally_updates,
             control_gate,
@@ -1288,6 +1291,10 @@ impl HostLock {
         &self,
     ) -> &Arc<super::notifications::phone_watch::PhoneWatch> {
         &self.phone_watch
+    }
+
+    pub(in crate::host) fn web_pages(&self) -> &super::web_pages::WebPages {
+        &self.web_pages
     }
 
     pub(in crate::host) fn mail_posted(&self) -> &Arc<super::model::MailPosted> {
@@ -2058,6 +2065,8 @@ pub(crate) struct HostState {
     /// Which paired phones the mobile bridges' connections watch for; push
     /// wake reads it on its own thread.
     pub(super) phone_watch: Arc<super::notifications::phone_watch::PhoneWatch>,
+    /// The pages that wait for a window on another computer.
+    web_pages: Arc<super::web_pages::WebPages>,
     /// Leaf-locked terminal subscriptions, viewports, visibility, and active
     /// worker presentation handles shared with [`HostLock`].
     pub(super) presentation: presentation::SharedPresentation,
@@ -2374,6 +2383,7 @@ impl HostState {
             reopening_model_watchers: BTreeMap::new(),
             watchers_state,
             phone_watch: Arc::default(),
+            web_pages: Arc::default(),
             presentation,
             lifecycle,
             shutdown_signal: tokio::sync::watch::Sender::new(()),
@@ -2486,6 +2496,7 @@ impl HostState {
     pub(crate) fn forget_client_delivery(&mut self, client_id: ClientId) {
         self.terminal_list_cursors.remove(&client_id);
         self.phone_watch.forget(client_id);
+        self.web_pages.forget(client_id);
         self.chat_resolutions.remove(&client_id);
         self.exited_queue_transfers.remove(client_id);
         self.chat_inventory_transfers.remove(client_id);
@@ -3009,6 +3020,7 @@ impl HostState {
     pub(crate) fn unregister_client(&mut self, client_id: ClientId) -> Vec<TerminalHandle> {
         self.terminal_list_cursors.remove(&client_id);
         self.phone_watch.forget(client_id);
+        self.web_pages.forget(client_id);
         self.services
             .sandbox_approvals()
             .disconnect_client(client_id);

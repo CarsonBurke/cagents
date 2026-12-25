@@ -25,6 +25,8 @@ pub enum Action {
     Attended(Option<Side>),
     /// Someone pressed something in a window that was left in front.
     Used,
+    /// Programs on this window's device opened web pages.
+    PagesAsked(Vec<crate::web_page::Page>),
     /// What stopped chats left unfinished changed.
     Unfinished(crate::chat::unfinished::Reply),
     /// What waits for usage changed.
@@ -521,6 +523,32 @@ fn same_live_terminal(current: &TerminalSession, fresh: &TerminalSession) -> boo
         && current.continuity.live_proof() == fresh.continuity.live_proof()
 }
 
+/// Takes the web pages that programs in this window's sessions opened, and has
+/// the daemon tell it of the next. Only where the window works with another
+/// computer: pages opened here have this computer's own screen.
+fn observe_pages(
+    client: &mut ControlClient,
+    sender: &async_channel::Sender<Action>,
+) -> Result<(), String> {
+    if crate::device::selected().is_none() {
+        return Ok(());
+    }
+    let pages = match client.take_web_pages() {
+        Ok(pages) => pages,
+        Err(error @ crate::control::ControlError::Remote { .. }) => {
+            tracing::debug!(%error, "the background service did not hand over web pages");
+            return Ok(());
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    if pages.is_empty() {
+        return Ok(());
+    }
+    sender
+        .send_blocking(Action::PagesAsked(pages))
+        .map_err(|error| error.to_string())
+}
+
 /// Tells the window whose windows are in use. Asked after a snapshot is read
 /// and told before it, so it is never older than the notices.
 fn observe_attended(
@@ -557,6 +585,7 @@ fn observe(
         .send_blocking(Action::HostBound(proof))
         .map_err(|error| error.to_string())?;
     *bound = true;
+    observe_pages(&mut client, sender)?;
     observe_attended(&mut client, sender)?;
     sender
         .send_blocking(Action::Snapshot(snapshot))
@@ -580,6 +609,8 @@ fn observe(
             .map_err(|error| error.to_string())?
         {
             Update::Changed => {
+                // First, since the program that opened one waits for it.
+                observe_pages(&mut client, sender)?;
                 let snapshot = client
                     .read_notifications()
                     .map_err(|error| error.to_string())?;
@@ -1476,6 +1507,12 @@ impl Cagents {
             Action::DeviceNoticesAppear(place) => {
                 if let Some(desktop) = &mut self.notification_ui.device_desktop {
                     desktop.place = Some(place);
+                }
+                Task::none()
+            }
+            Action::PagesAsked(pages) => {
+                if let Some(device) = crate::device::selected() {
+                    self.pages_asked(&device.name, pages);
                 }
                 Task::none()
             }

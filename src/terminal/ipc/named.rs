@@ -1705,6 +1705,20 @@ impl Operation for AttendedSide {
     type Reply = AttendedSideReply;
 }
 
+/// A web page a program in a session opens, on its way to the window that
+/// shows the session: a [`crate::web_page::Request`] as JSON, answered by its
+/// `Reply` as JSON.
+///
+/// Any session may offer a page of its own. Only the person's windows may
+/// take pages: an agent's connection is refused.
+#[derive(Serialize, Deserialize)]
+pub struct WebPage(pub String);
+
+impl Operation for WebPage {
+    const CAPABILITY: Capability = Capability::WebPage;
+    type Reply = String;
+}
+
 /// A valid legacy envelope starts with a positive postcard protocol number.
 /// Zero is reserved for this separate, capability-gated envelope.
 const MARKER: u8 = 0;
@@ -5893,6 +5907,26 @@ mod tests {
                 r#"{"Names":{"paths":["src/plan.rs"],"hidden":3,"coverage":{"stopped":{"Entries":50000},"skipped_folders":false}}}"#,
             ],
             |text| file_search::Reply::decode(text)?.encode(),
+        );
+    }
+
+    #[cfg(any(feature = "ui", feature = "host"))]
+    #[test]
+    fn web_page_frames_match_the_recording() {
+        use crate::web_page;
+
+        json_exchanges_match_their_recording(
+            WebPage,
+            &[
+                r#"{"Offer":{"authority":"token","url":"https://example.test/login?code=1"}}"#,
+                r#""Take""#,
+            ],
+            |text| web_page::Request::decode(text)?.encode(),
+            &[
+                r#"{"Held":true}"#,
+                r#"{"Pages":[{"session":"00000000-0000-0000-0000-000000000007","url":"https://example.test/login?code=1"}]}"#,
+            ],
+            |text| web_page::Reply::decode(text)?.encode(),
         );
     }
 

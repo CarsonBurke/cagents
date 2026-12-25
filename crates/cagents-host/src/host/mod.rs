@@ -65,6 +65,7 @@ mod update_recovery;
 #[path = "../../../../tests/support/user_fixture.rs"]
 mod user_fixture;
 mod wake;
+mod web_pages;
 mod work;
 mod workspace;
 mod worktree_creation;
@@ -1292,6 +1293,9 @@ fn initialize_serving_host(
             %error,
             "sessions will name this version's CLI directory, which a later update does not follow"
         );
+    }
+    if let Err(error) = crate::agent_execution::bundled::publish_page_opener(&paths.directory) {
+        tracing::warn!(%error, "sessions will open web pages on this computer only");
     }
     #[cfg(target_os = "macos")]
     {

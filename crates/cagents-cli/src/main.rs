@@ -11,6 +11,10 @@ cagents::refuse_filtered_test_run!();
 fn main() -> std::process::ExitCode {
     #[cfg(target_os = "linux")]
     restore_terminal_runtime();
+    // A program in a session opens a web page with this, by its own name.
+    if let Some(opened) = cagents::web_page::entry() {
+        return opened;
+    }
     // A provider's hook waits on this; it neither starts nor routes anything.
     if cagents::agent_execution::terminal_hook::entry() {
         return std::process::ExitCode::SUCCESS;

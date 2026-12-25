@@ -631,20 +631,54 @@ pub fn publish_serving_cli(runtime: &Path) -> io::Result<()> {
 }
 
 fn publish_serving_cli_at(runtime: &Path, paired: Option<&Path>) -> io::Result<()> {
-    let entry = runtime.join(SERVING_CLI);
-    let Some(paired) = paired else {
+    publish_link(runtime, SERVING_CLI, paired)
+}
+
+/// Names the paired CLI [`OPENER`](crate::web_page::OPENER) in the runtime
+/// directory, for a session's `BROWSER`. It goes through [`SERVING_CLI`], so
+/// a session carried across an update opens pages with the daemon that serves
+/// it. Without a paired CLI it is removed.
+pub fn publish_page_opener(runtime: &Path) -> io::Result<()> {
+    let serving = Path::new(SERVING_CLI).join("cagents");
+    let published = runtime.join(&serving).is_file();
+    publish_link(
+        runtime,
+        crate::web_page::OPENER,
+        published.then_some(serving.as_path()),
+    )
+}
+
+/// The path of the published page opener, while it runs the paired CLI.
+pub fn page_opener() -> Option<String> {
+    let runtime = crate::daemon::RuntimePaths::discover().ok()?.directory;
+    page_opener_in(&runtime, &paired_directory()?)
+}
+
+fn page_opener_in(runtime: &Path, paired: &Path) -> Option<String> {
+    let opener = runtime.join(crate::web_page::OPENER);
+    let paired = fs::canonicalize(paired.join("cagents")).ok()?;
+    (fs::canonicalize(&opener).ok()? == paired)
+        .then(|| opener.into_os_string().into_string().ok())
+        .flatten()
+}
+
+/// Makes `name` in the runtime directory a link to `target`, or removes the
+/// link without one.
+fn publish_link(runtime: &Path, name: &str, target: Option<&Path>) -> io::Result<()> {
+    let entry = runtime.join(name);
+    let Some(target) = target else {
         return match fs::symlink_metadata(&entry) {
             Ok(metadata) if metadata.file_type().is_symlink() => fs::remove_file(&entry),
             _ => Ok(()),
         };
     };
-    let staged = runtime.join(format!(".{SERVING_CLI}.{}", std::process::id()));
+    let staged = runtime.join(format!(".{name}.{}", std::process::id()));
     match fs::remove_file(&staged) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    std::os::unix::fs::symlink(paired, &staged)?;
+    std::os::unix::fs::symlink(target, &staged)?;
     // Renaming replaces an earlier daemon's link, or a stray file, in one
     // step; a directory in its place is refused.
     fs::rename(&staged, &entry).inspect_err(|_| {
@@ -764,6 +798,48 @@ mod tests {
         publish_serving_cli_at(&runtime, None).unwrap();
         assert!(entry.is_dir());
         assert_eq!(fs::read_dir(&runtime).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn the_page_opener_runs_the_cli_that_serves_the_runtime_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = directory.path().join("runtime");
+        let older = directory.path().join("versions/older/bin");
+        let newer = directory.path().join("versions/newer/bin");
+        fs::create_dir_all(&runtime).unwrap();
+        for version in [&older, &newer] {
+            fs::create_dir_all(version).unwrap();
+            fs::write(version.join("cagents"), "").unwrap();
+        }
+        let opener = runtime.join(crate::web_page::OPENER);
+
+        // Nothing to run yet.
+        publish_page_opener(&runtime).unwrap();
+        assert!(fs::symlink_metadata(&opener).is_err());
+        assert_eq!(page_opener_in(&runtime, &older), None);
+
+        publish_serving_cli_at(&runtime, Some(&older)).unwrap();
+        publish_page_opener(&runtime).unwrap();
+        assert_eq!(
+            page_opener_in(&runtime, &older).as_deref(),
+            opener.to_str(),
+            "one path, without arguments"
+        );
+        // A daemon that did not publish it does not hand it out.
+        assert_eq!(page_opener_in(&runtime, &newer), None);
+
+        // The next daemon's CLI answers a session that was launched before.
+        publish_serving_cli_at(&runtime, Some(&newer)).unwrap();
+        publish_page_opener(&runtime).unwrap();
+        assert_eq!(
+            fs::canonicalize(&opener).unwrap(),
+            fs::canonicalize(newer.join("cagents")).unwrap()
+        );
+        assert_eq!(fs::read_dir(&runtime).unwrap().count(), 2);
+
+        publish_serving_cli_at(&runtime, None).unwrap();
+        publish_page_opener(&runtime).unwrap();
+        assert_eq!(fs::read_dir(&runtime).unwrap().count(), 0);
     }
 
     #[cfg(feature = "ui")]
