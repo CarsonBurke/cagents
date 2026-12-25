@@ -114,7 +114,8 @@ const TURN_TO_MOVE: Duration = Duration::from_secs(30);
 const TRIES: u8 = 3;
 /// How long the request to go on waits for a window to send what the person
 /// lined up, once nothing else keeps it. One that can't send it, as one whose
-/// person has to act first, doesn't keep the work stopped for good.
+/// person has to act first, doesn't keep the work stopped for good, nor does
+/// one that closed and may not come back.
 const FOLLOW_UP_FIRST: Duration = Duration::from_secs(5 * 60);
 
 /// What the person is told where they chose an account for a conversation.
@@ -895,15 +896,13 @@ impl Continuations {
     }
 
     /// Whether the conversation of `wait`, in `chat`, can go on now. Otherwise
-    /// when to look again: at that time, or at the next edge. `limit` is the
-    /// one its account is known to be at.
+    /// when to look again: at that time, or at the next edge.
     fn ready(
         &self,
         host: &SharedHost,
         wait: &LimitWait,
         chat: TerminalId,
         handle: &runtime::Handle,
-        limit: Option<&UsageLimit>,
         now: u64,
     ) -> Result<(), Option<u64>> {
         #[cfg(test)]
@@ -921,14 +920,27 @@ impl Continuations {
         {
             return Err(Some(after(now, RETRY)));
         }
+        Ok(())
+    }
+
+    /// As [`Self::gives_way`], for a conversation whose account is known to be
+    /// at `limit`.
+    fn window_first(
+        &self,
+        host: &SharedHost,
+        lineage: Lineage,
+        chat: TerminalId,
+        limit: Option<&UsageLimit>,
+        now: u64,
+    ) -> Option<u64> {
         // A window keeps what it holds until the account has usage again, so
         // while the account has none there is nothing to let go first.
         let window_waits =
             limit.is_some_and(|limit| chat::failure::account_wide_limit(&limit.summary));
-        if !window_waits && let Some(until) = self.gives_way(host, wait.lineage, chat, now) {
-            return Err(Some(until));
+        if window_waits {
+            return None;
         }
-        Ok(())
+        self.gives_way(host, lineage, chat, now)
     }
 
     /// Has a conversation go on, on a thread of its own, or finds out what it
@@ -1864,6 +1876,8 @@ impl<'a> Attempt<'a> {
                 ..Outcome::after(After::Over)
             };
         }
+        // A window can have gone away with what it held since the look above.
+        followups.carry_over(chat, successor);
         let why = match picked {
             Some(Cause::SignIn) => chat::CONTINUE_SIGNED_OUT,
             _ if self.wait.waits_for_usage() => chat::CONTINUE_ON_ACCOUNT,
@@ -2890,6 +2904,7 @@ pub(in crate::host) fn closed_for_good(host: &SharedHost, chat: TerminalId) {
     unfinished::closed(host, chat);
     unfinished::interrupted(host, chat, Who::Person);
     mailbox::interrupted(host, chat);
+    host.held_followups().closed(chat);
 }
 
 /// The person closes `chat`. Returns where to close it, if it is on its way to
@@ -3159,7 +3174,7 @@ pub(in crate::host) fn wrote(host: &SharedHost, chat: TerminalId) -> bool {
 /// the conversation, that comes instead of its turn.
 pub(in crate::host) fn lined_up(host: &SharedHost, chat: TerminalId, newly: bool) {
     // A window that shows where the conversation moved to says again what it
-    // held before.
+    // held before. One that was away can have something new.
     if newly && host.held_followups().expects(chat) {
         return;
     }

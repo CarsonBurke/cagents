@@ -440,7 +440,7 @@ impl Continuations {
             .and_then(|(chat, ..)| limits.get(chat))
             .cloned();
         if let Some((chat, _, Availability::Running, handle)) = &live
-            && let Err(at) = self.ready(host, &wait, *chat, handle, limit.as_ref(), now)
+            && let Err(at) = self.ready(host, &wait, *chat, handle, now)
         {
             return Ok(Look::At(at));
         }
@@ -454,8 +454,16 @@ impl Continuations {
             && !network::may_connect()
         {
             // It is asked once, which would be lost without a network, as
-            // where its usage came back while the computer slept.
+            // where its usage came back while the computer slept. Its window
+            // could send nothing either, so it has as long again after that.
+            self.stops_giving_way(wait.lineage);
             return Ok(Look::At(Some(after(now, RECHECK))));
+        }
+        // Only from here on does the time run out that the window has.
+        if let Some((chat, _, Availability::Running, _)) = &live
+            && let Some(until) = self.window_first(host, wait.lineage, *chat, limit.as_ref(), now)
+        {
+            return Ok(Look::At(Some(until)));
         }
         let not_before = self.state().not_before(wait.lineage);
         Ok(Look::Begin(Box::new(Begin {
@@ -514,6 +522,8 @@ impl Continuations {
         let look = after(now, RECHECK);
         if let Some(followed) = self.state().waits.get_mut(&wait.lineage) {
             followed.look = Some(look);
+            // Its window has as long again once usage is back.
+            followed.gave_way = None;
         }
         Ok(Err(look.min(again)))
     }
@@ -779,7 +789,7 @@ fn person_first(host: &SharedHost, chat: TerminalId, since: u64, now: u64) -> Op
     let until = after(since, FOLLOW_UP_FIRST);
     let at = match host.held_followups().lined_up(chat) {
         LinedUp::No => return None,
-        LinedUp::Held => until,
+        LinedUp::Held | LinedUp::Away => until,
         LinedUp::Coming(left) => after(now, left).min(until),
     };
     (now < until).then_some(at)
@@ -828,8 +838,8 @@ impl Continuations {
         Some(after(since, FOLLOW_UP_FIRST + SETTLING)).filter(|until| now < *until)
     }
 
-    /// The conversation of `lineage` no longer goes on by itself, so nothing
-    /// waits for what the person lined up any more.
+    /// The conversation of `lineage` no longer goes on by itself, or can't yet,
+    /// so nothing waits for what the person lined up.
     fn stops_giving_way(&self, lineage: Lineage) {
         if let Some(followed) = self.state().waits.get_mut(&lineage) {
             followed.gave_way = None;
@@ -968,6 +978,7 @@ impl Attempt<'_> {
             if let Some(moving) = &mut self.continuations.state().moving {
                 moving.successor = Some(session.id);
             }
+            self.host.held_followups().carry_over(from, session.id);
         }
         self.hold_mail(session.id);
         self.chat = session.id;

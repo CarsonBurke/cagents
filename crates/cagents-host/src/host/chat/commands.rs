@@ -290,6 +290,7 @@ pub(super) fn begin_chat_command(
             begin().map(|work| move |accepted| work.finish(accepted))
         }) {
             chat::runtime::Delivery::Unanswered(unanswered) if aside => {
+                host.held_followups().sent(chat_id, client);
                 unfinished::wrote(host, chat_id, unfinished::Who::Person, stops);
                 return Ok(Begun::Unanswered(Unanswered(unanswered)));
             }
@@ -321,6 +322,7 @@ pub(super) fn begin_chat_command(
         )
     })?;
     if writes {
+        host.held_followups().sent(chat_id, client);
         unfinished::wrote(host, chat_id, unfinished::Who::Person, stops);
     }
     if let Some(mode) = set_mode {
