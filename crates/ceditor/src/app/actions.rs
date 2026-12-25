@@ -400,6 +400,8 @@ impl Editor {
         {
             if focus && !self.modal_open() {
                 self.activate(owner);
+            } else if !self.restoring_session {
+                self.tell_open_behind(owner);
             }
             return self.resume_pending_files();
         }

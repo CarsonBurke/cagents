@@ -5871,6 +5871,25 @@ fn a_later_launch_brings_forward_what_is_open_and_adds_what_is_not() {
     assert_eq!(app.tabs.len(), 6);
     assert_eq!(app.active, Some(b));
 
+    // What such a launch names may be open already, with no new tab to show.
+    for (root, file, told) in [
+        (
+            "/workspace",
+            Some("a.rs"),
+            "a.rs is already open in another tab.",
+        ),
+        ("/other", None, "other is already open in another tab."),
+    ] {
+        app.notice = None;
+        drop(app.update(Message::LaunchOpened(
+            stale,
+            vec![(None, vec![(None, opened(root, file))])],
+        )));
+        assert_eq!(app.tabs.len(), 6);
+        assert_eq!(app.active, Some(b));
+        assert_eq!(app.notice.as_deref(), Some(told));
+    }
+
     // A launch is what the reader asked for now: the notices list it
     // would open behind closes.
     app.notices_open = true;
@@ -10342,6 +10361,32 @@ fn a_file_dialogs_late_answer_opens_behind_a_choice_in_quick_open() {
         run_tasks(&mut app, opened);
         assert_eq!(app.tabs.len(), 2, "{query:?} {pick:?}");
         assert_eq!(app.active, Some(id), "{query:?} {pick:?}");
+    }
+}
+
+#[test]
+fn a_file_dialogs_late_answer_says_that_the_file_is_open_already() {
+    let (_directory, root) = plain_folder();
+    let mut app = editor();
+    let shown = open_real_folder(&mut app, &root, Some("a.txt"));
+    let other = open_real_folder(&mut app, &root.join("sub"), Some("b.txt"));
+
+    for (front, told) in [
+        (other, Some("a.txt is already open in another tab.")),
+        (shown, None),
+    ] {
+        app.notice = None;
+        drop(app.update(Message::Choose(false)));
+        let answer = Message::Chosen(app.selection_epoch, Ok(Some(root.join("a.txt"))));
+        // The reader goes elsewhere before the dialog answers.
+        for id in [shown, other, front] {
+            drop(app.update(Message::Select(id)));
+        }
+        let opened = app.update(answer);
+        run_tasks(&mut app, opened);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.active, Some(front));
+        assert_eq!(app.notice.as_deref(), told);
     }
 }
 
