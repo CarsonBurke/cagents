@@ -138,16 +138,17 @@ pub fn resolve_input(
 }
 
 /// Sets up the worktree `operation` created, unless a device says that
-/// another window has.
+/// another window has. One left [`Unanswered::Unreached`] is open: the device
+/// may have copied its files, but nobody has heard which commands to run.
 pub fn prepare_created_setup(
     operation: OperationId,
     primary: PathBuf,
     worktree: PathBuf,
     plan: SetupPlan,
-) -> Result<SetupPreparation, String> {
+) -> Result<SetupPreparation, Unanswered> {
     let cancel = CancellationToken::new();
     if !crate::device::is_remote() {
-        return prepare_setup(&primary, &worktree, &plan, &cancel);
+        return prepare_setup(&primary, &worktree, &plan, &cancel).map_err(Unanswered::Refused);
     }
     match ask(
         &Request::PrepareSetup {
@@ -159,7 +160,7 @@ pub fn prepare_created_setup(
         &cancel,
     )? {
         Reply::SetupPrepared(prepared) => Ok(*prepared),
-        reply => unexpected(reply).map_err(String::from),
+        reply => unexpected(reply),
     }
 }
 
