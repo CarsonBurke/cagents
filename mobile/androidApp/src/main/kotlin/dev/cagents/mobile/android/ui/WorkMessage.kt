@@ -89,7 +89,7 @@ internal fun MessageBar(agents: List<Session>, enabled: Boolean, onAnswer: (Sess
             Box(Modifier.heightIn(min = 48.dp).padding(horizontal = 18.dp, vertical = 8.dp), Alignment.CenterStart) {
                 Text(
                     when {
-                        only != null -> if (only.waiting) "Answer ${sessionName(only).text}" else "Message ${sessionName(only).text}"
+                        only != null -> if (only.waiting) "Answer the agent" else "Message the agent"
                         agents.isEmpty() -> "Start a chat about this"
                         else -> "Message one of ${agents.size} agents"
                     },
