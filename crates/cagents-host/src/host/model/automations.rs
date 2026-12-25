@@ -721,6 +721,32 @@ impl Registry {
         Ok(matches)
     }
 
+    /// The conversation a finished run's agent still holds, when `reader` is
+    /// its saved transcript. The agent keeps the proof of the daemon that ran
+    /// it, so a start from the reader has to name this one to take it over.
+    pub(in crate::host) fn finished_run_source(
+        &self,
+        reader: &crate::chat::Session,
+    ) -> Result<Option<crate::chat::Session>, String> {
+        use crate::agent_execution::{HostedSession, Origin};
+
+        let tx = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
+        let Some(agent) = super::execution::agent_for_session_in(&tx, reader.id)? else {
+            return Ok(None);
+        };
+        let ended = matches!(agent.origin, Origin::Automation { .. })
+            && super::execution::process_ended(&tx, agent.id)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(match agent.session {
+            Some(HostedSession::Chat(bound))
+                if ended && reader.is_saved_history_projection_of(&bound) =>
+            {
+                Some(bound)
+            }
+            _ => None,
+        })
+    }
+
     /// A History or notification Open gives the user ownership of the
     /// presentation. An Open races with a firing atomically: either the pane
     /// was already made explicit, or Open republishes it after it was hidden.

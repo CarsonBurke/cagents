@@ -474,16 +474,17 @@ pub fn archived_console_matches(
 /// Whether `reader` is the saved transcript of a finished run of `agent`. It
 /// carries the proof of the daemon that opened it, while its agent keeps the
 /// proof of the one that ran it, so the two differ from then on. A reader
-/// starts nothing.
+/// starts nothing. Only an automation's run is read this way, but once a
+/// person opened or answered one, the daemon calls its agent theirs, so the
+/// origin can't tell.
 pub fn reads_finished_run(
     agent: &crate::agent_execution::Agent,
     reader: &crate::chat::Session,
 ) -> bool {
-    use crate::agent_execution::{HostedSession, Origin};
-    matches!(agent.origin, Origin::Automation { .. })
-        && matches!(&agent.session, Some(HostedSession::Chat(original))
-            if original.native_continuity.retains_provider()
-                && reader.is_saved_history_projection_of(original))
+    use crate::agent_execution::HostedSession;
+    matches!(&agent.session, Some(HostedSession::Chat(original))
+        if original.native_continuity.retains_provider()
+            && reader.is_saved_history_projection_of(original))
 }
 
 pub(crate) fn managed_pane_matches(agent: &crate::agent_execution::Agent, pane: &Pane) -> bool {
@@ -2315,6 +2316,11 @@ mod managed_display_tests {
         };
         assert!(shows(&agent, &reader));
 
+        // The daemon calls the agent of a run somebody opened theirs.
+        let run = std::mem::replace(&mut agent.origin, Origin::User);
+        assert!(shows(&agent, &reader));
+        agent.origin = run;
+
         let mut live = reader.clone();
         live.native_continuity = retained;
         assert!(
@@ -2324,11 +2330,6 @@ mod managed_display_tests {
         let mut other = reader.clone();
         other.launch.recipe.working_directory = "/different".into();
         assert!(!shows(&agent, &other));
-        agent.origin = Origin::User;
-        assert!(
-            !shows(&agent, &reader),
-            "only a run's pane is read this way"
-        );
     }
 
     #[test]

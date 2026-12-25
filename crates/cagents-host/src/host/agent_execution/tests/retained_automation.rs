@@ -847,6 +847,63 @@ fn a_finished_run_stays_finished_when_a_window_opens_after_a_restart() {
         drop(lease);
     }
     assert_eq!(starts(), ran, "nothing started the finished run's provider");
+
+    // Somebody opens the run and answers it: their start from its reader takes
+    // over the conversation its agent still holds from the first daemon.
+    let (host, _lease) = restart("answered");
+    let reader = upgrade_resolution::resolve(&host, window, &shown).unwrap();
+    let store = registry(&host).unwrap();
+    let held = || store.lock().unwrap().finished_run_source(&reader).unwrap();
+    assert_eq!(held().map(|held| held.id), Some(source.id));
+    let mut elsewhere = reader.clone();
+    elsewhere.launch.recipe.working_directory = "/elsewhere".into();
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .finished_run_source(&elsewhere)
+            .unwrap(),
+        None,
+        "only the run's own transcript names it"
+    );
+    store
+        .lock()
+        .unwrap()
+        .open_automation_pane(accepted.agent.id, &HostedSession::Chat(source.clone()))
+        .unwrap();
+    assert!(ended(&host), "opening it starts nothing");
+    crate::host::chat::process(
+        &host,
+        window,
+        ClientRequest::ChatStart {
+            session: reader.clone(),
+            source: None,
+            terminate_source: false,
+            execution_environment: Default::default(),
+        },
+    )
+    .unwrap_or_else(|error| panic!("the finished run was not resumed: {error:?}"));
+    assert_eq!(starts(), ran + 1);
+    assert!(!ended(&host));
+    let HostedSession::Chat(resumed) = store
+        .lock()
+        .unwrap()
+        .agent(accepted.agent.id)
+        .unwrap()
+        .session
+        .unwrap()
+    else {
+        panic!("expected the resumed conversation");
+    };
+    assert_eq!(resumed.id, source.id);
+    assert_eq!(resumed.launch.session_id, source.launch.session_id);
+    assert_eq!(resumed.proof.as_ref(), Some(host.proof()));
+    assert_eq!(
+        held(),
+        None,
+        "a run that goes on is no longer a finished one"
+    );
+    crate::host::finish_chat_shutdown(&host).unwrap();
 }
 
 /// #4327, end to end: a retained Claude conversation whose provider stopped

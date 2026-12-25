@@ -1503,6 +1503,18 @@ pub(super) fn start_publishing(
                     (**terminal).clone(),
                 ));
             }
+            // Adoption compares it with what the agent holds by then, so a
+            // run that went on meanwhile still refuses this start.
+            if source.is_none()
+                && let Ok(registry) = super::super::agent_execution::registry(host)
+                && let Some(finished) = registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .finished_run_source(&requested_source)
+                    .map_err(retryable_unavailable)?
+            {
+                aliases.push(crate::agent_execution::HostedSession::Chat(finished));
+            }
             session = retained_actor::publish_authenticated_source_for_start(
                 host,
                 &handle,
