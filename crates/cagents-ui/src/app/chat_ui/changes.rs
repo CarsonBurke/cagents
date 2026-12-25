@@ -1254,17 +1254,94 @@ impl Runtime {
     }
 }
 
+/// An edit card whose comparison was opened, and where its chat was being read.
+pub(in crate::app) struct OpenedEdit {
+    /// The card's control in its chat's pane.
+    control: String,
+    /// `None` where the transcript hasn't been drawn.
+    place: Option<scroll::Reading>,
+}
+
+impl Runtime {
+    /// Where the reader is, for [`Cagents::return_to_edit`] to bring them back
+    /// to once the agent has gone on.
+    fn reading_place(&self) -> Option<scroll::Reading> {
+        let context = self.selected_subagent.as_deref();
+        let mut place = self.scroll_memory.reading(context)?;
+        if context.is_none() {
+            let item = place.rows().find_map(|(row, at)| {
+                let id = find_navigation::canonical(row);
+                let (index, _) = self.loaded_place(id)?;
+                Some(scroll::ReadItem {
+                    id: id.to_owned(),
+                    index,
+                    at,
+                    known: None,
+                })
+            });
+            place.item = item;
+        }
+        Some(place)
+    }
+}
+
 impl Cagents {
+    /// Brings the reader of the chat `card` back to where they opened `edit`,
+    /// and hands its card the keyboard from the pane's own control, which
+    /// keeps it where the card is no longer drawn.
+    pub(in crate::app) fn return_to_edit(
+        &mut self,
+        card: CardId,
+        edit: OpenedEdit,
+    ) -> Task<Message> {
+        let given = self.card_keyboard_focus(card);
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
+            return Task::none();
+        };
+        let target = runtime.target;
+        let mut away = None;
+        if let Some(place) = edit
+            .place
+            .filter(|place| place.subagent() == runtime.selected_subagent.as_deref())
+        {
+            runtime.find_navigation.cancel();
+            away = place
+                .item
+                .as_ref()
+                .filter(|item| runtime.loaded_place(&item.id).is_none())
+                .map(|item| (item.index, item.at));
+            runtime.scroll_memory.go_back(place);
+            // They read on from there while a turn goes on below them.
+            if away.is_none()
+                && runtime.selected_subagent.is_none()
+                && !runtime.window_held
+                && !runtime.snapshot.has_later
+                && !runtime.disconnected
+            {
+                runtime.defer_history_hold();
+            }
+        }
+        let seek = away.map_or_else(Task::none, |(index, at)| {
+            self.seek_history(target, index, Some(at))
+        });
+        let focus = workspace_widget::handoff_focus(given, card_control_id(card, &edit.control))
+            .chain(crate::interaction::reveal_focused())
+            .map(cosmic::Action::App);
+        Task::batch([seek, focus])
+    }
+
     /// Opens an edited file from a chat edit card directly in an editor/diff
     /// pane beside the chat, rather than the cramped inline "Files changed"
     /// overlay. Prefers the native working-tree or branch diff view when the
     /// file belongs to a listed worktree with changes, and otherwise opens the
-    /// file in an editor pane jumping to the first edited line.
+    /// file in an editor pane jumping to the first edited line. A diff goes
+    /// back to `control`, the card.
     pub(super) fn open_edit_in_editor_pane(
         &mut self,
         target: Target,
         key: FileChangeKey,
         item: String,
+        control: String,
     ) -> Task<Message> {
         if !matches!(self.cards.get(&target.card), Some(CardRuntime::Chat(runtime)) if runtime.target == target)
             || self.workspace_inputs_blocked()
@@ -1272,11 +1349,15 @@ impl Cagents {
         {
             return Task::none();
         }
-        let (full_path, line) = {
+        let (full_path, line, edit) = {
             let Some(runtime) = self.chat_runtime_mut(target) else {
                 return Task::none();
             };
             runtime.close_footer_menus();
+            let edit = OpenedEdit {
+                control,
+                place: runtime.reading_place(),
+            };
             let resolved = runtime
                 .changes
                 .list
@@ -1291,12 +1372,13 @@ impl Cagents {
                 edits::normalize_lexical_path(runtime.working_directory(), &key.path)
             });
             let line = runtime.edit_first_line(&item, &key.path);
-            (path, line)
+            (path, line, edit)
         };
         if self.refuse_in_deleting_worktree(&full_path) {
             return Task::none();
         }
         if let Some(task) = self.try_open_worktree_diff(target.card, &full_path, line) {
+            self.note_edit_opener(target.card, edit);
             return task;
         }
         self.chat_open_changed_file_at(target, full_path, line)
@@ -2867,6 +2949,50 @@ mod tests {
             "multi-file edit clicks should reuse the editor pane beside the chat"
         );
         assert_eq!(app.workspace.focused(), Some(editor));
+    }
+
+    /// Going back to an edit card goes back to what was read around it, also
+    /// once the agent has written so much that the window has moved past it.
+    #[test]
+    fn going_back_to_an_edit_card_goes_back_to_what_was_read_there() {
+        use super::super::tests::{
+            chat_runtime, chat_runtime_mut, history_app_for, presentation_text, publish,
+        };
+        for moved in [0_u64, 100] {
+            let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+            let window = |from: u64| {
+                move |snapshot: &mut Snapshot| {
+                    snapshot.has_earlier = true;
+                    snapshot.history.before = 200 + from;
+                    snapshot.items = (from..from + 128)
+                        .map(|index| presentation_text(&format!("step-{index}"), "Edited"))
+                        .collect();
+                }
+            };
+            publish(&mut app, target, &handle, window(0));
+            let runtime = chat_runtime_mut(&mut app, card);
+            runtime
+                .scroll_memory
+                .save_window(None, &["step-30", "step-31"]);
+            let edit = OpenedEdit {
+                control: "edit-card.t1.step-30.0".into(),
+                place: runtime.reading_place(),
+            };
+            // The agent goes on, and the reader who follows it goes along.
+            publish(&mut app, target, &handle, window(moved));
+            chat_runtime(&app, card)
+                .scroll_memory
+                .save_window(None, &["step-120"]);
+
+            drop(app.return_to_edit(card, edit));
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.scroll_memory.returning(), Some((230, 0.0)));
+            assert_eq!(
+                runtime.commands.repeats(&Command::Seek { index: 230 }),
+                moved > 0,
+                "only a place no longer loaded is asked for"
+            );
+        }
     }
 
     #[test]

@@ -11638,6 +11638,92 @@ mod repository_clone_navigation {
         assert!(app.return_to_review_row().is_none(), "opened from a chat");
     }
 
+    /// A comparison opened from an edit card goes back to its chat by Escape,
+    /// also after stepping to the next file, by going back and by closing it,
+    /// and only closing it takes its pane away.
+    #[tokio::test]
+    async fn a_comparison_opened_from_an_edit_card_goes_back_to_its_chat() {
+        use crate::agent::Provider;
+        use crate::app::chat_ui::tests::{chat_runtime_mut, live_chat_in};
+        use crate::chat::{FileChangeKey, FileChangeSource};
+        use crate::repository_widget::Travel;
+
+        let fixture = Fixture::new().await;
+        // Before the pane lists what has changed, which going back reads.
+        for name in ["current.txt", "other.txt"] {
+            std::fs::write(fixture.root.join(name), "changed\n").unwrap();
+        }
+        let (mut app, card) = fixture.app(false, false).await;
+        let chat = live_chat_in(&mut app, Provider::Claude, &fixture.root, Some("edits"));
+        let target = chat_runtime_mut(&mut app, chat).target;
+        let key = bind_sidebar(&mut app, &fixture, card);
+        let snapshot = RepositoryService::system("git")
+            .snapshot_with_options(
+                &fixture.root,
+                crate::repository::SnapshotOptions::default(),
+                &CancellationToken::default(),
+            )
+            .unwrap();
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(key, &snapshot));
+        let open = |app: &mut Cagents| {
+            drop(app.update(Message::FocusCard(chat)));
+            app.update(Message::ChatUi(chat_ui::Action::OpenEdit(
+                target,
+                FileChangeKey {
+                    source: FileChangeSource::Conversation,
+                    path: "current.txt".into(),
+                },
+                "e1".into(),
+                "edit-card.t1.e1.0".into(),
+            )))
+        };
+        let escape = || KeyPress::named(keyboard::key::Named::Escape).message(false);
+        let basis = DiffBasis::IndexToWorktree;
+
+        let task = open(&mut app);
+        settle(&mut app, task).await;
+        let diff = app.workspace.focused().unwrap();
+        assert_ne!(diff, chat);
+        assert_shows(&app, diff, "current.txt", &basis);
+        drop(app.update(escape()));
+        assert_eq!(app.workspace.focused(), Some(chat));
+        assert!(app.input_focus.reviewed.is_none(), "it returns once");
+        assert_shows(&app, diff, "current.txt", &basis);
+
+        let task = open(&mut app);
+        settle(&mut app, task).await;
+        assert_eq!(app.workspace.focused(), Some(diff));
+        let task = app.step_review_file(diff, true);
+        settle(&mut app, task).await;
+        assert_shows(&app, diff, "other.txt", &basis);
+        drop(app.update(escape()));
+        assert_eq!(app.workspace.focused(), Some(chat), "stepped to");
+
+        // Back goes to the comparison stepped from, and from there to the
+        // chat, though the pane showed another file earlier.
+        let task = open(&mut app);
+        settle(&mut app, task).await;
+        let task = app.step_review_file(diff, true);
+        settle(&mut app, task).await;
+        assert!(app.can_travel(Travel::Back));
+        let task = app.travel(Travel::Back);
+        settle(&mut app, task).await;
+        assert_eq!(app.workspace.focused(), Some(diff));
+        assert_shows(&app, diff, "current.txt", &basis);
+        assert!(app.can_travel(Travel::Back));
+        drop(app.travel(Travel::Back));
+        assert_eq!(app.workspace.focused(), Some(chat));
+        assert_shows(&app, diff, "current.txt", &basis);
+
+        let task = open(&mut app);
+        settle(&mut app, task).await;
+        drop(app.update(Message::CloseCard(diff)));
+        drop(app.update(Message::CommitClose(diff)));
+        assert!(!app.card_state(diff).unwrap().existence.is_open());
+        assert_eq!(app.workspace.focused(), Some(chat));
+        assert!(app.input_focus.reviewed.is_none(), "its card was gone to");
+    }
+
     /// Lines of a comparison opened from a chat's Changes panel go to whoever
     /// worked there, and with no one known back to that chat, also after
     /// stepping to the next file. Opened from a change the chat reported, they

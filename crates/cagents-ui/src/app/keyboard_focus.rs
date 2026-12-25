@@ -28,7 +28,8 @@ pub(super) struct State {
     /// last clicked or typed in before it; see [`Cagents::placement_anchor`].
     pub(super) hover_focus: Option<HoverFocus>,
     /// The comparison last opened from the source control panel with the
-    /// keyboard; see [`Cagents::return_to_review_row`].
+    /// keyboard, or from an edit card in a chat; see
+    /// [`Cagents::return_to_review_row`].
     pub(super) reviewed: Option<Reviewed>,
     /// The agent panes last in front, the latest first: the status bar goes
     /// on naming the account of the last one while a file or a page is; see
@@ -64,13 +65,15 @@ struct HandOvers {
     tasks: VecDeque<iced::task::Handle>,
 }
 
-/// A file's comparison and the pane whose inspector it was opened from. It
-/// says nothing about the pane once that shows something else.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A file's comparison and the pane whose inspector or transcript it was
+/// opened from. It says nothing about the pane once that shows something else.
 pub(super) struct Reviewed {
     pub(super) card: CardId,
     pub(super) path: RepoPath,
     pub(super) opener: CardId,
+    /// The edit card in the chat `opener` it was opened from, and that card's
+    /// file, which stepping to other files leaves behind.
+    pub(super) edit: Option<(RepoPath, chat_ui::OpenedEdit)>,
 }
 
 impl State {

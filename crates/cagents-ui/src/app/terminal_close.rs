@@ -1654,6 +1654,8 @@ impl Cagents {
         let closed_descriptor = self.card_state(id).cloned();
         // Read before the close prunes the chat from its channels.
         let home = replacing.then(|| self.slots_home(id)).flatten();
+        // Read while the pane still shows what was opened there.
+        let edit_opener = self.edit_opener(id);
         let update = match self.workspace.commit_close(id) {
             Ok(update) => {
                 self.terminal_close_state.hidden.remove(&id);
@@ -1787,7 +1789,14 @@ impl Cagents {
             self.complete_closed_projects()
         };
         let focus = handed_to.map_or_else(Task::none, |target| {
-            self.focus_pane_keyboard_after_close(target)
+            let focus = self.focus_pane_keyboard_after_close(target);
+            // A comparison opened from an edit card closes back to the card.
+            match edit_opener {
+                Some(chat) if self.workspace.focused() == Some(chat) => {
+                    focus.chain(self.show_opened_edit(chat))
+                }
+                _ => focus,
+            }
         });
         Some(
             Task::batch([
