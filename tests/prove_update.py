@@ -355,7 +355,9 @@ class Modes(unittest.TestCase):
         )
         self.assertEqual(proof.Proof.verify_modes(run, 1), 1)
         self.assertEqual(failures, [("prompt_stuck", "chat-2, idle during the switch and changed to plan: "
-                                     "its next prompt wasn't done after 64.0 s")])
+                                     "its next prompt wasn't done after 64.0 s"),
+                                    ("mode_unchecked", "chat-3, at work during the switch: "
+                                     "its next prompt wasn't accepted")])
 
 
 class Strikes(unittest.TestCase):
