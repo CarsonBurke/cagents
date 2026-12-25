@@ -444,6 +444,41 @@ mod tests {
         }
     }
 
+    /// The controls that lie in a plan's text.
+    #[derive(Default)]
+    struct PlanLinks {
+        text: Option<iced::Rectangle>,
+        links: Vec<widget::Id>,
+    }
+
+    impl Operation for PlanLinks {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            _state: &mut dyn operation::Focusable,
+        ) {
+            if let Some(id) = id
+                && self.text.is_some_and(|text| text.contains(bounds.center()))
+            {
+                self.links.push(id.clone());
+            }
+        }
+        fn custom(
+            &mut self,
+            _id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            state: &mut dyn std::any::Any,
+        ) {
+            if state.is::<crate::text_selection::Selectable>() {
+                self.text = Some(bounds);
+            }
+        }
+    }
+
     const WINDOW: iced::Size = iced::Size::new(720.0, 800.0);
 
     fn shift_tab() -> keyboard::Event {
@@ -643,6 +678,20 @@ mod tests {
             above.text.iter().rev().map(start).collect()
         }
 
+        /// The links Tab stops at in a plan, in reading order.
+        fn plan_links(&self) -> Vec<widget::Id> {
+            let mut renderer = crate::app::tests::headless_renderer();
+            let mut ui = UserInterface::build(
+                self.app.card_view(self.card, true, false),
+                WINDOW,
+                Cache::new(),
+                &mut renderer,
+            );
+            let mut links = PlanLinks::default();
+            ui.operate(&renderer, &mut links);
+            links.links
+        }
+
         fn types(&mut self, text: &str) {
             let paste = text_editor::Edit::Paste(Arc::new(text.into()));
             self.does(Action::Composer(
@@ -803,6 +852,44 @@ mod tests {
         question.fields.clear();
         chat.asks(&[question]);
         assert!(chat.runtime().waiting_for_keys().is_none());
+    }
+
+    /// The links of a plan open from the keyboard before it is approved:
+    /// neither key that opens one answers it or sends the draft, and Escape
+    /// refuses from there as from the card's other controls.
+    #[test]
+    fn a_link_in_a_plan_opens_by_key_and_answers_nothing() {
+        let mut plan = approval("plan");
+        plan.kind = chat::RequestKind::Plan;
+        plan.description =
+            "Follow [the notes](https://notes.example), then [the board](https://board.example)."
+                .into();
+        plan.fields.clear();
+        let mut chat = Chat::asked(&[plan]);
+        chat.runtime_mut().request_cards.read_to_end_for_test();
+        chat.types("A draft");
+        let links = chat.plan_links();
+        assert_eq!(links.len(), 2);
+        for (link, url) in links
+            .iter()
+            .zip(["https://notes.example", "https://board.example"])
+        {
+            let pressed = chat.presses_on(link.clone(), enter(false));
+            assert!(
+                matches!(
+                    pressed.as_slice(),
+                    [Action::OpenSharedUrl(target, opened)]
+                        if *target == chat.target && &**opened == url
+                ),
+                "{:?}",
+                names(&pressed)
+            );
+            assert!(chat.presses_on(link.clone(), enter(true)).is_empty());
+            let pressed = chat.presses_on(link.clone(), escape(false));
+            assert_eq!(names(&pressed), ["RefuseRequest"]);
+        }
+        assert_eq!(chat.written(), "A draft");
+        assert!(chat.runtime().commands.is_idle());
     }
 
     /// A card that took another's place under its ID has answers of its own:
