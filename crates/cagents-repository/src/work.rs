@@ -264,7 +264,6 @@ pub enum Keep {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(remote = "Self")]
 pub struct RemovalPlan {
     pub project: PathBuf,
     pub project_name: String,
@@ -273,48 +272,6 @@ pub struct RemovalPlan {
     pub inspection: crate::worktree_content::Inspection,
     /// The merged pull request whose head counted as landed.
     pub merged_pull_request: Option<u64>,
-    /// Why the daemon would refuse to remove this worktree right now (running
-    /// chats, terminals, agents, automations, external processes, or active
-    /// account operations), computed by the same rule removal uses.
-    #[serde(
-        default,
-        skip_serializing_if = "crate::peer_encoding::before_removal_plan_blockers"
-    )]
-    pub blocker: Option<String>,
-}
-
-impl Serialize for RemovalPlan {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if serializer.is_human_readable() {
-            use serde::ser::SerializeStruct as _;
-            let omit_blocker = self.blocker.is_none()
-                || crate::peer_encoding::before_removal_plan_blockers(&self.blocker);
-            let len = if omit_blocker { 5 } else { 6 };
-            let mut state = serializer.serialize_struct("RemovalPlan", len)?;
-            state.serialize_field("project", &self.project)?;
-            state.serialize_field("project_name", &self.project_name)?;
-            state.serialize_field("item", &self.item)?;
-            state.serialize_field("inspection", &self.inspection)?;
-            state.serialize_field("merged_pull_request", &self.merged_pull_request)?;
-            if !omit_blocker {
-                state.serialize_field("blocker", &self.blocker)?;
-            }
-            state.end()
-        } else {
-            Self::serialize(self, serializer)
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for RemovalPlan {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        if !deserializer.is_human_readable()
-            && crate::peer_encoding::decoding_before(crate::peer_encoding::REMOVAL_PLAN_BLOCKERS)
-        {
-            return Self::deserialize(crate::peer_encoding::WithoutTrailing::new(deserializer, 1));
-        }
-        Self::deserialize(deserializer)
-    }
 }
 
 /// Asks for the removal plan of the card named by `item`, and whether its
@@ -1431,57 +1388,4 @@ pub fn ticket_from_branch(branch: &str) -> Option<String> {
         && number.chars().all(|c| c.is_ascii_digit())
         && !number.starts_with('0');
     (team_valid && number_valid).then(|| format!("{}-{number}", team.to_ascii_uppercase()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::worktree_content::{Inspection, Verdict};
-
-    fn sample_plan(blocker: Option<String>) -> RemovalPlan {
-        RemovalPlan {
-            project: "/repo/.git".into(),
-            project_name: "repo".into(),
-            item: "feat/metrics".into(),
-            inspection: Inspection {
-                path: "/repo/.worktrees/feat-metrics".into(),
-                branch: Some("feat/metrics".into()),
-                head: Some("1".repeat(40)),
-                verdict: Verdict::CommitsKept,
-                landed_in: None,
-                staged: 0,
-                modified: 0,
-                untracked: 0,
-                untracked_bytes: 0,
-                filtered: Vec::new(),
-                nested: Vec::new(),
-                ignored: Vec::new(),
-                ignored_total: 0,
-                token: Some("tok-1".into()),
-            },
-            merged_pull_request: None,
-            blocker,
-        }
-    }
-
-    #[test]
-    fn removal_plan_json_is_wire_compatible_with_older_daemons_and_clis() {
-        let unblocked = sample_plan(None);
-        let unblocked_json = serde_json::to_value(&unblocked).unwrap();
-        assert!(
-            unblocked_json.get("blocker").is_none(),
-            "unblocked RemovalPlan must omit `blocker` in JSON so older consumers see identical payloads: {unblocked_json}"
-        );
-        // An older daemon payload (lacking `blocker`) deserializes cleanly.
-        let decoded_from_older: RemovalPlan = serde_json::from_value(unblocked_json).unwrap();
-        assert_eq!(decoded_from_older, unblocked);
-
-        let message = "A chat is running in this worktree (7584e428, metrics). \
-             Close it with `cagents agent close 99998888`, then try again.";
-        let blocked = sample_plan(Some(message.into()));
-        let blocked_json = serde_json::to_value(&blocked).unwrap();
-        assert_eq!(blocked_json["blocker"], message);
-        let decoded_blocked: RemovalPlan = serde_json::from_value(blocked_json).unwrap();
-        assert_eq!(decoded_blocked, blocked);
-    }
 }
