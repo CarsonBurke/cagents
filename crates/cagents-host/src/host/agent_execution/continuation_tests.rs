@@ -2991,8 +2991,9 @@ fn a_move_never_admitted_reopens_nothing() {
             .unwrap();
         eventually("the original ending", || closing.is_completed());
     })));
+    let kept = Kept::of(&snapshot);
     let outcome = attempt
-        .recover(&source, &original, replacement, &Kept::of(&snapshot))
+        .recover(&source, &original, replacement, &kept, &kept)
         .expect_err("the person came first");
     REACHED.set(None);
     assert!(
@@ -3233,6 +3234,66 @@ fn settings_changed_while_an_account_is_chosen_come_along() {
         chat.prompts().len() == 2
     });
     assert_eq!(mode(&chat.handle(successor)).as_deref(), Some("plan"));
+}
+
+/// Nobody chooses a mode that only comes along, so it goes no further than a
+/// project allows that was turned off meanwhile.
+#[test]
+fn a_mode_comes_along_as_far_as_a_project_that_is_off_allows() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_mode_comes_along_as_far_as_a_project_that_is_off_allows",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::new();
+    chat.choose_mode(chat.chat.id, "acceptEdits");
+    chat.turn_off_project_in_plan_mode();
+    chat.run_out();
+    let successor = chat.assert_moved();
+    eventually("the conversation being asked to go on", || {
+        chat.prompts().len() == 2
+    });
+    let mode = chat.handle(successor).permission_mode();
+    assert_eq!(mode.as_deref(), Some("plan"));
+    let modes = chat.modes_given();
+    let again = modes.iter().skip(1).any(|mode| mode == "acceptEdits");
+    assert!(!again, "{modes:?}");
+}
+
+/// That is so where the person moves the conversation themselves, too.
+#[test]
+fn a_mode_the_person_takes_along_stays_within_a_project_that_is_off() {
+    if isolated("host::agent_execution::continuation::tests::a_mode_the_person_takes_along_stays_within_a_project_that_is_off").is_some() {
+        return;
+    }
+    let chat = Limited::new();
+    chat.choose_mode(chat.chat.id, "acceptEdits");
+    chat.turn_off_project_in_plan_mode();
+    chat.hold(true);
+    chat.run_out();
+    let successor = chat.switch().unwrap();
+    let mode = chat.handle(successor).permission_mode();
+    assert_eq!(mode.as_deref(), Some("plan"));
+    let modes = chat.modes_given();
+    let again = modes.iter().skip(1).any(|mode| mode == "acceptEdits");
+    assert!(!again, "{modes:?}");
+}
+
+/// One they chose for when the conversation goes on is their word for it.
+#[test]
+fn a_mode_chosen_for_later_is_taken_along_in_a_project_that_is_off() {
+    if isolated("host::agent_execution::continuation::tests::a_mode_chosen_for_later_is_taken_along_in_a_project_that_is_off").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_for_either(false);
+    chat.turn_off_project_in_plan_mode();
+    chat.choose_mode(chat.chat.id, "acceptEdits");
+    assert!(chat.wait().unwrap().mode_chosen);
+    let successor = chat.switch().unwrap();
+    let mode = chat.handle(successor).permission_mode();
+    assert_eq!(mode.as_deref(), Some("acceptEdits"));
 }
 
 /// Nor is a mode chosen meanwhile undone where the conversation stays on its
@@ -3579,6 +3640,23 @@ impl Limited {
         eventually("the mode changing", || {
             handle.permission_mode().as_deref() == Some(mode)
         });
+    }
+
+    /// The person turns the project off, whose own settings ask for plan mode.
+    fn turn_off_project_in_plan_mode(&self) {
+        let project = &self.chat.launch.recipe.working_directory;
+        std::fs::create_dir_all(project.join(".claude")).unwrap();
+        std::fs::write(
+            project.join(".claude/settings.json"),
+            r#"{"permissions": {"defaultMode": "plan"}}"#,
+        )
+        .unwrap();
+        let mut settings = crate::settings::AppSettings::default();
+        let name = project.to_str().unwrap().to_owned();
+        settings.project_trust.insert(name, false);
+        let path = crate::instance::settings_path().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        crate::settings::save(&path, &settings).unwrap();
     }
 
     /// Every permission mode a provider was given, in that order.

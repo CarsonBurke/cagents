@@ -2,13 +2,27 @@ use super::*;
 
 impl Adapter for Codex {
     fn trust_project(&mut self, trust: crate::project_trust::CodexTrust) {
-        self.projects = Some(trust.projects);
-        // What the launch chose stands. A resumed thread keeps its own.
-        for (setting, value) in trust.modes {
-            if self.start.get(setting).is_none() {
-                self.start[setting] = value.into();
+        // What the launch chose stands, except where it would let the chat do
+        // what the project forbids. A resumed thread keeps its own.
+        for (setting, value) in &trust.modes {
+            if self.start.get(*setting).is_none() {
+                self.start[*setting] = (*value).into();
             }
         }
+        for (setting, value) in &trust.limits {
+            self.start[*setting] = (*value).into();
+        }
+        self.trust = Some(trust);
+    }
+
+    fn always_ask(&mut self) {
+        if self.start.get("approvalPolicy").is_none() {
+            self.start["approvalPolicy"] = APPROVALS[0].into();
+        }
+    }
+
+    fn fall_back_without_project(&mut self, fallback: crate::project_trust::CodexFallback) {
+        self.without_project = Some(fallback);
     }
 
     fn provider_metadata(&self) -> super::super::ProviderMetadata {
@@ -28,7 +42,7 @@ impl Adapter for Codex {
             .pending
             .iter()
             .filter_map(|(id, pending)| match pending {
-                Pending::PermissionMode { mode } => Some((id, mode)),
+                Pending::PermissionMode { mode, .. } => Some((id, mode)),
                 _ => None,
             })
             // The IDs count up.
@@ -520,7 +534,11 @@ impl Adapter for Codex {
             Command::Branch { id } => {
                 if self.activity.is_busy() || !self.direct_input { return Err("Fork requires an idle writable Codex conversation".into()); }
                 if id.as_ref().is_some_and(|id| !self.branch_points.iter().any(|point| &point.id == id)) { return Err("Choose a completed turn from this conversation".into()); }
-                self.call(&mut step, "thread/fork", json!({"threadId":self.thread,"lastTurnId":id,"excludeTurns":true}), Pending::Fork)?;
+                let mut params = json!({"threadId":self.thread,"lastTurnId":id,"excludeTurns":true});
+                if let Some(trust) = &self.trust {
+                    params["config"] = trust.configuration().into();
+                }
+                self.call(&mut step, "thread/fork", params, Pending::Fork)?;
             }
             Command::Answer { request_id, action, answers } => self.answer(request_id, action, answers, &mut step)?,
             Command::SetModel { model, reasoning } => {
@@ -574,11 +592,14 @@ impl Adapter for Codex {
                 {
                     return Ok(step);
                 }
+                let beyond_limits = self.trust.as_ref().is_some_and(|trust| {
+                    !beyond_limits(trust, &json!(approval), &json!(sandbox)).is_empty()
+                });
                 self.call(&mut step, "thread/settings/update", json!({
                     "threadId": self.thread,
                     "approvalPolicy": approval,
                     "sandboxPolicy": {"type": sandbox},
-                }), Pending::PermissionMode { mode })?;
+                }), Pending::PermissionMode { mode, beyond_limits })?;
                 self.idle_retirement.changed_settings = true;
             }
             Command::Compact => {

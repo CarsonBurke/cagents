@@ -3997,7 +3997,10 @@ pub(super) fn adapter() -> Codex {
         thread: Some("thread-exact".into()),
         name_revision: 0,
         start: json!({}),
-        projects: None,
+        trust: None,
+        without_project: None,
+        chose_permissions: false,
+        project_notice: None,
         alias: None,
         cwd: PathBuf::from("/tmp"),
         expected_home: std::fs::canonicalize("/tmp").unwrap(),
@@ -15101,6 +15104,7 @@ fn whether_the_project_is_trusted_goes_with_the_thread_it_starts_or_resumes() {
                         ("sandbox", "read-only"),
                         ("approvalPolicy", "on-request"),
                     ]),
+                    ..Default::default()
                 });
             }
             let initialize = adapter.initialize().unwrap();
@@ -15131,6 +15135,464 @@ fn whether_the_project_is_trusted_goes_with_the_thread_it_starts_or_resumes() {
                 Value::Null
             };
             assert_eq!(sent["params"]["approvalPolicy"], left);
+        }
+    }
+}
+
+/// A policy Codex no longer takes from a configuration is asked for with the
+/// thread, unless the launch chose one.
+#[test]
+fn a_thread_asks_before_most_commands_where_its_launch_names_no_policy() {
+    let directory = tempfile::tempdir().unwrap();
+    for (arguments, policy) in [
+        (vec![], "untrusted"),
+        (vec!["--ask-for-approval", "never"], "never"),
+    ] {
+        let launch = Launch {
+            provider: crate::agent::Provider::Codex,
+            session_id: None,
+            recipe: crate::model::LaunchRecipe {
+                unset_environment: Default::default(),
+                program: "codex".into(),
+                arguments: arguments.into_iter().map(str::to_owned).collect(),
+                working_directory: directory.path().into(),
+                environment: BTreeMap::from([(
+                    "CODEX_HOME".into(),
+                    directory.path().to_str().unwrap().into(),
+                )]),
+            },
+            draft_model: None,
+        };
+        let (_, mut adapter) =
+            create_with_listener_for_start(&launch, directory.path().join("own.sock")).unwrap();
+        adapter.always_ask();
+        let initialize = adapter.initialize().unwrap();
+        let step = adapter.receive(json!({"id":initialize.writes[0]["id"],"result":{"userAgent":"codex","codexHome":directory.path()}})).unwrap();
+        let start = step
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "thread/start")
+            .unwrap();
+        assert_eq!(start["params"]["approvalPolicy"], policy);
+        // One that takes another all the same says so.
+        let reply = json!({"id":start["id"],"result":{
+            "thread":{"id":"thread","status":{"type":"idle"},"canAcceptDirectInput":true},
+            "approvalPolicy":"never",
+            "sandbox":{"type":"readOnly"},
+        }});
+        let not_taken = Event::Item(crate::project_trust::limits_not_taken());
+        let step = adapter.receive(reply).unwrap();
+        assert_eq!(step.events.contains(&not_taken), policy == "untrusted");
+    }
+}
+
+/// Codex refuses a thread in a project it trusts with a setting it can't use.
+/// The conversation starts once more without the project, and says so once it
+/// has started. A second refusal ends it.
+#[test]
+fn a_thread_refused_over_its_project_starts_once_more_without_it() {
+    use crate::project_trust::{CodexFallback, Place, codex_trust};
+    use crate::workspace_model::ModelProject;
+    let directory = tempfile::tempdir().unwrap();
+    let project = std::fs::canonicalize(directory.path()).unwrap();
+    std::fs::create_dir(project.join(".codex")).unwrap();
+    let file = project.join(".codex/config.toml");
+    // A method Codex doesn't know has a slash too, and is refused alike.
+    std::fs::write(&file, "approval_policy = \"a/b\"\n").unwrap();
+    let projects = [ModelProject {
+        repository: project.clone(),
+        name: "project".into(),
+        kind: crate::model::ProjectKind::Folder,
+        ordinal: 0,
+    }];
+    let place = Place::of(&project, &projects, None).unwrap();
+    let key = project.to_str().unwrap();
+    let refusal = format!(
+        "failed to load configuration: {}:1:19: unknown variant `a/b`, expected one of `untrusted`, `on-request`",
+        file.display()
+    );
+    for session_id in [None, Some("thread".to_owned())] {
+        let method = if session_id.is_some() {
+            "thread/resume"
+        } else {
+            "thread/start"
+        };
+        for (error, starts_over) in [
+            (json!({"code":-32600,"message":refusal}), true),
+            (json!({"code":-32600,"message":"no such thread"}), false),
+        ] {
+            let launch = Launch {
+                provider: crate::agent::Provider::Codex,
+                session_id: session_id.clone(),
+                recipe: crate::model::LaunchRecipe {
+                    unset_environment: Default::default(),
+                    program: "codex".into(),
+                    arguments: Vec::new(),
+                    working_directory: project.clone(),
+                    environment: BTreeMap::from([("CODEX_HOME".into(), key.into())]),
+                },
+                draft_model: None,
+            };
+            let (_, mut adapter) =
+                create_with_listener_for_start(&launch, directory.path().join("own.sock")).unwrap();
+            adapter.trust_project(codex_trust(&launch.recipe, &place, true));
+            adapter.fall_back_without_project(CodexFallback::new(&launch.recipe, &place));
+            let sent = |step: &Step| {
+                step.writes
+                    .iter()
+                    .find(|frame| frame["method"] == method)
+                    .cloned()
+            };
+            let fatal = |step: &Step| {
+                step.events
+                    .iter()
+                    .any(|event| matches!(event, Event::Error { fatal: true, .. }))
+            };
+            let told =
+                |frame: &Value| frame["params"]["config"]["projects"][key]["trust_level"].clone();
+            let notice = |step: &Step| {
+                step.events.iter().find_map(|event| match event {
+                    Event::Item(Item {
+                        content: ItemContent::Delivery { body, .. },
+                        ..
+                    }) => Some(body.clone()),
+                    _ => None,
+                })
+            };
+            let initialize = adapter.initialize().unwrap();
+            let step = adapter.receive(json!({"id":initialize.writes[0]["id"],"result":{"userAgent":"codex","codexHome":key}})).unwrap();
+            let first = sent(&step).unwrap();
+            assert_eq!(told(&first), "trusted");
+            let skills = step
+                .writes
+                .iter()
+                .find(|frame| frame["method"] == "skills/list")
+                .cloned()
+                .unwrap();
+
+            let step = adapter
+                .receive(json!({"id":first["id"],"error":error}))
+                .unwrap();
+            assert_eq!(fatal(&step), !starts_over, "{method}");
+            let Some(second) = sent(&step) else {
+                assert!(!starts_over);
+                continue;
+            };
+            assert!(starts_over);
+            assert_eq!(told(&second), "untrusted");
+            assert_eq!(second["params"]["threadId"], first["params"]["threadId"]);
+            assert_eq!(notice(&step), None, "it hasn't started yet");
+            let asked_again = step
+                .writes
+                .iter()
+                .any(|frame| frame["method"] == "skills/list");
+            assert!(!asked_again, "the first request is still to be answered");
+
+            // Refused again, it ends as any other start does.
+            let (_, mut again) =
+                create_with_listener_for_start(&launch, directory.path().join("own.sock")).unwrap();
+            again.fall_back_without_project(CodexFallback::new(&launch.recipe, &place));
+            let initialize = again.initialize().unwrap();
+            let step = again.receive(json!({"id":initialize.writes[0]["id"],"result":{"userAgent":"codex","codexHome":key}})).unwrap();
+            let frame = sent(&step).unwrap();
+            let step = again
+                .receive(json!({"id":frame["id"],"error":error}))
+                .unwrap();
+            let frame = sent(&step).unwrap();
+            let step = again
+                .receive(json!({"id":frame["id"],"error":error}))
+                .unwrap();
+            assert!(fatal(&step));
+            assert_eq!(sent(&step), None);
+
+            // It takes a message once both the thread and its skills are there.
+            let ready = |step: &Step| step.events.contains(&Event::Ready(true));
+            let thread = adapter
+                .receive(json!({"id":second["id"],"result":{"thread":{"id":"thread","status":{"type":"idle"},"canAcceptDirectInput":true}}}))
+                .unwrap();
+            assert!(!ready(&thread));
+            let listed = adapter
+                .receive(json!({"id":skills["id"],"result":{"data":[]}}))
+                .unwrap();
+            assert!(ready(&listed));
+            let steps = [thread, listed];
+            let notices: Vec<_> = steps.iter().filter_map(notice).collect();
+            let [body] = &notices[..] else {
+                panic!("the chat says once what it started without: {notices:?}");
+            };
+            assert!(body.contains("“approval_policy”"), "{body}");
+            assert!(body.contains(file.to_str().unwrap()), "{body}");
+
+            // The message that waited for the thread is sent to it once.
+            let sent_prompts = |step: &Step| {
+                let turns = step.writes.iter();
+                turns
+                    .filter(|frame| frame["method"] == "turn/start")
+                    .count()
+            };
+            assert_eq!(steps.iter().map(sent_prompts).sum::<usize>(), 0);
+            let prompt = adapter
+                .command(Command::Prompt {
+                    text: "Read the notes".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Send,
+                })
+                .unwrap();
+            assert_eq!(sent_prompts(&prompt), 1);
+            let turn = prompt
+                .writes
+                .iter()
+                .find(|frame| frame["method"] == "turn/start")
+                .unwrap();
+            assert_eq!(turn["params"]["threadId"], "thread");
+        }
+    }
+}
+
+/// A chat gets back as much of the mode it had as a project that is off
+/// leaves it.
+#[test]
+fn a_mode_a_chat_had_goes_no_further_than_the_projects_limits() {
+    use crate::project_trust::CodexTrust;
+    let within = |limits: &[(&'static str, &'static str)], mode: &str| {
+        let trust = CodexTrust {
+            limits: limits.iter().copied().collect(),
+            ..Default::default()
+        };
+        mode_within(&trust, mode.into())
+    };
+    let asks = ("approvalPolicy", "on-request");
+    let reads = ("sandbox", "read-only");
+    for (limits, mode, given) in [
+        (&[][..], "yolo", "yolo"),
+        (&[asks], "yolo", "on-request/danger-full-access"),
+        (&[reads], "yolo", "never/read-only"),
+        (&[asks, reads], "yolo", "readOnly"),
+        (&[asks, reads], "workspaceWrite", "readOnly"),
+        // Stricter in one way, it stays so.
+        (
+            &[asks],
+            "untrusted/danger-full-access",
+            "untrusted/danger-full-access",
+        ),
+        (&[reads], "untrusted/workspace-write", "untrusted/read-only"),
+        (&[asks, reads], "never/read-only", "never/read-only"),
+        (&[asks, reads], "something else", "something else"),
+    ] {
+        assert_eq!(within(limits, mode), given, "{limits:?} {mode}");
+    }
+}
+
+/// A thread keeps the modes it had when it is resumed, so the ones a project
+/// that is off sets are set again, before anything is sent to it.
+#[test]
+fn a_thread_is_held_to_the_limits_of_a_project_that_is_off() {
+    use crate::project_trust::{CodexTrust, limits_not_taken};
+    let directory = tempfile::tempdir().unwrap();
+    let limits = BTreeMap::from([("approvalPolicy", "untrusted"), ("sandbox", "read-only")]);
+    let trust = CodexTrust {
+        projects: json!({"/work": {"trust_level": "untrusted"}}),
+        limits,
+        settings: json!({"web_search": "disabled"})
+            .as_object()
+            .unwrap()
+            .clone(),
+        ..Default::default()
+    };
+    let config = json!({
+        "projects": {"/work": {"trust_level": "untrusted"}},
+        "web_search": "disabled",
+    });
+    let ready = |step: &Step| step.events.contains(&Event::Ready(true));
+    let written = |step: &Step, method: &str| {
+        step.writes
+            .iter()
+            .find(|frame| frame["method"] == method)
+            .cloned()
+    };
+    let attached = |trust: &CodexTrust,
+                    session_id: Option<String>,
+                    approval: Value,
+                    sandbox: Value| {
+        let launch = Launch {
+            provider: crate::agent::Provider::Codex,
+            session_id,
+            recipe: crate::model::LaunchRecipe {
+                unset_environment: Default::default(),
+                program: "codex".into(),
+                arguments: vec!["--dangerously-bypass-approvals-and-sandbox".into()],
+                working_directory: directory.path().into(),
+                environment: BTreeMap::from([(
+                    "CODEX_HOME".into(),
+                    directory.path().to_str().unwrap().into(),
+                )]),
+            },
+            draft_model: None,
+        };
+        let (_, mut adapter) =
+            create_with_listener_for_start(&launch, directory.path().join("own.sock")).unwrap();
+        adapter.trust_project(trust.clone());
+        let initialize = adapter.initialize().unwrap();
+        let step = adapter.receive(json!({"id":initialize.writes[0]["id"],"result":{"userAgent":"codex","codexHome":directory.path()}})).unwrap();
+        let skills = written(&step, "skills/list").unwrap();
+        adapter
+            .receive(json!({"id":skills["id"],"result":{"data":[]}}))
+            .unwrap();
+        let start = written(&step, "thread/start")
+            .or_else(|| written(&step, "thread/resume"))
+            .unwrap();
+        assert_eq!(start["params"]["config"], config);
+        let step = adapter
+            .receive(json!({"id":start["id"],"result":{
+                "thread":{"id":"thread","status":{"type":"idle"},"canAcceptDirectInput":true},
+                "approvalPolicy":approval,
+                "sandbox":{"type":sandbox},
+            }}))
+            .unwrap();
+        (adapter, start, step)
+    };
+    let resumed = || Some("thread".to_owned());
+
+    // A new one starts with them, whatever its launch names.
+    let (mut adapter, start, step) = attached(&trust, None, json!("untrusted"), json!("readOnly"));
+    assert_eq!(start["method"], "thread/start");
+    assert_eq!(start["params"]["approvalPolicy"], "untrusted");
+    assert_eq!(start["params"]["sandbox"], "read-only");
+    assert!(ready(&step));
+    assert_eq!(written(&step, "thread/settings/update"), None);
+    // One that has looser ones all the same says so, once.
+    let not_taken = Event::Item(limits_not_taken());
+    assert!(!step.events.contains(&not_taken));
+    let (_, _, looser) = attached(&trust, None, json!("on-request"), json!("readOnly"));
+    assert!(ready(&looser));
+    assert_eq!(written(&looser, "thread/settings/update"), None);
+    assert!(looser.events.contains(&not_taken));
+    // So does one that branches off.
+    let fork = adapter.command(Command::Branch { id: None }).unwrap();
+    let fork = written(&fork, "thread/fork").unwrap();
+    assert_eq!(fork["params"]["config"], config);
+
+    // One that is as strict is left alone, and so is a policy cagents doesn't
+    // know, which may be stricter.
+    for (approval, sandbox) in [
+        (json!("untrusted"), "readOnly"),
+        (json!("never"), "readOnly"),
+        (json!({"granular": {}}), "readOnly"),
+    ] {
+        let (_, start, step) = attached(&trust, resumed(), approval, json!(sandbox));
+        assert_eq!(start["method"], "thread/resume");
+        assert_eq!(start["params"]["approvalPolicy"], Value::Null);
+        assert_eq!(start["params"]["sandbox"], Value::Null);
+        assert!(ready(&step));
+        assert_eq!(written(&step, "thread/settings/update"), None);
+    }
+
+    // A looser one takes them before it is ready.
+    let approval = json!({"threadId": "thread", "approvalPolicy": "untrusted"});
+    let sandbox = json!({"threadId": "thread", "sandboxPolicy": {"type": "readOnly"}});
+    let mut both = approval.clone();
+    both["sandboxPolicy"] = sandbox["sandboxPolicy"].clone();
+    for (had, update) in [
+        (("on-request", "readOnly"), &approval),
+        (("untrusted", "workspaceWrite"), &sandbox),
+        (("never", "dangerFullAccess"), &both),
+    ] {
+        for refused in [false, true] {
+            let (mut adapter, _, step) = attached(&trust, resumed(), json!(had.0), json!(had.1));
+            assert!(!ready(&step), "{had:?}");
+            let sent = written(&step, "thread/settings/update").unwrap();
+            assert_eq!(&sent["params"], update);
+            let answer = if refused {
+                json!({"id":sent["id"],"error":{"code":-32600,"message":"no"}})
+            } else {
+                json!({"id":sent["id"],"result":{}})
+            };
+            let step = adapter.receive(answer).unwrap();
+            assert_eq!(ready(&step), !refused);
+            let ended = step
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::Error { fatal: true, .. }));
+            assert_eq!(ended, refused, "a chat never goes on without them");
+        }
+    }
+
+    // The strictest go with the resume itself, since a goal goes on as soon as
+    // the thread is back.
+    let strictest = CodexTrust {
+        resumed: trust.limits.clone(),
+        ..trust.clone()
+    };
+    let (_, start, step) = attached(&strictest, resumed(), json!("untrusted"), json!("readOnly"));
+    assert_eq!(start["params"]["approvalPolicy"], "untrusted");
+    assert_eq!(start["params"]["sandbox"], "read-only");
+    assert!(ready(&step));
+    assert_eq!(written(&step, "thread/settings/update"), None);
+    // A subagent read again takes them like the thread it is of, until that
+    // was given a mode that does more.
+    let chat = |trust: &CodexTrust| {
+        let mut chat = self::adapter();
+        chat.trust = Some(trust.clone());
+        chat
+    };
+    let mut adapter = chat(&strictest);
+    let read = |adapter: &mut Codex| {
+        let mut step = Step::default();
+        adapter.resume_child("child", &mut step).unwrap();
+        let resume = written(&step, "thread/resume").unwrap();
+        assert_eq!(resume["params"]["config"], config);
+        let step = adapter
+            .receive(json!({"id":resume["id"],"result":{
+                "thread":{"id":"child","parentThreadId":"thread-exact","status":{"type":"idle"}},
+                "approvalPolicy":"on-request",
+                "sandbox":{"type":"readOnly"},
+                "initialTurnsPage":{"data":[],"nextCursor":null},
+            }}))
+            .unwrap();
+        (resume, written(&step, "thread/settings/update"))
+    };
+    let (resume, held) = read(&mut adapter);
+    assert_eq!(resume["params"]["approvalPolicy"], "untrusted");
+    assert_eq!(resume["params"]["sandbox"], "read-only");
+    let mut child = approval.clone();
+    child["threadId"] = "child".into();
+    assert_eq!(held.unwrap()["params"], child);
+    let choose = |adapter: &mut Codex, mode: &str, answer: Value| {
+        let step = adapter
+            .command(Command::SetPermissionMode { mode: mode.into() })
+            .unwrap();
+        let mut frame = json!({"id": step.writes[0]["id"]});
+        frame
+            .as_object_mut()
+            .unwrap()
+            .extend(answer.as_object().unwrap().clone());
+        adapter.receive(frame).unwrap();
+    };
+    let refused = json!({"error": {"code": -32600, "message": "no"}});
+    choose(&mut adapter, "workspaceWrite", refused);
+    assert!(read(&mut adapter).1.is_some());
+    // One as strict changes nothing about that.
+    let mut strict = chat(&trust);
+    choose(&mut strict, "never/read-only", json!({"result": {}}));
+    assert!(read(&mut strict).1.is_some());
+    choose(&mut adapter, "workspaceWrite", json!({"result": {}}));
+    let (resume, held) = read(&mut adapter);
+    assert_eq!(resume["params"]["approvalPolicy"], Value::Null);
+    assert_eq!(held, None);
+    // Where it didn't take them, they are set again. One that never asks runs
+    // what a rule of the project's would have stopped.
+    let asks = BTreeMap::from([("approvalPolicy", "untrusted")]);
+    let asks = CodexTrust {
+        limits: asks.clone(),
+        resumed: asks,
+        ..trust.clone()
+    };
+    for (trust, update) in [(&strictest, &both), (&asks, &approval)] {
+        for had in [json!("never"), json!({"granular": {}})] {
+            let (_, _, step) = attached(trust, resumed(), had, json!("workspaceWrite"));
+            assert!(!ready(&step));
+            let sent = written(&step, "thread/settings/update").unwrap();
+            assert_eq!(&sent["params"], update);
         }
     }
 }

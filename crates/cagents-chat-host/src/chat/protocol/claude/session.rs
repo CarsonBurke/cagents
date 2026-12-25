@@ -12,6 +12,32 @@ impl Claude {
         }
     }
 
+    /// Whether a project that is off has `rule` among what it forbids.
+    pub(super) fn limits_with(&self, behavior: chat::PermissionBehavior, rule: &str) -> bool {
+        self.limits
+            .get("permissions")
+            .and_then(|permissions| permissions[behavior.as_str()].as_array())
+            .is_some_and(|rules| rules.iter().any(|known| known == rule))
+    }
+
+    /// The permission settings as the chat shows them. What a project that is
+    /// off forbids is the project's there, though Claude Code has it from the
+    /// launch, as it has the chat's own rules.
+    pub(super) fn shown_permissions(
+        &self,
+        settings: &chat::PermissionSettings,
+    ) -> chat::PermissionSettings {
+        let mut settings = settings.clone();
+        for rule in &mut settings.rules {
+            if rule.source == super::super::claude_permissions::FLAG_SOURCE
+                && self.limits_with(rule.behavior, &rule.rule)
+            {
+                rule.source = "projectSettings".into();
+            }
+        }
+        settings
+    }
+
     /// Replayed history comes from before this process started, so a step
     /// it leaves running ended with an earlier process, such as one the
     /// system stopped. A background agent stays running: another process on

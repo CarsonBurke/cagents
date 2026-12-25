@@ -21,6 +21,7 @@ pub(super) struct State {
     /// confirms first like every other destructive action in the shell.
     pub(super) reset_confirm: bool,
     pub(super) reset_keyboard_nav: Option<bool>,
+    pub(super) project_trust: chat_ui::TrustAnswers,
 }
 
 impl State {
@@ -38,6 +39,7 @@ impl State {
             save_error: None,
             reset_confirm: false,
             reset_keyboard_nav: None,
+            project_trust: Default::default(),
         }
     }
 
@@ -762,7 +764,7 @@ impl Cagents {
                     .into_iter()
                     .map(|provider| (provider, self.account_ui.provider_settings_status(provider)))
                     .collect(),
-                project_trust: self.project_trust_answers(),
+                project_trust: self.project_trust_answers().to_vec(),
                 updates: self.update_summary(),
                 browser_frames,
                 testing_notification: self.notification_ui.testing,

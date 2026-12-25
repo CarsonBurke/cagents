@@ -17,6 +17,7 @@ mod commands;
 mod publish;
 mod trust;
 use publish::*;
+pub(in crate::host) use trust::mode_within_limits;
 mod account_recovery;
 #[cfg(all(test, target_os = "linux"))]
 pub(in crate::host) use account_recovery::BEFORE_RETAINED_UPGRADE_CONFIRMATION;
