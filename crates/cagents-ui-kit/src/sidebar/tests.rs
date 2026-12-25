@@ -22207,6 +22207,42 @@ fn inspector_panels_split_out_their_title_and_controls() {
     assert!(unbound.title.is_none());
 }
 
+/// The files-list filter toggle uses the filter glyph rather than search so it
+/// stays distinct from the workspace Search view toggle on the same toolbar row,
+/// while preserving its accessible labels in both closed and open states.
+#[test]
+fn files_filter_toggle_uses_filter_icon_and_keeps_labels() {
+    assert_eq!(
+        worktree_panel::files_filter_toggle_look(false),
+        (Icon::Filter, "Filter files")
+    );
+    assert_eq!(
+        worktree_panel::files_filter_toggle_look(true),
+        (Icon::Filter, "Hide file filter")
+    );
+
+    let renderer = headless_renderer();
+    let model = panel_model();
+    let mut state = panel_state(&model);
+    let closed = files_inspector_panel(&model, &state, false);
+    let closed_names = accessible_names(
+        &renderer,
+        widget::row::with_children(closed.controls).into(),
+    );
+    assert!(
+        closed_names.iter().any(|name| name == "Filter files"),
+        "{closed_names:?}"
+    );
+
+    state.files_filter_open = true;
+    let open = files_inspector_panel(&model, &state, false);
+    let open_names = accessible_names(&renderer, widget::row::with_children(open.controls).into());
+    assert!(
+        open_names.iter().any(|name| name == "Hide file filter"),
+        "{open_names:?}"
+    );
+}
+
 /// While a summary folds the changes away, the Git panel builds none of its
 /// rows, yet keeps every header control and a notice such as a failed push.
 #[test]
