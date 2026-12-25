@@ -2360,6 +2360,7 @@ mod tests {
                 generation: req_b,
                 cancel: Some(CancellationToken::default()),
                 dirty: false,
+                read_for: None,
             },
         );
         let req_main = app.inspector_sources.next_generation();
@@ -2370,6 +2371,7 @@ mod tests {
                 generation: req_main,
                 cancel: Some(CancellationToken::default()),
                 dirty: false,
+                read_for: None,
             },
         );
         app.sidebar_state
