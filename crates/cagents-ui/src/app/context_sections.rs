@@ -482,7 +482,8 @@ fn header_slots(width: f32) -> usize {
 }
 
 /// The card's first line: what it is about, then its controls together at the
-/// trailing edge.
+/// trailing edge. It is as tall as the toggle that ends it, whatever else it
+/// holds, so the toggle stays where the closed inspector's floats.
 fn head_row<'a>(
     disclosure: Element<'a, Message>,
     controls: Vec<Element<'a, Message>>,
@@ -500,6 +501,7 @@ fn head_row<'a>(
         ])
         .spacing(space::XS)
         .align_y(Alignment::Center)
+        .height(design::PRIMARY_CONTROL_SIZE)
         .width(Length::Fill),
     )
     .padding(super::pane_inspector::CARD_PADDING)
@@ -668,7 +670,7 @@ impl Cagents {
                 }
                 // The grip stays under the keyboard as its section moves. The
                 // workspace section has none once it heads the card.
-                let target = if section == Section::Workspace && self.context_panes(card).1 {
+                let target = if section == Section::Workspace && self.workspace_heads(card) {
                     section_header_id(card, section)
                 } else {
                     section_grip_id(card, section)
@@ -938,6 +940,12 @@ impl Cagents {
         panes.push(self.workspace_pane(card, work.scope, heads));
         panes.sort_by_key(|pane| order.rank(pane.section));
         (panes, heads)
+    }
+
+    /// Whether `card`'s workspace section heads its inspector, its header
+    /// pinned above the list the other sections scroll in.
+    pub(super) fn workspace_heads(&self, card: CardId) -> bool {
+        self.context_panes(card).1
     }
 
     /// Whether `card` runs on another device than this computer, or in
@@ -1885,14 +1893,15 @@ impl Cagents {
         let switch = |whole: bool| -> Option<Element<'_, Message>> {
             choice.then(|| {
                 if whole {
-                    crate::ui_controls::segmented_controls(
-                        views
-                            .iter()
-                            .map(|&choice| {
-                                switch_to(choice).selected(open && view == choice).into()
-                            })
-                            .collect(),
-                    )
+                    let choices = views
+                        .iter()
+                        .map(|&choice| switch_to(choice).selected(open && view == choice).into())
+                        .collect();
+                    if heads {
+                        crate::ui_controls::inline_segmented_controls(choices)
+                    } else {
+                        crate::ui_controls::segmented_controls(choices)
+                    }
                 } else {
                     // Short of room, the title says which view this is and
                     // the switch offers the next.

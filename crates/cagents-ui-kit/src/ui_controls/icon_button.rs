@@ -334,13 +334,32 @@ pub fn toolbar_actions<'a, Message: 'a>(
 pub fn segmented_controls<'a, Message: 'a>(
     controls: Vec<Element<'a, Message>>,
 ) -> Element<'a, Message> {
+    segmented_track(controls, space::XXS)
+}
+
+/// [`segmented_controls`] of [`IconButton::dense`] children on a line of
+/// [`design::PRIMARY_CONTROL_SIZE`] controls: its track is as tall as they
+/// are, so it doesn't make the line any taller.
+pub fn inline_segmented_controls<'a, Message: 'a>(
+    controls: Vec<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    segmented_track(
+        controls,
+        (design::PRIMARY_CONTROL_SIZE - design::DENSE_ROW_HEIGHT) / 2.0,
+    )
+}
+
+fn segmented_track<'a, Message: 'a>(
+    controls: Vec<Element<'a, Message>>,
+    inset: f32,
+) -> Element<'a, Message> {
     widget::container(
         widget::row::with_children(controls)
             .spacing(space::XXS)
             .align_y(iced::Alignment::Center),
     )
-    .padding(space::XXS)
-    .class(super::segmented_track_style(space::XXS))
+    .padding(inset)
+    .class(super::segmented_track_style(inset))
     .into()
 }
 

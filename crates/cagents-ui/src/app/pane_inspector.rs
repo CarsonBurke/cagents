@@ -1589,6 +1589,13 @@ impl Cagents {
         }) {
             self.pane_inspectors.finish_drag();
         }
+        // Nor does anything close the menu of a pane gone from the screen,
+        // which would keep every browser's page hidden for it.
+        if self.pane_inspectors.menu.is_some_and(|card| {
+            workspace.visibility(card) != Some(crate::workspace::VisibilityClass::Visible)
+        }) {
+            self.pane_inspectors.close_menu();
+        }
         self.release_undrawn_agents_holds();
     }
 

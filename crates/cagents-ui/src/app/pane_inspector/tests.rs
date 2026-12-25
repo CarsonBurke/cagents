@@ -2262,6 +2262,127 @@ fn the_shortcut_moves_the_keyboard_into_a_docked_inspector_and_back() {
     assert_ne!(focused.as_ref(), Some(&toggle), "back in the pane");
 }
 
+/// The view switch fits the header's line, so the toggle doesn't move as the
+/// inspector opens.
+#[test]
+fn the_toggle_stays_put_as_the_inspector_opens() {
+    let (mut app, terminal) = worktree_app();
+    let size = iced::Size::new(1400.0, 800.0);
+    app.workspace.resize_viewport(size.width);
+    app.sync_pane_inspectors();
+    let closed = toggle_bounds(&app, terminal, size);
+    app.open_pane_inspector_now(terminal);
+    assert!(app.workspace_heads(terminal));
+    let open = toggle_bounds(&app, terminal, size);
+    assert!(
+        (open.y - closed.y).abs() <= 0.01,
+        "from {closed:?} to {open:?}"
+    );
+    let (panel, controls) = panel_and_controls(&app, terminal, size);
+    let switch = controls
+        .iter()
+        .filter(|(_, bounds)| {
+            bounds.x > panel.x
+                && bounds.y < open.y + open.height
+                && (bounds.height - design::DENSE_ROW_HEIGHT).abs() <= 0.01
+        })
+        .count();
+    assert!(switch >= 2, "the switch keeps its size: {controls:?}");
+}
+
+/// The section's own header is pinned above the list, so asking for the
+/// changes takes the list back to its start, where they are.
+#[test]
+fn showing_changes_scrolls_back_to_them_beneath_the_cards_header() {
+    use cosmic::iced::advanced::widget::{Operation, operation};
+    use std::sync::Mutex;
+
+    struct Offset {
+        list: widget::Id,
+        seen: Arc<Mutex<Option<f32>>>,
+    }
+    impl<T> Operation<T> for Offset {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<T>)) {
+            visit(self);
+        }
+        fn scrollable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _: iced::Rectangle,
+            _: iced::Rectangle,
+            translation: iced::Vector,
+            _: &mut dyn operation::Scrollable,
+        ) {
+            if id == Some(&self.list) {
+                *self.seen.lock().unwrap() = Some(translation.y);
+            }
+        }
+    }
+
+    let (mut app, terminal) = worktree_app();
+    // The main worktree, whose changes are read, in a pane too short for
+    // them.
+    app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+    let CardKind::Terminal(session) = &mut app.card_state_mut(terminal).unwrap().kind else {
+        unreachable!("the test app's pane is a terminal")
+    };
+    session.launch.working_directory = MAIN.into();
+    let size = iced::Size::new(1400.0, 120.0);
+    app.workspace.resize_viewport(size.width);
+    app.open_pane_inspector_now(terminal);
+    assert!(app.workspace_heads(terminal));
+    let mut cache = cosmic::iced::runtime::user_interface::Cache::new();
+    let list = card_sections_id(terminal);
+    let mut offset_after = |app: &Cagents, task: Task<Message>| {
+        let seen = Arc::new(Mutex::new(None));
+        drop(pane_keyboard(app, terminal, size, &mut cache, task, &[]));
+        let read = iced::runtime::task::widget(Offset {
+            list: list.clone(),
+            seen: seen.clone(),
+        });
+        drop(pane_keyboard(app, terminal, size, &mut cache, read, &[]));
+        let offset = *seen.lock().unwrap();
+        offset.expect("the card's list is drawn")
+    };
+    let down = iced::widget::scrollable::scroll_to(
+        card_sections_id(terminal),
+        iced::widget::scrollable::AbsoluteOffset {
+            x: None,
+            y: Some(20.0),
+        },
+    );
+    assert!(offset_after(&app, down) > 0.0, "the list scrolls");
+    let show = app.handle_pull_request_ui(pull_request_ui::Action::ShowChanges {
+        card: terminal,
+        path: MAIN.into(),
+    });
+    assert_eq!(offset_after(&app, show), 0.0);
+}
+
+/// A menu left open in a pane that leaves the screen closes, rather than
+/// hiding the pages of browsers it no longer covers.
+#[test]
+fn an_inspectors_menu_closes_once_its_pane_leaves_the_screen() {
+    let (mut app, terminal) = split_app();
+    assert!(app.pane_inspectors.toggle_menu(terminal));
+    app.sync_pane_inspectors();
+    assert_eq!(app.pane_inspectors.menu(), Some(terminal));
+
+    // Three more half-width panes page it away from the focused one.
+    for _ in 0..3 {
+        drop(app.clone_focused_pane());
+    }
+    while app.workspace.is_animating() {
+        app.workspace.tick(Duration::from_millis(100));
+    }
+    app.sync_pane_inspectors();
+    assert!(!app.workspace.is_in_viewport(terminal));
+    assert!(app.pane_inspectors.is_open(terminal), "the inspector stays");
+    assert_eq!(app.pane_inspectors.menu(), None);
+    #[cfg(target_os = "linux")]
+    assert!(!app.pane_page_covered(app.workspace.focused().unwrap()));
+}
+
 /// Toggling an inspector, by its shortcut or its button, saves the
 /// window's view once and rebinds source control once: the update's
 /// projection syncs the inspectors and rebinds after them, so the toggle

@@ -137,7 +137,7 @@ impl Cagents {
         }
         if self.pane_place(card).branch.is_some() {
             items.push(item(
-                Icon::Copy.handle(),
+                Icon::Branch.handle(),
                 "Copy branch".to_owned(),
                 Ok(Action::CopyBranch(card)),
             ));
@@ -326,8 +326,11 @@ impl Cagents {
                 let Some(branch) = self.pane_place(card).branch else {
                     return focus;
                 };
-                chat_ui::invalidate_copy_intent();
-                Task::batch([focus, iced::clipboard::write(branch)])
+                let copy = self.handle_pull_request_ui(pull_request_ui::Action::Copy {
+                    notice: format!("Copied branch {branch}"),
+                    text: branch,
+                });
+                Task::batch([focus, copy])
             }
             Action::ToggleDetails(card) => {
                 let focus = self.leave_inspector_menu(card);
@@ -451,6 +454,7 @@ mod tests {
             unreachable!("the test app's pane is a terminal")
         };
         session.launch.working_directory = "/repo/main".into();
+        app.workspace.resize_viewport(1400.0);
         app.open_pane_inspector_now(card);
         let names = context_sections::tests::names_in(app.inspector_menu_items(card, Some(false)));
         let expected = [
@@ -474,6 +478,12 @@ mod tests {
         assert_eq!(app.pane_inspectors.menu(), Some(card));
         press(&mut app, Action::Menu(card));
         assert_eq!(app.pane_inspectors.menu(), None, "its button closes it");
+
+        press(&mut app, Action::Menu(card));
+        press(&mut app, Action::CopyBranch(card));
+        assert_eq!(app.pane_inspectors.menu(), None);
+        let notice = app.status.as_ref().expect("the copy is confirmed");
+        assert_eq!(notice.message, "Copied branch main");
 
         let environment = context_sections::Section::Environment;
         let before = app.context_sections.is_open(environment);
