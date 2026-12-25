@@ -1,8 +1,8 @@
 //! The account of an agent that was accepted but has yet to start, as one that
 //! waits for an agent slot does for as long as it takes. It was chosen when
 //! the agent was accepted, and is chosen again just before the agent starts
-//! where its project was given another account since, or its own was removed
-//! ([`AccountSelection::is_outdated`]).
+//! where its project was given another account since
+//! ([`AccountSelection::given_by_project`]).
 //!
 //! Every start of a person's or an agent's own agent that has never had a
 //! conversation asks, rather than only the one that takes the slot, so a daemon
@@ -11,21 +11,22 @@
 //! scheduler chooses its account.
 //!
 //! The mode the agent was accepted with is never changed, and what may shape its
-//! permissions beside it must be equal for both accounts ([`Shape`]): all their
-//! settings but those known to have no part in it. Nothing tells whether other
-//! settings allow more or less, so then the agent doesn't start. A removed
-//! account's settings are gone, so its agent goes on only where nothing but a
-//! mode that asks has a say.
+//! permissions beside it must be equal for both accounts ([`Shape`]). Nothing
+//! tells whether other settings allow more or less, so then the agent doesn't
+//! start. All settings are compared but those known to have no part in it. Of
+//! the files in an account's home only those named here are ([`Files`]), since a
+//! home is full of files its provider keeps for itself, by names that change
+//! with its version: a new kind of file that grants something has to be added.
 
 use super::{
     SharedRegistry,
-    account_selection::{AccountSelection, ReservationGuard, Routing, Work},
+    account_selection::{AccountSelection, ReservationGuard, Routing},
     starting,
 };
 use crate::{
     account::Account,
     agent::Provider,
-    agent_execution::{Accepted, Spec, permission},
+    agent_execution::{Accepted, Spec},
     chat::{
         self,
         managed_permission::{self, PolicyFiles},
@@ -36,19 +37,19 @@ use crate::{
     new_agents,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 /// Gives the agent of `accepted`, whose run is unsent and which has no
-/// conversation, the account it would get now, where the one it was accepted
-/// with is outdated, and saves that. Returns what was accepted as it is now
-/// saved, or `None` where nothing changed.
+/// conversation, the account its project was given since, and saves that.
+/// Returns what was accepted as it is now saved, or `None` where nothing
+/// changed.
 ///
 /// `refuse` ends the run for good, where the agent can't start as it was
-/// accepted on the account it would get. Calls no provider.
+/// accepted on that account. Calls no provider.
 pub(super) fn settle(
     host: &SharedHost,
     registry: &SharedRegistry,
@@ -85,101 +86,105 @@ fn choose(
     asked: &Spec,
 ) -> Result<Option<(Spec, ReservationGuard)>, String> {
     let accounts = AccountSelection::current(host)?;
-    if !accounts.is_outdated(spec) {
+    let Some((before, account)) = accounts.given_by_project(spec) else {
         return Ok(None);
-    }
-    let mut moved = Spec {
-        account: None,
-        ..spec.clone()
     };
     let reservations = Arc::clone(host.account_reservations());
     let mut routing = Routing::lock(&reservations);
     // The run's own hold must not count against the account it goes to.
     routing.forget_run(run);
-    let accounts = accounts.with_load(host, &mut routing);
-    let chosen = accounts.decide(&Work::Start(&moved))?;
-    let account = chosen.account;
-    let reservation = routing.reserve(
-        &account,
-        accounts.proposal().autonomous,
-        accounts.now(),
-        chosen.decision,
-    );
+    let autonomous = accounts.proposal().autonomous;
+    let reservation = routing.reserve(&account, autonomous, accounts.now(), None);
     let name = accounts.label(&account).unwrap_or("another account");
-    let before = spec
-        .account
-        .as_ref()
-        .and_then(|id| accounts.account(spec.provider, id));
-    keep_permission(&Computer::this(), spec, before.as_ref(), &account, name)?;
+    let old = accounts.label(&before).unwrap_or("its previous account");
+    keep_permission(&Computer::this(), spec, (&before, old), (&account, name))?;
+    let mut moved = Spec {
+        account: Some(account.id()),
+        ..spec.clone()
+    };
     let catalog = accounts.catalog(&account);
     if let Some(starting) = starting::Starting::accepted(spec, asked) {
         starting.settle(&mut moved, &account, catalog.as_ref())?;
     } else if let Some(model) = starting::not_offered(&moved, catalog.as_ref()) {
         return Err(format!(
-            "it would now run on {name}, which doesn't offer the model {model}. Start it again with a model that account offers"
+            "its project now uses {name}, which doesn't offer the model {model}. Start it again with {old}, or with a model {name} offers"
         ));
     }
-    moved.account = Some(account.id());
     Ok(Some((moved, reservation)))
 }
 
-/// Refuses `account`, called `name`, for an agent accepted with `spec` that
-/// might be allowed more there than on `before`, the account it leaves. That is
-/// `None` once it was removed.
+/// Refuses the second account for an agent accepted with `spec` on the first
+/// where it might be allowed more there. Each comes with its name.
 fn keep_permission(
     computer: &Computer,
     spec: &Spec,
-    before: Option<&Account>,
-    account: &Account,
-    name: &str,
+    (before, old): (&Account, &str),
+    (account, name): (&Account, &str),
 ) -> Result<(), String> {
-    let provider = spec.provider;
+    let because = |why: String| {
+        format!(
+            "its project now uses {name}, {why}. Start it again with the account you want for it"
+        )
+    };
+    let launches = [before, account].map(|account| computer.launch(spec, account));
+    let [Ok(left), Ok(right)] = &launches else {
+        return Err(because(
+            "and cagents can't tell where the settings of both accounts are".into(),
+        ));
+    };
     if let Some(mode) = &spec.permission_mode {
         // What forbids one of Codex's modes is the same for every account, so
         // its launch's own names for them need no translation here.
-        let forbids = |account: &Account| -> Result<bool, String> {
-            let recipe = computer.launch(spec, account)?;
-            let policies = &computer.policies;
-            Ok(managed_permission::forbids_mode_under(
-                policies, &recipe, provider, mode,
-            ))
-        };
-        let label = permission_mode::label(provider, mode);
-        if forbids(account)? {
-            return Err(format!(
-                "it would now run on {name}, which doesn't allow the permission mode {label}. Start it again with another one"
-            ));
-        }
-        if let Some(before) = before
-            && forbids(before)?
-        {
-            return Err(format!(
-                "it would now run on {name}, which allows the permission mode {label}, while the account it was accepted with doesn't. Start it again if that is meant"
-            ));
+        for (recipe, name) in [(right, name), (left, old)] {
+            if managed_permission::forbids_mode_under(
+                &computer.policies,
+                recipe,
+                spec.provider,
+                mode,
+            ) {
+                let label = permission_mode::label(spec.provider, mode);
+                return Err(because(format!(
+                    "and {name} doesn't allow the permission mode {label}"
+                )));
+            }
         }
     }
-    let mode = computer.starts_in(spec, account)?;
-    let shape = Shape::of(computer, spec, account)?;
-    if let Some(before) = before {
-        let same = mode == computer.starts_in(spec, before)?
-            && Shape::of(computer, spec, before)?
-                .zip(shape)
-                .is_some_and(|(before, after)| before.equals(&after));
-        return if same {
-            Ok(())
-        } else {
-            Err(format!(
-                "it would now run on {name}, and the permission settings of the two accounts differ or can't be compared. Start it again, with the account you want for it"
-            ))
-        };
+    let differences = Shape::of(computer, spec, before, left)
+        .zip(Shape::of(computer, spec, account, right))
+        .and_then(|(before, after)| before.differences(&after));
+    match differences {
+        None => Err(because(
+            "and cagents can't read the permission settings of both accounts to compare them"
+                .into(),
+        )),
+        Some(kinds) if !kinds.is_empty() => {
+            let kinds = Vec::from_iter(kinds).join(" and ");
+            Err(because(format!("whose {kinds} differ from those of {old}")))
+        }
+        Some(_) => Ok(()),
     }
-    let asks = mode.is_some_and(|mode| permission::acts_unasked(provider, &mode) == Some(false));
-    if asks && shape.is_some_and(|shape| shape.is_empty()) && !computer.project_brings(spec) {
-        Ok(())
-    } else {
-        Err(format!(
-            "the account it was accepted with was removed, so cagents can't tell whether it would be allowed more on {name}. Start it again, with the account you want for it"
-        ))
+}
+
+/// What a setting or file called `name` is about, for the person who reads why
+/// an agent didn't start.
+fn kind(name: &str) -> &'static str {
+    match name {
+        "permissions" | "allowedTools" | "rules" | "toolPermission" | "autoMode"
+        | "approval_policy" | "approvals_reviewer" => "permission rules",
+        "defaultMode" => "permission modes",
+        "sandbox" | "sandbox_mode" | "sandbox_workspace_write" | "enableTerminalSandbox" => {
+            "sandbox settings"
+        }
+        "hooks" | "hooks.json" | "disableAllHooks" => "hooks",
+        "mcpServers" | "mcp_servers" | "enabledMcpjsonServers" | "disabledMcpjsonServers" => {
+            "MCP servers"
+        }
+        "enabledPlugins" | "plugins" => "plugins",
+        "hasTrustDialogAccepted" | "projects" | "trustedWorkspaces" => "trusted projects",
+        "skills" => "skills",
+        "agents" => "agents",
+        "commands" => "commands",
+        _ => "settings",
     }
 }
 
@@ -212,73 +217,7 @@ impl Computer {
         if let Some(home) = &self.home {
             recipe.environment.insert("HOME".into(), home.clone());
         }
-        account.bind_home(&mut recipe).map_err(|error| {
-            format!(
-                "cagents can't tell which settings it would run with: {}. Start it again, with the account you want for it",
-                error.trim_end_matches('.')
-            )
-        })?;
-        Ok(recipe)
-    }
-
-    /// The mode an agent of `spec` starts in on `account`, as far as `spec` or
-    /// more than the account's own settings say it.
-    fn starts_in(&self, spec: &Spec, account: &Account) -> Result<Option<String>, String> {
-        if spec.permission_mode.is_some() {
-            return Ok(spec.permission_mode.clone());
-        }
-        let recipe = self.launch(spec, account)?;
-        Ok(match spec.provider {
-            // A managed account starts in the mode of the system's own.
-            Provider::Claude => {
-                chat::claude_configured_default_mode_under(&self.policies.claude, &recipe).or_else(
-                    || {
-                        let elsewhere = crate::device::is_remote()
-                            || std::env::var_os("CLAUDE_CODE_PERMISSION_MODE").is_some();
-                        (!elsewhere).then(|| "manual".into())
-                    },
-                )
-            }
-            Provider::Antigravity => chat::acp_permission_mode(&recipe, spec.provider),
-            Provider::Codex | Provider::Muse | Provider::Omp => None,
-        })
-    }
-
-    /// Whether the project of `spec` has settings of its provider's own, or may.
-    /// A linked worktree also has those of its repository's checkout.
-    fn project_brings(&self, spec: &Spec) -> bool {
-        let names: &[&str] = match spec.provider {
-            Provider::Claude => &[
-                ".claude/settings.json",
-                ".claude/settings.local.json",
-                ".mcp.json",
-            ],
-            Provider::Codex => &[".codex"],
-            Provider::Antigravity => &[".agents", ".agent", ".gemini"],
-            Provider::Muse | Provider::Omp => return true,
-        };
-        let home = self
-            .home
-            .as_ref()
-            .and_then(|home| fs::canonicalize(home).ok());
-        [&spec.target.directory, &spec.target.repository]
-            .into_iter()
-            .any(|place| {
-                let Ok(place) = fs::canonicalize(place) else {
-                    return true;
-                };
-                // The home's are the user's own, unless the agent works there.
-                place
-                    .ancestors()
-                    .take_while(|directory| {
-                        *directory == place || Some(*directory) != home.as_deref()
-                    })
-                    .any(|directory| {
-                        names.iter().any(|name| {
-                            tree(&directory.join(name), &[]).is_none_or(|files| !files.is_empty())
-                        })
-                    })
-            })
+        account.bind_home(&mut recipe).map(|()| recipe)
     }
 }
 
@@ -390,6 +329,13 @@ const CLAUDE_PROJECT_STATE: &[&str] = &[
     "mcpServers",
 ];
 
+/// The files of a project that Claude has it trusted for.
+const CLAUDE_PROJECT_FILES: &[&str] = &[
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".mcp.json",
+];
+
 type Settings = serde_json::Map<String, serde_json::Value>;
 
 /// The most that is read of an account's settings, or of one of its folders.
@@ -398,123 +344,136 @@ const FILE_LIMIT: usize = 10_000;
 
 /// Everything of an account that may shape an agent's permissions.
 struct Shape {
-    /// All its settings but the unrelated ones.
-    settings: Settings,
-    /// Its [`Files`], and its plugins where it enables any.
-    files: Vec<(PathBuf, &'static [&'static str])>,
+    /// All its settings but the unrelated ones, by their names.
+    settings: BTreeMap<(String, String), serde_json::Value>,
+    home: PathBuf,
+    files: Files,
 }
 
 impl Shape {
-    /// `None` where something can't be read, and may say anything.
-    fn of(computer: &Computer, spec: &Spec, account: &Account) -> Result<Option<Self>, String> {
-        let recipe = computer.launch(spec, account)?;
+    /// `None` where something can't be read, and may say anything. `recipe`
+    /// launches an agent of `spec` on `account`.
+    fn of(
+        computer: &Computer,
+        spec: &Spec,
+        account: &Account,
+        recipe: &LaunchRecipe,
+    ) -> Option<Self> {
         let home = account.home_directory(&|name| match name {
             "HOME" => computer.home.clone(),
             _ => std::env::var(name).ok(),
-        });
-        Ok(home.and_then(|home| Self::read(computer, spec, &recipe, &home)))
-    }
-
-    fn read(computer: &Computer, spec: &Spec, recipe: &LaunchRecipe, home: &Path) -> Option<Self> {
+        })?;
         let (mut settings, unrelated, files) = match spec.provider {
             Provider::Claude => (
-                json(&home.join("settings.json"))?,
+                read_json(&home.join("settings.json"))?,
                 CLAUDE_UNRELATED,
                 CLAUDE_FILES,
             ),
             Provider::Codex => (
-                toml(&home.join("config.toml"))?,
+                read_toml(&home.join("config.toml"))?,
                 CODEX_UNRELATED,
                 CODEX_FILES,
             ),
             Provider::Antigravity => (
-                json(&home.join("antigravity-cli/settings.json"))?,
+                read_json(&home.join("antigravity-cli/settings.json"))?,
                 ANTIGRAVITY_UNRELATED,
                 ANTIGRAVITY_FILES,
             ),
+            // They have no accounts to move between.
             Provider::Muse | Provider::Omp => return None,
         };
         for name in unrelated {
             settings.remove(*name);
         }
-        // Those that are installed but not enabled do nothing.
-        let enabled = ["enabledPlugins", "plugins"]
-            .iter()
-            .any(|name| settings.contains_key(*name));
-        let plugins: Files = if enabled { &[("plugins", &[])] } else { &[] };
+        let mut settings: BTreeMap<_, _> = settings
+            .into_iter()
+            .map(|(name, value)| ((String::new(), name), value))
+            .collect();
         if spec.provider == Provider::Claude {
-            let root = recipe
-                .environment
-                .get("CLAUDE_CONFIG_DIR")
-                .or(computer.home.as_ref())?;
-            let state = json(&Path::new(root).join(".claude.json"))?;
-            settings.extend(claude_state(&state, spec, computer.project_brings(spec)));
+            if spec.permission_mode.is_none() {
+                // A managed account starts in the mode of the system's own.
+                let managed = &computer.policies.claude;
+                let mode = chat::claude_configured_default_mode_under(managed, recipe);
+                let mode = mode.unwrap_or_else(|| "manual".into());
+                settings.insert((String::new(), "defaultMode".into()), mode.into());
+            }
+            let root = recipe.environment.get("CLAUDE_CONFIG_DIR");
+            let root = root.or(computer.home.as_ref())?;
+            let state = read_json(&Path::new(root).join(".claude.json"))?;
+            settings.extend(claude_state(&state, spec, computer.home.as_deref()));
         }
         Some(Self {
             settings,
-            files: files
-                .iter()
-                .chain(plugins)
-                .map(|(name, unrelated)| (home.join(name), *unrelated))
-                .collect(),
+            home,
+            files,
         })
     }
 
-    fn equals(&self, other: &Self) -> bool {
-        self.settings == other.settings
-            && self
-                .files
-                .iter()
-                .zip(&other.files)
-                .all(|((one, unrelated), (other, _))| {
-                    // Accounts often share these through a link.
-                    fs::canonicalize(one)
-                        .is_ok_and(|one| fs::canonicalize(other).is_ok_and(|other| one == other))
-                        || tree(one, unrelated)
-                            .is_some_and(|files| tree(other, unrelated) == Some(files))
-                })
-    }
-
-    fn is_empty(&self) -> bool {
-        self.settings.is_empty()
-            && self.files.iter().all(|(path, unrelated)| {
-                tree(path, unrelated).is_some_and(|files| files.is_empty())
-            })
+    /// The kinds of what `other` has otherwise. `None` where files that may
+    /// differ can't be read.
+    fn differences(&self, other: &Self) -> Option<BTreeSet<&'static str>> {
+        let mut found: BTreeSet<_> = self
+            .settings
+            .keys()
+            .chain(other.settings.keys())
+            .filter(|key| self.settings.get(*key) != other.settings.get(*key))
+            .map(|(_, name)| kind(name))
+            .collect();
+        for (name, unrelated) in self.files {
+            let (one, other) = (self.home.join(name), other.home.join(name));
+            // Accounts often share these through a link.
+            let shared = fs::canonicalize(&one)
+                .is_ok_and(|one| fs::canonicalize(&other).is_ok_and(|other| one == other));
+            if !shared && read_tree(&one, unrelated)? != read_tree(&other, unrelated)? {
+                found.insert(kind(name));
+            }
+        }
+        Some(found)
     }
 }
 
 /// What `state`, Claude's file of all it remembers and an account's sign-in,
-/// says of MCP servers and of the project of `spec`. Whether that is trusted
-/// matters only where it `brings` settings.
-fn claude_state(state: &Settings, spec: &Spec, brings: bool) -> Settings {
-    let mut found = Settings::new();
-    let mut keep = |place: &str, from: &Settings, name: &str| {
-        let value = from.get(name).filter(|value| {
-            !(value.is_null()
-                || **value == serde_json::Value::Bool(false)
-                || value.as_array().is_some_and(Vec::is_empty)
-                || value.as_object().is_some_and(Settings::is_empty))
-        });
-        if let Some(value) = value {
-            found.insert(format!(".claude.json {place} {name}"), value.clone());
-        }
-    };
-    keep("", state, "mcpServers");
-    let places: Vec<_> = [&spec.target.directory, &spec.target.repository]
-        .into_iter()
-        .flat_map(|place| [Some(place.clone()), fs::canonicalize(place).ok()])
-        .flatten()
-        .collect();
+/// says of MCP servers and of the project of `spec`, each by the project and
+/// its name. Whether that is trusted matters only where it brings settings,
+/// which those in the user's `home` are not.
+fn claude_state(
+    state: &Settings,
+    spec: &Spec,
+    home: Option<&str>,
+) -> BTreeMap<(String, String), serde_json::Value> {
+    let resolved = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let home = home.map(|home| resolved(Path::new(home)));
+    let places = [&spec.target.directory, &spec.target.repository];
+    // A linked worktree also has the local settings of its repository.
+    let brings = places.iter().any(|place| {
+        let place = resolved(place);
+        place
+            .ancestors()
+            .take_while(|directory| *directory == place || Some(*directory) != home.as_deref())
+            .any(|directory| {
+                CLAUDE_PROJECT_FILES
+                    .iter()
+                    .any(|file| fs::exists(directory.join(file)).unwrap_or(true))
+            })
+    });
     let projects = state.get("projects").and_then(serde_json::Value::as_object);
-    for (project, remembered) in projects.into_iter().flatten() {
-        if let Some(remembered) = remembered.as_object()
-            && places.iter().any(|place| place.starts_with(project))
-        {
-            for name in CLAUDE_PROJECT_STATE {
-                keep(project, remembered, name);
-            }
-            if brings {
-                keep(project, remembered, "hasTrustDialogAccepted");
+    let projects = projects.into_iter().flatten().filter_map(|(path, kept)| {
+        places
+            .iter()
+            .any(|place| place.starts_with(path) || resolved(place).starts_with(path))
+            .then_some((path.as_str(), kept.as_object()?))
+    });
+    let mut found = BTreeMap::new();
+    for (place, kept) in projects.chain([("", state)]) {
+        for (name, value) in kept {
+            let compared = CLAUDE_PROJECT_STATE.contains(&name.as_str())
+                || (brings && name == "hasTrustDialogAccepted");
+            let nothing = value.is_null()
+                || *value == serde_json::Value::Bool(false)
+                || value.as_array().is_some_and(Vec::is_empty)
+                || value.as_object().is_some_and(Settings::is_empty);
+            if compared && !nothing {
+                found.insert((place.to_owned(), name.clone()), value.clone());
             }
         }
     }
@@ -523,48 +482,24 @@ fn claude_state(state: &Settings, spec: &Spec, brings: bool) -> Settings {
 
 /// The settings in the JSON file at `path`, none where there is no file. `None`
 /// where they can't be read.
-fn json(path: &Path) -> Option<Settings> {
-    let Some(bytes) = read(path).ok()? else {
+fn read_json(path: &Path) -> Option<Settings> {
+    let Some(bytes) = read_tree(path, &[])?.remove(Path::new("")) else {
         return Some(Settings::new());
     };
     serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).ok()
 }
 
-/// [`json`] of a TOML file.
-fn toml(path: &Path) -> Option<Settings> {
-    let Some(bytes) = read(path).ok()? else {
+/// [`read_json`] of a TOML file.
+fn read_toml(path: &Path) -> Option<Settings> {
+    let Some(bytes) = read_tree(path, &[])?.remove(Path::new("")) else {
         return Some(Settings::new());
     };
-    let table: toml::Table = std::str::from_utf8(&bytes).ok()?.parse().ok()?;
-    match serde_json::to_value(table).ok()? {
-        serde_json::Value::Object(settings) => Some(settings),
-        _ => None,
-    }
-}
-
-/// The file at `path`, or `None` where there is none.
-fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    let metadata = match fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if is_missing(&error) => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    if !metadata.is_file() || metadata.len() > READ_LIMIT {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    fs::read(path).map(Some)
-}
-
-fn is_missing(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-    )
+    toml::from_str(std::str::from_utf8(&bytes).ok()?).ok()
 }
 
 /// The files at and under `root` by their paths there, but for `unrelated` ones.
 /// Empty where there are none, and `None` where they can't all be read.
-fn tree(root: &Path, unrelated: &[&str]) -> Option<BTreeMap<PathBuf, Vec<u8>>> {
+fn read_tree(root: &Path, unrelated: &[&str]) -> Option<BTreeMap<PathBuf, Vec<u8>>> {
     let mut files = BTreeMap::new();
     let mut pending = vec![root.to_owned()];
     let (mut seen, mut room) = (0, READ_LIMIT);
@@ -583,14 +518,19 @@ fn tree(root: &Path, unrelated: &[&str]) -> Option<BTreeMap<PathBuf, Vec<u8>>> {
                     pending.push(entry.ok()?.path());
                 }
             }
-            Ok(_) => {
-                let bytes = read(&path).ok()??;
+            Ok(metadata) if metadata.is_file() && metadata.len() <= room => {
+                let bytes = fs::read(&path).ok()?;
                 room = room.checked_sub(bytes.len() as u64)?;
                 files.insert(inside, bytes);
             }
             // A link in it to nothing may yet lead somewhere.
-            Err(error) if path == root && is_missing(&error) => {}
-            Err(_) => return None,
+            Err(error)
+                if path == root
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) => {}
+            _ => return None,
         }
     }
     Some(files)
@@ -657,9 +597,9 @@ mod tests {
             self.having(&[(file, settings)])
         }
 
-        /// Whether an agent accepted in `mode` on `before`, or on an account
-        /// that was removed, goes on on `after`.
-        fn go(&self, mode: &str, before: Option<&Account>, after: &Account) -> bool {
+        /// Why an agent accepted in `mode` on `before` doesn't start on `after`,
+        /// if it doesn't.
+        fn refusal(&self, mode: &str, before: &Account, after: &Account) -> Option<String> {
             let spec = Spec {
                 provider: self.provider,
                 account: None,
@@ -673,227 +613,206 @@ mod tests {
                 permission_mode: Some(mode.to_owned()),
                 reasoning_effort: None,
             };
-            let kept = keep_permission(&self.computer, &spec, before, after, "Work");
-            if let Err(why) = &kept {
-                assert!(why.contains("Start it again"), "{why}");
+            let (before, after) = ((before, "Home"), (after, "Work"));
+            let why = keep_permission(&self.computer, &spec, before, after).err()?;
+            assert!(why.contains("uses Work, "), "{why}");
+            assert!(why.contains("Start it again with the account"), "{why}");
+            let files = self.directory.path().to_str().unwrap();
+            assert!(!why.contains(files), "{why}");
+            Some(why)
+        }
+
+        fn moves(&self, mode: &str, before: &Account, after: &Account) -> bool {
+            self.refusal(mode, before, after).is_none()
+        }
+
+        /// Checks that agents move between two accounts neither way, for their
+        /// `kind` differs.
+        fn refuses(&self, mode: &str, [one, other]: [&Account; 2], kind: &str) {
+            for (before, after) in [(one, other), (other, one)] {
+                let why = self.refusal(mode, before, after).expect(kind);
+                let said = format!("whose {kind} differ from those of Home.");
+                assert!(why.contains(&said), "{why}");
             }
-            kept.is_ok()
         }
 
         /// Checks that accounts with the settings `one` and `other` don't take
         /// each other's agents, while ones with the same settings do.
-        fn differ(&self, mode: &str, one: &str, other: &str) {
-            let accounts = [self.with(one), self.with(other)];
-            let [one_account, other_account] = &accounts;
-            assert!(!self.go(mode, Some(one_account), other_account), "{one}");
-            assert!(!self.go(mode, Some(other_account), one_account), "{other}");
+        fn differ(&self, mode: &str, one: &str, other: &str, kind: &str) {
+            let accounts = [one, other].map(|settings| self.with(settings));
+            self.refuses(mode, accounts.each_ref(), kind);
             for (account, settings) in accounts.iter().zip([one, other]) {
-                let same = self.with(settings);
-                assert!(self.go(mode, Some(account), &same), "{settings}");
+                assert!(
+                    self.moves(mode, account, &self.with(settings)),
+                    "{settings}"
+                );
             }
         }
 
         /// The same of accounts that differ in the one file.
-        fn differ_in(&self, mode: &str, file: &str, text: &str) {
+        fn differ_in(&self, mode: &str, file: &str, text: &str, kind: &str) {
             let (has, plain) = (self.having(&[(file, text)]), self.having(&[]));
-            assert!(!self.go(mode, Some(&has), &plain), "{file} lost");
-            assert!(!self.go(mode, Some(&plain), &has), "{file} gained");
-            assert!(!self.go(mode, None, &has), "{file} after a removal");
-            assert!(self.go(mode, Some(&has), &self.having(&[(file, text)])));
+            self.refuses(mode, [&has, &plain], kind);
+            assert!(self.moves(mode, &has, &self.having(&[(file, text)])));
         }
 
         fn agree(&self, mode: &str, one: &str, other: &str) {
-            assert!(self.go(mode, Some(&self.with(one)), &self.with(other)));
-            assert!(self.go(mode, None, &self.with(other)));
+            assert!(self.moves(mode, &self.with(one), &self.with(other)));
+        }
+
+        fn unreadable(&self, mode: &str) {
+            let [one, other] = ["not settings"; 2].map(|settings| self.with(settings));
+            let why = self.refusal(mode, &one, &other).unwrap();
+            assert!(why.contains("can't read"), "{why}");
         }
     }
 
     #[test]
     fn a_claude_agent_needs_the_same_permission_settings() {
         let claude = Accounts::of(Provider::Claude);
-        for settings in [
-            r#"{"something-new":true}"#,
-            r#"{"autoMode":{"allow":["anything"]}}"#,
-            r#"{"enabledPlugins":{"guard@tools":true}}"#,
-            r#"{"sandbox":{"enabled":true}}"#,
-            r#"{"permissions":{"allow":["Bash(ls:*)"]}}"#,
-            r#"{"permissions":{"deny":["Bash(rm:*)"]}}"#,
-            r#"{"permissions":{"additionalDirectories":["/srv"]}}"#,
+        for (settings, kind) in [
+            (r#"{"something-new":true}"#, "settings"),
+            (r#"{"autoMode":{"allow":["any"]}}"#, "permission rules"),
+            (r#"{"enabledPlugins":{"guard@tools":true}}"#, "plugins"),
+            (r#"{"sandbox":{"enabled":true}}"#, "sandbox settings"),
+            (
+                r#"{"permissions":{"allow":["Bash(ls:*)"]}}"#,
+                "permission rules",
+            ),
+            (
+                r#"{"permissions":{"deny":["Bash(rm:*)"]}}"#,
+                "permission rules",
+            ),
         ] {
-            claude.differ("default", "{}", settings);
-            claude.differ("acceptEdits", "{}", settings);
-            assert!(!claude.go("default", None, &claude.with(settings)));
+            claude.differ("default", "{}", settings, kind);
+            claude.differ("acceptEdits", "{}", settings, kind);
         }
         let hooks = r#""hooks":{"PreToolUse":[{"hooks":[]}]}"#;
         claude.differ(
             "default",
             &format!("{{{hooks}}}"),
             &format!(r#"{{{hooks},"disableAllHooks":true}}"#),
+            "hooks",
         );
-        claude.differ_in("default", "agents/helper.md", "permissionMode: auto");
-        claude.differ_in("default", "skills/deploy/SKILL.md", "allowed-tools: Bash");
+        claude.differ(
+            "default",
+            r#"{"sandbox":{},"hooks":{}}"#,
+            r#"{"sandbox":{"enabled":true}}"#,
+            "hooks and sandbox settings",
+        );
+        claude.differ_in("default", "agents/a.md", "permissionMode: auto", "agents");
+        claude.differ_in(
+            "default",
+            "skills/a/SKILL.md",
+            "allowed-tools: Bash",
+            "skills",
+        );
         claude.agree(
             "default",
             r#"{"model":"opus","theme":"dark"}"#,
             r#"{"theme":"light"}"#,
         );
-        let unreadable = claude.with("not json");
-        assert!(!claude.go("default", Some(&unreadable), &claude.with("not json")));
+        claude.unreadable("default");
     }
 
     /// Its state holds MCP servers and what a project was allowed, among much
     /// that says nothing of permissions.
     #[test]
     fn a_claude_agent_needs_the_same_project_state() {
-        let claude = Accounts::of(Provider::Claude);
-        let worktree = claude.directory.path().join("worktree");
-        let state = |remembered: &str| {
+        let state = |claude: &Accounts, remembered: &str| {
+            let worktree = claude.directory.path().join("worktree");
             let state = format!(r#"{{"numStartups":4,"projects":{{{worktree:?}:{remembered}}}}}"#);
             claude.having(&[(".claude.json", state.as_str())])
         };
-        let plain = claude.having(&[]);
-        let allows = state(r#"{"allowedTools":["Bash"]}"#);
-        assert!(!claude.go("default", Some(&plain), &allows));
-        let trusts = state(r#"{"allowedTools":[],"hasTrustDialogAccepted":true}"#);
-        assert!(claude.go("default", Some(&plain), &trusts));
-        // Trust decides what the project's own settings may do.
-        claude.write("worktree/.claude/settings.json", "{}");
-        assert!(!claude.go("default", Some(&plain), &trusts));
-        assert!(claude.go("default", Some(&plain), &plain));
+        // The main checkout's local settings apply in its linked worktrees too.
+        for brings in ["worktree", "repository"] {
+            let claude = Accounts::of(Provider::Claude);
+            let plain = claude.having(&[]);
+            let allows = state(&claude, r#"{"allowedTools":["Bash"]}"#);
+            claude.refuses("default", [&plain, &allows], "permission rules");
+            let trusts = r#"{"allowedTools":[],"hasTrustDialogAccepted":true}"#;
+            let trusts = state(&claude, trusts);
+            assert!(claude.moves("default", &plain, &trusts));
+            // Trust decides what the project's own settings may do.
+            claude.write(Path::new(brings).join(".claude/settings.local.json"), "{}");
+            claude.refuses("default", [&plain, &trusts], "trusted projects");
+            assert!(claude.moves("default", &plain, &claude.having(&[])));
+        }
+        Accounts::of(Provider::Claude).differ_in(
+            "default",
+            ".claude.json",
+            r#"{"mcpServers":{"files":{"command":"files"}}}"#,
+            "MCP servers",
+        );
     }
 
     #[test]
     fn a_codex_agent_needs_the_same_permission_settings() {
         let codex = Accounts::of(Provider::Codex);
-        for settings in [
-            "something_new = true",
-            r#"approvals_reviewer = "auto_review""#,
-            "[features]\nhooks = false",
-            "[sandbox_workspace_write]\nnetwork_access = true",
+        for (settings, kind) in [
+            ("something_new = true", "settings"),
+            (r#"approvals_reviewer = "auto_review""#, "permission rules"),
+            ("[features]\nhooks = false", "settings"),
+            (
+                "[sandbox_workspace_write]\nnetwork_access = true",
+                "sandbox settings",
+            ),
         ] {
-            codex.differ("never/read-only", "", settings);
-            codex.differ("on-request/workspace-write", "", settings);
-            assert!(!codex.go("on-request/read-only", None, &codex.with(settings)));
+            codex.differ("never/read-only", "", settings, kind);
+            codex.differ("on-request/workspace-write", "", settings, kind);
         }
-        codex.differ_in("on-request/read-only", "hooks.json", "{}");
+        let mode = "on-request/read-only";
+        codex.differ_in(mode, "hooks.json", "{}", "hooks");
         codex.differ_in(
-            "on-request/read-only",
+            mode,
             "rules/default.rules",
             r#"network_rule(host="example.com", protocol="https", decision="deny")"#,
+            "permission rules",
         );
-        codex.agree(
-            "on-request/read-only",
-            "model = \"a\"\n[tui]\ntheme = \"dark\"",
-            "model = \"b\"",
-        );
-        let unreadable = codex.with("not toml");
-        assert!(!codex.go("never", Some(&unreadable), &codex.with("not toml")));
-    }
-
-    /// `never` alone leaves the sandbox to the account.
-    #[test]
-    fn a_codex_policy_without_a_sandbox_takes_no_other_one() {
-        let codex = Accounts::of(Provider::Codex);
+        // `never` alone leaves the sandbox to the account.
         codex.differ(
             "never",
             r#"sandbox_mode = "read-only""#,
             r#"sandbox_mode = "danger-full-access""#,
+            "sandbox settings",
         );
-        assert!(!codex.go("never", None, &codex.with("")));
+        codex.agree(
+            mode,
+            "model = \"a\"\n[tui]\ntheme = \"dark\"",
+            "model = \"b\"",
+        );
+        codex.unreadable(mode);
     }
 
     #[test]
     fn an_antigravity_agent_needs_the_same_permission_settings() {
         let antigravity = Accounts::of(Provider::Antigravity);
-        for settings in [
-            r#"{"something-new":true}"#,
-            r#"{"toolPermission":"strict"}"#,
-            r#"{"permissions":{"deny":["command(rm)"]}}"#,
+        for (one, other, kind) in [
+            ("{}", r#"{"something-new":true}"#, "settings"),
+            ("{}", r#"{"toolPermission":"strict"}"#, "permission rules"),
+            (
+                r#"{"toolPermission":"strict","permissions":{"deny":["command(rm)"]}}"#,
+                r#"{"toolPermission":"strict"}"#,
+                "permission rules",
+            ),
+            (
+                r#"{"toolPermission":"proceed-in-sandbox"}"#,
+                r#"{"toolPermission":"proceed-in-sandbox","enableTerminalSandbox":true}"#,
+                "sandbox settings",
+            ),
         ] {
-            antigravity.differ("default", "{}", settings);
-            assert!(!antigravity.go("default", None, &antigravity.with(settings)));
+            antigravity.differ("default", one, other, kind);
         }
-        antigravity.differ(
-            "default",
-            r#"{"toolPermission":"proceed-in-sandbox"}"#,
-            r#"{"toolPermission":"proceed-in-sandbox","enableTerminalSandbox":true}"#,
-        );
-        antigravity.differ(
-            "default",
-            r#"{"toolPermission":"strict","permissions":{"deny":["command(rm)"]}}"#,
-            r#"{"toolPermission":"strict"}"#,
-        );
-        antigravity.differ_in("default", "config/hooks.json", "{}");
+        antigravity.differ_in("default", "config/hooks.json", "{}", "settings");
         antigravity.agree(
             "default",
             r#"{"model":"a","colorScheme":"dark"}"#,
             r#"{"model":"b"}"#,
         );
+        antigravity.unreadable("default");
         // cagents installs its own plugin for each account.
         let installed = antigravity.having(&[("config/plugins/cagents/hooks.json", "{}")]);
-        assert!(antigravity.go("default", Some(&antigravity.with("{}")), &installed));
-        assert!(antigravity.go("default", None, &installed));
-    }
-
-    /// Only a mode that approves nothing is safe without the old settings.
-    #[test]
-    fn a_removed_accounts_agent_goes_on_only_where_it_asks() {
-        for (provider, asks, acts) in [
-            (Provider::Claude, "default", "acceptEdits"),
-            (
-                Provider::Codex,
-                "on-request/read-only",
-                "on-request/workspace-write",
-            ),
-            (Provider::Antigravity, "default", "bypassPermissions"),
-        ] {
-            let accounts = Accounts::of(provider);
-            let plain = accounts.having(&[]);
-            assert!(accounts.go(asks, None, &plain), "{asks}");
-            assert!(!accounts.go(acts, None, &plain), "{acts}");
-        }
-    }
-
-    /// The main checkout's settings apply in its linked worktrees too.
-    #[test]
-    fn a_removed_accounts_agent_needs_a_project_without_settings() {
-        for (provider, mode, file, text) in [
-            (
-                Provider::Claude,
-                "default",
-                ".claude/settings.local.json",
-                r#"{"sandbox":{"enabled":true}}"#,
-            ),
-            (
-                Provider::Claude,
-                "default",
-                ".claude/settings.local.json",
-                r#"{"permissions":{"defaultMode":"acceptEdits"}}"#,
-            ),
-            (
-                Provider::Codex,
-                "never/read-only",
-                ".codex/rules/project.rules",
-                r#"prefix_rule(pattern=["rm"], decision="allow")"#,
-            ),
-            (
-                Provider::Codex,
-                "on-request/read-only",
-                ".codex/config.toml",
-                r#"approvals_reviewer = "auto_review""#,
-            ),
-            (Provider::Antigravity, "default", ".agents/hooks.json", "{}"),
-        ] {
-            for place in ["repository", "worktree"] {
-                let accounts = Accounts::of(provider);
-                let plain = accounts.having(&[]);
-                assert!(accounts.go(mode, None, &plain));
-                accounts.write(Path::new(place).join(file), text);
-                assert!(!accounts.go(mode, None, &plain), "{place}/{file}");
-                // It applies to both accounts alike.
-                assert!(accounts.go(mode, Some(&plain), &accounts.having(&[])));
-            }
-        }
+        assert!(antigravity.moves("default", &antigravity.with("{}"), &installed));
     }
 
     #[test]
@@ -901,32 +820,37 @@ mod tests {
         let claude = Accounts::of(Provider::Claude);
         let bypass = "bypassPermissions";
         let forbids = r#"{"permissions":{"disableBypassPermissionsMode":"disable"}}"#;
-        claude.differ("default", "{}", forbids);
-        let (forbids, plain) = (claude.with(forbids), claude.with("{}"));
-        assert!(!claude.go(bypass, Some(&forbids), &plain));
-        assert!(!claude.go(bypass, Some(&plain), &forbids));
-        assert!(claude.go(bypass, Some(&plain), &claude.with("{}")));
-        claude.write(
-            "policy/claude/managed-settings.json",
-            r#"{"permissions":{"disableBypassPermissionsMode":"disable"}}"#,
-        );
-        assert!(!claude.go(bypass, Some(&plain), &claude.with("{}")));
+        let plain = claude.with("{}");
+        let allows = |before: &Account, after: &Account| {
+            let why = claude.refusal(bypass, before, after);
+            assert!(
+                why.iter().all(|why| why.contains("doesn't allow")),
+                "{why:?}"
+            );
+            why.is_none()
+        };
+        assert!(!allows(&claude.with(forbids), &plain));
+        assert!(!allows(&plain, &claude.with(forbids)));
+        assert!(allows(&plain, &claude.with("{}")));
+        claude.write("policy/claude/managed-settings.json", forbids);
+        assert!(!allows(&plain, &claude.with("{}")));
     }
 
     /// Accounts often share a folder, which then needs no reading.
     #[test]
     fn accounts_that_share_their_files_are_the_same() {
         let codex = Accounts::of(Provider::Codex);
-        let (one, other) = (codex.having(&[]), codex.having(&[]));
+        let accounts = [codex.having(&[]), codex.having(&[])];
         codex.write("shared/default.rules", "");
         let shared = codex.directory.path().join("shared");
         // It can't be read whole, for it leads nowhere.
         std::os::unix::fs::symlink("nowhere", shared.join("broken.rules")).unwrap();
-        for account in [&one, &other] {
+        for account in &accounts {
             let home = account.home_directory(&|_| None).unwrap();
             std::os::unix::fs::symlink(&shared, home.join("rules")).unwrap();
         }
-        assert!(codex.go("on-request/read-only", Some(&one), &other));
-        assert!(!codex.go("on-request/read-only", Some(&one), &codex.having(&[])));
+        let [one, other] = &accounts;
+        assert!(codex.moves("on-request/read-only", one, other));
+        assert!(!codex.moves("on-request/read-only", one, &codex.having(&[])));
     }
 }

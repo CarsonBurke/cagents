@@ -1,8 +1,7 @@
 //! Which account a new agent starts on once it gets the slot it waited for.
 use super::*;
 use crate::{
-    account::UsageStatus,
-    agent_execution::{concurrency::Setting, permission::acts_unasked},
+    account::UsageStatus, agent_execution::concurrency::Setting,
     host::agent_execution::account_selection::tests::Accounts,
 };
 use std::path::PathBuf;
@@ -120,7 +119,26 @@ impl Waiting {
             0,
             "nothing is held for an agent that won't start"
         );
-        run.result.diagnostic.unwrap()
+        assert!(!waits_for_slot(&self.host, run.id));
+        self.keeps_its_prompt();
+        let why = run.result.diagnostic.unwrap();
+        assert!(why.contains("Start"), "it says what to do: {why}");
+        why
+    }
+
+    /// Checks that the prompt of an agent that ended before it started can
+    /// still be read whole, and that nothing sends it by itself.
+    fn keeps_its_prompt(&self) {
+        super::super::start_queued(&self.host, |_| false).unwrap();
+        let operation = Operation::Submitted(self.request.idempotency_key.clone());
+        let reply = super::super::process(&self.host, Authority::default(), operation).unwrap();
+        let Reply::Submitted(Some(submitted)) = reply else {
+            panic!("the request is still known");
+        };
+        assert_eq!(submitted.request.prompt, self.request.prompt);
+        assert_eq!(submitted.accepted.run.state, State::Failed);
+        assert_eq!(prompts(&self.root), 0);
+        assert!(!self.root.join("spawns").exists(), "a provider started");
     }
 }
 
@@ -210,35 +228,22 @@ fn a_waiting_agent_stays_on_the_account_named_for_it() {
     waiting.ran_on(&waiting.accounts.default);
 }
 
-/// Nobody chose another account for an agent whose own was named.
+/// Nothing is left to compare its permissions with, so it doesn't move, also
+/// where its project was given another account.
 #[test]
-fn a_waiting_agent_ends_with_the_account_named_for_it() {
-    if isolated(&name("a_waiting_agent_ends_with_the_account_named_for_it")).is_some() {
-        return;
-    }
-    let waiting = Waiting::new(|spec, accounts| spec.account = Some(accounts.default.id()));
-    remove(&waiting.accounts, &waiting.accounts.default);
-    let (run, _) = waiting.starts();
-    assert_eq!(run.state, State::Failed);
-    let why = run.result.diagnostic.unwrap();
-    assert!(why.contains("removed"), "{why}");
-}
-
-#[test]
-fn a_waiting_agent_whose_account_was_removed_starts_on_another() {
-    if isolated(&name(
-        "a_waiting_agent_whose_account_was_removed_starts_on_another",
-    ))
-    .is_some()
-    {
+fn a_waiting_agent_ends_with_its_account() {
+    if isolated(&name("a_waiting_agent_ends_with_its_account")).is_some() {
         return;
     }
     let waiting = Waiting::new(|_, _| {});
     let accounts = &waiting.accounts;
-    accounts.edit(|registry| registry.set_default(&accounts.other));
+    chosen(accounts, waiting.project(), &accounts.other);
     remove(accounts, &accounts.default);
-    let agent = waiting.ran_on(&accounts.other);
-    assert_eq!(agent.spec.permission_mode, None);
+    let why = waiting.refused();
+    assert!(
+        why.contains("account was removed. Start again with the account you want"),
+        "{why}"
+    );
 }
 
 /// A daemon that ended with the slot taken and nothing else done leaves an
@@ -293,28 +298,27 @@ fn a_waiting_agent_does_not_start_where_its_permission_mode_is_forbidden() {
     assert!(why.contains("permission mode YOLO"), "{why}");
 }
 
-/// One that left its mode to its account's settings doesn't start where the
-/// settings allow what the removed account may not have.
+/// The reason names what differs, and neither its value nor its file.
 #[test]
-fn a_waiting_agent_without_a_mode_gets_no_more_permission_elsewhere() {
+fn a_waiting_agent_does_not_start_where_its_permissions_differ() {
     if isolated(&name(
-        "a_waiting_agent_without_a_mode_gets_no_more_permission_elsewhere",
+        "a_waiting_agent_does_not_start_where_its_permissions_differ",
     ))
     .is_some()
     {
         return;
     }
     let waiting = Waiting::new(|_, _| {});
-    assert_eq!(waiting.accepted.agent.spec.permission_mode, None);
-    assert_eq!(acts_unasked(Provider::Claude, "acceptEdits"), Some(true));
+    let other = &waiting.accounts.other;
     std::fs::write(
-        waiting.root.join("home/.claude/settings.json"),
-        r#"{"permissions":{"defaultMode":"acceptEdits"}}"#,
+        home(other).join("settings.json"),
+        r#"{"permissions":{"allow":["Bash(deploy:*)"]}}"#,
     )
     .unwrap();
-    remove(&waiting.accounts, &waiting.accounts.default);
+    chosen(&waiting.accounts, waiting.project(), other);
     let why = waiting.refused();
-    assert!(why.contains("was removed"), "{why}");
+    assert!(why.contains("whose permission rules differ"), "{why}");
+    assert!(!why.contains("deploy"), "{why}");
 }
 
 #[test]

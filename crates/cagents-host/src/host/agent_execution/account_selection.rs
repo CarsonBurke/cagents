@@ -957,14 +957,21 @@ impl AccountSelection {
                 .ok_or_else(|| {
                     // A home a lost account list no longer names is not removed:
                     // the daemon restores it if its provider confirms the login.
-                    if self.is_restorable(spec.provider, id) {
+                    let home = id
+                        .as_str()
+                        .split_once('/')
+                        .and_then(|(_, key)| uuid::Uuid::parse_str(key).ok())
+                        .zip(homes);
+                    if home.is_some_and(|(key, homes)| {
+                        homes.is_restorable(&self.registry, spec.provider, key)
+                    }) {
                         "The selected provider account isn't in the account list, but its files are still on this device. cagents restores it if its provider still reports a sign-in to it, so try again shortly; otherwise choose another account.".into()
-                    } else if self.home_of(id).is_some_and(|(key, homes)| {
+                    } else if home.is_some_and(|(key, homes)| {
                         homes.sign_in_was_released(&self.registry, spec.provider, key)
                     }) {
                         released_sign_in(spec.provider)
                     } else {
-                        "The selected provider account was removed".into()
+                        "The selected provider account was removed. Start again with the account you want.".into()
                     }
                 }),
             None => {
@@ -983,41 +990,24 @@ impl AccountSelection {
         }
     }
 
-    /// The key `id` names a home by, with the homes to look for it in.
-    fn home_of(&self, id: &AccountId) -> Option<(uuid::Uuid, &Homes)> {
-        id.as_str()
-            .split_once('/')
-            .and_then(|(_, key)| uuid::Uuid::parse_str(key).ok())
-            .zip(self.homes.as_ref())
-    }
-
-    /// Whether the account `id`, which isn't listed, may be listed again.
-    fn is_restorable(&self, provider: Provider, id: &AccountId) -> bool {
-        self.home_of(id)
-            .is_some_and(|(key, homes)| homes.is_restorable(&self.registry, provider, key))
-    }
-
-    /// Whether an agent nobody named an account for, accepted with `spec` and
-    /// not started yet, is to be given its account again: its project was
-    /// given another one since, or its own was removed. A default that
-    /// changed since doesn't move it.
-    pub(in crate::host) fn is_outdated(&self, spec: &Spec) -> bool {
-        let provider = spec.provider;
-        let Some(id) = &spec.account else {
-            return false;
+    /// The account an agent nobody named one for was accepted on with `spec`,
+    /// and the other one its project was given since. `None` where it stays: a
+    /// default that changed doesn't move it, and an account that is gone ends
+    /// it.
+    pub(in crate::host) fn given_by_project(&self, spec: &Spec) -> Option<(Account, Account)> {
+        let (provider, project) = (spec.provider, &spec.target.repository);
+        let id = spec.account.as_ref()?;
+        let system = Account::system(provider);
+        let before = if *id == system.id() {
+            system
+        } else {
+            self.account(provider, id)?
         };
-        let project = &spec.target.repository;
         // A project whose own account is gone falls back on the default.
-        let elsewhere = self
-            .registry
+        self.registry
             .fixed_account(project, provider, self.homes.as_ref())
-            .is_some_and(|chosen| {
-                chosen.id() != *id && self.registry.is_project_default(project, &chosen)
-            });
-        elsewhere
-            || (*id != Account::system(provider).id()
-                && self.account(provider, id).is_none()
-                && !self.is_restorable(provider, id))
+            .filter(|given| *given != before && self.registry.is_project_default(project, given))
+            .map(|given| (before, given))
     }
 
     /// Where new work nobody named an account for starts. The reader's
