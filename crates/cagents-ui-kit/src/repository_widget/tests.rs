@@ -3289,6 +3289,32 @@ fn a_file_notice_offers_no_save_while_a_recovery_is_pending() {
 }
 
 #[test]
+fn the_toolbar_offers_no_save_while_a_recovery_is_pending() {
+    let card = CardId::new();
+    let mut runtime = RepositoryRuntime::post_persist_warning_fixture(card);
+    let DocumentState::Editable(document) = &mut runtime.document else {
+        panic!("document should remain editable");
+    };
+    document.dirty = true;
+    let disabled = |runtime: &RepositoryRuntime| {
+        let toolbar = selected_file_toolbar(card, runtime).expect("a selected file has a toolbar");
+        let controls = element_controls(toolbar);
+        let mut saves = controls
+            .iter()
+            .filter(|(label, _)| label.starts_with("Save unsaved changes"));
+        saves.next().expect("the toolbar has a Save button").1
+    };
+    assert!(!disabled(&runtime));
+    let held = crate::recovery_authority::RecoverySlot::reserve()
+        .unwrap()
+        .retain("a kept file".into(), || Ok(()));
+    runtime.editor_recovery = Some(held.clone());
+    assert!(disabled(&runtime));
+    held.retry().unwrap();
+    assert!(!disabled(&runtime));
+}
+
+#[test]
 fn pre_persist_failure_keeps_original_baseline_and_unsaved_buffer_dirty() {
     let card = CardId::new();
     let (mut runtime, _) = RepositoryRuntime::post_persist_failure_fixture(card);

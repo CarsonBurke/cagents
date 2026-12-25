@@ -544,7 +544,7 @@ pub(crate) fn read_file_at(
 }
 
 /// What some editors begin a file with to say that it is UTF-8.
-pub(crate) const BYTE_ORDER_MARK: &str = "\u{feff}";
+pub const BYTE_ORDER_MARK: &str = "\u{feff}";
 
 /// `text`, read from a file, as an editor shows it.
 pub fn without_byte_order_mark(text: &str) -> &str {

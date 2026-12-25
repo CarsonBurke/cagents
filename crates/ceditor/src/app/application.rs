@@ -280,6 +280,9 @@ impl Application for Editor {
         if let Some(notice) = cagents::diagnostics::take_notice() {
             self.push_notice(notice.to_owned());
         }
+        while let Some(notice) = cagents_ui_kit::editor::unsaved::take_notice() {
+            self.push_notice(notice);
+        }
         self.tab_history.observe(self.active);
         let had_notices = self.has_notices();
         let previous_tabs = (self.active, self.tabs.len());
