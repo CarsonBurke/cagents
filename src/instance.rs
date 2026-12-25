@@ -98,6 +98,10 @@ const ACTIVATION_SOCKET_FILE: &str = if IS_DEVELOPMENT {
 };
 const ACTIVATION_IO_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_ACTIVATION_LINE_BYTES: usize = 4096;
+/// The longest answer to a [`UiUpdateRequest`] that its updater reads: a line
+/// without its end.
+#[cfg(feature = "ui")]
+pub const MAX_UPDATE_ANSWER_BYTES: usize = MAX_ACTIVATION_LINE_BYTES - 1;
 #[cfg(feature = "ui")]
 const PRIVATE_SOCKET_MODE: libc::mode_t = 0o600;
 #[cfg(target_os = "linux")]
