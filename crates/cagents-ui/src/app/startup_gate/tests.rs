@@ -814,6 +814,62 @@ fn a_launched_window_opens_with_a_layout_it_cannot_use() {
     );
 }
 
+/// A window that opens although its store can't be opened says why its panes
+/// are missing. One the launcher waits for hands the reason back instead.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_window_opened_without_its_store_says_why() {
+    const CHILD: &str = "CAGENTS_TEST_UNREADABLE_STORE_LAUNCH";
+    let Ok(launched) = std::env::var(CHILD) else {
+        for launched in ["0", "1"] {
+            let root = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::startup_gate::tests::a_window_opened_without_its_store_says_why",
+                    "--nocapture",
+                ])
+                .env(CHILD, launched)
+                .env(instance::UI_LAUNCH_HANDSHAKE_ENV, launched)
+                .env("XDG_CONFIG_HOME", root.path().join("config"))
+                .env("XDG_DATA_HOME", root.path().join("data"))
+                .env("XDG_STATE_HOME", root.path().join("state"))
+                .env("XDG_RUNTIME_DIR", root.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{launched}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    };
+
+    let database = SessionRuntime::default_database_path().unwrap();
+    std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+    std::fs::write(&database, "not a database ".repeat(100)).unwrap();
+    let Err(refused) = SessionRuntime::open_default().map(drop) else {
+        panic!("the fixture store opened");
+    };
+    match Cagents::load_startup(false) {
+        Err(error) => {
+            assert_eq!(launched, "1");
+            assert!(error.contains(&refused.to_string()), "{error}");
+        }
+        Ok(startup) => {
+            assert_eq!(launched, "0");
+            assert!(startup.bootstrap.session.is_none());
+            let [failure] = startup.bootstrap.status.as_slice() else {
+                panic!("one failure is told");
+            };
+            assert!(failure.headline.contains("saved panes"));
+            assert_eq!(failure.cause, refused.to_string());
+        }
+    }
+}
+
 /// Answers the inspection the gate itself reserved, as its worker would.
 fn answer_reserved(app: &mut Cagents, state: Result<StartupState, String>) -> Task<Message> {
     let context = app

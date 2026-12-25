@@ -914,7 +914,7 @@ impl Cagents {
         if let Some(failure) = &status {
             tracing::warn!(cause = %failure.cause, "opening with the default settings");
         }
-        let status = Vec::from_iter(status);
+        let mut status = Vec::from_iter(status);
         if settings.experiment(settings::Experiment::MultiDeviceWindow) {
             crate::device::offer_local_identity();
         }
@@ -970,6 +970,13 @@ impl Cagents {
                 if strict {
                     return Err(format!("could not restore this window: {error}"));
                 }
+                let cause = error.to_string();
+                tracing::error!(%cause, "opening without the window's saved state");
+                status.push(StartupFailure {
+                    headline: "Couldn't open this window's saved panes and projects, so it opened without them.",
+                    cause,
+                    key: None,
+                });
                 let save_health = SaveHealthState::writer_unavailable(default_database_path);
                 (
                     None,
