@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 /// Raised when a row or what is read from the transcripts changes meaning; a
 /// file of any other version is made again.
-const SCHEMA: i32 = 1;
+const SCHEMA: i32 = 2;
 /// Messages worth another thread to search.
 const SHARE: i64 = 4_096;
 /// The words of a query that are looked for, each a bit of

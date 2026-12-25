@@ -96,6 +96,9 @@ pub struct Scan {
     /// and whether each came from a record of its own rather than one a
     /// fork copied from the conversation it was forked from.
     directories: Vec<(PathBuf, bool)>,
+    /// The user set a Codex goal whose text is in a record still to come,
+    /// which a later read may be the one to reach.
+    long_goal_asked: bool,
     found: Summary,
 }
 
@@ -264,6 +267,7 @@ pub(crate) fn listen(
     let mut place = Scan {
         offset: scan.offset,
         identity: scan.identity,
+        long_goal_asked: scan.long_goal_asked,
         ..Scan::default()
     };
     place.boundary = boundary(&mut file, &place)?;
@@ -502,8 +506,6 @@ struct Records<'a> {
     newest_prompt: Option<Option<(String, bool)>>,
     /// Every message as it was written, when a reader wants them all.
     said: Option<Vec<Said>>,
-    /// The user set a Codex goal whose text is in a record still to come.
-    long_goal_asked: bool,
     finder: Finders,
 }
 
@@ -605,7 +607,6 @@ impl<'a> Records<'a> {
             reply: None,
             newest_prompt: None,
             said: None,
-            long_goal_asked: false,
             finder: Finders::new(),
         }
     }
@@ -652,7 +653,7 @@ impl<'a> Records<'a> {
                 let prompt = has(&self.finder.codex_user)
                     || has(&self.finder.codex_old_user)
                     || has(&self.finder.codex_goal)
-                    || self.long_goal_asked && has(&self.finder.codex_goal_update);
+                    || self.scan.long_goal_asked && has(&self.finder.codex_goal_update);
                 let agent = has(&self.finder.codex_agent) || has(&self.finder.codex_old_agent);
                 let complete = has(&self.finder.codex_complete);
                 if !(meta || context || prompt || agent || complete || titled) {
@@ -888,13 +889,13 @@ impl<'a> Records<'a> {
                     .and_then(goal_record)
                 {
                     Some(GoalRecord::Asked(goal)) => self.prompt(goal, false),
-                    Some(GoalRecord::AskedLong) => self.long_goal_asked = true,
+                    Some(GoalRecord::AskedLong) => self.scan.long_goal_asked = true,
                     Some(GoalRecord::Hidden) | None => {}
                 }
             }
-            (Some("event_msg"), Some("thread_goal_updated")) if self.long_goal_asked => {
+            (Some("event_msg"), Some("thread_goal_updated")) if self.scan.long_goal_asked => {
                 if let Some(goal) = long_goal(payload) {
-                    self.long_goal_asked = false;
+                    self.scan.long_goal_asked = false;
                     self.prompt(goal, false);
                 }
             }
@@ -1553,6 +1554,40 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .starts_with("/goal Then profile it.")
+        );
+    }
+
+    #[test]
+    fn a_long_codex_goal_is_found_when_its_text_comes_after_a_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("rollout.jsonl");
+        write(
+            &path,
+            &[
+                json!({"type":"session_meta","payload":{"id":ID,"cwd":"/work/api","source":"cli"}}),
+                json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<codex_internal_context source=\"user_goal\">\nUser set the goal: [objective omitted; exceeds the evidence limit].\n</codex_internal_context>"}]}}),
+            ],
+        );
+        let before = read(Provider::Codex, &path, None);
+        assert_eq!(before.summary().unwrap().prompts, 0);
+        // As the catalog keeps it until the transcript grows.
+        let kept: Scan = postcard::from_bytes(&postcard::to_stdvec(&before).unwrap()).unwrap();
+        let objective = format!("Profile it. {}", "x".repeat(700));
+        write(
+            &path,
+            &[
+                json!({"type":"event_msg","payload":{"type":"thread_goal_updated","goal":{"objective":objective}}}),
+            ],
+        );
+        let scan = read(Provider::Codex, &path, Some(&kept));
+        let summary = scan.summary().unwrap();
+        assert_eq!(summary.prompts, 1);
+        assert!(
+            summary
+                .first_prompt
+                .as_deref()
+                .unwrap()
+                .starts_with("/goal Profile it.")
         );
     }
 

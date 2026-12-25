@@ -29,7 +29,7 @@ use serde_json::Value;
 
 use super::super::terminal_output;
 use super::recorded_agents;
-use crate::agent::codex::{GoalRecord, goal_record, long_goal};
+use crate::agent::codex::{GoalRecord, LONG_GOAL, goal_record, long_goal};
 use crate::agent_execution::transcript::{CURSOR_DIGITS, cursor_digits, is_short_cursor};
 use crate::chat::turn_work::TurnWork;
 use crate::chat::{
@@ -66,8 +66,6 @@ const HARNESS_CONTEXT: &[&str] = &[
     "<subagent_notification>",
     "<external_codex_apps_open_page>",
 ];
-/// A `/goal` whose text Codex left out, until the record that has it.
-const LONG_GOAL: &str = "/goal [Codex didn't save the text of this goal]";
 
 /// Every item in the rollout at `path`, oldest first.
 pub fn read(path: &Path) -> Result<Vec<Item>, String> {

@@ -355,6 +355,10 @@ fn find_rollouts(
     Ok(())
 }
 
+/// What a saved chat shows for a [`GoalRecord::AskedLong`] whose text no
+/// record has. It is not the person's wording, so it names no chat.
+pub const LONG_GOAL: &str = "/goal [Codex didn't save the text of this goal]";
+
 /// What a user message in a rollout is when Codex wrote it about a goal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GoalRecord {

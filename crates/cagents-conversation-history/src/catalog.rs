@@ -39,7 +39,7 @@ const CACHE_LIMIT: usize = 131_072;
 const STORE_LIMIT: u64 = 256 << 20;
 /// Changes when what a saved catalog holds changes meaning, so an older one
 /// is read again from the transcripts rather than misread.
-const STORE_FORMAT: u32 = 4;
+const STORE_FORMAT: u32 = 5;
 
 /// A transcript found by its file alone, before anything in it is read.
 pub struct Candidate {
@@ -1893,7 +1893,8 @@ mod tests {
         assert!(restored().contains_key(Path::new("/before")));
         rusqlite::Connection::open(&path)
             .unwrap()
-            .pragma_update(None, "user_version", sqlite_store::SQLITE_FORMAT - 1)
+            // The last one whose scans missed the goals set in Codex.
+            .pragma_update(None, "user_version", 5)
             .unwrap();
         assert!(restored().is_empty());
 
