@@ -3466,6 +3466,21 @@ impl Runtime {
             Some(active) => editor.suggestions(completion_listbox_id(target.card), Some(active)),
             None => editor,
         };
+        // An Enter or Escape pressed twice on a card or in a dialog is no
+        // message to send, line to break, turn to stop or send to cancel.
+        let second_press = move |press: &text_editor::KeyPress| {
+            (matches!(
+                completion_key(press),
+                Some(CompletionKey::Dismiss | CompletionKey::Confirm)
+            ) || submit_chord(
+                press,
+                Some(PromptMode::Send),
+                Some(PromptMode::Send),
+                enter_sends,
+            )
+            .is_some())
+                && self.composer_keys_rest()
+        };
         let editor: Element<'_, Message> = if read_only && self.composer.is_empty() {
             // An empty box that takes no typing has nothing to select or
             // copy, so it takes no focus either: a caret there would invite
@@ -3493,6 +3508,11 @@ impl Runtime {
                 .read_only()
                 .on_action(move |event| action(Action::ReadComposer(target, event)))
                 .key_binding(move |press| {
+                    if second_press(&press) {
+                        return Some(text_editor::Binding::Custom(action(
+                            Action::RequestKeyIgnored,
+                        )));
+                    }
                     if cancels_send
                         && matches!(completion_key(&press), Some(CompletionKey::Dismiss))
                     {
@@ -3594,20 +3614,7 @@ impl Runtime {
                             target,
                         ))));
                     }
-                    // An Enter or Escape pressed twice on a card is no
-                    // message to send, line to break or turn to stop.
-                    if (matches!(
-                        completion_key(&press),
-                        Some(CompletionKey::Dismiss | CompletionKey::Confirm)
-                    ) || submit_chord(
-                        &press,
-                        Some(PromptMode::Send),
-                        Some(PromptMode::Send),
-                        enter_sends,
-                    )
-                    .is_some())
-                        && self.composer_keys_rest()
-                    {
+                    if second_press(&press) {
                         return Some(text_editor::Binding::Custom(action(
                             Action::RequestKeyIgnored,
                         )));
