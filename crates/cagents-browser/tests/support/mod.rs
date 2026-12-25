@@ -178,9 +178,16 @@ impl Host {
     }
 
     /// The first event from now that `wanted` picks something from.
-    pub fn until<T>(&self, wanted: impl FnMut(&Event) -> Option<T>) -> T {
-        self.within(Duration::from_secs(30), wanted)
-            .expect("the pane host didn't say it")
+    pub fn until<T>(&self, mut wanted: impl FnMut(&Event) -> Option<T>) -> T {
+        let mut others = Vec::new();
+        self.within(Duration::from_secs(30), |event| {
+            let found = wanted(event);
+            if found.is_none() && !matches!(event, Event::Frame { .. }) {
+                others.push(event.clone());
+            }
+            found
+        })
+        .unwrap_or_else(|| panic!("the pane host didn't say it, but {others:#?}"))
     }
 
     /// As [`Host::until`], or nothing once `time` has passed.
