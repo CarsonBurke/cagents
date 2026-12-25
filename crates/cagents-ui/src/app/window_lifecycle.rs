@@ -1285,15 +1285,24 @@ impl Cagents {
         }
     }
 
-    /// What the person wrote that only this window's memory has, which would
-    /// go with it however it goes: closed, or restarted by an update. What it
-    /// saves ([`Self::unsent_text`]) holds no update up, which opens the
-    /// window again.
-    pub(super) fn draft_blocker(&self) -> Option<&'static str> {
+    /// What the person wrote outside the panes that is on its way to be saved
+    /// or sent. What isn't is saved with the window ([`Self::unsent_text`]),
+    /// so it holds no update up, which opens the window again.
+    pub(super) fn sending_blocker(&self) -> Option<&'static str> {
+        self.automation_ui
+            .save_blocker()
+            .or_else(|| self.commands.pane.save_blocker())
+            .or_else(|| self.candidates_ui.close_blocker())
+    }
+
+    /// What was written outside the panes that a window which won't open
+    /// again would take with it.
+    fn draft_blocker(&self) -> Option<&'static str> {
         self.automation_ui
             .draft_close_blocker()
             .or_else(|| self.commands.pane.draft_close_blocker())
             .or_else(|| self.candidates_ui.close_blocker())
+            .or_else(|| self.feedback_close_blocker())
     }
 
     pub(super) fn window_close_transient_blocker(&self) -> Option<&'static str> {
@@ -1314,10 +1323,7 @@ impl Cagents {
             );
         }
 
-        if let Some(blocker) = self
-            .draft_blocker()
-            .or_else(|| self.feedback_close_blocker())
-        {
+        if let Some(blocker) = self.draft_blocker() {
             return Some(blocker);
         }
         if self.device_ui.dirty() {
