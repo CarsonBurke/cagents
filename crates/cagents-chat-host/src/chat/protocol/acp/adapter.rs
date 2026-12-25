@@ -282,7 +282,7 @@ impl Acp {
                     // The new process records Always proceed once it runs so.
                     self.restart_to = Some(mode);
                     if self.restart_waits() {
-                        step.events.extend(self.restart_status());
+                        step.events.push(self.standing_status());
                     }
                     return Ok(step);
                 }
@@ -290,12 +290,7 @@ impl Acp {
                 // still waiting for the turn to end.
                 let withdrawn = self.restart_to.take().is_some();
                 if withdrawn {
-                    step.events
-                        .push(self.activity.status(if self.activity.is_busy() {
-                            "Working"
-                        } else {
-                            "Ready"
-                        }));
+                    step.events.push(self.standing_status());
                 }
                 self.chosen_mode = Some(mode.clone());
                 if self.bypass {
@@ -529,6 +524,11 @@ impl Adapter for Acp {
                 .map(|records| records.pinned_home()),
             startup_policy: self.antigravity_startup_policy.clone(),
             login_version: self.login_version().map(str::to_owned),
+            prepared: self.startup.clone().map(|startup| Prepared {
+                startup,
+                policy: self.antigravity_startup_policy.clone(),
+                prefer_loaded_model: self.prefer_loaded_model,
+            }),
         }
     }
 
@@ -545,6 +545,15 @@ impl Adapter for Acp {
             .map(|settings| settings.delegation_restrictions.clone())
             .filter(|restrictions| !restrictions.is_empty())
             .unwrap_or_else(|| self.bypass_restrictions.clone())
+    }
+
+    fn place_private_files(&mut self, arguments: &mut Vec<String>) -> Result<(), String> {
+        if let Some(settings) = &mut self.permission_settings {
+            let placed = settings.place()?;
+            arguments.extend(placed.iter().cloned());
+            self.permission_arguments = placed;
+        }
+        Ok(())
     }
 
     fn interrupt_interactive_turn(&mut self) -> Result<Step, String> {

@@ -12518,6 +12518,15 @@ pub(in crate::app) fn chat_runtime_mut(app: &mut Cagents, card: CardId) -> &mut 
     }
 }
 
+/// Lets the chat in `card` be forked, unless a turn is under way in it, as
+/// `busy` says.
+pub(in crate::app) fn set_forkable(app: &mut Cagents, card: CardId, busy: bool) {
+    let snapshot = Arc::make_mut(&mut chat_runtime_mut(app, card).snapshot);
+    snapshot.ready = true;
+    snapshot.capabilities.branch = true;
+    snapshot.busy = busy;
+}
+
 /// A fresh test app holding the chat `open` makes, with its card and target.
 fn app_with(open: impl FnOnce(&mut Cagents) -> CardId) -> (Cagents, CardId, Target) {
     let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -16392,7 +16401,10 @@ fn enter_while_a_pane_changes_says_what_it_waits_for() {
             &connecting,
             "Connecting to this chat. Try sending in a moment; your message is kept.",
         ),
-        (&closing, "This chat is closing, so it can't take messages."),
+        (
+            &closing,
+            "This chat is closing, so it can't take messages. Your message is kept for when you open it again.",
+        ),
     ];
     for (phase, said) in cases {
         for press in ["Enter", "Send"] {
@@ -23923,7 +23935,7 @@ fn sending_a_parked_chat_resumes_with_the_composer_intact() {
     assert_eq!(
         runtime.idle_resume,
         Some((
-            attempt.target,
+            Some(attempt.target),
             IdleResumeAction::Submit {
                 revision,
                 mode: PromptMode::Send,
@@ -23961,7 +23973,7 @@ fn a_send_refused_during_idle_retirement_resumes_the_original_draft() {
     assert_eq!(
         runtime.idle_resume,
         Some((
-            attempt.target,
+            Some(attempt.target),
             IdleResumeAction::Submit {
                 revision: runtime.revision,
                 mode: PromptMode::Send,
@@ -24390,6 +24402,7 @@ fn non_parked_stopped_auth_disconnected_and_saved_history_keep_recovery_controls
         target,
         Wake::Disconnected("Connection closed".into()),
     )));
+    app.chat_loss_shows_for_test(card);
     assert!(!chat_runtime(&app, card).silently_parked());
     let labels = visible_text(&app, card);
     assert!(
@@ -25941,6 +25954,10 @@ fn stopped_and_disconnected_cards_label_an_action_that_works() {
     runtime.disconnected = false;
     Arc::make_mut(&mut runtime.snapshot).session_id = None;
     let offer = runtime.stopped(false, false);
+    assert!(
+        offer.guidance.ends_with(blocked_recovery::RETRY_OR_FRESH),
+        "{offer:?}"
+    );
     assert_eq!(
         offer.primary,
         Some(("Try again", stopped::Press::Reconnect, true))

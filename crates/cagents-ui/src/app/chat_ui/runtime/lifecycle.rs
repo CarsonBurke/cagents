@@ -179,7 +179,7 @@ impl Runtime {
             // Rows that are no longer drawn hear no pointer leave them, so
             // the hold the pointer took on them ends here instead.
             self.agents_hold = None;
-            self.find_navigation.cancel_all();
+            self.find_navigation.hide();
             self.preparation.clear_local();
             self.forget_local_presentations();
             // Whoever comes back is told of nothing that is there already.
@@ -194,7 +194,7 @@ impl Runtime {
             self.drop_kept_place();
         }
         if changed && !visible {
-            self.find_navigation.reader_moved();
+            self.find_navigation.reader_left();
             // Behind a subagent's transcript it was out of sight already.
             if self.selected_subagent.is_none() {
                 self.look_away();
@@ -322,7 +322,7 @@ impl Runtime {
     ) -> Option<IdleResumeAction> {
         let (_, pending) = self
             .idle_resume
-            .take_if(|(waits_for, _)| *waits_for == attempted)?;
+            .take_if(|(waits_for, _)| *waits_for == Some(attempted))?;
         let _ = self.present();
         Some(pending)
     }

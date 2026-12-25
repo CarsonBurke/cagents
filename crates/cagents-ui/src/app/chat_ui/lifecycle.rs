@@ -1420,6 +1420,143 @@ impl Cagents {
         (card_id, task)
     }
 
+    /// Places a resumed chat in `replacing`'s channel or worktree without
+    /// switching away from what the user is viewing or stealing focus when
+    /// `replacing` is not currently focused.
+    pub(in crate::app) fn insert_chat_card_replacing(
+        &mut self,
+        replacing: CardId,
+        session: chat::Session,
+        user_title: Option<String>,
+        draft_from: Option<CardId>,
+        reopening: Option<resume_ui::Reopening>,
+        read_history: bool,
+    ) -> (CardId, Task<Message>) {
+        let on_strip = self.workspace.order().position(|id| id == replacing);
+        let was_focused = on_strip.is_some() && self.workspace.focused() == Some(replacing);
+        let card_id = CardId::new();
+        tracing::debug!(target: "cagents::pane_open", stage = "requested", card = ?card_id, kind = "chat");
+        if let Some(source) = draft_from {
+            self.move_chat_draft(source, card_id);
+        }
+        let save_title = user_title.is_some();
+        let width_fraction = self.new_pane_fraction(
+            self.card_state(replacing)
+                .map_or(self.settings.default_column_fraction, |source| {
+                    source.width_fraction
+                }),
+        );
+        let card = CardState {
+            id: card_id,
+            generation: self.durable.generation,
+            title: user_title
+                .as_deref()
+                .unwrap_or_else(|| session.launch.provider.chat_title())
+                .into(),
+            width_fraction,
+            existence: Existence::Open,
+            kind: CardKind::Chat(session.clone()),
+        };
+        let durable_index = self
+            .durable
+            .cards
+            .iter()
+            .position(|state| state.id == replacing)
+            .map_or(self.durable.cards.len(), |index| index + 1);
+        let replaced_channel = {
+            let durable = Arc::make_mut(&mut self.durable);
+            if let Some(scope) = durable.card_scopes.get(&replacing).cloned() {
+                durable.card_scopes.insert(card_id, scope);
+            }
+            if was_focused {
+                durable.focused = Some(card_id);
+            }
+            durable.cards.insert(durable_index, card.clone());
+            if let Some(channel) = durable
+                .channels
+                .iter_mut()
+                .find(|channel| channel.cards.contains(&replacing))
+            {
+                let at = channel
+                    .cards
+                    .iter()
+                    .position(|id| *id == replacing)
+                    .map_or(channel.cards.len(), |index| index + 1);
+                channel.cards.insert(at, card_id);
+                if was_focused || (on_strip.is_none() && channel.focused == Some(replacing)) {
+                    channel.focused = Some(card_id);
+                }
+                Some(channel.id)
+            } else {
+                None
+            }
+        };
+        if replaced_channel.is_none()
+            && let Some(owner) = self.worktree_owners.get(&replacing).cloned()
+        {
+            self.worktree_owners.insert(card_id, owner);
+        }
+        if let Some(channel_id) = replaced_channel
+            && self.durable.active_channel == Some(channel_id)
+            && on_strip.is_some()
+            && let Some(moved) = &mut self.channel_ui.strip_move
+        {
+            moved.note_opened(channel_id, card_id);
+        }
+        let exposure = if on_strip.is_some() {
+            Exposure::Visible
+        } else {
+            Exposure::Offscreen
+        };
+        self.set_presence(card_id, exposure, Residency::Hot);
+        if let Some(title) = user_title {
+            self.chrome_ui.user_titles.insert(card_id, title);
+        }
+        if read_history {
+            Arc::make_mut(&mut self.durable)
+                .history_chat_readers
+                .insert(card_id, crate::model::SavedHistoryChat::Reading(session.id));
+        }
+        if read_history
+            || (self.history_workspace().is_some()
+                && !session.native_continuity.retains_provider()
+                && session.launch.needs_read_only_history())
+        {
+            self.retain_local_pane(card_id);
+        }
+        let update = on_strip.map(|strip_index| {
+            let initial_title = self.card_display_title(&card).to_owned();
+            self.workspace
+                .add_card(
+                    WorkspaceCard::from_saved(card_id, &initial_title, card.width_fraction),
+                    strip_index + 1,
+                    was_focused,
+                )
+                .unwrap_or_else(|error| {
+                    self.report_strip_error(StripAttempt::Open, Some(card_id), &error);
+                    ViewportUpdate::unchanged()
+                })
+        });
+        let skills = match reopening {
+            Some(reopening) => {
+                self.resume_ui.reopening.insert(card_id, reopening);
+                Task::none()
+            }
+            None if read_history => self.open_chat(card_id, session, chat::Intent::OpenHistory),
+            None => self.open_placed_chat(card_id, session),
+        };
+        self.persist();
+        let viewport = update.map_or_else(Task::none, |update| {
+            self.apply_viewport(update, was_focused, DurableChange::None)
+        });
+        let title = if save_title {
+            self.save_settings_task(false)
+        } else {
+            Task::none()
+        };
+        (card_id, Task::batch([skills, viewport, title]))
+    }
+
     /// Opens the conversation `session` in the card `card` just placed for
     /// it: its draft, when nothing has ever run it, or else a connection to it.
     pub(in crate::app) fn open_placed_chat(
@@ -1448,6 +1585,24 @@ impl Cagents {
             || self
                 .agent_left_without_pane(session)
                 .is_some_and(|running| running.id == session.id)
+    }
+
+    /// Remembers `entry` so that if the live-agent attach just started on
+    /// `card` fails because the same background service no longer hosts that
+    /// chat, the pane falls back once to resuming `entry` the ordinary way.
+    pub(in crate::app) fn arm_agent_attach_fallback(
+        &mut self,
+        card: CardId,
+        entry: crate::persistence::SavedConversation,
+    ) {
+        if let Some(Phase::Starting(attempt)) = self.chat_ui.phases.get(&card)
+            && attempt.intent == chat::Intent::Restore
+            && attempt.shared_attachment.is_none()
+        {
+            self.chat_ui
+                .agent_attach_fallbacks
+                .insert(attempt.target, entry);
+        }
     }
 
     /// Preserve only the exact explicit launch the failed pane was trying.
@@ -2273,6 +2428,9 @@ impl Cagents {
         // Dropping a phase also fences a late attachment result. Unlike
         // abandoned creator starts, it grants no authority to close an actor.
         self.chat_ui.phases.remove(&card);
+        self.chat_ui
+            .agent_attach_fallbacks
+            .retain(|target, _| target.card != card);
         self.chat_ui.first_send_rollbacks.remove(&card);
         self.forget_settled_reopening_checkpoint(card);
         self.release_draft_start_capture(card);
@@ -2293,6 +2451,9 @@ impl Cagents {
         self.release_draft_start_capture(card);
         self.stash_unsent_chat(card);
         self.chat_ui.phases.remove(&card);
+        self.chat_ui
+            .agent_attach_fallbacks
+            .retain(|target, _| target.card != card);
         self.reattach_forget(card);
         self.observe_agent_activity_for_card(card, None);
     }
@@ -2951,7 +3112,7 @@ impl Cagents {
         // An opening pane may not be in the writable workspace yet.
         if (self.chat_closed_elsewhere(target.card)
             || self.chat_awaiting_admission(target.card)
-            || self.chat_start_pending(target.card))
+            || self.chat_start_refuses_sending(target.card))
             && self.refuse_send(target)
         {
             return true;

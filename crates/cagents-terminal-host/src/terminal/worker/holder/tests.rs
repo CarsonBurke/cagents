@@ -1486,6 +1486,31 @@ fn registered_holder_survives_sigkill_and_repeated_adoption_without_restarting_r
     assert!(archives_history);
     assert_eq!(wire.previous_sources, next.previous_sources[1..]);
     assert!(wire.archived_history.is_some());
+    // The next owner follows the one there is, not one of its own making.
+    let owned = |host: &str| crate::model::TerminalSession {
+        continuity: crate::model::TerminalContinuity::DetachedSameBoot {
+            host_session_id: crate::model::HostSessionId::new(host),
+            boot_id: boot.clone(),
+            host_incarnation: crate::model::HostIncarnation::new(host),
+        },
+        ..wire.source.clone()
+    };
+    let follows = |previous: crate::model::TerminalSession| {
+        let current = Recovery {
+            source: previous.clone(),
+            ..wire.clone()
+        };
+        let next = Recovery {
+            source: owned("fourth"),
+            previous_sources: vec![previous],
+            archived_history: None,
+            ..wire.clone()
+        };
+        let next = next.transfer_history_from(&current).unwrap();
+        next.preserves_history(&wire).unwrap()
+    };
+    assert!(follows(wire.source.clone()));
+    assert!(!follows(owned("stranger")));
     assert_eq!(
         wire.with_history().unwrap().previous_sources,
         next.previous_sources

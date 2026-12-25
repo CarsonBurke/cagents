@@ -591,7 +591,7 @@ class ReleaseActions(unittest.TestCase):
             "RELEASE_SIGNING_PUBLIC_KEY": self.keys[actions] if actions else "",
             "RELEASE_TRUSTED_KEYS": "\n".join(self.keys[name] for name in trusted),
         }
-        for name in ("GITHUB_SHA", "GITHUB_STEP_SUMMARY", "GIT_DIR", "GIT_WORK_TREE"):
+        for name in ("GITHUB_SHA", "GITHUB_REPOSITORY_ID", "GITHUB_STEP_SUMMARY", "GIT_DIR", "GIT_WORK_TREE"):
             environment.pop(name, None)
         environment.update(env or {})
         (self.root / "output").unlink(missing_ok=True)

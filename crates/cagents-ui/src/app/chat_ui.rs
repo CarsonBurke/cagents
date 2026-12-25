@@ -153,6 +153,7 @@ pub(in crate::app) use background_close::shares_conversation;
 mod agents;
 #[cfg(test)]
 pub(in crate::app) mod blocked_recovery_tests;
+pub(in crate::app) mod carried_look;
 mod changes;
 pub(in crate::app) use changes::Follow as FollowChanges;
 mod close_refusal;
@@ -1349,6 +1350,10 @@ pub(super) struct State {
     /// on it, so further quotes and questions for that pull request return to
     /// the same chat while it stays open and accepts messages.
     pull_request_chats: HashMap<ask_about_pull_request::PullRequestChatKey, CardId>,
+    /// Saved conversation to resume the ordinary way when an attach to an
+    /// open agent whose unconfirmed pane was closed finds that the same
+    /// background service no longer hosts that chat.
+    agent_attach_fallbacks: HashMap<Target, crate::persistence::SavedConversation>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -1435,6 +1440,7 @@ impl Default for State {
             filed_turn: filed_turn::State::default(),
             session_links_sought: HashSet::new(),
             pull_request_chats: HashMap::new(),
+            agent_attach_fallbacks: HashMap::new(),
         }
     }
 }
@@ -1514,6 +1520,7 @@ impl State {
             start_first,
             choosing_continue,
             pull_request_chats,
+            agent_attach_fallbacks,
             // Handled by `chat_forget`, `forget_saved_chat_draft`, and the
             // phase/abandonment transition in `chat_discard`:
             phases: _,
@@ -1605,6 +1612,7 @@ impl State {
         start_first.remove(&card);
         choosing_continue.remove(&card);
         pull_request_chats.retain(|_, remembered| *remembered != card);
+        agent_attach_fallbacks.retain(|target, _| target.card != card);
     }
 
     #[cfg(test)]
@@ -4531,8 +4539,10 @@ pub(super) struct Runtime {
     /// Whether each subagent status counts has a row in the transcript, for
     /// the snapshot and grouping it was read from.
     helper_rows: std::cell::RefCell<Option<(std::sync::Weak<Snapshot>, revised::Stamp, bool)>>,
-    /// The user action awaiting an exact idle resume of a silently parked chat.
-    idle_resume: Option<(Target, IdleResumeAction)>,
+    /// The user action awaiting an exact idle resume of a silently parked chat,
+    /// or this chat's next connection, with the start it waits for. `None` is
+    /// whichever start brings back a chat that reconnects quietly.
+    idle_resume: Option<(Option<Target>, IdleResumeAction)>,
     /// The first message of a draft, while its conversation starts.
     queued: Option<Queued>,
     /// Messages held here for the next turn, oldest first.

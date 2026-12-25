@@ -1715,6 +1715,24 @@ fn navigation_cache_tracks_active_worktree_open_panes_editors_and_project_change
     assert_ne!(previous, sidebar_props(&model, &state));
 }
 
+/// A browser pane whose page asks something is marked until the page is
+/// answered or the pane is gone.
+#[test]
+fn a_page_dialog_marks_its_pane_until_either_goes() {
+    let (first, second) = (CardId::new(), CardId::new());
+    let mut state = SidebarState::default();
+    let marks = |state: &SidebarState| [first, second].map(|id| state.card_attention(id).state());
+    let asks = Some(AttentionState::Question);
+    assert!(state.set_page_dialogs(BTreeSet::from([first, second])));
+    assert!(!state.set_page_dialogs(BTreeSet::from([first, second])));
+    assert_eq!(marks(&state), [asks, asks]);
+    assert!(state.set_page_dialogs(BTreeSet::from([second])));
+    assert_eq!(marks(&state), [None, asks]);
+    state.forget_card_attention(second);
+    assert_eq!(marks(&state), [None, None]);
+    assert!(!state.set_page_dialogs(BTreeSet::new()));
+}
+
 /// Verifies `SidebarProjectsProps` invalidation precision:
 /// 1. Unowned card-level attention updates (e.g. `set_approval_requests` on an
 ///    unowned card) do not COW-clone `nav` or rebuild the list, while an owned
@@ -23676,6 +23694,8 @@ fn change_branch_and_commit_rows_show_full_path_tooltips_without_repeating_descr
     use std::time::{Duration, Instant};
 
     let deep_dir = "some/deeply/nested/dir";
+    // Its row shows only what `some` above it leaves out, and is named in full.
+    let deep_folder = format!("Folder {deep_dir}");
     let deep_file = "some/deeply/nested/dir/very_long_distinguishing_name.rs";
     let sibling_file = "some/sibling.rs";
     let rename_old = "old/deep/before.rs";
@@ -23845,7 +23865,7 @@ fn change_branch_and_commit_rows_show_full_path_tooltips_without_repeating_descr
 
     // Changes tab — tree mode (nested compact folder + all four groups + rename).
     for (button_name, expected) in [
-        ("Folder deeply/nested/dir".to_owned(), deep_dir.to_owned()),
+        (deep_folder.clone(), deep_dir.to_owned()),
         (format!("M {deep_file}"), deep_file.to_owned()),
         (format!("R {rename_label}"), rename_label.clone()),
         (
@@ -23878,7 +23898,7 @@ fn change_branch_and_commit_rows_show_full_path_tooltips_without_repeating_descr
             .map(|(_, description)| description.as_str())
             .unwrap_or_else(|| panic!("missing a11y node {name:?}"))
     };
-    assert_eq!(description_of("Folder deeply/nested/dir"), "");
+    assert_eq!(description_of(&deep_folder), "");
     assert_eq!(
         description_of(&format!("M {deep_file}")),
         "Space stages it, Delete discards its changes"
@@ -23903,7 +23923,7 @@ fn change_branch_and_commit_rows_show_full_path_tooltips_without_repeating_descr
     });
     state.changes_tab = ChangesTab::Branch;
     for (button_name, expected) in [
-        ("Folder deeply/nested/dir".to_owned(), deep_dir.to_owned()),
+        (deep_folder.clone(), deep_dir.to_owned()),
         (deep_file.to_owned(), deep_file.to_owned()),
         (rename_label.clone(), rename_label.clone()),
     ] {
@@ -23913,7 +23933,7 @@ fn change_branch_and_commit_rows_show_full_path_tooltips_without_repeating_descr
     }
     let branch_descriptions =
         accessible_descriptions(&renderer, git_panel(&model, &state, 380.0, false));
-    for name in ["Folder deeply/nested/dir".to_owned(), deep_file.to_owned()] {
+    for name in [deep_folder, deep_file.to_owned()] {
         let (_, desc) = branch_descriptions
             .iter()
             .find(|(label, _)| label == &name)

@@ -1,7 +1,10 @@
 use super::super::tests::{agent_in_a_turn, fixture};
 use super::*;
 use crate::{
-    agent_execution::{AcceptanceError, Accepted, Destination, Origin, State, Submit},
+    agent_execution::{
+        AcceptanceError, Accepted, Destination, HostedSession, Origin, State, Submit,
+    },
+    chat::waiting_work::For,
     host::model::{ADDITIONS_SCHEMA, Registry, SCHEMA_VERSION, schema},
 };
 
@@ -16,13 +19,7 @@ fn accept(registry: &mut Registry, request: &Submit, to: Destination, key: &str)
 }
 
 fn hold(registry: &Registry, subject: impl std::fmt::Display) {
-    registry
-        .db
-        .execute(
-            "INSERT INTO holds(subject, feature) VALUES (?1, 'a later one')",
-            [subject.to_string()],
-        )
-        .unwrap();
+    registry.hold_for_newer(&subject.to_string());
 }
 
 fn queued(registry: &Registry) -> Vec<RunId> {
@@ -57,7 +54,12 @@ fn what_a_later_version_marked_waits_for_it() {
         assert!(!registry.claim_agent_dispatch(held, 2).unwrap());
         assert!(registry.agent_run_is_queued(held.run.id).unwrap());
         assert!(registry.agent_run_waits_for_newer(held.run.id).unwrap());
+        let waiting = registry.waiting_agent_runs(held.agent.id).unwrap();
+        assert!(waiting.iter().all(|run| run.waits == For::Newer));
+        assert_eq!(waiting.len(), 1);
     }
+    let marked = |agent| registry.agent_waits_for_newer(agent).unwrap();
+    assert!(marked(by_agent.agent.id) && !marked(by_run.agent.id));
 
     // The version that marked them takes the marks away, or knows the feature.
     registry
@@ -87,6 +89,56 @@ fn what_a_later_version_marked_waits_for_it() {
     for kept in [by_run, free] {
         assert_eq!(registry.agent_run(kept.run.id).unwrap(), kept.run);
     }
+}
+
+/// Those ahead of a marked run go as usual. It and all behind it wait.
+#[test]
+fn what_is_queued_behind_a_marked_run_waits_for_it() {
+    let (mut registry, _directory, request) = fixture();
+    let (running, _session) = agent_in_a_turn(&mut registry, &request);
+    let agent = running.agent.id;
+    let [ahead, marked, behind] = ["ahead", "marked", "behind"].map(|key| {
+        accept(&mut registry, &request, Destination::Existing(agent), key)
+            .run
+            .id
+    });
+    hold(&registry, marked);
+    let waits: Vec<_> = registry
+        .waiting_agent_runs(agent)
+        .unwrap()
+        .into_iter()
+        .map(|run| (run.id, run.waits))
+        .collect();
+    assert_eq!(
+        waits,
+        [
+            (ahead, For::Turn),
+            (marked, For::Newer),
+            (behind, For::Newer)
+        ]
+    );
+}
+
+/// A mark on a run alone doesn't keep its conversation from being opened.
+#[test]
+fn a_marked_agent_is_found_by_its_session_or_its_conversation() {
+    let (mut registry, _directory, request) = fixture();
+    let (running, session) = agent_in_a_turn(&mut registry, &request);
+    let HostedSession::Chat(chat) = session else {
+        unreachable!()
+    };
+    let conversation = chat.launch.session_id.as_deref();
+    let elsewhere = TerminalId::new();
+    let waits = |session: TerminalId, conversation: Option<&str>| {
+        registry
+            .conversation_waits_for_newer([session], conversation)
+            .unwrap()
+    };
+    hold(&registry, running.run.id);
+    assert!(!waits(chat.id, conversation) && !waits(elsewhere, conversation));
+    hold(&registry, running.agent.id);
+    assert!(waits(chat.id, None) && waits(elsewhere, conversation));
+    assert!(!waits(elsewhere, None) && !waits(elsewhere, Some("another")));
 }
 
 #[test]

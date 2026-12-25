@@ -1,0 +1,14 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::ChatRunningCommands"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::ChatRunningCommandsReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::ChatRunningCommands": "UnitStruct",
+    "cagents::terminal::ipc::named::ChatRunningCommandsReply": {
+      "Newtype": "Str"
+    }
+  }
+}

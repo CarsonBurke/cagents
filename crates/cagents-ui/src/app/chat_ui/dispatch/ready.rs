@@ -4,12 +4,24 @@ use super::*;
 const FOLDER_STILL_MISSING: &str =
     "That folder still isn't there. Restore it, then press Resume chat again.";
 
+/// Whether a same-service `ChatAttach` refusal means the background service
+/// no longer hosts that chat at all, as opposed to an explicit close
+/// tombstone, a live cleanup attachment, a startup hold, or an account
+/// refusal.
+fn agent_attach_chat_missing(failure: &chat::StartFailure) -> bool {
+    failure.recovery == chat::Recovery::Blocked
+        && (failure.message.starts_with("Exact native chat not found")
+            || failure.message
+                == "The actor belongs to a managed agent; use its supported owned-agent close operation")
+}
+
 impl Cagents {
     pub(super) fn handle_chat_ready(&mut self, target: Target, ready: Ready) -> Task<Message> {
         let result = ready.0.lock().ok().and_then(|mut ready| ready.take());
         let Some(result) = result else {
             return Task::none();
         };
+        let agent_attach_fallback = self.chat_ui.agent_attach_fallbacks.remove(&target);
         if let Some(session) = self.chat_ui.abandoned.remove(&target) {
             // The card was closed while this start was in flight.
             // Whatever the start produced is given up now; a failed
@@ -202,6 +214,21 @@ impl Cagents {
             }
             self.persist();
             return self.start_chat(target.card, named, attempt.intent, None, false);
+        }
+        // Resume attached to an open agent whose unconfirmed pane was closed
+        // without stopping it, and the same background service no longer hosts
+        // that chat. Fall back once to resuming the saved conversation the
+        // ordinary way rather than leaving the pane behind a permanent refusal.
+        if let Err(failure) = &result
+            && attempt.intent == chat::Intent::Restore
+            && account_source.is_none()
+            && attempt.shared_attachment.is_none()
+            && !self.workspace_write_held()
+            && agent_attach_chat_missing(failure)
+            && let Some(fallback) = agent_attach_fallback
+            && let Some(task) = self.fallback_missing_agent_attach(target.card, fallback)
+        {
+            return task;
         }
         let missing_cli = result
             .as_ref()
@@ -729,8 +756,9 @@ impl Cagents {
                 let confirmed = (confirmed_idle_resume || confirmed_reconnect) && !disconnected;
                 let mut idle_resume_action = None;
                 if let Some(runtime) = self.chat_card_runtime_mut(target)
-                    && let Some(&(attempted, _)) = runtime.idle_resume.as_ref()
+                    && let Some((waits_for, _)) = runtime.idle_resume.as_mut()
                 {
+                    let attempted = *waits_for.get_or_insert(target);
                     if !confirmed || attempted != target {
                         self.end_idle_resume(attempted);
                     } else if runtime.snapshot.ready || runtime.silently_parked() {
@@ -1103,8 +1131,11 @@ impl Cagents {
                     runtime.set_disconnected(!runtime.resume_failed);
                     runtime.connect.fail();
                     runtime.retry_saved_view();
+                    let quiet = runtime.reconnects_quietly();
                     self.end_idle_resume(target);
-                    self.observe_agent_activity_for_card(target.card, None);
+                    if !quiet {
+                        self.observe_agent_activity_for_card(target.card, None);
+                    }
                     if coming_up {
                         self.chat_still_coming_up(target.card, Instant::now())
                     } else {

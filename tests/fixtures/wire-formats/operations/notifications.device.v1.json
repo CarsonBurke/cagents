@@ -1,0 +1,64 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::ShowDeviceNotices"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::ShowDeviceNoticesReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::CarriedNotice": {
+      "Struct": [
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "event",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::ShowDeviceNotices": {
+      "Struct": [
+        [
+          "device",
+          "Str"
+        ],
+        [
+          "window",
+          "Str"
+        ],
+        [
+          "notices",
+          {
+            "Seq": {
+              "Container": "cagents::terminal::ipc::named::CarriedNotice"
+            }
+          }
+        ],
+        [
+          "posted",
+          {
+            "Seq": "Bytes"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::ShowDeviceNoticesReply": {
+      "Struct": [
+        [
+          "problem",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "declined",
+          {
+            "Seq": "Bytes"
+          }
+        ]
+      ]
+    }
+  }
+}
