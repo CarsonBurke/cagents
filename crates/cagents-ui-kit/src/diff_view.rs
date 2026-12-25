@@ -131,8 +131,8 @@ pub enum PatchTarget {
 /// What comparing lines without their whitespace left out of a [`DiffModel`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IgnoredWhitespace {
-    /// How many unchanged rows have sides that differ in whitespace.
-    pub hidden: u32,
+    /// The unchanged split rows whose sides differ in whitespace, in order.
+    pub hidden: Vec<usize>,
     /// The 0-based new-side lines that an exact comparison counts as added.
     pub added: Vec<usize>,
     /// Whether an exact comparison has other hunks: it shows hidden changes,
@@ -2201,7 +2201,24 @@ impl DiffModel {
     pub fn hidden_whitespace(&self) -> u32 {
         self.ignored_whitespace
             .as_ref()
-            .map_or(0, |ignored| ignored.hidden)
+            .map_or(0, |ignored| ignored.hidden.len() as u32)
+    }
+
+    /// How many of `rows`, which are in run `run` of `mode`'s
+    /// [`Self::unchanged_runs`], read as unchanged although their whitespace
+    /// changed.
+    pub fn hidden_whitespace_in(&self, mode: DiffMode, run: usize, rows: &Range<usize>) -> usize {
+        let Some(ignored) = &self.ignored_whitespace else {
+            return 0;
+        };
+        // The run holds the same lines in both layouts, from another row on.
+        let start = self.unchanged_runs(mode)[run].start;
+        let split = self.unchanged_runs(DiffMode::Split)[run].start;
+        let before = |row: usize| {
+            let row = split + (row - start);
+            ignored.hidden.partition_point(|hidden| *hidden < row)
+        };
+        before(rows.end) - before(rows.start)
     }
 
     /// Whether the hunks are those of an exact comparison. Others would stage
@@ -2436,6 +2453,17 @@ impl DiffModel {
             DiffMode::Split => self.split_rows.iter().map(|row| row.new_line).collect(),
         };
         row(&lines, line)
+    }
+
+    /// The logical row that shows old-side source `line`, or the first one
+    /// after it, and the last row past the end. `None` without rows.
+    pub fn row_at_old_line(&self, mode: DiffMode, line: u32) -> Option<usize> {
+        let shows = |old: Option<u32>| old.is_some_and(|old| old >= line);
+        match mode {
+            DiffMode::Inline => self.inline_rows.iter().position(|row| shows(row.old_line)),
+            DiffMode::Split => self.split_rows.iter().position(|row| shows(row.old_line)),
+        }
+        .or_else(|| self.row_count(mode).checked_sub(1))
     }
 
     /// The syntax theme this model's spans were coloured with, so a cached
@@ -2963,7 +2991,7 @@ fn build_diff_rows(
     )?;
 
     let ignored_whitespace = if ignore_whitespace {
-        let differ = |row: &&SplitDiffRow| {
+        let differs = |row: &SplitDiffRow| {
             row.kind == DiffRowKind::Context
                 && row.old_line.zip(row.new_line).is_some_and(|(old, new)| {
                     before_lines[old as usize - 1] != after_lines[new as usize - 1]
@@ -2974,7 +3002,12 @@ fn build_diff_rows(
             cancellation,
         )?;
         Some(IgnoredWhitespace {
-            hidden: split_rows.iter().filter(differ).count() as u32,
+            hidden: split_rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| differs(row))
+                .map(|(index, _)| index)
+                .collect(),
             added: exact
                 .hunks()
                 .flat_map(|hunk| hunk.after)

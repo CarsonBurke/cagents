@@ -20,7 +20,7 @@ impl RepositoryService<SystemProcessExecutor> {
     pub fn system(git: impl Into<PathBuf>) -> Self {
         Self {
             indexes: PrivateIndexes::enabled(),
-            ..Self::new(git, Arc::new(SystemProcessExecutor))
+            ..Self::new(git, Arc::new(SystemProcessExecutor)).with_shell_tools()
         }
     }
 
@@ -111,6 +111,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             executor,
             indexes: None,
             waits_for_hooks: false,
+            tool_path: || None,
             accepts_git_directories: true,
         }
     }
@@ -122,6 +123,31 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         Self {
             waits_for_hooks: true,
             ..self
+        }
+    }
+
+    /// Runs changes with the `PATH` a terminal has, once the person's shell
+    /// has said it: hooks and filters name tools that only its startup files
+    /// add. Only for a service whose Git runs on this computer.
+    pub fn with_shell_tools(self) -> Self {
+        #[cfg(any(feature = "ui", feature = "host"))]
+        {
+            Self {
+                tool_path: crate::account::probe::shell_tool_path,
+                ..self
+            }
+        }
+        // The command line has its terminal's already.
+        #[cfg(not(any(feature = "ui", feature = "host")))]
+        {
+            self
+        }
+    }
+
+    fn with_tools(&self, command: CommandSpec) -> CommandSpec {
+        match (self.tool_path)() {
+            Some(path) => command.env("PATH", path),
+            None => command,
         }
     }
 
@@ -502,8 +528,28 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         worktree: &WorktreeRecord,
         cancellation: &CancellationToken,
     ) -> Result<(), String> {
+        match self.unkept_commits(repository, worktree, cancellation)? {
+            None => Ok(()),
+            Some((short, count)) => Err(format!(
+                "Detached HEAD {short} has {count} commit{} on no branch, tag or remote, \
+                 which deleting the worktree would lose. Keep {} on a branch first, \
+                 for example with `git branch NAME {short}`.",
+                if count == 1 { "" } else { "s" },
+                if count == 1 { "it" } else { "them" },
+            )),
+        }
+    }
+
+    /// The detached HEAD of `worktree`, shortened, and how many commits only
+    /// it holds, when there are any.
+    pub(super) fn unkept_commits(
+        &self,
+        repository: &Path,
+        worktree: &WorktreeRecord,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<(String, u64)>, String> {
         if !worktree.detached {
-            return Ok(());
+            return Ok(None);
         }
         let Some(head) = worktree.head_oid.as_deref() else {
             return Err(
@@ -546,16 +592,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                      tag or remote, so the worktree was kept: {error}"
                 )
             })?;
-        match count {
-            0 => Ok(()),
-            count => Err(format!(
-                "Detached HEAD {short} has {count} commit{} on no branch, tag or remote, \
-                 which deleting the worktree would lose. Keep {} on a branch first, \
-                 for example with `git branch NAME {short}`.",
-                if count == 1 { "" } else { "s" },
-                if count == 1 { "it" } else { "them" },
-            )),
-        }
+        Ok((count > 0).then(|| (short.to_owned(), count)))
     }
 
     /// Hold the checkout's HEAD writer lock through the final removal check.
@@ -657,6 +694,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             executor: Arc::clone(&self.executor),
             indexes: self.indexes.clone(),
             waits_for_hooks: self.waits_for_hooks,
+            tool_path: self.tool_path,
             accepts_git_directories: folder.file_name() == Some(OsStr::new(".git")),
         }
         .discover_worktree_root(folder, cancellation)
@@ -1133,7 +1171,14 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             .filter(|_| diverged)
             .and_then(|name| ValidatedBranchName::parse(name).ok());
         let upstream_replaced = match branch {
-            Some(branch) => match self.upstream_replaced(worktree, &branch, cancellation) {
+            Some(branch) => match self
+                .upstream_replaced(worktree, &branch, cancellation)
+                .and_then(|replaced| {
+                    if replaced > 0 {
+                        self.recount_tracking(worktree, &mut status, &refs, cancellation)?;
+                    }
+                    Ok(replaced)
+                }) {
                 Ok(replaced) => replaced,
                 Err(error) if cancellation.is_cancelled() => return Err(error),
                 Err(error) => {
@@ -1171,6 +1216,39 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             };
         }
         Ok(snapshot)
+    }
+
+    /// Counts what `status` says of the upstream again, from the commit `refs`
+    /// has for it. A fetch between the two reads leaves the older count beside
+    /// the newer commit, which a person may be told to replace.
+    fn recount_tracking(
+        &self,
+        worktree: &Path,
+        status: &mut StatusSnapshot,
+        refs: &RefListing,
+        cancellation: &CancellationToken,
+    ) -> Result<(), RepositoryError> {
+        let upstream = refs
+            .local
+            .iter()
+            .find(|local| local.head)
+            .and_then(|local| local.upstream.as_ref())
+            .and_then(|name| refs.remote.iter().find(|remote| remote.name == *name));
+        let (
+            Some(upstream),
+            HeadState::Branch { oid, .. },
+            TrackingState::Compared { ahead, behind, .. },
+        ) = (upstream, &status.head, &mut status.tracking)
+        else {
+            return Ok(());
+        };
+        let head =
+            Oid::parse_object(oid.clone()).map_err(|error| RepositoryError::InvalidOutput {
+                field: "HEAD",
+                reason: error.to_string(),
+            })?;
+        (*ahead, *behind) = self.ahead_behind(worktree, &head, &upstream.oid, cancellation)?;
+        Ok(())
     }
 
     /// How many commits `branch`'s upstream has that `branch`, the one checked
@@ -1684,6 +1762,18 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         fetch: &PullRequestFetch,
         cancellation: &CancellationToken,
     ) -> Result<PullRequestRange, RepositoryError> {
+        self.fetch_pull_request_range_within(worktree, fetch, None, cancellation)
+    }
+
+    /// [`Self::fetch_pull_request_range`], whose fetch may run for `limit`
+    /// rather than the usual time.
+    pub(super) fn fetch_pull_request_range_within(
+        &self,
+        worktree: &Path,
+        fetch: &PullRequestFetch,
+        limit: Option<Duration>,
+        cancellation: &CancellationToken,
+    ) -> Result<PullRequestRange, RepositoryError> {
         let remote = fetch.remote.as_str();
         let _remote = self.checked_remote(worktree, remote, cancellation)?;
         let (head_ref, base_ref) = pull_request_refs(fetch.number)?;
@@ -1698,7 +1788,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let _guard = PULL_REQUEST_FETCH_LOCKS.lock(&common_dir);
         let base_source = fetch.base_source();
         // `fetch_lacks` reads Git's refusals.
-        let command = self
+        let mut command = self
             .git_mutation(
                 worktree,
                 [
@@ -1715,6 +1805,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 ],
             )
             .env("LC_ALL", "C");
+        if let Some(limit) = limit {
+            command = command.timeout(limit);
+        }
         self.run_checked(&command, cancellation)
             .map_err(|failure| {
                 if fetch_lacks(&failure, &base_source) {
@@ -3872,7 +3965,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         I: IntoIterator<Item = S>,
         S: Into<OsString>,
     {
-        self.git_base(repository, false).args(arguments)
+        self.with_tools(self.git_base(repository, false))
+            .args(arguments)
     }
 
     /// A mutation that receives a [`RepoPath`].
@@ -3882,7 +3976,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         I: IntoIterator<Item = S>,
         S: Into<OsString>,
     {
-        self.git_base(repository, true).args(arguments)
+        self.with_tools(self.git_base(repository, true))
+            .args(arguments)
     }
 
     /// `command`, a mutation that runs the repository's hooks. They may print

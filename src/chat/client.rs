@@ -48,6 +48,8 @@ use retirement::*;
 /// How long the agent's process may miss transcript reads before the reader
 /// shows that it is not responding.
 const UNANSWERED_GRACE: Duration = Duration::from_secs(15);
+/// Longer than the daemon gives a provider to open a saved conversation, so
+/// the reply says what happened; see `OPENING_SAVED` in the daemon's `chat`.
 const CHAT_ATTACH_TIMEOUT: Duration = Duration::from_secs(70);
 const CHAT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often one send asks for its account switch while what the conversation
@@ -505,9 +507,9 @@ struct AskedFind<'a> {
 }
 
 impl AskedFind<'_> {
-    fn wait(self) -> Result<Option<super::find::Found>, String> {
+    fn wait(self, timeout: Duration) -> Result<Option<super::find::Found>, String> {
         self.answer
-            .recv_timeout(Duration::from_secs(40))
+            .recv_timeout(timeout)
             .map_err(|_| "The search timed out".to_string())?
     }
 }
@@ -535,6 +537,7 @@ type FindPending = Arc<Mutex<BTreeMap<u64, FindReply>>>;
 type TextCopyPending =
     Arc<Mutex<BTreeMap<u64, crossbeam_channel::Sender<Result<super::TextCopyPage, String>>>>>;
 const TEXT_COPY_TIMEOUT: Duration = Duration::from_secs(40);
+const FIND_TIMEOUT: Duration = Duration::from_secs(40);
 
 struct TextCopyReservation<'a>(&'a AtomicUsize);
 
@@ -956,7 +959,13 @@ fn write_request(
         proof: Some(proof.clone()),
         request,
     })
-    .map_err(|e| e.to_string())?;
+    .map_err(|error| match error {
+        // Found before any of it was written.
+        ipc::FrameError::InvalidLength { .. } | ipc::FrameError::Allocation { .. } => {
+            super::failure::delivery::OVERSIZED_INPUT.into()
+        }
+        error => error.to_string(),
+    })?;
     if let Some(visible) = visibility {
         wire.announced = visible;
         let waiting_finds = std::mem::take(&mut wire.waiting_finds);
@@ -3408,7 +3417,7 @@ impl ClientHandle {
         drop(place);
         let result = sent
             .map_err(|error| {
-                if uncertain {
+                if uncertain && error != super::failure::delivery::OVERSIZED_INPUT {
                     super::failure::delivery::LOST_DELIVERY_OUTCOME.into()
                 } else {
                     StartFailure::from(error)
@@ -3510,8 +3519,16 @@ impl ClientHandle {
         &self,
         request: &super::find::Request,
     ) -> Result<Option<super::find::Found>, String> {
+        self.find_within(request, FIND_TIMEOUT)
+    }
+    /// [`Self::find`], for someone who waits no longer than `timeout`.
+    pub fn find_within(
+        &self,
+        request: &super::find::Request,
+        timeout: Duration,
+    ) -> Result<Option<super::find::Found>, String> {
         match self.ask_find(request)? {
-            Some(asked) => asked.wait(),
+            Some(asked) => asked.wait(timeout),
             None => Ok(None),
         }
     }

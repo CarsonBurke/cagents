@@ -779,8 +779,11 @@ pub enum Message {
         generation: u64,
         result: Result<PullRequestCreationOutcome, PullRequestNotSent>,
     },
+    /// Opens the page of a pull request that was just created, once no dialog
+    /// is in the way.
+    OpenCreatedPullRequest(Url),
     RestorePullRequestDialog {
-        dialog: PullRequestDialog,
+        dialog: Box<PullRequestDialog>,
         generation: u64,
     },
     CancelDialog,
@@ -885,6 +888,7 @@ pub enum Message {
     UpdateUi(update_ui::Action),
     UpdateResume(update_resume::Action),
     MovedPane(pane_follow::Action),
+    Landing(keyboard_focus::LandingEvent),
     WorktreeRestore(worktree_restore::Action),
     NoticeRow(notice_row::Action),
     MissingCheckout(channel_ui::missing_checkout::Action),

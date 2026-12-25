@@ -21,8 +21,8 @@ use cagents_ui_kit::{
     lsp::{LspDocumentId, LspEvent, LspManager, LspPosition},
     pull_request_review::{self, ReviewSource},
     repository_widget::{
-        self, CompletionTarget, HunkStaging, LspIntent, RepositoryAction, RepositoryRuntime,
-        UnsavedText,
+        self, ClosingSave, CompletionTarget, HunkStaging, LspIntent, RepositoryAction,
+        RepositoryRuntime, UnsavedText,
     },
     sidebar::{
         self, ActiveWorktreeKey, FileCommand, FileSearch, FolderListing, MutationKind,
@@ -86,6 +86,9 @@ pub struct Flags {
     pub launch_requests: Option<async_channel::Receiver<crate::launch::Handoff>>,
     /// Why this editor runs apart from the one that keeps the saved tabs.
     pub launch_notice: Option<String>,
+    /// Keeps worktree cleanup away from the folders of these paths, before
+    /// any of them opens.
+    pub protect_folders: fn(&[PathBuf]) -> std::io::Result<()>,
     /// The size, in logical pixels, and maximized state main opened the
     /// window with; see [`opening_window`].
     pub window: (iced::Size, bool),
@@ -255,30 +258,23 @@ impl<E: ProcessExecutor> OpenBatch<E> {
         };
         let token = CancellationToken::default();
         // A repository can appear between tabs, even for the same directory.
-        // Failed discovery still permits editing an ordinary directory.
-        let repository_root = if is_directory {
+        // One that can't be found or read still permits editing an ordinary
+        // directory.
+        let repository = if is_directory {
             self.git.discover_worktree_root(&directory, &token)
         } else {
             self.git.discover_file_worktree_root(&directory, &token)
         }
         .ok()
-        .flatten();
-        let snapshot = repository_root
-            .as_ref()
-            .map(|root| {
-                if let Some(snapshot) = self.snapshots.get(root) {
-                    return Ok(Arc::clone(snapshot));
-                }
-                let snapshot = Arc::new(
-                    self.git
-                        .snapshot(root, &token)
-                        .map_err(|error| error.to_string())?,
-                );
-                self.snapshots.insert(root.clone(), Arc::clone(&snapshot));
-                Ok::<_, String>(snapshot)
-            })
-            .transpose()?;
-        let root = repository_root.unwrap_or(directory);
+        .flatten()
+        .and_then(|root| {
+            let snapshot = self.snapshot(&root, &token)?;
+            Some((root, snapshot))
+        });
+        let (root, snapshot) = match repository {
+            Some((root, snapshot)) => (root, Some(snapshot)),
+            None => (directory, None),
+        };
         let file = (!is_directory)
             .then(|| path.strip_prefix(&root).map(Path::to_path_buf))
             .transpose()
@@ -290,6 +286,29 @@ impl<E: ProcessExecutor> OpenBatch<E> {
             language: None,
             symlinks,
         })
+    }
+
+    /// The repository at `root`, or `None` when Git can't read it.
+    fn snapshot(
+        &mut self,
+        root: &Path,
+        token: &CancellationToken,
+    ) -> Option<Arc<RepositorySnapshot>> {
+        if let Some(snapshot) = self.snapshots.get(root) {
+            return Some(Arc::clone(snapshot));
+        }
+        match self.git.snapshot(root, token) {
+            Ok(snapshot) => {
+                let snapshot = Arc::new(snapshot);
+                self.snapshots
+                    .insert(root.to_path_buf(), Arc::clone(&snapshot));
+                Some(snapshot)
+            }
+            Err(error) => {
+                tracing::warn!(root = %root.display(), %error, "opening a folder without its repository");
+                None
+            }
+        }
     }
 
     fn restore(&mut self, paths: Vec<crate::preferences::StartupPath>) -> Vec<RestoredTab> {
@@ -305,6 +324,44 @@ impl<E: ProcessExecutor> OpenBatch<E> {
             })
             .collect()
     }
+}
+
+/// Adds a line to the window's notices, keeping the ones not yet read. One
+/// already waiting to be read isn't repeated.
+fn add_notice(notices: &mut Option<String>, added: String) {
+    *notices = Some(match notices.take() {
+        Some(previous) if format!("\n{previous}\n").contains(&format!("\n{added}\n")) => previous,
+        Some(previous) => format!("{previous}\n{added}"),
+        None => added,
+    });
+}
+
+/// What can say that its own notice no longer holds. Each has one notice at a
+/// time, which only it replaces or takes back.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum NoticeSource {
+    /// Reading the repository at this worktree.
+    Repository(PathBuf),
+    /// Git actions in this worktree.
+    Git(PathBuf),
+    /// The review alert being opened.
+    RequestedReview,
+    /// The connection review alerts arrive over.
+    ReviewWatch,
+    /// Passing on the review requests this window found.
+    ReviewReport,
+    /// The shortcut being typed in Settings.
+    Shortcut,
+    /// Copying an image: that it worked, or why not.
+    ImageCopy,
+    /// Showing a file in the file manager: that it worked, or why not.
+    FileReveal,
+}
+
+struct SourcedNotice {
+    text: String,
+    /// Kept once dismissed, so a condition that lasts isn't told again.
+    dismissed: bool,
 }
 
 /// A saved tab, reopened at startup.
@@ -583,6 +640,8 @@ pub enum Message {
     CloseTab(CardId),
     CloseWindow,
     SaveClose,
+    /// As `SaveClose`, over a file its prompt showed to be newer.
+    OverwriteClose,
     DiscardClose,
     ConfirmClose,
     CancelClose,
@@ -1055,10 +1114,22 @@ impl Editor {
                         .active
                         .and_then(|card| self.tab(card))
                         .is_some_and(|tab| tab.git && tab.review.is_open());
-                return reviewing
-                    .then_some(self.active)
-                    .flatten()
-                    .map(|card| self.update(Message::PullRequestReview(card, action)));
+                let card = self.active.filter(|_| reviewing)?;
+                // Held down it would go on through files nobody has read.
+                let forward = match shortcut {
+                    EditorShortcut::ReviewNextChange => Some(true),
+                    EditorShortcut::ReviewPreviousChange => Some(false),
+                    _ => None,
+                };
+                if matches!(event, keyboard::Event::KeyPressed { repeat: true, .. })
+                    && forward.is_some_and(|forward| {
+                        self.tab(card)
+                            .is_some_and(|tab| tab.review.goes_past_changes(&tab.runtime, forward))
+                    })
+                {
+                    return Some(Task::none());
+                }
+                return Some(self.update(Message::PullRequestReview(card, action)));
             }
         }
         // Fixed chords, after the configurable ones so a binding wins. A text
@@ -1137,6 +1208,7 @@ pub struct Editor {
     /// Tells a palette's folder walk from an earlier palette's.
     quick_open_generation: u64,
     notice: Option<String>,
+    sourced_notices: BTreeMap<NoticeSource, SourcedNotice>,
     clipboard_read_failed: bool,
     /// The newest copy to the clipboard, so an image still being encoded
     /// doesn't replace what was copied after it.
@@ -1161,8 +1233,8 @@ pub struct Editor {
     operation_recovery: cagents_ui_kit::operation_recovery::Shared,
     restoring_session: bool,
     saved_session: crate::preferences::Session,
-    /// Whether this editor reopens and saves the saved tabs; see
-    /// [`Flags::owns_session`].
+    /// Whether this editor reopens and saves the saved tabs: it was opened
+    /// to, as [`Flags::owns_session`] says, and could when it started.
     owns_session: bool,
     launch_requests: Option<async_channel::Receiver<crate::launch::Handoff>>,
     /// Identifiers for external handoffs whose targets are resolving off the
@@ -1641,6 +1713,7 @@ fn create_new_file(path: &Path, text: &str) -> Result<(), String> {
 fn review_panel<'a>(
     review: &'a pull_request_review::State,
     modal_open: bool,
+    room: cagents_ui_kit::repository_widget::CommentRoom,
     chords: &cagents_ui_kit::shortcut_hints::EditorChords,
 ) -> Element<'a, pull_request_review::Action> {
     if !review.is_open() {
@@ -1651,7 +1724,7 @@ fn review_panel<'a>(
         design::horizontal_rule(),
         review.summary(modal_open),
         review.notice(modal_open),
-        review.file_list(modal_open, chords),
+        review.file_list(modal_open, room, chords),
     ];
     widget::column::with_children(rows)
         .spacing(0)
@@ -1738,6 +1811,13 @@ fn overlay_over_backdrop(placed: Element<'_, Message>, dismiss: Message) -> Elem
     let backdrop =
         cagents_ui_kit::interaction::opaque(widget::mouse_area(background).on_press(dismiss));
     cagents_ui_kit::interaction::layer(backdrop, placed)
+}
+
+/// Git for something that changes a checkout, whose hooks and filters find
+/// what a terminal's do. May wait for the shell, so not on the thread that draws.
+fn changing_git() -> RepositoryService {
+    cagents::account::probe::ask_shell();
+    RepositoryService::system("git")
 }
 
 mod actions;

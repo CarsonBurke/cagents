@@ -208,7 +208,7 @@ fn observe(
     }
 }
 
-fn live_record(pid: u32, uid: u32) -> Result<Option<table::Record>, String> {
+pub(super) fn live_record(pid: u32, uid: u32) -> Result<Option<table::Record>, String> {
     match table::record(pid as libc::pid_t) {
         Ok(record) if record.bsd.pbsi_uid == uid && record.bsd.pbsi_status != libc::SZOMB => {
             Ok(Some(record))

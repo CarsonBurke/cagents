@@ -10,6 +10,7 @@ mod ignored_worktree_files;
 #[path = "../tests/support/isolated_git.rs"]
 mod isolated_git;
 mod managed_worktrees;
+mod missing_worktree;
 pub use ignored_worktree_files::{default_disposable_ignored_directories, ignored_beyond};
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -40,6 +41,8 @@ use parse::{
     untracked_line_count,
 };
 mod remedy;
+#[cfg(any(feature = "ui", feature = "host"))]
+pub use remedy::force_push_command;
 pub use remedy::git_remedy;
 mod service;
 pub use service::GitQuery;
@@ -66,6 +69,7 @@ pub use private_index::{IndexCopy, PrivateIndexes};
 mod stale_worktree_lock;
 #[cfg(feature = "ui")]
 pub use stale_worktree_lock::WorktreeLockStatus;
+mod stashed_work;
 mod worktree_setup_intent;
 pub use worktree_setup_intent::{WorktreeSetupIntent, WorktreeSetupPlan};
 mod worktree_preview;
@@ -110,7 +114,7 @@ pub use request::{
     Discarded, GitHubRead, RepositoryReply, RepositoryRequest, SavedDiscard, Stash,
     UNREADABLE_REQUEST, predates_request,
 };
-pub use review::{PullRequestGit, ReviewAnswer, ReviewFailure, ReviewOperation};
+pub use review::{PictureBytes, PullRequestGit, ReviewAnswer, ReviewFailure, ReviewOperation};
 mod pr_checkout;
 mod pr_creation;
 #[cfg(any(test, feature = "test-support"))]
@@ -2819,6 +2823,9 @@ pub struct RepositoryService<E = SystemProcessExecutor> {
     indexes: Option<Arc<PrivateIndexes>>,
     /// See [`RepositoryService::waits_for_hooks`].
     waits_for_hooks: bool,
+    /// See [`RepositoryService::with_shell_tools`]. Asked for each command, as
+    /// the shell may answer after a long-lived service was made.
+    tool_path: fn() -> Option<OsString>,
     /// Whether a directory given to a read may itself be the repository's Git
     /// directory; see [`RepositoryService::discover_file_worktree_root`].
     accepts_git_directories: bool,

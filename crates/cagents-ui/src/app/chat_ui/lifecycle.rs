@@ -76,6 +76,7 @@ impl Cagents {
         &mut self,
         event: &keyboard::Event,
     ) -> Option<Task<Message>> {
+        use keyboard::key::Named;
         let keyboard::Event::KeyPressed {
             key: keyboard::Key::Named(key),
             modifiers,
@@ -87,7 +88,9 @@ impl Cagents {
         let primary =
             crate::settings::primary_alone(modifiers.control(), modifiers.alt(), modifiers.logo());
         let chord = modifiers.control() || modifiers.alt() || modifiers.logo();
-        if modifiers.shift() || (chord && !primary) {
+        // The keys that go from prompt to prompt in a terminal.
+        let messages = own_message_key(event);
+        if messages.is_none() && (modifiers.shift() || (chord && !primary)) {
             return None;
         }
         let card = self.workspace.focused()?;
@@ -101,7 +104,10 @@ impl Cagents {
         if runtime.image_viewer.is_some() {
             return None;
         }
-        use keyboard::key::Named;
+        if let Some(side) = messages {
+            let target = runtime.target;
+            return Some(self.go_to_own_message(target, side));
+        }
         let id = card_control_id(card, "chat-transcript");
         let task = match key {
             Named::PageUp | Named::PageDown if !chord => iced::widget::scrollable::scroll_by(
@@ -119,41 +125,49 @@ impl Cagents {
                 return Some(self.handle_chat_action(Action::Latest(target)));
             }
             Named::Home | Named::End => {
-                if *key == Named::End && runtime.selected_subagent.is_none() {
-                    runtime.deferred_hold = false;
-                }
+                let target = runtime.target;
                 let edge = if *key == Named::Home {
                     scroll::Edge::Start
                 } else {
                     scroll::Edge::End
                 };
-                runtime.find_navigation.cancel();
-                runtime
-                    .scroll_memory
-                    .request_edge(runtime.selected_subagent.as_deref(), edge);
-                let snap = scroll::snap_to_edge(
-                    runtime.target,
-                    edge,
-                    runtime.find_navigation.guard(),
-                    runtime.find_navigation.document_epoch(),
-                )
-                .map(cosmic::Action::App);
-                // The conversation's start is outside the window: move the
-                // window there, and the reader to its first item.
-                if edge == scroll::Edge::Start
-                    && runtime.selected_subagent.is_none()
-                    && runtime.snapshot.history.earlier() > 0
-                {
-                    let target = runtime.target;
-                    let start = runtime.history_start();
-                    return Some(Task::batch([snap, self.follow_into_history(target, start)]));
-                }
-                return Some(snap);
+                return Some(self.go_to_edge(target, edge));
             }
             _ => return None,
         };
         runtime.find_navigation.cancel();
         Some(task.map(cosmic::Action::App))
+    }
+
+    /// Takes the reader to either end of the transcript they are in.
+    pub(super) fn go_to_edge(&mut self, target: Target, edge: scroll::Edge) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        if edge == scroll::Edge::End && runtime.selected_subagent.is_none() {
+            runtime.deferred_hold = false;
+        }
+        runtime.find_navigation.cancel();
+        runtime
+            .scroll_memory
+            .request_edge(runtime.selected_subagent.as_deref(), edge);
+        let snap = scroll::snap_to_edge(
+            target,
+            edge,
+            runtime.find_navigation.guard(),
+            runtime.find_navigation.document_epoch(),
+        )
+        .map(cosmic::Action::App);
+        // The conversation's start is outside the window: move the window
+        // there, and the reader to its first item.
+        if edge == scroll::Edge::Start
+            && runtime.selected_subagent.is_none()
+            && runtime.snapshot.history.earlier() > 0
+        {
+            let start = runtime.history_start();
+            return Task::batch([snap, self.follow_into_history(target, start)]);
+        }
+        snap
     }
 
     pub(in crate::app) fn new_native_thread(&mut self) -> Task<Message> {
@@ -1122,6 +1136,9 @@ impl Cagents {
         let Some(working_directory) = directory.or_else(|| self.terminal_directory()) else {
             return (None, cosmic::task::message(Message::OpenRepository));
         };
+        if self.refuse_without_main_checkout(&working_directory) {
+            return (None, Task::none());
+        }
         // The conversation joins the view the window shows, if any, rather
         // than its directory's (see `new_pane_view`), so that view's writes
         // are what admit it.
@@ -1377,10 +1394,14 @@ impl Cagents {
         if session.is_unstarted() {
             return self.open_chat_draft(card, session);
         }
-        // A conversation whose close was refused still runs: the pane goes
-        // back to it rather than start another beside it.
+        // A conversation whose close was refused still runs, as does one whose
+        // agent outlived its pane: the pane goes back to it rather than start
+        // another beside it.
         let intent = if session.native_continuity.retains_provider()
             || self.reopens_refused_close(&session)
+            || self
+                .agent_left_without_pane(&session)
+                .is_some_and(|running| running.id == session.id)
         {
             chat::Intent::Restore
         } else {
@@ -1872,7 +1893,6 @@ impl Cagents {
     /// conversation's first message, once.
     pub(in crate::app) fn restore_saved_draft(&mut self, card: CardId, runtime: &mut Runtime) {
         runtime.load_recovered_prompts(&self.durable.recovered_chat_prompts);
-        self.restore_unsent_answers(runtime);
         if let Some(messages) = self.chat_ui.unconfirmed.remove(&card) {
             runtime.commands.restore_unconfirmed(messages);
         }
@@ -1942,6 +1962,8 @@ impl Cagents {
         {
             runtime.note_attempt(note.text.clone());
         }
+        // Last, as they may join the draft.
+        self.restore_unsent_answers(runtime);
     }
 
     pub(in crate::app) fn shared_chat_has_local_work(&self, card: CardId) -> bool {
@@ -2287,6 +2309,11 @@ impl Cagents {
                 }
             }
 
+            let chat = runtime.session.id;
+            self.chat_ui
+                .unsent_answers
+                .retain(|answer| answer.chat != chat);
+            self.chat_ui.unsent_answers.extend(runtime.unsent_answers());
             if attachments.is_empty() {
                 self.chat_ui.draft_attachments.remove(&card);
             } else {
@@ -2350,6 +2377,16 @@ impl Cagents {
     /// stashing its unsent text would pin the string for the lifetime of the
     /// process with nothing able to read it back.
     pub(in crate::app) fn chat_discard(&mut self, card: CardId) {
+        self.chat_abandon_start(card);
+        self.forget_saved_chat_draft(card);
+        self.chat_ui.discard_card_entries(card);
+    }
+
+    /// Gives up `card`'s start under way and leaves the card what the reader
+    /// has not sent, for its close to keep, or for them if it stays after
+    /// all. A message sent before the start no longer goes by itself, but one
+    /// that waits for its channel still goes if the channel stays.
+    pub(in crate::app) fn chat_abandon_start(&mut self, card: CardId) {
         // What it leaves running is given up on its device after it has
         // left its channel.
         self.remember_closing_card_device(card);
@@ -2375,8 +2412,7 @@ impl Cagents {
             _ => {}
         }
         self.chat_forget(card);
-        self.forget_saved_chat_draft(card);
-        self.chat_ui.discard_card_entries(card);
+        self.chat_ui.resuming_on_attach.remove(&card);
     }
     pub(in crate::app) fn chat_capacity_guidance(&self, card: CardId) -> Option<&'static str> {
         (self.chat_ui.capacity_offers.contains(&card)
@@ -3152,11 +3188,13 @@ impl Cagents {
     pub(in crate::app) fn chat_has_parked_runtime(&self, card: CardId) -> bool {
         self.chat_ui.parked.contains_key(&card)
     }
+    /// Why the window can't go for a chat whose pane isn't live to say so.
     pub(in crate::app) fn parked_chat_restart_blocker(&self) -> Option<&'static str> {
         self.chat_ui
             .parked
             .values()
             .find_map(|runtime| runtime.restart_blocker())
+            .or_else(|| self.stashed_attachments_blocker())
     }
     /// The conversation a close of `card` would stop while it is working, or
     /// while something it left running goes on, and whether that is known.

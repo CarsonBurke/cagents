@@ -2885,6 +2885,7 @@ fn repository_loads_project_only_their_affected_views() {
                 existence: Existence::Open,
             },
             repository: None,
+            primary: None,
             worktrees: vec![],
             canonical_paths: HashMap::new(),
             github: GitHubAvailability::NotAssociated,
@@ -12813,7 +12814,7 @@ fn a_pane_reopening_in_a_channel_keeps_its_place_until_it_starts() {
     .unwrap();
     // A conversation that ran, so starting it connects rather than drafts.
     session.launch.session_id = Some("f0e49307-af96-4edd-b23f-60b185fe4fea".into());
-    let held = app.place_reopening_beside(first.id, session.clone());
+    let held = app.place_reopening_beside(first.id, CardId::new(), session.clone());
     assert_eq!(order(&app), [first.id, held, last.id]);
 
     // The view does not list it until it starts, and it stays where it was

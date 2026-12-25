@@ -850,7 +850,7 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
     );
     assert!(
         app.refresh_ui.source_reload.due().is_some(),
-        "with no watcher on the device, shown Files are read again on a timer"
+        "until the device reports changes, shown Files are read again on a timer"
     );
 
     // A file opens in a pane that reads it on the device, at the
@@ -1374,6 +1374,39 @@ fn remote_row_navigation_and_metadata_keep_daemon_paths() {
     ));
     assert!(!links.device_ui.open);
     assert!(links.device_ui.pending.is_none());
+    // A folder linked as a file is opened from its pane.
+    drop(links.open_document_link(Some(chat), "file:///remote/folder"));
+    let folder = links
+        .cards
+        .iter()
+        .find_map(|(card, runtime)| match runtime {
+            CardRuntime::Repository(runtime)
+                if runtime.descriptor.selected_file.as_deref() == Some(Path::new("folder")) =>
+            {
+                Some(*card)
+            }
+            _ => None,
+        })
+        .unwrap();
+    // Whatever the dialog last showed, the folder's files are shown.
+    links.device_ui.panel = Panel::Changes;
+    drop(
+        links.update(Message::Repository(RepositoryAction::OpenInDeviceFiles {
+            card: folder,
+            path: "/remote/folder".into(),
+        })),
+    );
+    assert!(links.device_ui.open);
+    assert_eq!(links.device_ui.path, "/remote/folder");
+    assert_eq!(links.device_ui.panel, Panel::Files);
+    // Searching text there isn't offered, and its shortcut says so.
+    drop(links.search_files());
+    assert!(
+        links
+            .status
+            .as_ref()
+            .is_some_and(|notice| notice.message.contains("can't be searched"))
+    );
 
     let mut navigation = super::super::tests::context_inspector_test_app(false);
     drop(
@@ -1522,7 +1555,7 @@ fn device_checkout_reads_verify_saved_paths_and_fall_back_to_the_key() {
 }
 
 #[test]
-fn picking_a_linked_checkout_does_not_replace_a_known_device_primary() {
+fn picking_a_linked_checkout_does_not_replace_a_known_primary() {
     use crate::device_service::{Navigation, NavigationWorktree};
     let external = Path::new("/device/external");
     let metadata = external.join(".git");
@@ -5357,7 +5390,7 @@ impl ListedProject {
             Vec::new(),
             Vec::new(),
         );
-        project.device_primary = Some(main.clone());
+        project.primary = Some(main.clone());
         project.worktrees = vec![SidebarWorktree::from_repository(
             &WorktreeRecord {
                 id: crate::repository::stable_worktree_id(&main),

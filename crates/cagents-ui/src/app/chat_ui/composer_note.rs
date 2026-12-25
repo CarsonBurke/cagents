@@ -79,6 +79,8 @@ pub(super) enum Cause {
     Sending(u64),
     /// The provider isn't running.
     ProviderStopped,
+    /// Earlier messages are being loaded to find the reader's own in.
+    FindingOwnMessage,
 }
 
 /// A state of the pane the composer tells of until it ends.
@@ -237,6 +239,13 @@ impl Runtime {
         self.composer_notes.attempt = Some((note.into(), Answers::Settling));
         self.composer_notes.declined = false;
         self.composer_notes.insert = None;
+    }
+
+    /// Takes back `note`, said of an earlier try: another one got it done.
+    pub(super) fn withdraw_attempt(&mut self, note: &str) {
+        self.composer_notes
+            .attempt
+            .take_if(|(attempt, _)| attempt == note);
     }
 
     /// Says why a try got nothing done because of `cause`, for as long as
@@ -491,7 +500,11 @@ impl Runtime {
     /// the same states.
     pub(super) fn dismiss_composer_note(&mut self) {
         if self.attempt_note().is_some() {
-            self.composer_notes.attempt = None;
+            let note = self.composer_notes.attempt.take();
+            // Where they are is where they want to stay.
+            if let Some((_, Answers::While(Cause::FindingOwnMessage))) = note {
+                self.stay_from_own_message();
+            }
         } else if self.shows_maybe_sent() {
             self.composer_notes.sent = None;
         } else {
@@ -533,6 +546,7 @@ impl Runtime {
             Cause::Recalling => !self.recalling.is_empty(),
             Cause::Sending(id) => self.followup_sending(id),
             Cause::ProviderStopped => self.provider_stopped(),
+            Cause::FindingOwnMessage => self.loads_for_own_message(),
         }
     }
 

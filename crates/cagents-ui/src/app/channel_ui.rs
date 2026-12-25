@@ -3135,7 +3135,12 @@ impl Cagents {
         .map(|next| sidebar::hand_on_from_channels(started.iter().map(|(id, ..)| *id), next));
         self.refresh_sidebar_channels();
         let leave = match successor {
-            Some((project_id, successor)) => self.land_after_channel(project_id, successor),
+            Some((project_id, successor)) if requested_here => {
+                self.land_after_channel(project_id, successor)
+            }
+            Some((project_id, successor)) => {
+                self.unasked(|app| app.land_after_channel(project_id, successor))
+            }
             None => Task::none(),
         };
         let mut tasks = Vec::with_capacity(started.len() + 2);
@@ -3167,7 +3172,9 @@ impl Cagents {
     /// channel the user explicitly asked to delete, so deletion proceeds
     /// immediately instead of timing out into a wall of failed-deletion rows.
     /// Any in-flight daemon start is recorded in `chat_ui.abandoned` by
-    /// `chat_discard` and torn down automatically if it later answers.
+    /// `chat_abandon_start` and torn down automatically if it later answers.
+    /// What was written in the chats stays with them: the channel's retirement
+    /// keeps it, and a deletion that fails leaves it in the pane.
     fn cancel_pending_channel_chat_starts(&mut self, cards: &[CardId]) {
         for &card in cards {
             let had_pending_admission = self.durable.pending_chat_admissions.contains_key(&card);
@@ -3185,7 +3192,13 @@ impl Cagents {
                 || self.chat_start_pending(card)
                 || unattached_chat
             {
-                self.chat_discard(card);
+                let reopening = self.reopen_pending(card);
+                self.chat_abandon_start(card);
+                // A conversation still reopening had its draft kept for its
+                // start to bring back. Now it goes back to the pane.
+                if reopening && self.durable.kept_chat_drafts.contains_key(&card) {
+                    self.reclaim_kept_draft_for_actor(card);
+                }
             }
         }
     }
@@ -3430,7 +3443,13 @@ impl Cagents {
         removal: Removal,
     ) -> Task<Message> {
         let taken_by = self.release_outliving_panes(id, &outliving);
-        self.retire_channels(&[id], removal, taken_by)
+        // It went with the last pane closed here, whose closing decides where
+        // the keyboard goes.
+        if removal == Removal::Here || (removal == Removal::Unused && self.channel_retiring(id)) {
+            self.retire_channels(&[id], removal, taken_by)
+        } else {
+            self.unasked(|app| app.retire_channels(&[id], removal, taken_by))
+        }
     }
 
     /// The panes of channel `id` that stay open though the registry removed
@@ -3933,7 +3952,7 @@ impl Cagents {
             return Task::none();
         };
         let (project_id, successor) = self.channel_successor(index);
-        self.land_after_channel(project_id, successor)
+        self.unasked(|app| app.land_after_channel(project_id, successor))
     }
 
     /// A scope that is going away cannot stay selected, and the workspace has

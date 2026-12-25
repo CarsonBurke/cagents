@@ -6,6 +6,11 @@ impl Cagents {
     pub(super) fn apply_chat_ui_action(&mut self, action: Action) -> Task<Message> {
         // A refusal said since the last update answers the draft as it is.
         self.settle_composer_notes();
+        if let Some(target) = action.writes_or_answers()
+            && let Some(runtime) = self.chat_runtime(target)
+        {
+            runtime.find_navigation.reader_moved();
+        }
         if matches!(action, Action::ReopeningReady(..)) {
             return self.handle_chat_ui_inner(action);
         }
@@ -278,6 +283,8 @@ impl Cagents {
             && runtime.model_picker.is_none()
         {
             runtime.picker_keyboard = false;
+            // The key that chose, pressed twice, sends no draft.
+            runtime.rest_composer_keys();
             return Task::batch([
                 task,
                 iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
@@ -1565,6 +1572,7 @@ impl Cagents {
                     return Task::none();
                 };
                 if runtime.history.is_browsing() {
+                    runtime.find_navigation.reader_moved();
                     runtime.recall(true);
                     return Task::none();
                 }
@@ -1582,6 +1590,7 @@ impl Cagents {
                     && before.position.line == 0
                     && runtime.composer.cursor() == before
                 {
+                    runtime.find_navigation.reader_moved();
                     runtime.recall(true);
                 }
                 return task;
@@ -2131,12 +2140,30 @@ impl Cagents {
                 return self.find_room_changed(target, room, list);
             }
             Action::FindRoomSettled(target) => return self.find_room_settled(target),
-            Action::FindRetry(target) => return self.retry_find(target),
-            Action::FindTryAgain(target) => return self.try_whole_find_again(target),
+            // The button goes while it searches again, and the keyboard goes
+            // to the field, as from the other buttons beside it.
+            Action::FindRetry(target) => {
+                return Task::batch([
+                    self.retry_find(target),
+                    iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
+                        .map(cosmic::Action::App),
+                ]);
+            }
+            Action::FindTryAgain(target) => {
+                return Task::batch([
+                    self.try_whole_find_again(target),
+                    iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
+                        .map(cosmic::Action::App),
+                ]);
+            }
             Action::FindWhole(target, epoch, ask, found) => {
                 return self.find_whole(target, epoch, ask, found);
             }
+            Action::SeekFiledTurn(ticket, answer) => return self.seek_filed_turn(ticket, answer),
             Action::FindFrom(target, seen) => return self.find_from(target, seen),
+            Action::OwnMessage(target, intent, side, found) => {
+                return self.own_message_found(target, intent, side, found);
+            }
             Action::FindAvailable => return self.find_available(),
             Action::FindGroups(target, epoch, query_epoch, run, result) => {
                 return self.find_groups(target, epoch, query_epoch, run, result);
@@ -2941,9 +2968,10 @@ impl Cagents {
                 let changed = answers
                     .iter()
                     .any(|(_, became)| *became != chat::sent::Became::Pending);
+                let boot = runtime.session.proof.as_ref().map(|proof| &proof.boot_id);
                 let returned: Vec<_> = answers
                     .into_iter()
-                    .filter_map(|(key, became)| runtime.commands.became(key, became))
+                    .filter_map(|(key, became)| runtime.commands.became(key, became, boot))
                     .collect();
                 let came_back = !returned.is_empty();
                 if came_back {
@@ -3052,6 +3080,7 @@ impl Cagents {
                 };
                 let mut followups_sent = false;
                 let mut resave = false;
+                let mut save_accepted = false;
                 let mut due = Task::none();
                 // A message whose outcome is unknown, with what the
                 // provider said of it, where it said anything. A copy of
@@ -3068,6 +3097,15 @@ impl Cagents {
                         }
                     }
                     Ok(()) => None,
+                };
+                let answer_failed = match (&pending.request, &result) {
+                    // A connection that went took the reply with it.
+                    (Some(request), Err(error)) => Some((
+                        request.clone(),
+                        chat::failure::unacknowledged(error)
+                            || !runtime.handle().is_some_and(|handle| handle.is_connected()),
+                    )),
+                    _ => None,
                 };
                 let first_prompt = match (result, unconfirmed) {
                     (Ok(()), _) => {
@@ -3092,8 +3130,15 @@ impl Cagents {
                         }
                         if let Some(request) = &pending.request {
                             runtime.answers.retain(|(id, _), _| id != request);
+                            runtime.doubtful_answers.remove(request);
+                            // One that was never sent belongs to another
+                            // question, which had this ID before a restart.
+                            runtime
+                                .saved_answers
+                                .retain(|answer| &answer.request != request || !answer.sent);
                         }
                         runtime.refresh();
+                        resave |= std::mem::take(&mut runtime.draft_echo_settled);
                         let snapshot = runtime.snapshot.clone();
                         runtime.commands.accept(&mut pending, &snapshot);
                         let items = runtime.presents();
@@ -3102,6 +3147,7 @@ impl Cagents {
                         if runtime.commands.turn_coming(&snapshot) {
                             due = commands_due(target);
                         }
+                        save_accepted = runtime.commands.take_accepted_changed();
                         if pending.page == Some(view::Page::Latest)
                             && matches!(
                                 runtime.deferred_page,
@@ -3257,6 +3303,7 @@ impl Cagents {
                             runtime.earlier_asked = None;
                             runtime.later_asked = None;
                             runtime.sought = None;
+                            runtime.own_message_seek_failed();
                             // Stop the failed request's own continuation.
                             // A newer gesture still gets to choose the next window.
                             if runtime.deferred_page != Some(HistoryNavigation::Seek) {
@@ -3311,12 +3358,22 @@ impl Cagents {
                         None
                     }
                 };
+                if let Some((request, in_doubt)) = answer_failed
+                    && let Some(runtime) = self.chat_runtime_mut(target)
+                {
+                    runtime.answer_failed(&request, in_doubt);
+                    resave |= std::mem::take(&mut runtime.draft_echo_settled);
+                }
                 // Sent follow-ups were saved with the draft, so a restart
                 // before the next save would offer them to send again. So
                 // was one now in doubt, which is no longer to be offered.
                 // Those that came back are the draft's again.
                 if followups_sent || resave {
                     self.persist();
+                } else if save_accepted {
+                    // Soon rather than now: the conversation shows most of
+                    // what a provider takes at once.
+                    due = Task::batch([due, self.save_snapshot_soon()]);
                 }
                 if let Some((prompt, has_image)) = first_prompt {
                     self.name_channel_from_prompt(target, &prompt, has_image);
@@ -3913,6 +3970,7 @@ impl Cagents {
             }
             Action::OpenImage(..)
             | Action::FocusImage(_)
+            | Action::ImageKeyboard(..)
             | Action::CloseImage(_)
             | Action::EscapeImageDialog
             | Action::ImageNext(..)
@@ -3991,6 +4049,7 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
+                let mut cut = false;
                 let text: Option<Arc<str>> = match source {
                     QueueCopy::Initial(source) => runtime
                         .local_prompt_by_source(&source)
@@ -4006,7 +4065,16 @@ impl Cagents {
                         {
                             return Task::none();
                         }
-                        current.map(|current| Arc::from(current.source.text()))
+                        let beginning = runtime
+                            .snapshot
+                            .queued_messages
+                            .iter()
+                            .find(|message| message.id == id)
+                            .and_then(chat::QueuedMessage::cut_text);
+                        cut = beginning.is_some();
+                        beginning
+                            .map(Arc::from)
+                            .or_else(|| current.map(|current| Arc::from(current.source.text())))
                     }
                     QueueCopy::Local(id) => runtime
                         .followups
@@ -4017,10 +4085,14 @@ impl Cagents {
                 let Some(text) = text else {
                     return Task::none();
                 };
-                self.status = Some(TransientNotice::success(
-                    Raised::Asked,
-                    "Copied queued message",
-                ));
+                self.status = Some(if cut {
+                    TransientNotice::warning(
+                        Raised::Asked,
+                        "Copied only the beginning. This message is too long to copy whole while it waits.",
+                    )
+                } else {
+                    TransientNotice::success(Raised::Asked, "Copied queued message")
+                });
                 return text_copy::write_shared_literal(text);
             }
             Action::CopySharedCode(target, text) => {
@@ -4183,10 +4255,21 @@ impl Cagents {
                         })
                         .map(cosmic::Action::App);
                     }
-                    _ => return iced::widget::operation::focus(composer).map(cosmic::Action::App),
+                    _ => {
+                        runtime.rest_composer_keys();
+                        return iced::widget::operation::focus(composer).map(cosmic::Action::App);
+                    }
                 }
             }
             Action::Quote(target, quote) => self.quote_in_draft(target, &quote),
+            Action::TakeSelection(target, purpose) => {
+                return self
+                    .chat_runtime(target)
+                    .map_or_else(Task::none, |runtime| runtime.take_selection(purpose));
+            }
+            Action::QuoteWords(target, words) => {
+                return self.quote_words_in_draft(target, &words);
+            }
             Action::RemoveQuote(target, index, removal) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
@@ -4199,7 +4282,10 @@ impl Cagents {
                 let next = runtime.composer.quotes().len().checked_sub(1);
                 let focused = match (removal, next) {
                     (Removal::Key, Some(last)) => view::quote_tile_id(target.card, index.min(last)),
-                    _ => card_control_id(target.card, "chat-composer"),
+                    _ => {
+                        runtime.rest_composer_keys();
+                        card_control_id(target.card, "chat-composer")
+                    }
                 };
                 return iced::widget::operation::focus(focused).map(cosmic::Action::App);
             }
@@ -4244,7 +4330,11 @@ impl Cagents {
                     return Task::none();
                 };
                 let request = uuid::Uuid::new_v4();
-                runtime.opening_attachment = Some((request, attachment.clone()));
+                runtime.opening_attachment = Some(OpeningAttachment {
+                    request,
+                    attachment: attachment.clone(),
+                    opener: crate::interaction::key_pressed_control(),
+                });
                 return cosmic::task::future(async move {
                     let loaded =
                         images::worker(move || images::attachment_preview(&attachment)).await;
@@ -4260,9 +4350,11 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                let Some((_, attachment)) = runtime
+                let Some(OpeningAttachment {
+                    attachment, opener, ..
+                }) = runtime
                     .opening_attachment
-                    .take_if(|(active, _)| *active == request)
+                    .take_if(|opening| opening.request == request)
                 else {
                     return Task::none();
                 };
@@ -4273,11 +4365,12 @@ impl Cagents {
                     images::Loaded::Ready(handle) => {
                         // Over the pane's transcript, as its own images open,
                         // so the composer stays usable while it shows.
-                        runtime.show_image(images::Gallery::attachment(
+                        let gallery = images::Gallery::attachment(
                             runtime.selected_subagent.clone(),
                             attachment,
                             handle,
-                        ));
+                        );
+                        runtime.show_image(gallery, opener);
                         return self.focus_image_viewer(target);
                     }
                     images::Loaded::Failed(error) => runtime.error = Some(error),
@@ -4653,6 +4746,8 @@ impl Cagents {
                 }
             }
             Action::RequestKeyIgnored => {}
+            // Being heard is enough: it starts the wait for the composer.
+            Action::ComposerRests => {}
             Action::PromptAnswering(target, enabled) => {
                 let Some(runtime) = self.chat_runtime(target) else {
                     return Task::none();
@@ -4673,7 +4768,7 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                // Offered only into an empty composer, for a chat that was cut
+                // Sent only from an empty composer, for a chat that was cut
                 // off or whose turn is still without an outcome: a draft
                 // written since is the reader's, and a turn begun since has
                 // made the question moot.
@@ -4684,6 +4779,11 @@ impl Cagents {
                         || runtime.unanswered() == Some(unanswered::Unanswered::Unfinished))
                 {
                     chat::CHECK_AND_CONTINUE.into()
+                } else if let Some(request) = runtime.cut_off_request_beside_draft() {
+                    // Read together with what is there, and sent by the reader.
+                    runtime.prepend_to_draft(&request, Vec::new());
+                    self.persist();
+                    return self.key_goes_to_composer(target.card);
                 } else {
                     return Task::none();
                 };
@@ -4691,7 +4791,8 @@ impl Cagents {
                 // Sent as the reader's own message would be, so it is routed,
                 // queued or refused the same way, and a refusal leaves it in
                 // the composer to send.
-                return self.handle_chat_ui_inner(Action::Submit(target, PromptMode::Send));
+                let sent = self.handle_chat_ui_inner(Action::Submit(target, PromptMode::Send));
+                return Task::batch([sent, self.key_goes_to_composer(target.card)]);
             }
             Action::SendUnanswered(target) => return self.send_unanswered_again(target),
             Action::TryAgain(target) => return self.try_reply_again(target),

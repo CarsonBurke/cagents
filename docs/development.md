@@ -118,6 +118,21 @@ tests' own build reports for what it compiles; `check:host` covers the daemon's
 whole build. Both the task and the sentinel judge a warning with
 `scripts/cargo_warnings.py`.
 
+A `test:*` lane task says how many tests ran, right after them and
+before the closing Clippy step:
+
+```
+cargo-lane: 27 tests ran: 27 passed, 0 failed (0 ignored, 4210 filtered out)
+```
+
+It exits 1 when a test name matches nothing, or a `--test` target has no tests in
+that lane, though Cargo calls both a pass, and says which name it was. Given
+several names, it catches one that matched nothing only while the output lists
+every test, so not under `--quiet`:
+`cargo-lane: FAILED, no test ran: wrong:: matches none; …`. `test:lib` refuses
+such a name before it runs anything. Quote the count when you report a test run;
+a pipe such as `| tail` hides the exit status.
+
 The development runner (`mise run dev`) and `scripts/native-evidence build`,
 on the build host or in your checkout with `--remote`, run their three
 builds through `scripts/cargo-lane --allow-warnings`: the same rule for
@@ -1217,20 +1232,41 @@ tell nobody when they fail. For each of the Rust, Rust compile, Script contracts
 Script contracts, more, Mobile app and Deploy website to GitHub Pages workflows whose
 newest finished run failed, it keeps an issue titled **Main GitHub sentinel:
 WORKFLOW failed**, with a link to the run, the commits since the last run that
-passed, the jobs and steps that failed, and their failed tests or errors. A later
+passed, the jobs and steps that failed, and their failed tests or errors. Under
+`Likely (changed a file or test named below):` come first up to five of those
+commits that changed a file the compiler names or a line with a failed test's
+name, counted for each lane from the last commit that lane passed at. The issues on fw16's own checks
+and tests have them too. There are none when no commit did, as when a change
+elsewhere broke the test. Editing an issue notifies nobody, so an error or a
+failed test that turns up while the issue is open also gets one comment, with
+the commits likely to have caused it. A failure the issue has had before gets
+none unless its lane has passed on a later commit since, whichever run, lane or line it is in now; nor does one in a log without a
+verdict, unless it is a Python test. For
+Rust and Rust compile, whose lanes end up to half an hour apart, it does so once
+the first job fails, says that the run hasn't finished, and updates the issue as
+more jobs fail and when the run ends. What a run says before its end clears no
+lane and closes no issue. A later
 run that passes closes it; a cancelled or replaced run changes nothing, and
 neither does a push that a workflow doesn't run for, such as one that leaves the
 website alone. It reads at the start of a tick and while a lane or a
 release's tests run, at most once
-in five minutes, with one conditional request that covers every workflow and one
-more for a failed run's jobs and each failed job's log. When GitHub limits
+in two minutes, with one conditional request that covers every workflow and one
+more for a failed run's jobs and each failed job's log. While a Rust or Rust
+compile run goes on, it also reads its jobs, as conditionally and as often, and
+the log of each that failed once. When GitHub limits
 requests, it waits as long as the answer says. What it last read is in
 `github-runs.json` in the state directory. See `scripts/github_runs.py`. The
 Rust workflow's issue lists each lane whose code failed, and `scripts/land-pr`
 [holds landings into those](#landing-a-pull-request). A lane stopped by
 something else, such as a full disk or a step that ran out of time before any
 test had failed, is named only in what the run said. It holds no landing unless
-its code had failed before: a lane that failed holds them until it passes.
+its code had failed before: a lane that failed holds them until it passes. Where
+the run the issue names hasn't judged a lane, the list has the commit the lane
+failed at, and a fix that landed after that commit counts. A lane whose tests
+did not compile says so. One that failed only for warnings is listed as
+`warnings only` and holds no landing, though the issue stays open until it
+passes; warnings in the code as it ships do hold them, as `Rust compile` can't
+tell those from an error without a file.
 
 When GitHub has said nothing for four hours, the sentinel opens **Main GitHub
 sentinel: no word on main**: either its runs could not be read, or no Rust run
@@ -3168,6 +3204,13 @@ Exit zero confirms a readable snapshot; inspect `checks_state` to decide
 whether CI passed, failed or is pending.
 For GraphQL snapshots, the aggregate check state covers all contexts;
 `checks_complete=false` means the displayed context list stops at 100.
+A cancelled check that a later run of the same workflow, event and name
+replaced is left out. GitHub's own aggregate stays `FAILURE` over it, so when
+the list is complete `checks_state` says what the remaining checks come to.
+If they all passed it is `SUCCESS` only while `mergeStateStatus` is `CLEAN`,
+`HAS_HOOKS` or `UNSTABLE`; otherwise a required check may never have reported,
+and it is `PENDING`. `mergeStateStatus` is GitHub's own and can still say
+`UNSTABLE`.
 Passing checks are counted in `checks_passed` rather than listed: `checks`
 holds only the contexts that are running or have not passed, each with its
 name, state and link (`detailsUrl`, or `targetUrl` and `description`), and
@@ -3376,6 +3419,21 @@ Pass the head the reviewer approved.
 The helper refuses a different head and skips automatic branch updates so a
 conflict must be resolved and the resulting head reviewed before landing.
 
+To hold landings, for example while `main` doesn't compile, give the reason in a
+setting that all of this repository's worktrees share:
+
+```sh
+git config --local cagents.landingHold "ui-build: main's UI doesn't compile; only its repair lands"
+git config --local --unset-all cagents.landingHold   # let landings go on
+```
+
+Until it is cleared, the helper refuses every PR, in dry runs too, and prints the
+reason. It looks again before it updates the branch and before it merges. For a
+PR the reason lets through, pass the hold's name, which is what stands before the
+first colon: `--during-hold ui-build`. A later hold needs its own name. A copy of
+the helper from before this setting doesn't know it, so land from a worktree that
+is up to date with `origin/main`.
+
 It squash-merges the PR pinned to the head it checked (a REST merge with
 `sha=`), so a push made meanwhile can't land unseen. The squash message is the PR
 title with `(#1234)` and a `*` bullet per commit message, with AI attribution
@@ -3458,14 +3516,18 @@ Otherwise `scripts/gh-test-sentinel` reads them all through the same shared
 cache and REST cooldown as `scripts/gh-pr-status`. Every local caller shares
 one read of each per two minutes, after a search that finds its number
 once. If a touched lane is failing, the landing is refused (exit 5), naming the
-lanes, the failing commit and the issue. The lanes, not the issue's state,
+lanes, the failing commit and the issue, for every issue that holds it. The lanes, not the issue's state,
 decide, and the sentinel clears the list when every lane passes. Until
 that retest, a lane counts as fixed when a commit on `main` after the failing
-one, and in the PR's merge base, says it repairs the issue and
-touches that lane; the landing goes ahead with a note.
+one says it repairs the issue and touches that lane, whether or not the PR's
+branch has it; the landing goes ahead with a note. So does one that says `This
+reverts commit SHA` or `Reverts OWNER/REPO#N` of a commit the issue names as
+`Likely`; reverting another commit doesn't. A fix that was itself reverted since doesn't count. Where a lane of `Rust failed`
+only did not compile, what repairs `Rust compile failed` counts too: that run
+ends sooner, and the fix may land before the other issue opens.
 
 The landing also goes ahead when the PR description or one of its commits says,
-outside code, that it repairs the issue (`Repairs #3839`); a line
+outside code, that it repairs the issue (`Repairs #3839`) or reverts such a commit; a line
 only in the description is added to the squash message, so later landings see
 the fix. `--allow-red-main` lands a change that cannot make those failures
 worse. A sentinel that cannot be read, a report last read more than a day ago,
@@ -3655,6 +3717,13 @@ harness, it provides:
   A window opened by a device switch or the app's new-window action appends
   to the log of the window it came from. `stop` ends all the windows and their
   fixture processes.
+- **Losing the graphics device.** A development build destroys its own
+  graphics device when it gets SIGUSR2, at the next frame it draws, and has to
+  replace it as after a driver reset. The driver and other applications don't
+  notice. In a session, send it to every window with
+  `nested sh -c "niri msg --json windows | jq '.[].pid' | sort -u | xargs kill -USR2"`,
+  then move the pointer or type so that a frame is drawn. The log says
+  `The graphics device was lost`, then `Graphics restored`.
 - **UI-only restart.** To measure restored chats while their providers keep
   running, close the app window normally, then run `relaunch` in the same
   session. It reuses the recorded executables through the development runner
