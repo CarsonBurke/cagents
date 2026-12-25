@@ -679,9 +679,9 @@ discard: uncommitted changes and ignored user files such as `.env`. When the
 ignored-file check cannot finish, the notice says so instead of reporting
 nothing. Each merged worktree is noticed once per app launch.
 
-The notice never deletes anything. To remove a worktree, choose **Delete
-worktree…** from its **⋯** menu in the Worktrees pane and confirm; the branch is
-retained. To have finished ones deleted without being asked, turn on
+The notice never deletes anything. To remove a worktree, right-click it
+in the sidebar, or select it under **Branches** in Candidates, choose **Delete
+worktree…** and confirm; the branch is retained. To have finished ones deleted without being asked, turn on
 [Delete finished worktrees](user-guide.md#delete-finished-worktrees-by-themselves).
 The option is saved as
 `notify_merged_worktrees`; a value saved under its earlier name,

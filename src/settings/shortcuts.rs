@@ -226,7 +226,7 @@ impl KeyboardShortcuts {
                 assign_slot_7: chords(&["Alt+Shift+7"]),
                 assign_slot_8: chords(&["Alt+Shift+8"]),
                 assign_slot_9: chords(&["Alt+Shift+9"]),
-                // Beside `Ctrl+Shift+E`, which opens the Worktrees view.
+                // Beside `Ctrl+Shift+E`, which opens Candidates too.
                 open_candidates: chords(&["Ctrl+Shift+K"]),
                 new_editor: Vec::new(),
                 // VS Code's macOS chord: `Ctrl+M` picks the chat's model.
