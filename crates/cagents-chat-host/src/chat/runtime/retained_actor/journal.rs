@@ -13,6 +13,16 @@ use std::{
 const DEFAULT_BUDGET: usize = 64 * 1024 * 1024;
 const MAX_ENTRIES: usize = 4096;
 pub(super) const MAX_INPUTS: usize = 1024;
+/// How many names of inputs a helper remembers: a daemon that stopped gives
+/// again only what it gave last.
+const MAX_NAMES: usize = 4096;
+const MAX_NAMES_OF_ONE: usize = 256;
+const MAX_NAME_BYTES: usize = 256;
+
+/// Whether an input can have these names.
+pub(super) fn can_name(names: &[String]) -> bool {
+    names.len() <= MAX_NAMES_OF_ONE && names.iter().all(|name| name.len() <= MAX_NAME_BYTES)
+}
 
 /// The journal's refusals that no later request can change, which the proxy
 /// takes as final rather than asking again.
@@ -118,6 +128,13 @@ pub(super) struct ReadPublication {
     pub(super) loss: Option<Arc<str>>,
 }
 
+/// The input that was given under a name.
+struct Named {
+    sequence: u64,
+    /// It wasn't refused, so nothing else may be given under that name.
+    taken: bool,
+}
+
 pub(super) struct Journal {
     db: Connection,
     retention: crate::transcript_cache::ActorJournalRetention,
@@ -129,6 +146,7 @@ pub(super) struct Journal {
     input_sequence: u64,
     acknowledged_inputs: std::collections::BTreeSet<u64>,
     unknown_inputs: std::collections::BTreeSet<u64>,
+    names: std::collections::HashMap<String, Named>,
     outcome_ack: u64,
     outcome_latest: u64,
     pub(super) waiting_attention: Option<WaitingAttention>,
@@ -198,6 +216,7 @@ impl Journal {
             input_sequence: 0,
             acknowledged_inputs: Default::default(),
             unknown_inputs: Default::default(),
+            names: Default::default(),
             outcome_ack: 0,
             outcome_latest: 0,
             waiting_attention: Some(WaitingAttention::Unknown),
@@ -715,12 +734,53 @@ impl Journal {
                 ],
             )
             .map_err(|error| error.to_string())?;
+        if matches!(state, InputState::Acknowledged(Err(_))) {
+            self.names
+                .retain(|_, named| named.sequence != identity.sequence);
+        } else {
+            for named in self.names.values_mut() {
+                named.taken |= named.sequence == identity.sequence;
+            }
+        }
         match state {
             InputState::Acknowledged(_) => self.acknowledged_inputs.insert(identity.sequence),
             InputState::Unknown(_) => self.unknown_inputs.insert(identity.sequence),
             InputState::Accepted => false,
         };
         Ok(())
+    }
+    /// Remembers what an admitted input was named, for as long as this helper
+    /// lives, which is as long as anything could be given to it twice.
+    pub fn remember_names(&mut self, identity: &InputIdentity, names: Vec<String>) {
+        for name in names {
+            self.names.insert(
+                name,
+                Named {
+                    sequence: identity.sequence,
+                    taken: false,
+                },
+            );
+        }
+        while self.names.len() > MAX_NAMES {
+            let Some(oldest) = self
+                .names
+                .iter()
+                .min_by_key(|(_, named)| named.sequence)
+                .map(|(name, _)| name.clone())
+            else {
+                return;
+            };
+            self.names.remove(&oldest);
+        }
+    }
+    /// Whether an input with any of these names is here and wasn't refused.
+    pub fn was_given(&self, names: &[String]) -> bool {
+        names.iter().any(|name| self.names.contains_key(name))
+    }
+    /// Those of `names` whose input was taken, or may have been.
+    pub fn taken(&self, mut names: Vec<String>) -> Vec<String> {
+        names.retain(|name| self.names.get(name).is_some_and(|named| named.taken));
+        names
     }
     pub fn terminal_input_count(&self) -> usize {
         self.acknowledged_inputs.len() + self.unknown_inputs.len()

@@ -7,6 +7,7 @@ mod full_access;
 mod late_stop;
 mod lead_mode;
 mod lost_helper;
+mod missing_cli;
 mod new_chat_defaults;
 mod observation_retry;
 #[cfg(target_os = "linux")]

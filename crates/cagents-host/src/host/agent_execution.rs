@@ -731,6 +731,17 @@ fn previous_spawn(
         .previous_agent_acceptance(origin, request)?)
 }
 
+/// Whether `request` already has its agent, which a repeated request finds
+/// whatever has become of this computer since.
+pub(super) fn already_spawned(
+    host: &SharedHost,
+    authority: &Authority,
+    request: &Submit,
+) -> Result<bool, AcceptanceError> {
+    let owner = origin(host, authority)?;
+    Ok(previous_spawn(&registry(host)?, &owner, request)?.is_some())
+}
+
 /// A new agent, and what it started with in place of the person's choices or
 /// may not run on although the request names it, as sentences to say. Nothing
 /// is said again for a repeated request.
