@@ -1835,6 +1835,7 @@ fn committed_exit_stops_accepting_activations() {
                 session: None,
                 notice: None,
                 update: None,
+                held: None,
             })
             .is_err()
     );
