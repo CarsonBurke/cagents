@@ -48,6 +48,7 @@ fn start_private_daemon(
     let mut daemon = PrivateDaemon(
         Command::new(env!("CARGO_BIN_EXE_cagentsd"))
             .env(cagents::account::probe::login_path::ADOPTED_ENV, "1")
+            .env(cagents::daemon::supervision::SUPERVISOR_ENV, "off")
             .env("HOME", &home)
             .env("XDG_RUNTIME_DIR", &runtime)
             .env("XDG_STATE_HOME", directory.join("state"))
@@ -588,6 +589,7 @@ fn cli_inventory_reads_real_pty_titles_without_exporting_launch_environment() {
     let mut daemon = PrivateDaemon(
         Command::new(env!("CARGO_BIN_EXE_cagentsd"))
             .env(cagents::account::probe::login_path::ADOPTED_ENV, "1")
+            .env(cagents::daemon::supervision::SUPERVISOR_ENV, "off")
             .env("HOME", &home)
             .env("XDG_RUNTIME_DIR", &runtime)
             .env("XDG_STATE_HOME", root.join("state"))
