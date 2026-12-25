@@ -725,7 +725,8 @@ Worktrees pane with `Ctrl+Shift+E` and choose **New worktree…**. Name it, choo
 one commit first. The window opens the new worktree when it is ready. If you have
 gone on to something else by then, you stay where you are, and a notice has **Open
 worktree**. The project's setup, if it has one, then runs when you open it. If you go
-on while its files are being copied, a notice has **Run setup**. To delete one, open the
+on while its files are being copied, a notice has **Run setup**; for a project on a
+device it has **Open worktree** and the command to enter there. To delete one, open the
 **⋯** menu on its row in the Worktrees pane and choose **Delete worktree…**.
 Its uncommitted changes are saved first, and you can
 [restore them](#restore-what-a-removal-kept).

@@ -1107,15 +1107,11 @@ impl Cagents {
         }) {
             Ok(navigation) => navigation,
             Err(failure) => {
-                if self
+                // Not entered later, by a reload the user didn't ask for.
+                let dropped = self
                     .device_ui
                     .entering
-                    .as_ref()
-                    .is_some_and(|entry| entry.repository == project.repository)
-                {
-                    // Not entered later, by a reload the user didn't ask for.
-                    self.device_ui.entering = None;
-                }
+                    .take_if(|entry| entry.repository == project.repository);
                 let mut was_disconnected = false;
                 let reason = failure.to_string();
                 // The transport's own words are kept for a bug report,
@@ -1161,6 +1157,13 @@ impl Cagents {
                 self.refresh_ui.finished(project_id, false);
                 if notice.is_some() {
                     self.status = notice;
+                }
+                // The worktree is there all the same.
+                if let Some(entry) = dropped
+                    && let Some(creation) = entry.creation
+                {
+                    self.report_status_notice();
+                    self.offer_created_worktree(creation, &entry.path, &[]);
                 }
                 // The device answered, if not about this project, so it can
                 // say how the creations it was lost during went.

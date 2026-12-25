@@ -496,6 +496,7 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
             )
             | Message::ChromeUi(chrome_ui::Action::Launch(_))
             | Message::OpenCreatedWorktree(_)
+            | Message::RunWorktreeSetup(_)
             | Message::MovePaneToChannel { .. }
             | Message::MovePaneBack { .. }
             | Message::PaneDropToChannel { .. }

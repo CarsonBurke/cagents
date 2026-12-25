@@ -134,7 +134,11 @@ doesn't record when a folder was made, there is none. Cagents never runs setup b
 itself, commands still need trust, and dismissing the notice is remembered. A
 worktree that was deleted since, or a pull request checkout that changed since it
 was reviewed, is not set up, here or on a device; the window says why. This is
-checked before copying and again before the commands are handed over. When setup
+checked before copying and again before the commands are handed over. If you go on
+to something else while the files are copied, the commands wait in Notices behind
+**Run setup**, which checks all of it again first. A device hands the commands out
+only once, so there the notice has **Open worktree** and says to enter
+`cagents work setup run .` in it. When setup
 is refused or its copying fails, the notice also gives the
 `cagents work setup prepare` command for that worktree, to do it yourself.
 

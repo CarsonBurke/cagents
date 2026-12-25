@@ -5662,6 +5662,32 @@ fn a_read_failing_while_held_drops_the_device_project_entry() {
     assert!(noticed(&app, "Git refused the listing"));
 }
 
+/// A worktree made on the device whose listing then can't be read is
+/// offered, since nothing enters it later.
+#[test]
+fn a_created_device_worktree_is_offered_when_its_listing_fails() {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let project = ListedProject::install(&mut app);
+    let creation = crate::model::OperationId::new();
+    app.device_ui.entering = Some(ProjectEntry {
+        repository: project.key.clone(),
+        path: project.main.join(".worktrees/topic"),
+        kind: ProjectEntryKind::CreatedWorktree,
+        held_registry: None,
+        resumes: None,
+        creation: Some(creation),
+    });
+    app.repository_load.generations.insert(project.id, 7);
+    drop(app.device_project_loaded(
+        project.id,
+        7,
+        Err(ReadFailure::Failed("Git refused the listing".into())),
+    ));
+    assert!(app.device_ui.entering.is_none());
+    assert!(noticed(&app, "Git refused the listing"));
+    assert!(app.notice_stands(NoticeKey::WorktreeCreate(creation)));
+}
+
 /// A worktree created from a branch on the device is entered once the
 /// project's own listing names it. Another project's read settling in
 /// between, with the older listing still in the sidebar, neither enters

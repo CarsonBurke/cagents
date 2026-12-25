@@ -1486,8 +1486,17 @@ fn termination_can_commit_exit_with_a_retained_file_operation() {
 
 #[test]
 fn prepared_pr_checkout_rechecks_original_branch_source_and_update_admission() {
-    for changed in ["none", "went on", "branch", "source", "update", "closing"] {
-        let went_on = changed == "went on";
+    for changed in [
+        "none",
+        "went on",
+        "branch after they went on",
+        "branch",
+        "source",
+        "update",
+        "closing",
+    ] {
+        let changes_later = changed == "branch after they went on";
+        let went_on = changed == "went on" || changes_later;
         let (mut app, project) = pull_request_test_app(&[]);
         let (card, task) = app.add_pull_requests_card("/repo".into());
         drop(task);
@@ -1537,7 +1546,7 @@ fn prepared_pr_checkout_rechecks_original_branch_source_and_update_admission() {
         drop(pane.review.update(pull_request_review::Action::Loaded {
             generation,
             load: 1,
-            result: Ok(Arc::new(loaded)),
+            result: Ok(Arc::new(loaded.clone())),
         }));
         // Only forge preparation is substituted. Deliver the original
         // completed message through the actual App guard and dialog path.
@@ -1618,6 +1627,21 @@ fn prepared_pr_checkout_rechecks_original_branch_source_and_update_admission() {
             assert_eq!(ways.len(), 1);
             assert_eq!(ways[0].label, "Check out…");
             let open = ways[0].message.clone();
+            if changes_later {
+                loaded.pull_request.head_ref_name = "renamed".into();
+                drop(app.update(Message::PullRequestReview {
+                    card,
+                    action: pull_request_review::Action::Loaded {
+                        generation,
+                        load: 1,
+                        result: Ok(Arc::new(loaded)),
+                    },
+                }));
+                assert!(!app.notices.has(NoticeKey::PrCheckout(card)));
+                drop(app.update(open));
+                assert!(app.dialogs.worktree.is_none(), "it isn't what was asked");
+                continue;
+            }
             drop(app.update(open));
             let draft = &app.dialogs.worktree.as_ref().expect("the dialog").draft;
             assert_eq!(draft.branch, "origin/feature");
@@ -5685,6 +5709,8 @@ fn active_save_fences_direct_adjacent_pan_and_wheel_navigation() {
         Message::PullRequestUi(pull_request_ui::Action::OpenCheck(
             Url::parse("https://example.com").unwrap(),
         )),
+        Message::OpenCreatedWorktree(crate::model::OperationId::new()),
+        Message::RunWorktreeSetup(crate::model::OperationId::new()),
         Message::FocusCard(CardId::new()),
         Message::FocusAdjacent(crate::workspace::FocusDirection::Right),
         Message::ToggleContextInspector,

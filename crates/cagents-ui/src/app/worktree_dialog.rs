@@ -989,9 +989,16 @@ impl Cagents {
         worktree: PathBuf,
         result: Result<crate::worktree_setup::SetupPreparation, String>,
     ) -> Task<Message> {
+        let chosen = self.take_chosen_setup(creation);
         match result {
             Ok(prepared) => {
                 if prepared.skipped {
+                    if chosen {
+                        self.status = Some(TransientNotice::success(
+                            Raised::Asked,
+                            "Another window is already setting it up.",
+                        ));
+                    }
                     return Task::none();
                 }
                 if let Some(notice) = worktree_setup_notice(&prepared) {
@@ -999,9 +1006,11 @@ impl Cagents {
                 }
                 if let Some(command) = prepared.command {
                     // Its terminal would take the keyboard from someone who
-                    // went on while the files were copied.
-                    if self.input_focus.input_trace.pressed_since(asked)
-                        && self.offer_ready_setup(creation, &command)
+                    // went on while the files were copied, and is refused
+                    // while the workspace is reopening.
+                    if (self.input_focus.input_trace.pressed_since(asked)
+                        || self.workspace_write_held())
+                        && self.offer_ready_setup(creation)
                     {
                         return Task::none();
                     }

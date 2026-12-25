@@ -50,9 +50,12 @@ pub(super) struct ActiveWorktreeOperation {
     /// What it made is set up once this window opens it: the setup's terminal
     /// would take the keyboard from someone who went on to something else.
     setup_waits: bool,
-    /// The commands of its setup, once the files are there, for someone who
-    /// went on in the meantime.
-    ready_setup: Option<String>,
+    /// Its setup's files are there and the commands wait for someone who went
+    /// on in the meantime.
+    ready_setup: bool,
+    /// Its setup was asked for by its notice, whose person hears if another
+    /// window has it.
+    setup_chosen: bool,
     /// The pull request it was for, which changed while the device was lost.
     /// Whoever asked for it is told so when it is ready.
     outdated_origin: Option<super::pr_checkout_ui::PrCheckoutOrigin>,
@@ -373,7 +376,8 @@ impl Cagents {
                 taken_on: false,
                 elsewhere: false,
                 setup_waits: false,
-                ready_setup: None,
+                ready_setup: false,
+                setup_chosen: false,
                 outdated_origin: None,
             },
         );
@@ -604,16 +608,26 @@ impl Cagents {
             Message::Sidebar(SidebarAction::EditWorktreeOperation(id)),
         ))
     }
-    /// The way to set up a worktree that nothing is known to have set up.
+    /// The way to set up a worktree that nothing is known to have set up. A
+    /// device hands the commands out once, and can't be asked later whether
+    /// they still are right, so there it is only the way to the worktree.
     pub(super) fn worktree_setup_action(
         &self,
         id: OperationId,
         control: String,
     ) -> Option<NoticeAction> {
         let operation = self.worktree_operations.get(&id)?;
+        let (label, description) = if operation.ready_setup && crate::device::is_remote() {
+            (
+                "Open worktree",
+                format!("Open worktree {}", operation.label),
+            )
+        } else {
+            ("Run setup", format!("Run the setup of {}", operation.label))
+        };
         Some(NoticeAction::new(
-            "Run setup",
-            format!("Run the setup of {}", operation.label),
+            label,
+            description,
             control,
             Message::RunWorktreeSetup(id),
         ))
@@ -623,42 +637,66 @@ impl Cagents {
         if !self.notice_stands(NoticeKey::WorktreeSetup(id)) || self.refuse_workspace_write() {
             return Task::none();
         }
-        if let Some((worktree, command)) = self.worktree_operations.get(&id).and_then(|operation| {
-            let (worktree, _) = operation.created_worktree.clone()?;
-            Some((worktree, operation.ready_setup.clone()?))
-        }) {
-            let (shown, opened) =
-                self.open_checkout(worktree.clone(), false, DurableChange::Content);
-            if !shown {
-                return opened;
-            }
-            self.resolve_notice(NoticeKey::WorktreeSetup(id));
-            return Task::batch([opened, self.start_worktree_setup(id, worktree, command)]);
-        }
-        let Some((worktree, intent)) =
-            self.worktree_operations.get_mut(&id).and_then(|operation| {
+        let Some((worktree, intent, ready)) =
+            self.worktree_operations.get(&id).and_then(|operation| {
                 let (worktree, _) = operation.created_worktree.clone()?;
                 let intent = operation.request.as_ref()?.setup_intent.clone()?;
-                operation.setup_waits = false;
-                Some((worktree, intent))
+                Some((worktree, intent, operation.ready_setup))
             })
         else {
             return Task::none();
         };
+        let mut opened = Task::none();
+        if ready {
+            let (shown, open) = self.open_checkout(worktree.clone(), false, DurableChange::Content);
+            // A device's notice stays: it says how to run the commands there.
+            if !shown || crate::device::is_remote() {
+                return open;
+            }
+            opened = open;
+        }
+        if let Some(operation) = self.worktree_operations.get_mut(&id) {
+            operation.setup_waits = false;
+            operation.ready_setup = false;
+            operation.setup_chosen = true;
+        }
         self.resolve_notice(NoticeKey::WorktreeSetup(id));
         self.device_ui.creations.see_setup(id);
-        self.prepare_worktree_setup_task(id, worktree, &intent)
+        // The checkout, the setup file or its trust may have changed since the
+        // files were copied, so all of it is checked again.
+        let prepared = self.prepare_worktree_setup_task(id, worktree, &intent);
+        Task::batch([opened, prepared])
     }
-    /// Offers to run the setup `command` of what `id` made, whose files are
-    /// there. Returns whether there is anything to offer it on.
-    pub(super) fn offer_ready_setup(&mut self, id: OperationId, command: &str) -> bool {
+    /// Whether the setup of what `id` made, which has just been prepared, was
+    /// asked for by its notice.
+    pub(super) fn take_chosen_setup(&mut self, id: OperationId) -> bool {
+        self.worktree_operations
+            .get_mut(&id)
+            .is_some_and(|operation| std::mem::take(&mut operation.setup_chosen))
+    }
+    /// Says that the setup of what `id` made is ready, for whenever the person
+    /// wants it. Returns whether there is anything to offer it on.
+    pub(super) fn offer_ready_setup(&mut self, id: OperationId) -> bool {
         let Some(operation) = self.worktree_operations.get_mut(&id) else {
             return false;
         };
-        operation.ready_setup = Some(command.to_owned());
-        let ready = format!("The setup of {} is ready to run.", operation.label);
+        operation.ready_setup = true;
+        let label = &operation.label;
+        let notice = if crate::device::is_remote() {
+            TransientNotice::warning(
+                Raised::Asked,
+                format!(
+                    "The setup commands of {label} haven't run. To run them, open a terminal in the worktree and enter `cagents work setup run .`"
+                ),
+            )
+        } else {
+            TransientNotice::success(
+                Raised::Asked,
+                format!("The setup of {label} is ready to run."),
+            )
+        };
         self.report_notice(
-            TransientNotice::success(Raised::Asked, ready)
+            notice
                 .with_key(NoticeKey::WorktreeSetup(id))
                 .until_dismissed(),
         );
@@ -1075,7 +1113,8 @@ impl Cagents {
                             taken_on: true,
                             elsewhere: false,
                             setup_waits: false,
-                            ready_setup: None,
+                            ready_setup: false,
+                            setup_chosen: false,
                             outdated_origin: None,
                         },
                     );
@@ -1306,7 +1345,8 @@ mod tests {
             taken_on: false,
             elsewhere: false,
             setup_waits: false,
-            ready_setup: None,
+            ready_setup: false,
+            setup_chosen: false,
             outdated_origin: None,
         }
     }
@@ -1516,13 +1556,17 @@ mod tests {
             repository::test_fixture::settled_setup_creation_fixture,
         };
         let (mut app, _) = app_with_repo();
+        let request = report.request.as_ref().unwrap();
+        app.sidebar_model.projects[0]
+            .repository
+            .clone_from(&request.repository);
         let directory = tempfile::tempdir().unwrap();
         let (session, _) = SessionRuntime::open(
             directory.path().join("state.sqlite3"),
             crate::model::BootId::new("restored-setup"),
         )
         .unwrap();
-        let mut row = settled_setup_creation_fixture(report.request.as_ref().unwrap());
+        let mut row = settled_setup_creation_fixture(request);
         edit(&mut row);
         let store = session.operation_store();
         store.begin_operation(&row).unwrap();
@@ -1556,6 +1600,42 @@ mod tests {
         row.payload["request"]["setup_intent"]["handled"].clone()
     }
 
+    fn prepared(message: Message) -> Option<Message> {
+        matches!(message, Message::WorktreeSetupPrepared { .. }).then_some(message)
+    }
+
+    /// Commands for `id`, whose files began to be copied at `asked`.
+    fn commands_ready(id: OperationId, asked: Instant) -> Message {
+        Message::WorktreeSetupPrepared {
+            creation: id,
+            asked,
+            worktree: TOPIC.into(),
+            result: Ok(Box::new(crate::worktree_setup::SetupPreparation {
+                command: Some("true".into()),
+                ..Default::default()
+            })),
+        }
+    }
+
+    fn setup_terminals(app: &Cagents) -> usize {
+        app.durable
+            .cards
+            .iter()
+            .filter(|card| {
+                matches!(&card.kind, CardKind::Terminal(session)
+                    if session.launch.environment.contains_key("CAGENTS_WORKTREE_SETUP"))
+            })
+            .count()
+    }
+
+    /// Whether a notice gives `reason` beneath what it says.
+    fn told_why(app: &Cagents, reason: &str) -> bool {
+        app.notices
+            .recent()
+            .filter_map(|entry| entry.notice.details.as_deref())
+            .any(|details| details.contains(reason))
+    }
+
     #[test]
     fn a_dismissed_setup_offer_is_not_made_again() {
         let report = set_up_report(setup(Some(false)));
@@ -1586,22 +1666,110 @@ mod tests {
             false,
         )
         .unwrap();
-        let (mut app, _directory) = reopened_with(&report, |row| {
-            row.payload["pr_checkout"] = serde_json::to_value(consent).unwrap();
+        // It may also have changed only once its files were copied, hours
+        // before Run setup is pressed.
+        for ready in [false, true] {
+            let (mut app, _directory) = reopened_with(&report, |row| {
+                row.payload["pr_checkout"] = serde_json::to_value(&consent).unwrap();
+            });
+            if ready {
+                let asked = Instant::now();
+                press(&app);
+                drop(app.update(commands_ready(id, asked)));
+                assert!(app.notice_stands(NoticeKey::WorktreeSetup(id)));
+                assert_eq!(handled(&app, id), serde_json::json!(false));
+            }
+            let task = app.run_worktree_setup(id);
+            assert!(!app.notice_stands(NoticeKey::WorktreeSetup(id)));
+            let again = app.run_worktree_setup(id);
+            assert!(
+                iced::runtime::task::into_stream(again).is_none(),
+                "a second press runs nothing"
+            );
+            let refused = answer(task, prepared);
+            drop(app.update(refused));
+            assert_eq!(setup_terminals(&app), 0);
+            assert!(told_why(&app, "no longer matches"));
+            assert_eq!(handled(&app, id), serde_json::json!(true));
+        }
+    }
+
+    /// Commands that never ran are offered again after a restart, and run only
+    /// while the setup file is the one that was trusted.
+    #[test]
+    fn a_ready_setup_outlives_a_restart_and_is_checked_again_when_chosen() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let worktree = root.join(".worktrees/topic");
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .current_dir(&root)
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "--allow-empty", "-qm", "first"]);
+        git(&["worktree", "add", "-q", "-b", "topic", ".worktrees/topic"]);
+        let file = root.join(".cagents/worktree.toml");
+        std::fs::create_dir(root.join(".cagents")).unwrap();
+        std::fs::write(&file, "setup = \"true\"\n").unwrap();
+        let plan = crate::worktree_setup::load(&root).unwrap().unwrap();
+        crate::worktree_setup::trust(&root, &plan, &CancellationToken::new()).unwrap();
+
+        let mut report = set_up_report(crate::repository::WorktreeSetupIntent {
+            primary: Some(root.clone()),
+            plan: Some(plan),
+            ..setup(Some(false))
         });
+        let id = report.operation_id;
+        let request = report.request.as_mut().unwrap();
+        request.repository.clone_from(&root);
+        request.managed_root = root.join(".worktrees");
+        request.destination.clone_from(&worktree);
+        let Some(WorktreeCreationOutcome::Created { worktree: made, .. }) = &mut report.outcome
+        else {
+            panic!("it was created")
+        };
+        made.path.clone_from(&worktree);
+        let born = crate::repository::worktree_birth_time(&std::fs::metadata(&worktree).unwrap());
+        let (mut app, _state) = reopened_with(&report, |row| {
+            row.payload["outcome"]["worktree"]["created_at_unix_ms"] = serde_json::json!(born);
+        });
+
         let task = app.run_worktree_setup(id);
-        assert!(!app.notice_stands(NoticeKey::WorktreeSetup(id)));
-        let again = app.run_worktree_setup(id);
-        assert!(
-            iced::runtime::task::into_stream(again).is_none(),
-            "a second press runs nothing"
-        );
-        let prepared = answer(task, |message| match message {
-            Message::WorktreeSetupPrepared { result, .. } => Some(result),
-            _ => None,
-        });
-        let refused = prepared.expect_err("it no longer is what was reviewed");
-        assert!(refused.contains("no longer matches"), "{refused}");
+        press(&app);
+        let ready = answer(task, prepared);
+        drop(app.update(ready));
+        assert_eq!(setup_terminals(&app), 0);
+        assert!(app.notice_stands(NoticeKey::WorktreeSetup(id)));
+        assert_eq!(handled(&app, id), serde_json::json!(false));
+        if born.is_some() {
+            let reports = answer(
+                app.rehydrate_worktree_operations(),
+                |message| match message {
+                    Message::WorktreeOperationsRehydrated(reports) => Some(reports),
+                    _ => None,
+                },
+            )
+            .unwrap();
+            assert!(waits_for_setup(&reports[0]), "a restart offers it again");
+        }
+
+        std::fs::write(&file, "setup = \"false\"\n").unwrap();
+        let task = app.run_worktree_setup(id);
+        let refused = answer(task, prepared);
+        drop(app.update(refused));
+        assert_eq!(setup_terminals(&app), 0);
+        assert!(told_why(&app, "configuration changed"));
         assert_eq!(handled(&app, id), serde_json::json!(true));
     }
 
@@ -1640,7 +1808,8 @@ mod tests {
                     taken_on: false,
                     elsewhere: false,
                     setup_waits: false,
-                    ready_setup: None,
+                    ready_setup: false,
+                    setup_chosen: false,
                     outdated_origin: None,
                 },
             );
@@ -2084,6 +2253,54 @@ mod tests {
             assert!(app.notice_stands(offer.clone()));
         }
 
+        // Another window was faster. Only someone who asked for it is told.
+        for from_notice in [true, false] {
+            let (mut app, report, _) = reopened();
+            let id = report.operation_id;
+            drop(if from_notice {
+                app.run_worktree_setup(id)
+            } else {
+                app.arrive_in_created_worktree(Path::new(TOPIC))
+            });
+            drop(app.update(Message::WorktreeSetupPrepared {
+                creation: id,
+                asked: Instant::now(),
+                worktree: TOPIC.into(),
+                result: Ok(Box::new(crate::worktree_setup::SetupPreparation {
+                    skipped: true,
+                    ..Default::default()
+                })),
+            }));
+            let told = app
+                .notices
+                .recent()
+                .any(|entry| entry.notice.message == "Another window is already setting it up.");
+            assert_eq!(told, from_notice);
+        }
+
+        // The device can't check the commands again once someone went on, so
+        // the notice leads to the worktree and says how to run them there.
+        let (mut app, report, offer) = reopened();
+        let id = report.operation_id;
+        let asked = Instant::now();
+        drop(app.arrive_in_created_worktree(Path::new(TOPIC)));
+        press(&app);
+        drop(app.update(commands_ready(id, asked)));
+        let entry = app
+            .notices
+            .recent()
+            .find(|entry| entry.notice.key == Some(offer.clone()))
+            .expect("how to run it");
+        let message = &entry.notice.message;
+        assert!(message.contains("`cagents work setup run .`"), "{message}");
+        let ways = app.logged_actions(entry);
+        assert_eq!(ways.len(), 1);
+        assert_eq!(ways[0].label, "Open worktree");
+        let open = ways[0].message.clone();
+        drop(app.update(open));
+        assert_eq!(setup_terminals(&app), 0);
+        assert!(app.notice_stands(offer), "it says how");
+
         // A window that saw another's creation finish leaves that one time to
         // set it up, and offers to once it seems gone.
         let (mut app, project) = app_with_repo();
@@ -2101,50 +2318,48 @@ mod tests {
         assert!(app.notice_stands(NoticeKey::WorktreeSetup(id)));
     }
 
-    /// The files take a while to copy, and the person can go on until then.
+    /// The files take a while to copy, and the person can go on until then. A
+    /// workspace that is reopening takes no new terminal either.
     #[test]
     fn a_setup_ready_after_someone_went_on_is_offered_and_opens_no_terminal() {
-        for went_on in [false, true] {
+        for held_by in ["nothing", "a press", "a reopening workspace"] {
+            let held = held_by != "nothing";
             let (mut app, project) = app_with_repo();
-            let id = OperationId::new();
-            app.worktree_operations.insert(id, created(project, TOPIC));
+            let report = set_up_report(setup(Some(false)));
+            let id = report.operation_id;
+            app.worktree_operations.insert(
+                id,
+                ActiveWorktreeOperation {
+                    request: report.request,
+                    ..created(project, TOPIC)
+                },
+            );
             topic_listed(&mut app);
             let before = app.active_workspace.clone();
             let asked = Instant::now();
-            if went_on {
-                press(&app);
+            match held_by {
+                "a press" => press(&app),
+                "a reopening workspace" => app.set_workspace_reopening(Some(
+                    crate::app::shared_views::WorkspaceReopening::Unverified,
+                )),
+                _ => {}
             }
-            drop(app.update(Message::WorktreeSetupPrepared {
-                creation: id,
-                asked,
-                worktree: TOPIC.into(),
-                result: Ok(Box::new(crate::worktree_setup::SetupPreparation {
-                    command: Some("true".into()),
-                    ..Default::default()
-                })),
-            }));
-            let runs = |app: &Cagents| {
-                app.durable
-                    .cards
-                    .iter()
-                    .filter(|card| {
-                        matches!(&card.kind, CardKind::Terminal(session)
-                            if session.launch.environment.contains_key("CAGENTS_WORKTREE_SETUP"))
-                    })
-                    .count()
-            };
+            drop(app.update(commands_ready(id, asked)));
             let offer = NoticeKey::WorktreeSetup(id);
-            assert_eq!(runs(&app), usize::from(!went_on));
-            assert_eq!(app.notice_stands(offer.clone()), went_on);
-            if went_on {
-                assert_eq!(app.active_workspace, before);
-                // Pressed twice, it runs once, and there.
-                drop(app.update(Message::RunWorktreeSetup(id)));
-                drop(app.update(Message::RunWorktreeSetup(id)));
-                assert_eq!(runs(&app), 1);
-                assert_eq!(app.active_workspace.as_deref(), Some(Path::new(TOPIC)));
-                assert!(!app.notice_stands(offer));
+            assert_eq!(setup_terminals(&app), usize::from(!held), "{held_by}");
+            assert_eq!(app.notice_stands(offer.clone()), held, "{held_by}");
+            if !held {
+                continue;
             }
+            assert_eq!(app.active_workspace, before);
+            app.set_workspace_reopening(None);
+            // It opens the worktree, and starts nothing before it was checked.
+            drop(app.update(Message::RunWorktreeSetup(id)));
+            assert_eq!(app.active_workspace.as_deref(), Some(Path::new(TOPIC)));
+            assert_eq!(setup_terminals(&app), 0);
+            assert!(!app.notice_stands(offer));
+            drop(app.update(commands_ready(id, Instant::now())));
+            assert_eq!(setup_terminals(&app), 1);
         }
     }
 
