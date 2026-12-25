@@ -17,6 +17,7 @@ mod journal;
 
 use std::{
     collections::HashMap,
+    fs, io,
     path::{Path, PathBuf},
     sync::{Arc, Weak},
     thread::JoinHandle,
@@ -32,9 +33,11 @@ use crate::{
         agent_execution,
         state::{HostLock, SharedHost},
         wake::Wake,
+        worktree_removal::ensure_removable_now,
     },
     process::CancellationToken,
     work::{Board, Column, Item, ItemKey, Scope},
+    worktree_cleanup::{Survey, survey_unless},
 };
 
 /// How long the daemon runs before the first look, so what it reopens after a
@@ -42,14 +45,15 @@ use crate::{
 const SETTLE: Duration = Duration::from_secs(10 * 60);
 /// How often it looks for finished worktrees, and at the setting.
 const LOOK: Duration = Duration::from_secs(10 * 60);
-/// How long nothing may have touched a worktree or its pull request.
+/// How long nothing may have touched a worktree, all the way down, or its pull
+/// request.
 const UNTOUCHED: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long a worktree that stayed is left alone, unless it changes, when only
-/// what uses it was in the way.
+/// what uses it was in the way, which is quick to find out.
 const USED: Duration = Duration::from_secs(60 * 60);
-/// The same when it holds something that would be lost, or couldn't be read,
-/// which takes reading all of it to find out. Each further time doubles it, up
-/// to [`STAYS_LONGEST`].
+/// The same when it holds something that would be lost, or couldn't be read or
+/// removed, which takes reading all of it to find out. Each further time
+/// doubles it, up to [`STAYS_LONGEST`].
 const STAYS: Duration = Duration::from_secs(6 * 60 * 60);
 const STAYS_LONGEST: Duration = Duration::from_secs(48 * 60 * 60);
 /// The shortest rest after each worktree read or deleted. It rests at least
@@ -109,30 +113,40 @@ type Stayed = HashMap<PathBuf, Rest>;
 struct Rest {
     /// The commit and the last activity it had. Others end the rest.
     facts: Facts,
-    since: Instant,
+    /// By the clock on the wall, which goes on while the computer sleeps.
+    since: SystemTime,
     length: Duration,
+    /// Whether it stayed for a [`Stays::Lasting`] reason.
+    lasting: bool,
 }
 
 type Facts = (Option<String>, Option<u64>);
 
 impl Rest {
     /// The rest after `stays`, following `before` if it rested already.
-    fn after(stays: &Stays, facts: Facts, before: Option<&Self>, now: Instant) -> Self {
+    fn after(stays: &Stays, facts: Facts, before: Option<&Self>, now: SystemTime) -> Self {
         let length = match stays {
             Stays::Passing(_) => USED,
+            // Until then, reading all of it again would find the same.
+            Stays::Until(rest) => (*rest).clamp(USED, UNTOUCHED),
             Stays::Lasting(_) => before
-                .filter(|before| before.facts == facts && before.length >= STAYS)
+                .filter(|before| before.facts == facts && before.lasting)
                 .map_or(STAYS, |before| (before.length * 2).min(STAYS_LONGEST)),
         };
         Self {
             facts,
             since: now,
             length,
+            lasting: matches!(stays, Stays::Lasting(_)),
         }
     }
 
-    fn lasts(&self, facts: &Facts, now: Instant) -> bool {
-        self.facts == *facts && now.duration_since(self.since) < self.length
+    fn lasts(&self, facts: &Facts, now: SystemTime) -> bool {
+        // A clock set back ends it, rather than draw it out.
+        self.facts == *facts
+            && now
+                .duration_since(self.since)
+                .is_ok_and(|rested| rested < self.length)
     }
 }
 
@@ -204,7 +218,7 @@ impl Inner {
             let started = Instant::now();
             if stayed
                 .get(&path)
-                .is_some_and(|rest| rest.lasts(&facts, started))
+                .is_some_and(|rest| rest.lasts(&facts, SystemTime::now()))
             {
                 continue;
             }
@@ -219,17 +233,19 @@ impl Inner {
                     .ok_or_else(|| "it is no longer finished".to_owned()),
                 None => Err("the setting was turned off".to_owned()),
             };
-            let removed = work.remove_finished(host, item, &path, still, &cancellation);
+            let removed =
+                work.remove_finished(host, item, &path, SystemTime::now(), still, &cancellation);
             match removed {
                 Ok(removed) => tracing::info!(
                     path = %removed.path.display(),
                     branch = item.branch.as_deref().unwrap_or_default(),
+                    snapshot = removed.snapshot.as_ref().map(|snapshot| snapshot.refname.as_str()),
                     "deleted a finished worktree and kept its branch"
                 ),
                 Err(_) if cancellation.is_cancelled() => return Ok(()),
                 Err(reason) => {
                     tracing::info!(path = %path.display(), %reason, "a finished worktree stays");
-                    let rest = Rest::after(&reason, facts, stayed.get(&path), Instant::now());
+                    let rest = Rest::after(&reason, facts, stayed.get(&path), SystemTime::now());
                     stayed.insert(path, rest);
                 }
             }
@@ -289,42 +305,90 @@ fn finished(board: &Board, item: &Item, managed: &str, now: SystemTime) -> Optio
     (path != managed && path.starts_with(&managed)).then_some(path)
 }
 
-/// Refuses a worktree whose own folder, or an entry right in it, changed
-/// within [`UNTOUCHED`]: a build or a tool ran there, though no file Git
-/// tracks shows it.
-fn untouched_on_disk(path: &Path, now: SystemTime) -> Result<(), String> {
-    let failed = |error: std::io::Error| format!("its files can't be read: {error}");
-    let recent = |metadata: &std::fs::Metadata| {
-        metadata.modified().map(|modified| {
-            // A time to come is as recent as one just past.
-            now.duration_since(modified)
-                .map_or(true, |age| age < UNTOUCHED)
-        })
-    };
-    let mut touched = recent(&std::fs::symlink_metadata(path).map_err(failed)?).map_err(failed)?;
-    for entry in std::fs::read_dir(path).map_err(failed)? {
-        if touched {
-            break;
+/// What the worktree at `path` holds, if nothing in it, however deep, changed
+/// within [`UNTOUCHED`], and nothing was committed or staged there. `admin` is
+/// Git's own directory for it.
+fn quiet(
+    path: &Path,
+    admin: &Path,
+    now: SystemTime,
+    cancellation: &CancellationToken,
+) -> Result<Survey, Stays> {
+    let untouched_since = |changed: SystemTime| {
+        // A time to come is as recent as one just past.
+        let age = now.duration_since(changed).unwrap_or_default();
+        if age < UNTOUCHED {
+            return Err(Stays::Until(UNTOUCHED - age));
         }
-        let metadata = entry.and_then(|entry| entry.metadata()).map_err(failed)?;
-        touched = recent(&metadata).map_err(failed)?;
+        Ok(())
+    };
+    // Reading all of a worktree takes longest, so it comes last.
+    let used = last_git_use(admin)
+        .map_err(|error| Stays::Lasting(format!("Git's record of it can't be read: {error}")))?;
+    untouched_since(used)?;
+    let survey = survey_unless(path, now, cancellation).map_err(Stays::Lasting)?;
+    untouched_since(survey.newest())?;
+    Ok(survey)
+}
+
+/// When a commit, a checkout or staging last wrote in `admin`.
+fn last_git_use(admin: &Path) -> io::Result<SystemTime> {
+    let mut last = fs::metadata(admin.join("HEAD"))?.modified()?;
+    // A commit may give the log any time it likes, but not the file its
+    // message was in.
+    for name in ["index", "COMMIT_EDITMSG"] {
+        if let Some(metadata) = existing(fs::metadata(admin.join(name)))? {
+            last = last.max(metadata.modified()?);
+        }
     }
-    if touched {
-        return Err("something in it changed within the last day".into());
+    // Not when the log itself was written: `git gc` does that to idle ones.
+    if let Some(log) = existing(fs::read(admin.join("logs/HEAD")))?
+        && let Some(logged) = last_logged(&log)?
+    {
+        last = last.max(logged);
     }
-    Ok(())
+    Ok(last)
+}
+
+fn existing<T>(read: io::Result<T>) -> io::Result<Option<T>> {
+    match read {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        read => read.map(Some),
+    }
+}
+
+/// The time of the last entry in a `log` of Git's, if it has any.
+fn last_logged(log: &[u8]) -> io::Result<Option<SystemTime>> {
+    let mut entries = log.trim_ascii_end().rsplit(|byte| *byte == b'\n');
+    let Some(entry) = entries.next().filter(|entry| !entry.is_empty()) else {
+        return Ok(None);
+    };
+    // The time follows the address, and only that ends in a `>`.
+    entry
+        .iter()
+        .position(|byte| *byte == b'>')
+        .and_then(|end| {
+            let time = entry[end + 1..].trim_ascii_start();
+            let seconds = time.split(|byte| *byte == b' ').next()?;
+            let seconds = std::str::from_utf8(seconds).ok()?.parse().ok()?;
+            SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
+        })
+        .map(Some)
+        .ok_or_else(|| io::Error::other("the last entry in its log makes no sense"))
 }
 
 impl Handle {
     /// Deletes the worktree of `card`, at `path` with links resolved, if
-    /// nothing would be lost by it, or says why it stays. `still` judges the
-    /// card as the board has it by then, both before the worktree is read and
-    /// once nothing new can start in it.
+    /// nothing would be lost by it and it was left alone for [`UNTOUCHED`]
+    /// before `now`, or says why it stays. `still` judges the card as the
+    /// board has it by then, both before the worktree is read and once nothing
+    /// new can start in it.
     pub(super) fn remove_finished(
         &self,
         host: &SharedHost,
         card: &Item,
         path: &Path,
+        now: SystemTime,
         still: impl Fn(&Board, &Item) -> Result<(), String>,
         cancellation: &CancellationToken,
     ) -> Result<crate::work::Removed, Stays> {
@@ -343,8 +407,7 @@ impl Handle {
             .worktree
             .as_ref()
             .map_or(path, |worktree| worktree.path.as_path());
-        let ensure_unused = || {
-            untouched_on_disk(path, SystemTime::now())?;
+        let ensure_unnamed = || {
             // On its own connection, so that reading it holds nobody up.
             let connection = agent_execution::registry(host)?
                 .lock()
@@ -355,11 +418,20 @@ impl Handle {
             }
             Ok(())
         };
+        let untouched = || -> Result<Survey, Stays> {
+            let git = crate::project_location::git_directories(path)
+                .ok_or("Git's record of it can't be found")?;
+            quiet(path, &git.private, now, cancellation)
+        };
         let item = current()?;
-        ensure_unused()?;
+        ensure_unnamed()?;
+        // Whatever runs in it may run for days, so this comes before anything
+        // that reads all of the worktree.
+        ensure_removable_now(host, path)?;
         let ensure_held = || history::ensure_held(path, cancellation);
         ensure_held().map_err(Stays::Lasting)?;
         let subject = self.subject_of(item)?;
+        untouched()?;
         let (plan, stays) = self
             .clearing_plan_of(host, &subject, cancellation)
             .map_err(Stays::Lasting)?;
@@ -367,13 +439,17 @@ impl Handle {
             return Err(stays);
         }
         let inspection = plan.inspection;
+        // A person who asks for this sees the list. Here nobody does.
+        if let Some(reason) = removal::handmade(path, &inspection, cancellation) {
+            return Err(Stays::Lasting(reason));
+        }
         if inspection.branch.is_none() || inspection.branch != subject.item.branch {
-            return Err("another branch is checked out in it".into());
+            return Err(Stays::Lasting("another branch is checked out in it".into()));
         }
         let (Some(token), Some(branch), Some(commit)) =
             (inspection.token, inspection.branch, inspection.head)
         else {
-            return Err("it can't be inspected".into());
+            return Err(Stays::Lasting("it can't be inspected".into()));
         };
         let written = std::cell::Cell::new(false);
         let removed = self.remove_judged(
@@ -389,7 +465,13 @@ impl Handle {
             removal::Care::Unattended {
                 allows: &|| {
                     current()?;
-                    ensure_unused()
+                    ensure_unnamed()?;
+                    let found = untouched().map_err(|stays| stays.to_string())?;
+                    // Reading it can take long enough for a person to pin it
+                    // or to save an automation that opens there.
+                    current()?;
+                    ensure_unnamed()?;
+                    Ok(found)
                 },
                 begins: &|| {
                     ensure_held()?;
@@ -410,7 +492,8 @@ impl Handle {
             {
                 tracing::warn!(%error, "could not write that a finished worktree stays");
             }
-            Stays::from(reason)
+            // By now all of it has been read, more than once.
+            Stays::Lasting(reason)
         })
     }
 }

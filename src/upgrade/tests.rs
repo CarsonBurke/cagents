@@ -1,6 +1,7 @@
 use super::*;
+use crate::instance::state_claim::BootComputer;
 use crate::model::{HostIncarnation, HostSessionId, TerminalContinuity, TerminalId};
-use handoff::{Carried, Checkpoint, Phase, Store, Terminal};
+use handoff::{AbandonedArchive, Carried, Checkpoint, EndedByReboot, Phase, Store, Terminal};
 
 #[test]
 fn unreadable_process_has_one_wire_layout_on_all_platforms() {
@@ -139,7 +140,7 @@ fn abandoning_names_conversations_only_the_checkpoint_identifies() {
             .abandoned_checkpoints()
             .unwrap()
             .next()
-            .unwrap()
+            .map(read_archive)
             .unwrap()
             .chats
             .len(),
@@ -194,7 +195,7 @@ fn claimed_update_abandonment_keeps_prior_archives_and_retries_only_its_job() {
         store
             .abandoned_checkpoints()
             .unwrap()
-            .map(|checkpoint| checkpoint.unwrap().proof)
+            .map(|archive| read_archive(archive).proof)
             .collect::<Vec<_>>(),
         vec![prior.proof, current.proof],
     );
@@ -2622,9 +2623,373 @@ fn abandoning_again_keeps_both_checkpoints() {
         store
             .abandoned_checkpoints()
             .unwrap()
-            .map(|saved| saved.unwrap().terminals[0].source.id)
+            .map(|archive| read_archive(archive).terminals[0].source.id)
             .collect::<Vec<_>>(),
         [first.terminals[0].source.id, second.terminals[0].source.id],
         "the next daemon reads conversation IDs from both"
+    );
+}
+
+/// What a start in the boot `later` does on the computer that saved the
+/// checkpoint, whose update hadn't finished.
+fn restart_here(store: &Store, later: &BootId) -> Result<EndedByReboot, String> {
+    store.archive_ended_by_reboot(later, |_| BootComputer::This, || false)
+}
+
+/// Nothing an update left running outlives a reboot, so no phase of its
+/// checkpoint may hold back the next start. Within its boot, each still does,
+/// another computer's refuses the start, and one of an unknown computer is
+/// left for restore to decide.
+#[test]
+fn a_checkpoint_from_an_earlier_boot_is_set_aside_whatever_its_phase() {
+    use std::os::unix::fs::PermissionsExt;
+    let later = BootId::new("later");
+    for phase in [Phase::Prepared, Phase::Ready, Phase::Restoring] {
+        for preserve_carried in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let store = Store::open(directory.path()).unwrap();
+            assert_eq!(restart_here(&store, &later), Ok(EndedByReboot::No));
+            let mut saved = checkpoint(directory.path());
+            saved.phase = phase;
+            saved.preserve_carried = preserve_carried;
+            store.save(&saved).unwrap();
+            let evidence = fs::read(&store.path).unwrap();
+
+            assert_eq!(
+                restart_here(&store, &saved.proof.boot_id),
+                Ok(EndedByReboot::No)
+            );
+            for (ran_on, settled, left) in [
+                (BootComputer::Unknown, false, EndedByReboot::LeftForRestore),
+                (BootComputer::Unknown, true, EndedByReboot::LeftForRestore),
+                (
+                    BootComputer::Another,
+                    false,
+                    EndedByReboot::AnotherComputers,
+                ),
+                (
+                    BootComputer::Another,
+                    true,
+                    // Only a Prepared checkpoint is ever settled.
+                    if phase == Phase::Prepared {
+                        EndedByReboot::LeftForRestore
+                    } else {
+                        EndedByReboot::AnotherComputers
+                    },
+                ),
+            ] {
+                assert_eq!(
+                    store.archive_ended_by_reboot(&later, |_| ran_on, || settled),
+                    Ok(left)
+                );
+                assert_eq!(fs::read(&store.path).unwrap(), evidence);
+                assert!(store.set_aside().sources.is_empty());
+                assert_eq!(store.abandoned_checkpoints().unwrap().count(), 0);
+            }
+
+            let ended = store.archive_ended_by_reboot(
+                &later,
+                |boot| {
+                    assert_eq!(*boot, saved.proof.boot_id);
+                    BootComputer::This
+                },
+                || false,
+            );
+            let (source, archive) = match ended {
+                Ok(EndedByReboot::SetAside { source, archive }) => (source, archive),
+                other => panic!("a checkpoint this computer saved is set aside: {other:?}"),
+            };
+            assert_eq!(source, saved.proof);
+            assert_eq!(fs::read(archive).unwrap(), evidence);
+            assert!(!store.path.exists());
+            assert_eq!(store.abandoned_checkpoints().unwrap().count(), 1);
+            assert_eq!(store.set_aside().sources, [saved.proof]);
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    let write = |value: &serde_json::Value| {
+        fs::write(&store.path, serde_json::to_vec(value).unwrap()).unwrap();
+        fs::set_permissions(&store.path, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    store.save(&checkpoint(directory.path())).unwrap();
+    let mut damaged: serde_json::Value =
+        serde_json::from_slice(&fs::read(&store.path).unwrap()).unwrap();
+    damaged["terminals"] = "damaged".into();
+    write(&damaged);
+    assert!(store.load().is_err());
+    assert!(
+        matches!(
+            restart_here(&store, &later),
+            Ok(EndedByReboot::SetAside { .. })
+        ),
+        "a reboot ended the writers of a checkpoint whose sessions can't be read"
+    );
+
+    damaged["proof"] = serde_json::Value::Null;
+    write(&damaged);
+    assert_eq!(
+        restart_here(&store, &later),
+        Ok(EndedByReboot::No),
+        "a checkpoint of an unknown boot is left for restore to refuse"
+    );
+    assert!(store.path.exists());
+}
+
+fn read_archive(archive: Result<AbandonedArchive, String>) -> Checkpoint {
+    match archive {
+        Ok(AbandonedArchive::Read(checkpoint)) => *checkpoint,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_settled_checkpoint_from_an_earlier_boot_is_archived_without_a_note() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    let saved = checkpoint(directory.path());
+    assert_eq!(saved.phase, Phase::Prepared);
+    store.save(&saved).unwrap();
+    let evidence = fs::read(&store.path).unwrap();
+    let ended = store.archive_ended_by_reboot(
+        &BootId::new("later"),
+        |_| BootComputer::This,
+        || {
+            assert!(store.path.exists(), "asked before the file moves");
+            true
+        },
+    );
+    let archive = match ended {
+        Ok(EndedByReboot::Finished { archive }) => archive,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(fs::read(archive).unwrap(), evidence);
+    assert!(!store.path.exists());
+    assert!(store.set_aside().sources.is_empty());
+}
+
+fn ended_update(directory: &Path, session: &str) -> handoff::Checkpoint {
+    let mut saved = checkpoint(directory);
+    saved.proof.host_session_id = HostSessionId::new(session);
+    saved.terminals.clear();
+    saved.carried.clear();
+    saved.chats.clear();
+    saved
+}
+
+#[test]
+fn an_update_a_reboot_ended_stays_noted_until_it_is_saved() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    let marker = directory.path().join("daemon-upgrade.set-aside.json");
+    let later = BootId::new("later");
+    let first = ended_update(directory.path(), "first");
+    store.save(&first).unwrap();
+
+    // The archive fails: nothing is lost, and the next start tries again.
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o500)).unwrap();
+    let refused = restart_here(&store, &later);
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    // Root writes anywhere.
+    if crate::daemon::current_uid() != 0 {
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(store.path.exists());
+        assert!(!marker.exists());
+        assert!(matches!(
+            restart_here(&store, &later),
+            Ok(EndedByReboot::SetAside { .. })
+        ));
+    }
+
+    // This start ends before it saves anything, and another update follows.
+    let second = ended_update(directory.path(), "second");
+    store.save(&second).unwrap();
+    restart_here(&store, &later).unwrap();
+    let reopened = Store::open(directory.path()).unwrap();
+    assert_eq!(
+        reopened.set_aside().sources,
+        [first.proof.clone(), second.proof.clone()],
+        "latest last"
+    );
+    assert_eq!(
+        fs::metadata(&marker).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    reopened
+        .forget_set_aside(std::slice::from_ref(&first.proof))
+        .unwrap();
+    assert_eq!(reopened.set_aside().sources, [second.proof.clone()]);
+    reopened.forget_set_aside(&[second.proof]).unwrap();
+    assert!(!marker.exists());
+    reopened.forget_set_aside(&[first.proof]).unwrap();
+}
+
+#[test]
+fn an_abandoned_update_is_told_from_one_a_reboot_ended() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    // Nothing is left to abandon.
+    store.note_abandonment().unwrap();
+    assert!(store.set_aside().sources.is_empty());
+
+    let rebooted = ended_update(directory.path(), "rebooted");
+    store.save(&rebooted).unwrap();
+    restart_here(&store, &BootId::new("later")).unwrap();
+    let abandoned = ended_update(directory.path(), "abandoned");
+    store.save(&abandoned).unwrap();
+    // The first attempt ends before it archives anything.
+    store.note_abandonment().unwrap();
+    store.note_abandonment().unwrap();
+    let noted = store.set_aside();
+    assert_eq!(
+        noted.sources,
+        [rebooted.proof.clone(), abandoned.proof.clone()]
+    );
+    assert_eq!(noted.abandoned, [abandoned.proof.clone()]);
+    store
+        .forget_set_aside(std::slice::from_ref(&abandoned.proof))
+        .unwrap();
+    let noted = store.set_aside();
+    assert_eq!(noted.sources, [rebooted.proof]);
+    assert!(noted.abandoned.is_empty());
+
+    // The reboot came before the second attempt.
+    store.note_abandonment().unwrap();
+    restart_here(&store, &BootId::new("later")).unwrap();
+    let noted = store.set_aside();
+    assert_eq!(noted.sources.last(), Some(&abandoned.proof));
+    assert!(noted.abandoned.is_empty());
+}
+
+/// What another version left: one from before a person's abandonment was told
+/// apart, and one with a field this version doesn't know.
+#[test]
+fn a_note_of_ended_updates_from_another_version_is_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    let marker = directory.path().join("daemon-upgrade.set-aside.json");
+    let ended = ended_update(directory.path(), "ended").proof;
+    let source = r#"{"host_session_id":"ended","boot_id":"BOOT","host_incarnation":"HOST"}"#
+        .replace("BOOT", ended.boot_id.as_str())
+        .replace("HOST", ended.host_incarnation.as_str());
+    for (note, abandoned) in [
+        (format!(r#"{{"version":1,"sources":[{source}]}}"#), vec![]),
+        (
+            format!(
+                r#"{{"version":1,"sources":[{source}],"abandoned":[{source}],"later":{{"field":1}}}}"#
+            ),
+            vec![ended.clone()],
+        ),
+    ] {
+        fs::write(&marker, &note).unwrap();
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+        let read = store.set_aside();
+        assert_eq!(read.sources, std::slice::from_ref(&ended), "{note}");
+        assert_eq!(read.abandoned, abandoned, "{note}");
+        assert!(marker.exists(), "read, not kept aside as unreadable");
+    }
+}
+
+#[test]
+fn an_unreadable_note_of_ended_updates_is_kept_beside_and_never_stops_a_start() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    let marker = directory.path().join("daemon-upgrade.set-aside.json");
+    let oversized = vec![b' '; 64 * 1024 + 1];
+    let unreadable: [&[u8]; 4] = [b"", b"{", br#"{"version":2,"sources":[]}"#, &oversized];
+    for (index, bytes) in unreadable.into_iter().enumerate() {
+        fs::write(&marker, bytes).unwrap();
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+        let ended = ended_update(directory.path(), &format!("ended-{index}"));
+        store.save(&ended).unwrap();
+        assert!(matches!(
+            restart_here(&store, &BootId::new("later")),
+            Ok(EndedByReboot::SetAside { .. })
+        ));
+        assert_eq!(store.set_aside().sources, [ended.proof]);
+    }
+    let mut kept: Vec<_> = fs::read_dir(directory.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with("daemon-upgrade.set-aside.") && name.ends_with(".unreadable.json")
+        })
+        .map(|path| fs::read(path).unwrap())
+        .collect();
+    let mut unreadable: Vec<_> = unreadable.iter().map(|bytes| bytes.to_vec()).collect();
+    kept.sort();
+    unreadable.sort();
+    assert!(kept == unreadable, "each is kept as it was");
+    assert_eq!(
+        store.abandoned_checkpoints().unwrap().count(),
+        unreadable.len(),
+        "none of these names is taken for an archive"
+    );
+}
+
+#[test]
+fn a_checkpoint_is_dated_later_than_every_archive() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    let now = crate::chat::now_ms().unwrap();
+    let undated = ended_update(directory.path(), "undated");
+    store.save(&undated).unwrap();
+    store.archive().unwrap();
+    assert!(store.next_saved_at_ms() >= now);
+    // The clock was set back since, and then an archive claims the last value.
+    for (saved, next) in [(now * 2, now * 2 + 1), (u64::MAX, u64::MAX)] {
+        let mut dated = ended_update(directory.path(), "dated");
+        dated.saved_at_ms = Some(saved);
+        store.save(&dated).unwrap();
+        store.archive().unwrap();
+        assert_eq!(store.next_saved_at_ms(), next);
+    }
+}
+
+/// Version 0.2.19 finishes, or after a downgrade reads, an update that this
+/// version began.
+#[test]
+fn version_0_2_19_reads_a_dated_checkpoint_and_a_phase_change_keeps_the_date() {
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    struct Checkpoint0219 {
+        version: u16,
+        proof: HostSessionProof,
+        phase: Phase,
+        terminals: Vec<Terminal>,
+        #[serde(default)]
+        carried: Vec<Carried>,
+        #[serde(default)]
+        preserve_carried: bool,
+        chats: Vec<handoff::Chat>,
+        #[serde(default)]
+        terminal_history: std::collections::BTreeMap<crate::model::TerminalId, serde_json::Value>,
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    let mut saved = checkpoint(directory.path());
+    saved.saved_at_ms = Some(1_700_000_000_000);
+    store.save(&saved).unwrap();
+    let old: Checkpoint0219 = serde_json::from_slice(&fs::read(&store.path).unwrap()).unwrap();
+    assert_eq!(old.proof, saved.proof);
+    assert_eq!(old.terminals.len(), saved.terminals.len());
+    assert_eq!(
+        store.load().unwrap().unwrap().saved_at_ms,
+        saved.saved_at_ms
+    );
+    let bytes = fs::read(&store.path).unwrap();
+    store
+        .transition_restore_phase(&crate::digest::sha256_hex(&bytes), Phase::Ready)
+        .unwrap();
+    let changed = fs::read(&store.path).unwrap();
+    assert_ne!(changed, bytes);
+    assert_eq!(
+        store.load().unwrap().unwrap().saved_at_ms,
+        saved.saved_at_ms
     );
 }

@@ -1645,6 +1645,16 @@ fn provider_error_notice(text: String) -> Event {
     notice
 }
 
+/// What failed `turn`, where the conversation shows it: after the message it
+/// was answering and the work it had done.
+fn turn_failure(turn: &str, text: String) -> Event {
+    let mut notice = provider_error_notice(text);
+    if let Event::Item(item) = &mut notice {
+        item.id = format!("codex-error:{turn}");
+    }
+    notice
+}
+
 impl Codex {
     /// The item for a failure this child reported in `turn`. Codex gives a
     /// repeated error no ID of its own, so only the turn's first can be known
@@ -1692,6 +1702,10 @@ impl Codex {
             // Work observed after idle can belong to a different turn.
             self.turn_boundary.retire();
         }
+        if matches!(kind, Some("active" | "notLoaded")) && self.turn_boundary.errored().is_some() {
+            // Other work has begun, or nothing is left to complete the turn.
+            self.turn_boundary.retire();
+        }
         if lost_parent {
             self.notification_revision = self.notification_revision.wrapping_add(1);
             if let Some(turn) = self.turn_boundary.current() {
@@ -1699,7 +1713,12 @@ impl Codex {
                     self.model_turn_settled = true;
                 }
                 self.turn_diffs.remove(turn);
-                self.turn_boundary.retire();
+                if kind == Some("systemError") {
+                    // Codex says this before it completes the turn as failed.
+                    self.turn_boundary.end_on_error();
+                } else {
+                    self.turn_boundary.retire();
+                }
                 if !adopted || self.activity.turn_is_busy() {
                     TurnBoundary::Settled.publish(&mut step.events);
                 }
