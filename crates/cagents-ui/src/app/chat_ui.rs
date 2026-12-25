@@ -966,6 +966,12 @@ struct DraftStartCheckpoint {
     model: Option<(String, Option<String>)>,
     /// The permission mode to verify before giving the draft to the provider.
     expected_permission: Option<String>,
+    /// The candidate's arguments before its start named the read-only mode
+    /// the draft shows, which nobody chose.
+    unnamed_arguments: Option<Vec<String>>,
+    /// Whether the draft goes to another account whose configuration wasn't
+    /// read for the permissions it starts with.
+    unread_account: bool,
     automatic_account: bool,
 }
 
@@ -3869,6 +3875,9 @@ struct Queued {
     model: Option<(String, Option<String>)>,
     expected_permission: Option<String>,
     device_draft_recipe: Option<LaunchRecipe>,
+    /// The arguments the draft goes back to where its start named the
+    /// read-only mode it showed, so that it doesn't come back as one chosen.
+    unnamed_arguments: Option<Vec<String>>,
     /// The draft as its start was asked for, which the card goes back to if
     /// the conversation never takes the message.
     draft: chat::Session,
@@ -4585,6 +4594,9 @@ pub(super) struct Runtime {
     /// Whether the person was having the conversation continue on another
     /// account when the pane was last drawn, which sends nothing again.
     continuing: std::cell::Cell<bool>,
+    /// Whether the person made "Read only" the default for new Codex chats,
+    /// when the pane was last drawn.
+    read_only_is_default: std::cell::Cell<bool>,
     /// Whether the keyboard belonged to the pane when it was last drawn.
     has_keyboard: std::cell::Cell<bool>,
     /// How the chat was cut off, by the daemon's word when the pane was last
@@ -5176,6 +5188,10 @@ pub(super) fn matching_accounts<'a>(
 }
 pub(super) const MODEL_PICKER_CONTROL: &str = "chat-model-picker";
 pub(super) const PERMISSION_PICKER_CONTROL: &str = "chat-permission-picker";
+/// The button beside a read-only Codex chat's mode that lets it edit files.
+const ALLOW_EDITS_CONTROL: &str = "chat-allow-edits";
+/// The Codex mode that button changes to.
+const EDITING_MODE: &str = "workspaceWrite";
 /// The footer's control for permissions a conversation was refused.
 pub(super) const PERMISSION_RESOLVE_CONTROL: &str = "chat-permission-resolve";
 /// The `+` menu's search field.

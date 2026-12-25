@@ -29,6 +29,7 @@ impl Cagents {
 
     pub(in crate::app) fn sync_closed_chat_draft(&mut self, card: CardId) {
         let closed = self.chat_closed_elsewhere(card);
+        let mut unsent = false;
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
             runtime.closed_elsewhere = closed;
             // Nothing will send a first message now, and this card says the
@@ -41,13 +42,16 @@ impl Cagents {
                     runtime.queued = None;
                     let _ = runtime.present();
                 } else {
-                    runtime.unqueue();
+                    unsent = true;
                 }
             }
-            if closed {
-                runtime.return_set_aside();
-                runtime.return_answers();
-            }
+        }
+        if unsent {
+            self.unqueue_draft(card);
+        }
+        if closed && let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
+            runtime.return_set_aside();
+            runtime.return_answers();
         }
         if let Some(runtime) = self.chat_ui.parked.get_mut(&card) {
             runtime.closed_elsewhere = closed;
@@ -384,6 +388,7 @@ mod tests {
             model: None,
             expected_permission: None,
             device_draft_recipe: None,
+            unnamed_arguments: None,
             draft: sending.session.clone(),
             shared_source: None,
             chosen: (None, None),

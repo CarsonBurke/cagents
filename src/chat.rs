@@ -14,7 +14,6 @@ pub mod coordination;
 #[cfg(any(test, feature = "ui", feature = "host"))]
 pub mod cut_markdown;
 pub mod draft_model;
-#[cfg(any(feature = "ui", feature = "host"))]
 pub mod draft_permission;
 pub mod edit_preview;
 pub mod failure;
@@ -108,12 +107,11 @@ pub use session_launch::{
     antigravity_account_settings, claude_environment_names_mode, claude_own_default_mode,
     managed_claude_attribution,
 };
-pub use session_launch::{antigravity_bypasses, antigravity_names_permissions};
-#[cfg(any(feature = "host", feature = "ui"))]
 pub use session_launch::{
-    antigravity_configured_bypass, claude_configured_default_mode, fresh_draft_session,
-    fresh_session,
+    antigravity_bypasses, antigravity_names_permissions, claude_configured_default_mode,
 };
+#[cfg(any(feature = "host", feature = "ui"))]
+pub use session_launch::{antigravity_configured_bypass, fresh_draft_session, fresh_session};
 mod work_hold;
 pub use work_hold::{BackgroundStops, Held, HeldSubagent, WorkHold};
 

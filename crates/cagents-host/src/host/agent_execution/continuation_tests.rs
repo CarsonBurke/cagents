@@ -13167,6 +13167,77 @@ fn a_narrower_mode_chosen_after_the_process_ended_counts_for_the_next_one() {
     assert_eq!(modes.kept(&conversation).as_deref(), Some("workspaceWrite"));
 }
 
+/// A Codex chat started in Read only and widened to Workspace write keeps
+/// Workspace write across a service restart and an update, even though its
+/// saved launch arguments still name Read only.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_read_only_codex_chat_widened_to_workspace_write_keeps_it_across_restart_and_update() {
+    if isolated("host::agent_execution::continuation::tests::a_read_only_codex_chat_widened_to_workspace_write_keeps_it_across_restart_and_update").is_some() {
+        return;
+    }
+    let reads = ["--ask-for-approval", "on-request", "--sandbox", "read-only"];
+    let read_only = r#"{"approvalPolicy":"on-request","sandbox":{"type":"readOnly"},"forgetsPermissions":true}"#;
+    let mut chat = Limited::codex_launched(&reads, read_only);
+    let id = chat.chat.id;
+    let handle = chat.handle(id);
+    eventually("Codex becoming ready", || handle.is_ready());
+    assert_eq!(chat.mode(id).as_deref(), Some("readOnly"));
+    chat.prompt(id, "Hello");
+    eventually("the turn ending", || {
+        handle.finished_at().is_some() && handle.is_idle()
+    });
+    chat.choose_mode(id, "workspaceWrite");
+    let conversation = chat.named(id);
+    eventually("the choice being saved", || {
+        let next = owed_modes::OwedModes::default();
+        with_registry(&chat.host, |registry| next.load(registry)).unwrap();
+        next.chose(&conversation, |mode| mode == "workspaceWrite")
+    });
+    let session = chat.session(id);
+    let home = chat.accounts.default.resolved_home().unwrap();
+
+    // Codex records the mode change in its rollout; the launch still names
+    // Read only and the fixture configuration still defaults to Read only.
+    let applied = serde_json::json!({
+        "timestamp": "2020-01-01T00:00:00.000Z", "type": "event_msg", "payload": {
+            "type": "thread_settings_applied", "thread_id": &conversation, "thread_settings": {
+                "approval_policy": "on-request", "sandbox_policy": {"type": "workspace-write"},
+            },
+        },
+    });
+    record(&home, &conversation, &applied.to_string());
+    chat.reboot_into("after-restart");
+    let reopened = chat.opened_from_before(&session);
+    chat.attach(reopened);
+    chat.settles_in_its_mode(reopened);
+    assert_eq!(chat.mode(reopened).as_deref(), Some("workspaceWrite"));
+
+    // Through an update, EndedMode notes Workspace write (as_launched = false)
+    // and owe_modes_had saves it as owed; on reopen that wins over both the
+    // Read only launch arguments and an older Read only rollout record.
+    let snapshot = chat.handle(reopened).snapshot(None).unwrap();
+    let current = chat.session(reopened);
+    let mut hosted = crate::update::Hosted::default();
+    hosted.note(None, &current, &snapshot);
+    assert_eq!(hosted.modes.len(), 1);
+    assert_eq!(hosted.modes[0].mode, "workspaceWrite");
+    assert!(!hosted.modes[0].as_launched);
+    let note = chat.root.join("hosted-read-only.json");
+    std::fs::write(&note, serde_json::to_vec(&hosted).unwrap()).unwrap();
+    record_read_only(&home, &conversation, "2020-01-01T00:00:01.000Z");
+    chat.reboot_into("after-update");
+    crate::host::update_recovery::continue_ended(&chat.host, &note).unwrap();
+    assert_eq!(
+        chat.mode_kept(&conversation).as_deref(),
+        Some("workspaceWrite")
+    );
+    let updated = chat.opened_from_before(&current);
+    chat.attach(updated);
+    chat.settles_in_its_mode(updated);
+    assert_eq!(chat.mode(updated).as_deref(), Some("workspaceWrite"));
+}
+
 /// The one file whose name ends in `name` somewhere in `directory`.
 #[cfg(target_os = "linux")]
 fn file_named(directory: &Path, name: &str) -> PathBuf {

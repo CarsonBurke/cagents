@@ -9001,6 +9001,152 @@ fn narrow_footer_keeps_its_controls_on_one_line_without_an_overflow() {
     }
 }
 
+/// A settled Codex conversation in `mode`, offering Codex's modes.
+fn furnished_codex(mode: Option<&str>) -> (Runtime, Arc<ClientHandle>) {
+    let (mut runtime, handle) = furnished_runtime();
+    runtime.session.launch.provider = Provider::Codex;
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.capabilities.permission_modes = draft_permission_modes(Provider::Codex);
+    snapshot.permission_mode = mode.map(str::to_owned);
+    (runtime, handle)
+}
+
+/// A wide pane offers a read-only Codex chat its edits beside the mode. Where
+/// there is no room for that the menu alone does, and nothing is squeezed.
+#[test]
+fn a_read_only_codex_chat_offers_edits_where_the_footer_has_room() {
+    let roles = [
+        "chat-model-picker",
+        "chat-permission-picker",
+        ALLOW_EDITS_CONTROL,
+    ];
+    for width in [280.0_f32, 439.0, 470.0, 599.0, 600.0, 900.0] {
+        let (runtime, _handle) = furnished_codex(Some("readOnly"));
+        let laid = lay_out(&runtime, width, Some(fixture_accounts()), &roles);
+        let footer = laid.footer;
+        assert!(laid.controls.contains_key("chat-permission-picker"));
+        let wide = FooterFit::for_width(width) == FooterFit::Wide;
+        assert_eq!(laid.controls.contains_key(ALLOW_EDITS_CONTROL), wide);
+        if !wide {
+            continue;
+        }
+        let mode = laid.controls["chat-permission-picker"];
+        let edits = laid.controls[ALLOW_EDITS_CONTROL];
+        assert!(mode.x + mode.width <= edits.x, "{mode:?} {edits:?}");
+        for role in roles {
+            let control = laid.controls[role];
+            assert!(
+                control.x >= footer.x && control.x + control.width <= footer.x + footer.width,
+                "{role} stays inside the footer at {width}: {control:?} in {footer:?}"
+            );
+        }
+        assert!(
+            laid.footer_names.iter().any(|name| name == "Allow edits"),
+            "{:?}",
+            laid.footer_names
+        );
+    }
+
+    let offered = |runtime: &Runtime| {
+        lay_out(runtime, 900.0, None, &roles)
+            .controls
+            .contains_key(ALLOW_EDITS_CONTROL)
+    };
+    assert!(offered(&furnished_codex(Some("never/read-only")).0));
+    for mode in [Some("workspaceWrite"), Some("yolo"), None] {
+        assert!(!offered(&furnished_codex(mode).0), "{mode:?}");
+    }
+    let (mut runtime, _handle) = furnished_codex(Some("readOnly"));
+    runtime.read_only_is_default.set(true);
+    assert!(!offered(&runtime), "the person made this the default");
+    runtime.read_only_is_default.set(false);
+    runtime.draft_permission.pending = Some(1);
+    assert!(!offered(&runtime), "what it starts in is still being read");
+    runtime.draft_permission.pending = None;
+    Arc::make_mut(&mut runtime.snapshot)
+        .capabilities
+        .permission_modes
+        .retain(|mode| mode != EDITING_MODE);
+    assert!(!offered(&runtime), "Codex doesn't offer it here");
+}
+
+/// A mode that nobody can name is said to be Codex's own, and only once that
+/// is known: until then the control names no permissions at all.
+#[test]
+fn permissions_codex_does_not_name_are_said_to_be_its_own() {
+    let says = |runtime: &Runtime| {
+        let laid = lay_out(runtime, 900.0, None, &[]);
+        let shown = |label: &str| laid.footer_text.iter().any(|text| text == label);
+        (shown("Codex’s own permissions"), shown("Permissions"))
+    };
+    let (mut runtime, _handle) = furnished_codex(None);
+    Arc::make_mut(&mut runtime.snapshot).ready = true;
+    assert_eq!(says(&runtime), (true, false));
+    Arc::make_mut(&mut runtime.snapshot).ready = false;
+    assert_eq!(says(&runtime), (false, true));
+
+    runtime.connection = Connection::Draft;
+    assert_eq!(says(&runtime), (false, true), "nothing was read yet");
+    let recipe = runtime.session.launch.recipe.clone();
+    runtime
+        .draft_permission
+        .select(Provider::Codex, &recipe, None);
+    assert_eq!(says(&runtime), (true, false));
+    runtime.draft_permission.pending = Some(1);
+    assert_eq!(says(&runtime), (false, true));
+    runtime.draft_permission.pending = None;
+
+    // Codex's own don't stand in for a mode the person used last.
+    let recipe = &mut runtime.session.launch.recipe;
+    recipe
+        .environment
+        .insert(REMEMBERED_DRAFT_PERMISSION.into(), "readOnly".into());
+    let recipe = recipe.clone();
+    runtime
+        .draft_permission
+        .select(Provider::Codex, &recipe, None);
+    assert_eq!(says(&runtime), (false, true));
+}
+
+/// One press asks for "Workspace write", remembered as the menu's choice is.
+/// During a turn, which Codex takes no change in, a press sends nothing.
+#[test]
+fn allow_edits_takes_one_press_and_only_between_turns() {
+    use iced::{advanced::Layout, mouse};
+    for busy in [false, true] {
+        let (mut runtime, _handle) = furnished_codex(Some("readOnly"));
+        Arc::make_mut(&mut runtime.snapshot).busy = busy;
+        let renderer = crate::app::tests::headless_renderer();
+        let viewport = iced::Rectangle::with_size(iced::Size::new(360.0, 80.0));
+        let mut element = runtime.allow_edits();
+        let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
+        let accessible =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let button = button_bounds(&accessible, "Allow edits").expect("the button is mounted");
+        let mut messages = vec![];
+        click(
+            &mut element,
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            mouse::Cursor::Available(centre(button)),
+            &viewport,
+            &mut messages,
+        );
+        let asked = messages.iter().any(|message| {
+            matches!(
+                message,
+                Message::ChatUi(Action::PermissionMode(target, mode, true))
+                    if *target == runtime.target && mode == EDITING_MODE
+            )
+        });
+        assert_eq!(asked, !busy);
+        assert!(!busy || messages.is_empty());
+    }
+}
+
 #[test]
 fn composer_status_bar_hides_branch_cost_and_schedule_by_default_and_toggles_every_item() {
     use crate::settings::{ComposerStatusBar, ComposerStatusBarItem};
@@ -11927,6 +12073,7 @@ fn queued_and_notice_widgets_copy_through_logical_catalog() {
         model: None,
         expected_permission: None,
         device_draft_recipe: None,
+        unnamed_arguments: None,
         draft: runtime.session.clone(),
         shared_source: None,
         chosen: (None, None),
