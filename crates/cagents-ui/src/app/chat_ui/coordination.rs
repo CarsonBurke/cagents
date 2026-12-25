@@ -1364,7 +1364,9 @@ fn delivered(delivery: Delivery) -> &'static str {
 /// How a started agent's run stands, as a reader would say it.
 pub(super) fn state_phrase(state: State) -> &'static str {
     match state {
-        State::Accepted => "Starting",
+        // It can wait for hours: behind another run, for a free slot, or
+        // for its account's usage.
+        State::Accepted => "Queued",
         State::Running => "Running",
         State::Waiting => "Waiting for an answer",
         State::Succeeded => "Finished",
@@ -2074,7 +2076,8 @@ fn run_status(run: &Run) -> RowStatus {
         State::Interrupted => RowStatus::warning(state_phrase(state)),
         State::Cancelled => RowStatus::warning(state_phrase(state)),
         State::Running => RowStatus::live(state_phrase(state)).quiet(),
-        State::Accepted | State::Waiting => RowStatus::live(state_phrase(state)),
+        State::Accepted => RowStatus::plain(state_phrase(state), disclosure::Mark::Pending),
+        State::Waiting => RowStatus::live(state_phrase(state)),
         State::Succeeded => {
             RowStatus::plain(state_phrase(state), disclosure::Mark::Finished).quiet()
         }

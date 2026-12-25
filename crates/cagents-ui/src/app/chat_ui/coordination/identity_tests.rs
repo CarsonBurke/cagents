@@ -985,6 +985,12 @@ fn a_delivered_message_is_marked_as_a_finished_step_and_a_queued_one_says_so() {
     let queued = received(Arrival::WhenIdle).trailing(None);
     assert_eq!(queued.detail.as_deref(), Some("queued"));
     assert_eq!(queued.mark, Some(disclosure::Mark::Pending));
+    // So does an agent's run that hasn't begun, which may wait for hours.
+    let accepted = run_status(&Run {
+        state: Some(State::Accepted),
+        ..Run::default()
+    });
+    assert_eq!(accepted.trailing(None), queued);
 }
 
 /// #8210: every state a row tells in words also has a mark, or is a

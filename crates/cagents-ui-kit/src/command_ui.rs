@@ -1050,7 +1050,7 @@ pub fn account_label<'a>(
 fn run_state(state: crate::agent_execution::State) -> &'static str {
     use crate::agent_execution::State;
     match state {
-        State::Accepted => "Starting",
+        State::Accepted => "Queued",
         State::Running => "Running",
         State::Waiting => "Waiting for input",
         State::Succeeded => "Finished",
