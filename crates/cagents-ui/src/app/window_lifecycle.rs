@@ -4,6 +4,26 @@ use super::*;
 use cosmic::app::Task;
 use cosmic::iced::window;
 
+/// Brings an application's main `window` forward.
+pub(super) fn raise_window<M: Send + 'static>(
+    window: window::Id,
+    backend: Option<cosmic::app::cosmic::WindowingSystem>,
+    token: Option<String>,
+) -> Task<M> {
+    if backend == Some(cosmic::app::cosmic::WindowingSystem::Wayland) {
+        // Preserve the compositor's token decision on an actual Wayland
+        // surface. Compiling Wayland support does not make an X11 window
+        // capable of receiving that platform-specific activation command.
+        iced::Task::done(cosmic::Action::Cosmic(cosmic::app::Action::Activate(
+            token.unwrap_or_default(),
+        )))
+    } else {
+        iced::window::minimize(window, false)
+            .chain(iced::window::gain_focus(window))
+            .map(cosmic::Action::App)
+    }
+}
+
 /// What the pane strip was asked to do when it refused, for
 /// [`Cagents::report_strip_error`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1153,21 +1173,9 @@ impl Cagents {
         backend: Option<cosmic::app::cosmic::WindowingSystem>,
         token: Option<String>,
     ) -> Task<Message> {
-        let Some(window) = self.core.main_window_id() else {
-            return Task::none();
-        };
-        if backend == Some(cosmic::app::cosmic::WindowingSystem::Wayland) {
-            // Preserve the compositor's token decision on an actual Wayland
-            // surface. Compiling Wayland support does not make an X11 window
-            // capable of receiving that platform-specific activation command.
-            iced::Task::done(cosmic::Action::Cosmic(cosmic::app::Action::Activate(
-                token.unwrap_or_default(),
-            )))
-        } else {
-            iced::window::minimize(window, false)
-                .chain(iced::window::gain_focus(window))
-                .map(cosmic::Action::App)
-        }
+        self.core
+            .main_window_id()
+            .map_or_else(Task::none, |window| raise_window(window, backend, token))
     }
 
     /// What the person wrote that only this window's memory has, which would

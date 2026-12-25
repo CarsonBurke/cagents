@@ -33,9 +33,37 @@ fn path() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("data directory unavailable"))
 }
 
-/// The device window `slot` showed when it last switched, if it is on one.
-pub fn device(slot: &str) -> io::Result<Option<String>> {
-    Ok(read(&path()?)?.windows.remove(slot))
+/// The saved device that window `slot` of this computer opens on: the one it
+/// last switched to. A device no longer saved leaves it on this computer. The
+/// error says, for the person, why the device can't be told or used.
+pub fn reopens_on(slot: &str) -> Result<Option<String>, String> {
+    let path = path().map_err(|error| error.to_string())?;
+    reopens_on_at(&path, slot, super::saved)
+}
+
+fn reopens_on_at(
+    path: &Path,
+    slot: &str,
+    saved: impl FnOnce(&str) -> io::Result<Option<super::Device>>,
+) -> Result<Option<String>, String> {
+    let placed = read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let Some(device) = placed.windows.get(slot) else {
+        return Ok(None);
+    };
+    match saved(device) {
+        Ok(Some(_)) => Ok(Some(device.clone())),
+        Ok(None) => {
+            tracing::warn!(
+                device,
+                slot,
+                "the device a window showed is no longer saved"
+            );
+            Ok(None)
+        }
+        Err(error) => Err(format!(
+            "It was on {device}, but that saved device can't be used: {error}"
+        )),
+    }
 }
 
 /// Records that window `slot` now shows `device`, or this computer.
@@ -238,6 +266,36 @@ mod tests {
         fs::write(&path, b"broken record").unwrap();
         assert!(change_at(&path, "primary", Change::ClearIf("old-device")).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"broken record");
+    }
+
+    #[test]
+    fn a_window_says_when_its_device_cannot_be_told_or_used() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("window-devices.json");
+        let profile = |name: &str| super::super::Device {
+            name: name.into(),
+            host: name.into(),
+            executable: "cagents".into(),
+        };
+        let reopens = |saved: io::Result<Option<super::super::Device>>| {
+            reopens_on_at(&path, "primary", |_| saved)
+        };
+        assert_eq!(reopens(Ok(None)), Ok(None));
+
+        record_at(&path, "primary", Some("build-host")).unwrap();
+        assert_eq!(
+            reopens(Ok(Some(profile("build-host")))),
+            Ok(Some("build-host".into()))
+        );
+        // Removing a saved device was somebody's choice.
+        assert_eq!(reopens(Ok(None)), Ok(None));
+        let unusable = reopens(Err(io::Error::other("devices.json is damaged"))).unwrap_err();
+        assert!(unusable.contains("build-host"), "{unusable}");
+        assert!(unusable.contains("devices.json is damaged"), "{unusable}");
+
+        fs::write(&path, b"not json").unwrap();
+        let unread = reopens(Ok(Some(profile("build-host")))).unwrap_err();
+        assert!(unread.contains("window-devices.json"), "{unread}");
     }
 
     #[test]

@@ -161,6 +161,10 @@ pub const RESTORE_EXISTING_ONLY_ARGUMENT: &str = "--restore-existing-only";
 /// that fixes it. The new window then leaves its startup failure to the
 /// caller rather than opening a startup error dialog beside it.
 pub const CALLER_REPORTS_STARTUP_FAILURE_ARGUMENT: &str = "--caller-reports-startup-failure";
+
+/// Precedes why a window that may belong on a device opens on this computer:
+/// the record of its device can't be read or used.
+pub const UNREAD_PLACEMENT_ARGUMENT: &str = "--unread-placement";
 struct WindowRestore {
     launch: WindowRestorePolicy,
     finished: AtomicBool,
@@ -256,6 +260,12 @@ pub(crate) fn slot_lock_name(slot: &str) -> String {
 /// Held while a screen explains why device window `slot` did not open.
 pub(crate) fn device_reconnect_lock_name(slot: &str) -> String {
     format!("{APPLICATION_LOCK_FILE}-reconnect-{slot}")
+}
+
+/// Where the screen for device window `slot` is asked to come forward. Outside
+/// the names of window sockets, so nothing takes the screen for a window.
+fn device_reconnect_socket_name(slot: &str) -> String {
+    format!("{ACTIVATION_SOCKET_FILE}-reconnect-{slot}")
 }
 
 pub(crate) fn device_identity_file_name(slot: &str) -> String {
@@ -1938,11 +1948,15 @@ fn device_reconnect_lock_path(slot: &str) -> io::Result<PathBuf> {
     Ok(runtime_directory()?.join(device_reconnect_lock_name(slot)))
 }
 
+/// How long a launch waits for a screen that shows to take an activation: it
+/// may be opening, or closing for the window it reopened.
+const DEVICE_RECONNECT_RAISE_WAIT: Duration = Duration::from_secs(2);
+
 /// Claims the screen that explains why device window `slot` did not open,
 /// or `None` when one already does.
 pub fn hold_device_reconnect(slot: &str) -> io::Result<Option<OwnedLock>> {
     let path = device_reconnect_lock_path(slot)?;
-    // `device_reconnect_showing` and the cleanup of closed windows hold the
+    // `raise_device_reconnect` and the cleanup of closed windows hold the
     // lock for an instant to look; a screen holds it for as long as it shows.
     for attempt in 0..5 {
         match owned_lock(&path, libc::LOCK_EX | libc::LOCK_NB) {
@@ -1958,12 +1972,37 @@ pub fn hold_device_reconnect(slot: &str) -> io::Result<Option<OwnedLock>> {
     Ok(None)
 }
 
-/// Whether a screen explains why device window `slot` did not open, so that
-/// opening it again waits for that screen's own Try again.
-pub fn device_reconnect_showing(slot: &str) -> bool {
-    device_reconnect_lock_path(slot)
-        .and_then(|path| owned_lock(&path, libc::LOCK_SH | libc::LOCK_NB))
+/// Brings forward the screen that explains why device window `slot` did not
+/// open, whose own Try again opens it. `false` when no screen shows.
+pub fn raise_device_reconnect(slot: &str) -> io::Result<bool> {
+    validate_window_slot(slot)?;
+    Ok(raise_device_reconnect_in(
+        &runtime_directory()?,
+        slot,
+        DEVICE_RECONNECT_RAISE_WAIT,
+    ))
+}
+
+fn raise_device_reconnect_in(runtime: &Path, slot: &str, patience: Duration) -> bool {
+    let lock = runtime.join(device_reconnect_lock_name(slot));
+    let token = env::var("XDG_ACTIVATION_TOKEN").ok();
+    let deadline = Instant::now() + patience;
+    while owned_lock(&lock, libc::LOCK_SH | libc::LOCK_NB)
         .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+    {
+        let socket = device_reconnect_socket_name(slot);
+        match activate_socket_with_token(runtime, socket, token.as_deref()) {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(error) => tracing::debug!(%error, slot, "could not raise the reconnect screen"),
+        }
+        // One from a version that couldn't be raised still explains itself.
+        if Instant::now() >= deadline {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
 }
 
 /// Opens saved window `slot` of `device` with this computer's UI. A start
@@ -2243,6 +2282,19 @@ impl UiActivationListener {
             )
         })?;
         Self::bind_in(&runtime_directory, events)
+    }
+
+    /// For the screen that explains why device window `slot` did not open.
+    pub fn bind_device_reconnect(
+        slot: &str,
+        events: async_channel::Sender<UiActivation>,
+    ) -> io::Result<Self> {
+        validate_window_slot(slot)?;
+        Self::bind_named(
+            &runtime_directory()?,
+            device_reconnect_socket_name(slot),
+            events,
+        )
     }
 
     pub fn bind_destination(

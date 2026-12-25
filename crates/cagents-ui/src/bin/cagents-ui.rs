@@ -744,6 +744,7 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         device_window_scoped,
         restore_policy,
         caller_reports_startup_failure,
+        unread_placement,
     } = options;
     cagents::instance::initialize_window_restore_policy(restore_policy)?;
     let _device_cleanup = cagents::device::Cleanup;
@@ -856,7 +857,10 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         if let Err(error) = cagents_ui_kit::window_system::lose_graphics_on_signal() {
             tracing::warn!(%error, "SIGUSR2 won't take the graphics device away");
         }
-        let restored = cagents_ui::app::Cagents::load_startup(first_frame_probe)?;
+        let mut restored = cagents_ui::app::Cagents::load_startup(first_frame_probe)?;
+        if let Some(cause) = unread_placement {
+            restored.report_unread_placement(cause);
+        }
         cagents_ui_kit::ui_trace::startup("workspace read");
         Ok((lease, (listener, activation_rx), restored, termination))
     })();
