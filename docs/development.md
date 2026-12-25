@@ -2900,8 +2900,8 @@ see, or by hand: `gh workflow run script-contracts-daily.yml`.
 The plan packs the suites by how long each took on a hosted runner, recorded
 in `scripts/script-contracts-durations.json`, and splits a suite longer than
 `SHARD_SECONDS` into shards that partition its tests, each with its own
-recorded duration, so a full run takes about as long as its slowest job. A
-suite shares its runner with four others, which may be its own shards, so its
+recorded duration, so a full run takes about as long as its first job and the
+slowest of the others. A suite shares its runner with four others, which may be its own shards, so its
 tests must keep files, ports and home directories in places of their own, and
 must not count processes or files that they did not make.
 
@@ -2969,7 +2969,7 @@ A new `tests/` file that imports `unittest` must be added to a group, or to
 `UNSCHEDULED` when CI deliberately does not run it; `verify` refuses it
 otherwise. A suite without a recorded duration plans as a short one. When
 suites are added or their running time changes much, record the durations of
-a full run, such as a `main` push's, and commit the file. Given several runs'
+a full run, such as a Daily script contracts run's, and commit the file. Given several runs'
 logs, it averages them, since a hosted runner's speed varies by a tenth or
 more from run to run:
 

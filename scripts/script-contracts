@@ -934,7 +934,9 @@ def last_passed(root):
     """The commit of main that the newest passing run of WORKFLOW tested, or None
     when GitHub or Git can't give it. Such a run had what changed since the one
     before it, so by then every suite has passed as that commit has it."""
-    runs = f"repos/{{owner}}/{{repo}}/actions/workflows/{Path(WORKFLOW).name}/runs?branch=main&status=success&per_page=1"
+    # A fork's branch can be called main as well, but only this repository's are pushed to it.
+    asked = "branch=main&event=push&status=success&per_page=1"
+    runs = f"repos/{{owner}}/{{repo}}/actions/workflows/{Path(WORKFLOW).name}/runs?{asked}"
     try:
         found = subprocess.run(["gh", "api", runs, "--jq", ".workflow_runs[].head_sha"], cwd=root, capture_output=True,
                                text=True, timeout=60)

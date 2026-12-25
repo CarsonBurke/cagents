@@ -212,7 +212,7 @@ class RepositoryManifest(unittest.TestCase):
         first, more = self.workflow()
         self.assertIn("    name: Script contracts 1\n", first[0])
         self.assertIn("    outputs:\n      more: ${{ steps.plan.outputs.more }}\n", first[0])
-        self.assertIn('scripts/script-contracts plan --outputs $SINCE >> "$GITHUB_OUTPUT"\n', first[1]["Plan the suites"])
+        self.assertIn('scripts/script-contracts plan --outputs ${SINCE:+"$SINCE"} >> "$GITHUB_OUTPUT"\n', first[1]["Plan the suites"])
         self.assertIn("    name: Script contracts ${{ matrix.job }}\n    needs: contracts\n", more[0])
         self.assertIn("        include: ${{ fromJSON(needs.contracts.outputs.more) }}\n", more[0])
         for (_, steps), units in ((first, "steps.plan.outputs.units"), (more, "matrix.units")):
@@ -1327,7 +1327,7 @@ def run(): return WORKERS
                 gh.chmod(0o755)
                 result = subprocess.run([str(clone) if part == "ROOT" else part for part in command], capture_output=True,
                                         text=True, check=True, env=os.environ | {"PATH": f"{answers}:{os.environ['PATH']}"})
-                self.assertIn("/actions/workflows/script-contracts.yml/runs?branch=main&status=success&per_page=1",
+                self.assertIn("/actions/workflows/script-contracts.yml/runs?branch=main&event=push&status=success&per_page=1",
                               (self.root / "asked").read_text())
                 names = {unit[0] for job in json.loads(result.stdout) for unit in job["units"]}
                 if since:

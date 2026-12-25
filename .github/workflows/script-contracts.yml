@@ -53,7 +53,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SINCE: ${{ github.event_name == 'push' && '--since-passed' || '' }}
-        run: python3 -I -B scripts/script-contracts plan --outputs $SINCE >> "$GITHUB_OUTPUT"
+        run: python3 -I -B scripts/script-contracts plan --outputs ${SINCE:+"$SINCE"} >> "$GITHUB_OUTPUT"
 
       - name: Refuse missing, symlinked or unlisted suites and bad shell syntax
         run: python3 -I -B scripts/script-contracts verify
