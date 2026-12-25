@@ -109,6 +109,7 @@ impl Claude {
         wire.remove("_cagents_side");
         wire.remove("_cagents_restore_setting");
         wire.remove("_cagents_hold");
+        wire.remove("_cagents_task");
         wire.remove(restart::CHOSEN);
         wire.remove(login::CHECKS);
         Ok(Step {

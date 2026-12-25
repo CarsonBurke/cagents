@@ -9,6 +9,15 @@ use super::*;
 use crate::agent::background::{Task, Tasks};
 use std::collections::BTreeSet;
 
+/// A command that runs past its turn.
+struct Terminal {
+    /// The item it started as.
+    item: String,
+    /// What Codex ends it by.
+    process: Option<String>,
+    task: Task,
+}
+
 #[derive(Default)]
 pub(super) struct Terminals {
     /// This server ran before the conversation joined it, so it can hold
@@ -19,8 +28,8 @@ pub(super) struct Terminals {
     stale: bool,
     /// Commands in `active_items` whose turn ended before they did.
     left: BTreeSet<String>,
-    /// What Codex last said runs, by the item it started as.
-    running: Vec<(String, Task)>,
+    /// What Codex last said runs.
+    running: Vec<Terminal>,
     published: Tasks,
     /// What [`Event::BackgroundCommands`] last said.
     published_commands: Vec<String>,
@@ -116,11 +125,12 @@ impl Codex {
                 Some((
                     terminal["itemId"].as_str()?,
                     terminal["command"].as_str().unwrap_or_default(),
+                    terminal["processId"].as_str(),
                 ))
             })
             .collect::<Vec<_>>();
         for id in std::mem::take(&mut self.terminals.left) {
-            let runs = listed.iter().any(|(item, _)| *item == provider_item(&id));
+            let runs = listed.iter().any(|(item, ..)| *item == provider_item(&id));
             let status = if runs {
                 ToolStatus::Running
             } else {
@@ -145,7 +155,7 @@ impl Codex {
         }
         self.terminals.running = listed
             .into_iter()
-            .filter_map(|(item, command)| {
+            .filter_map(|(item, command, process)| {
                 let row = self
                     .active_items
                     .keys()
@@ -155,17 +165,62 @@ impl Codex {
                 if row.as_ref().is_some_and(|row| !self.terminals.holds(row)) {
                     return None;
                 }
-                Some((item.to_owned(), Task::new(row, command, true)))
+                Some(Terminal {
+                    item: item.to_owned(),
+                    process: process.map(str::to_owned),
+                    task: Task::new(row, command, true),
+                })
             })
             .collect();
         self.publish_terminals(step);
         Ok(())
     }
 
+    /// Ends the one command [`Tasks`] lists as `item`.
+    pub(super) fn stop_terminal(&mut self, item: &str) -> Result<Step, String> {
+        let terminal = self
+            .terminals
+            .running
+            .iter()
+            .find(|terminal| terminal.task.item.as_deref() == Some(item))
+            .ok_or(chat::TASK_NOT_RUNNING)?;
+        let process = terminal
+            .process
+            .clone()
+            .ok_or("Codex didn't say how to stop this command")?;
+        let mut step = Step::default();
+        self.call(
+            &mut step,
+            "thread/backgroundTerminals/terminate",
+            json!({"threadId":self.thread,"processId":process}),
+            Pending::StopTerminal,
+        )?;
+        step.prompt_acknowledgement = step
+            .writes
+            .last()
+            .and_then(|frame| frame["id"].as_str())
+            .map(|request| PromptAcknowledgement::Pending(request.into()));
+        Ok(step)
+    }
+
+    /// How the request to end one command went, for whoever asked, and what
+    /// still runs, which Codex is asked again.
+    pub(super) fn terminal_stopped(
+        &mut self,
+        request: String,
+        result: Result<(), String>,
+        step: &mut Step,
+    ) -> Result<(), String> {
+        step.prompt_acknowledgement = Some(PromptAcknowledgement::Settled { request, result });
+        self.list_terminals(step)
+    }
+
     /// A command ended. `item` is Codex's own name for it.
     pub(super) fn terminal_ended(&mut self, item: &str, step: &mut Step) {
         self.terminals.left.retain(|id| provider_item(id) != item);
-        self.terminals.running.retain(|(id, _)| id != item);
+        self.terminals
+            .running
+            .retain(|terminal| terminal.item != item);
         self.terminals.stale |= self.lists_terminals();
         self.publish_terminals(step);
     }
@@ -188,10 +243,10 @@ impl Codex {
 
     fn publish_terminals(&mut self, step: &mut Step) {
         let running = &self.terminals.running;
-        let tasks = Tasks::new(running.iter().map(|(_, task)| task.clone()));
+        let tasks = Tasks::new(running.iter().map(|terminal| terminal.task.clone()));
         let commands = running
             .iter()
-            .map(|(_, task)| task.label.clone())
+            .map(|terminal| terminal.task.label.clone())
             .collect::<Vec<_>>();
         if tasks != self.terminals.published {
             self.terminals.published = tasks.clone();

@@ -2979,6 +2979,21 @@ pub struct ReviewedAnswer {
     pub expires_at_ms: u64,
 }
 
+/// How a request to stop one task left running went.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TaskStop {
+    /// The agent took it. The task leaves
+    /// [`Snapshot::left_running`] once it has ended.
+    Taken,
+    /// It wasn't stopped, and why.
+    Refused(String),
+    /// Nobody said whether it was.
+    Unanswered,
+}
+
+/// Why one task left running wasn't stopped: it had ended by itself.
+pub const TASK_NOT_RUNNING: &str = "It's no longer running";
+
 /// Why an answer was refused: no prompt waits under the id it was read by.
 /// An id names one prompt as it was asked, so another in its place has its own.
 pub const PROMPT_GONE: &str = "That prompt is no longer waiting: it was answered, withdrawn or changed after you read it. Nothing was answered. Read what the chat asks now.";
