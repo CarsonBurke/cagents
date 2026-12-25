@@ -596,11 +596,11 @@ impl Runtime {
             && self.composer.text().trim().is_empty()
             && let Some(text) = &snapshot.composer
         {
-            // What is still loading into the empty draft follows it.
+            // A picture may still be loading into the empty draft.
             self.insert_in_draft(
                 text_editor::Content::with_text(text),
                 0,
-                attachment_draft::Side::After,
+                attachment_draft::Side::Before,
             );
         }
         if snapshot.session_id.is_some() || self.snapshot.session_id.is_some() {
