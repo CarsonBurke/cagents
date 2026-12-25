@@ -297,6 +297,8 @@ pub(super) struct Stopped {
     result: ResultSummary,
     /// The trouble it was cut off in, whatever stopped it since.
     trouble: Option<Trouble>,
+    /// When it last went on.
+    went_on_ms: Option<u64>,
     /// What carries the run on. `None` while it is held.
     prompt: Option<String>,
     /// Whether it was cut off with its process, rather than at a limit.
@@ -329,10 +331,18 @@ struct Left {
     result: ResultSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trouble: Option<Trouble>,
+    /// When the run went on from what this is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    went_on_ms: Option<u64>,
 }
 
+/// For a run that has yet to go on.
 fn encode_left(result: ResultSummary, trouble: Option<Trouble>) -> Result<String, String> {
-    encode(&Left { result, trouble })
+    encode(&Left {
+        result,
+        trouble,
+        went_on_ms: None,
+    })
 }
 
 /// What `agent_run_limits.cut` says of a run no limit stopped last. One that
@@ -519,7 +529,11 @@ pub(super) fn left(db: &Connection, run: RunId) -> Result<Option<Stopped>, Execu
         let provider = read_agent(db, super::read_agent_run(db, run)?.agent)?
             .spec
             .provider;
-        let Left { result, trouble } = decode(&result)?;
+        let Left {
+            result,
+            trouble,
+            went_on_ms,
+        } = decode(&result)?;
         let is_cut = matches!(cut, CUT | CUT_COUNTED);
         Ok(Stopped {
             stopped_ms,
@@ -538,6 +552,7 @@ pub(super) fn left(db: &Connection, run: RunId) -> Result<Option<Stopped>, Execu
                     down_ms: None,
                 })
             }),
+            went_on_ms,
             prompt,
             cut: is_cut,
             counted: cut != CUT,
@@ -770,18 +785,23 @@ impl Trouble {
 }
 
 /// Notes that `run`, whose provider just started a turn of it, went on, where
-/// it was cut off before.
+/// a limit, a cut or an update stopped it before.
 pub(super) fn went_on(tx: &Transaction<'_>, run: RunId, now_ms: u64) -> Result<(), ExecutionError> {
     let Some(left) = left(tx, run)? else {
         return Ok(());
     };
-    let Some(mut trouble) = left.trouble.filter(|trouble| trouble.last.is_pending()) else {
-        return Ok(());
-    };
-    trouble.last.went_on_ms = Some(now_ms);
+    let trouble = left.trouble.map(|mut trouble| {
+        trouble.last.went_on_ms.get_or_insert(now_ms);
+        trouble
+    });
+    let left = encode(&Left {
+        result: left.result,
+        trouble,
+        went_on_ms: Some(now_ms),
+    })?;
     tx.execute(
         "UPDATE agent_run_limits SET result = ?2 WHERE run = ?1",
-        params![run.to_string(), encode_left(left.result, Some(trouble))?],
+        params![run.to_string(), left],
     )?;
     Ok(())
 }
@@ -789,18 +809,20 @@ pub(super) fn went_on(tx: &Transaction<'_>, run: RunId, now_ms: u64) -> Result<(
 /// Whether the computer went down since `run` last began or went on, for a run
 /// no daemon had time to cut off: it lost power, crashed or was reset.
 pub(super) fn went_down(db: &Connection, run: &Run, now_ms: u64) -> Result<bool, ExecutionError> {
-    let last = left(db, run.id)?
-        .and_then(|left| left.trouble)
-        .map(|trouble| trouble.last);
+    let left = left(db, run.id)?;
     // It did nothing since the last time.
-    if last.is_some_and(|last| last.is_pending()) {
+    if left
+        .as_ref()
+        .and_then(|left| left.trouble)
+        .is_some_and(|trouble| trouble.last.is_pending())
+    {
         return Ok(false);
     }
     #[cfg(test)]
     if WENT_DOWN.get() {
         return Ok(true);
     }
-    let began = last.and_then(|last| last.went_on_ms).or(run.started_ms);
+    let began = left.and_then(|left| left.went_on_ms).or(run.started_ms);
     let booted = crate::process::clock::since_boot()
         .ok()
         .and_then(|up| now_ms.checked_sub(u64::try_from(up.as_millis()).ok()?));
@@ -1438,8 +1460,8 @@ impl Registry {
             .transpose()
     }
 
-    /// That `run`, which has yet to end, was cut off in the last day of its
-    /// work, and went on by itself or is about to.
+    /// How `run`, which has yet to end, was last cut off, if it was: it went on
+    /// by itself or is about to.
     pub(in crate::host) fn agent_run_cut(&self, run: RunId) -> Result<Option<CutOff>, String> {
         Ok(left(&self.db, run)?.and_then(|left| Some(left.trouble?.last)))
     }

@@ -248,7 +248,7 @@ your next message, [goes on with it](user-guide.md#a-chat-that-was-cut-off).
 
 You can tell that nobody asked for it. Where a run went on, the conversation
 says that cagents did that by itself, at what time, and which attempt it is, and
-so does `agent status`, which says it as the diagnostic of the run. To stop it, press Stop in
+so does `agent status`, as the diagnostic of the run. To stop it, press Stop in
 the conversation, or run `cagents agent interrupt AGENT`, which also works before
 it has gone on. It then stays stopped, whatever happens to cagents or the
 computer.

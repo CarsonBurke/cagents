@@ -1084,6 +1084,25 @@ fn a_run_the_computer_went_down_under_twice_is_left_to_someone() {
     }
 }
 
+/// A computer that restarted while a run waited for its limit to end didn't go
+/// down under it.
+#[test]
+fn only_a_start_since_the_run_last_went_on_is_the_computer_going_down() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    let now = crate::chat::now_ms().unwrap();
+    let down = |registry: &Registry| {
+        went_down(&registry.db, &registry.agent_run(run).unwrap(), now).unwrap()
+    };
+    assert!(
+        down(&registry),
+        "it began long before this computer started"
+    );
+    report(&mut registry, run, State::Failed, limited(), 5);
+    go_on(&mut registry, run, now);
+    assert!(!down(&registry));
+}
+
 /// Lost again before it went on, which its work can't have done.
 #[test]
 fn a_run_that_has_yet_to_go_on_did_not_take_the_computer_down() {
