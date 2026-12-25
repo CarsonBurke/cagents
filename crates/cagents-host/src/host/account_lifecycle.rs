@@ -1485,6 +1485,44 @@ pub(crate) mod tests {
         host.lock().unwrap().register_client(1);
         host
     }
+
+    #[test]
+    fn a_page_being_opened_to_read_keeps_its_account_from_removal() {
+        use crate::host::chat::capacity::Holder;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("account");
+        std::fs::create_dir(&path).unwrap();
+        let home = Home::capture(path.clone()).unwrap();
+        let mut session = crate::chat::fresh_session(
+            Provider::Claude,
+            crate::model::TerminalId::new(),
+            root.path().into(),
+            &Account::system(Provider::Claude),
+        )
+        .unwrap();
+        let variable = crate::account::home_variable(Provider::Claude).unwrap();
+        session.launch.recipe.unset_environment.remove(variable);
+        session
+            .launch
+            .recipe
+            .environment
+            .insert(variable.into(), path.to_str().unwrap().into());
+        let host = host();
+        for holder in [Holder::Owner, Holder::Reader] {
+            host.lock()
+                .unwrap()
+                .chat_spawning
+                .hold(session.id, session.clone(), holder);
+            let refused =
+                removal::ensure_unoccupied(&host, Provider::Claude, &home, &[]).unwrap_err();
+            assert!(
+                refused.message.contains("still starting on this account"),
+                "{holder:?}: {refused:?}"
+            );
+        }
+    }
+
     #[test]
     fn startup_account_home_absence_can_be_repaired_but_replacement_is_invalid() {
         let root = tempfile::tempdir().unwrap();

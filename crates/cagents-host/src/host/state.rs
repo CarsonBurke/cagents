@@ -2089,7 +2089,8 @@ pub(crate) struct HostState {
     pub(super) chat_handoffs: BTreeMap<TerminalId, super::chat::TerminalHandoff>,
     /// The exact source a handoff stopped and the execution that may resume it.
     pub(super) direct_chat_resumes: BTreeMap<TerminalId, super::chat::DirectResume>,
-    pub(super) chat_spawning: BTreeMap<TerminalId, crate::chat::Session>,
+    /// Chats being started, closed, moved, released or opened to read.
+    pub(super) chat_spawning: super::chat::capacity::Reservations,
     /// The session taking over each conversation that is changing accounts.
     /// The original stays in `chat_spawning` until the successor has taken
     /// its place, though the move leaves the control gate in between.
@@ -2393,7 +2394,7 @@ impl HostState {
             held_followups: SharedHeldFollowups::new(Arc::clone(&leaf_watch)),
             chat_handoffs: BTreeMap::new(),
             direct_chat_resumes: BTreeMap::new(),
-            chat_spawning: BTreeMap::new(),
+            chat_spawning: Default::default(),
             account_moves: BTreeMap::new(),
             transcript_handoffs: 0,
             chat_releases: BTreeSet::new(),
@@ -3148,7 +3149,7 @@ impl HostState {
         resident.extend(self.terminal_retirements.keys().copied());
         resident.extend(self.publication_pending.keys().copied());
         resident.extend(self.chats.keys().copied());
-        resident.extend(self.chat_spawning.keys().copied());
+        resident.extend(self.chat_spawning.all().map(|session| session.id));
         resident.extend(self.chat_handoffs.keys().copied());
         resident.extend(self.chat_close_reservations.keys().copied());
         resident.extend(self.historical_chat_retirements.keys().copied());
@@ -3172,11 +3173,7 @@ impl HostState {
                 .values()
                 .filter_map(|record| conversation_transcript(&record.session())),
         );
-        transcripts.extend(
-            self.chat_spawning
-                .values()
-                .filter_map(conversation_transcript),
-        );
+        transcripts.extend(self.chat_spawning.all().filter_map(conversation_transcript));
         transcripts.extend(
             self.chat_close_reservations
                 .values()
@@ -3506,16 +3503,17 @@ impl HostState {
         // second writer of it, and a Close of that pane proves none can start
         // while it reads (see `settle_lost_execution`). A pane's own claim
         // covers its terminal view, its paired console and the terminal it
-        // is returning to. Adopting a holder launches nothing.
+        // is returning to. Adopting a holder launches nothing, and a reader's
+        // claim writes nothing.
         let handoff = self.handoff_terminals.get(&terminal_id);
         if let Some(spawned) = spawned.filter(|_| !adopting)
             && self
                 .chat_spawning
-                .iter()
-                .chain(local_startups.map(|source| (&source.id, source)))
-                .any(|(id, claim)| {
-                    *id != terminal_id
-                        && Some(id) != handoff
+                .owners()
+                .chain(local_startups)
+                .any(|claim| {
+                    claim.id != terminal_id
+                        && Some(&claim.id) != handoff
                         && claim
                             .terminal
                             .as_ref()
