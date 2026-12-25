@@ -98,6 +98,9 @@ pub(super) enum NoticeKey {
     WorktreeDelete(crate::model::WorktreeId),
     /// Fetching into this exact worktree identity.
     GitFetch(ActiveWorktreeKey),
+    /// Staging or unstaging in this exact worktree identity, which worked.
+    /// The next one withdraws it, so that its own result is announced too.
+    GitIndex(ActiveWorktreeKey),
     /// Pulling into this exact worktree identity.
     GitPull(ActiveWorktreeKey),
     /// Returning this chat to a terminal, or saving that it did.
@@ -166,6 +169,9 @@ pub(super) enum NoticeKey {
     TerminalRelease,
     /// Putting the conversations that lost their connection back on it.
     ChatReattach,
+    /// Saving this window for an update that is about to install, which the
+    /// update letting it go again withdraws, or that it couldn't be.
+    UpdatePreparation,
     /// A window whose first startup could not verify its recovered workspace.
     StartupRecovery,
     /// Saved panes that still need attention after the window opens.
@@ -177,8 +183,9 @@ pub(super) enum NoticeKey {
     /// A slot the workspace has no room for, past Panes side by side.
     SlotLimit,
     WindowCloseSave,
-    /// A confirmed update waiting for this window to be ready. The window
-    /// getting ready, or the update ending, withdraws it.
+    /// An update waiting for this window to be ready, or for its review to be
+    /// answered here once it is. The window getting ready, or the update
+    /// ending, withdraws it.
     UpdateWaiting,
     /// A job whose update could not be verified.
     UpdateVerification(String),
@@ -194,6 +201,9 @@ pub(super) enum NoticeKey {
     /// Opening the image the app stores itself with this digest, read
     /// from the device, in another app.
     StoredImageOpen(String),
+    /// Recreating the worktree at this path, which the device didn't answer.
+    /// Reading its project again says how it went.
+    DeviceRecreate(PathBuf),
     /// Worktrees deleted with nothing left to bring back. The report of the
     /// next one names them all, so it takes this one's place.
     WorktreesDeleted,
@@ -201,6 +211,13 @@ pub(super) enum NoticeKey {
     WorktreeRestore(uuid::Uuid),
     /// Reviewing a merged checkout before removing it.
     MergedWorktree(crate::model::WorktreeId),
+    /// The window in this slot, which a switch to this one left open. It
+    /// closing, or its person keeping both, withdraws this.
+    WindowStillOpen(String),
+    /// Switching this window to another device, or opening a device's window,
+    /// which couldn't be done. What stood in the way being over withdraws
+    /// this, and so does trying again.
+    DeviceSwitch,
     /// The device's home disk is almost full, said once until it has room.
     DiskNearlyFull,
     /// Preparing to check out the pull request reviewed in this card.

@@ -237,12 +237,6 @@ impl Claude {
         self.streams
             .retain_parents(|parent| !parent.is_empty() && surviving_set.contains(parent));
 
-        macro_rules! reset {
-            ($this:expr, keep: [$($kept:ident),* $(,)?], forget: [$($forgotten:ident),* $(,)?] $(,)?) => {
-                let Self { $($kept: _,)* $($forgotten,)* } = $this;
-                $(*$forgotten = Default::default();)*
-            };
-        }
         reset!(
             self,
             keep: [
@@ -264,6 +258,9 @@ impl Claude {
                 send_now_advertised,
                 saved_root,
                 saved_source,
+                transcripts,
+                bypass_refused_as_root,
+                launch_mode,
                 saved_outputs,
                 plans,
                 mode_before_plan,
@@ -288,6 +285,7 @@ impl Claude {
                 // with the transcript.
                 schedule,
                 restore_durable_schedule,
+                own_schedule_allowed,
                 owned_schedule,
                 // Background work belongs to the process: Claude Code keeps
                 // background tasks running across `/clear`, and their later
@@ -369,12 +367,20 @@ impl Claude {
                 tracked_compaction,
                 // The reader's still, and listed again below.
                 held,
+                held_for_restart,
+                // The person's choice for the session, which goes on.
+                bypass_awaited,
+                // Granted to the process, which goes on too.
+                allowed_for_session,
+                folder_added,
+                background_reported,
             ],
             // The rest is the discarded conversation's.
             forget: [
                 session_id,
                 history,
                 history_error,
+                restart_notice,
                 pending,
                 retired,
                 permissions,
@@ -489,11 +495,10 @@ impl Claude {
             self.attached_files.clear();
         }
         stopped.sort_by_key(|(place, _)| *place);
-        self.held
-            .extend(stopped.into_iter().map(|(_, submission)| Held {
-                input: submission.input,
-                bytes: submission.deferred_bytes,
-            }));
+        for (_, submission) in stopped {
+            let hold = submission.hold.unwrap_or(Hold::ForReader);
+            self.keep_held(submission.input, submission.deferred_bytes, hold);
+        }
         // Nothing the courier sent is held any longer, whatever was.
         self.settle_awaiting_courier(step);
         // Whoever asked for a compaction hears that it went unconfirmed: no
@@ -778,6 +783,22 @@ impl Claude {
                     return Ok(step);
                 }
                 if string(response, "subtype") == "error" {
+                    if let Some(chosen) = request[restart::CHOSEN].as_bool()
+                        && restart::needs_launch(response)
+                    {
+                        // One the person has since chosen otherwise over is
+                        // answered by that.
+                        if chosen {
+                            self.await_bypass(&mut step)?;
+                        }
+                        self.chosen_mode_answered(true, &mut step)?;
+                        return Ok(step);
+                    }
+                    if restoring_settings && request["mode"] == BYPASS {
+                        self.bypass_not_restored(string(response, "error"), &mut step);
+                        self.restore_next_setting(&mut step)?;
+                        return Ok(step);
+                    }
                     if restoring_settings {
                         let control = string(&request, "subtype");
                         let setting = match control {
@@ -838,6 +859,9 @@ impl Claude {
                             message: format!("Claude {what}: {}", string(response, "error")),
                             fatal: string(&request, "subtype") == "initialize",
                         });
+                    }
+                    if string(&request, "subtype") == "set_permission_mode" {
+                        self.chosen_mode_answered(true, &mut step)?;
                     }
                 } else if string(response, "subtype") != "success" {
                     return Err("Unsupported Claude control response subtype".into());
@@ -925,6 +949,7 @@ impl Claude {
                                                 message,
                                                 fatal: false,
                                             });
+                                            self.withdraw_unconfirmed(&mut step);
                                         } else {
                                             self.keep_permission_change(&snapshot, &update);
                                         }
@@ -948,10 +973,13 @@ impl Claude {
                                             let next = self.ask_permissions(json!({"subtype":"apply_flag_settings", "settings":settings, "_cagents_permissions":true, "_cagents_permission_update":update}))?;
                                             step.writes.extend(next.writes);
                                         }
-                                        Some(Err(message)) => step.events.push(Event::Error {
-                                            message,
-                                            fatal: false,
-                                        }),
+                                        Some(Err(message)) => {
+                                            step.events.push(Event::Error {
+                                                message,
+                                                fatal: false,
+                                            });
+                                            self.withdraw_unconfirmed(&mut step);
+                                        }
                                         None => {}
                                     }
                                 }
@@ -1004,6 +1032,7 @@ impl Claude {
                                 let event =
                                     self.progress(format!("Claude permission mode: {mode}"));
                                 step.events.push(event);
+                                self.chosen_mode_answered(false, &mut step)?;
                             }
                         }
                         "interrupt" if request["send_now"] == true => {
@@ -1562,6 +1591,7 @@ impl Claude {
                         if matches!(state, "started" | "completed")
                             && self.submissions.contains_key(id)
                         {
+                            self.note_folder_added(id);
                             self.accept_user_prompt(id, &mut step);
                         }
                         // A courier message is delivered as it starts; one
@@ -1613,15 +1643,13 @@ impl Claude {
                         {
                             if dropped && let Some(hold) = submission.hold {
                                 self.remember_retracted(id);
-                                self.held.push(Held {
-                                    input: submission.input,
-                                    bytes: submission.deferred_bytes,
-                                });
+                                self.keep_held(submission.input, submission.deferred_bytes, hold);
                                 match hold {
                                     Hold::ForReader => {
                                         step.events.push(Event::Capabilities(self.capabilities()))
                                     }
                                     Hold::Released => self.release_held(&mut step),
+                                    Hold::ForRestart => {}
                                 }
                             } else if matches!(state, "started" | "completed") {
                                 // Claude Code may take a message queued for

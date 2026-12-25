@@ -811,6 +811,45 @@ fn stays(notice: TransientNotice) -> bool {
     log.next_expiry().is_none()
 }
 
+/// A clean worktree of which a discarded file is kept.
+fn with_discards() -> Review {
+    let mut review = inspected(|_, _| {});
+    if let Content::Inspected(inspection) = review.content {
+        review.content = Content::WithDiscards {
+            inspection,
+            discarded: "It keeps 1 discarded file, draft, which can't be put back afterwards."
+                .into(),
+        };
+    }
+    review
+}
+
+/// Nor may a Delete pressed before the review came in go ahead.
+#[test]
+fn discarded_files_kept_for_undo_are_told_as_lost() {
+    let review = with_discards();
+    for telling in [
+        Telling::Listed,
+        Telling::Alone {
+            branch_offered: false,
+        },
+    ] {
+        assert_eq!(
+            consequences(&review, telling),
+            Consequences {
+                kept: vec!["The branch feature is kept.".into()],
+                lost: vec![
+                    "It keeps 1 discarded file, draft, which can't be put back afterwards.".into()
+                ],
+            }
+        );
+    }
+    let answer = Answer::Reviewed(Arc::new(review));
+    assert!(nothing_to_show(&Answer::clean()));
+    assert!(!nothing_to_show(&answer));
+    assert!(answer.consent(false).is_some());
+}
+
 /// The total never promises a branch to commits that have none, and never
 /// passes over a folder that may only be on a disk that isn't connected.
 #[test]
@@ -851,6 +890,12 @@ fn a_group_totals_what_each_member_loses() {
                 "1 of these worktrees has ignored files that will be lost, named above.".into()
             ],
         }
+    );
+    assert_eq!(
+        total(&[with_discards()]).lost,
+        [
+            "1 of these worktrees has discarded files that Undo can't put back afterwards, named above."
+        ]
     );
     assert_eq!(
         total(&[missing.clone(), missing.clone()]).lost,

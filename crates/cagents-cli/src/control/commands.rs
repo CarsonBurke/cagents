@@ -144,7 +144,13 @@ fn execute_with(
                 "command.create",
                 Request::Create {
                     request,
-                    definition: definition_from(&definition)?,
+                    definition: definition_from(&definition, |definition| {
+                        if let Some(fields) = definition.as_object_mut() {
+                            fields
+                                .entry("accepts")
+                                .or_insert_with(|| json!(Accepts::Nothing));
+                        }
+                    })?,
                 },
                 None,
             )
@@ -156,7 +162,8 @@ fn execute_with(
             request_id,
         } => {
             let request = request_id.unwrap_or_else(Uuid::new_v4);
-            let definition = definition_from(&definition)?;
+            // Filled in, a field left out would change what is saved.
+            let definition = definition_from(&definition, |_| {})?;
             (
                 "command.edit",
                 Request::Edit {
@@ -322,11 +329,13 @@ fn execute_with(
 
 /// The command definition in the file at `path`, refusing a field commands
 /// don't have: a misspelled `permission_mode` would otherwise be dropped and
-/// the command would run in its default mode.
-fn definition_from(path: &Path) -> Result<Definition, AppError> {
-    let invalid = |error: serde_json::Error| AppError::new("command_definition", error);
+/// the command would run in its default mode. `complete` fills in what it may
+/// leave out.
+fn definition_from(path: &Path, complete: impl FnOnce(&mut Value)) -> Result<Definition, AppError> {
+    let invalid =
+        |error: serde_json::Error| invalid_definition("command_definition", "command", error);
     let bytes = definition_bytes(path, "command_definition", "command")?;
-    let definition: Definition = parse_definition(&bytes).map_err(invalid)?;
+    let definition: Definition = parse_definition(&bytes, complete).map_err(invalid)?;
     let known = serde_json::to_value(&definition).map_err(invalid)?;
     refuse_unknown_fields(&bytes, &known, "command_definition")?;
     Ok(definition)
@@ -396,7 +405,10 @@ fn command_details(
     {
         return Err(AppError {
             kind: "command_unavailable",
-            message: format!("Command {reference:?} is unavailable"),
+            message: format!(
+                "No saved command is named {reference:?}; `{} command list` lists them",
+                format::program()
+            ),
             details: Some(json!({ "name": reference })),
         });
     }
@@ -499,7 +511,7 @@ fn run_retry_hint(command: Uuid, revision: u64, key: Uuid, project: Option<&Path
     )
 }
 
-fn retry_error(mut error: AppError, hint: &str, fields: Value) -> AppError {
+pub(super) fn retry_error(mut error: AppError, hint: &str, fields: Value) -> AppError {
     if !matches!(error.kind, "connection" | "timeout") {
         return error;
     }

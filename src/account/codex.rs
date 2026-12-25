@@ -174,6 +174,7 @@ pub fn parse_resets(result: &Value) -> Vec<super::UsageReset> {
             unused_limit_hold: None,
             restriction: None,
             claude_usage: None,
+            read_at: None,
         });
     }
     if count > available_details {
@@ -187,6 +188,7 @@ pub fn parse_resets(result: &Value) -> Vec<super::UsageReset> {
             unused_limit_hold: None,
             restriction: None,
             claude_usage: None,
+            read_at: None,
         });
     }
     resets

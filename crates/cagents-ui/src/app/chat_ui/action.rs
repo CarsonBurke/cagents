@@ -68,8 +68,8 @@ pub enum Action {
     /// Sends a first message the update restore refused, once the daemon no
     /// longer says that refusal stands.
     SendAgain(Target),
-    /// Starts again a conversation the update stopped (see
-    /// `blocked_recovery::Reopen::UpdateStopped`).
+    /// Starts again a conversation whose refusal the reader can lift (see
+    /// `blocked_recovery::Reopen::reopens`).
     ReopenStopped(CardId),
     FlowAvailable,
     /// Formulas have been rasterized, which drawing the visible
@@ -306,6 +306,8 @@ pub enum Action {
     Interrupt(Target),
     /// Lets a cancel waiting for its second press lapse, if it is that one.
     DisarmInterrupt(Target, Instant),
+    /// The Stop pressed at this time has had long enough to end its turn.
+    StopOverdue(Target, Instant),
     /// Takes back the message waiting for an automatic account switch to
     /// send it, keeping it in the composer.
     CancelAutomaticSend(CardId),
@@ -1110,6 +1112,7 @@ impl Action {
             Self::Command(..) => "Command",
             Self::Interrupt(..) => "Interrupt",
             Self::DisarmInterrupt(..) => "DisarmInterrupt",
+            Self::StopOverdue(..) => "StopOverdue",
             Self::CancelAutomaticSend(..) => "CancelAutomaticSend",
             Self::CommandFinished(..) => "CommandFinished",
             Self::StopCameLate(..) => "StopCameLate",
@@ -1473,6 +1476,7 @@ impl Action {
                 | Self::RestoredPromptHistory(..)
                 | Self::ClearCopied(..)
                 | Self::DisarmInterrupt(..)
+                | Self::StopOverdue(..)
                 | Self::Files(..)
                 | Self::Tick
                 | Self::AccountPicker(_, false)

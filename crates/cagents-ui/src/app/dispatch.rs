@@ -1458,7 +1458,7 @@ impl Cagents {
                             .as_ref()
                             .is_some_and(settings::FileProblem::refuses_file)
                         {
-                            "Couldn't save your settings, because settings.toml can't be read. They are saved once it's fixed."
+                            "Couldn't save your settings, because settings.toml can't be read. If it's fixed while this window is open, they are saved then."
                         } else {
                             "Couldn't save your settings. Change the setting again to retry."
                         };
@@ -1508,24 +1508,14 @@ impl Cagents {
                         return Task::none();
                     }
                     if let Some(reason) = self.window_update_blocker() {
-                        // The update asks again for a while, and was confirmed
-                        // in what may be another window.
-                        let message = format!("An update is waiting for this window. {reason}");
-                        if !self.notices.says(NoticeKey::UpdateWaiting, &message) {
-                            self.report_notice(
-                                TransientNotice::warning(Raised::Asked, message)
-                                    .with_key(NoticeKey::UpdateWaiting),
-                            );
-                        }
+                        self.say_update_waits(&reason);
                         let _ = request.response.send(format!("error: {reason}"));
                         return Task::none();
                     }
                     // Asked before anything stops: from here on the background
                     // service goes too, which holds up a change made just now.
-                    if let Some(lost) = self.unsent_changes_lost_by(LeavingBy::Update) {
-                        let _ = request.response.send(format!(
-                            "error: {lost} To update without that, close the window it was done in."
-                        ));
+                    if let Some(refusal) = self.unsent_changes_refusing_update() {
+                        let _ = request.response.send(refusal);
                         return Task::none();
                     }
                     // The update restarts every window from what is on disk.
@@ -1539,7 +1529,13 @@ impl Cagents {
                     let save = self.capture_workspace_save();
                     let generation = self.window_exit.begin_update_prepare();
                     if !self.notices.has(NoticeKey::UpdateWaiting) {
-                        self.status = Some(TransientNotice::warning(Raised::Background, "Saving windows for update…"));
+                        self.status = Some(
+                            TransientNotice::warning(
+                                Raised::Background,
+                                "Saving windows for update…",
+                            )
+                            .with_key(NoticeKey::UpdatePreparation),
+                        );
                     }
                     Task::batch([
                         keyboard,
@@ -1567,12 +1563,13 @@ impl Cagents {
                             .try_send("error: window is already closing".into());
                         return Task::none();
                     }
+                    // A window that had already given up its part keeps saying
+                    // why.
+                    if self.window_exit.update_prepared {
+                        self.resolve_notice(NoticeKey::UpdatePreparation);
+                    }
                     self.window_exit.cancel_update_prepare();
-                    self.notices.resolve(NoticeKey::UpdateWaiting);
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Background,
-                        "Update cancelled; window is ready.",
-                    ));
+                    self.end_update_wait();
                     let _ = request.response.send("ok".into());
                     Task::none()
                 }
@@ -1615,24 +1612,37 @@ impl Cagents {
                 saved,
                 result,
             } => {
-                if let Ok(saved) = saved {
-                    self.acknowledge_settings_save(saved);
-                }
+                let unsaved = saved.is_err();
+                self.settle_settings_save(saved);
                 if !self.window_exit.matches_active_update(generation) {
                     let _ =
                         response.try_send("error: window update preparation was cancelled".into());
                     return Task::none();
                 }
                 self.window_exit.update_flush_pending = false;
+                // The review quotes the reason; the notice has the cause.
+                let result = match result {
+                    Err(error) => Err((
+                        "Its panes couldn't be saved. Its notice says why.",
+                        error,
+                    )),
+                    Ok(()) => match unsaved.then(|| self.unsaved_setting()).flatten() {
+                        Some(reason) => Err((reason, reason.to_owned())),
+                        None => Ok(()),
+                    },
+                };
                 match result {
                     Ok(()) => {
                         self.notices.resolve(NoticeKey::UpdateWaiting);
                         if response.try_send("ok".into()).is_err() {
                             self.window_exit.update_prepared = false;
-                            self.report_notice(TransientNotice::warning(
-                                Raised::Background,
-                                "The update stopped waiting for this window, so nothing was updated. You can keep working.",
-                            ));
+                            self.report_notice(
+                                TransientNotice::warning(
+                                    Raised::Background,
+                                    "The update stopped waiting for this window, so nothing was updated. You can keep working.",
+                                )
+                                .with_key(NoticeKey::UpdatePreparation),
+                            );
                             return Task::none();
                         }
                         if committing {
@@ -1640,23 +1650,20 @@ impl Cagents {
                             return self.exit_after_language_servers();
                         }
                     }
-                    Err(error) => {
+                    Err((reason, error)) => {
                         self.window_exit.update_prepared = false;
                         // One that prepares asks again; one that commits ends.
                         let waiting = "An update is waiting for this window to save its changes.";
                         if committing {
-                            self.status = Some(TransientNotice::failure(
-                                Raised::Background,
-                                "This window wasn't ready for the update, so nothing was updated.",
-                                &error,
-                            ));
+                            self.say_not_ready_for_update(&error);
                         } else if !self.notices.says(NoticeKey::UpdateWaiting, waiting) {
+                            self.resolve_notice(NoticeKey::UpdatePreparation);
                             self.status = Some(
                                 TransientNotice::failure(Raised::Background, waiting, &error)
                                     .with_key(NoticeKey::UpdateWaiting),
                             );
                         }
-                        let _ = response.try_send(format!("error: {error}").replace('\n', " "));
+                        let _ = response.try_send(format!("error: {reason}"));
                     }
                 }
                 Task::none()
@@ -1665,9 +1672,8 @@ impl Cagents {
                 if self.window_exit.should_watchdog_update(generation) {
                     if !instance::update_in_progress() {
                         self.window_exit.cancel_update_prepare();
+                        self.resolve_notice(NoticeKey::UpdatePreparation);
                         self.notices.resolve(NoticeKey::UpdateWaiting);
-                        self.status =
-                            Some(TransientNotice::warning(Raised::Background, "Update ended; window is ready."));
                     } else {
                         return cosmic::task::future(async move {
                             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -3042,12 +3048,14 @@ impl Cagents {
             },
             Message::TogglePaneInspector(_)
                 | Message::ClosePaneInspector(_)
+                | Message::LeavePaneInspector(_)
                 if self.modal_is_open() =>
             {
                 Task::none()
             }
             Message::TogglePaneInspector(card) => self.toggle_pane_inspector(card),
             Message::ClosePaneInspector(card) => self.close_pane_inspector_overlay(card),
+            Message::LeavePaneInspector(card) => self.leave_pane_inspector(card),
             Message::ContextSection(_) if self.modal_is_open() => Task::none(),
             Message::ContextSection(action) => self.handle_context_section(action),
             Message::FileSearch(card, action) => {
@@ -3761,6 +3769,7 @@ impl Cagents {
                     && self.source_control_is_active(&key)
                     && !self.waited_on_remote(&key);
                 if askable {
+                    self.index_change_questioned(&key, operation);
                     let settled =
                         handled!(self.index_mutation_settled(key.clone(), operation, None, false));
                     let ask = self.dispatch(Message::Sidebar(
@@ -3892,9 +3901,13 @@ impl Cagents {
         self.sync_popup_keyboard_nav();
         self.note_recent_pane();
         self.report_status_notice();
+        self.settle_device_switch();
         self.resolve_card_notices();
         if projection == Projection::Full && !camera_only {
             self.reconcile_startup_pane_notice();
+        }
+        if model_update || projection == Projection::Full && !camera_only {
+            self.reconcile_startup_load_notice();
         }
         self.retire_pane_follow_notice();
         self.settle_put_away();
@@ -4006,7 +4019,11 @@ impl Cagents {
         let activation = self.retry_notification_activation();
         let visibility = projection_stage!("visible_attention", self.sync_visible_attention());
         projection_stage!("notification_presence", self.sync_notification_presence());
-        let keyboard = self.settle_owed_keyboard();
+        let keyboard = Task::batch([
+            self.settle_owed_keyboard(),
+            self.settle_opened_file(),
+            self.settle_diff_keyboard(),
+        ]);
         let preview = self.settle_workspace_switcher_preview();
         self.settle_resume_preview();
         // Showing a cold chat can classify a current rejection synchronously,

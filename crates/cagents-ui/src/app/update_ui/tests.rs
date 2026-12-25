@@ -493,6 +493,26 @@ fn a_failure_told_in_the_machinerys_words_is_said_plainly() {
     assert_eq!(failure.notice.message, rolled_back);
 }
 
+/// What an update would lose is in the person's own words, so all of it is
+/// said, whatever they called things and however long it is.
+#[test]
+fn a_refusal_that_names_what_would_be_lost_is_said_in_full() {
+    use crate::app::workspace_model_sync::CLOSE_TO_UPDATE;
+    let refusal = |names: &str| {
+        format!("A window isn't ready. These changes would be lost: {names}. {CLOSE_TO_UPDATE}")
+    };
+    let long = format!("deleting the channel “{}”", "Parser ".repeat(40));
+    for raw in [
+        refusal("naming a channel “Fix daemon socket”"),
+        refusal("naming a channel “keep the checkpoint; window-2: /tmp”"),
+        refusal(&long),
+    ] {
+        let failure = notice::present_update_failure(&failed_job(&raw));
+        assert_eq!(failure.notice.message, format!("Update failed: {raw}"));
+        assert_eq!(failure.record.technical_details, raw);
+    }
+}
+
 /// An update that left an agent without its console names that agent and the
 /// way back, and counts what else wasn't found.
 #[test]
@@ -778,7 +798,7 @@ pub(in crate::app) fn awaiting_confirmation() -> UpdateJob {
         id: uuid::Uuid::new_v4().to_string(),
         version: "new".into(),
         phase: UpdatePhase::AwaitingConfirmation,
-        message: "Ready".into(),
+        message: crate::update::REVIEW_READY.into(),
         log_path: "/fixture/update.log".into(),
         confirmation: Some(crate::update::UpdateConfirmation {
             terminal_command: None,
@@ -906,6 +926,78 @@ fn closing_the_dialog_that_deferred_an_update_review_reads_the_latest_job() {
         Some(job.id.clone()),
         Ok(Some(Box::new(job))),
     ))));
+    assert!(app.update_ui.confirmation.is_some());
+}
+
+/// An update that a window refused asks its review again. A window with
+/// something open that the update would lose says so and stays usable, and
+/// shows the review once that is dealt with; any other shows it with the
+/// reason.
+#[test]
+fn a_refused_updates_review_says_why_and_leaves_the_refusing_window_usable() {
+    use crate::automation_ui;
+    const REASON: &str = "A window isn't ready to update. Save or discard open editor changes.";
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let first = awaiting_confirmation();
+    let mut renewed = awaiting_confirmation();
+    renewed.id.clone_from(&first.id);
+    renewed.message = REASON.into();
+    let poll = review_ready(&mut app, first);
+    drop(app.update(poll));
+    let review = |app: &Cagents| {
+        crate::app::chat_ui::tests::texts(
+            app.update_dialog().expect("the review is up"),
+            iced::Size::new(1200.0, 900.0),
+        )
+    };
+    assert!(!review(&app).iter().any(|text| text.contains("isn't ready")));
+
+    let polled = || {
+        Message::UpdateUi(Action::Polled(
+            Some(renewed.id.clone()),
+            Ok(Some(Box::new(renewed.clone()))),
+        ))
+    };
+    drop(app.update(polled()));
+    assert!(review(&app).iter().any(|text| text == REASON));
+
+    app.automation_ui.update(automation_ui::Action::New);
+    app.automation_ui.update(automation_ui::Action::Field(
+        automation_ui::Field::Name,
+        "Unsaved automation".into(),
+    ));
+    drop(app.update(polled()));
+    assert!(!app.modal_is_open(), "the draft stays in reach");
+    assert!(app.notice_stands(NoticeKey::UpdateWaiting));
+    let waits_for = |app: &Cagents, reason: &str| {
+        app.status
+            .iter()
+            .chain(app.notices.recent().map(|entry| &entry.notice))
+            .any(|notice| {
+                notice.key == Some(NoticeKey::UpdateWaiting) && notice.message.contains(reason)
+            })
+    };
+
+    // Another blocker takes the first one's place, and gives it back.
+    let draft = app.window_update_blocker().unwrap();
+    assert!(waits_for(&app, &draft));
+    app.settings_ui
+        .pending
+        .insert(SettingsField::TerminalFontSize, (0, "18".into()));
+    let pending = app.window_update_blocker().unwrap();
+    drop(app.update(polled()));
+    assert!(waits_for(&app, &pending) && !waits_for(&app, &draft));
+    app.settings_ui.pending.clear();
+    drop(app.update(polled()));
+    assert!(waits_for(&app, &draft) && !waits_for(&app, &pending));
+
+    assert!(app.automation_ui.discard_draft_before_close());
+    drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(
+        window::Id::RESERVED,
+        true,
+    ))));
+    assert!(!app.notice_stands(NoticeKey::UpdateWaiting));
+    drop(app.update(polled()));
     assert!(app.update_ui.confirmation.is_some());
 }
 
@@ -1178,7 +1270,7 @@ pub(in crate::app) fn awaiting(confirmation: &crate::update::UpdateConfirmation)
         id: uuid::Uuid::new_v4().to_string(),
         version: "9.8.7".into(),
         phase: UpdatePhase::AwaitingConfirmation,
-        message: "Ready".into(),
+        message: crate::update::REVIEW_READY.into(),
         log_path: "/fixture/update.log".into(),
         confirmation: Some(confirmation.clone()),
         refusal: None,

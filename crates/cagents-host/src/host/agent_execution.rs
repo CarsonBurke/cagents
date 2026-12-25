@@ -29,11 +29,13 @@ pub(super) mod candidates;
 pub(super) mod usage;
 pub(super) use account_selection::selected_account;
 mod commands;
+pub(in crate::host) mod console_operator;
+use console_operator::Operator;
 mod consoles;
 pub(super) mod continuation;
 pub(super) use commands::{command_recipient_mode, submit_command};
 mod directory;
-pub(super) use directory::{Live, live_session, live_sessions, named, tally};
+pub(super) use directory::{Live, live_session, live_sessions, named, standings_of, tally};
 pub(super) mod mailbox;
 pub(super) mod observations;
 pub(super) mod owed_modes;
@@ -4466,7 +4468,9 @@ pub(super) fn process_request(
                 .map(|()| crate::agent_execution::Reply::InboxAcknowledged)
         }
         crate::agent_execution::Operation::Console { agent, command } => {
-            console(host, &authority, agent, command)
+            // Only a connection says which process asks; without one it counts
+            // as the agent's own.
+            console(host, &authority, agent, command, None)
         }
         crate::agent_execution::Operation::Submit(request) => {
             let accepted = submit(host, &authority, request.clone())?;
@@ -5422,23 +5426,6 @@ fn withheld_from_agent(
     ))
 }
 
-/// Why a console, where an agent may be the one that types, doesn't take
-/// `choice`. The sentence goes on with the command that does.
-fn withheld_from_console(request: &chat::Request, choice: &chat::Choice) -> Option<String> {
-    if crate::automations::prompts::outlasts_chat(choice) {
-        return Some(format!(
-            "The answer {} is kept for later chats too, so it can't be given in this console. Choose one that ends with this chat, or run",
-            choice.id
-        ));
-    }
-    (request.is_marked_for_a_person() && request.declined_by(choice) != Some(true)).then(|| {
-        format!(
-            "{} other than to refuse it, and this console can't tell a person from an agent. Answer it in the agent's pane in cagents, or run",
-            chat::PERSON_ONLY
-        )
-    })
-}
-
 enum ConsoleError {
     Known(String),
     Uncertain(String),
@@ -5592,13 +5579,18 @@ fn create_console(
     Ok(())
 }
 
-fn console(
+/// Does what `peer`, a connection with the process the kernel names for it,
+/// asks of the agent `id` through its console.
+pub(super) fn console(
     host: &SharedHost,
     authority: &Authority,
     id: AgentId,
     command: crate::agent_execution::ConsoleCommand,
+    peer: Option<(
+        super::state::ClientId,
+        crate::daemon::holder_registry::Process,
+    )>,
 ) -> Result<crate::agent_execution::Reply, crate::agent_execution::AcceptanceError> {
-    use crate::agent_execution::{ConsoleCommand, ConsoleView, Reply};
     let (_, caller) = caller(host, authority)?;
     let registry = registry(host)?;
     let agent = registry
@@ -5613,6 +5605,36 @@ fn console(
     if agent.closed || caller != Some(terminal.id) {
         return Err("This session does not own the requested agent console".into());
     }
+    let reads = matches!(command, crate::agent_execution::ConsoleCommand::Read { .. });
+    let operator = Operator::of(host, authority, terminal.id, peer, reads);
+    operate_console(host, &registry, &agent, command, operator)
+}
+
+fn operate_console(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    agent: &Agent,
+    command: crate::agent_execution::ConsoleCommand,
+    operator: Operator,
+) -> Result<crate::agent_execution::Reply, crate::agent_execution::AcceptanceError> {
+    use crate::agent_execution::{ConsoleCommand, ConsoleView, Reply};
+    let id = agent.id;
+    let terminal = agent
+        .console
+        .as_ref()
+        .ok_or("The console is not attached yet")?;
+    // A person at the console takes the agent over. An agent there leaves it
+    // with whoever has it, and an automation's run ends as one either way.
+    let claim = |run: Option<RunId>| -> Result<(), String> {
+        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        if operator == Operator::Person
+            || matches!(agent.origin, Origin::Automation { .. })
+            || registry.agent_is_interactive(id)?
+        {
+            registry.claim_agent_interaction(id, run)?;
+        }
+        Ok(())
+    };
     let handle = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let record = state
@@ -5661,11 +5683,12 @@ fn console(
                     None,
                     now(),
                 )?;
-            registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .claim_agent_interaction(id, Some(accepted.run.id))?;
-            super::unfinished::wrote(host, terminal.id, Who::Person, stops);
+            claim(Some(accepted.run.id))?;
+            let who = match operator {
+                Operator::Person => Who::Person,
+                Operator::Typist(_) | Operator::Caller(_) => Who::Owner,
+            };
+            super::unfinished::wrote(host, terminal.id, who, stops);
             dispatch_accepted(host, accepted.clone())?;
             Ok(Reply::Accepted(accepted))
         }
@@ -5677,7 +5700,7 @@ fn console(
             let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
             // The person's interrupt stands, even over a turn a confirmed
             // update stops too or one waiting to carry on.
-            let forgone = forgo_continuations(host, &registry, id)?;
+            let forgone = forgo_continuations(host, registry, id)?;
             let provider = agent.spec.provider;
             // A prompt still on its way, or a run that waited to carry on,
             // ended with no turn to stop.
@@ -5697,10 +5720,7 @@ fn console(
                 Some(done) => stop_remaining_subagents(provider, &handle, done),
                 None => stop_included_subagents(provider, &handle),
             };
-            registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .claim_agent_interaction(id, None)?;
+            claim(None)?;
             // What they stopped stays stopped, so the person has the agent
             // either way.
             included?;
@@ -5718,8 +5738,6 @@ fn console(
             }
             let gate = agent_gate(host, id);
             let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
-            // An agent with full access may type into its child's console, and
-            // nothing here tells that from a person typing.
             if let Command::Answer {
                 request_id, action, ..
             } = &command
@@ -5731,16 +5749,26 @@ fn console(
                     .iter()
                     .find(|request| request.id == *request_id)
                     .ok_or(chat::PROMPT_GONE)?;
-                let refusal = withheld_from_console(request, offered(request, action)?);
-                if let Some(refusal) = refusal {
-                    use crate::process::shell_quote;
-                    return Err(format!(
-                        "{refusal} `cagents agent answer {id} {} {}` in a terminal you opened yourself.",
-                        shell_quote(request_id),
-                        shell_quote(action),
-                    )
-                    .into());
+                let choice = offered(request, action)?;
+                if let Some(withheld) = operator.withheld(id, agent.spec.provider, request, choice)
+                {
+                    if !withheld.may_decline {
+                        return Err(withheld.refusal.into());
+                    }
+                    handle.decline_answer(command).map_err(|error| {
+                        if error == chat::runtime::NOT_A_DECLINE {
+                            withheld.refusal
+                        } else {
+                            error
+                        }
+                    })?;
+                    return Ok(Reply::Console(None));
                 }
+            }
+            if matches!(command, Command::SetPermissionMode { .. })
+                && let Some(refusal) = operator.mode_withheld()
+            {
+                return Err(refusal.into());
             }
             let mode = match &command {
                 Command::SetPermissionMode { mode } => Some(mode.clone()),
@@ -5756,17 +5784,13 @@ fn console(
                 .map(|mode| continuation::choosing_mode(host, terminal.id, mode))
                 .transpose()?;
             // Refused above, it changes nothing about whose agent this is.
-            if !answers_grant(&handle, agent.spec.provider, &command) {
-                let claimed = registry
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .claim_agent_interaction(id, None);
-                if let Err(error) = claimed {
-                    if let Some(choosing) = choosing {
-                        choosing.refused(host);
-                    }
-                    return Err(error.into());
+            if !answers_grant(&handle, agent.spec.provider, &command)
+                && let Err(error) = claim(None)
+            {
+                if let Some(choosing) = choosing {
+                    choosing.refused(host);
                 }
+                return Err(error.into());
             }
             if let Err(error) = handle.try_command(command) {
                 if let (Rejection::Refused(_), Some(choosing)) = (&error, choosing) {
@@ -5787,7 +5811,9 @@ fn console(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .latest_agent_run(id)?;
+            // Only the console itself shows it to someone.
             if matches!(agent.origin, Origin::Automation { .. })
+                && !matches!(operator, Operator::Caller(_))
                 && after_run == Some((run.id, run.revision))
             {
                 let state = host.lock().unwrap_or_else(|p| p.into_inner());

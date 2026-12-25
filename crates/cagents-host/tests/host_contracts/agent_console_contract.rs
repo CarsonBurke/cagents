@@ -1771,11 +1771,11 @@ fn terminal_console_answers_requests_and_submits_durable_followups() {
     assert_eq!(closed["agent"]["closed"], true);
 }
 
-/// An agent could have typed what a console sends, so an answer that also
-/// holds for the person's later chats is refused there and the request waits.
+/// The daemon knows its own console process and that no agent typed there, so
+/// the person gives an answer that also holds for their later chats.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_console_refuses_an_answer_kept_for_later_chats() {
+fn the_person_at_a_console_gives_an_answer_kept_for_later_chats() {
     if retained_fixture::run_isolated() {
         return;
     }
@@ -1819,19 +1819,72 @@ fn a_console_refuses_an_answer_kept_for_later_chats() {
         terminal,
         &format!("/answer {request} proceed_always\n"),
     ]);
-    fixture.cli(&[
+    let completed = fixture.wait(&["agent", "wait", run, "--timeout", "10"], 0);
+    assert_eq!(completed["run"]["state"], "Succeeded", "{completed}");
+}
+
+/// The next daemon opens a new console over the provider that kept running,
+/// and knows that one too.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn the_person_answers_in_the_console_of_the_next_daemon() {
+    if retained_fixture::run_isolated() {
+        return;
+    }
+    let mut fixture = Fixture::with_claude();
+    let project = fixture.root.path().join("project");
+    let project = project.to_str().unwrap();
+    fixture.cli(&["project", "open", project]);
+    let accepted = fixture.cli(&[
+        "agent",
+        "spawn",
+        "--provider",
+        "claude",
+        "--repository",
+        project,
+        "--directory",
+        project,
+        "--surface",
         "terminal",
-        "wait",
-        terminal,
-        "--text",
-        "is kept for later chats",
-        "--timeout",
-        "10",
+        // An agent that asks can't allow this itself.
+        "--permission-mode",
+        "default",
+        "--prompt",
+        "first",
+        "--idempotency-key",
+        "console-next-daemon",
     ]);
-    let still = fixture.cli(&["agent", "requests", agent]);
-    assert_eq!(still["requests"][0]["id"], request, "{still}");
-    // The command it names instead works.
-    fixture.cli(&["agent", "answer", agent, request, "proceed_always"]);
+    let agent = accepted["agent"]["id"].as_str().unwrap();
+    let run = accepted["run"]["id"].as_str().unwrap();
+    fixture.wait(&["agent", "wait", run, "--timeout", "10"], 5);
+    let requests = fixture.cli(&["agent", "requests", agent]);
+    let request = requests["requests"][0]["id"].as_str().unwrap();
+
+    fixture.restart_daemon();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = fixture.cli(&["agent", "status", agent]);
+        // Until the new console takes lines, there may be none to write to.
+        if let Some(terminal) = status["agent"]["console"]["id"].as_str() {
+            fixture.output(&[
+                "terminal",
+                "write",
+                terminal,
+                &format!("/answer {request} allow\n"),
+            ]);
+        }
+        let waited = fixture.output(&["agent", "wait", run, "--timeout", "2"]);
+        if waited.status.success() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the new console never answered: {waited:?}"
+        );
+    }
     let completed = fixture.wait(&["agent", "wait", run, "--timeout", "10"], 0);
     assert_eq!(completed["run"]["state"], "Succeeded", "{completed}");
 }

@@ -861,13 +861,20 @@ fn saved_limits(
 /// What every hosted agent is doing, by everything the daemon knows of it. A
 /// plain shell is no agent, and has no entry.
 pub(super) fn standings(host: &SharedHost) -> Vec<(TerminalId, Standing)> {
+    standings_of(host, &hosted_sessions(host, true))
+}
+
+/// What each agent of `live` is doing, as [`standings`] says it.
+pub(in crate::host) fn standings_of(
+    host: &SharedHost,
+    live: &[Live],
+) -> Vec<(TerminalId, Standing)> {
     let now = super::now();
-    let live = hosted_sessions(host, true);
     let recorded = host
         .services()
         .unfinished()
         .map(|unfinished| unfinished.known());
-    let without_a_turn = without_a_turn(&live);
+    let without_a_turn = without_a_turn(live);
     let saved_limits = match registry(host) {
         Ok(registry) if !without_a_turn.is_empty() => {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());

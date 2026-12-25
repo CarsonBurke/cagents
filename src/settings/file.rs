@@ -389,7 +389,7 @@ pub fn reset(
         keep_trust(file_read(path, Ok(replaced)), off, &mut settings);
     }
     // A value there that can't be used would leave every project untrusted.
-    save_replacing(path, &settings, &TRUST_SETTINGS)?;
+    save_replacing(path, &settings, &TRUST_SETTINGS, &|_: &[Segment]| false)?;
     Ok(copy)
 }
 

@@ -618,11 +618,15 @@ pub(super) fn prepare_resume(
         return Ok(session);
     }
     retained_actor::release_ended_startups(host, &source, false).map_err(retryable_unavailable)?;
+    retained_actor::forget_lost_startups(host, &source);
     if hosted_retry {
         // The alias authorizes attachment or exact failed-start cleanup.
         // It never creates a successor from an unacknowledged launch.
         return Ok(source);
     }
+    // Startup may have given up on an exited helper that retired since. Its
+    // receipt is committed first, or the checks below find none.
+    retained_actor::finish_retired_cleanup(host, source.id).map_err(retryable_unavailable)?;
     // A card still attached to an actor whose provider exited under
     // this daemon resumes the same way as one a daemon stop ended:
     // the exited actor is retired as a stop first, so the checks

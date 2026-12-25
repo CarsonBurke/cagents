@@ -6,6 +6,7 @@ mod analysis;
 mod branch;
 mod clearing;
 pub(in crate::host) mod deletion;
+pub(in crate::host) mod discards;
 mod generated;
 mod landing;
 pub(in crate::host) mod restore;
@@ -145,6 +146,12 @@ impl Handle {
                         return Err(WRITTEN_MEANWHILE.into());
                     }
                     checked = Ok(found);
+                    if removal.keep != Keep::Discard {
+                        match care {
+                            Care::Accepted => discards::ensure_none_or_discard(&request.path),
+                            Care::Unattended { .. } => discards::ensure_none(&request.path),
+                        }?;
+                    }
                     confirm_content(
                         request,
                         &removal.token,

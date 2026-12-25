@@ -168,6 +168,29 @@ fn cancelled_update_unfreezes_the_existing_window() {
     assert!(app.workspace.focused().is_some());
 }
 
+/// A window let go by an update that another window refused has nothing left
+/// to say about it.
+#[test]
+fn a_window_an_update_lets_go_keeps_no_notice_of_it() {
+    let mut app = context_inspector_test_app(false);
+    for (action, stands) in [
+        (instance::UiUpdateAction::Prepare, true),
+        (instance::UiUpdateAction::Cancel, false),
+    ] {
+        let (response, _answer) = std::sync::mpsc::sync_channel(1);
+        drop(app.update(Message::UiUpdate(instance::UiUpdateRequest {
+            action,
+            response,
+        })));
+        assert_eq!(app.notice_stands(NoticeKey::UpdatePreparation), stands);
+    }
+    assert!(
+        !app.notices
+            .recent()
+            .any(|entry| entry.notice.message.contains("pdate"))
+    );
+}
+
 #[test]
 fn update_freeze_drains_diff_basis_resolution_without_accepting_new_choices() {
     let mut app = context_inspector_test_app(true);
@@ -1658,6 +1681,40 @@ fn pending_pull_request_checkout_fences_actual_window_close_and_update_dispatch(
     assert!(app.window_update_blocker().is_none());
 }
 
+/// Its question promises no such close, and the refusal is for the person to
+/// read.
+#[test]
+fn a_window_held_by_a_pull_request_stays_when_that_is_refused() {
+    let mut app = context_inspector_test_app(false);
+    let storage = tempfile::tempdir().unwrap();
+    window_close::attach_writer(&mut app, storage.path());
+    let (card, task) = app.add_pull_requests_card("/fixture".into());
+    drop(task);
+    let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&card) else {
+        panic!("review card")
+    };
+    let ticket = pane.review.fixture_existing_checkout_pending();
+    let generation = pane.review.selection_generation();
+    let window = window::Id::unique();
+    app.core.set_main_window_id(Some(window));
+    drop(app.update(Message::WindowCloseRequested(window)));
+    assert_eq!(app.dialogs.transient_work_close, Some(window));
+
+    drop(app.update(Message::PullRequestReview {
+        card,
+        action: pull_request_review::Action::ExistingCheckout(
+            pull_request_review::checkout_ui::Action::Finished {
+                generation,
+                ticket,
+                result: Err("Reconciliation refused; checkout preserved.".into()),
+            },
+        ),
+    }));
+    assert!(app.window_close_transient_blocker().is_none());
+    assert!(app.window_exit.window_close_save.is_none());
+    assert!(app.window_exit.exit.is_none());
+}
+
 #[test]
 fn automation_draft_reopen_keeps_editor_responsive_without_foreground_refresh() {
     let mut app = context_inspector_test_app(false);
@@ -1835,6 +1892,7 @@ fn committed_exit_stops_accepting_activations() {
                 session: None,
                 notice: None,
                 update: None,
+                held: None,
             })
             .is_err()
     );
@@ -2957,7 +3015,7 @@ fn a_window_view_saves_each_open_inspector_and_reads_one_from_before_them() {
     writable_settings(&mut app, directory.path());
     let card = app.workspace.focused().unwrap();
     app.open_pane_inspector_now(card);
-    let view = app.capture_settings_save().unwrap().view;
+    let view = app.capture_window_view();
     assert_eq!(view.open_inspectors, Some(vec![card]));
     assert!(
         view.context_inspector_open,
@@ -11219,6 +11277,26 @@ mod repository_clone_navigation {
         .expect("actual clone file worker and application callbacks finish");
     }
 
+    /// Runs `task` on `card`'s runtime alone, without what the application
+    /// does after each of its updates.
+    async fn settle_runtime(app: &mut Cagents, card: CardId, task: iced::Task<RepositoryAction>) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut pending = VecDeque::from([task]);
+            while let Some(task) = pending.pop_front() {
+                let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+                    continue;
+                };
+                while let Some(action) = stream.next().await {
+                    if let iced::runtime::Action::Output(action) = action {
+                        pending.push_back(repository_runtime_mut(app, card).update(action));
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the pane's reads finish");
+    }
+
     /// Binds the sidebar to the fixture worktree, as selecting it does.
     fn bind_sidebar(app: &mut Cagents, fixture: &Fixture, card: CardId) -> ActiveWorktreeKey {
         let project = runtime(app, card).descriptor.project;
@@ -11590,6 +11668,10 @@ mod repository_clone_navigation {
         let action = app.diff_review(card, &chords).action.unwrap();
         assert_eq!(action.label, "Stage file");
         assert!(action.message.is_none());
+        assert_eq!(
+            action.disabled_reason.as_deref(),
+            Some("These changes are staged now. To unstage them, open the file from Staged")
+        );
         let task = app.update(Message::ReviewFinishFile { card });
         settle(&mut app, task).await;
         assert_eq!(
@@ -11991,6 +12073,33 @@ mod repository_clone_navigation {
         assert_eq!(focused_file(&app, task), row("current.txt", unstaged));
         assert!(app.input_focus.reviewed.is_none(), "it returns once");
 
+        // Its change is discarded: with the keyboard in it that is back on
+        // the row, once Git has said so, and from anywhere else it stays
+        // where it is.
+        for held in [false, true] {
+            let task = app.update(open("current.txt"));
+            settle(&mut app, task).await;
+            if held {
+                repository_widget::test_support::hold_diff_keyboard(runtime(&app, card));
+            }
+            git(&fixture, &["checkout", "--", "current.txt"]);
+            let refresh = repository_runtime_mut(&mut app, card).refresh_after_mutation(card);
+            settle_runtime(&mut app, card, refresh).await;
+            assert!(runtime(&app, card).diff_focus_target(card).is_none());
+            let offer = app.settle_diff_keyboard();
+            assert_eq!(iced::runtime::task::into_stream(offer).is_some(), held);
+            assert!(app.input_focus.reviewed.is_some());
+            if held {
+                let finished = |card| Message::BranchUi(branch_ui::Action::DiffFinished(card));
+                drop(app.update(finished(None)));
+                assert!(app.input_focus.reviewed.is_some(), "it is elsewhere");
+                let task = app.update(finished(Some(card)));
+                assert_eq!(focused_file(&app, task), row("current.txt", unstaged));
+                assert!(app.input_focus.reviewed.is_none());
+            }
+            std::fs::write(fixture.root.join("current.txt"), "changed\n").unwrap();
+        }
+
         let task = app.update(open("current.txt"));
         settle(&mut app, task).await;
         stage("current.txt");
@@ -12012,6 +12121,23 @@ mod repository_clone_navigation {
             focused_file(&app, task),
             row("other.txt", ChangeArea::Staged)
         );
+
+        // Staged while the keyboard is in its text, the change is still on
+        // screen to read, so the keyboard stays.
+        std::fs::write(fixture.root.join("current.txt"), "again\n").unwrap();
+        read(&mut app);
+        let task = app.update(open("current.txt"));
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "current.txt", &DiffBasis::IndexToWorktree);
+        assert!(app.input_focus.reviewed.is_some());
+        repository_widget::test_support::hold_diff_keyboard(repository_runtime_mut(&mut app, card));
+        stage("current.txt");
+        read(&mut app);
+        let refresh = repository_runtime_mut(&mut app, card).refresh_after_mutation(card);
+        settle(&mut app, repository_task(refresh)).await;
+        assert_shows(&app, card, "current.txt", &DiffBasis::HeadToIndex);
+        assert!(runtime(&app, card).diff_focus_target(card).is_some());
+        assert!(app.input_focus.reviewed.is_some(), "it stays in the text");
     }
 
     /// A search of the worktree's files from a pane's inspector, a match gone
@@ -13267,16 +13393,16 @@ fn saved_title_overrides_keep_durable_and_recent_panes_without_orphans() {
     for id in [durable, recent_id, orphan] {
         app.chrome_ui.user_titles.insert(id, "Custom title".into());
     }
-    let saved = app.capture_settings_save().unwrap();
-    assert_eq!(saved.view.user_titles.len(), 2);
-    assert!(saved.view.user_titles.contains_key(&durable));
-    assert!(saved.view.user_titles.contains_key(&recent_id));
+    drop(app.save_settings_task(false));
+    let saved = app.capture_window_view();
+    assert_eq!(saved.user_titles.len(), 2);
+    assert!(saved.user_titles.contains_key(&durable));
+    assert!(saved.user_titles.contains_key(&recent_id));
     assert!(!app.chrome_ui.user_titles.contains_key(&orphan));
     app.recently_closed.clear();
+    drop(app.save_settings_task(false));
     assert!(
-        !app.capture_settings_save()
-            .unwrap()
-            .view
+        !app.capture_window_view()
             .user_titles
             .contains_key(&recent_id)
     );
@@ -15498,11 +15624,12 @@ fn a_confirmed_git_retry_resolves_its_failed_commit_notice() {
     source_control_mutated(&mut app, &key, retry, report, committed);
     assert!(!app.notices.has(notice_key));
     assert!(source_control(&app).error.is_none());
-    assert_eq!(app.notices.len(), 1);
-    assert_eq!(
-        app.notices.recent().next().unwrap().notice.message,
-        "Unrelated report"
-    );
+    let said: Vec<_> = app
+        .notices
+        .recent()
+        .map(|entry| entry.notice.message.clone())
+        .collect();
+    assert_eq!(said, ["Committed your changes", "Unrelated report"]);
 }
 
 #[test]
@@ -15540,10 +15667,155 @@ fn a_push_fetch_or_pull_that_works_clears_only_its_own_earlier_refusal() {
         let id = app.begin_mutation(&key, *kind, None).unwrap();
         source_control_mutated(&mut app, &key, id, None, false);
         assert!(!app.notices.has(notice.clone()));
+        // The panel may have nothing left to show for a push.
+        if *kind == MutationKind::Push {
+            let said = &app.notices.recent().next().unwrap().notice;
+            assert_eq!(said.message, "Pushed your branch");
+        }
         for (_, _, later) in &kinds[position + 1..] {
             assert!(app.notices.has(later.clone()), "another action's stays");
         }
     }
+}
+
+/// The row or banner that asked is gone by then, which says nothing to
+/// someone who can't see it go.
+#[test]
+fn a_stash_or_an_operation_s_step_says_what_became_of_it() {
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    app.active_workspace = Some(key.canonical_path.clone());
+    for (kind, operation, said) in [
+        (
+            MutationKind::Stash,
+            MutationOperation::Stash,
+            "Stashed your changes",
+        ),
+        (
+            MutationKind::RestoreStash,
+            MutationOperation::RestoreStash,
+            "Restored the stash",
+        ),
+        (
+            MutationKind::DropStash,
+            MutationOperation::DropStash,
+            "Deleted the stash",
+        ),
+        (
+            MutationKind::Continue,
+            MutationOperation::Continue(None),
+            "Continued past that step",
+        ),
+        (
+            MutationKind::Skip,
+            MutationOperation::Skip,
+            "Skipped that step",
+        ),
+    ] {
+        let id = app.begin_mutation(&key, kind, None).unwrap();
+        let refusal = MutationReport::worker_failed(operation, "fixture refusal");
+        source_control_mutated(&mut app, &key, id, Some(refusal), false);
+        assert_ne!(latest_notice(&app).message.as_str(), said, "it did not");
+        let id = app.begin_mutation(&key, kind, None).unwrap();
+        source_control_mutated(&mut app, &key, id, None, false);
+        assert_eq!(latest_notice(&app).message.as_str(), said);
+    }
+}
+
+/// Git keeps the commits of the steps already done, and is out of the
+/// operation by the time it is said, so the notice names that and no more.
+#[test]
+fn aborting_says_which_operation_ended() {
+    use crate::repository::{InProgressOperation, OperationKind};
+    for (kind, said) in [
+        (OperationKind::Merge, "Aborted the merge"),
+        (OperationKind::Rebase, "Aborted the rebase"),
+        (OperationKind::CherryPick, "Aborted the cherry-pick"),
+        (OperationKind::Revert, "Aborted the revert"),
+    ] {
+        let mut app = context_inspector_test_app(false);
+        let key = install_panel(&mut app);
+        app.active_workspace = Some(key.canonical_path.clone());
+        let source = app.sidebar_model.source_control.as_mut().unwrap();
+        source.operation = Some(InProgressOperation {
+            kind,
+            pending_commit: false,
+            sequence: true,
+            subject: None,
+            progress: None,
+            message: None,
+        });
+        let id = app.begin_mutation(&key, MutationKind::Abort, None).unwrap();
+        app.sidebar_model.source_control.as_mut().unwrap().operation = None;
+        source_control_mutated(&mut app, &key, id, None, false);
+        assert_eq!(latest_notice(&app).message.as_str(), said);
+    }
+}
+
+/// The keyboard goes on from the Delete of a stash that went to the next
+/// one's, where the same key pressed again only asks, however often. Someone
+/// who has moved since is asked as ever.
+#[test]
+fn a_stash_is_deleted_by_a_repeated_key_only_where_the_reader_went() {
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    app.active_workspace = Some(key.canonical_path.clone());
+    let request = Message::Sidebar(SidebarAction::RequestDropStash {
+        key,
+        stash: crate::repository::Stash {
+            oid: crate::repository::Oid::parse("1".repeat(40)).unwrap(),
+            branch: None,
+            message: "notes.md".into(),
+            unix_seconds: 0,
+        },
+    });
+    let mut opens_on = |control: widget::Id| {
+        let opened = app.update(request.clone());
+        assert_eq!(task_focuses(opened, &control), (true, false));
+        drop(app.update(Message::Sidebar(SidebarAction::CancelGitConfirmation)));
+    };
+    crate::interaction::note_keyboard_handed_on();
+    // Each Enter that cancels leaves the next one on the same Delete.
+    for _ in 0..3 {
+        opens_on(sidebar::git_confirmation_cancel_id());
+    }
+    crate::interaction::note_reader_moved_on();
+    opens_on(sidebar::git_confirmation_confirm_id());
+}
+
+/// "Amend last commit" goes as the commit box comes, so the keyboard goes to
+/// the message. The box's own checkbox stays and keeps it.
+#[test]
+fn amending_the_last_commit_by_keyboard_goes_on_to_its_message() {
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    app.active_workspace = Some(key.canonical_path.clone());
+    let message = sidebar::commit_message_focus_id_for(app.inspector_panel_scope(), &key);
+    let amend = |app: &mut Cagents, amend| {
+        app.update(Message::Sidebar(SidebarAction::AmendChanged {
+            key: key.clone(),
+            amend,
+        }))
+    };
+    assert!(task_focuses_unheld(amend(&mut app, true), &message));
+    assert!(!task_focuses_unheld(amend(&mut app, false), &message));
+    assert_eq!(task_focuses(amend(&mut app, true), &message), (false, true));
+
+    // Asked in a pane's own panel, it goes to the message there.
+    let card = CardId::new();
+    let own = sidebar::commit_message_focus_id_for(sidebar::PanelScope::Pane(card), &key);
+    assert_ne!(own, message);
+    let asked = || {
+        Message::InspectorSidebar(
+            card,
+            SidebarAction::AmendChanged {
+                key: key.clone(),
+                amend: true,
+            },
+        )
+    };
+    assert!(task_focuses_unheld(app.update(asked()), &own));
+    assert!(!task_focuses_unheld(app.update(asked()), &message));
 }
 
 /// Both write the worktree's files, and an undo changes the rows a click
@@ -15782,10 +16054,11 @@ fn successful_stage_of_another_selection_keeps_unkeyed_failure_partial_and_unkno
                 .contains_key(&key.canonical_path)
         );
         assert!(source_control(&app).error.is_none());
-        assert_eq!(app.notices.len(), 1);
+        let said: Vec<_> = app.notices.recent().collect();
+        assert_eq!(said.len(), 2);
+        assert_eq!(said[0].notice.message, "Staged the changes");
         assert_eq!(
-            app.notices.recent().next().unwrap(),
-            &original,
+            said[1], &original,
             "Stage(B) success does not resolve Stage(A)'s failure or uncertainty"
         );
     }
@@ -23841,6 +24114,20 @@ pub(in crate::app) fn task_focuses_from(
     control: &widget::Id,
     elsewhere: &widget::Id,
 ) -> (bool, bool) {
+    task_focuses_with(task, control, Some(elsewhere))
+}
+
+/// Whether `task` focuses `control` once nothing has the keyboard, as when
+/// the control that had it has gone.
+pub(in crate::app) fn task_focuses_unheld(task: Task<Message>, control: &widget::Id) -> bool {
+    task_focuses_with(task, control, None).0
+}
+
+fn task_focuses_with(
+    task: Task<Message>,
+    control: &widget::Id,
+    holder_id: Option<&widget::Id>,
+) -> (bool, bool) {
     use cosmic::iced::advanced::widget::operation::Focusable;
     use cosmic::iced::futures::StreamExt;
 
@@ -23858,7 +24145,7 @@ pub(in crate::app) fn task_focuses_from(
     }
 
     let mut asked = Control(false);
-    let mut holder = Control(true);
+    let mut holder = Control(holder_id.is_some());
     let runtime = current_thread_runtime();
     runtime.block_on(async {
         let Some(mut stream) = cosmic::iced::runtime::task::into_stream(task) else {
@@ -23874,7 +24161,9 @@ pub(in crate::app) fn task_focuses_from(
                 loop {
                     let bounds = cosmic::iced::Rectangle::default();
                     operation.focusable(Some(control), bounds, &mut asked);
-                    operation.focusable(Some(elsewhere), bounds, &mut holder);
+                    if holder_id.is_some() {
+                        operation.focusable(holder_id, bounds, &mut holder);
+                    }
                     match operation.finish() {
                         cosmic::iced::advanced::widget::operation::Outcome::Chain(next) => {
                             operation = next;

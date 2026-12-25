@@ -216,7 +216,8 @@ What the project forbids still holds where the provider has a way to be told, an
   aren't in the snapshot. Their editor stays open in its channel, but its file is
   deleted; save first to have them in the snapshot too. What a snapshot can't
   hold, such as an ignored `.env` or a nested repository, is lost; the dialog
-  names the first few and counts the rest. A linked
+  names the first few and counts the rest. It names files you discarded there
+  too, as they can't be put back afterwards. A linked
   device with an older cagents takes no snapshot, and keeps a worktree that has
   uncommitted changes or a checked-out commit on no branch. The branch stays unless
   **Delete the branch … too** is ticked. Deleting one worktree offers that when
@@ -440,6 +441,11 @@ Point at a header, or tab to its grip, to show the grip: drag the grip, or press
 **Alt+Up** or **Alt+Down** while it has focus, to move the section. The window
 remembers the order and which sections are expanded.
 
+Opened beside a pane with **Alt+I**, the inspector leaves you typing where you
+were. Press **Tab** next to go into it. A terminal keeps **Tab** for its program,
+and so does an editor that indents with it. **Escape** goes back to the pane and
+leaves the inspector open; **Alt+I** closes it and goes back too.
+
 A pane opened beside one whose inspector already shows the same worktree starts
 with its own closed.
 
@@ -517,12 +523,18 @@ the first one there is to review.
 What you are reading stays where it is while agents work. If one stages or
 commits the change, its diff goes on as **Staged** or **Committed**, on the line
 you were on, and the next file is still the one that followed it, also when you
-come back to it with **Back**. If the commit is amended or rebased, the diff goes
-on to the new one, and if it is undone, back to the staged or unstaged change. It
-says **Not on this branch** while the branch that's checked out doesn't have the
-commit, as after a switch to another one or while a rebase waits for a conflict
-to be resolved. A file opened from **Branch** goes on to the branch's new commits.
-If the change is discarded, the pane says **No changes left**.
+come back to it with **Back**. To unstage it, open the file from **Staged**. If the
+commit is amended or rebased, the diff goes on to the new one, and if it is undone,
+back to the staged or unstaged change. It says **Not on this branch** while the
+branch that's checked out doesn't have the commit, as after a switch to another one
+or while a rebase waits for a conflict to be resolved. A file opened from
+**Branch** goes on to the branch's new commits. If the change is discarded, the
+pane says **No changes left**.
+
+To stage, unstage or revert one change of a file from the keyboard, move the
+caret to it and open the diff's menu with the Menu key or **Shift+F10**. For
+some of its lines, select them and press **Space** or **Delete**. The caret then
+moves on to the next change.
 
 The Source control, Files and Search views:
 
@@ -659,6 +671,8 @@ or submit a review until GitHub answers again.
   previous change, and past a file's last or first change to the file after or
   before it. A comment you are still writing stays with its file, and **Go to it**
   beneath the files leads back.
+- In the list, the up and down arrow keys move between files. **Enter** opens one
+  and goes to its diff, and **Escape** there comes back to its row.
 - The file toolbar switches between tree and flat lists, hides viewed files,
   and jumps to the next unviewed file. Each file shows its comments and
   unresolved discussions.
@@ -678,7 +692,10 @@ the review control.
 Comment where the feedback belongs:
 
 - **A line:** click a diff line number. Shift-click another line on the same
-  side to select an inclusive range.
+  side to select an inclusive range. From the keyboard, move the caret to the
+  line, or select several with **Shift** and the arrow keys, then choose
+  **Comment on this line** or **Comment on selected lines** in the diff's menu,
+  which the Menu key or **Shift+F10** opens.
 - **A file:** use the comment button in the file toolbar. The discussion opens
   above the file's first diff row.
 - **The pull request:** open **Review** under the title and write a comment
@@ -874,7 +891,7 @@ checkout; `--device` is not supported for Linear.
 ```sh
 cagents linear issue ENG-123 --full --json
 cagents linear search "terminal crash" --limit 20 --json
-cagents linear list --team ENG --assignee me --priority 2 --json
+cagents linear list --team ENG --assignee me --priority high --json
 cagents linear team states ENG --json
 cagents linear project list --json
 ```
@@ -890,7 +907,7 @@ Link a ticket explicitly to the current Git worktree to use `--current`:
 ```sh
 cagents linear --workspace WORK link ENG-123
 cagents linear issue --current --full --json
-cagents linear set --current priority 2
+cagents linear set --current priority high
 cagents linear status set --current "In Review"
 cagents linear attach --current --url https://github.com/org/repo/pull/123 --title "PR #123"
 cagents linear comment add --current --body-file completion.md
@@ -1331,6 +1348,13 @@ If those commits can't be read, the worktree stays. `--discard` removes it
 without them and without anything unsaved in it, so commit what you want to keep
 on a branch first.
 
+A file you discarded in the app can be put back with **Undo** until you close that
+window, and its copy is kept for 7 days. Neither works once the worktree is gone,
+and no snapshot holds the file: **Undo** puts it back only there, and the copy may go
+too. So the removal stops, names such files and says where the copies are, for you to
+copy what you need. If this can't be read, it stops as well. `--discard` also removes
+the worktree without those files.
+
 ```sh
 cagents work rm fix/login --dry-run          # the plan; removes nothing
 cagents work rm fix/login --yes              # remove when nothing would be lost
@@ -1380,6 +1404,8 @@ It never discards unsaved work. A worktree stays if:
   but you would no longer have the worktree to restore it in. A stash whose
   branch no worktree has checked out, or that names none, counts too if the
   worktree was once at the commit it was made at
+- you discarded files there in the last 7 days, which can't be put back once it is
+  gone
 - it was worked in within the last 3 hours, since an agent may still be using
   it from another directory. Such an agent shows only through its last commit
   and its uncommitted files, not through what it reads
@@ -1408,8 +1434,9 @@ A worktree goes only if all of this holds:
 - no pane, agent or automation opens in it, even one that is stopped or turned
   off, and none of your programs on that computer is in it
 - `cagents work rm --landed` would remove it: there are no uncommitted changes,
-  untracked files or ignored files outside folders that tools recreate, and
-  nothing was stashed on its branch
+  untracked files or ignored files outside folders that tools recreate, nothing
+  was stashed on its branch, and no file was discarded there in the app in the last
+  7 days
 - something in each ignored folder named `build`, `coverage`, `dist` or `target`
   shows that a tool made it, such as `CACHEDIR.TAG`, compiled files, source maps
   or a coverage report, and no file directly in it is of a kind people write,
@@ -1719,8 +1746,11 @@ pages and JSON.
 An agent can't create or change an automation. It can ask you to:
 
 ```sh
-cagents automation propose --request-id UUID --definition automation.json --wait
+cagents automation propose --definition automation.json --wait
 ```
+
+`cagents automation propose --help` shows what a definition looks like. Unless
+it says otherwise, the automation works in the folder the agent asked from.
 
 The request appears in the chat that asked, above its message box, or above the
 terminal for an agent in one. The sidebar marks that chat as waiting for you. If the
@@ -2160,7 +2190,8 @@ the moment an alert is sent can lose or repeat it.
   the selected lines; in the staged comparison it unstages them. **Revert**, or
   **Delete**, takes only those changes out of the file, and Undo brings them
   back. In a split diff a row counts with both its lines. A new or deleted file
-  is staged whole.
+  is staged whole. **Stage this change** and **Revert this change** take the
+  whole change that the lines are part of.
 - **Ask about these lines** puts the selected lines, and where they
   are, in the message box of a chat: the one whose change you are looking at, else one
   known to have worked on that branch or pull request, else one you used in the same
@@ -2480,6 +2511,11 @@ turn that ends by itself sends the queue as usual.
 If Oh My Pi moves to another conversation before it has read a message, the chat
 says so and offers the message again. An empty message box takes it. If it isn't
 there, or you have a draft, press **Append provider's suggested draft**.
+
+A turn still going 10 seconds after you stopped it says so in the chat's status
+line. Some work takes that long to end. The line says when pressing **Stop**
+again, or `Esc` if you have a draft, can help. Otherwise choose **End chat** in
+the tab's menu to end the agent, which can take half a minute.
 
 ### Branches and child agents
 

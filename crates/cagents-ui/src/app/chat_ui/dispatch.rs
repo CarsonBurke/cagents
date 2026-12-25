@@ -1041,6 +1041,7 @@ impl Cagents {
                 return Task::none();
             }
             Action::UpgradeCommitted(target, ready, result) => {
+                self.chat_ui.rebinding.remove(&target);
                 match result {
                     Ok(()) => {
                         if let Some(Phase::Starting(attempt)) =
@@ -1074,6 +1075,7 @@ impl Cagents {
                 return self.expire_reopening_chats(deadline);
             }
             Action::ResumeCommitted(target, ready, result) => {
+                self.chat_ui.rebinding.remove(&target);
                 match result {
                     Ok(()) => {
                         if let Some(Phase::Starting(attempt)) =
@@ -2405,11 +2407,12 @@ impl Cagents {
                 // the queue comes back too. The provider hears of the Stop
                 // first, and starts nothing it still holds.
                 let stop = self.chat_send(target, Command::Interrupt, false);
-                if let Some(runtime) = self.chat_runtime_mut(target)
-                    && runtime.next_command != asked
-                {
-                    runtime.stopped_turn = Some(turn.wrapping_add(u64::from(before)));
-                }
+                let overdue = match self.chat_runtime_mut(target) {
+                    Some(runtime) if runtime.next_command != asked => {
+                        runtime.stop_pressed(turn.wrapping_add(u64::from(before)))
+                    }
+                    _ => Task::none(),
+                };
                 let back = self.take_back_queue(target);
                 if returned {
                     self.persist();
@@ -2423,7 +2426,7 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                return Task::batch([stop, focus, back.unwrap_or_else(Task::none)]);
+                return Task::batch([stop, overdue, focus, back.unwrap_or_else(Task::none)]);
             }
             Action::SendQueuedNow(target) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
@@ -2494,6 +2497,11 @@ impl Cagents {
                     && runtime.interrupt_armed == Some(at)
                 {
                     runtime.interrupt_armed = None;
+                }
+            }
+            Action::StopOverdue(target, pressed) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.stop_overdue(pressed);
                 }
             }
             Action::ChangesPicker(target, open) => {

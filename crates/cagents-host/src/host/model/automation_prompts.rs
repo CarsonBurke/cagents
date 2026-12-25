@@ -180,6 +180,37 @@ pub(crate) struct RequestDigest {
     /// of the same prompt.
     #[serde(default)]
     version: Option<String>,
+    /// [`asked`] of the prompt. `None` also from a version that didn't keep it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asked: Option<String>,
+}
+
+/// Of the command `request` asks to run, or the files it asks to change, which
+/// are its provider's own words and stay when another version of cagents words
+/// the prompt otherwise. `None` where cagents words that too: a tool's input,
+/// and what it can't show in full or doesn't know. Not of the patches, which
+/// are cut by how much else waits.
+fn asked(request: &chat::Request) -> Option<String> {
+    let subject = request.subject.as_deref()?;
+    let is_command = subject
+        .details
+        .iter()
+        .any(|detail| detail.label == chat::subject::FOLDER);
+    let own_words = if subject.literal.is_empty() {
+        !subject.changes.is_empty()
+    } else {
+        is_command
+    };
+    if !own_words || !subject.unshown.is_empty() {
+        return None;
+    }
+    let files: Vec<&str> = subject
+        .changes
+        .iter()
+        .map(|change| change.path.as_str())
+        .collect();
+    let asked = serde_json::to_vec(&(&subject.literal, files)).expect("text is plain data");
+    Some(crate::digest::sha256_hex(asked))
 }
 
 impl RequestDigest {
@@ -192,10 +223,20 @@ impl RequestDigest {
         {
             subject.whole = None;
         }
-        let request = serde_json::to_vec(&request).expect("a request is plain data");
+        let whole = serde_json::to_vec(&request).expect("a request is plain data");
         Self {
-            sha256: crate::digest::sha256_hex(request),
+            sha256: crate::digest::sha256_hex(whole),
             version: Some(crate::version().into()),
+            asked: asked(&request),
+        }
+    }
+
+    /// Whether `request` may be the prompt this was made of, whatever its ID
+    /// and words are now. True when nothing of either can tell.
+    pub(crate) fn may_be_of(&self, request: &chat::Request) -> bool {
+        match (&self.asked, asked(request)) {
+            (Some(kept), Some(now)) => *kept == now,
+            _ => true,
         }
     }
 
@@ -334,6 +375,22 @@ impl Registry {
                 at_ms,
             },
         )
+    }
+
+    /// Forgets that `session`'s prompt `request_id` was settled, once an
+    /// automation has answered it: nothing of it is left to the person.
+    pub(crate) fn forget_answered_prompt(
+        &self,
+        session: TerminalId,
+        request_id: &str,
+    ) -> Result<(), String> {
+        self.db
+            .execute(
+                "DELETE FROM automation_prompt_settled WHERE session = ?1 AND request_id = ?2",
+                params![session.to_string(), request_id],
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
     }
 
     /// Forgets the prompts settled `retention_ms` before `now_ms` or earlier.

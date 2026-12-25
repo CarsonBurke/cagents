@@ -23,6 +23,7 @@ use crate::{
     chat,
     commands::RunError,
     model::{AgentId, ChannelId, RunId},
+    workspace_model::TARGET_PROJECT_NOT_OPEN,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
@@ -341,7 +342,7 @@ impl Registry {
                     .map_err(|error| error.to_string())?;
                 if !exists {
                     return Err(format!(
-                        "The target project is not open. `cagents project open {}` opens it",
+                        "{TARGET_PROJECT_NOT_OPEN}. `cagents project open {}` opens it",
                         crate::process::shell_quote(
                             &crate::workspace_model::primary_checkout(&spec.target.repository)
                                 .to_string_lossy()

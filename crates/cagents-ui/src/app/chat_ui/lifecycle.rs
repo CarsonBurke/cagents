@@ -2747,8 +2747,16 @@ impl Cagents {
     /// retires the agent and removes the pane, so Fresh has no card to start
     /// in. Close is that pane's recovery.
     pub(super) fn chat_runs_as_open_agent(&self, card: CardId, source: &chat::Session) -> bool {
+        self.open_agent(card, source).is_some()
+    }
+
+    pub(super) fn open_agent(
+        &self,
+        card: CardId,
+        source: &chat::Session,
+    ) -> Option<&crate::agent_execution::Agent> {
         let managed = crate::model::AgentId::from_uuid(card.as_uuid());
-        self.workspace_model.agents.iter().any(|agent| {
+        self.workspace_model.agents.iter().find(|agent| {
             !agent.closed
                 && (agent.id == managed
                     || agent
@@ -2757,6 +2765,20 @@ impl Cagents {
                         .is_some_and(|owner| owner.id() == source.id))
         })
     }
+
+    /// The project the open agent in `card` works in, once it is closed.
+    pub(super) fn closed_agent_project(
+        &self,
+        card: CardId,
+        source: &chat::Session,
+    ) -> Option<std::path::PathBuf> {
+        let repository = &self.open_agent(card, source)?.spec.target.repository;
+        self.workspace_model
+            .closed_projects
+            .contains(repository)
+            .then(|| repository.clone())
+    }
+
     /// The conversation `source`, card `card`'s descriptor, is when its open
     /// agent holds the ID the card lacks and nothing else of the two differs:
     /// the same actor, proof and launch. The ID comes from the agent record.
@@ -2994,6 +3016,7 @@ impl Cagents {
             }
             self.chat_ui.finish(target, |_| true);
             self.chat_ui.abandoned.remove(&target);
+            self.chat_ui.rebinding.remove(&target);
             // An obsolete pane or registry cannot authorize retiring a
             // managed actor. Dropping a handle only detaches this window.
             if let Action::Ready(_, ready) | Action::ReadyAfterExitedQueue(_, _, _, ready) = action
@@ -3257,6 +3280,15 @@ impl Cagents {
     }
     pub(in crate::app) fn chat_has_parked_runtime(&self, card: CardId) -> bool {
         self.chat_ui.parked.contains_key(&card)
+    }
+    /// Whether the chat in `card`, which has finished starting or changing
+    /// views, ended up without its conversation or with an error to read.
+    pub(in crate::app) fn chat_settled_badly(&self, card: CardId) -> bool {
+        match self.cards.get(&card) {
+            Some(CardRuntime::Failed(_)) => true,
+            Some(CardRuntime::Chat(runtime)) => !runtime.connected() || runtime.error.is_some(),
+            _ => false,
+        }
     }
     /// Why the window can't go for a chat whose pane isn't live to say so.
     pub(in crate::app) fn parked_chat_restart_blocker(&self) -> Option<&'static str> {

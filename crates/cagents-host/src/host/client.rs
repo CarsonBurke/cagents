@@ -460,6 +460,9 @@ fn serve_connection_inner<R: Into<Answer>>(
                 }
                 crate::daemon::peer_requires_session_authority(&reader, peer)
             });
+            let process = peer
+                .filter(|_| requires_session_authority)
+                .and_then(|peer| crate::daemon::peer_process(&reader, peer).ok());
             // A process in one of the daemon's terminals is the person's
             // when they typed it in a shell they opened, with no agent CLI
             // between: it acts for them, as in a terminal outside cagents.
@@ -491,6 +494,7 @@ fn serve_connection_inner<R: Into<Answer>>(
                 host.client_standing().record_peer(
                     client_id,
                     pid,
+                    process,
                     requires_session_authority,
                     unconfined,
                     presenter,
