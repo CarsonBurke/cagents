@@ -2264,12 +2264,6 @@ fn muted_glyph(icon: Icon, size: u16) -> Element<'static, Message> {
     crate::ui_controls::passive_icon(icon.handle(), size)
 }
 
-/// The transcript's own background, which a row's open detail sits on, so
-/// a fold fades into it rather than into a card that is no longer there.
-fn transcript_surface(theme: &cosmic::Theme) -> iced::Color {
-    theme.current_container().base.into()
-}
-
 /// How a row's status reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tone {
@@ -3746,7 +3740,7 @@ impl Runtime {
                         brief,
                         "Show shared brief",
                         settings,
-                        transcript_surface,
+                        design::raised,
                     ));
                 }
                 let several = spawn.agents.len() > 1;
@@ -3783,7 +3777,7 @@ impl Runtime {
                         content,
                         "Show full plan",
                         settings,
-                        transcript_surface,
+                        design::raised,
                     )),
                     None => rows.push(
                         design::caption(if item.content.status() == Some(ToolStatus::Running) {
@@ -4073,7 +4067,7 @@ impl Runtime {
                 content,
                 unfold,
                 settings,
-                transcript_surface,
+                design::raised,
             ),
             (Text::File(path), _) => design::caption(format!("The contents of {path}")).into(),
             _ => design::caption("Read from standard input, which the chat doesn't show").into(),

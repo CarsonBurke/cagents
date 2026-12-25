@@ -1753,7 +1753,7 @@ mod tests {
             &[4, 1, 0],
         ];
         let keys = |cached: &CachedItem| {
-            let root = renderer(cached, target, None);
+            let root = renderer(cached, target, None, design::base);
             paths
                 .iter()
                 .map(|path| {
@@ -1791,7 +1791,7 @@ mod tests {
             card: CardId::new(),
             generation: 0,
         };
-        let mut moved = renderer(&cached, elsewhere, None);
+        let mut moved = renderer(&cached, elsewhere, None, design::base);
         moved.path.push(0);
         assert_ne!(moved.block_revision(&settings).finish(), after[0]);
         let presented_anew = CachedItem::new(
