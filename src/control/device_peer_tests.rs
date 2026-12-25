@@ -433,25 +433,29 @@ fn exercise_framed_translation() {
 
     // Once the name is saved for another computer, what this one signs for it
     // stays off the connection that still stands to the old one, which hears
-    // no more than its own challenge being asked for.
-    fs::write(
-        crate::device::configuration_path().unwrap(),
-        br#"{"devices":[{"name":"devx","host":"another-fixture.invalid"}]}"#,
-    )
-    .unwrap();
-    let signer = local_signer(&listener, nonce, peer, claim, signature);
-    let (mut client, served) = framed_device([(
-        ClientRequest::PeerChallenge,
-        response(ServerResponse::PeerChallenge { nonce }),
-    )]);
-    let error = client.authenticate(authority).unwrap_err();
-    assert!(
-        matches!(&error, ControlError::DeviceAccess(message) if message.contains("devx was changed")),
-        "{error:?}"
+    // no more than its own challenge being asked for. The other computer may
+    // answer at the old one's address: the old one never gave an ID.
+    let elsewhere = r#"{"devices":[{"name":"devx","host":"another-fixture.invalid"}]}"#.to_owned();
+    let same_address = format!(
+        r#"{{"devices":[{{"name":"devx","host":"peer-fixture.invalid","device_id":"{}"}}]}}"#,
+        uuid::Uuid::new_v4()
     );
-    drop(client);
-    served.join().unwrap();
-    signer.join().unwrap();
+    for saved in [elsewhere, same_address] {
+        fs::write(crate::device::configuration_path().unwrap(), &saved).unwrap();
+        let signer = local_signer(&listener, nonce, peer, claim.clone(), signature);
+        let (mut client, served) = framed_device([(
+            ClientRequest::PeerChallenge,
+            response(ServerResponse::PeerChallenge { nonce }),
+        )]);
+        let error = client.authenticate(authority.clone()).unwrap_err();
+        assert!(
+            matches!(&error, ControlError::DeviceAccess(message) if message.contains("devx was changed")),
+            "{saved}: {error:?}"
+        );
+        drop(client);
+        served.join().unwrap();
+        signer.join().unwrap();
+    }
 }
 
 fn exercise_progressing_snapshot() {

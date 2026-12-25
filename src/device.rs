@@ -482,7 +482,9 @@ impl ConnectionContext {
     }
 
     /// Fails where the device's name was saved for another computer, or
-    /// taken away, since this was made, or where that can't be read.
+    /// taken away, since this was made, or where that can't be read. Asked
+    /// once connected: a device that gave no ID by then is not the one an ID
+    /// has been saved for since.
     fn verify_saved(&self) -> io::Result<()> {
         let Some(binding) = &self.binding else {
             return Ok(());
@@ -492,10 +494,11 @@ impl ConnectionContext {
         let saved = read_configuration(binding.configuration())?
             .document
             .devices;
-        if saved
-            .iter()
-            .any(|saved| saved.device.name == *name && self.still_saved_as(saved, id))
-        {
+        if saved.iter().any(|saved| {
+            saved.device.name == *name
+                && (id.is_some() || saved.device_id.is_none())
+                && self.still_saved_as(saved, id)
+        }) {
             return Ok(());
         }
         Err(io::Error::other(format!(
