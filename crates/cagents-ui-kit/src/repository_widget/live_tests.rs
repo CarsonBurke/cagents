@@ -752,10 +752,20 @@ async fn edits_a_crash_left_behind_come_back_with_their_file() {
         assert!(runtime.is_dirty() && runtime.has_save_conflict(), "{case}");
         assert!(runtime.auto_save_revision().is_none(), "{case}");
         assert_eq!(left().as_deref(), Some("my text"), "{case}");
-        if on_disk == Some("newer") {
+        // Closing it says that the file is newer only where it is.
+        let newer = on_disk == Some("newer");
+        let closing = if newer {
+            ClosingSave::Overwrite
+        } else {
+            ClosingSave::Save
+        };
+        assert_eq!(runtime.closing_save(), closing, "{case}");
+        assert_eq!(runtime.newer_on_disk().is_some(), newer, "{case}");
+        if newer {
             // A plain save is no answer to which text to keep.
             let task = runtime.request_save(card, false);
             settle(&mut runtime, task).await;
+            assert_eq!(runtime.closing_save(), ClosingSave::Overwrite, "{case}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "newer", "{case}");
             assert!(runtime.is_dirty() && runtime.has_save_conflict(), "{case}");
             assert_eq!(left().as_deref(), Some("my text"), "{case}");
