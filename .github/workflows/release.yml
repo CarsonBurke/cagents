@@ -10,7 +10,8 @@ name: Release
 # Run on main (automatically by fw16's sentinel after a passing test pass, or
 # by hand), it builds and smoke-tests one commit of main for later reuse: the
 # tip, or the one named by `commit`. It also makes that commit's file lists and
-# pieces, which nothing reuses, to find a fault in them before there is a tag.
+# pieces, and joins all of it into the complete bundle that a tag of the commit
+# signs and publishes.
 # See docs/releasing.md#signing-in-github-actions.
 
 # scripts/release-actions reads which commit a run qualified from this name: a
@@ -1198,7 +1199,9 @@ jobs:
           scripts/release-metadata assemble --linux "$RUNNER_TEMP/linux-dist" --macos "$RUNNER_TEMP/macos-dist" \
             --files "$RUNNER_TEMP/files" --output "$RUNNER_TEMP/complete" --version "$version" --source-commit "$COMMIT"
       - name: Keep the complete bundle for the commit's release
+        # The files are good either way: without this a tag joins them itself.
         if: steps.complete.outcome == 'success'
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qualified-release-${{ github.run_attempt }}
@@ -1208,6 +1211,7 @@ jobs:
           retention-days: 3
       - name: Keep its metadata by itself
         if: steps.complete.outcome == 'success'
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qualified-release-metadata-${{ github.run_attempt }}

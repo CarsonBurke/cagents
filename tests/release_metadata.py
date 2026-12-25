@@ -317,6 +317,13 @@ class ReleaseMetadata(unittest.TestCase):
              "missing assets (install.sh)"),
             (listed | {"assets": listed["assets"] | {"extra": {"size": 1, "sha256": "0" * 64}}}, "unexpected assets (extra)"),
             (listed | {"assets": listed["assets"] | {"install.sh": {"size": 1, "sha256": "short"}}}, "install.sh without"),
+            (listed | {"assets": listed["assets"] | {"Cagents-arm64.dmg": {"size": 1, "sha256": "0" * 64}}},
+             "Cagents-arm64.dmg differs"),
+            (listed | {"protocol": 0}, "protocol must be"),
+            (listed | {"notes": "x" * (64 * 1024 + 1)}, "release notes exceed"),
+            (listed | {"targets": []}, "not the metadata of the files"),
+            (listed | {"repository": "somebody/else"}, "not the metadata of the files"),
+            (listed | {"extra": True}, "not the metadata of the files"),
         ):
             with self.subTest(message=message):
                 alone.write_bytes(metadata.encode(change))
@@ -325,7 +332,7 @@ class ReleaseMetadata(unittest.TestCase):
                     self.assertEqual(refused.returncode, 1)
                     self.assertIn(message, refused.stderr)
         alone.write_text(json.dumps(listed, indent=7))
-        self.assertIn("not written as release metadata is", run("check-listed", *exact, check=False).stderr)
+        self.assertIn("not the metadata of the files it lists", run("check-listed", *exact, check=False).stderr)
 
     def test_check_refuses_a_changed_added_or_removed_file(self):
         self.write()

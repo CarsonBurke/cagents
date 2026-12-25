@@ -1062,7 +1062,9 @@ bundle:
   main of exactly this commit. Of that it takes only the metadata, which lists
   every file's size and digest, and gives it the notes that the current tags
   make. Without such a bundle, or if anything about this step fails, the jobs
-  below make one in the tag's own run.
+  below make one in the tag's own run. If **publish** can't use the bundle that
+  was found, delete the qualification run's `qualified-release-N` artifact and
+  rerun all jobs of the tag's run, which then make their own.
 
   The release is cut, signed and published locally for 0.2.4, for any change
   of trusted keys or generation, and when no Actions key is configured.
@@ -1126,12 +1128,12 @@ bundle:
 - **publish** downloads that signed artifact by ID, and the complete bundle from
   the run that made it, and pins the metadata digest to the signing job's
   output. Every file must have the size and digest that were signed. It installs
-  and runs the Linux files offline first, except those of a complete bundle,
-  which its qualification installed and ran. It checks the files, trust history
-  and bridges, then creates a draft and compares what GitHub serves against the
-  verified bytes. Draft verification and promotion require that same desktop
-  inventory from 0.2.5 onward, with the file lists and pieces from 0.2.20.
-  Earlier drafts retain their original asset contract.
+  and runs the Linux files offline first, except those of a complete bundle:
+  its qualification did that, and mounted and checked its disk image. It checks
+  the files, trust history and bridges, then creates a draft and compares what
+  GitHub serves against the verified bytes. Draft verification and promotion
+  require that same desktop inventory from 0.2.5 onward, with the file lists and
+  pieces from 0.2.20. Earlier drafts retain their original asset contract.
 
 Manual Release runs qualify unsigned packages. A run on `refs/heads/main`
 can supply its Linux bundle—and, when run with `verify_macos=true`, its Apple

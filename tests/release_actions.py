@@ -532,6 +532,8 @@ class ReleaseWorkflow(unittest.TestCase):
                                ("Keep its metadata by itself", "qualified-release-metadata-")):
             self.assertIn("if: steps.complete.outcome == 'success'", step(files, name))
             self.assertIn(f"name: {artifact}${{{{ github.run_attempt }}}}\n", step(files, name))
+            # Failing to keep it leaves the commit qualified: its tag then takes the other way.
+            self.assertIn("continue-on-error: true", step(files, name))
         # Whatever goes wrong while looking for it leaves the tag to the other way.
         for name in ("Check for a complete bundle of both", "Take the metadata of the complete bundle",
                      "Refresh the release notes in the metadata", "Keep the metadata for signing"):
