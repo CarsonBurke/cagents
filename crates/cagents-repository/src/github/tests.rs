@@ -1156,7 +1156,7 @@ fn conversation_paginates_replies_and_issue_comments_independently() {
         success(br#"{"data":{"repository":{"pullRequest":{"comments":{"nodes":[{"author":{"login":"author"},"body":"Issue comment","createdAt":"now","url":"https://github.com/owner/repo/pull/7#issuecomment-1"}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#),
         success(br#"{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#),
     ]));
-    let service = GitHubService::new("gh", fake);
+    let service = GitHubService::new("gh", fake.clone());
     let conversation = service
         .conversation(
             &PullRequestKey::new(repository(), 7).unwrap(),
@@ -1169,6 +1169,8 @@ fn conversation_paginates_replies_and_issue_comments_independently() {
     assert_eq!(conversation.comments[0].body, "Issue comment");
     assert!(!conversation.truncated);
     assert!(!conversation.threads[0].truncated);
+    let older = argument_strings(&fake.commands.lock().unwrap()[3]);
+    assert!(older.contains(&"cursor=issue-cursor".to_owned()));
 }
 
 /// What is read as two accounts is neither's discussion.
@@ -1201,6 +1203,103 @@ fn a_conversation_says_whose_it_is() {
     assert_eq!(read([None; 3]).unwrap().viewer, None);
     let error = read([Some("me"), Some("me"), Some("other")]).unwrap_err();
     assert!(error.to_string().contains("account changed"), "{error}");
+}
+
+/// The latest comments are what a long conversation is read for, so those
+/// over the cap are its first.
+#[test]
+fn a_long_conversation_is_read_from_its_end() {
+    let page = |numbers: [u32; 2], cursor: Option<&str>| {
+        let nodes: Vec<_> = numbers
+            .iter()
+            .map(|number| {
+                serde_json::json!({
+                    "id": format!("IC_{number}"), "body": number.to_string(), "createdAt": "now",
+                    "author": {"__typename": if *number == 8 { "Bot" } else { "User" }, "login": "a"},
+                    "url": format!("https://github.com/owner/repo/pull/7#issuecomment-{number}"),
+                })
+            })
+            .collect();
+        section("comments", serde_json::json!(nodes), cursor)
+    };
+    let review = serde_json::json!([{
+        "id": "PRR_1", "body": "", "state": "APPROVED", "author": null,
+        "createdAt": "2026-12-01T00:00:00Z", "submittedAt": "2026-12-03T00:00:00Z",
+        "url": "https://github.com/owner/repo/pull/7#pullrequestreview-1",
+    }]);
+    let fake = Arc::new(FakeExecutor::with_outputs(vec![
+        section("reviewThreads", serde_json::json!([]), None),
+        page([7, 8], Some("c")),
+        page([5, 6], Some("b")),
+        page([3, 4], Some("a")),
+        page([1, 2], Some("0")),
+        section("reviews", review, None),
+    ]));
+    let conversation = GitHubService::new("gh", fake.clone())
+        .conversation(&pull_request_key(), &CancellationToken::new())
+        .unwrap();
+    let bodies: Vec<_> = (conversation.comments.iter())
+        .map(|comment| comment.body.as_str())
+        .collect();
+    assert_eq!(bodies, ["1", "2", "3", "4", "5", "6", "7", "8"]);
+    let is_bot = |index: usize| conversation.comments[index].author.as_ref().unwrap().is_bot;
+    assert!(!is_bot(0) && is_bot(7));
+    assert_eq!(
+        conversation.reviews[0].submitted_at.as_deref(),
+        Some("2026-12-03T00:00:00Z")
+    );
+    assert!(conversation.truncated);
+    assert!(!conversation.threads_truncated);
+    let commands = fake.commands.lock().unwrap();
+    assert!(
+        argument_strings(&commands[1])
+            .iter()
+            .any(|argument| argument.contains("{comments(last:50,before:$cursor)"))
+    );
+    assert!(argument_strings(&commands[2]).contains(&"cursor=c".to_owned()));
+}
+
+#[test]
+fn a_part_of_a_conversation_that_cannot_be_read_leaves_the_others() {
+    let empty = |name: &str| section(name, serde_json::json!([]), None);
+    let lost = || Err(started_failure(ProcessFailureKind::Cancelled, true));
+    let read = |outputs| {
+        GitHubService::new("gh", Arc::new(FakeExecutor::with_outputs(outputs)))
+            .conversation(&pull_request_key(), &CancellationToken::new())
+    };
+    let comment = serde_json::json!([{
+        "id": "IC_1", "body": "Reads well", "createdAt": "now", "author": {"login": "a"},
+        "url": "https://github.com/owner/repo/pull/7#issuecomment-1",
+    }]);
+    let conversation = read(vec![
+        empty("reviewThreads"),
+        section("comments", comment, None),
+        lost(),
+    ])
+    .unwrap();
+    assert_eq!(conversation.comments[0].body, "Reads well");
+    assert!(conversation.unread(ConversationPart::Reviews).is_some());
+    assert_eq!(conversation.unread(ConversationPart::Comments), None);
+    assert!(!conversation.threads_truncated);
+
+    // Nothing may be concluded from a discussion that isn't there.
+    let conversation = read(vec![lost(), empty("comments"), empty("reviews")]).unwrap();
+    assert!(conversation.unread(ConversationPart::Threads).is_some());
+    assert!(conversation.threads_truncated);
+
+    assert!(read(vec![lost(), lost(), lost()]).is_err());
+}
+
+fn section(
+    name: &str,
+    nodes: serde_json::Value,
+    cursor: Option<&str>,
+) -> Result<ProcessOutput, ProcessFailure> {
+    let page = serde_json::json!({
+        "nodes": nodes, "pageInfo": {"hasNextPage": cursor.is_some(), "endCursor": cursor},
+    });
+    let answer = serde_json::json!({"data": {"repository": {"pullRequest": {name: page}}}});
+    success(answer.to_string().as_bytes())
 }
 
 fn pull_request_key() -> PullRequestKey {

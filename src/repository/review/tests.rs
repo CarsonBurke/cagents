@@ -1,5 +1,8 @@
 use super::*;
-use crate::github::{ReviewDiffSide, ReviewEvent, ReviewThreadSubject};
+use crate::github::{
+    ConversationPart, PullRequestReview, RemoteValue, ReviewDiffSide, ReviewEvent,
+    ReviewThreadSubject, UnreadPart,
+};
 use std::sync::Mutex;
 
 /// The host the recorded checkout's remote is on, its own so no other
@@ -693,10 +696,18 @@ fn a_review_reads_back_as_it_was_sent() {
                 comments: vec![comment.clone()],
                 truncated: false,
             }],
-            comments: vec![comment],
-            reviews: Vec::new(),
+            comments: vec![comment.clone()],
+            reviews: vec![PullRequestReview {
+                comment,
+                state: RemoteValue("APPROVED".into()),
+                submitted_at: Some("2026-01-02T00:00:00Z".into()),
+            }],
             truncated: false,
             viewer: Some("octocat".into()),
+            unread: vec![UnreadPart {
+                part: ConversationPart::Comments,
+                reason: "lost".into(),
+            }],
         }))),
         RepositoryReply::Review(Ok(ReviewAnswer::Viewed(vec![
             ("a.rs".into(), Ok(ReviewMutationOutcome::Applied(()))),
@@ -713,7 +724,8 @@ fn a_review_reads_back_as_it_was_sent() {
     }
 }
 
-/// A device with an older version doesn't say as whom it read a discussion.
+/// A device with an older version doesn't say as whom it read a discussion, or
+/// what of it it couldn't read.
 #[test]
 fn a_discussion_of_an_older_device_is_read() {
     let mut answer = serde_json::to_value(ReviewAnswer::Conversation(
@@ -722,6 +734,7 @@ fn a_discussion_of_an_older_device_is_read() {
     .unwrap();
     let conversation = answer["Conversation"].as_object_mut().unwrap();
     assert!(conversation.remove("viewer").is_some());
+    assert!(conversation.remove("unread").is_some());
     assert_eq!(
         serde_json::from_value::<ReviewAnswer>(answer).unwrap(),
         ReviewAnswer::Conversation(PullRequestConversation::default())

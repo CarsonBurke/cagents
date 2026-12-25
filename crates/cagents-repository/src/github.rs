@@ -5,7 +5,7 @@
 //! a distinct process argument.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     ffi::OsString,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, MutexGuard, mpsc},
@@ -239,8 +239,27 @@ pub struct GitHubActor {
     pub login: String,
     #[serde(default)]
     pub name: Option<String>,
-    #[serde(rename = "is_bot", default)]
+    /// Also read from the `__typename` GraphQL gives an account.
+    #[serde(
+        rename = "is_bot",
+        alias = "__typename",
+        default,
+        deserialize_with = "names_a_bot"
+    )]
     pub is_bot: bool,
+}
+
+fn names_a_bot<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Account {
+        IsBot(bool),
+        Type(String),
+    }
+    Ok(match Account::deserialize(deserializer)? {
+        Account::IsBot(is_bot) => is_bot,
+        Account::Type(name) => name == "Bot",
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -640,6 +659,10 @@ pub struct PullRequestReview {
     #[serde(flatten)]
     pub comment: PullRequestComment,
     pub state: RemoteValue,
+    /// When it was given, which can be long after it was begun. A pending one
+    /// hasn't been.
+    #[serde(default, rename = "submittedAt")]
+    pub submitted_at: Option<String>,
 }
 
 /// Which side of a diff a review comment anchors to.
@@ -679,17 +702,54 @@ pub struct PullRequestReviewThread {
     pub truncated: bool,
 }
 
+/// The discussions on a pull request's code, and the latest of the comments
+/// and reviews on the pull request itself, each oldest first.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullRequestConversation {
     pub threads_truncated: bool,
     pub threads: Vec<PullRequestReviewThread>,
     pub comments: Vec<PullRequestComment>,
     pub reviews: Vec<PullRequestReview>,
+    /// Whether GitHub has more of any of these.
     pub truncated: bool,
     /// The account it was read as, whose pending comments are in it. A device
     /// with an older version doesn't say.
     #[serde(default)]
     pub viewer: Option<String>,
+    /// The parts that couldn't be read, which are empty here.
+    #[serde(default)]
+    pub unread: Vec<UnreadPart>,
+}
+
+impl PullRequestConversation {
+    /// Why `part` couldn't be read, if it couldn't.
+    pub fn unread(&self, part: ConversationPart) -> Option<&str> {
+        self.unread
+            .iter()
+            .find(|unread| unread.part == part)
+            .map(|unread| unread.reason.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConversationPart {
+    Threads,
+    Comments,
+    Reviews,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreadPart {
+    pub part: ConversationPart,
+    pub reason: String,
+}
+
+/// Which end of a long connection is read.
+#[derive(Debug, Clone, Copy)]
+enum Window {
+    Oldest,
+    Newest,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2409,91 +2469,179 @@ impl<E: ProcessExecutor> GitHubService<E> {
     ) -> Result<PullRequestConversation, GitHubError> {
         key.validate()?;
         // Separate connections prevent an issue-comment page from multiplying
-        // every review-thread page. Explicit caps keep large discussions bounded.
+        // every review-thread page, and one that can't be read from taking the
+        // others along.
         let mut result = PullRequestConversation::default();
-        for section in ["reviewThreads", "comments", "reviews"] {
-            let fields = match section {
-                "reviewThreads" => REVIEW_THREAD_FIELDS,
-                "reviews" => "id author{login} body createdAt url state viewerDidAuthor",
-                _ => "id author{login} body createdAt url viewerDidAuthor",
+        let mut viewers = BTreeSet::new();
+        let mut failure = None;
+        for part in [
+            ConversationPart::Threads,
+            ConversationPart::Comments,
+            ConversationPart::Reviews,
+        ] {
+            let Err(error) =
+                self.conversation_part(part, key, &mut result, &mut viewers, cancellation)
+            else {
+                continue;
             };
-            let query = format!(
-                "query($owner:String!,$name:String!,$number:Int!,$cursor:String){{viewer{{login}} repository(owner:$owner,name:$name){{pullRequest(number:$number){{{section}(first:50,after:$cursor){{nodes{{{fields}}} pageInfo{{hasNextPage endCursor}}}}}}}}}}"
-            );
-            let mut cursor: Option<String> = None;
-            for page in 0..4 {
-                let mut variables = Self::pull_request_variables(key);
-                if let Some(cursor) = &cursor {
-                    variables.push(("cursor", cursor.as_str().into()));
-                }
-                let data = self.graphql(&key.repository, &query, variables, cancellation)?;
-                if let Some(viewer) = data
-                    .pointer("/viewer/login")
-                    .and_then(serde_json::Value::as_str)
-                    && result.viewer.get_or_insert_with(|| viewer.to_owned()) != viewer
-                {
-                    return Err(GitHubError::Inspection(
-                        "The GitHub account changed while the discussion was read.".into(),
-                    ));
-                }
-                let connection = data
-                    .pointer(&format!("/repository/pullRequest/{section}"))
+            if cancellation.is_cancelled() {
+                return Err(error);
+            }
+            result.threads_truncated |= part == ConversationPart::Threads;
+            result.unread.push(UnreadPart {
+                part,
+                reason: error.reported_detail(),
+            });
+            failure = failure.or(Some(error));
+        }
+        if viewers.len() > 1 {
+            return Err(GitHubError::Inspection(
+                "The GitHub account changed while the discussion was read.".into(),
+            ));
+        }
+        result.viewer = viewers.pop_first();
+        match failure {
+            Some(error) if result.unread.len() == 3 => Err(error),
+            _ => Ok(result),
+        }
+    }
+
+    /// Reads `part` into `result`, all of it or nothing.
+    fn conversation_part(
+        &self,
+        part: ConversationPart,
+        key: &PullRequestKey,
+        result: &mut PullRequestConversation,
+        viewers: &mut BTreeSet<String>,
+        cancellation: &CancellationToken,
+    ) -> Result<(), GitHubError> {
+        let more = match part {
+            ConversationPart::Threads => {
+                let (pages, more) = self.conversation_pages::<ReviewThreadPage>(
+                    key,
+                    "reviewThreads",
+                    REVIEW_THREAD_FIELDS,
+                    Window::Oldest,
+                    viewers,
+                    cancellation,
+                )?;
+                let threads = pages
+                    .into_iter()
+                    .map(|thread| self.whole_thread(key, thread, cancellation))
+                    .collect::<Result<Vec<_>, _>>()?;
+                result.threads = threads;
+                result.threads_truncated = more;
+                more
+            }
+            ConversationPart::Comments => {
+                let (comments, more) = self.conversation_pages(
+                    key,
+                    "comments",
+                    "id author{__typename login} body createdAt url viewerDidAuthor",
+                    Window::Newest,
+                    viewers,
+                    cancellation,
+                )?;
+                result.comments = comments;
+                more
+            }
+            ConversationPart::Reviews => {
+                let (reviews, more) = self.conversation_pages(
+                    key,
+                    "reviews",
+                    "id author{__typename login} body createdAt submittedAt url state viewerDidAuthor",
+                    Window::Newest,
+                    viewers,
+                    cancellation,
+                )?;
+                result.reviews = reviews;
+                more
+            }
+        };
+        result.truncated |= more;
+        Ok(())
+    }
+
+    /// What the pull request's `connection` holds, oldest first, and whether
+    /// GitHub has more: a cap keeps a large one bounded, to its `window`. Each
+    /// account a page was read as is added to `viewers`.
+    fn conversation_pages<T: DeserializeOwned>(
+        &self,
+        key: &PullRequestKey,
+        connection: &str,
+        fields: &str,
+        window: Window,
+        viewers: &mut BTreeSet<String>,
+        cancellation: &CancellationToken,
+    ) -> Result<(Vec<T>, bool), GitHubError> {
+        const PAGES: usize = 4;
+        let (page, info) = match window {
+            Window::Oldest => ("first:50,after:$cursor", "hasNextPage endCursor"),
+            Window::Newest => (
+                "last:50,before:$cursor",
+                "hasNextPage:hasPreviousPage endCursor:startCursor",
+            ),
+        };
+        let query = format!(
+            "query($owner:String!,$name:String!,$number:Int!,$cursor:String){{viewer{{login}} repository(owner:$owner,name:$name){{pullRequest(number:$number){{{connection}({page}){{nodes{{{fields}}} pageInfo{{{info}}}}}}}}}}}"
+        );
+        let mut pages: Vec<Vec<T>> = Vec::new();
+        let mut cursor: Option<String> = None;
+        let more = loop {
+            let mut variables = Self::pull_request_variables(key);
+            if let Some(cursor) = &cursor {
+                variables.push(("cursor", cursor.as_str().into()));
+            }
+            let data = self.graphql(&key.repository, &query, variables, cancellation)?;
+            let viewer = data.pointer("/viewer/login");
+            viewers.extend(viewer.and_then(serde_json::Value::as_str).map(String::from));
+            let page: Connection<T> = decode_value(
+                data.pointer(&format!("/repository/pullRequest/{connection}"))
                     .ok_or_else(|| {
                         GitHubError::Inspection(
                             "GitHub returned no pull request conversation.".into(),
                         )
-                    })?;
-                let info = if section == "reviewThreads" {
-                    let connection: Connection<ReviewThreadPage> = decode_value(connection)?;
-                    for mut thread in connection.nodes {
-                        let mut comments = std::mem::take(&mut thread.comments.nodes);
-                        let mut truncated = thread.comments.page_info.has_next_page;
-                        if truncated {
-                            let cursor = next_cursor(&thread.comments.page_info, None)?;
-                            let data = self.graphql(
-                                &key.repository,
-                                &format!(
-                                    "query($id:ID!,$cursor:String!){{node(id:$id){{... on PullRequestReviewThread{{comments(first:50,after:$cursor){{nodes{{{REVIEW_COMMENT_FIELDS}}} pageInfo{{hasNextPage endCursor}}}}}}}}}}"
-                                ),
-                                vec![
-                                    ("id", thread.id.as_str().into()),
-                                    ("cursor", cursor.into()),
-                                ],
-                                cancellation,
-                            )?;
-                            let more: Connection<PullRequestComment> =
-                                decode_value(data.pointer("/node/comments").ok_or_else(|| {
-                                    GitHubError::Inspection(
-                                        "GitHub returned no review thread.".into(),
-                                    )
-                                })?)?;
-                            truncated = more.page_info.has_next_page;
-                            comments.extend(more.nodes);
-                        }
-                        result.threads.push(thread.into_thread(comments, truncated));
-                    }
-                    connection.page_info
-                } else if section == "reviews" {
-                    let connection: Connection<PullRequestReview> = decode_value(connection)?;
-                    result.reviews.extend(connection.nodes);
-                    connection.page_info
-                } else {
-                    let connection: Connection<PullRequestComment> = decode_value(connection)?;
-                    result.comments.extend(connection.nodes);
-                    connection.page_info
-                };
-                if !info.has_next_page {
-                    break;
-                }
-                if page == 3 {
-                    result.truncated = true;
-                    result.threads_truncated |= section == "reviewThreads";
-                    break;
-                }
-                cursor = Some(next_cursor(&info, cursor.as_deref())?);
+                    })?,
+            )?;
+            pages.push(page.nodes);
+            if !page.page_info.has_next_page || pages.len() == PAGES {
+                break page.page_info.has_next_page;
             }
+            cursor = Some(next_cursor(&page.page_info, cursor.as_deref())?);
+        };
+        if let Window::Newest = window {
+            pages.reverse();
         }
-        Ok(result)
+        Ok((pages.into_iter().flatten().collect(), more))
+    }
+
+    /// `thread` with its second page of comments, when it has one.
+    fn whole_thread(
+        &self,
+        key: &PullRequestKey,
+        mut thread: ReviewThreadPage,
+        cancellation: &CancellationToken,
+    ) -> Result<PullRequestReviewThread, GitHubError> {
+        let mut comments = std::mem::take(&mut thread.comments.nodes);
+        let mut truncated = thread.comments.page_info.has_next_page;
+        if truncated {
+            let cursor = next_cursor(&thread.comments.page_info, None)?;
+            let data = self.graphql(
+                &key.repository,
+                &format!(
+                    "query($id:ID!,$cursor:String!){{node(id:$id){{... on PullRequestReviewThread{{comments(first:50,after:$cursor){{nodes{{{REVIEW_COMMENT_FIELDS}}} pageInfo{{hasNextPage endCursor}}}}}}}}}}"
+                ),
+                vec![("id", thread.id.as_str().into()), ("cursor", cursor.into())],
+                cancellation,
+            )?;
+            let more: Connection<PullRequestComment> =
+                decode_value(data.pointer("/node/comments").ok_or_else(|| {
+                    GitHubError::Inspection("GitHub returned no review thread.".into())
+                })?)?;
+            truncated = more.page_info.has_next_page;
+            comments.extend(more.nodes);
+        }
+        Ok(thread.into_thread(comments, truncated))
     }
 
     pub fn create(
