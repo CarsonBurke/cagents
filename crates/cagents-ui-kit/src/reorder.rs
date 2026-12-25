@@ -260,6 +260,25 @@ struct Drag {
     /// The successor whose marker the next frame draws, once settled.
     marked: Option<Option<CardId>>,
 }
+impl Drag {
+    /// Where the insertion line is drawn in the strip: nowhere until the drag
+    /// has settled, nor beside the tab's own place, where a drop moves nothing.
+    fn line(&self, items: &[Item]) -> Option<f32> {
+        let successor = self.marked?;
+        if destination(&self.order, self.source, successor)
+            == self.order.iter().position(|id| *id == self.source)
+        {
+            return None;
+        }
+        match successor {
+            Some(id) => items
+                .iter()
+                .find(|item| item.id == id)
+                .map(|item| item.start),
+            None => items.last().map(|item| item.start + item.width),
+        }
+    }
+}
 struct Handle(CardId);
 struct Hit {
     point: Point,
@@ -714,7 +733,13 @@ impl<Message> Widget<Message, Theme, Renderer> for Reorder<'_, Message> {
                     drag.position = point;
                     drag.moved |= point.distance(drag.origin) >= THRESHOLD;
                 }
-                if drag.moved {
+                if dragged.is_none() {
+                    // A release out here moves nothing, so nothing is marked.
+                    if drag.marker.take().is_some() {
+                        drag.marked = None;
+                        shell.request_redraw();
+                    }
+                } else if drag.moved {
                     let now = match event {
                         Event::Window(window::Event::RedrawRequested(now)) => *now,
                         _ => Instant::now(),
@@ -860,17 +885,6 @@ impl<Message> Widget<Message, Theme, Renderer> for Reorder<'_, Message> {
             && let Some(clipped) = layout.bounds().intersection(viewport)
         {
             let bounds = layout.bounds();
-            let successor = drag.marked;
-            let x = successor
-                .flatten()
-                .and_then(|id| {
-                    items
-                        .iter()
-                        .find(|item| item.id == id)
-                        .map(|item| item.start)
-                })
-                .or_else(|| items.last().map(|item| item.start + item.width))
-                .unwrap_or(0.0);
             let accent = design::accent_color(theme);
             renderer.with_layer(clipped, |renderer| {
                 if let Some(source) = items.iter().find(|item| item.id == drag.source) {
@@ -887,19 +901,23 @@ impl<Message> Widget<Message, Theme, Renderer> for Reorder<'_, Message> {
                         accent.scale_alpha(0.15),
                     );
                 }
-                renderer.fill_quad(
-                    renderer::Quad {
-                        bounds: Rectangle {
-                            x: (bounds.x + x - 1.0)
-                                .clamp(clipped.x, (clipped.x + clipped.width - 2.0).max(clipped.x)),
-                            y: bounds.y,
-                            width: 2.0,
-                            height: bounds.height,
+                if let Some(x) = drag.line(items) {
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: Rectangle {
+                                x: (bounds.x + x - 1.0).clamp(
+                                    clipped.x,
+                                    (clipped.x + clipped.width - 2.0).max(clipped.x),
+                                ),
+                                y: bounds.y,
+                                width: 2.0,
+                                height: bounds.height,
+                            },
+                            ..Default::default()
                         },
-                        ..Default::default()
-                    },
-                    accent,
-                );
+                        accent,
+                    );
+                }
             });
         }
     }
@@ -1210,6 +1228,44 @@ mod tests {
             vec![Action::Drop(ids[0], None)],
             "an unsettled drag still drops where it is"
         );
+    }
+
+    #[test]
+    fn the_insertion_line_shows_only_where_a_drop_would_move_the_tab() {
+        fn line(tree: &Tree, items: &[Item]) -> Option<f32> {
+            if tree.tag == tree::Tag::of::<State>()
+                && let Some(drag) = tree.state.downcast_ref::<State>().drag.as_ref()
+            {
+                return drag.line(items);
+            }
+            tree.children.iter().find_map(|child| line(child, items))
+        }
+        let ids = [CardId::new(), CardId::new()];
+        let items = [0, 1].map(|index| Item {
+            id: ids[index],
+            start: index as f32 * 80.0,
+            width: 80.0,
+        });
+        let mut surface = Surface::new(&ids, false);
+        // After each move: what the frame then draws, and what one draws once
+        // the drag has rested there.
+        let rest = |surface: &mut Surface, x| {
+            assert!(surface.moved(x).is_empty());
+            let sweeping = line(&surface.tree, &items);
+            surface.event(
+                Event::Window(window::Event::RedrawRequested(
+                    Instant::now() + HIGHLIGHT_DWELL,
+                )),
+                x,
+            );
+            (sweeping, line(&surface.tree, &items))
+        };
+        assert!(surface.press(10.0).is_empty());
+        assert_eq!(rest(&mut surface, 100.0), (None, None), "its own place");
+        assert_eq!(rest(&mut surface, 150.0), (None, Some(160.0)), "the end");
+        assert_eq!(rest(&mut surface, 400.0), (None, None), "off the strip");
+        assert_eq!(rest(&mut surface, 150.0), (None, Some(160.0)), "back on it");
+        assert_eq!(surface.release(150.0), vec![Action::Drop(ids[0], None)]);
     }
 
     #[test]

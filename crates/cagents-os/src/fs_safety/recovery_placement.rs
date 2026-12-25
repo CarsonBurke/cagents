@@ -96,6 +96,44 @@ fn mount_identity(root: &Root) -> io::Result<u64> {
         unsafe { std::mem::transmute::<libc::fsid_t, [i32; 2]>(filesystem_of(root)?.f_fsid) };
     Ok((u64::from(high as u32) << 32) | u64::from(low as u32))
 }
+/// The directories above `source` that `known` names, held open.
+///
+/// A recovery directory for `source` is only ever placed in a directory above
+/// it, so no other known checkout can enclose one. What this holds is bounded
+/// by the depth of `source`, not by how many checkouts the caller knows.
+pub fn enclosing_known_roots(source: &Root, known: &[PathBuf]) -> io::Result<Arc<[Arc<Root>]>> {
+    let mut named = HashSet::new();
+    for path in known {
+        // A pane names its directory as the user reached it, which may be
+        // through their own link (`~/.gemini` into a dotfiles checkout), so
+        // this follows links to the directory it names.
+        match std::fs::metadata(path) {
+            Ok(metadata) => {
+                named.insert((metadata.dev(), metadata.ino()));
+            }
+            // A path that leads nowhere encloses nothing.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let mut enclosing = Vec::new();
+    let mut cursor = Arc::new(source.try_clone()?);
+    for _ in 0..MAX_ANCESTORS {
+        let parent = Arc::new(parent_of(&cursor)?);
+        let above = identity(&parent)?;
+        if above == identity(&cursor)? && mount_identity(&parent)? == mount_identity(&cursor)? {
+            return Ok(enclosing.into());
+        }
+        if named.contains(&above) {
+            enclosing.push(parent.clone());
+        }
+        cursor = parent;
+    }
+    Err(unsupported(
+        "Recovery placement exceeds the bounded ancestor inspection; no file was changed.",
+    ))
+}
+
 /// Pre-effect qualification of a retained outside candidate. Unlike final
 /// placement this does not claim a private namespace, create anything, or
 /// authorize payloads. Sticky bootstrap callers must run this before mkdir,
@@ -371,6 +409,34 @@ mod tests {
         let placement =
             RecoveryPlacement::acquire(outside, source.clone(), Arc::from([source])).unwrap();
         placement.validate().unwrap();
+    }
+    #[test]
+    fn any_number_of_checkouts_leaves_only_the_enclosing_ones_in_the_way() {
+        let (directory, source, outside) = roots();
+        let mut known = vec![source.path().to_owned(), directory.path().join("gone")];
+        for index in 0..300 {
+            let checkout = directory.path().join(format!("checkout-{index}"));
+            std::fs::create_dir(&checkout).unwrap();
+            known.push(checkout);
+        }
+        let enclosing = enclosing_known_roots(&source, &known).unwrap();
+        assert!(enclosing.is_empty());
+        RecoveryPlacement::acquire(outside.clone(), source.clone(), enclosing).unwrap();
+
+        // The checkout around the source is refused as a place for recovery,
+        // also where it is known only through a link.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let link = elsewhere.path().join("link");
+        std::os::unix::fs::symlink(directory.path(), &link).unwrap();
+        for around in [directory.path().to_owned(), link] {
+            known.push(around);
+            let enclosing = enclosing_known_roots(&source, &known).unwrap();
+            known.pop();
+            assert_eq!(enclosing.len(), 1);
+            assert!(
+                RecoveryPlacement::acquire(outside.clone(), source.clone(), enclosing).is_err()
+            );
+        }
     }
     #[test]
     fn local_recovery_skips_empty_git_directory_until_head_appears() {

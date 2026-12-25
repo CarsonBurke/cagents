@@ -561,7 +561,10 @@ impl Cagents {
                 if matches!(key, Named::ArrowLeft | Named::ArrowRight) {
                     if let SelectionRow::Project(project) = row {
                         let expanded = self.sidebar_state.project_expanded(project);
-                        if expanded == (key == Named::ArrowLeft) {
+                        // A search shows its matches whether folded or not.
+                        if expanded == (key == Named::ArrowLeft)
+                            && !self.sidebar_state.has_search_query()
+                        {
                             return ControlFlow::Break(self.dispatch(Message::Sidebar(SidebarAction::ToggleProject(project))));
                         }
                     } else if key == Named::ArrowLeft
@@ -1192,6 +1195,10 @@ impl Cagents {
                     Some(output) => iced::clipboard::write(output).map(cosmic::Action::App),
                     None => Task::none(),
                 }
+            }
+            SidebarAction::CopyCommand { command, .. } => {
+                chat_ui::invalidate_copy_intent();
+                iced::clipboard::write(command).map(cosmic::Action::App)
             }
             // The publish form opens in the changes list; a chat's summary
             // shows the list, and the form takes focus, so it is in view.

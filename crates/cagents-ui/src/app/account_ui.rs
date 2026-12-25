@@ -2322,7 +2322,15 @@ pub enum Action {
         provider: Provider,
         device: bool,
         recovery: Option<BlockedCodeRecovery>,
+        /// The settings its copy was made without, by name.
+        left_out: Vec<String>,
         result: Result<(uuid::Uuid, PathBuf, PathBuf, Option<std::ffi::OsString>), String>,
+    },
+    /// The settings, by name, that the account of a sign-in taken up from an
+    /// earlier run was made without.
+    LoginLeftOut {
+        key: uuid::Uuid,
+        left_out: Vec<String>,
     },
     LoginTick,
     LoginCallbackBlocked(uuid::Uuid),
@@ -4094,6 +4102,35 @@ pub(super) struct ChatAccounts<'a> {
 
 fn missing_device_cli(provider: Provider, device: &str) -> String {
     format!("{} isn’t installed on {device}", probe::cli_name(provider))
+}
+
+/// The settings, by name, that the new account at `home` was made without.
+/// Reads its files, so never on the interface thread.
+fn left_out_names(provider: Provider, system: Option<&Path>, home: &Path) -> Vec<String> {
+    account::home::left_out(provider, system, home)
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// What to do about settings that kept an account from being added. Trying
+/// again wouldn't help.
+fn settings_to_correct_first(error: &str) -> Option<String> {
+    let file = account::home::settings_to_correct(error)?;
+    Some(format!("Correct your {file}, then add the account again."))
+}
+
+/// Asks for [`left_out_names`] of a sign-in an earlier run left open.
+fn read_left_out(provider: Provider, key: uuid::Uuid, home: PathBuf) -> Task<Message> {
+    cosmic::task::future(async move {
+        let left_out = tokio::task::spawn_blocking(move || {
+            let system = Account::system(provider).resolved_home();
+            left_out_names(provider, system.as_deref(), &home)
+        })
+        .await
+        .unwrap_or_default();
+        Message::AccountUi(Action::LoginLeftOut { key, left_out })
+    })
 }
 
 fn browser_login_available() -> Result<(), String> {

@@ -721,7 +721,7 @@ impl Batch {
         let slot = OsStr::new(&slot);
         let preserved = self.seal(slot, metadata);
         if let Err(error) = preserved {
-            match fs_safety::rename_new_between(&self.directory, slot, parent, name) {
+            match fs_safety::publish_new_between(&self.directory, slot, parent, name) {
                 Ok(()) => return Err(error),
                 Err(rollback) => {
                     // Another entry may now occupy the original name. Keep
@@ -1031,8 +1031,9 @@ fn replace(
 ) -> io::Result<()> {
     let (parent, name) =
         fs_safety::open_parent_beneath(checkout, path.as_path()).map_err(io::Error::other)?;
-    fs_safety::rename_new_between(&parent, &name, batch, aside).map_err(io::Error::other)?;
-    let put_back = || fs_safety::rename_new_between(batch, aside, &parent, &name);
+    fs_safety::take_into_private(&parent, &name, batch, aside)
+        .map_err(|error| not_moved(error, batch, slot))?;
+    let put_back = || fs_safety::publish_new_between(batch, aside, &parent, &name);
     let taken = fingerprint(batch, Path::new(aside));
     if !taken.as_ref().is_ok_and(|taken| taken == left) {
         return Err(match put_back() {
@@ -1119,16 +1120,31 @@ fn move_into_place(
     let parent = fs_safety::create_directories_beneath(checkout, relative_parent, 0o777)
         .map_err(io::Error::other)?;
     let name = destination.file_name().expect("validated repository path");
-    fs_safety::rename_new_between(batch, entry, &parent, name).map_err(|error| {
+    fs_safety::publish_new_between(batch, entry, &parent, name).map_err(|error| {
         if error.is_already_exists() {
             io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "a file already exists at the original path; move or rename it, then undo again",
             )
         } else {
-            io::Error::other(error)
+            not_moved(error, batch, entry)
         }
     })
+}
+
+/// Says where `entry` of the batch is, when the filesystem has no safe way to
+/// put it back and undoing again would fail the same.
+fn not_moved(error: fs_safety::ResolveError, batch: &Root, entry: &OsStr) -> io::Error {
+    if error.lacks_exclusive_rename()
+        && fs_safety::metadata_beneath(batch, Path::new(entry)).is_ok()
+    {
+        return io::Error::other(format!(
+            "this folder's filesystem can't put the file back without the risk of replacing a \
+             newer one; it is kept in {}, copy it from there",
+            batch.path().join(entry).display()
+        ));
+    }
+    io::Error::other(error)
 }
 
 /// Dates a file now. A build since the discard has seen the path without this
@@ -1751,6 +1767,61 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("move or rename it"), "{error}");
+        assert_eq!(fs::read(undo.file()).unwrap(), b"newer");
+        assert_eq!(fs::read(undo.batch.path().join("0")).unwrap(), b"work");
+        assert!(!undo.aside().exists());
+    }
+
+    /// NFS, sshfs and older ZFS have no rename that refuses to replace.
+    #[test]
+    fn undo_without_an_exclusive_rename_restores_and_never_replaces() {
+        let undo = Interrupted::new();
+        let _fault = fs_safety::fixture_no_exclusive_rename();
+        undo.undo().unwrap();
+        assert_eq!(fs::read(undo.file()).unwrap(), b"work");
+        assert!(!undo.aside().exists());
+        let kept = undo.batch.path().join("0");
+        assert!(!kept.exists());
+
+        // An untracked file, with another at its path by now.
+        fs::write(&kept, "draft").unwrap();
+        let restore = || {
+            restore_path(
+                &undo.batch,
+                OsStr::new("0"),
+                None,
+                &undo.checkout,
+                &undo.path,
+            )
+        };
+        let error = restore().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(undo.file()).unwrap(), b"work");
+        assert_eq!(fs::read(&kept).unwrap(), b"draft");
+
+        // Cut short once the file was back but still in the batch as well.
+        fs::remove_file(undo.file()).unwrap();
+        fs::hard_link(&kept, undo.file()).unwrap();
+        restore().unwrap();
+        assert_eq!(fs::read(undo.file()).unwrap(), b"draft");
+        assert!(!kept.exists());
+    }
+
+    /// Someone can write to the file after undo has looked at it, there too.
+    #[test]
+    fn undo_without_an_exclusive_rename_returns_a_newer_file() {
+        let undo = Interrupted::new();
+        fs::write(undo.file(), "newer").unwrap();
+        let _fault = fs_safety::fixture_no_exclusive_rename();
+        replace(
+            &undo.batch,
+            OsStr::new("0"),
+            OsStr::new("replaced-0"),
+            &undo.left,
+            &undo.checkout,
+            &undo.path,
+        )
+        .unwrap_err();
         assert_eq!(fs::read(undo.file()).unwrap(), b"newer");
         assert_eq!(fs::read(undo.batch.path().join("0")).unwrap(), b"work");
         assert!(!undo.aside().exists());

@@ -97,6 +97,13 @@ pub enum HostedTerminalStartError {
         "Cagents' background service stopped while it was starting. Try again. (the daemon exited before becoming ready at {path}: {status})"
     )]
     HostExited { path: PathBuf, status: ExitStatus },
+    /// The daemon refuses a checkpoint an update left partway, whose replay
+    /// could start a second program on a conversation. Trying again meets the
+    /// same refusal.
+    #[error(
+        "An update was interrupted while it was reopening your chats, so the background service can't start. Your chats are kept. To start without reopening them, close Cagents and open it again. In a terminal, first check that no agent from before is still running, then run `cagents daemon abandon-upgrade --yes`."
+    )]
+    UpdateInterrupted,
     /// A daemon in another runtime directory serves this instance's data.
     #[error("{0}")]
     StateServedElsewhere(#[source] crate::instance::state_claim::StateInUse),
@@ -350,8 +357,45 @@ fn ensure_daemon_ready_at(
         refuse_state_served_elsewhere(socket).inspect_err(|_| {
             tracing::warn!(target: "cagents::terminal::hosted",%error, "the daemon did not start; another one serves this data");
         })?;
-        Err(error)
+        Err(name_interrupted_update(error, || {
+            // An update still at work recovers from this on its own.
+            if launch_is_updating(socket).map_err(|error| error.to_string())? {
+                return Ok(false);
+            }
+            match crate::upgrade::handoff::Store::observe_existing()? {
+                Some(store) => store.holds_interrupted_update(),
+                None => Ok(false),
+            }
+        }))
     })
+}
+
+/// A daemon that refuses an interrupted update's checkpoint ends with its
+/// reason on a standard error nobody reads. One that is only slow may still be
+/// restoring that checkpoint, so running out of time says nothing.
+fn name_interrupted_update(
+    error: HostedTerminalStartError,
+    interrupted: impl FnOnce() -> Result<bool, String>,
+) -> HostedTerminalStartError {
+    let ended = match &error {
+        HostedTerminalStartError::HostExited { .. } => true,
+        HostedTerminalStartError::HostProtocol(error) => error.is_connection_closed(),
+        _ => false,
+    };
+    if !ended {
+        return error;
+    }
+    match interrupted() {
+        Ok(true) => {
+            tracing::warn!(target: "cagents::terminal::hosted",%error, "the daemon did not start; an interrupted update's checkpoint is in the way");
+            HostedTerminalStartError::UpdateInterrupted
+        }
+        Ok(false) => error,
+        Err(unread) => {
+            tracing::warn!(target: "cagents::terminal::hosted",%unread, "could not read whether an update was interrupted");
+            error
+        }
+    }
 }
 
 fn refuse_state_served_elsewhere(socket: &Path) -> Result<(), HostedTerminalStartError> {
