@@ -1482,6 +1482,7 @@ impl<'a> Attempt<'a> {
         // An agent's run spreads over the accounts as a new agent does.
         let unattended = self.wait.run.is_some();
         let mut refreshed = None;
+        let mut closed = None;
         loop {
             let accounts = AccountSelection::current(self.host)?.unattended(unattended);
             let current = match handle {
@@ -1496,11 +1497,13 @@ impl<'a> Attempt<'a> {
                 return Ok(Go::Here);
             }
             let stays = self.wait.stays_on_account();
-            let (others, barred) = current
+            let (mut others, barred) = current
                 .as_ref()
                 .filter(|_| !stays)
                 .map(|current| accounts.others(provider, &current.id(), &reach))
                 .unwrap_or_default();
+            let closed: &Vec<_> = closed.get_or_insert_with(|| self.closed_to(source, &others));
+            others.retain(|other| !closed.contains(&other.id()));
             // One under an account cagents doesn't know has nothing to move
             // away from, and one that lost its connection nowhere to go.
             let own = others.is_empty();
@@ -1522,6 +1525,8 @@ impl<'a> Attempt<'a> {
                 .wait
                 .still_out(self.host, &accounts, again, model, effort)?;
             left.extend(apart.iter().cloned());
+            // Taken out of the others above, but still one that can be chosen.
+            left.extend(closed.iter().cloned());
             // The account to go on under, and whether only an old reading says
             // it has room, which counts for work that runs `unattended`.
             let pick = |unattended| {
@@ -1631,8 +1636,26 @@ impl<'a> Attempt<'a> {
                 } else {
                     refreshed.or(seen).unwrap_or(accounts.now())
                 },
+                closed: closed.clone(),
             }));
         }
+    }
+
+    /// Those of `others` that the conversation's saved history can't go to.
+    /// Moving it to one is refused each time, so it waits as if they weren't
+    /// there.
+    fn closed_to(&self, source: &chat::Session, others: &[Account]) -> Vec<AccountId> {
+        others
+            .iter()
+            .filter(|other| {
+                let reason = history_stays(source, other);
+                if let Some(reason) = &reason {
+                    tracing::info!(chat = %self.chat, %reason, "a limited conversation can't go on under another account");
+                }
+                reason.is_some()
+            })
+            .map(Account::id)
+            .collect()
     }
 
     /// The account the person chose, where that has room. Reads its usage once
@@ -2544,6 +2567,9 @@ fn picked(
         return Err(WORKS_AGAIN.into());
     }
     stays_for(host, chat, &handle, left)?;
+    if let Some(reason) = history_stays(&session, &other) {
+        return Err(format!("{reason}."));
+    }
     let refused = refused_before_it_began(failure.as_deref());
     let unsent = (refused || left == Cause::SignIn)
         .then(|| unsaved(&session, &handle, refused))
@@ -2597,6 +2623,14 @@ fn unsaved(session: &chat::Session, handle: &runtime::Handle, refused: bool) -> 
         messages.push(point.turn().to_owned());
     }
     known.map(|known| Unsaved { known, messages })
+}
+
+/// Why the saved history of `source` can't go on under `account`, where trying
+/// again wouldn't change that.
+fn history_stays(source: &chat::Session, account: &Account) -> Option<String> {
+    let mut replacement = source.account_successor();
+    account.bind_launch(&mut replacement.launch.recipe).ok()?;
+    crate::account::handoff::stays(source, &replacement)
 }
 
 /// Refuses the person's move of `chat` where it would end or lose work, and
