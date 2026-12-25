@@ -1040,7 +1040,9 @@ because the workflow only admits commits in main's history.
    and lands the next version's bump, as [Publishing](#publishing) describes. It
    takes the digest from GitHub.
 
-The workflow's jobs:
+The workflow's jobs, of which a tag runs only **admit**, **sign** and
+**publish** when a qualification run on main has made its commit's complete
+bundle:
 
 - **admit** proceeds only for a tag on a commit on main whose manifests declare
   the tag's version, which is newer than every published release and not
@@ -1055,6 +1057,12 @@ The workflow's jobs:
   - the tagged `release-keys.pub` lists exactly the repository variable
     `RELEASE_TRUSTED_KEYS`;
   - the exact tagged commit has a passing `cagents/fw16-tests` status.
+
+  It then looks for the complete bundle that **files** kept in a manual run on
+  main of exactly this commit. Of that it takes only the metadata, which lists
+  every file's size and digest, and gives it the notes that the current tags
+  make. Without such a bundle, or if anything about this step fails, the jobs
+  below make one in the tag's own run.
 
   The release is cut, signed and published locally for 0.2.4, for any change
   of trusted keys or generation, and when no Actions key is configured.
@@ -1103,19 +1111,27 @@ The workflow's jobs:
   checks the [file lists and pieces](#file-lists-and-pieces) of both platforms.
   A manual Release run does the same with what it built, and `publish --actions`
   pushes no tag of a commit that didn't pass there, so a fault in them shows
-  before a tag is pushed. That run keeps nothing, and makes them of the Linux
-  archive alone when it has no Apple Silicon one.
-- **sign** takes the three artifacts by ID and verifies them as one inventory
-  before signing its metadata. The `release` environment exposes `RELEASE_SIGNING_KEY`
-  to this job's signing step on `v*` tags. The step uses memory-backed storage
-  and checks the result against `RELEASE_SIGNING_PUBLIC_KEY`. The job uploads
-  the combined bundle with its signature in one artifact.
-- **publish** downloads that signed artifact by ID and pins its metadata digest
-  to the signing job's output. It checks the files, trust history and bridges,
-  then creates a draft and compares what GitHub serves against the verified
-  bytes. Draft verification and promotion require that same desktop inventory
-  from 0.2.5 onward, with the file lists and pieces from 0.2.20. Earlier drafts
-  retain their original asset contract.
+  before a tag is pushed. With both platforms' bundles, that run also joins them
+  and these files into the complete bundle a tag signs and publishes, and keeps
+  it for three days. It makes them of the Linux archive alone, and keeps
+  nothing, when it has no Apple Silicon one.
+- **sign** signs the metadata of the complete bundle, after checking that it
+  lists all of a release's files; **publish** compares the files with it.
+  Otherwise it takes the three artifacts by ID and verifies them as one
+  inventory before signing its metadata. The `release` environment exposes
+  `RELEASE_SIGNING_KEY` to this job's signing step on `v*` tags. The step uses
+  memory-backed storage and checks the result against
+  `RELEASE_SIGNING_PUBLIC_KEY`. The job uploads what it signed with its
+  signature in one artifact.
+- **publish** downloads that signed artifact by ID, and the complete bundle from
+  the run that made it, and pins the metadata digest to the signing job's
+  output. Every file must have the size and digest that were signed. It installs
+  and runs the Linux files offline first, except those of a complete bundle,
+  which its qualification installed and ran. It checks the files, trust history
+  and bridges, then creates a draft and compares what GitHub serves against the
+  verified bytes. Draft verification and promotion require that same desktop
+  inventory from 0.2.5 onward, with the file lists and pieces from 0.2.20.
+  Earlier drafts retain their original asset contract.
 
 Manual Release runs qualify unsigned packages. A run on `refs/heads/main`
 can supply its Linux bundle—and, when run with `verify_macos=true`, its Apple
