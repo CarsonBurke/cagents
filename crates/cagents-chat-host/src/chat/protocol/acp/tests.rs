@@ -3693,6 +3693,43 @@ fn a_refused_courier_steer_is_refused_and_leaves_the_queue_alone() {
     assert!(acp.turn.as_ref().unwrap().queue_blocked_at.is_none());
 }
 
+/// The end of the reply under way can arrive once a courier's steer is the
+/// only prompt open. If the account then stops the agent, it never read the
+/// steer: the turn fails, and the courier sends its message again later.
+#[test]
+fn a_courier_steer_unread_at_an_auth_error_is_refused_and_fails_the_turn() {
+    use crate::chat::runtime::Rejection;
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    let first = prompt(&mut acp, "Run the tests.");
+    let says = |acp: &mut Acp, text: &str| {
+        acp.receive(update(
+            &session,
+            json!({"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": text}}),
+        ))
+        .unwrap()
+    };
+    says(&mut acp, "Running");
+    let steered = courier_steer(&mut acp, "From the lead.");
+    acp.receive(reply(&first, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert!(user_texts(&says(&mut acp, " them.")).is_empty());
+    let failed = acp
+        .receive(refusal(
+            only_write(&steered),
+            rpc::AUTH_REQUIRED,
+            "Authentication required",
+        ))
+        .unwrap();
+    assert_eq!(finished(&failed), Some(Kind::Failed));
+    assert!(user_texts(&failed).is_empty());
+    assert!(matches!(
+        acp.take_courier_steer(),
+        Some(Err(Rejection::Refused(_)))
+    ));
+}
+
 /// An agent stopped with two prompts open may answer only one of them.
 #[test]
 fn a_stopped_steered_turn_ends_with_its_first_cancelled_reply() {
