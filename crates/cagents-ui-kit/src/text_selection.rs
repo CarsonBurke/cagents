@@ -29,6 +29,8 @@ use iced_accessibility::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+pub mod boundary;
+pub mod copied;
 pub mod document;
 pub mod links;
 
@@ -774,8 +776,8 @@ fn text<Content>(
 /// blocks; a double press selects a word and a triple press a line, and
 /// dragging on extends by those. Shift with a press extends the selection.
 /// Once a press has landed inside, Ctrl+A selects all of it and Ctrl+C
-/// copies the selection, a line between blocks. A press elsewhere clears
-/// it. Links still open on a click, or by key from Tab.
+/// copies the selection as Markdown reads, lists and tables included; see
+/// [`copied`]. A press elsewhere clears it. Links still open on a click, or by key from Tab.
 pub fn scope<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     Element::new(Scope {
         content: content.into(),
@@ -1013,7 +1015,7 @@ impl<'a, Message: 'a> Scope<'a, Message> {
         apply.changed
     }
 
-    /// The selected text, a line between blocks.
+    /// The selected text, as [`copied`] has it.
     fn copy(
         &mut self,
         tree: &mut Tree,
@@ -1021,28 +1023,11 @@ impl<'a, Message: 'a> Scope<'a, Message> {
         renderer: &Renderer,
         range: (Endpoint, Endpoint),
     ) -> String {
-        let mut parts = Vec::new();
-        let mut copy = Visit {
-            block: 0,
-            visit: |block: usize, text: &mut Selectable| {
-                if (range.0.block..=range.1.block).contains(&block) {
-                    let bytes = bytes(range, block, text.plain.len());
-                    // A selection that starts at the very end of a block
-                    // copies none of it, rather than a leading blank line.
-                    if let Some(part) = text.plain.get(bytes)
-                        && !(part.is_empty() && block == range.0.block)
-                    {
-                        parts.push(part.to_owned());
-                    }
-                }
-                false
-            },
-            changed: false,
-        };
+        let mut copied = copied::Copied::new(range);
         self.content
             .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, &mut copy);
-        parts.join("\n")
+            .operate(&mut tree.children[0], layout, renderer, &mut copied);
+        copied.into_text()
     }
 }
 

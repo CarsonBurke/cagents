@@ -48,12 +48,8 @@ use crate::core::border;
 use crate::core::font::{self, Font};
 use crate::core::padding;
 use crate::core::theme;
-use crate::core::{
-    self, Color, Element, Length, Padding, Pixels, Theme, color,
-};
-use crate::{
-    checkbox, column, container, rich_text, row, rule, scrollable, span, text,
-};
+use crate::core::{self, Color, Element, Length, Padding, Pixels, Theme, color};
+use crate::{checkbox, column, container, rich_text, row, rule, scrollable, span, text};
 
 use std::borrow::BorrowMut;
 use std::cell::{Cell, RefCell};
@@ -67,16 +63,14 @@ pub use core::text::Highlight;
 pub use pulldown_cmark::HeadingLevel;
 
 /// The extensions every parser here reads, front matter aside.
-pub const OPTIONS: pulldown_cmark::Options =
-    pulldown_cmark::Options::ENABLE_TABLES
-        .union(pulldown_cmark::Options::ENABLE_STRIKETHROUGH)
-        .union(pulldown_cmark::Options::ENABLE_TASKLISTS);
+pub const OPTIONS: pulldown_cmark::Options = pulldown_cmark::Options::ENABLE_TABLES
+    .union(pulldown_cmark::Options::ENABLE_STRIKETHROUGH)
+    .union(pulldown_cmark::Options::ENABLE_TASKLISTS);
 
 /// The extensions that read front matter, for a whole file.
 pub const FRONT_MATTER: pulldown_cmark::Options =
-    pulldown_cmark::Options::ENABLE_YAML_STYLE_METADATA_BLOCKS.union(
-        pulldown_cmark::Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS,
-    );
+    pulldown_cmark::Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+        .union(pulldown_cmark::Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS);
 
 /// A [`String`] representing a [URI] in a Markdown document
 ///
@@ -133,9 +127,7 @@ impl Content {
         let _ = self.items.pop();
 
         // Re-parse last item and new text
-        for (item, source, broken_links) in
-            parse_with(&mut self.state, input, true, true)
-        {
+        for (item, source, broken_links) in parse_with(&mut self.state, input, true, true) {
             if !broken_links.is_empty() {
                 let _ = self.incomplete.insert(
                     self.items.len(),
@@ -494,15 +486,13 @@ impl Bullet {
 /// }
 /// ```
 pub fn parse(markdown: &str) -> impl Iterator<Item = Item> + '_ {
-    parse_with(State::default(), markdown, true, true)
-        .map(|(item, _source, _broken_links)| item)
+    parse_with(State::default(), markdown, true, true).map(|(item, _source, _broken_links)| item)
 }
 
 /// Parses Markdown for a custom viewer that renders code blocks from their raw
 /// code. The styled `lines` in each [`Item::CodeBlock`] are left empty.
 pub fn parse_with_raw_code(markdown: &str) -> impl Iterator<Item = Item> + '_ {
-    parse_with(State::default(), markdown, false, false)
-        .map(|(item, _source, _broken_links)| item)
+    parse_with(State::default(), markdown, false, false).map(|(item, _source, _broken_links)| item)
 }
 
 /// Like [`parse_with_raw_code`], returning each top-level [`Item`] paired with
@@ -513,13 +503,11 @@ pub fn parse_with_raw_code_and_ranges(
 ) -> impl Iterator<Item = (Item, Range<usize>)> + '_ {
     let base = markdown.as_ptr() as usize;
     let total = markdown.len();
-    parse_with(State::default(), markdown, false, true).map(
-        move |(item, source, _broken_links)| {
-            let start = (source.as_ptr() as usize).saturating_sub(base);
-            let end = start.saturating_add(source.len()).min(total);
-            (item, start..end)
-        },
-    )
+    parse_with(State::default(), markdown, false, true).map(move |(item, source, _broken_links)| {
+        let start = (source.as_ptr() as usize).saturating_sub(base);
+        let end = start.saturating_add(source.len()).min(total);
+        (item, start..end)
+    })
 }
 
 #[derive(Debug, Default)]
@@ -545,12 +533,10 @@ impl Highlighter {
     pub fn new(language: &str) -> Self {
         Self {
             lines: Vec::new(),
-            parser: iced_highlighter::Stream::new(
-                &iced_highlighter::Settings {
-                    theme: iced_highlighter::Theme::Base16Ocean,
-                    token: language.to_owned(),
-                },
-            ),
+            parser: iced_highlighter::Stream::new(&iced_highlighter::Settings {
+                theme: iced_highlighter::Theme::Base16Ocean,
+                token: language.to_owned(),
+            }),
             language: language.to_owned(),
             current: 0,
         }
@@ -570,10 +556,7 @@ impl Highlighter {
                     self.lines.truncate(self.current);
 
                     for line in &self.lines {
-                        log::debug!(
-                            "Refeeding {n} lines",
-                            n = self.lines.len()
-                        );
+                        log::debug!("Refeeding {n} lines", n = self.lines.len());
 
                         let _ = self.parser.highlight_line(&line.0);
                     }
@@ -666,9 +649,7 @@ fn parse_with<'a>(
             let broken_links = broken_links.clone();
 
             Some(move |broken_link: pulldown_cmark::BrokenLink<'_>| {
-                if let Some(reference) =
-                    references.get(broken_link.reference.as_ref())
-                {
+                if let Some(reference) = references.get(broken_link.reference.as_ref()) {
                     Some((
                         pulldown_cmark::CowStr::from(reference.to_owned()),
                         broken_link.reference.into_static(),
@@ -686,14 +667,10 @@ fn parse_with<'a>(
     let references = &mut state.borrow_mut().references;
 
     for reference in parser.reference_definitions().iter() {
-        let _ = references
-            .insert(reference.0.to_owned(), reference.1.dest.to_string());
+        let _ = references.insert(reference.0.to_owned(), reference.1.dest.to_string());
     }
 
-    let produce = move |state: &mut State,
-                        stack: &mut Vec<Scope>,
-                        item,
-                        source: Range<usize>| {
+    let produce = move |state: &mut State, stack: &mut Vec<Scope>, item, source: Range<usize>| {
         if let Some(scope) = stack.last_mut() {
             match scope {
                 Scope::List(list) => {
@@ -789,9 +766,9 @@ fn parse_with<'a>(
 
                 prev
             }
-            pulldown_cmark::Tag::CodeBlock(
-                pulldown_cmark::CodeBlockKind::Fenced(language),
-            ) if !metadata => {
+            pulldown_cmark::Tag::CodeBlock(pulldown_cmark::CodeBlockKind::Fenced(language))
+                if !metadata =>
+            {
                 #[cfg(feature = "highlighter")]
                 if prepare_code_lines {
                     highlighter = Some({
@@ -799,16 +776,9 @@ fn parse_with<'a>(
                             .borrow_mut()
                             .highlighter
                             .take()
-                            .filter(|highlighter| {
-                                highlighter.language == language.as_ref()
-                            })
+                            .filter(|highlighter| highlighter.language == language.as_ref())
                             .unwrap_or_else(|| {
-                                Highlighter::new(
-                                    language
-                                        .split(',')
-                                        .next()
-                                        .unwrap_or_default(),
-                                )
+                                Highlighter::new(language.split(',').next().unwrap_or_default())
                             });
 
                         highlighter.prepare();
@@ -818,8 +788,7 @@ fn parse_with<'a>(
                 }
 
                 code_block = true;
-                code_language =
-                    (!language.is_empty()).then(|| language.into_string());
+                code_language = (!language.is_empty()).then(|| language.into_string());
 
                 if spans.is_empty() {
                     None
@@ -931,12 +900,7 @@ fn parse_with<'a>(
                     return None;
                 };
 
-                produce(
-                    state.borrow_mut(),
-                    &mut stack,
-                    Item::Quote(quote),
-                    source,
-                )
+                produce(state.borrow_mut(), &mut stack, Item::Quote(quote), source)
             }
             pulldown_cmark::TagEnd::Image if !metadata => {
                 let (url, title) = image.take()?;
@@ -945,12 +909,7 @@ fn parse_with<'a>(
                 let state = state.borrow_mut();
                 let _ = state.images.insert(url.clone());
 
-                produce(
-                    state,
-                    &mut stack,
-                    Item::Image { url, title, alt },
-                    source,
-                )
+                produce(state, &mut stack, Item::Image { url, title, alt }, source)
             }
             pulldown_cmark::TagEnd::CodeBlock if !metadata => {
                 code_block = false;
@@ -1039,9 +998,7 @@ fn parse_with<'a>(
                 #[cfg(feature = "highlighter")]
                 if let Some(highlighter) = &mut highlighter {
                     for line in text.lines() {
-                        code_lines.push(Text::new(
-                            highlighter.highlight_line(line).to_vec(),
-                        ));
+                        code_lines.push(Text::new(highlighter.highlight_line(line).to_vec()));
                     }
                 }
 
@@ -1108,9 +1065,7 @@ fn parse_with<'a>(
             });
             None
         }
-        pulldown_cmark::Event::InlineHtml(h)
-            if !metadata && h.eq_ignore_ascii_case("<br>") =>
-        {
+        pulldown_cmark::Event::InlineHtml(h) if !metadata && h.eq_ignore_ascii_case("<br>") => {
             spans.push(Span::Standard {
                 text: String::from("\n"),
                 strikethrough,
@@ -1121,9 +1076,7 @@ fn parse_with<'a>(
             });
             None
         }
-        pulldown_cmark::Event::Rule => {
-            produce(state.borrow_mut(), &mut stack, Item::Rule, source)
-        }
+        pulldown_cmark::Event::Rule => produce(state.borrow_mut(), &mut stack, Item::Rule, source),
         pulldown_cmark::Event::TaskListMarker(done) => {
             if let Some(Scope::List(list)) = stack.last_mut()
                 && let Some(item) = list.bullets.last_mut()
@@ -1177,10 +1130,7 @@ impl Settings {
     /// Heading levels will be adjusted automatically. Specifically,
     /// the first level will be twice the base size, and then every level
     /// after that will be 25% smaller.
-    pub fn with_text_size(
-        text_size: impl Into<Pixels>,
-        style: impl Into<Style>,
-    ) -> Self {
+    pub fn with_text_size(text_size: impl Into<Pixels>, style: impl Into<Style>) -> Self {
         let text_size = text_size.into();
 
         Self {
@@ -1257,10 +1207,7 @@ impl Style {
     }
 
     /// Styles `span` as inline code.
-    pub fn inline_code<'a, Link>(
-        &self,
-        span: text::Span<'a, Link>,
-    ) -> text::Span<'a, Link> {
+    pub fn inline_code<'a, Link>(&self, span: text::Span<'a, Link>) -> text::Span<'a, Link> {
         let span = span
             .font(self.inline_code_font)
             .color_maybe(self.inline_code_color)
@@ -1385,12 +1332,8 @@ where
     Renderer: core::text::Renderer<Font = Font> + 'a,
 {
     match item {
-        Item::Image { url, title, alt } => {
-            viewer.image(settings, url, title, alt)
-        }
-        Item::Heading(level, text) => {
-            viewer.heading(settings, level, text, index)
-        }
+        Item::Image { url, title, alt } => viewer.image(settings, url, title, alt),
+        Item::Heading(level, text) => viewer.heading(settings, level, text, index),
         Item::Paragraph(text) => viewer.paragraph(settings, text),
         Item::CodeBlock {
             language,
@@ -1494,13 +1437,16 @@ where
                     task_mark(viewer, settings, *done)
                 }
             },
-            view_with(
-                bullet.items(),
-                Settings {
-                    spacing: settings.spacing * 0.6,
-                    ..settings
-                },
-                viewer,
+            viewer.part(
+                Part::list_item("-".to_owned(), bullet),
+                view_with(
+                    bullet.items(),
+                    Settings {
+                        spacing: settings.spacing * 0.6,
+                        ..settings
+                    },
+                    viewer,
+                ),
             )
         ]
         .spacing(settings.spacing)
@@ -1553,17 +1499,18 @@ where
         ]
         .push_maybe(match bullet {
             Bullet::Point { .. } => None,
-            Bullet::Task { done, .. } => {
-                Some(task_mark(viewer, settings, *done))
-            }
+            Bullet::Task { done, .. } => Some(task_mark(viewer, settings, *done)),
         })
-        .push(view_with(
-            bullet.items(),
-            Settings {
-                spacing: settings.spacing * 0.6,
-                ..settings
-            },
-            viewer,
+        .push(viewer.part(
+            Part::list_item(format!("{}.", i as u64 + start), bullet),
+            view_with(
+                bullet.items(),
+                Settings {
+                    spacing: settings.spacing * 0.6,
+                    ..settings
+                },
+                viewer,
+            ),
         ))
         .spacing(settings.spacing)
         .into()
@@ -1633,8 +1580,7 @@ where
 }
 
 /// Displays a rule using the default look.
-pub fn rule<'a, Message, Theme, Renderer>()
--> Element<'a, Message, Theme, Renderer>
+pub fn rule<'a, Message, Theme, Renderer>() -> Element<'a, Message, Theme, Renderer>
 where
     Message: 'a,
     Theme: Catalog + 'a,
@@ -1660,40 +1606,52 @@ where
     let table = table(
         columns.iter().enumerate().map(move |(i, column)| {
             table::column(
-                items(viewer, settings, &column.header),
-                move |row: &Row| {
-                    if let Some(cells) = row.cells.get(i) {
+                viewer.part(
+                    Part::Cell { row: 0, column: i },
+                    items(viewer, settings, &column.header),
+                ),
+                move |(row, Row { cells }): (usize, &'a Row)| {
+                    let content = if let Some(cells) = cells.get(i) {
                         items(viewer, settings, cells)
                     } else {
                         text("").into()
-                    }
+                    };
+
+                    viewer.part(
+                        Part::Cell {
+                            row: row + 1,
+                            column: i,
+                        },
+                        content,
+                    )
                 },
             )
             .align_x(match column.alignment {
-                pulldown_cmark::Alignment::None
-                | pulldown_cmark::Alignment::Left => {
+                pulldown_cmark::Alignment::None | pulldown_cmark::Alignment::Left => {
                     alignment::Horizontal::Left
                 }
-                pulldown_cmark::Alignment::Center => {
-                    alignment::Horizontal::Center
-                }
-                pulldown_cmark::Alignment::Right => {
-                    alignment::Horizontal::Right
-                }
+                pulldown_cmark::Alignment::Center => alignment::Horizontal::Center,
+                pulldown_cmark::Alignment::Right => alignment::Horizontal::Right,
             })
         }),
-        rows,
+        rows.iter().enumerate(),
     )
     .padding_x(settings.spacing.0)
     .padding_y(settings.spacing.0 / 2.0)
     .separator_x(0);
 
-    scrollable(table)
-        .direction(scrollable::Direction::Horizontal(
-            scrollable::Scrollbar::default(),
-        ))
-        .spacing(settings.spacing.0 / 2.0)
-        .into()
+    viewer.part(
+        Part::Table {
+            columns: columns.len(),
+            rows: rows.len() + 1,
+        },
+        scrollable(table)
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::default(),
+            ))
+            .spacing(settings.spacing.0 / 2.0)
+            .into(),
+    )
 }
 
 /// Displays a column of items with the default look.
@@ -1715,6 +1673,38 @@ where
     )
     .spacing(settings.spacing.0)
     .into()
+}
+
+/// A part of a list or of a table, which a [`Viewer`] may mark.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Part {
+    /// An item of a list, with its marker as Markdown writes it, a task's
+    /// box included.
+    ListItem(String),
+    /// A table, its header one of its rows.
+    Table {
+        /// The number of columns.
+        columns: usize,
+        /// The number of rows.
+        rows: usize,
+    },
+    /// A cell of a table, counted from its header's first.
+    Cell {
+        /// The row it is in.
+        row: usize,
+        /// The column it is in.
+        column: usize,
+    },
+}
+
+impl Part {
+    fn list_item(marker: String, bullet: &Bullet) -> Self {
+        Self::ListItem(match bullet {
+            Bullet::Point { .. } => marker,
+            Bullet::Task { done: true, .. } => marker + " [x]",
+            Bullet::Task { done: false, .. } => marker + " [ ]",
+        })
+    }
 }
 
 /// A view strategy to display a Markdown [`Item`].
@@ -1741,13 +1731,10 @@ where
         let _url = url;
         let _title = title;
 
-        container(
-            rich_text(alt.spans(settings.style))
-                .on_link_click(Self::on_link_click),
-        )
-        .padding(settings.spacing.0)
-        .class(Theme::code_block())
-        .into()
+        container(rich_text(alt.spans(settings.style)).on_link_click(Self::on_link_click))
+            .padding(settings.spacing.0)
+            .class(Theme::code_block())
+            .into()
     }
 
     /// Displays a heading.
@@ -1766,11 +1753,7 @@ where
     /// Displays a paragraph.
     ///
     /// By default, it calls [`paragraph`].
-    fn paragraph(
-        &self,
-        settings: Settings,
-        text: &Text,
-    ) -> Element<'a, Message, Theme, Renderer> {
+    fn paragraph(&self, settings: Settings, text: &Text) -> Element<'a, Message, Theme, Renderer> {
         paragraph(settings, text, Self::on_link_click)
     }
 
@@ -1793,12 +1776,20 @@ where
     /// Displays the mark of a task, beside its first line.
     ///
     /// By default, it shows a [`checkbox`] that can't be toggled.
-    fn task(
-        &self,
-        settings: Settings,
-        done: bool,
-    ) -> Element<'a, Message, Theme, Renderer> {
+    fn task(&self, settings: Settings, done: bool) -> Element<'a, Message, Theme, Renderer> {
         checkbox(done).size(settings.text_size).into()
+    }
+
+    /// Wraps a [`Part`] of a list or of a table: the contents of an item or
+    /// of a cell, or the whole table.
+    ///
+    /// By default, it changes nothing.
+    fn part(
+        &self,
+        _part: Part,
+        content: Element<'a, Message, Theme, Renderer>,
+    ) -> Element<'a, Message, Theme, Renderer> {
+        content
     }
 
     /// Displays an unordered list.
@@ -1838,10 +1829,7 @@ where
     /// Displays a rule.
     ///
     /// By default, it calls [`rule`](self::rule()).
-    fn rule(
-        &self,
-        _settings: Settings,
-    ) -> Element<'a, Message, Theme, Renderer> {
+    fn rule(&self, _settings: Settings) -> Element<'a, Message, Theme, Renderer> {
         rule()
     }
 

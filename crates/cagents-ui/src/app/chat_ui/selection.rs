@@ -13,16 +13,26 @@ use std::ops::Range;
 use std::{cell::RefCell, rc::Rc};
 use unicode_segmentation::UnicodeSegmentation;
 
-mod boundary;
 mod document;
-pub(super) use boundary::{Kind, wrap};
 pub(super) use cagents_ui_transcript::chat_ui::virtualized::logical_identity;
 pub(super) use document::CatalogData;
 pub(super) use document::{Bookmark, Catalog, Source};
 
+pub(super) use crate::text_selection::boundary::Kind;
 // Ctrl+A and Ctrl+C go to whichever selection, this or a rendered Markdown
 // scope's, a press or focus last landed in.
 use crate::text_selection::keyboard_owner;
+use crate::text_selection::{
+    boundary,
+    copied::{ListMarker, Passage, list_markers, table_text},
+};
+
+pub(super) fn wrap<'a>(
+    content: impl Into<Element<'a, Message>>,
+    kind: Kind,
+) -> Element<'a, Message> {
+    boundary::wrap(content.into(), kind)
+}
 
 #[cfg(test)]
 pub(super) fn transcript<'a>(
@@ -547,13 +557,6 @@ struct Frame {
     kind: Kind,
     first_block: usize,
 }
-#[derive(Clone)]
-struct ListMarker {
-    marker: String,
-    indent: usize,
-    content_indent: usize,
-    first: bool,
-}
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Cell {
     table: u64,
@@ -793,22 +796,12 @@ impl Read {
     }
 
     fn list_markers(&self) -> Vec<ListMarker> {
-        let mut lists = Vec::new();
-        let mut indent = 0;
-        for frame in &self.frames {
-            if let Kind::ListItem(marker) = &frame.kind {
-                // Checkbox text is content, not the Markdown list marker width.
-                let width = marker.split_whitespace().next().unwrap_or_default().len() + 1;
-                lists.push(ListMarker {
-                    marker: marker.clone(),
-                    indent,
-                    content_indent: indent + width,
-                    first: frame.first_block == self.blocks.len(),
-                });
-                indent += width;
-            }
-        }
-        lists
+        list_markers(
+            self.frames
+                .iter()
+                .map(|frame| (&frame.kind, frame.first_block)),
+            self.blocks.len(),
+        )
     }
 
     fn endpoint(&self, inside: bool) -> Option<&Block> {
@@ -895,75 +888,28 @@ impl Read {
     }
 
     // One pass over selected prose, independent of the number of tables.
-    fn table_values(&self, ranges: &Ranges) -> HashMap<u64, HashMap<(usize, usize), String>> {
-        let mut tables: HashMap<u64, HashMap<(usize, usize), String>> = HashMap::new();
-        let mut previous_lists = HashSet::new();
+    fn table_values(&self, ranges: &Ranges) -> HashMap<u64, HashMap<(usize, usize), Passage>> {
+        let mut tables: HashMap<u64, HashMap<(usize, usize), Passage>> = HashMap::new();
         for (block, range) in self.blocks.iter().zip(ranges.iter()) {
             if range.is_empty() {
                 continue;
             }
             if let Some(cell) = block.cell {
-                let value = tables
+                let parents = &self.tables[&cell.table].lists;
+                let indent = parents.last().map_or(0, |list| list.content_indent);
+                tables
                     .entry(cell.table)
                     .or_default()
                     .entry((cell.row, cell.column))
-                    .or_default();
-                let parents = &self.tables[&cell.table].lists;
-                let lists = &block.lists[parents.len()..];
-                let first = range.start == 0 && lists.iter().any(|list| list.first);
-                if !value.is_empty() {
-                    value.push_str(if first && previous_lists.contains(&cell) {
-                        "\n"
-                    } else {
-                        "\n\n"
-                    });
-                }
-                let indent = parents.last().map_or(0, |list| list.content_indent);
-                value.push_str(&Self::list_text(
-                    &block.copied(range.clone()),
-                    lists,
-                    range.start == 0,
-                    indent,
-                ));
-                if lists.is_empty() {
-                    previous_lists.remove(&cell);
-                } else {
-                    previous_lists.insert(cell);
-                }
+                    .or_insert_with(|| Passage::within(indent))
+                    .push(
+                        &block.copied(range.clone()),
+                        &block.lists[parents.len()..],
+                        range.start == 0,
+                    );
             }
         }
         tables
-    }
-
-    fn list_text(text: &str, lists: &[ListMarker], beginning: bool, base_indent: usize) -> String {
-        if !beginning || lists.is_empty() {
-            return text.to_owned();
-        }
-        let mut result = String::new();
-        for list in lists.iter().filter(|list| list.first) {
-            if !result.is_empty() {
-                result.push('\n');
-            }
-            result.push_str(&" ".repeat(list.indent.saturating_sub(base_indent)));
-            result.push_str(&list.marker);
-            result.push(' ');
-        }
-        let indent = lists
-            .last()
-            .unwrap()
-            .content_indent
-            .saturating_sub(base_indent);
-        if result.is_empty() {
-            result.push_str(&" ".repeat(indent));
-        }
-        for (index, line) in text.split('\n').enumerate() {
-            if index > 0 {
-                result.push('\n');
-                result.push_str(&" ".repeat(indent));
-            }
-            result.push_str(line);
-        }
-        result
     }
 
     fn copy(&self, ranges: &Ranges) -> String {
@@ -974,22 +920,7 @@ impl Read {
                 .unwrap_or_default();
         }
         let values = self.table_values(ranges);
-        let mut result = String::new();
-        let mut emitted = false;
-        let mut previous_list = false;
-        let mut append = |text: String, lists: &[ListMarker], beginning: bool| {
-            let first_item = beginning && lists.iter().any(|list| list.first);
-            if emitted {
-                result.push_str(if first_item && !lists.is_empty() && previous_list {
-                    "\n"
-                } else {
-                    "\n\n"
-                });
-            }
-            result.push_str(&Self::list_text(&text, lists, beginning, 0));
-            emitted = true;
-            previous_list = !lists.is_empty();
-        };
+        let mut result = Passage::default();
         let mut tables = self.table_order.iter().peekable();
         for (index, (block, range)) in self.blocks.iter().zip(ranges.iter()).enumerate() {
             while let Some(&&identity) = tables.peek() {
@@ -1004,31 +935,31 @@ impl Read {
                 if let Some(values) = values.get(&identity) {
                     let beginning = ranges.lo.0 < table.first_block
                         || (ranges.lo.0 == table.first_block && ranges.lo.1 == 0);
-                    append(
-                        self.copy_table(identity, ranges, values),
+                    result.push(
+                        &self.copy_table(identity, ranges, values),
                         &table.lists,
                         beginning,
                     );
                 } else if fully_empty {
-                    append(
-                        self.copy_table(identity, ranges, &HashMap::new()),
+                    result.push(
+                        &self.copy_table(identity, ranges, &HashMap::new()),
                         &table.lists,
                         true,
                     );
                 }
             }
             if !range.is_empty() && block.cell.is_none() {
-                append(block.copied(range.clone()), &block.lists, range.start == 0);
+                result.push(&block.copied(range.clone()), &block.lists, range.start == 0);
             }
         }
-        result
+        result.text().to_owned()
     }
 
     fn copy_table(
         &self,
         identity: u64,
         ranges: &Ranges,
-        values: &HashMap<(usize, usize), String>,
+        values: &HashMap<(usize, usize), Passage>,
     ) -> String {
         let Some(table) = self.tables.get(&identity) else {
             return String::new();
@@ -1062,36 +993,12 @@ impl Read {
         if first > last {
             return String::new();
         }
-        if first == last {
-            return values
-                .get(&(first / table.columns, first % table.columns))
-                .cloned()
-                .unwrap_or_default();
-        }
-        let mut result = String::new();
-        for coordinate in first..=last {
-            let row = coordinate / table.columns;
-            let column = coordinate % table.columns;
-            if coordinate != first {
-                result.push(if column == 0 { '\n' } else { '\t' });
-            }
-            let value = if table.cells.contains_key(&(row, column)) {
-                values
-                    .get(&(row, column))
-                    .map(String::as_str)
-                    .unwrap_or_default()
-            } else {
-                ""
-            };
-            if value.contains(['\t', '\n', '\r', '"']) {
-                result.push('"');
-                result.push_str(&value.replace('"', "\"\""));
-                result.push('"');
-            } else {
-                result.push_str(value);
-            }
-        }
-        result
+        table_text(table.columns, first..=last, |row, column| {
+            values
+                .get(&(row, column))
+                .filter(|_| table.cells.contains_key(&(row, column)))
+                .map_or("", Passage::text)
+        })
     }
 }
 

@@ -1,33 +1,30 @@
 //! Rendered structure visible only to widget operations. Layout and input are
 //! delegated without an extra layout node or a new selectable endpoint.
-use super::*;
+use super::keyboard_owner;
+use cosmic::Element;
+use cosmic::iced::advanced::{
+    Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer,
+    widget::{Id, Operation, Tree, tree},
+};
+use cosmic::iced::{self, Event, Length, Rectangle, Size, Vector};
 
-#[derive(Clone)]
-pub(in crate::app::chat_ui) enum Kind {
-    ListItem(String),
-    Table { columns: usize, rows: usize },
-    Cell { row: usize, column: usize },
-}
-pub(super) struct Enter {
+pub use cosmic::iced::widget::markdown::Part as Kind;
+
+pub struct Enter {
     pub identity: u64,
     pub kind: Kind,
 }
-pub(super) struct Exit;
+pub struct Exit;
 struct Identity(u64);
-struct Boundary<'a> {
+struct Boundary<'a, Message> {
     content: Element<'a, Message>,
     kind: Kind,
 }
-pub(in crate::app::chat_ui) fn wrap<'a>(
-    content: impl Into<Element<'a, Message>>,
-    kind: Kind,
-) -> Element<'a, Message> {
-    Element::new(Boundary {
-        content: content.into(),
-        kind,
-    })
+/// Marks `content` as `kind`, for an operation to read around what is in it.
+pub fn wrap<'a, Message: 'a>(content: Element<'a, Message>, kind: Kind) -> Element<'a, Message> {
+    Element::new(Boundary { content, kind })
 }
-impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Boundary<'_> {
+impl<Message> Widget<Message, cosmic::Theme, cosmic::Renderer> for Boundary<'_, Message> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<Identity>()
     }
@@ -189,10 +186,8 @@ mod tests {
     use super::*;
     #[test]
     fn boundary_preserves_accessible_child_state_and_virtual_offset() {
-        let mut element = wrap(
-            Element::new(crate::ui_controls::accessibility_probe::Probe),
-            Kind::Cell { row: 0, column: 0 },
-        );
+        let probe: Element<'_, ()> = Element::new(crate::ui_controls::accessibility_probe::Probe);
+        let mut element = wrap(probe, Kind::Cell { row: 0, column: 0 });
         let mut tree = Tree::new(element.as_widget());
         let node = layout::Node::new(Size::new(80.0, 40.0));
         let accessible = element.as_widget().a11y_nodes(
