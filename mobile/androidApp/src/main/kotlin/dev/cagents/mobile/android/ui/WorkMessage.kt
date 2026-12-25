@@ -139,7 +139,6 @@ internal fun MessageSheet(
             override val viewModelStore = ViewModelStore()
         }
     }
-    DisposableEffect(owner) { onDispose { owner.viewModelStore.clear() } }
     val watch = viewModel(viewModelStoreOwner = owner, key = "watch") { ConversationWatch(vm, session) }
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { watch.keep() }
     val view by remember(vm, session) {
@@ -149,20 +148,22 @@ internal fun MessageSheet(
     val live = view.live && conversation?.stale == false
     val name = view.listedName?.text ?: conversation?.state?.title ?: "Chat"
 
-    val nothingSaid = { opening != null && watch.text == opening }
-    val close by rememberUpdatedState {
-        // Named but nothing said about it: that is no draft of the chat.
-        if (nothingSaid()) watch.input = TextFieldValue()
-        onClose()
+    DisposableEffect(owner) {
+        onDispose {
+            // Named but nothing said about it: that is no draft of the chat, however the sheet went.
+            if (watch.text == opening) watch.input = TextFieldValue()
+            owner.viewModelStore.clear()
+        }
     }
     var sent by remember { mutableIntStateOf(0) }
     val latestName by rememberUpdatedState(name)
+    val latestOnClose by rememberUpdatedState(onClose)
     LaunchedEffect(sent) {
         if (sent == 0) return@LaunchedEffect
         snapshotFlow { watch.sending }.first { !it }
         // Left there, it wasn't sent, or the person is asked about it first.
         if (watch.text.isNotBlank() || !watch.attached.isEmpty || watch.doubt != null) return@LaunchedEffect
-        close()
+        latestOnClose()
         vm.tell("Sent to $latestName")
     }
     // Ready to write in at once.
@@ -175,7 +176,7 @@ internal fun MessageSheet(
 
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
-        onDismissRequest = { close() },
+        onDismissRequest = onClose,
         sheetState = sheet,
         contentWindowInsets = { WindowInsets.safeDrawing.only(WindowInsetsSides.Top) },
     ) {
@@ -199,7 +200,7 @@ internal fun MessageSheet(
                 // It asked something since: that is answered where all of it shows.
                 if (conversation.state.requests.isNotEmpty()) {
                     Notice("It is waiting for your answer.", action = "Open chat") {
-                        close()
+                        onClose()
                         onOpenChat()
                     }
                 }
@@ -207,7 +208,7 @@ internal fun MessageSheet(
                     vm, session, conversation, view.provider, live, visible = true, view.capabilities, watch,
                     limited = {
                         LimitNoticeBar(vm, watch.limitWaits, view, name, live) {
-                            close()
+                            onClose()
                             onUsage()
                         }
                     },
