@@ -2041,7 +2041,7 @@ fn completion_message_preserves_the_handoff_outcome() {
             &job,
             false,
         ),
-        "Update installed; saved windows reopened"
+        format!("Updated to cagents {}", job.version)
     );
 }
 
@@ -2586,9 +2586,9 @@ if os.environ['CAGENTS_TEST_RECOVERY_FAILURE']=='start-nonzero-with-service': sy
         assert_eq!(
             persisted.message,
             if reopened_window {
-                "Update installed; saved windows reopened"
+                format!("Updated to cagents {}", job.version)
             } else {
-                NO_DAEMON_INSTALLED
+                NO_DAEMON_INSTALLED.into()
             }
         );
         if reopened_window {

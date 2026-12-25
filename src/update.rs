@@ -21,6 +21,8 @@ pub use cutover::{
 pub(crate) use cutover::{Original as ReadyCutoverOriginal, record as record_ready_cutover};
 #[cfg(target_os = "macos")]
 pub(crate) use cutover::{selected_listener_startup, selected_startup_allowance};
+pub mod direct;
+pub mod face;
 mod feed;
 pub use feed::{Source, source};
 mod floor;
@@ -141,6 +143,11 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 const REPOSITORY: &str = "CarsonBurke/cagents";
+
+/// Where the notes of a released version are.
+pub fn release_notes(version: &str) -> String {
+    format!("https://github.com/{REPOSITORY}/releases/tag/v{version}")
+}
 const METADATA_LIMIT: u64 = 4 * 1024 * 1024;
 const SMALL_ASSET_LIMIT: u64 = 1024 * 1024;
 /// Names the failed job whose report someone has put away.
@@ -155,6 +162,11 @@ const NO_DAEMON_INSTALLED: &str = "The application files are installed. No daemo
 enum Handoff {
     Served,
     NoDaemon,
+}
+
+/// What an update says once this version serves.
+fn updated(job: &UpdateJob) -> String {
+    format!("Updated to cagents {}", job.version)
 }
 
 struct Completion {
@@ -346,7 +358,7 @@ impl UpdatePhase {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateJob {
     pub id: String,
     pub version: String,

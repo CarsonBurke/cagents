@@ -515,14 +515,15 @@ panes, terminals and channels, and use the daemon's other workspace, file and
 lifecycle requests. It may merge a pull request (`cagents work merge`), remove
 a worktree and bring it back (`cagents work rm`, `cagents work restore`) and
 approve a project's worktree setup commands (`cagents work setup trust`), each
-with the checks the person gets. Its permission is read again on every
-request, so a session whose mode is lowered loses this at once. Each such
-change is written to the daemon log with the agent's lineage, and a request
+with the checks the person gets. It may update cagents (`cagents update`): the
+daemon starts the update worker as its own child, without the session's
+authority. Its permission is read again on every request, so a session whose
+mode is lowered loses this at once. Each such change is written to the daemon log with the agent's lineage, and a request
 that names an authority must carry the session's own, so commands, candidates,
 messages and account resets record the agent rather than the person. A merge,
-a removal, a restore and an approval are logged once each, when they are over,
-with the pull request, worktree or project and whether it was done, refused or
-unknown. The CLI also lets it change the saved Linear key once the daemon
+a removal, a restore, an approval and the start of an update are logged once
+each, when they are over, with the pull request, worktree, project or version
+and whether it was done, refused or unknown. The CLI also lets it change the saved Linear key once the daemon
 confirms its permission; the key is in the desktop keyring, not the daemon, so
 the log doesn't name that change. A linked computer's session keeps the
 lineage rule whatever its permission, since it does not run as this computer's
